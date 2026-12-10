@@ -98,195 +98,253 @@ pub struct FeedPass {
     pub cursors: FeedCursors,
 }
 
-/// The index state row of a range, keyed like its account row.
-pub fn state_key(set_id: Ulid, range_id: Ulid) -> Vec<u8> {
-    account_key(set_id, range_id)
-}
-
-pub(super) fn split_key(key: &[u8]) -> Result<(Ulid, Ulid), ConversionError> {
-    let invalid = || ConversionError::InvalidLength("range state key".to_string());
-    let set_id = key.get(..16).ok_or_else(invalid)?.try_into()?;
-    let range_id = key.get(16..32).ok_or_else(invalid)?.try_into()?;
-    Ok((Ulid::from_bytes(set_id), Ulid::from_bytes(range_id)))
-}
-
-fn change_of(key: String, head: Option<HeadEntry>) -> KeyChange {
-    match head {
-        Some(head) if !head.version.marker => KeyChange::Put(IndexedKey {
-            key,
-            size: head.version.size,
-            version_id: head.version_id,
-            terms: head.version.searchable.then(MetaTerms::default),
-        }),
-        _ => KeyChange::Remove(key),
-    }
-}
-
-fn unexpected(event: Event) -> FeedError {
-    FeedError::Storage(format!("unexpected storage event: {}", event.label()))
-}
-
-fn index(effect: IndexEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Index(Box::new(effect))))
-}
-
-fn page(key_space: &'static str, after: Option<Vec<u8>>, limit: usize) -> IoCall {
-    IoCall::Page {
-        space: key_space,
-        prefix: Key::from(Vec::new()),
-        after: after.map(Key::from),
-        limit,
-    }
-}
-
-fn batch_read(key_space: &'static str, keys: impl IntoIterator<Item = Vec<u8>>) -> IoCall {
-    let reads = (keys.into_iter())
-        .map(|key| (key_space, Key::from(key)))
-        .collect();
-    IoCall::Read(reads)
-}
-
-fn put_row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> IoCall {
-    IoCall::Write(vec![(key_space, key.into(), value.into())])
-}
-
-fn record_read(set_id: Ulid) -> IoCall {
-    read_row(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec())
-}
-
-/// The answer of an index effect; an index failure fails the walk.
-fn index_event(result: IoResult) -> Result<IndexEvent, FeedError> {
-    match result.event()? {
-        Event::Index(IndexEvent::Error(error)) => Err(error.into()),
-        Event::Index(event) => Ok(event),
-        other => Err(unexpected(other)),
-    }
-}
-
-fn wrong_index(event: IndexEvent) -> FeedError {
-    unexpected(Event::Index(event))
-}
-
-/// Whether a set keeps a search index, from this node's record of it.
-fn search_on(value: Option<Value>) -> Result<bool, FeedError> {
-    let view = (value
-        .map(|value| DistributionView::from_bytes(&value))
-        .transpose())
-    .map_err(|error| FeedError::Storage(error.to_string()))?;
-    Ok(view.is_some_and(|view| view.snapshot().config.settings.search_index))
-}
-
-/// A located range: set, bounds and id, read from the range index.
+/// One bounded pass over each walk, one after another: a child reads the walk's page, another
+/// runs the walk over it. A failed child is logged and the next walk runs. Outputs whether the
+/// pass changed an index or a row, and the new cursors.
 #[derive(Debug, PartialEq)]
-struct Located {
-    set_id: Ulid,
-    lower: String,
-    upper: Option<String>,
-    range_id: Ulid,
+pub struct FeedPassOperation {
+    limits: FeedLimits,
+    cursors: FeedCursors,
+    step: PassStep,
+    changed: usize,
 }
 
-impl Located {
-    fn contains(&self, set_id: Ulid, key: &str) -> bool {
-        self.set_id == set_id
-            && self.lower.as_str() <= key
-            && self.upper.as_deref().is_none_or(|upper| key < upper)
-    }
+/// What the pending child of a pass does for its walk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassStep {
+    ReadPage(Walk),
+    RunWalk(Walk),
 }
 
-/// The range index row after `slot_seek(set_id, key)`, as the inventory update finds it.
-fn locate_call(set_id: Ulid, key: &str) -> IoCall {
-    IoCall::Page {
-        space: RANGE_INDEX_KEYSPACE,
-        prefix: set_id.to_bytes().to_vec().into(),
-        after: Some(slot_seek(set_id, key).into()),
-        limit: 1,
-    }
-}
+type PassNext = Result<Next<FeedPass>, FeedError>;
 
-/// The installed range of the set that contains `key`, from the row `locate_call` read.
-fn located(
-    set_id: Ulid,
-    key: &str,
-    values: &[(Key, Value)],
-) -> Result<Option<Located>, ConversionError> {
-    let Some((slot_key, value)) = values.first() else {
-        return Ok(None);
-    };
-    let slot = RangeSlot::from_bytes(value)?;
-    if slot.lower.as_str() > key {
-        return Ok(None);
-    }
-    let upper = match slot_key.get(16..).unwrap_or_default() {
-        bytes if bytes == OPEN_END => None,
-        bytes => Some(String::from_utf8(bytes.to_vec()).map_err(ConversionError::from)?),
-    };
-    Ok(Some(Located {
-        set_id,
-        lower: slot.lower,
-        upper,
-        range_id: slot.range_id,
-    }))
-}
+impl Operation for FeedPassOperation {
+    type Output = FeedPass;
+    type Error = FeedError;
 
-/// Fills the search terms of searchable versions from their own version rows, one batch read;
-/// a version row this node lacks leaves its terms empty.
-#[derive(Debug, PartialEq)]
-struct Describe {
-    changes: Vec<KeyChange>,
-    /// Positions in `changes` of the puts that want terms.
-    wanted: Vec<usize>,
-    reading_versions: bool,
-}
-
-impl Describe {
-    /// Starts describing `changes`; `Err` hands them back at once when none wants terms.
-    fn start(set_id: Ulid, changes: Vec<KeyChange>) -> Result<(Self, IoCall), Vec<KeyChange>> {
-        let wanted: Vec<usize> = (changes.iter().enumerate())
-            .filter(|(_, change)| matches!(change, KeyChange::Put(put) if put.terms.is_some()))
-            .map(|(position, _)| position)
-            .collect();
-        if wanted.is_empty() {
-            return Err(changes);
-        }
-        let describe = Self {
-            changes,
-            wanted,
-            reading_versions: false,
-        };
-        Ok((describe, record_read(set_id)))
+    fn first(&mut self) -> PassNext {
+        Ok(self.read_page(Walk::Feed))
     }
 
-    /// The next call, or the described changes once done.
-    fn step(&mut self, result: IoResult) -> Result<Result<IoCall, Vec<KeyChange>>, FeedError> {
-        if !self.reading_versions {
-            let view = (result
-                .value()?
-                .map(|value| DistributionView::from_bytes(&value))
-                .transpose())
-            .map_err(|error| FeedError::Storage(error.to_string()))?;
-            let Some(view) = view else {
-                return Ok(Err(std::mem::take(&mut self.changes)));
-            };
-            let bucket = &view.snapshot().config.bucket;
-            let mut keys = Vec::with_capacity(self.wanted.len());
-            for position in &self.wanted {
-                if let Some(KeyChange::Put(put)) = self.changes.get(*position) {
-                    keys.push(VersionKey::new(bucket, &put.key, put.version_id).to_bytes()?);
+    fn next(&mut self, result: IoResult) -> PassNext {
+        Ok(match self.step {
+            PassStep::ReadPage(walk) => match result.child::<RowPage, FeedError>()? {
+                Ok(rows) => self.run_walk(walk, rows),
+                Err(error) => self.failed(walk, error),
+            },
+            PassStep::RunWalk(Walk::States) => match result.child::<StateEnd, FeedError>()? {
+                Ok(end) => {
+                    self.changed += end.changed;
+                    self.cursors.states = end.cursor;
+                    self.after(Walk::States)
                 }
-            }
-            self.reading_versions = true;
-            return Ok(Ok(batch_read(BLOB_VERSIONS_KEYSPACE, keys)));
+                Err(error) => self.failed(Walk::States, error),
+            },
+            PassStep::RunWalk(walk) => match result.child::<usize, FeedError>()? {
+                Ok(count) => {
+                    self.changed += count;
+                    self.after(walk)
+                }
+                Err(error) => self.failed(walk, error),
+            },
+        })
+    }
+}
+
+impl FeedPassOperation {
+    pub fn new(limits: FeedLimits, cursors: FeedCursors) -> Self {
+        Self {
+            limits,
+            cursors,
+            step: PassStep::ReadPage(Walk::Feed),
+            changed: 0,
         }
-        for (position, version) in self.wanted.iter().zip(result.values()?) {
-            let (Some(KeyChange::Put(put)), Some(version)) =
-                (self.changes.get_mut(*position), version)
-            else {
+    }
+
+    fn read_page(&mut self, walk: Walk) -> Next<FeedPass> {
+        self.step = PassStep::ReadPage(walk);
+        let (key_space, after, limit) = match walk {
+            Walk::Feed => (
+                SEARCH_FEED_KEYSPACE,
+                self.cursors.feed.clone(),
+                self.limits.feed_rows,
+            ),
+            Walk::Open => (
+                RANGE_ACCOUNT_KEYSPACE,
+                self.cursors.accounts.clone(),
+                self.limits.account_rows,
+            ),
+            Walk::States => (
+                SEARCH_INDEX_KEYSPACE,
+                self.cursors.states.clone(),
+                self.limits.state_rows,
+            ),
+        };
+        Next::Call(IoCall::child(ReadPageOperation {
+            key_space,
+            after,
+            limit,
+        }))
+    }
+
+    /// Moves the walk's cursor and runs the walk over its page. A state walk holds its cursor
+    /// back until it ends, so a failed one starts over at the next pass.
+    fn run_walk(&mut self, walk: Walk, (rows, next): RowPage) -> Next<FeedPass> {
+        self.step = PassStep::RunWalk(walk);
+        let next = next.map(|key| key.to_vec());
+        Next::Call(match walk {
+            Walk::Feed => {
+                self.cursors.feed = next;
+                IoCall::child(FeedWalk::new(rows))
+            }
+            Walk::Open => {
+                self.cursors.accounts = next;
+                IoCall::child(OpenWalk::new(rows))
+            }
+            Walk::States => {
+                let previous = self.cursors.states.take();
+                IoCall::child(StateWalk::new(self.limits, rows, next, previous))
+            }
+        })
+    }
+
+    /// Starts the walk after `walk`, or ends the pass after the last one.
+    fn after(&mut self, walk: Walk) -> Next<FeedPass> {
+        match walk {
+            Walk::Feed => self.read_page(Walk::Open),
+            Walk::Open => self.read_page(Walk::States),
+            Walk::States => Next::Done(FeedPass {
+                busy: self.changed > 0,
+                cursors: std::mem::take(&mut self.cursors),
+            }),
+        }
+    }
+
+    fn failed(&mut self, walk: Walk, error: FeedError) -> Next<FeedPass> {
+        let name = walk.name();
+        warn!(walk = name, %error, "Range search index pass failed");
+        self.after(walk)
+    }
+}
+
+/// The search index progress of every range of a bucket this node holds, while its set keeps a
+/// search index; a range whose index is not opened yet has none indexed.
+#[derive(Debug, PartialEq)]
+pub struct RangeProgressOperation {
+    bucket: String,
+    step: ProgressStep,
+    set_id: Ulid,
+    pending: VecDeque<(HeldRange, Option<IndexState>)>,
+    current: Option<(HeldRange, Option<IndexState>)>,
+    held: Vec<HeldRange>,
+    progress: BTreeMap<Ulid, IndexProgress>,
+}
+
+/// What the pending call of a progress read answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProgressStep {
+    Held,
+    States,
+    Count,
+}
+
+impl Operation for RangeProgressOperation {
+    type Output = BTreeMap<Ulid, IndexProgress>;
+    type Error = FeedError;
+
+    fn first(&mut self) -> Result<Next<BTreeMap<Ulid, IndexProgress>>, FeedError> {
+        let held = HeldRangesOperation::new(&self.bucket);
+        Ok(Next::Call(IoCall::child(held)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<BTreeMap<Ulid, IndexProgress>>, FeedError> {
+        match self.step {
+            ProgressStep::Held => {
+                let held = result.child::<Option<HeldRanges>, UsageError>()?;
+                let held = held.map_err(|error| FeedError::Storage(error.to_string()))?;
+                let Some((binding, snapshot, held)) = held else {
+                    return Ok(Next::Done(BTreeMap::new()));
+                };
+                if !snapshot.config.settings.search_index {
+                    return Ok(Next::Done(BTreeMap::new()));
+                }
+                self.set_id = binding.set_id;
+                let keys = held
+                    .iter()
+                    .map(|range| state_key(binding.set_id, range.range_id));
+                let read = batch_read(SEARCH_INDEX_KEYSPACE, keys.collect::<Vec<_>>());
+                self.held = held;
+                self.step = ProgressStep::States;
+                Ok(Next::Call(read))
+            }
+            ProgressStep::States => {
+                let held = std::mem::take(&mut self.held);
+                for (range, state) in held.into_iter().zip(result.values()?) {
+                    let state = state
+                        .map(|value| IndexState::from_bytes(&value))
+                        .transpose()?;
+                    self.pending.push_back((range, state));
+                }
+                self.next_range()
+            }
+            ProgressStep::Count => {
+                let (range, state) = self.current.take().ok_or(FeedError::NotFinished)?;
+                let IndexEvent::Counted(count) = index_event(result)? else {
+                    return Err(FeedError::NotFinished);
+                };
+                self.add(&range, state.as_ref(), count)?;
+                self.next_range()
+            }
+        }
+    }
+}
+
+impl RangeProgressOperation {
+    pub fn new(bucket: &str) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            step: ProgressStep::Held,
+            set_id: Ulid::nil(),
+            pending: VecDeque::new(),
+            current: None,
+            held: Vec::new(),
+            progress: BTreeMap::new(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        range: &HeldRange,
+        state: Option<&IndexState>,
+        indexed: u64,
+    ) -> Result<(), FeedError> {
+        let counters = sum_held([range]).map_err(|error| FeedError::Storage(error.to_string()))?;
+        let entry = IndexProgress {
+            ready: matches!(state, Some(IndexState::Ready { .. })),
+            indexed,
+            keys: u64::try_from(counters.objects).unwrap_or_default(),
+        };
+        self.progress.insert(range.range_id, entry);
+        Ok(())
+    }
+
+    /// Counts the next range with an index; one without has none indexed.
+    fn next_range(&mut self) -> Result<Next<BTreeMap<Ulid, IndexProgress>>, FeedError> {
+        while let Some((range, state)) = self.pending.pop_front() {
+            let Some(generation) = state.as_ref().map(IndexState::generation) else {
+                self.add(&range, None, 0)?;
                 continue;
             };
-            let (text, exact) = search_terms(&BlobVersion::from_bytes(&version)?.metadata);
-            put.terms = Some(MetaTerms { text, exact });
+            let count = index(IndexEffect::Count {
+                set_id: self.set_id,
+                range_id: range.range_id,
+                generation,
+            });
+            self.current = Some((range, state));
+            self.step = ProgressStep::Count;
+            return Ok(Next::Call(count));
         }
-        Ok(Err(std::mem::take(&mut self.changes)))
+        Ok(Next::Done(std::mem::take(&mut self.progress)))
     }
 }
 
@@ -315,49 +373,23 @@ impl Operation for ReadPageOperation {
     }
 }
 
-/// Deletes the settled feed rows whose value is still the one applied, in one transaction, and
-/// outputs how many went; a conflicting writer leaves them for the next pass.
-#[derive(Debug, PartialEq)]
-struct SettleFeedOperation {
-    settled: Vec<(Key, Value)>,
-    dropped: Option<usize>,
-}
-
-impl Operation for SettleFeedOperation {
-    type Output = usize;
-    type Error = FeedError;
-
-    fn first(&mut self) -> Result<Next<usize>, FeedError> {
-        let reads = (self.settled.iter())
-            .map(|(key, _)| (SEARCH_FEED_KEYSPACE, key.clone()))
-            .collect();
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<usize>, FeedError> {
-        if let Some(dropped) = self.dropped {
-            result.done()?;
-            return Ok(Next::Done(dropped));
-        }
-        let settled = std::mem::take(&mut self.settled);
-        let deletes: Vec<(&'static str, Key)> = (settled.into_iter().zip(result.values()?))
-            .filter(|((_, seen), now)| now.as_ref().is_some_and(|now| now == seen))
-            .map(|((key, _), _)| (SEARCH_FEED_KEYSPACE, key))
-            .collect();
-        if deletes.is_empty() {
-            return Ok(Next::Done(0));
-        }
-        self.dropped = Some(deletes.len());
-        Ok(Next::Call(IoCall::Delete(deletes)))
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
 /// The key changes of one range and the feed rows they settle.
 type RangeBatch = (Vec<KeyChange>, Vec<(Key, Value)>);
+
+/// Applies a page of feed rows to their ranges' indexes, then drops the applied rows that no
+/// writer changed meanwhile. Outputs the dropped row count.
+#[derive(Debug, PartialEq)]
+struct FeedWalk {
+    state: FeedState,
+    rows: VecDeque<(Key, Value)>,
+    parked: Option<Parked>,
+    located: Vec<Located>,
+    batches: BTreeMap<(Ulid, Ulid), RangeBatch>,
+    pending: VecDeque<((Ulid, Ulid), RangeBatch, Option<Value>)>,
+    batch: Option<Batch>,
+    describe: Option<Describe>,
+    settled: Vec<(Key, Value)>,
+}
 
 /// What the pending call of a feed walk answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -392,19 +424,83 @@ struct Batch {
 
 type WalkNext = Result<Next<usize>, FeedError>;
 
-/// Applies a page of feed rows to their ranges' indexes, then drops the applied rows that no
-/// writer changed meanwhile. Outputs the dropped row count.
-#[derive(Debug, PartialEq)]
-struct FeedWalk {
-    state: FeedState,
-    rows: VecDeque<(Key, Value)>,
-    parked: Option<Parked>,
-    located: Vec<Located>,
-    batches: BTreeMap<(Ulid, Ulid), RangeBatch>,
-    pending: VecDeque<((Ulid, Ulid), RangeBatch, Option<Value>)>,
-    batch: Option<Batch>,
-    describe: Option<Describe>,
-    settled: Vec<(Key, Value)>,
+impl Operation for FeedWalk {
+    type Output = usize;
+    type Error = FeedError;
+
+    fn first(&mut self) -> WalkNext {
+        self.next_row()
+    }
+
+    fn next(&mut self, result: IoResult) -> WalkNext {
+        match self.state {
+            FeedState::Locate => {
+                let (rows, _) = result.page()?;
+                let parked = self.parked.take().ok_or(FeedError::NotFinished)?;
+                match located(parked.set_id, &parked.key, &rows)? {
+                    Some(range) => {
+                        let range_id = range.range_id;
+                        self.located.push(range);
+                        self.add(range_id, parked);
+                    }
+                    // A key outside every installed range has no index to feed.
+                    None => self.settled.push(parked.row),
+                }
+                self.next_row()
+            }
+            FeedState::States => {
+                for (entry, state) in self.pending.iter_mut().zip(result.values()?) {
+                    entry.2 = state;
+                }
+                self.next_batch()
+            }
+            FeedState::Exists => match index_event(result)? {
+                IndexEvent::Exists(true) => self.describe(),
+                IndexEvent::Exists(false) => {
+                    let batch = self.batch.as_ref().ok_or(FeedError::NotFinished)?;
+                    let state = IndexState::Building {
+                        generation: batch.generation + 1,
+                        cursor: None,
+                    };
+                    let key = state_key(batch.set_id, batch.range_id);
+                    let write = put_row(SEARCH_INDEX_KEYSPACE, key, state.to_bytes()?);
+                    self.call(FeedState::MarkBuilding, write)
+                }
+                other => Err(wrong_index(other)),
+            },
+            FeedState::MarkBuilding => {
+                result.done()?;
+                self.settle_batch()
+            }
+            FeedState::Describe => {
+                let describe = self.describe.as_mut().ok_or(FeedError::NotFinished)?;
+                match describe.step(result)? {
+                    Ok(call) => Ok(Next::Call(call)),
+                    Err(changes) => {
+                        self.describe = None;
+                        self.apply(changes)
+                    }
+                }
+            }
+            FeedState::Apply => match result.event()? {
+                Event::Index(IndexEvent::Applied) => self.settle_batch(),
+                Event::Index(IndexEvent::Error(error)) => {
+                    if let Some(batch) = self.batch.take() {
+                        let range_id = batch.range_id;
+                        warn!(%range_id, %error, "Range search index update failed");
+                    }
+                    self.next_batch()
+                }
+                other => Err(unexpected(other)),
+            },
+            FeedState::Settle => match result.child::<usize, FeedError>()? {
+                Ok(dropped) => Ok(Next::Done(dropped)),
+                // A lost commit leaves the rows for the next pass.
+                Err(error) if error == IoError::Conflict.into() => Ok(Next::Done(0)),
+                Err(error) => Err(error),
+            },
+        }
+    }
 }
 
 impl FeedWalk {
@@ -565,92 +661,45 @@ impl FeedWalk {
     }
 }
 
-impl Operation for FeedWalk {
+/// Deletes the settled feed rows whose value is still the one applied, in one transaction, and
+/// outputs how many went; a conflicting writer leaves them for the next pass.
+#[derive(Debug, PartialEq)]
+struct SettleFeedOperation {
+    settled: Vec<(Key, Value)>,
+    dropped: Option<usize>,
+}
+
+impl Operation for SettleFeedOperation {
     type Output = usize;
     type Error = FeedError;
 
-    fn first(&mut self) -> WalkNext {
-        self.next_row()
+    fn first(&mut self) -> Result<Next<usize>, FeedError> {
+        let reads = (self.settled.iter())
+            .map(|(key, _)| (SEARCH_FEED_KEYSPACE, key.clone()))
+            .collect();
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> WalkNext {
-        match self.state {
-            FeedState::Locate => {
-                let (rows, _) = result.page()?;
-                let parked = self.parked.take().ok_or(FeedError::NotFinished)?;
-                match located(parked.set_id, &parked.key, &rows)? {
-                    Some(range) => {
-                        let range_id = range.range_id;
-                        self.located.push(range);
-                        self.add(range_id, parked);
-                    }
-                    // A key outside every installed range has no index to feed.
-                    None => self.settled.push(parked.row),
-                }
-                self.next_row()
-            }
-            FeedState::States => {
-                for (entry, state) in self.pending.iter_mut().zip(result.values()?) {
-                    entry.2 = state;
-                }
-                self.next_batch()
-            }
-            FeedState::Exists => match index_event(result)? {
-                IndexEvent::Exists(true) => self.describe(),
-                IndexEvent::Exists(false) => {
-                    let batch = self.batch.as_ref().ok_or(FeedError::NotFinished)?;
-                    let state = IndexState::Building {
-                        generation: batch.generation + 1,
-                        cursor: None,
-                    };
-                    let key = state_key(batch.set_id, batch.range_id);
-                    let write = put_row(SEARCH_INDEX_KEYSPACE, key, state.to_bytes()?);
-                    self.call(FeedState::MarkBuilding, write)
-                }
-                other => Err(wrong_index(other)),
-            },
-            FeedState::MarkBuilding => {
-                result.done()?;
-                self.settle_batch()
-            }
-            FeedState::Describe => {
-                let describe = self.describe.as_mut().ok_or(FeedError::NotFinished)?;
-                match describe.step(result)? {
-                    Ok(call) => Ok(Next::Call(call)),
-                    Err(changes) => {
-                        self.describe = None;
-                        self.apply(changes)
-                    }
-                }
-            }
-            FeedState::Apply => match result.event()? {
-                Event::Index(IndexEvent::Applied) => self.settle_batch(),
-                Event::Index(IndexEvent::Error(error)) => {
-                    if let Some(batch) = self.batch.take() {
-                        let range_id = batch.range_id;
-                        warn!(%range_id, %error, "Range search index update failed");
-                    }
-                    self.next_batch()
-                }
-                other => Err(unexpected(other)),
-            },
-            FeedState::Settle => match result.child::<usize, FeedError>()? {
-                Ok(dropped) => Ok(Next::Done(dropped)),
-                // A lost commit leaves the rows for the next pass.
-                Err(error) if error == IoError::Conflict.into() => Ok(Next::Done(0)),
-                Err(error) => Err(error),
-            },
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, FeedError> {
+        if let Some(dropped) = self.dropped {
+            result.done()?;
+            return Ok(Next::Done(dropped));
         }
+        let settled = std::mem::take(&mut self.settled);
+        let deletes: Vec<(&'static str, Key)> = (settled.into_iter().zip(result.values()?))
+            .filter(|((_, seen), now)| now.as_ref().is_some_and(|now| now == seen))
+            .map(|((key, _), _)| (SEARCH_FEED_KEYSPACE, key))
+            .collect();
+        if deletes.is_empty() {
+            return Ok(Next::Done(0));
+        }
+        self.dropped = Some(deletes.len());
+        Ok(Next::Call(IoCall::Delete(deletes)))
     }
-}
 
-/// What the pending call of an open walk answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OpenState {
-    States,
-    Record,
-    Prune,
-    Write,
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 /// Opens a building index for every live range of a page of account rows without one, in sets
@@ -666,47 +715,13 @@ struct OpenWalk {
     opened: usize,
 }
 
-impl OpenWalk {
-    fn new(rows: Vec<(Key, Value)>) -> Self {
-        Self {
-            state: OpenState::States,
-            rows,
-            live: Vec::new(),
-            unopened: VecDeque::new(),
-            current: None,
-            searched: BTreeMap::new(),
-            opened: 0,
-        }
-    }
-
-    fn call(&mut self, state: OpenState, call: IoCall) -> WalkNext {
-        self.state = state;
-        Ok(Next::Call(call))
-    }
-
-    fn next_key(&mut self) -> WalkNext {
-        while let Some(key) = self.unopened.pop_front() {
-            let (set_id, range_id) = split_key(&key)?;
-            self.current = Some((key, set_id, range_id));
-            match self.searched.get(&set_id) {
-                Some(true) => return self.prune(),
-                Some(false) => continue,
-                None => return self.call(OpenState::Record, record_read(set_id)),
-            }
-        }
-        Ok(Next::Done(self.opened))
-    }
-
-    /// Leftovers of an earlier index of the range would hold stale keys.
-    fn prune(&mut self) -> WalkNext {
-        let (_, set_id, range_id) = *self.current.as_ref().ok_or(FeedError::NotFinished)?;
-        let prune = index(IndexEffect::Prune {
-            set_id,
-            range_id,
-            keep: None,
-        });
-        self.call(OpenState::Prune, prune)
-    }
+/// What the pending call of an open walk answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpenState {
+    States,
+    Record,
+    Prune,
+    Write,
 }
 
 impl Operation for OpenWalk {
@@ -764,6 +779,69 @@ impl Operation for OpenWalk {
             }
         }
     }
+}
+
+impl OpenWalk {
+    fn new(rows: Vec<(Key, Value)>) -> Self {
+        Self {
+            state: OpenState::States,
+            rows,
+            live: Vec::new(),
+            unopened: VecDeque::new(),
+            current: None,
+            searched: BTreeMap::new(),
+            opened: 0,
+        }
+    }
+
+    fn call(&mut self, state: OpenState, call: IoCall) -> WalkNext {
+        self.state = state;
+        Ok(Next::Call(call))
+    }
+
+    fn next_key(&mut self) -> WalkNext {
+        while let Some(key) = self.unopened.pop_front() {
+            let (set_id, range_id) = split_key(&key)?;
+            self.current = Some((key, set_id, range_id));
+            match self.searched.get(&set_id) {
+                Some(true) => return self.prune(),
+                Some(false) => continue,
+                None => return self.call(OpenState::Record, record_read(set_id)),
+            }
+        }
+        Ok(Next::Done(self.opened))
+    }
+
+    /// Leftovers of an earlier index of the range would hold stale keys.
+    fn prune(&mut self) -> WalkNext {
+        let (_, set_id, range_id) = *self.current.as_ref().ok_or(FeedError::NotFinished)?;
+        let prune = index(IndexEffect::Prune {
+            set_id,
+            range_id,
+            keep: None,
+        });
+        self.call(OpenState::Prune, prune)
+    }
+}
+
+/// Drops the indexes of ranges without a live account or whose set keeps no search index, and
+/// builds the first building index of the page; the walk stays at that range until its index is
+/// ready. Outputs the count of changed ranges and the walk's next cursor.
+#[derive(Debug, PartialEq)]
+struct StateWalk {
+    limits: FeedLimits,
+    /// Where the walk goes on when it reaches the end of its page.
+    next: Option<Vec<u8>>,
+    /// The last row behind the walk, where it stays while a range is built.
+    previous: Option<Vec<u8>>,
+    state: StateStep,
+    rows: Vec<(Key, Value)>,
+    pending: VecDeque<((Key, Value), Option<Value>)>,
+    current: Option<Current>,
+    build: Option<Build>,
+    describe: Option<Describe>,
+    searched: BTreeMap<Ulid, bool>,
+    changed: usize,
 }
 
 /// What the pending call of a state walk answers.
@@ -829,24 +907,128 @@ struct StateEnd {
 
 type StateNext = Result<Next<StateEnd>, FeedError>;
 
-/// Drops the indexes of ranges without a live account or whose set keeps no search index, and
-/// builds the first building index of the page; the walk stays at that range until its index is
-/// ready. Outputs the count of changed ranges and the walk's next cursor.
-#[derive(Debug, PartialEq)]
-struct StateWalk {
-    limits: FeedLimits,
-    /// Where the walk goes on when it reaches the end of its page.
-    next: Option<Vec<u8>>,
-    /// The last row behind the walk, where it stays while a range is built.
-    previous: Option<Vec<u8>>,
-    state: StateStep,
-    rows: Vec<(Key, Value)>,
-    pending: VecDeque<((Key, Value), Option<Value>)>,
-    current: Option<Current>,
-    build: Option<Build>,
-    describe: Option<Describe>,
-    searched: BTreeMap<Ulid, bool>,
-    changed: usize,
+impl Operation for StateWalk {
+    type Output = StateEnd;
+    type Error = FeedError;
+
+    fn first(&mut self) -> StateNext {
+        if self.rows.is_empty() {
+            return self.accounts(Vec::new());
+        }
+        let keys = self.rows.iter().map(|(key, _)| key.to_vec());
+        let read = batch_read(RANGE_ACCOUNT_KEYSPACE, keys.collect::<Vec<_>>());
+        self.call(StateStep::Accounts, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> StateNext {
+        match self.state {
+            StateStep::Accounts => self.accounts(result.values()?),
+            StateStep::Record => {
+                let search = search_on(result.value()?)?;
+                let current = self.current.as_mut().ok_or(FeedError::NotFinished)?;
+                self.searched.insert(current.set_id, search);
+                if !search {
+                    current.account = None;
+                }
+                self.decide()
+            }
+            StateStep::PruneGone => match index_event(result)? {
+                IndexEvent::Pruned => {
+                    let key = self.current()?.key.clone();
+                    let delete = (SEARCH_INDEX_KEYSPACE, key.into());
+                    self.call(StateStep::DeleteGone, IoCall::Delete(vec![delete]))
+                }
+                other => Err(wrong_index(other)),
+            },
+            StateStep::DeleteGone => {
+                result.done()?;
+                self.changed += 1;
+                self.next_range()
+            }
+            StateStep::Outdated => match index_event(result)? {
+                IndexEvent::Outdated(outdated) => self.outdated(outdated),
+                other => Err(wrong_index(other)),
+            },
+            StateStep::BuildPage => {
+                let (rows, truncated) = result.page()?;
+                self.build_read(rows, truncated)
+            }
+            StateStep::BuildDescribe => {
+                let describe = self.describe.as_mut().ok_or(FeedError::NotFinished)?;
+                match describe.step(result)? {
+                    Ok(call) => Ok(Next::Call(call)),
+                    Err(changes) => {
+                        self.describe = None;
+                        self.build_apply(changes)
+                    }
+                }
+            }
+            StateStep::BuildApply => match index_event(result)? {
+                IndexEvent::Applied => {
+                    // The cursor moves only after the commit, so a crash repeats pages, never
+                    // skips.
+                    let build = self.build.as_ref().ok_or(FeedError::NotFinished)?;
+                    let state = match build.done {
+                        true => IndexState::Ready {
+                            generation: build.generation,
+                        },
+                        false => IndexState::Building {
+                            generation: build.generation,
+                            cursor: build.cursor.clone(),
+                        },
+                    };
+                    self.write_state(StateStep::BuildState, state)
+                }
+                other => Err(wrong_index(other)),
+            },
+            StateStep::BuildState => {
+                result.done()?;
+                if self.build.as_ref().ok_or(FeedError::NotFinished)?.done {
+                    return self.prune_keep(StateStep::BuildPrune);
+                }
+                // The walk stays at this range until its index is ready.
+                Ok(Next::Done(StateEnd {
+                    changed: self.changed + 1,
+                    cursor: self.previous.take(),
+                }))
+            }
+            StateStep::BuildPrune => match index_event(result)? {
+                IndexEvent::Pruned => {
+                    self.build = None;
+                    self.changed += 1;
+                    self.next_range()
+                }
+                other => Err(wrong_index(other)),
+            },
+            StateStep::Exists => match index_event(result)? {
+                // Generations a crash or a failed prune left after a rebuild go now.
+                IndexEvent::Exists(true) => self.prune_keep(StateStep::PruneOld),
+                // A lost index, or one of an older schema, is built again beside it; searches
+                // report the range incomplete until the new generation is ready.
+                IndexEvent::Exists(false) => {
+                    let build = self.build.take().ok_or(FeedError::NotFinished)?;
+                    let state = IndexState::Building {
+                        generation: build.generation + 1,
+                        cursor: None,
+                    };
+                    self.write_state(StateStep::MarkBuilding, state)
+                }
+                other => Err(wrong_index(other)),
+            },
+            StateStep::MarkBuilding => {
+                result.done()?;
+                self.changed += 1;
+                self.next_range()
+            }
+            StateStep::PruneOld => match index_event(result)? {
+                IndexEvent::Pruned => {
+                    self.build = None;
+                    self.next_range()
+                }
+                other => Err(wrong_index(other)),
+            },
+        }
+    }
 }
 
 impl StateWalk {
@@ -1058,130 +1240,6 @@ impl StateWalk {
     }
 }
 
-impl Operation for StateWalk {
-    type Output = StateEnd;
-    type Error = FeedError;
-
-    fn first(&mut self) -> StateNext {
-        if self.rows.is_empty() {
-            return self.accounts(Vec::new());
-        }
-        let keys = self.rows.iter().map(|(key, _)| key.to_vec());
-        let read = batch_read(RANGE_ACCOUNT_KEYSPACE, keys.collect::<Vec<_>>());
-        self.call(StateStep::Accounts, read)
-    }
-
-    fn next(&mut self, result: IoResult) -> StateNext {
-        match self.state {
-            StateStep::Accounts => self.accounts(result.values()?),
-            StateStep::Record => {
-                let search = search_on(result.value()?)?;
-                let current = self.current.as_mut().ok_or(FeedError::NotFinished)?;
-                self.searched.insert(current.set_id, search);
-                if !search {
-                    current.account = None;
-                }
-                self.decide()
-            }
-            StateStep::PruneGone => match index_event(result)? {
-                IndexEvent::Pruned => {
-                    let key = self.current()?.key.clone();
-                    let delete = (SEARCH_INDEX_KEYSPACE, key.into());
-                    self.call(StateStep::DeleteGone, IoCall::Delete(vec![delete]))
-                }
-                other => Err(wrong_index(other)),
-            },
-            StateStep::DeleteGone => {
-                result.done()?;
-                self.changed += 1;
-                self.next_range()
-            }
-            StateStep::Outdated => match index_event(result)? {
-                IndexEvent::Outdated(outdated) => self.outdated(outdated),
-                other => Err(wrong_index(other)),
-            },
-            StateStep::BuildPage => {
-                let (rows, truncated) = result.page()?;
-                self.build_read(rows, truncated)
-            }
-            StateStep::BuildDescribe => {
-                let describe = self.describe.as_mut().ok_or(FeedError::NotFinished)?;
-                match describe.step(result)? {
-                    Ok(call) => Ok(Next::Call(call)),
-                    Err(changes) => {
-                        self.describe = None;
-                        self.build_apply(changes)
-                    }
-                }
-            }
-            StateStep::BuildApply => match index_event(result)? {
-                IndexEvent::Applied => {
-                    // The cursor moves only after the commit, so a crash repeats pages, never
-                    // skips.
-                    let build = self.build.as_ref().ok_or(FeedError::NotFinished)?;
-                    let state = match build.done {
-                        true => IndexState::Ready {
-                            generation: build.generation,
-                        },
-                        false => IndexState::Building {
-                            generation: build.generation,
-                            cursor: build.cursor.clone(),
-                        },
-                    };
-                    self.write_state(StateStep::BuildState, state)
-                }
-                other => Err(wrong_index(other)),
-            },
-            StateStep::BuildState => {
-                result.done()?;
-                if self.build.as_ref().ok_or(FeedError::NotFinished)?.done {
-                    return self.prune_keep(StateStep::BuildPrune);
-                }
-                // The walk stays at this range until its index is ready.
-                Ok(Next::Done(StateEnd {
-                    changed: self.changed + 1,
-                    cursor: self.previous.take(),
-                }))
-            }
-            StateStep::BuildPrune => match index_event(result)? {
-                IndexEvent::Pruned => {
-                    self.build = None;
-                    self.changed += 1;
-                    self.next_range()
-                }
-                other => Err(wrong_index(other)),
-            },
-            StateStep::Exists => match index_event(result)? {
-                // Generations a crash or a failed prune left after a rebuild go now.
-                IndexEvent::Exists(true) => self.prune_keep(StateStep::PruneOld),
-                // A lost index, or one of an older schema, is built again beside it; searches
-                // report the range incomplete until the new generation is ready.
-                IndexEvent::Exists(false) => {
-                    let build = self.build.take().ok_or(FeedError::NotFinished)?;
-                    let state = IndexState::Building {
-                        generation: build.generation + 1,
-                        cursor: None,
-                    };
-                    self.write_state(StateStep::MarkBuilding, state)
-                }
-                other => Err(wrong_index(other)),
-            },
-            StateStep::MarkBuilding => {
-                result.done()?;
-                self.changed += 1;
-                self.next_range()
-            }
-            StateStep::PruneOld => match index_event(result)? {
-                IndexEvent::Pruned => {
-                    self.build = None;
-                    self.next_range()
-                }
-                other => Err(wrong_index(other)),
-            },
-        }
-    }
-}
-
 /// The walks of one pass, in order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Walk {
@@ -1200,253 +1258,195 @@ impl Walk {
     }
 }
 
-/// What the pending child of a pass does for its walk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PassStep {
-    ReadPage(Walk),
-    RunWalk(Walk),
-}
-
-type PassNext = Result<Next<FeedPass>, FeedError>;
-
-/// One bounded pass over each walk, one after another: a child reads the walk's page, another
-/// runs the walk over it. A failed child is logged and the next walk runs. Outputs whether the
-/// pass changed an index or a row, and the new cursors.
+/// A located range: set, bounds and id, read from the range index.
 #[derive(Debug, PartialEq)]
-pub struct FeedPassOperation {
-    limits: FeedLimits,
-    cursors: FeedCursors,
-    step: PassStep,
-    changed: usize,
-}
-
-impl FeedPassOperation {
-    pub fn new(limits: FeedLimits, cursors: FeedCursors) -> Self {
-        Self {
-            limits,
-            cursors,
-            step: PassStep::ReadPage(Walk::Feed),
-            changed: 0,
-        }
-    }
-
-    fn read_page(&mut self, walk: Walk) -> Next<FeedPass> {
-        self.step = PassStep::ReadPage(walk);
-        let (key_space, after, limit) = match walk {
-            Walk::Feed => (
-                SEARCH_FEED_KEYSPACE,
-                self.cursors.feed.clone(),
-                self.limits.feed_rows,
-            ),
-            Walk::Open => (
-                RANGE_ACCOUNT_KEYSPACE,
-                self.cursors.accounts.clone(),
-                self.limits.account_rows,
-            ),
-            Walk::States => (
-                SEARCH_INDEX_KEYSPACE,
-                self.cursors.states.clone(),
-                self.limits.state_rows,
-            ),
-        };
-        Next::Call(IoCall::child(ReadPageOperation {
-            key_space,
-            after,
-            limit,
-        }))
-    }
-
-    /// Moves the walk's cursor and runs the walk over its page. A state walk holds its cursor
-    /// back until it ends, so a failed one starts over at the next pass.
-    fn run_walk(&mut self, walk: Walk, (rows, next): RowPage) -> Next<FeedPass> {
-        self.step = PassStep::RunWalk(walk);
-        let next = next.map(|key| key.to_vec());
-        Next::Call(match walk {
-            Walk::Feed => {
-                self.cursors.feed = next;
-                IoCall::child(FeedWalk::new(rows))
-            }
-            Walk::Open => {
-                self.cursors.accounts = next;
-                IoCall::child(OpenWalk::new(rows))
-            }
-            Walk::States => {
-                let previous = self.cursors.states.take();
-                IoCall::child(StateWalk::new(self.limits, rows, next, previous))
-            }
-        })
-    }
-
-    /// Starts the walk after `walk`, or ends the pass after the last one.
-    fn after(&mut self, walk: Walk) -> Next<FeedPass> {
-        match walk {
-            Walk::Feed => self.read_page(Walk::Open),
-            Walk::Open => self.read_page(Walk::States),
-            Walk::States => Next::Done(FeedPass {
-                busy: self.changed > 0,
-                cursors: std::mem::take(&mut self.cursors),
-            }),
-        }
-    }
-
-    fn failed(&mut self, walk: Walk, error: FeedError) -> Next<FeedPass> {
-        let name = walk.name();
-        warn!(walk = name, %error, "Range search index pass failed");
-        self.after(walk)
-    }
-}
-
-impl Operation for FeedPassOperation {
-    type Output = FeedPass;
-    type Error = FeedError;
-
-    fn first(&mut self) -> PassNext {
-        Ok(self.read_page(Walk::Feed))
-    }
-
-    fn next(&mut self, result: IoResult) -> PassNext {
-        Ok(match self.step {
-            PassStep::ReadPage(walk) => match result.child::<RowPage, FeedError>()? {
-                Ok(rows) => self.run_walk(walk, rows),
-                Err(error) => self.failed(walk, error),
-            },
-            PassStep::RunWalk(Walk::States) => match result.child::<StateEnd, FeedError>()? {
-                Ok(end) => {
-                    self.changed += end.changed;
-                    self.cursors.states = end.cursor;
-                    self.after(Walk::States)
-                }
-                Err(error) => self.failed(Walk::States, error),
-            },
-            PassStep::RunWalk(walk) => match result.child::<usize, FeedError>()? {
-                Ok(count) => {
-                    self.changed += count;
-                    self.after(walk)
-                }
-                Err(error) => self.failed(walk, error),
-            },
-        })
-    }
-}
-
-/// What the pending call of a progress read answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProgressStep {
-    Held,
-    States,
-    Count,
-}
-
-/// The search index progress of every range of a bucket this node holds, while its set keeps a
-/// search index; a range whose index is not opened yet has none indexed.
-#[derive(Debug, PartialEq)]
-pub struct RangeProgressOperation {
-    bucket: String,
-    step: ProgressStep,
+struct Located {
     set_id: Ulid,
-    pending: VecDeque<(HeldRange, Option<IndexState>)>,
-    current: Option<(HeldRange, Option<IndexState>)>,
-    held: Vec<HeldRange>,
-    progress: BTreeMap<Ulid, IndexProgress>,
+    lower: String,
+    upper: Option<String>,
+    range_id: Ulid,
 }
 
-impl RangeProgressOperation {
-    pub fn new(bucket: &str) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            step: ProgressStep::Held,
-            set_id: Ulid::nil(),
-            pending: VecDeque::new(),
-            current: None,
-            held: Vec::new(),
-            progress: BTreeMap::new(),
+impl Located {
+    fn contains(&self, set_id: Ulid, key: &str) -> bool {
+        self.set_id == set_id
+            && self.lower.as_str() <= key
+            && self.upper.as_deref().is_none_or(|upper| key < upper)
+    }
+}
+
+/// Fills the search terms of searchable versions from their own version rows, one batch read;
+/// a version row this node lacks leaves its terms empty.
+#[derive(Debug, PartialEq)]
+struct Describe {
+    changes: Vec<KeyChange>,
+    /// Positions in `changes` of the puts that want terms.
+    wanted: Vec<usize>,
+    reading_versions: bool,
+}
+
+impl Describe {
+    /// Starts describing `changes`; `Err` hands them back at once when none wants terms.
+    fn start(set_id: Ulid, changes: Vec<KeyChange>) -> Result<(Self, IoCall), Vec<KeyChange>> {
+        let wanted: Vec<usize> = (changes.iter().enumerate())
+            .filter(|(_, change)| matches!(change, KeyChange::Put(put) if put.terms.is_some()))
+            .map(|(position, _)| position)
+            .collect();
+        if wanted.is_empty() {
+            return Err(changes);
         }
-    }
-
-    fn add(
-        &mut self,
-        range: &HeldRange,
-        state: Option<&IndexState>,
-        indexed: u64,
-    ) -> Result<(), FeedError> {
-        let counters = sum_held([range]).map_err(|error| FeedError::Storage(error.to_string()))?;
-        let entry = IndexProgress {
-            ready: matches!(state, Some(IndexState::Ready { .. })),
-            indexed,
-            keys: u64::try_from(counters.objects).unwrap_or_default(),
+        let describe = Self {
+            changes,
+            wanted,
+            reading_versions: false,
         };
-        self.progress.insert(range.range_id, entry);
-        Ok(())
+        Ok((describe, record_read(set_id)))
     }
 
-    /// Counts the next range with an index; one without has none indexed.
-    fn next_range(&mut self) -> Result<Next<BTreeMap<Ulid, IndexProgress>>, FeedError> {
-        while let Some((range, state)) = self.pending.pop_front() {
-            let Some(generation) = state.as_ref().map(IndexState::generation) else {
-                self.add(&range, None, 0)?;
+    /// The next call, or the described changes once done.
+    fn step(&mut self, result: IoResult) -> Result<Result<IoCall, Vec<KeyChange>>, FeedError> {
+        if !self.reading_versions {
+            let view = (result
+                .value()?
+                .map(|value| DistributionView::from_bytes(&value))
+                .transpose())
+            .map_err(|error| FeedError::Storage(error.to_string()))?;
+            let Some(view) = view else {
+                return Ok(Err(std::mem::take(&mut self.changes)));
+            };
+            let bucket = &view.snapshot().config.bucket;
+            let mut keys = Vec::with_capacity(self.wanted.len());
+            for position in &self.wanted {
+                if let Some(KeyChange::Put(put)) = self.changes.get(*position) {
+                    keys.push(VersionKey::new(bucket, &put.key, put.version_id).to_bytes()?);
+                }
+            }
+            self.reading_versions = true;
+            return Ok(Ok(batch_read(BLOB_VERSIONS_KEYSPACE, keys)));
+        }
+        for (position, version) in self.wanted.iter().zip(result.values()?) {
+            let (Some(KeyChange::Put(put)), Some(version)) =
+                (self.changes.get_mut(*position), version)
+            else {
                 continue;
             };
-            let count = index(IndexEffect::Count {
-                set_id: self.set_id,
-                range_id: range.range_id,
-                generation,
-            });
-            self.current = Some((range, state));
-            self.step = ProgressStep::Count;
-            return Ok(Next::Call(count));
+            let (text, exact) = search_terms(&BlobVersion::from_bytes(&version)?.metadata);
+            put.terms = Some(MetaTerms { text, exact });
         }
-        Ok(Next::Done(std::mem::take(&mut self.progress)))
+        Ok(Err(std::mem::take(&mut self.changes)))
     }
 }
 
-impl Operation for RangeProgressOperation {
-    type Output = BTreeMap<Ulid, IndexProgress>;
-    type Error = FeedError;
+/// The index state row of a range, keyed like its account row.
+pub fn state_key(set_id: Ulid, range_id: Ulid) -> Vec<u8> {
+    account_key(set_id, range_id)
+}
 
-    fn first(&mut self) -> Result<Next<BTreeMap<Ulid, IndexProgress>>, FeedError> {
-        let held = HeldRangesOperation::new(&self.bucket);
-        Ok(Next::Call(IoCall::child(held)))
+pub(super) fn split_key(key: &[u8]) -> Result<(Ulid, Ulid), ConversionError> {
+    let invalid = || ConversionError::InvalidLength("range state key".to_string());
+    let set_id = key.get(..16).ok_or_else(invalid)?.try_into()?;
+    let range_id = key.get(16..32).ok_or_else(invalid)?.try_into()?;
+    Ok((Ulid::from_bytes(set_id), Ulid::from_bytes(range_id)))
+}
+
+fn change_of(key: String, head: Option<HeadEntry>) -> KeyChange {
+    match head {
+        Some(head) if !head.version.marker => KeyChange::Put(IndexedKey {
+            key,
+            size: head.version.size,
+            version_id: head.version_id,
+            terms: head.version.searchable.then(MetaTerms::default),
+        }),
+        _ => KeyChange::Remove(key),
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<BTreeMap<Ulid, IndexProgress>>, FeedError> {
-        match self.step {
-            ProgressStep::Held => {
-                let held = result.child::<Option<HeldRanges>, UsageError>()?;
-                let held = held.map_err(|error| FeedError::Storage(error.to_string()))?;
-                let Some((binding, snapshot, held)) = held else {
-                    return Ok(Next::Done(BTreeMap::new()));
-                };
-                if !snapshot.config.settings.search_index {
-                    return Ok(Next::Done(BTreeMap::new()));
-                }
-                self.set_id = binding.set_id;
-                let keys = held
-                    .iter()
-                    .map(|range| state_key(binding.set_id, range.range_id));
-                let read = batch_read(SEARCH_INDEX_KEYSPACE, keys.collect::<Vec<_>>());
-                self.held = held;
-                self.step = ProgressStep::States;
-                Ok(Next::Call(read))
-            }
-            ProgressStep::States => {
-                let held = std::mem::take(&mut self.held);
-                for (range, state) in held.into_iter().zip(result.values()?) {
-                    let state = state
-                        .map(|value| IndexState::from_bytes(&value))
-                        .transpose()?;
-                    self.pending.push_back((range, state));
-                }
-                self.next_range()
-            }
-            ProgressStep::Count => {
-                let (range, state) = self.current.take().ok_or(FeedError::NotFinished)?;
-                let IndexEvent::Counted(count) = index_event(result)? else {
-                    return Err(FeedError::NotFinished);
-                };
-                self.add(&range, state.as_ref(), count)?;
-                self.next_range()
-            }
-        }
+fn index(effect: IndexEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Index(Box::new(effect))))
+}
+
+fn page(key_space: &'static str, after: Option<Vec<u8>>, limit: usize) -> IoCall {
+    IoCall::Page {
+        space: key_space,
+        prefix: Key::from(Vec::new()),
+        after: after.map(Key::from),
+        limit,
+    }
+}
+
+fn batch_read(key_space: &'static str, keys: impl IntoIterator<Item = Vec<u8>>) -> IoCall {
+    let reads = (keys.into_iter())
+        .map(|key| (key_space, Key::from(key)))
+        .collect();
+    IoCall::Read(reads)
+}
+
+fn put_row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> IoCall {
+    IoCall::Write(vec![(key_space, key.into(), value.into())])
+}
+
+fn record_read(set_id: Ulid) -> IoCall {
+    read_row(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec())
+}
+
+/// The answer of an index effect; an index failure fails the walk.
+fn index_event(result: IoResult) -> Result<IndexEvent, FeedError> {
+    match result.event()? {
+        Event::Index(IndexEvent::Error(error)) => Err(error.into()),
+        Event::Index(event) => Ok(event),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn wrong_index(event: IndexEvent) -> FeedError {
+    unexpected(Event::Index(event))
+}
+
+fn unexpected(event: Event) -> FeedError {
+    FeedError::Storage(format!("unexpected storage event: {}", event.label()))
+}
+
+/// Whether a set keeps a search index, from this node's record of it.
+fn search_on(value: Option<Value>) -> Result<bool, FeedError> {
+    let view = (value
+        .map(|value| DistributionView::from_bytes(&value))
+        .transpose())
+    .map_err(|error| FeedError::Storage(error.to_string()))?;
+    Ok(view.is_some_and(|view| view.snapshot().config.settings.search_index))
+}
+
+/// The installed range of the set that contains `key`, from the row `locate_call` read.
+fn located(
+    set_id: Ulid,
+    key: &str,
+    values: &[(Key, Value)],
+) -> Result<Option<Located>, ConversionError> {
+    let Some((slot_key, value)) = values.first() else {
+        return Ok(None);
+    };
+    let slot = RangeSlot::from_bytes(value)?;
+    if slot.lower.as_str() > key {
+        return Ok(None);
+    }
+    let upper = match slot_key.get(16..).unwrap_or_default() {
+        bytes if bytes == OPEN_END => None,
+        bytes => Some(String::from_utf8(bytes.to_vec()).map_err(ConversionError::from)?),
+    };
+    Ok(Some(Located {
+        set_id,
+        lower: slot.lower,
+        upper,
+        range_id: slot.range_id,
+    }))
+}
+
+/// The range index row after `slot_seek(set_id, key)`, as the inventory update finds it.
+fn locate_call(set_id: Ulid, key: &str) -> IoCall {
+    IoCall::Page {
+        space: RANGE_INDEX_KEYSPACE,
+        prefix: set_id.to_bytes().to_vec().into(),
+        after: Some(slot_seek(set_id, key).into()),
+        limit: 1,
     }
 }
 

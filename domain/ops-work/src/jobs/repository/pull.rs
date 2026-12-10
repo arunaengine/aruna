@@ -37,132 +37,6 @@ const ACTIVE_RETRY_MS: u64 = 60_000;
 
 type Turn<T> = Result<Next<T>, LinkError>;
 
-#[derive(Debug, PartialEq)]
-enum DueStep {
-    Job(JobId),
-    Change,
-    Check,
-    Pull,
-}
-
-/// Checks one due pull link and starts an automatic update; answers when to look again if no
-/// link change moved its queued check.
-#[derive(Debug, PartialEq)]
-pub(crate) struct CheckDueOperation {
-    scope: NodeScope,
-    link: RepositoryLink,
-    now_ms: u64,
-    step: DueStep,
-}
-
-impl CheckDueOperation {
-    pub(crate) fn new(scope: NodeScope, link: RepositoryLink) -> Self {
-        Self {
-            scope,
-            link,
-            now_ms: 0,
-            step: DueStep::Check,
-        }
-    }
-
-    fn retry(&self) -> Turn<Option<u64>> {
-        Ok(Next::Done(Some(
-            self.now_ms.saturating_add(ACTIVE_RETRY_MS),
-        )))
-    }
-}
-
-/// How a pull job that ended without recording its outcome counts on the link.
-fn stale_outcome(record: Option<JobRecord>) -> PushOutcome {
-    match record {
-        Some(record) if record.state == JobState::Failed => {
-            let message = record
-                .last_error
-                .map_or("pull job failed".to_string(), |error| error.message);
-            PushOutcome::Failed(LinkFailure::Other(message))
-        }
-        Some(_) => PushOutcome::Cancelled,
-        None => PushOutcome::Failed(LinkFailure::Other("pull job missing".into())),
-    }
-}
-
-impl Operation for CheckDueOperation {
-    type Output = Option<u64>;
-    type Error = LinkError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn<Option<u64>> {
-        if let Some(job_id) = self.link.active_job {
-            self.step = DueStep::Job(job_id);
-            return Ok(Next::Call(IoCall::child(ReadJobOperation::new(job_id))));
-        }
-        Ok(Next::Call(IoCall::child(CheckNowOperation::new(
-            self.scope.clone(),
-            self.link.clone(),
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Option<u64>> {
-        match self.step {
-            // A pull job that ended without recording its outcome, for example cancelled while
-            // queued.
-            DueStep::Job(job_id) => {
-                let record = result
-                    .child::<Option<JobRecord>, aruna_core::calls::IoError>()?
-                    .map_err(|error| LinkError::Unexpected(error.to_string()))?;
-                if record
-                    .as_ref()
-                    .is_some_and(|record| !record.state.is_terminal())
-                {
-                    return self.retry();
-                }
-                let change = LinkChange::Finish {
-                    job_id,
-                    outcome: Box::new(stale_outcome(record)),
-                    requeue: false,
-                };
-                self.step = DueStep::Change;
-                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
-                    self.scope.clone(),
-                    self.link.clone(),
-                    change,
-                ))))
-            }
-            DueStep::Change => {
-                result.child::<Option<RepositoryLink>, LinkError>()??;
-                Ok(Next::Done(None))
-            }
-            DueStep::Check => {
-                let Some(stored) = result.child::<Option<RepositoryLink>, LinkError>()?? else {
-                    return Ok(Next::Done(None));
-                };
-                if !stored.auto_pulls() {
-                    return Ok(Next::Done(None));
-                }
-                self.step = DueStep::Pull;
-                Ok(Next::Call(IoCall::child(StartPullOperation::new(
-                    self.scope.clone(),
-                    stored,
-                ))))
-            }
-            DueStep::Pull => match result.child::<JobId, LinkError>()? {
-                Ok(_) => Ok(Next::Done(None)),
-                Err(LinkError::JobLimit(_)) => self.retry(),
-                Err(error) => Err(error),
-            },
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum NowStep {
-    Remote,
-    Change,
-}
-
 /// Asks the repository for the lineage's latest version and stores the answer on the link. A
 /// refusal, such as a withdrawn record, fails the link. Answers the stored link.
 #[derive(Debug, PartialEq)]
@@ -172,14 +46,10 @@ pub struct CheckNowOperation {
     step: NowStep,
 }
 
-impl CheckNowOperation {
-    pub fn new(scope: NodeScope, link: RepositoryLink) -> Self {
-        Self {
-            scope,
-            link,
-            step: NowStep::Remote,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum NowStep {
+    Remote,
+    Change,
 }
 
 impl Operation for CheckNowOperation {
@@ -219,13 +89,14 @@ impl Operation for CheckNowOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PullStep {
-    Holder,
-    Lineage,
-    Document,
-    Submit,
-    Begin(JobId),
+impl CheckNowOperation {
+    pub fn new(scope: NodeScope, link: RepositoryLink) -> Self {
+        Self {
+            scope,
+            link,
+            step: NowStep::Remote,
+        }
+    }
 }
 
 /// Submits an import of the lineage's latest version into the linked dataset, as the creator.
@@ -237,28 +108,13 @@ pub struct StartPullOperation {
     step: PullStep,
 }
 
-impl StartPullOperation {
-    pub fn new(scope: NodeScope, link: RepositoryLink) -> Self {
-        Self {
-            scope,
-            link,
-            record_id: String::new(),
-            step: PullStep::Holder,
-        }
-    }
-
-    fn pull(&self) -> Result<&LinkPull, LinkError> {
-        self.link
-            .pull()
-            .ok_or_else(|| LinkError::Unexpected("the link does not pull".into()))
-    }
-
-    fn read_document(&mut self) -> Turn<JobId> {
-        self.step = PullStep::Document;
-        Ok(Next::Call(
-            read_document_registry(self.link.document_id, None).into(),
-        ))
-    }
+#[derive(Debug, PartialEq)]
+enum PullStep {
+    Holder,
+    Lineage,
+    Document,
+    Submit,
+    Begin(JobId),
 }
 
 impl Operation for StartPullOperation {
@@ -352,6 +208,136 @@ impl Operation for StartPullOperation {
     }
 }
 
+impl StartPullOperation {
+    pub fn new(scope: NodeScope, link: RepositoryLink) -> Self {
+        Self {
+            scope,
+            link,
+            record_id: String::new(),
+            step: PullStep::Holder,
+        }
+    }
+
+    fn pull(&self) -> Result<&LinkPull, LinkError> {
+        self.link
+            .pull()
+            .ok_or_else(|| LinkError::Unexpected("the link does not pull".into()))
+    }
+
+    fn read_document(&mut self) -> Turn<JobId> {
+        self.step = PullStep::Document;
+        Ok(Next::Call(
+            read_document_registry(self.link.document_id, None).into(),
+        ))
+    }
+}
+
+/// Checks one due pull link and starts an automatic update; answers when to look again if no
+/// link change moved its queued check.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CheckDueOperation {
+    scope: NodeScope,
+    link: RepositoryLink,
+    now_ms: u64,
+    step: DueStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum DueStep {
+    Job(JobId),
+    Change,
+    Check,
+    Pull,
+}
+
+impl Operation for CheckDueOperation {
+    type Output = Option<u64>;
+    type Error = LinkError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<Option<u64>> {
+        if let Some(job_id) = self.link.active_job {
+            self.step = DueStep::Job(job_id);
+            return Ok(Next::Call(IoCall::child(ReadJobOperation::new(job_id))));
+        }
+        Ok(Next::Call(IoCall::child(CheckNowOperation::new(
+            self.scope.clone(),
+            self.link.clone(),
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Option<u64>> {
+        match self.step {
+            // A pull job that ended without recording its outcome, for example cancelled while
+            // queued.
+            DueStep::Job(job_id) => {
+                let record = result
+                    .child::<Option<JobRecord>, aruna_core::calls::IoError>()?
+                    .map_err(|error| LinkError::Unexpected(error.to_string()))?;
+                if record
+                    .as_ref()
+                    .is_some_and(|record| !record.state.is_terminal())
+                {
+                    return self.retry();
+                }
+                let change = LinkChange::Finish {
+                    job_id,
+                    outcome: Box::new(stale_outcome(record)),
+                    requeue: false,
+                };
+                self.step = DueStep::Change;
+                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+                    self.scope.clone(),
+                    self.link.clone(),
+                    change,
+                ))))
+            }
+            DueStep::Change => {
+                result.child::<Option<RepositoryLink>, LinkError>()??;
+                Ok(Next::Done(None))
+            }
+            DueStep::Check => {
+                let Some(stored) = result.child::<Option<RepositoryLink>, LinkError>()?? else {
+                    return Ok(Next::Done(None));
+                };
+                if !stored.auto_pulls() {
+                    return Ok(Next::Done(None));
+                }
+                self.step = DueStep::Pull;
+                Ok(Next::Call(IoCall::child(StartPullOperation::new(
+                    self.scope.clone(),
+                    stored,
+                ))))
+            }
+            DueStep::Pull => match result.child::<JobId, LinkError>()? {
+                Ok(_) => Ok(Next::Done(None)),
+                Err(LinkError::JobLimit(_)) => self.retry(),
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
+
+impl CheckDueOperation {
+    pub(crate) fn new(scope: NodeScope, link: RepositoryLink) -> Self {
+        Self {
+            scope,
+            link,
+            now_ms: 0,
+            step: DueStep::Check,
+        }
+    }
+
+    fn retry(&self) -> Turn<Option<u64>> {
+        Ok(Next::Done(Some(
+            self.now_ms.saturating_add(ACTIVE_RETRY_MS),
+        )))
+    }
+}
+
 /// What an import that keeps or updates a pull link carries to its cleanup.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PullProgress {
@@ -371,16 +357,6 @@ pub(crate) struct PullRunningOperation {
     job_id: JobId,
     document_id: Ulid,
     link_id: Ulid,
-}
-
-impl PullRunningOperation {
-    pub(crate) fn new(job_id: JobId, document_id: Ulid, link_id: Ulid) -> Self {
-        Self {
-            job_id,
-            document_id,
-            link_id,
-        }
-    }
 }
 
 impl Operation for PullRunningOperation {
@@ -409,11 +385,14 @@ impl Operation for PullRunningOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum SettleStep {
-    Create,
-    Read,
-    Update,
+impl PullRunningOperation {
+    pub(crate) fn new(job_id: JobId, document_id: Ulid, link_id: Ulid) -> Self {
+        Self {
+            job_id,
+            document_id,
+            link_id,
+        }
+    }
 }
 
 /// Records the end of an import on its pull link: a new link after an import that keeps one,
@@ -428,6 +407,85 @@ pub(crate) struct SettleImportOperation {
     failure: Option<String>,
     now_ms: u64,
     step: SettleStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum SettleStep {
+    Create,
+    Read,
+    Update,
+}
+
+impl Operation for SettleImportOperation {
+    type Output = ();
+    type Error = LinkError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<()> {
+        let ImportRoCrateSource::Repository {
+            pull: Some(pull), ..
+        } = &self.spec.source
+        else {
+            return Ok(Next::Done(()));
+        };
+        match pull.clone() {
+            RepositoryPull::Keep {
+                auto_update,
+                owner_node_url,
+            } => {
+                let Some(link) = self.kept_link(auto_update, &owner_node_url) else {
+                    return Ok(Next::Done(()));
+                };
+                let change = LinkChange::Create {
+                    link: Box::new(link.clone()),
+                    secret: None,
+                };
+                self.step = SettleStep::Create;
+                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+                    self.scope.clone(),
+                    link,
+                    change,
+                ))))
+            }
+            RepositoryPull::Update { link_id } => {
+                self.step = SettleStep::Read;
+                Ok(Next::Call(IoCall::child(ReadLinkOperation::new(
+                    self.spec.document_id,
+                    link_id,
+                ))))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        match self.step {
+            SettleStep::Create => match result.child::<Option<RepositoryLink>, LinkError>()? {
+                Ok(_) | Err(LinkError::Exists) => Ok(Next::Done(())),
+                Err(error) => Err(error),
+            },
+            SettleStep::Read => {
+                let link = result
+                    .child::<Option<RepositoryLink>, LinkError>()??
+                    .filter(|link| link.active_job == Some(self.job_id));
+                let Some(link) = link else {
+                    return Ok(Next::Done(()));
+                };
+                self.step = SettleStep::Update;
+                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+                    self.scope.clone(),
+                    link,
+                    self.update_change(),
+                ))))
+            }
+            SettleStep::Update => match result.child::<Option<RepositoryLink>, LinkError>()? {
+                Ok(_) | Err(LinkError::NotFound) => Ok(Next::Done(())),
+                Err(error) => Err(error),
+            },
+        }
+    }
 }
 
 impl SettleImportOperation {
@@ -528,75 +586,17 @@ impl SettleImportOperation {
     }
 }
 
-impl Operation for SettleImportOperation {
-    type Output = ();
-    type Error = LinkError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn<()> {
-        let ImportRoCrateSource::Repository {
-            pull: Some(pull), ..
-        } = &self.spec.source
-        else {
-            return Ok(Next::Done(()));
-        };
-        match pull.clone() {
-            RepositoryPull::Keep {
-                auto_update,
-                owner_node_url,
-            } => {
-                let Some(link) = self.kept_link(auto_update, &owner_node_url) else {
-                    return Ok(Next::Done(()));
-                };
-                let change = LinkChange::Create {
-                    link: Box::new(link.clone()),
-                    secret: None,
-                };
-                self.step = SettleStep::Create;
-                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
-                    self.scope.clone(),
-                    link,
-                    change,
-                ))))
-            }
-            RepositoryPull::Update { link_id } => {
-                self.step = SettleStep::Read;
-                Ok(Next::Call(IoCall::child(ReadLinkOperation::new(
-                    self.spec.document_id,
-                    link_id,
-                ))))
-            }
+/// How a pull job that ended without recording its outcome counts on the link.
+fn stale_outcome(record: Option<JobRecord>) -> PushOutcome {
+    match record {
+        Some(record) if record.state == JobState::Failed => {
+            let message = record
+                .last_error
+                .map_or("pull job failed".to_string(), |error| error.message);
+            PushOutcome::Failed(LinkFailure::Other(message))
         }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        match self.step {
-            SettleStep::Create => match result.child::<Option<RepositoryLink>, LinkError>()? {
-                Ok(_) | Err(LinkError::Exists) => Ok(Next::Done(())),
-                Err(error) => Err(error),
-            },
-            SettleStep::Read => {
-                let link = result
-                    .child::<Option<RepositoryLink>, LinkError>()??
-                    .filter(|link| link.active_job == Some(self.job_id));
-                let Some(link) = link else {
-                    return Ok(Next::Done(()));
-                };
-                self.step = SettleStep::Update;
-                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
-                    self.scope.clone(),
-                    link,
-                    self.update_change(),
-                ))))
-            }
-            SettleStep::Update => match result.child::<Option<RepositoryLink>, LinkError>()? {
-                Ok(_) | Err(LinkError::NotFound) => Ok(Next::Done(())),
-                Err(error) => Err(error),
-            },
-        }
+        Some(_) => PushOutcome::Cancelled,
+        None => PushOutcome::Failed(LinkFailure::Other("pull job missing".into())),
     }
 }
 

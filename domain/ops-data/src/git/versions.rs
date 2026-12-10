@@ -87,374 +87,6 @@ pub struct Named {
     pub version: String,
 }
 
-/// Authorizes the caller and refreshes the repository the caller holds.
-pub(super) fn open(
-    node: &GitNode,
-    auth: &AuthContext,
-    id: Ulid,
-    permission: Permission,
-) -> OpenRepositoryOperation {
-    OpenRepositoryOperation {
-        node: node.clone(),
-        auth: auth.clone(),
-        id,
-        permission,
-        document: None,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct OpenRepositoryOperation {
-    node: GitNode,
-    auth: AuthContext,
-    id: Ulid,
-    permission: Permission,
-    document: Option<Document>,
-}
-
-impl Operation for OpenRepositoryOperation {
-    type Output = Opened;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<Opened>, GitError> {
-        let permission = self.permission.clone();
-        let read = repository(self.node.node(), &self.auth, self.id, permission);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Opened>, GitError> {
-        let Some(document) = self.document.take() else {
-            let (document, _) = result.child::<Repository, GitError>()??;
-            let run = refresh(&self.node, &document);
-            self.document = Some(document);
-            return Ok(Next::Call(IoCall::child(run)));
-        };
-        let projection = result.child::<Projection, GitError>()??;
-        Ok(Next::Done((document, projection)))
-    }
-}
-
-/// The current projection for a read; it may overlap other requests, since what follows uses
-/// the projection's refs or immutable commits.
-fn read(node: &GitNode, auth: &AuthContext, id: Ulid) -> ReadProjectionOperation {
-    ReadProjectionOperation {
-        node: node.clone(),
-        auth: auth.clone(),
-        id,
-        viewing: false,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct ReadProjectionOperation {
-    node: GitNode,
-    auth: AuthContext,
-    id: Ulid,
-    viewing: bool,
-}
-
-impl Operation for ReadProjectionOperation {
-    type Output = Projection;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<Projection>, GitError> {
-        let check = repository(self.node.node(), &self.auth, self.id, Permission::READ);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Projection>, GitError> {
-        if self.viewing {
-            let (projection, _) = result.child::<(Projection, bool), GitError>()??;
-            return Ok(Next::Done(projection));
-        }
-        self.viewing = true;
-        let (document, _) = result.child::<Repository, GitError>()??;
-        let view = read_view(&self.node, &document);
-        Ok(Next::Call(IoCall::child(view)))
-    }
-}
-
-pub(super) fn resolve(auth: &AuthContext, id: Ulid, revision: &str) -> StoreReadOperation<String> {
-    let effect = GitEffect::Resolve {
-        document_id: id,
-        revision: revision.to_string(),
-    };
-    store_read(effect, auth.user_id, |event| match event {
-        GitEvent::Resolved(Some(commit)) => Ok(commit),
-        GitEvent::Resolved(None) => Err(GitError::NotFound),
-        _ => Err(GitError::Unavailable),
-    })
-}
-
-/// The commit each revision names, in order, read with one Git call.
-fn peel(auth: &AuthContext, id: Ulid, revisions: Vec<String>) -> StoreReadOperation<Vec<String>> {
-    let effect = GitEffect::Peel {
-        document_id: id,
-        revisions,
-    };
-    store_read(effect, auth.user_id, |event| match event {
-        GitEvent::Peeled(commits) => commits
-            .into_iter()
-            .collect::<Option<_>>()
-            .ok_or(GitError::NotFound),
-        _ => Err(GitError::Unavailable),
-    })
-}
-
-type CommitMap = BTreeMap<String, CommitInfo>;
-
-/// The commits themselves by id, read with one Git call.
-fn commits(auth: &AuthContext, id: Ulid, revisions: Vec<String>) -> StoreReadOperation<CommitMap> {
-    let effect = GitEffect::Commits {
-        document_id: id,
-        revisions,
-    };
-    store_read(effect, auth.user_id, |event| match event {
-        GitEvent::Log(commits) => Ok(commits
-            .into_iter()
-            .map(|commit| (commit.commit.clone(), commit))
-            .collect()),
-        _ => Err(GitError::Unavailable),
-    })
-}
-
-pub(super) fn log(
-    auth: &AuthContext,
-    id: Ulid,
-    (revision, exclude): (&str, Option<&str>),
-    skip: usize,
-    limit: usize,
-) -> StoreReadOperation<Vec<CommitInfo>> {
-    let effect = GitEffect::Log {
-        document_id: id,
-        revision: revision.to_string(),
-        exclude: exclude.map(str::to_owned),
-        skip,
-        limit,
-    };
-    store_read(effect, auth.user_id, |event| match event {
-        GitEvent::Log(commits) => Ok(commits),
-        _ => Err(GitError::Unavailable),
-    })
-}
-
-pub(super) fn diff(
-    auth: &AuthContext,
-    id: Ulid,
-    from: Option<&str>,
-    to: &str,
-) -> StoreReadOperation<Vec<FileChange>> {
-    let effect = GitEffect::Diff {
-        document_id: id,
-        from: from.map(str::to_owned),
-        to: to.to_string(),
-    };
-    store_read(effect, auth.user_id, |event| match event {
-        GitEvent::Diff(changes) => Ok(changes),
-        _ => Err(GitError::Unavailable),
-    })
-}
-
-fn crate_of(bytes: &Bytes) -> Option<Value> {
-    let mut value: Value = serde_json::from_slice(bytes).ok()?;
-    value.get_mut("rocrate").map(Value::take)
-}
-
-/// The ISA-derived RO-Crate of a commit, or `None` when it has no valid ISA metadata.
-pub(super) fn rocrate(
-    auth: &AuthContext,
-    id: Ulid,
-    commit: &str,
-) -> StoreReadOperation<Option<Value>> {
-    let effect = GitEffect::Export {
-        document_id: id,
-        revision: commit.to_string(),
-    };
-    store_read(effect, auth.user_id, |event| match event {
-        GitEvent::Exported(bytes) => Ok(crate_of(&bytes)),
-        _ => Ok(None),
-    })
-}
-
-/// The full metadata graph of a commit: `aruna-metadata.json` of an ARC snapshot, otherwise
-/// its RO-Crate. Stored entities are named by their repository path, as in plain Git copies,
-/// so a version before and after a file was stored compares equal.
-pub(super) fn graph(auth: &AuthContext, id: Ulid, commit: &str) -> GraphOperation {
-    GraphOperation {
-        actor: auth.user_id,
-        id,
-        commit: commit.to_string(),
-        exporting: false,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct GraphOperation {
-    actor: aruna_core::user::id::UserId,
-    id: Ulid,
-    commit: String,
-    exporting: bool,
-}
-
-impl Operation for GraphOperation {
-    type Output = Option<Value>;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<Option<Value>>, GitError> {
-        let effect = GitEffect::ReadFile {
-            document_id: self.id,
-            revision: self.commit.clone(),
-            path: ARUNA_FILE.to_string(),
-        };
-        Ok(Next::Call(git_call(effect, self.actor)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<Value>>, GitError> {
-        let value = match (git_event(result), self.exporting) {
-            (Ok(GitEvent::Exported(bytes)), true) => crate_of(&bytes),
-            (Ok(GitEvent::File(Some(bytes))), false) => serde_json::from_slice(&bytes).ok(),
-            (Ok(GitEvent::File(None)), false) => {
-                self.exporting = true;
-                let effect = GitEffect::Export {
-                    document_id: self.id,
-                    revision: self.commit.clone(),
-                };
-                return Ok(Next::Call(git_call(effect, self.actor)));
-            }
-            _ => None,
-        };
-        Ok(Next::Done(value.map(copied)))
-    }
-}
-
-/// Names stored entities by their repository path, as a plain Git copy does.
-pub(super) fn copied(mut value: Value) -> Value {
-    let paths: BTreeMap<String, String> = value["@graph"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entity| is_file(entity) && entity.get("localPath").is_some())
-        .filter_map(|entity| Some((entity["@id"].as_str()?.to_owned(), entity_path(entity)?)))
-        .collect();
-    git_copy(&mut value, &paths);
-    value
-}
-
-pub(super) fn branch_ref(name: &str) -> Result<String, GitError> {
-    let full = format!("refs/heads/{name}");
-    valid_ref(&full, true)
-        .then_some(full)
-        .ok_or(GitError::Invalid)
-}
-
-pub(super) fn expect(current: Option<&String>, expected: Option<&str>) -> Result<(), GitError> {
-    match expected {
-        Some(expected) if current.map(String::as_str) != Some(expected) => Err(GitError::Stale),
-        _ => Ok(()),
-    }
-}
-
-/// The value of `key` in the message's final trailer block, the lines after its last blank line.
-fn trailer(message: &str, key: &str) -> Option<String> {
-    let block = message
-        .trim_end()
-        .rsplit_once("\n\n")
-        .map(|(_, block)| block)?;
-    block
-        .lines()
-        .find_map(|line| line.strip_prefix(key))
-        .map(|value| value.trim().to_string())
-}
-
-/// A caller's commit message without lines that look like Aruna trailers.
-pub(super) fn plain(message: &str) -> String {
-    message
-        .lines()
-        .filter(|line| !line.trim_start().to_ascii_lowercase().starts_with("aruna-"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
-}
-
-/// Commits named by each tag, peeled so annotated tags compare with commits.
-pub(super) fn peeled_tags(
-    auth: &AuthContext,
-    id: Ulid,
-    projection: &Projection,
-) -> PeeledTagsOperation {
-    let (names, targets): (Vec<_>, Vec<_>) = (projection.state.refs.iter())
-        .filter_map(|(name, target)| {
-            Some((name.strip_prefix("refs/tags/")?.to_string(), target.clone()))
-        })
-        .unzip();
-    PeeledTagsOperation {
-        names,
-        peel: Some(peel(auth, id, targets)),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct PeeledTagsOperation {
-    names: Vec<String>,
-    peel: Option<StoreReadOperation<Vec<String>>>,
-}
-
-impl Operation for PeeledTagsOperation {
-    type Output = Vec<Named>;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<Vec<Named>>, GitError> {
-        let peel = self.peel.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(peel)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Vec<Named>>, GitError> {
-        let versions = result.child::<Vec<String>, GitError>()??;
-        let names = std::mem::take(&mut self.names);
-        Ok(Next::Done(
-            (names.into_iter().zip(versions))
-                .map(|(name, version)| Named { name, version })
-                .collect(),
-        ))
-    }
-}
-
-pub(super) fn version(commit: CommitInfo, state: &GitState, tags: &[Named]) -> Version {
-    let branches = state
-        .refs
-        .iter()
-        .filter(|(_, target)| **target == commit.commit)
-        .filter_map(|(name, _)| name.strip_prefix("refs/heads/"))
-        .map(str::to_owned)
-        .collect();
-    let tags = tags
-        .iter()
-        .filter(|tag| tag.version == commit.commit)
-        .map(|tag| tag.name.clone())
-        .collect();
-    // A client can write any trailer; only commits a node recorded as its own are believed.
-    let trusted = state.made.contains(&commit.commit);
-    let trailer = |key| trusted.then(|| trailer(&commit.message, key)).flatten();
-    Version {
-        user_id: trailer("Aruna-User:"),
-        metadata_event_id: trailer("Aruna-Revision:").and_then(|value| value.parse().ok()),
-        commit,
-        branches,
-        tags,
-    }
-}
-
-/// What the pending call of listing versions answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ListStep {
-    Read,
-    Cursor,
-    Since,
-    Log,
-    Tags,
-}
-
 /// Versions of a branch, newest first. The cursor pins the head the first page started
 /// from, so later pages stay stable while the branch moves.
 pub fn list(
@@ -496,30 +128,14 @@ pub struct ListVersionsOperation {
 type ListPage = (Vec<Version>, Option<String>);
 type ListTurn = Result<Next<ListPage>, GitError>;
 
-impl ListVersionsOperation {
-    fn projection(&self) -> Result<&Projection, IoError> {
-        self.projection.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn limit(&self) -> usize {
-        self.query.limit.clamp(1, MAX_VERSIONS)
-    }
-
-    fn read_since(&mut self) -> ListTurn {
-        let Some(since) = self.query.since.as_deref() else {
-            return self.read_log();
-        };
-        let read = resolve(&self.auth, self.id, since);
-        self.step = ListStep::Since;
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn read_log(&mut self) -> ListTurn {
-        let range = (self.head.as_str(), self.since.as_deref());
-        let read = log(&self.auth, self.id, range, self.skip, self.limit() + 1);
-        self.step = ListStep::Log;
-        Ok(Next::Call(IoCall::child(read)))
-    }
+/// What the pending call of listing versions answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ListStep {
+    Read,
+    Cursor,
+    Since,
+    Log,
+    Tags,
 }
 
 impl Operation for ListVersionsOperation {
@@ -579,14 +195,30 @@ impl Operation for ListVersionsOperation {
     }
 }
 
-/// What the pending call of showing a version answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ShowStep {
-    Read,
-    Resolve,
-    Log,
-    Diff,
-    Tags,
+impl ListVersionsOperation {
+    fn projection(&self) -> Result<&Projection, IoError> {
+        self.projection.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn limit(&self) -> usize {
+        self.query.limit.clamp(1, MAX_VERSIONS)
+    }
+
+    fn read_since(&mut self) -> ListTurn {
+        let Some(since) = self.query.since.as_deref() else {
+            return self.read_log();
+        };
+        let read = resolve(&self.auth, self.id, since);
+        self.step = ListStep::Since;
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn read_log(&mut self) -> ListTurn {
+        let range = (self.head.as_str(), self.since.as_deref());
+        let read = log(&self.auth, self.id, range, self.skip, self.limit() + 1);
+        self.step = ListStep::Log;
+        Ok(Next::Call(IoCall::child(read)))
+    }
 }
 
 /// One version and the files it changed against its first parent.
@@ -618,6 +250,16 @@ pub struct ShowVersionOperation {
 }
 
 type Shown = (Version, Vec<FileChange>);
+
+/// What the pending call of showing a version answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShowStep {
+    Read,
+    Resolve,
+    Log,
+    Diff,
+    Tags,
+}
 
 impl Operation for ShowVersionOperation {
     type Output = Shown;
@@ -669,17 +311,6 @@ impl Operation for ShowVersionOperation {
     }
 }
 
-/// What the pending call of comparing versions answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CompareStep {
-    Read,
-    From,
-    To,
-    Diff,
-    Before,
-    After,
-}
-
 /// The metadata entities and files that differ between two versions.
 pub fn compare(
     node: &GitNode,
@@ -718,18 +349,15 @@ pub struct CompareVersionsOperation {
 
 type CompareTurn = Result<Next<Comparison>, GitError>;
 
-impl CompareVersionsOperation {
-    fn resolve_to(&mut self) -> CompareTurn {
-        self.step = CompareStep::To;
-        let read = resolve(&self.auth, self.id, &self.asked_to);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn read_after(&mut self) -> CompareTurn {
-        self.step = CompareStep::After;
-        let read = graph(&self.auth, self.id, &self.to);
-        Ok(Next::Call(IoCall::child(read)))
-    }
+/// What the pending call of comparing versions answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompareStep {
+    Read,
+    From,
+    To,
+    Diff,
+    Before,
+    After,
 }
 
 impl Operation for CompareVersionsOperation {
@@ -793,13 +421,18 @@ impl Operation for CompareVersionsOperation {
     }
 }
 
-/// What the pending call of a listing with version details answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ListingStep {
-    Read,
-    Tags,
-    Peel,
-    Commits,
+impl CompareVersionsOperation {
+    fn resolve_to(&mut self) -> CompareTurn {
+        self.step = CompareStep::To;
+        let read = resolve(&self.auth, self.id, &self.asked_to);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn read_after(&mut self) -> CompareTurn {
+        self.step = CompareStep::After;
+        let read = graph(&self.auth, self.id, &self.to);
+        Ok(Next::Call(IoCall::child(read)))
+    }
 }
 
 /// Every branch with its head version.
@@ -822,6 +455,15 @@ pub struct ListBranchesOperation {
     step: ListingStep,
     projection: Option<Projection>,
     tags: Vec<Named>,
+}
+
+/// What the pending call of a listing with version details answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ListingStep {
+    Read,
+    Tags,
+    Peel,
+    Commits,
 }
 
 type BranchHeads = Vec<(String, Version)>;
@@ -915,15 +557,6 @@ pub fn protected(branch: &str) -> bool {
     PROTECTED.contains(&branch)
 }
 
-/// What the pending call of changing a ref answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RefStep {
-    Open,
-    Peeled,
-    Target,
-    Record,
-}
-
 /// Creates (`target` set) or deletes a branch or tag. Creating refuses an existing name.
 pub fn change_ref(
     node: &GitNode,
@@ -960,6 +593,68 @@ pub struct ChangeRefOperation {
 }
 
 type RefTurn = Result<Next<Named>, GitError>;
+
+/// What the pending call of changing a ref answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefStep {
+    Open,
+    Peeled,
+    Target,
+    Record,
+}
+
+impl Operation for ChangeRefOperation {
+    type Output = Named;
+    type Error = GitError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::GitRepository(self.id))
+    }
+
+    fn first(&mut self) -> RefTurn {
+        let name = &self.name;
+        let discard = name.starts_with("refs/conflicts/") && self.target.is_none();
+        if !(valid_ref(name, false) || discard) {
+            return Err(GitError::Invalid);
+        }
+        let short = name.strip_prefix("refs/heads/").unwrap_or_default();
+        if self.target.is_none() && protected(short) {
+            return Err(GitError::Refused(format!("{short} cannot be deleted")));
+        }
+        let run = open(&self.node, &self.auth, self.id, Permission::WRITE);
+        Ok(Next::Call(IoCall::child(run)))
+    }
+
+    fn next(&mut self, result: IoResult) -> RefTurn {
+        match self.step {
+            RefStep::Open => {
+                self.opened = Some(result.child::<Opened, GitError>()??);
+                let tag = self.name.starts_with("refs/tags/");
+                if tag && self.expected.is_some() && self.current()?.is_some() {
+                    let read = resolve(&self.auth, self.id, &self.name);
+                    self.step = RefStep::Peeled;
+                    return Ok(Next::Call(IoCall::child(read)));
+                }
+                self.check_expected(None)
+            }
+            RefStep::Peeled => {
+                let peeled = result.child::<String, GitError>()??;
+                self.check_expected(Some(peeled))
+            }
+            RefStep::Target => {
+                let new = result.child::<String, GitError>()??;
+                self.record(new)
+            }
+            RefStep::Record => {
+                result.child::<GitRecord, GitError>()??;
+                Ok(Next::Done(Named {
+                    name: std::mem::take(&mut self.name),
+                    version: std::mem::take(&mut self.new),
+                }))
+            }
+        }
+    }
+}
 
 impl ChangeRefOperation {
     fn opened(&self) -> Result<&Opened, IoError> {
@@ -1022,76 +717,6 @@ impl ChangeRefOperation {
     }
 }
 
-impl Operation for ChangeRefOperation {
-    type Output = Named;
-    type Error = GitError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::GitRepository(self.id))
-    }
-
-    fn first(&mut self) -> RefTurn {
-        let name = &self.name;
-        let discard = name.starts_with("refs/conflicts/") && self.target.is_none();
-        if !(valid_ref(name, false) || discard) {
-            return Err(GitError::Invalid);
-        }
-        let short = name.strip_prefix("refs/heads/").unwrap_or_default();
-        if self.target.is_none() && protected(short) {
-            return Err(GitError::Refused(format!("{short} cannot be deleted")));
-        }
-        let run = open(&self.node, &self.auth, self.id, Permission::WRITE);
-        Ok(Next::Call(IoCall::child(run)))
-    }
-
-    fn next(&mut self, result: IoResult) -> RefTurn {
-        match self.step {
-            RefStep::Open => {
-                self.opened = Some(result.child::<Opened, GitError>()??);
-                let tag = self.name.starts_with("refs/tags/");
-                if tag && self.expected.is_some() && self.current()?.is_some() {
-                    let read = resolve(&self.auth, self.id, &self.name);
-                    self.step = RefStep::Peeled;
-                    return Ok(Next::Call(IoCall::child(read)));
-                }
-                self.check_expected(None)
-            }
-            RefStep::Peeled => {
-                let peeled = result.child::<String, GitError>()??;
-                self.check_expected(Some(peeled))
-            }
-            RefStep::Target => {
-                let new = result.child::<String, GitError>()??;
-                self.record(new)
-            }
-            RefStep::Record => {
-                result.child::<GitRecord, GitError>()??;
-                Ok(Next::Done(Named {
-                    name: std::mem::take(&mut self.name),
-                    version: std::mem::take(&mut self.new),
-                }))
-            }
-        }
-    }
-}
-
-pub(super) fn parse_conflict(name: &str, target: &str) -> Option<Conflict> {
-    let rest = name.strip_prefix("refs/conflicts/")?;
-    let (kind, rest) = rest.split_once('/')?;
-    let (short, id) = rest.rsplit_once('/')?;
-    let (branch, tag) = match kind {
-        "heads" => (Some(short.to_string()), None),
-        "tags" => (None, Some(short.to_string())),
-        _ => return None,
-    };
-    Some(Conflict {
-        id: id.parse().ok()?,
-        branch,
-        tag,
-        version: target.to_string(),
-    })
-}
-
 /// Branch and tag updates that lost a race between holders, with the version each kept.
 pub fn conflicts(node: &GitNode, auth: &AuthContext, id: Ulid) -> ListConflictsOperation {
     ListConflictsOperation {
@@ -1117,15 +742,6 @@ pub struct ListConflictsOperation {
 }
 
 type KeptConflicts = Vec<(Conflict, Version)>;
-
-impl ListConflictsOperation {
-    fn kept(&self) -> Result<Vec<Conflict>, IoError> {
-        let projection = self.projection.as_ref().ok_or(IoError::Unfinished)?;
-        Ok((projection.state.refs.iter())
-            .filter_map(|(name, target)| parse_conflict(name, target))
-            .collect())
-    }
-}
 
 impl Operation for ListConflictsOperation {
     type Output = KeptConflicts;
@@ -1175,6 +791,15 @@ impl Operation for ListConflictsOperation {
     }
 }
 
+impl ListConflictsOperation {
+    fn kept(&self) -> Result<Vec<Conflict>, IoError> {
+        let projection = self.projection.as_ref().ok_or(IoError::Unfinished)?;
+        Ok((projection.state.refs.iter())
+            .filter_map(|(name, target)| parse_conflict(name, target))
+            .collect())
+    }
+}
+
 /// The full ref name of a kept conflict, for discarding it.
 pub fn conflict_ref(
     node: &GitNode,
@@ -1213,6 +838,381 @@ impl Operation for ConflictRefOperation {
             .map(|(name, _)| name.clone());
         Ok(Next::Done(name.ok_or(GitError::NotFound)?))
     }
+}
+
+/// The current projection for a read; it may overlap other requests, since what follows uses
+/// the projection's refs or immutable commits.
+fn read(node: &GitNode, auth: &AuthContext, id: Ulid) -> ReadProjectionOperation {
+    ReadProjectionOperation {
+        node: node.clone(),
+        auth: auth.clone(),
+        id,
+        viewing: false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ReadProjectionOperation {
+    node: GitNode,
+    auth: AuthContext,
+    id: Ulid,
+    viewing: bool,
+}
+
+impl Operation for ReadProjectionOperation {
+    type Output = Projection;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<Projection>, GitError> {
+        let check = repository(self.node.node(), &self.auth, self.id, Permission::READ);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Projection>, GitError> {
+        if self.viewing {
+            let (projection, _) = result.child::<(Projection, bool), GitError>()??;
+            return Ok(Next::Done(projection));
+        }
+        self.viewing = true;
+        let (document, _) = result.child::<Repository, GitError>()??;
+        let view = read_view(&self.node, &document);
+        Ok(Next::Call(IoCall::child(view)))
+    }
+}
+
+/// Commits named by each tag, peeled so annotated tags compare with commits.
+pub(super) fn peeled_tags(
+    auth: &AuthContext,
+    id: Ulid,
+    projection: &Projection,
+) -> PeeledTagsOperation {
+    let (names, targets): (Vec<_>, Vec<_>) = (projection.state.refs.iter())
+        .filter_map(|(name, target)| {
+            Some((name.strip_prefix("refs/tags/")?.to_string(), target.clone()))
+        })
+        .unzip();
+    PeeledTagsOperation {
+        names,
+        peel: Some(peel(auth, id, targets)),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct PeeledTagsOperation {
+    names: Vec<String>,
+    peel: Option<StoreReadOperation<Vec<String>>>,
+}
+
+impl Operation for PeeledTagsOperation {
+    type Output = Vec<Named>;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<Vec<Named>>, GitError> {
+        let peel = self.peel.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(peel)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Vec<Named>>, GitError> {
+        let versions = result.child::<Vec<String>, GitError>()??;
+        let names = std::mem::take(&mut self.names);
+        Ok(Next::Done(
+            (names.into_iter().zip(versions))
+                .map(|(name, version)| Named { name, version })
+                .collect(),
+        ))
+    }
+}
+
+/// The full metadata graph of a commit: `aruna-metadata.json` of an ARC snapshot, otherwise
+/// its RO-Crate. Stored entities are named by their repository path, as in plain Git copies,
+/// so a version before and after a file was stored compares equal.
+pub(super) fn graph(auth: &AuthContext, id: Ulid, commit: &str) -> GraphOperation {
+    GraphOperation {
+        actor: auth.user_id,
+        id,
+        commit: commit.to_string(),
+        exporting: false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct GraphOperation {
+    actor: aruna_core::user::id::UserId,
+    id: Ulid,
+    commit: String,
+    exporting: bool,
+}
+
+impl Operation for GraphOperation {
+    type Output = Option<Value>;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<Option<Value>>, GitError> {
+        let effect = GitEffect::ReadFile {
+            document_id: self.id,
+            revision: self.commit.clone(),
+            path: ARUNA_FILE.to_string(),
+        };
+        Ok(Next::Call(git_call(effect, self.actor)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<Value>>, GitError> {
+        let value = match (git_event(result), self.exporting) {
+            (Ok(GitEvent::Exported(bytes)), true) => crate_of(&bytes),
+            (Ok(GitEvent::File(Some(bytes))), false) => serde_json::from_slice(&bytes).ok(),
+            (Ok(GitEvent::File(None)), false) => {
+                self.exporting = true;
+                let effect = GitEffect::Export {
+                    document_id: self.id,
+                    revision: self.commit.clone(),
+                };
+                return Ok(Next::Call(git_call(effect, self.actor)));
+            }
+            _ => None,
+        };
+        Ok(Next::Done(value.map(copied)))
+    }
+}
+
+/// Authorizes the caller and refreshes the repository the caller holds.
+pub(super) fn open(
+    node: &GitNode,
+    auth: &AuthContext,
+    id: Ulid,
+    permission: Permission,
+) -> OpenRepositoryOperation {
+    OpenRepositoryOperation {
+        node: node.clone(),
+        auth: auth.clone(),
+        id,
+        permission,
+        document: None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct OpenRepositoryOperation {
+    node: GitNode,
+    auth: AuthContext,
+    id: Ulid,
+    permission: Permission,
+    document: Option<Document>,
+}
+
+impl Operation for OpenRepositoryOperation {
+    type Output = Opened;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<Opened>, GitError> {
+        let permission = self.permission.clone();
+        let read = repository(self.node.node(), &self.auth, self.id, permission);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Opened>, GitError> {
+        let Some(document) = self.document.take() else {
+            let (document, _) = result.child::<Repository, GitError>()??;
+            let run = refresh(&self.node, &document);
+            self.document = Some(document);
+            return Ok(Next::Call(IoCall::child(run)));
+        };
+        let projection = result.child::<Projection, GitError>()??;
+        Ok(Next::Done((document, projection)))
+    }
+}
+
+pub(super) fn resolve(auth: &AuthContext, id: Ulid, revision: &str) -> StoreReadOperation<String> {
+    let effect = GitEffect::Resolve {
+        document_id: id,
+        revision: revision.to_string(),
+    };
+    store_read(effect, auth.user_id, |event| match event {
+        GitEvent::Resolved(Some(commit)) => Ok(commit),
+        GitEvent::Resolved(None) => Err(GitError::NotFound),
+        _ => Err(GitError::Unavailable),
+    })
+}
+
+/// The commit each revision names, in order, read with one Git call.
+fn peel(auth: &AuthContext, id: Ulid, revisions: Vec<String>) -> StoreReadOperation<Vec<String>> {
+    let effect = GitEffect::Peel {
+        document_id: id,
+        revisions,
+    };
+    store_read(effect, auth.user_id, |event| match event {
+        GitEvent::Peeled(commits) => commits
+            .into_iter()
+            .collect::<Option<_>>()
+            .ok_or(GitError::NotFound),
+        _ => Err(GitError::Unavailable),
+    })
+}
+
+type CommitMap = BTreeMap<String, CommitInfo>;
+
+/// The commits themselves by id, read with one Git call.
+fn commits(auth: &AuthContext, id: Ulid, revisions: Vec<String>) -> StoreReadOperation<CommitMap> {
+    let effect = GitEffect::Commits {
+        document_id: id,
+        revisions,
+    };
+    store_read(effect, auth.user_id, |event| match event {
+        GitEvent::Log(commits) => Ok(commits
+            .into_iter()
+            .map(|commit| (commit.commit.clone(), commit))
+            .collect()),
+        _ => Err(GitError::Unavailable),
+    })
+}
+
+pub(super) fn log(
+    auth: &AuthContext,
+    id: Ulid,
+    (revision, exclude): (&str, Option<&str>),
+    skip: usize,
+    limit: usize,
+) -> StoreReadOperation<Vec<CommitInfo>> {
+    let effect = GitEffect::Log {
+        document_id: id,
+        revision: revision.to_string(),
+        exclude: exclude.map(str::to_owned),
+        skip,
+        limit,
+    };
+    store_read(effect, auth.user_id, |event| match event {
+        GitEvent::Log(commits) => Ok(commits),
+        _ => Err(GitError::Unavailable),
+    })
+}
+
+pub(super) fn diff(
+    auth: &AuthContext,
+    id: Ulid,
+    from: Option<&str>,
+    to: &str,
+) -> StoreReadOperation<Vec<FileChange>> {
+    let effect = GitEffect::Diff {
+        document_id: id,
+        from: from.map(str::to_owned),
+        to: to.to_string(),
+    };
+    store_read(effect, auth.user_id, |event| match event {
+        GitEvent::Diff(changes) => Ok(changes),
+        _ => Err(GitError::Unavailable),
+    })
+}
+
+/// The ISA-derived RO-Crate of a commit, or `None` when it has no valid ISA metadata.
+pub(super) fn rocrate(
+    auth: &AuthContext,
+    id: Ulid,
+    commit: &str,
+) -> StoreReadOperation<Option<Value>> {
+    let effect = GitEffect::Export {
+        document_id: id,
+        revision: commit.to_string(),
+    };
+    store_read(effect, auth.user_id, |event| match event {
+        GitEvent::Exported(bytes) => Ok(crate_of(&bytes)),
+        _ => Ok(None),
+    })
+}
+
+fn crate_of(bytes: &Bytes) -> Option<Value> {
+    let mut value: Value = serde_json::from_slice(bytes).ok()?;
+    value.get_mut("rocrate").map(Value::take)
+}
+
+/// Names stored entities by their repository path, as a plain Git copy does.
+pub(super) fn copied(mut value: Value) -> Value {
+    let paths: BTreeMap<String, String> = value["@graph"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entity| is_file(entity) && entity.get("localPath").is_some())
+        .filter_map(|entity| Some((entity["@id"].as_str()?.to_owned(), entity_path(entity)?)))
+        .collect();
+    git_copy(&mut value, &paths);
+    value
+}
+
+pub(super) fn branch_ref(name: &str) -> Result<String, GitError> {
+    let full = format!("refs/heads/{name}");
+    valid_ref(&full, true)
+        .then_some(full)
+        .ok_or(GitError::Invalid)
+}
+
+pub(super) fn expect(current: Option<&String>, expected: Option<&str>) -> Result<(), GitError> {
+    match expected {
+        Some(expected) if current.map(String::as_str) != Some(expected) => Err(GitError::Stale),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn version(commit: CommitInfo, state: &GitState, tags: &[Named]) -> Version {
+    let branches = state
+        .refs
+        .iter()
+        .filter(|(_, target)| **target == commit.commit)
+        .filter_map(|(name, _)| name.strip_prefix("refs/heads/"))
+        .map(str::to_owned)
+        .collect();
+    let tags = tags
+        .iter()
+        .filter(|tag| tag.version == commit.commit)
+        .map(|tag| tag.name.clone())
+        .collect();
+    // A client can write any trailer; only commits a node recorded as its own are believed.
+    let trusted = state.made.contains(&commit.commit);
+    let trailer = |key| trusted.then(|| trailer(&commit.message, key)).flatten();
+    Version {
+        user_id: trailer("Aruna-User:"),
+        metadata_event_id: trailer("Aruna-Revision:").and_then(|value| value.parse().ok()),
+        commit,
+        branches,
+        tags,
+    }
+}
+
+/// The value of `key` in the message's final trailer block, the lines after its last blank line.
+fn trailer(message: &str, key: &str) -> Option<String> {
+    let block = message
+        .trim_end()
+        .rsplit_once("\n\n")
+        .map(|(_, block)| block)?;
+    block
+        .lines()
+        .find_map(|line| line.strip_prefix(key))
+        .map(|value| value.trim().to_string())
+}
+
+/// A caller's commit message without lines that look like Aruna trailers.
+pub(super) fn plain(message: &str) -> String {
+    message
+        .lines()
+        .filter(|line| !line.trim_start().to_ascii_lowercase().starts_with("aruna-"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+pub(super) fn parse_conflict(name: &str, target: &str) -> Option<Conflict> {
+    let rest = name.strip_prefix("refs/conflicts/")?;
+    let (kind, rest) = rest.split_once('/')?;
+    let (short, id) = rest.rsplit_once('/')?;
+    let (branch, tag) = match kind {
+        "heads" => (Some(short.to_string()), None),
+        "tags" => (None, Some(short.to_string())),
+        _ => return None,
+    };
+    Some(Conflict {
+        id: id.parse().ok()?,
+        branch,
+        tag,
+        version: target.to_string(),
+    })
 }
 
 #[cfg(test)]

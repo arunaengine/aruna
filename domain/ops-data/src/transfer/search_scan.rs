@@ -46,66 +46,395 @@ const VERSION_BATCH: usize = 64;
 
 type SearchTurn<T> = Result<Next<T>, SearchObjectsError>;
 
+/// Searches this node's object heads, or a distributed bucket through its range indexes when
+/// `indexed` says it keeps them. Every candidate is authorized on its full path; hidden matches
+/// never affect a returned total or continuation signal.
 #[derive(Debug, PartialEq)]
-struct LiveHead {
-    head: BlobHeadKey,
-    cursor_key: Vec<u8>,
-    version: BlobVersion,
-    /// The key existed at `as_of`, but its head was replaced or deleted since.
-    changed: bool,
-}
-
-#[derive(Debug, PartialEq)]
-struct Candidate {
-    hit: SearchNodeHit,
-    changed: bool,
-}
-
-#[derive(Debug, PartialEq)]
-struct HeadCandidate {
-    head: BlobHeadKey,
-    version_id: ulid::Ulid,
-    cursor_key: Vec<u8>,
-}
-
-#[derive(Debug, PartialEq)]
-struct CandidateBatch {
-    candidates: Vec<Candidate>,
+pub struct SearchObjectsOperation {
+    input: SearchObjectsInput,
+    indexed: bool,
+    start: Option<IterStart>,
     next_start: Option<IterStart>,
     distributed: HashMap<String, bool>,
+    scan_scale: usize,
+    walk: HitWalk,
+    now_ms: u64,
+    step: SearchStep,
 }
 
-/// One page of a scan; the distributed buckets it skipped count as unsearched, since only their
-/// range indexes cover them.
-fn node_page(
-    hits: Vec<SearchNodeHit>,
-    changed: Vec<Vec<u8>>,
-    (next_start_after, now_ms): (Option<Vec<u8>>, u64),
-    distributed: &HashMap<String, bool>,
-) -> SearchNodePage {
-    let mut skipped_buckets: Vec<String> = (distributed.iter())
-        .filter(|(_, bound)| **bound)
-        .map(|(name, _)| name.clone())
-        .collect();
-    skipped_buckets.sort_unstable();
-    SearchNodePage {
-        hits,
-        next_start_after,
-        observed_at: UNIX_EPOCH + Duration::from_millis(now_ms),
-        incomplete_ranges: skipped_buckets.len(),
-        remote_ranges: 0,
-        index_progress: Vec::new(),
-        partial_ranges: Vec::new(),
-        skipped_buckets,
-        changed: Some(changed),
-        layout: None,
+#[derive(Debug, PartialEq)]
+enum SearchStep {
+    Bucket,
+    Ranges,
+    Batch,
+    Walk,
+}
+
+type PageTurn = SearchTurn<SearchNodePage>;
+
+impl Operation for SearchObjectsOperation {
+    type Output = SearchNodePage;
+    type Error = SearchObjectsError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> PageTurn {
+        let Some(bucket) = self.input.bucket.clone() else {
+            return self.read_batch();
+        };
+        self.step = SearchStep::Bucket;
+        Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))))
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn {
+        match self.step {
+            SearchStep::Bucket => {
+                let binding = match result.child::<BucketInfo, GetBucketError>()? {
+                    Ok(info) => info.distribution,
+                    Err(GetBucketError::NotFound) => None,
+                    Err(error) => return Err(SearchObjectsError::Storage(error.to_string())),
+                };
+                let Some(binding) = binding else {
+                    return self.read_batch();
+                };
+                let search = index_search::RangeSearchOperation::new(
+                    self.input.clone(),
+                    binding,
+                    index_search::EXAMINE_BUDGET,
+                    self.indexed,
+                );
+                self.step = SearchStep::Ranges;
+                Ok(Next::Call(IoCall::child(search)))
+            }
+            SearchStep::Ranges => Ok(Next::Done(
+                result.child::<SearchNodePage, SearchObjectsError>()??,
+            )),
+            SearchStep::Batch => {
+                let batch = result.child::<CandidateBatch, SearchObjectsError>()??;
+                self.distributed = batch.distributed;
+                self.next_start = batch.next_start;
+                self.walk.add(batch.candidates);
+                let turn = self.walk.advance(&self.input)?;
+                self.walked(turn)
+            }
+            SearchStep::Walk => {
+                let turn = self.walk.answer(&self.input, result)?;
+                self.walked(turn)
+            }
+        }
     }
 }
 
-/// Keeps the changed keys up to `next`, after which the following page starts again.
-pub fn changed_until(changed: &mut Vec<Vec<u8>>, next: Option<&[u8]>) {
-    if let Some(next) = next {
-        changed.retain(|key| key.as_slice() <= next);
+impl SearchObjectsOperation {
+    pub fn new(input: SearchObjectsInput, indexed: bool) -> Self {
+        Self {
+            start: (input.start_after.clone()).map(|key| IterStart::After(key.into())),
+            input,
+            indexed,
+            next_start: None,
+            distributed: HashMap::new(),
+            scan_scale: 2,
+            walk: HitWalk::default(),
+            now_ms: 0,
+            step: SearchStep::Batch,
+        }
+    }
+
+    fn batch_limit(&self) -> usize {
+        let needed = self
+            .input
+            .limit
+            .saturating_add(1)
+            .saturating_sub(self.walk.visible.len());
+        needed
+            .saturating_mul(self.scan_scale)
+            .clamp(MIN_SCAN_BATCH, HEAD_SCAN_BATCH)
+    }
+
+    fn read_batch(&mut self) -> PageTurn {
+        let batch = ScanBatchOperation::new(
+            self.input.clone(),
+            self.start.take(),
+            std::mem::take(&mut self.distributed),
+            self.batch_limit(),
+        );
+        self.step = SearchStep::Batch;
+        Ok(Next::Call(IoCall::child(batch)))
+    }
+
+    fn walked(&mut self, turn: WalkTurn) -> PageTurn {
+        match turn {
+            WalkTurn::Call(call) => {
+                self.step = SearchStep::Walk;
+                Ok(Next::Call(call))
+            }
+            WalkTurn::Drained => match self.next_start.take() {
+                Some(next) => {
+                    self.scan_scale = self.scan_scale.saturating_mul(2).min(HEAD_SCAN_BATCH);
+                    self.start = Some(next);
+                    self.read_batch()
+                }
+                None => self.finish(None),
+            },
+            WalkTurn::Full(next) => self.finish(next),
+        }
+    }
+
+    fn finish(&mut self, next: Option<Vec<u8>>) -> PageTurn {
+        let hits = std::mem::take(&mut self.walk.visible);
+        let changed = std::mem::take(&mut self.walk.changed);
+        let page = node_page(hits, changed, (next, self.now_ms), &self.distributed);
+        Ok(Next::Done(page))
+    }
+}
+
+/// One batch of current heads in one read snapshot, as hits to authorize.
+#[derive(Debug, PartialEq)]
+struct ScanBatchOperation {
+    input: SearchObjectsInput,
+    start: Option<IterStart>,
+    distributed: HashMap<String, bool>,
+    limit: usize,
+    next_start: Option<IterStart>,
+    hits: HitBuilder,
+    step: ScanStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ScanStep {
+    Heads,
+    Buckets(Vec<String>, Vec<(Key, Value)>),
+    Hits,
+}
+
+type BatchTurn = SearchTurn<CandidateBatch>;
+
+impl Operation for ScanBatchOperation {
+    type Output = CandidateBatch;
+    type Error = SearchObjectsError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    fn first(&mut self) -> BatchTurn {
+        let input = &self.input;
+        let prefix = match (input.bucket.as_deref(), input.key_match) {
+            (Some(bucket), ObjectKeyMatch::Prefix) => {
+                Some(BlobHeadKey::object_prefix(bucket, &input.query)?)
+            }
+            (Some(bucket), ObjectKeyMatch::Substring | ObjectKeyMatch::Metadata) => {
+                Some(BlobHeadKey::bucket_prefix(bucket)?)
+            }
+            (None, _) => None,
+        };
+        let scan = StorageEffect::Iter {
+            key_space: BLOB_HEAD_KEYSPACE,
+            prefix: prefix.map(Into::into),
+            start: self.start.take(),
+            limit: self.limit,
+            txn_id: None,
+        };
+        Ok(Next::Call(Effect::Storage(scan).into()))
+    }
+
+    fn next(&mut self, result: IoResult) -> BatchTurn {
+        match std::mem::replace(&mut self.step, ScanStep::Hits) {
+            ScanStep::Heads => {
+                let event = result.event()?;
+                let Event::Storage(StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                }) = event
+                else {
+                    return Err(storage_event_error(event));
+                };
+                self.next_start = next_start_after.map(IterStart::After);
+                match self.input.bucket {
+                    None => self.learn_buckets(values),
+                    Some(_) => self.take_heads(values),
+                }
+            }
+            ScanStep::Buckets(names, values) => {
+                for (name, bucket) in names.into_iter().zip(result.values()?) {
+                    let bucket = bucket
+                        .map(|value| BucketInfo::from_bytes(value.as_ref()))
+                        .transpose()?;
+                    let bound = bucket.is_some_and(|bucket| bucket.distribution.is_some());
+                    self.distributed.insert(name, bound);
+                }
+                self.take_heads(values)
+            }
+            ScanStep::Hits => {
+                let turn = self.hits.answer(result)?;
+                self.built(turn)
+            }
+        }
+    }
+}
+
+impl ScanBatchOperation {
+    fn new(
+        input: SearchObjectsInput,
+        start: Option<IterStart>,
+        distributed: HashMap<String, bool>,
+        limit: usize,
+    ) -> Self {
+        Self {
+            hits: HitBuilder::new(input.clone()),
+            input,
+            start,
+            distributed,
+            limit: limit.clamp(1, HEAD_SCAN_BATCH),
+            next_start: None,
+            step: ScanStep::Heads,
+        }
+    }
+
+    /// Which buckets of a realm-wide batch are distributed: their keys are searched only
+    /// through their range indexes, so the scan skips them.
+    fn learn_buckets(&mut self, values: Vec<(Key, Value)>) -> BatchTurn {
+        let mut names = Vec::new();
+        for (key, _) in &values {
+            let head = BlobHeadKey::from_bytes(key.as_ref())?;
+            if !self.distributed.contains_key(&head.bucket) && !names.contains(&head.bucket) {
+                names.push(head.bucket);
+            }
+        }
+        if names.is_empty() {
+            return self.take_heads(values);
+        }
+        let reads = (names.iter())
+            .map(|name| {
+                let key = Key::from(name.as_bytes().to_vec());
+                (S3_BUCKET_KEYSPACE, key)
+            })
+            .collect();
+        self.step = ScanStep::Buckets(names, values);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn take_heads(&mut self, values: Vec<(Key, Value)>) -> BatchTurn {
+        let input = &self.input;
+        let mut heads = Vec::new();
+        for (key, value) in values {
+            let head = BlobHeadKey::from_bytes(key.as_ref())?;
+            if self.distributed.get(&head.bucket) == Some(&true) {
+                // "{bucket}0" is the first head key after every key of the bucket.
+                let after_bucket = format!("{}0", head.bucket).into_bytes();
+                self.next_start = Some(IterStart::At(after_bucket.into()));
+                break;
+            }
+            if !input.key_match.matches(&head.key, &input.query) {
+                continue;
+            }
+            let pointer = CurrentVersionPointer::from_bytes(value.as_ref())?;
+            heads.push(HeadCandidate {
+                head,
+                version_id: pointer.version_id,
+                cursor_key: key.to_vec(),
+            });
+        }
+        self.step = ScanStep::Hits;
+        let turn = self.hits.start(heads)?;
+        self.built(turn)
+    }
+
+    fn built(&mut self, turn: BuildTurn) -> BatchTurn {
+        match turn {
+            BuildTurn::Call(call) => Ok(Next::Call(call)),
+            BuildTurn::Done(candidates) => Ok(Next::Done(CandidateBatch {
+                candidates,
+                next_start: self.next_start.take(),
+                distributed: std::mem::take(&mut self.distributed),
+            })),
+        }
+    }
+}
+
+/// How walking the candidates of a page goes on.
+enum WalkTurn {
+    Call(IoCall),
+    /// Every candidate was looked at and the page has room.
+    Drained,
+    /// The page is full and continues after this position.
+    Full(Option<Vec<u8>>),
+}
+
+/// Authorizes candidates one after another and collects the page they make.
+#[derive(Debug, Default, PartialEq)]
+struct HitWalk {
+    check: HitCheck,
+    pending: VecDeque<Candidate>,
+    current: Option<Candidate>,
+    visible: Vec<SearchNodeHit>,
+    changed: Vec<Vec<u8>>,
+}
+
+impl HitWalk {
+    fn add(&mut self, candidates: Vec<Candidate>) {
+        self.pending.extend(candidates);
+    }
+
+    /// Decides candidates in memory while their group's rules and policies are loaded, and
+    /// stops at the first that needs a read or at a full page.
+    fn advance(&mut self, input: &SearchObjectsInput) -> Result<WalkTurn, SearchObjectsError> {
+        while let Some(candidate) = self.pending.pop_front() {
+            match self.check.begin(input, &candidate.hit)? {
+                Checked::Call(call) => {
+                    self.current = Some(candidate);
+                    return Ok(WalkTurn::Call(call));
+                }
+                Checked::Decided(false) => {}
+                Checked::Decided(true) => {
+                    if let Some(full) = self.accept(input, candidate) {
+                        return Ok(full);
+                    }
+                }
+            }
+        }
+        Ok(WalkTurn::Drained)
+    }
+
+    fn answer(
+        &mut self,
+        input: &SearchObjectsInput,
+        result: IoResult,
+    ) -> Result<WalkTurn, SearchObjectsError> {
+        let candidate = self.current.take().ok_or(IoError::Unfinished)?;
+        match self.check.answer(input, &candidate.hit, result)? {
+            Checked::Call(call) => {
+                self.current = Some(candidate);
+                Ok(WalkTurn::Call(call))
+            }
+            Checked::Decided(false) => self.advance(input),
+            Checked::Decided(true) => match self.accept(input, candidate) {
+                Some(full) => Ok(full),
+                None => self.advance(input),
+            },
+        }
+    }
+
+    /// Adds an authorized candidate to the page; `Some` once the page is full.
+    fn accept(&mut self, input: &SearchObjectsInput, candidate: Candidate) -> Option<WalkTurn> {
+        if candidate.changed {
+            self.changed.push(candidate.hit.cursor_key);
+            if self.changed.len() >= CHANGED_PAGE_CAP {
+                return Some(WalkTurn::Full(self.changed.last().cloned()));
+            }
+            return None;
+        }
+        self.visible.push(candidate.hit);
+        let limit = input.limit.clamp(1, SEARCH_MAX_LIMIT);
+        if self.visible.len() <= limit {
+            return None;
+        }
+        let next = (self.visible.get(limit - 1)).map(|hit| hit.cursor_key.clone());
+        self.visible.truncate(limit);
+        changed_until(&mut self.changed, next.as_deref());
+        Some(WalkTurn::Full(next))
     }
 }
 
@@ -219,99 +548,6 @@ impl HitCheck {
             Err(PolicyEnforcementError::Denied { .. }) => Ok(Checked::Decided(false)),
             Err(error) => Err(error.into()),
         }
-    }
-}
-
-/// How walking the candidates of a page goes on.
-enum WalkTurn {
-    Call(IoCall),
-    /// Every candidate was looked at and the page has room.
-    Drained,
-    /// The page is full and continues after this position.
-    Full(Option<Vec<u8>>),
-}
-
-/// Authorizes candidates one after another and collects the page they make.
-#[derive(Debug, Default, PartialEq)]
-struct HitWalk {
-    check: HitCheck,
-    pending: VecDeque<Candidate>,
-    current: Option<Candidate>,
-    visible: Vec<SearchNodeHit>,
-    changed: Vec<Vec<u8>>,
-}
-
-impl HitWalk {
-    fn add(&mut self, candidates: Vec<Candidate>) {
-        self.pending.extend(candidates);
-    }
-
-    /// Decides candidates in memory while their group's rules and policies are loaded, and
-    /// stops at the first that needs a read or at a full page.
-    fn advance(&mut self, input: &SearchObjectsInput) -> Result<WalkTurn, SearchObjectsError> {
-        while let Some(candidate) = self.pending.pop_front() {
-            match self.check.begin(input, &candidate.hit)? {
-                Checked::Call(call) => {
-                    self.current = Some(candidate);
-                    return Ok(WalkTurn::Call(call));
-                }
-                Checked::Decided(false) => {}
-                Checked::Decided(true) => {
-                    if let Some(full) = self.accept(input, candidate) {
-                        return Ok(full);
-                    }
-                }
-            }
-        }
-        Ok(WalkTurn::Drained)
-    }
-
-    fn answer(
-        &mut self,
-        input: &SearchObjectsInput,
-        result: IoResult,
-    ) -> Result<WalkTurn, SearchObjectsError> {
-        let candidate = self.current.take().ok_or(IoError::Unfinished)?;
-        match self.check.answer(input, &candidate.hit, result)? {
-            Checked::Call(call) => {
-                self.current = Some(candidate);
-                Ok(WalkTurn::Call(call))
-            }
-            Checked::Decided(false) => self.advance(input),
-            Checked::Decided(true) => match self.accept(input, candidate) {
-                Some(full) => Ok(full),
-                None => self.advance(input),
-            },
-        }
-    }
-
-    /// Adds an authorized candidate to the page; `Some` once the page is full.
-    fn accept(&mut self, input: &SearchObjectsInput, candidate: Candidate) -> Option<WalkTurn> {
-        if candidate.changed {
-            self.changed.push(candidate.hit.cursor_key);
-            if self.changed.len() >= CHANGED_PAGE_CAP {
-                return Some(WalkTurn::Full(self.changed.last().cloned()));
-            }
-            return None;
-        }
-        self.visible.push(candidate.hit);
-        let limit = input.limit.clamp(1, SEARCH_MAX_LIMIT);
-        if self.visible.len() <= limit {
-            return None;
-        }
-        let next = (self.visible.get(limit - 1)).map(|hit| hit.cursor_key.clone());
-        self.visible.truncate(limit);
-        changed_until(&mut self.changed, next.as_deref());
-        Some(WalkTurn::Full(next))
-    }
-}
-
-/// Keeps the heads whose loaded version matches a metadata query; key queries keep every head.
-fn retain_matches(input: &SearchObjectsInput, live: &mut Vec<LiveHead>) {
-    if input.key_match == ObjectKeyMatch::Metadata {
-        let (text, exact) = query_terms(&input.query);
-        // A changed head's metadata at `as_of` is unknown, so it is kept as a possible match.
-        live.retain(|head| head.changed || metadata_matches(&head.version.metadata, &text, &exact));
     }
 }
 
@@ -588,320 +824,84 @@ impl HitBuilder {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct LiveHead {
+    head: BlobHeadKey,
+    cursor_key: Vec<u8>,
+    version: BlobVersion,
+    /// The key existed at `as_of`, but its head was replaced or deleted since.
+    changed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Candidate {
+    hit: SearchNodeHit,
+    changed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct HeadCandidate {
+    head: BlobHeadKey,
+    version_id: ulid::Ulid,
+    cursor_key: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq)]
+struct CandidateBatch {
+    candidates: Vec<Candidate>,
+    next_start: Option<IterStart>,
+    distributed: HashMap<String, bool>,
+}
+
+/// One page of a scan; the distributed buckets it skipped count as unsearched, since only their
+/// range indexes cover them.
+fn node_page(
+    hits: Vec<SearchNodeHit>,
+    changed: Vec<Vec<u8>>,
+    (next_start_after, now_ms): (Option<Vec<u8>>, u64),
+    distributed: &HashMap<String, bool>,
+) -> SearchNodePage {
+    let mut skipped_buckets: Vec<String> = (distributed.iter())
+        .filter(|(_, bound)| **bound)
+        .map(|(name, _)| name.clone())
+        .collect();
+    skipped_buckets.sort_unstable();
+    SearchNodePage {
+        hits,
+        next_start_after,
+        observed_at: UNIX_EPOCH + Duration::from_millis(now_ms),
+        incomplete_ranges: skipped_buckets.len(),
+        remote_ranges: 0,
+        index_progress: Vec::new(),
+        partial_ranges: Vec::new(),
+        skipped_buckets,
+        changed: Some(changed),
+        layout: None,
+    }
+}
+
+/// Keeps the changed keys up to `next`, after which the following page starts again.
+pub fn changed_until(changed: &mut Vec<Vec<u8>>, next: Option<&[u8]>) {
+    if let Some(next) = next {
+        changed.retain(|key| key.as_slice() <= next);
+    }
+}
+
+/// Keeps the heads whose loaded version matches a metadata query; key queries keep every head.
+fn retain_matches(input: &SearchObjectsInput, live: &mut Vec<LiveHead>) {
+    if input.key_match == ObjectKeyMatch::Metadata {
+        let (text, exact) = query_terms(&input.query);
+        // A changed head's metadata at `as_of` is unknown, so it is kept as a possible match.
+        live.retain(|head| head.changed || metadata_matches(&head.version.metadata, &text, &exact));
+    }
+}
+
 fn versions_page(prefix: Vec<u8>, after: Option<Key>) -> IoCall {
     IoCall::Page {
         space: BLOB_VERSIONS_KEYSPACE,
         prefix: Key::from(prefix),
         after,
         limit: VERSION_BATCH,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ScanStep {
-    Heads,
-    Buckets(Vec<String>, Vec<(Key, Value)>),
-    Hits,
-}
-
-/// One batch of current heads in one read snapshot, as hits to authorize.
-#[derive(Debug, PartialEq)]
-struct ScanBatchOperation {
-    input: SearchObjectsInput,
-    start: Option<IterStart>,
-    distributed: HashMap<String, bool>,
-    limit: usize,
-    next_start: Option<IterStart>,
-    hits: HitBuilder,
-    step: ScanStep,
-}
-
-type BatchTurn = SearchTurn<CandidateBatch>;
-
-impl ScanBatchOperation {
-    fn new(
-        input: SearchObjectsInput,
-        start: Option<IterStart>,
-        distributed: HashMap<String, bool>,
-        limit: usize,
-    ) -> Self {
-        Self {
-            hits: HitBuilder::new(input.clone()),
-            input,
-            start,
-            distributed,
-            limit: limit.clamp(1, HEAD_SCAN_BATCH),
-            next_start: None,
-            step: ScanStep::Heads,
-        }
-    }
-
-    /// Which buckets of a realm-wide batch are distributed: their keys are searched only
-    /// through their range indexes, so the scan skips them.
-    fn learn_buckets(&mut self, values: Vec<(Key, Value)>) -> BatchTurn {
-        let mut names = Vec::new();
-        for (key, _) in &values {
-            let head = BlobHeadKey::from_bytes(key.as_ref())?;
-            if !self.distributed.contains_key(&head.bucket) && !names.contains(&head.bucket) {
-                names.push(head.bucket);
-            }
-        }
-        if names.is_empty() {
-            return self.take_heads(values);
-        }
-        let reads = (names.iter())
-            .map(|name| {
-                let key = Key::from(name.as_bytes().to_vec());
-                (S3_BUCKET_KEYSPACE, key)
-            })
-            .collect();
-        self.step = ScanStep::Buckets(names, values);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn take_heads(&mut self, values: Vec<(Key, Value)>) -> BatchTurn {
-        let input = &self.input;
-        let mut heads = Vec::new();
-        for (key, value) in values {
-            let head = BlobHeadKey::from_bytes(key.as_ref())?;
-            if self.distributed.get(&head.bucket) == Some(&true) {
-                // "{bucket}0" is the first head key after every key of the bucket.
-                let after_bucket = format!("{}0", head.bucket).into_bytes();
-                self.next_start = Some(IterStart::At(after_bucket.into()));
-                break;
-            }
-            if !input.key_match.matches(&head.key, &input.query) {
-                continue;
-            }
-            let pointer = CurrentVersionPointer::from_bytes(value.as_ref())?;
-            heads.push(HeadCandidate {
-                head,
-                version_id: pointer.version_id,
-                cursor_key: key.to_vec(),
-            });
-        }
-        self.step = ScanStep::Hits;
-        let turn = self.hits.start(heads)?;
-        self.built(turn)
-    }
-
-    fn built(&mut self, turn: BuildTurn) -> BatchTurn {
-        match turn {
-            BuildTurn::Call(call) => Ok(Next::Call(call)),
-            BuildTurn::Done(candidates) => Ok(Next::Done(CandidateBatch {
-                candidates,
-                next_start: self.next_start.take(),
-                distributed: std::mem::take(&mut self.distributed),
-            })),
-        }
-    }
-}
-
-impl Operation for ScanBatchOperation {
-    type Output = CandidateBatch;
-    type Error = SearchObjectsError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
-
-    fn first(&mut self) -> BatchTurn {
-        let input = &self.input;
-        let prefix = match (input.bucket.as_deref(), input.key_match) {
-            (Some(bucket), ObjectKeyMatch::Prefix) => {
-                Some(BlobHeadKey::object_prefix(bucket, &input.query)?)
-            }
-            (Some(bucket), ObjectKeyMatch::Substring | ObjectKeyMatch::Metadata) => {
-                Some(BlobHeadKey::bucket_prefix(bucket)?)
-            }
-            (None, _) => None,
-        };
-        let scan = StorageEffect::Iter {
-            key_space: BLOB_HEAD_KEYSPACE,
-            prefix: prefix.map(Into::into),
-            start: self.start.take(),
-            limit: self.limit,
-            txn_id: None,
-        };
-        Ok(Next::Call(Effect::Storage(scan).into()))
-    }
-
-    fn next(&mut self, result: IoResult) -> BatchTurn {
-        match std::mem::replace(&mut self.step, ScanStep::Hits) {
-            ScanStep::Heads => {
-                let event = result.event()?;
-                let Event::Storage(StorageEvent::IterResult {
-                    values,
-                    next_start_after,
-                }) = event
-                else {
-                    return Err(storage_event_error(event));
-                };
-                self.next_start = next_start_after.map(IterStart::After);
-                match self.input.bucket {
-                    None => self.learn_buckets(values),
-                    Some(_) => self.take_heads(values),
-                }
-            }
-            ScanStep::Buckets(names, values) => {
-                for (name, bucket) in names.into_iter().zip(result.values()?) {
-                    let bucket = bucket
-                        .map(|value| BucketInfo::from_bytes(value.as_ref()))
-                        .transpose()?;
-                    let bound = bucket.is_some_and(|bucket| bucket.distribution.is_some());
-                    self.distributed.insert(name, bound);
-                }
-                self.take_heads(values)
-            }
-            ScanStep::Hits => {
-                let turn = self.hits.answer(result)?;
-                self.built(turn)
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum SearchStep {
-    Bucket,
-    Ranges,
-    Batch,
-    Walk,
-}
-
-/// Searches this node's object heads, or a distributed bucket through its range indexes when
-/// `indexed` says it keeps them. Every candidate is authorized on its full path; hidden matches
-/// never affect a returned total or continuation signal.
-#[derive(Debug, PartialEq)]
-pub struct SearchObjectsOperation {
-    input: SearchObjectsInput,
-    indexed: bool,
-    start: Option<IterStart>,
-    next_start: Option<IterStart>,
-    distributed: HashMap<String, bool>,
-    scan_scale: usize,
-    walk: HitWalk,
-    now_ms: u64,
-    step: SearchStep,
-}
-
-type PageTurn = SearchTurn<SearchNodePage>;
-
-impl SearchObjectsOperation {
-    pub fn new(input: SearchObjectsInput, indexed: bool) -> Self {
-        Self {
-            start: (input.start_after.clone()).map(|key| IterStart::After(key.into())),
-            input,
-            indexed,
-            next_start: None,
-            distributed: HashMap::new(),
-            scan_scale: 2,
-            walk: HitWalk::default(),
-            now_ms: 0,
-            step: SearchStep::Batch,
-        }
-    }
-
-    fn batch_limit(&self) -> usize {
-        let needed = self
-            .input
-            .limit
-            .saturating_add(1)
-            .saturating_sub(self.walk.visible.len());
-        needed
-            .saturating_mul(self.scan_scale)
-            .clamp(MIN_SCAN_BATCH, HEAD_SCAN_BATCH)
-    }
-
-    fn read_batch(&mut self) -> PageTurn {
-        let batch = ScanBatchOperation::new(
-            self.input.clone(),
-            self.start.take(),
-            std::mem::take(&mut self.distributed),
-            self.batch_limit(),
-        );
-        self.step = SearchStep::Batch;
-        Ok(Next::Call(IoCall::child(batch)))
-    }
-
-    fn walked(&mut self, turn: WalkTurn) -> PageTurn {
-        match turn {
-            WalkTurn::Call(call) => {
-                self.step = SearchStep::Walk;
-                Ok(Next::Call(call))
-            }
-            WalkTurn::Drained => match self.next_start.take() {
-                Some(next) => {
-                    self.scan_scale = self.scan_scale.saturating_mul(2).min(HEAD_SCAN_BATCH);
-                    self.start = Some(next);
-                    self.read_batch()
-                }
-                None => self.finish(None),
-            },
-            WalkTurn::Full(next) => self.finish(next),
-        }
-    }
-
-    fn finish(&mut self, next: Option<Vec<u8>>) -> PageTurn {
-        let hits = std::mem::take(&mut self.walk.visible);
-        let changed = std::mem::take(&mut self.walk.changed);
-        let page = node_page(hits, changed, (next, self.now_ms), &self.distributed);
-        Ok(Next::Done(page))
-    }
-}
-
-impl Operation for SearchObjectsOperation {
-    type Output = SearchNodePage;
-    type Error = SearchObjectsError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> PageTurn {
-        let Some(bucket) = self.input.bucket.clone() else {
-            return self.read_batch();
-        };
-        self.step = SearchStep::Bucket;
-        Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))))
-    }
-
-    fn next(&mut self, result: IoResult) -> PageTurn {
-        match self.step {
-            SearchStep::Bucket => {
-                let binding = match result.child::<BucketInfo, GetBucketError>()? {
-                    Ok(info) => info.distribution,
-                    Err(GetBucketError::NotFound) => None,
-                    Err(error) => return Err(SearchObjectsError::Storage(error.to_string())),
-                };
-                let Some(binding) = binding else {
-                    return self.read_batch();
-                };
-                let search = index_search::RangeSearchOperation::new(
-                    self.input.clone(),
-                    binding,
-                    index_search::EXAMINE_BUDGET,
-                    self.indexed,
-                );
-                self.step = SearchStep::Ranges;
-                Ok(Next::Call(IoCall::child(search)))
-            }
-            SearchStep::Ranges => Ok(Next::Done(
-                result.child::<SearchNodePage, SearchObjectsError>()??,
-            )),
-            SearchStep::Batch => {
-                let batch = result.child::<CandidateBatch, SearchObjectsError>()??;
-                self.distributed = batch.distributed;
-                self.next_start = batch.next_start;
-                self.walk.add(batch.candidates);
-                let turn = self.walk.advance(&self.input)?;
-                self.walked(turn)
-            }
-            SearchStep::Walk => {
-                let turn = self.walk.answer(&self.input, result)?;
-                self.walked(turn)
-            }
-        }
     }
 }
 

@@ -25,112 +25,6 @@ type Document = MetadataRegistryRecord;
 /// How many rounds of ancestry answers a projection asks for.
 const MAX_ROUNDS: usize = 64;
 
-/// What a remembered projection of `document` depends on besides the records.
-pub(super) fn inputs(node: Option<NodeId>, document: &Document, overdue: bool) -> ProjectionInputs {
-    ProjectionInputs {
-        node,
-        last_event_id: document.last_event_id,
-        updated_at_ms: document.updated_at_ms,
-        overdue,
-    }
-}
-
-/// What the pending call of checking a remembered projection answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecentStep {
-    Kept,
-    Configured,
-    Holders,
-    Writes,
-}
-
-/// The projection of the last refresh, if the document, its holders and its records,
-/// replicated ones included, are unchanged since then. Reads no Git record.
-pub(super) fn recent(node: Option<NodeId>, document: &Document, overdue: bool) -> RecentOperation {
-    RecentOperation {
-        node,
-        document: document.clone(),
-        overdue,
-        known: None,
-        holders: Vec::new(),
-        step: RecentStep::Kept,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct RecentOperation {
-    node: Option<NodeId>,
-    document: Document,
-    overdue: bool,
-    known: Option<Projection>,
-    holders: Vec<NodeId>,
-    step: RecentStep,
-}
-
-impl Operation for RecentOperation {
-    type Output = Option<Projection>;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<Option<Projection>>, GitError> {
-        let kept = inputs(self.node, &self.document, self.overdue);
-        Ok(Next::Call(recent_call(self.document.document_id, kept)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<Projection>>, GitError> {
-        let id = self.document.document_id;
-        match self.step {
-            RecentStep::Kept => {
-                self.known = kept_projection(result)?;
-                if self.known.is_none() {
-                    return Ok(Next::Done(None));
-                }
-                self.step = RecentStep::Configured;
-                Ok(Next::Call(configured_call(id)))
-            }
-            RecentStep::Configured => {
-                if !git_flag(result)? {
-                    return Ok(Next::Done(None));
-                }
-                self.step = RecentStep::Holders;
-                let holders = publish::holders(self.node, &self.document);
-                Ok(Next::Call(IoCall::child(holders)))
-            }
-            RecentStep::Holders => {
-                self.holders = result.child::<Vec<NodeId>, GitError>()??;
-                self.step = RecentStep::Writes;
-                Ok(Next::Call(writes_call(id)))
-            }
-            RecentStep::Writes => {
-                let writes = writes_answer(result)?;
-                let known = self.known.take().ok_or(IoError::Unfinished)?;
-                let same = self.holders == known.holders && writes == known.writes;
-                Ok(Next::Done(same.then_some(known)))
-            }
-        }
-    }
-}
-
-/// Remote holders serve a pack to the user who stored it.
-pub fn author(user_id: UserId) -> AuthContext {
-    AuthContext::new(user_id, user_id.realm_id)
-}
-
-/// What the pending call of a projection answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProjectStep {
-    Holders,
-    Initialize,
-    Writes,
-    Records,
-    Imported,
-    Pack,
-    Import,
-    Known,
-    Ancestry,
-    Refs,
-    SetRefs,
-}
-
 /// Imports missing packs and moves local refs to the records' reduced state. The caller
 /// holds the document's repository. A deleted cache is rebuilt the same way.
 pub fn project(node: Option<NodeId>, document: &Document) -> ProjectOperation {
@@ -170,63 +64,20 @@ pub struct ProjectOperation {
 
 type ProjectTurn = Result<Next<Projection>, GitError>;
 
-impl ProjectOperation {
-    fn id(&self) -> Ulid {
-        self.document.document_id
-    }
-
-    fn store(&mut self, step: ProjectStep, effect: GitEffect) -> ProjectTurn {
-        self.step = step;
-        let actor = UserId::nil(self.document.realm_id);
-        Ok(Next::Call(git_call(effect, actor)))
-    }
-
-    /// Reads the next missing pack from the record that named it first; a checkpoint only
-    /// repeats it.
-    fn next_pack(&mut self) -> ProjectTurn {
-        let Some(pack) = self.missing.pop_front() else {
-            self.step = ProjectStep::Known;
-            return Ok(Next::Call(ancestry_call(self.id())));
-        };
-        let owner = self.records.iter().find(|record| {
-            matches!(&record.change, GitChange::Objects { pack: Some(own), .. } if *own == pack)
-        });
-        let owner = owner.ok_or(GitError::Unavailable)?;
-        let read = download::pack_bytes(self.node, &self.document, &pack, owner);
-        self.importing = Some(pack.sha256);
-        self.step = ProjectStep::Pack;
-        self.stages.start("git_pack_read");
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    /// Each round answers every pair the previous one needed, so few rounds suffice.
-    fn next_round(&mut self) -> ProjectTurn {
-        if self.rounds >= MAX_ROUNDS {
-            return Err(GitError::Unavailable);
-        }
-        self.rounds += 1;
-        let id = self.id();
-        if self.needs.is_empty() {
-            return self.store(ProjectStep::Refs, GitEffect::Refs(id));
-        }
-        let effect = GitEffect::Ancestry {
-            document_id: id,
-            pairs: self.needs.clone(),
-        };
-        self.store(ProjectStep::Ancestry, effect)
-    }
-
-    fn finish(&mut self) -> ProjectTurn {
-        let ancestry = std::mem::take(&mut self.ancestry);
-        let keep = projected_call(self.id(), ancestry, self.state.refs.clone());
-        let projection = Projection {
-            state: std::mem::take(&mut self.state),
-            records: std::mem::take(&mut self.records).into(),
-            holders: std::mem::take(&mut self.holders),
-            writes: self.writes,
-        };
-        Ok(self.stages.finish(projection, vec![keep]))
-    }
+/// What the pending call of a projection answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectStep {
+    Holders,
+    Initialize,
+    Writes,
+    Records,
+    Imported,
+    Pack,
+    Import,
+    Known,
+    Ancestry,
+    Refs,
+    SetRefs,
 }
 
 impl Operation for ProjectOperation {
@@ -328,6 +179,155 @@ impl Operation for ProjectOperation {
                 self.finish()
             }
         }
+    }
+}
+
+impl ProjectOperation {
+    fn id(&self) -> Ulid {
+        self.document.document_id
+    }
+
+    fn store(&mut self, step: ProjectStep, effect: GitEffect) -> ProjectTurn {
+        self.step = step;
+        let actor = UserId::nil(self.document.realm_id);
+        Ok(Next::Call(git_call(effect, actor)))
+    }
+
+    /// Reads the next missing pack from the record that named it first; a checkpoint only
+    /// repeats it.
+    fn next_pack(&mut self) -> ProjectTurn {
+        let Some(pack) = self.missing.pop_front() else {
+            self.step = ProjectStep::Known;
+            return Ok(Next::Call(ancestry_call(self.id())));
+        };
+        let owner = self.records.iter().find(|record| {
+            matches!(&record.change, GitChange::Objects { pack: Some(own), .. } if *own == pack)
+        });
+        let owner = owner.ok_or(GitError::Unavailable)?;
+        let read = download::pack_bytes(self.node, &self.document, &pack, owner);
+        self.importing = Some(pack.sha256);
+        self.step = ProjectStep::Pack;
+        self.stages.start("git_pack_read");
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Each round answers every pair the previous one needed, so few rounds suffice.
+    fn next_round(&mut self) -> ProjectTurn {
+        if self.rounds >= MAX_ROUNDS {
+            return Err(GitError::Unavailable);
+        }
+        self.rounds += 1;
+        let id = self.id();
+        if self.needs.is_empty() {
+            return self.store(ProjectStep::Refs, GitEffect::Refs(id));
+        }
+        let effect = GitEffect::Ancestry {
+            document_id: id,
+            pairs: self.needs.clone(),
+        };
+        self.store(ProjectStep::Ancestry, effect)
+    }
+
+    fn finish(&mut self) -> ProjectTurn {
+        let ancestry = std::mem::take(&mut self.ancestry);
+        let keep = projected_call(self.id(), ancestry, self.state.refs.clone());
+        let projection = Projection {
+            state: std::mem::take(&mut self.state),
+            records: std::mem::take(&mut self.records).into(),
+            holders: std::mem::take(&mut self.holders),
+            writes: self.writes,
+        };
+        Ok(self.stages.finish(projection, vec![keep]))
+    }
+}
+
+/// The projection of the last refresh, if the document, its holders and its records,
+/// replicated ones included, are unchanged since then. Reads no Git record.
+pub(super) fn recent(node: Option<NodeId>, document: &Document, overdue: bool) -> RecentOperation {
+    RecentOperation {
+        node,
+        document: document.clone(),
+        overdue,
+        known: None,
+        holders: Vec::new(),
+        step: RecentStep::Kept,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct RecentOperation {
+    node: Option<NodeId>,
+    document: Document,
+    overdue: bool,
+    known: Option<Projection>,
+    holders: Vec<NodeId>,
+    step: RecentStep,
+}
+
+/// What the pending call of checking a remembered projection answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecentStep {
+    Kept,
+    Configured,
+    Holders,
+    Writes,
+}
+
+impl Operation for RecentOperation {
+    type Output = Option<Projection>;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<Option<Projection>>, GitError> {
+        let kept = inputs(self.node, &self.document, self.overdue);
+        Ok(Next::Call(recent_call(self.document.document_id, kept)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<Projection>>, GitError> {
+        let id = self.document.document_id;
+        match self.step {
+            RecentStep::Kept => {
+                self.known = kept_projection(result)?;
+                if self.known.is_none() {
+                    return Ok(Next::Done(None));
+                }
+                self.step = RecentStep::Configured;
+                Ok(Next::Call(configured_call(id)))
+            }
+            RecentStep::Configured => {
+                if !git_flag(result)? {
+                    return Ok(Next::Done(None));
+                }
+                self.step = RecentStep::Holders;
+                let holders = publish::holders(self.node, &self.document);
+                Ok(Next::Call(IoCall::child(holders)))
+            }
+            RecentStep::Holders => {
+                self.holders = result.child::<Vec<NodeId>, GitError>()??;
+                self.step = RecentStep::Writes;
+                Ok(Next::Call(writes_call(id)))
+            }
+            RecentStep::Writes => {
+                let writes = writes_answer(result)?;
+                let known = self.known.take().ok_or(IoError::Unfinished)?;
+                let same = self.holders == known.holders && writes == known.writes;
+                Ok(Next::Done(same.then_some(known)))
+            }
+        }
+    }
+}
+
+/// Remote holders serve a pack to the user who stored it.
+pub fn author(user_id: UserId) -> AuthContext {
+    AuthContext::new(user_id, user_id.realm_id)
+}
+
+/// What a remembered projection of `document` depends on besides the records.
+pub(super) fn inputs(node: Option<NodeId>, document: &Document, overdue: bool) -> ProjectionInputs {
+    ProjectionInputs {
+        node,
+        last_event_id: document.last_event_id,
+        updated_at_ms: document.updated_at_ms,
+        overdue,
     }
 }
 

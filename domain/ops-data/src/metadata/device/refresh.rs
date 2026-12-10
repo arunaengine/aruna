@@ -38,27 +38,6 @@ const MAX_REFRESH_PASS: usize = 32;
 /// Bounds one document's exchange with the realm.
 const REFRESH_BUDGET: Duration = Duration::from_secs(10);
 
-/// Who this device is and whom it may ask.
-#[derive(Clone, Debug, PartialEq)]
-struct RefreshPlan {
-    realm_id: RealmId,
-    owner: UserId,
-    config: RealmConfigDocument,
-}
-
-impl RefreshPlan {
-    fn of(ids: NodeRealm, config: Option<RealmConfigDocument>) -> Option<Self> {
-        let (node_id, realm_id) = ids?;
-        let config = config?;
-        let owner = node_kind(&config, node_id).and_then(|kind| kind.owner())?;
-        Some(Self {
-            realm_id,
-            owner,
-            config,
-        })
-    }
-}
-
 /// What one refresh achieved. Silence is not a refusal: the replica keeps
 /// serving what it already holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +45,153 @@ pub enum RefreshOutcome {
     Installed,
     Refused(SyncRefusal),
     Unreachable,
+}
+
+/// Refreshes one replica now.
+#[derive(Debug, PartialEq)]
+pub struct RefreshReplicaOperation {
+    ids: NodeRealm,
+    document_id: Ulid,
+    step: OneStep,
+    plan: Option<RefreshPlan>,
+}
+
+/// What the pending call of a replica refresh answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OneStep {
+    Config,
+    Replica,
+    Refresh,
+}
+
+impl Operation for RefreshReplicaOperation {
+    type Output = RefreshOutcome;
+    type Error = IoError;
+
+    fn first(&mut self) -> Refreshing {
+        match self.ids {
+            Some((_, realm_id)) => Ok(Next::Call(realm_config(realm_id))),
+            None => Ok(Next::Done(RefreshOutcome::Unreachable)),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Refreshing {
+        match self.step {
+            OneStep::Config => {
+                self.plan = RefreshPlan::of(self.ids, config_of(result)?);
+                if self.plan.is_none() {
+                    return Ok(Next::Done(RefreshOutcome::Unreachable));
+                }
+                self.step = OneStep::Replica;
+                Ok(Next::Call(IoCall::child(read_replica(self.document_id))))
+            }
+            OneStep::Replica => {
+                let Some(replica) = result.child::<Option<ReplicaRecord>, IoError>()?? else {
+                    return Ok(Next::Done(RefreshOutcome::Unreachable));
+                };
+                let plan = self.plan.take().ok_or(IoError::Unfinished)?;
+                self.step = OneStep::Refresh;
+                let refresh = PlannedRefreshOperation::new(plan, replica);
+                Ok(Next::Call(IoCall::child(refresh)))
+            }
+            OneStep::Refresh => Ok(Next::Done(result.child::<RefreshOutcome, IoError>()??)),
+        }
+    }
+}
+
+impl RefreshReplicaOperation {
+    pub fn new(ids: NodeRealm, document_id: Ulid) -> Self {
+        Self {
+            ids,
+            document_id,
+            step: OneStep::Config,
+            plan: None,
+        }
+    }
+}
+
+/// One refresh pass of this device; see [`RefreshReplicasOperation`].
+pub fn refresh_replicas(ids: Option<(NodeId, RealmId)>) -> RefreshReplicasOperation {
+    RefreshReplicasOperation {
+        ids,
+        step: PassStep::Config,
+        plan: None,
+        replicas: VecDeque::new(),
+        refreshed: 0,
+    }
+}
+
+/// Refreshes the least recently synced selected replicas, and answers how many of them a holder
+/// served.
+#[derive(Debug, PartialEq)]
+pub struct RefreshReplicasOperation {
+    ids: NodeRealm,
+    step: PassStep,
+    plan: Option<RefreshPlan>,
+    replicas: VecDeque<ReplicaRecord>,
+    refreshed: usize,
+}
+
+/// What the pending call of a refresh pass answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassStep {
+    Config,
+    List,
+    Refresh,
+}
+
+impl Operation for RefreshReplicasOperation {
+    type Output = usize;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<usize>, IoError> {
+        match self.ids {
+            Some((_, realm_id)) => Ok(Next::Call(realm_config(realm_id))),
+            None => Ok(Next::Done(0)),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
+        match self.step {
+            PassStep::Config => {
+                self.plan = RefreshPlan::of(self.ids, config_of(result)?);
+                if self.plan.is_none() {
+                    return Ok(Next::Done(0));
+                }
+                self.step = PassStep::List;
+                Ok(Next::Call(IoCall::child(list_replicas())))
+            }
+            PassStep::List => {
+                let Ok(mut replicas) = result.child::<Vec<ReplicaRecord>, ReplicaScanError>()?
+                else {
+                    return Ok(Next::Done(0));
+                };
+                replicas.retain(|replica| replica.selected);
+                replicas.sort_by_key(|replica| replica.last_synced_ms.unwrap_or(0));
+                replicas.truncate(MAX_REFRESH_PASS);
+                self.replicas = replicas.into();
+                self.next_replica()
+            }
+            PassStep::Refresh => {
+                if result.child::<RefreshOutcome, IoError>()?? == RefreshOutcome::Installed {
+                    self.refreshed += 1;
+                }
+                self.next_replica()
+            }
+        }
+    }
+}
+
+impl RefreshReplicasOperation {
+    fn next_replica(&mut self) -> Result<Next<usize>, IoError> {
+        let Some(replica) = self.replicas.pop_front() else {
+            return Ok(Next::Done(self.refreshed));
+        };
+        let plan = self.plan.clone().ok_or(IoError::Unfinished)?;
+        self.step = PassStep::Refresh;
+        let refresh = PlannedRefreshOperation::new(plan, replica);
+        Ok(Next::Call(IoCall::child(refresh)))
+    }
 }
 
 /// What the owner is told about a refusal. The variant alone is the message;
@@ -79,23 +205,6 @@ pub fn refusal_reason(refusal: &SyncRefusal) -> String {
         SyncRefusal::Unavailable => "no holder could serve this document".to_string(),
         SyncRefusal::Coordinator(node) => format!("node {node} coordinates this key"),
     }
-}
-
-/// The document's holders; each run shuffles them so one lagging holder never owns this
-/// device's view.
-fn holders_for(plan: &RefreshPlan, document_id: Ulid) -> Vec<NodeId> {
-    let Ok(placement) = resolve_metadata_id(&plan.config, plan.realm_id, None, document_id) else {
-        return Vec::new();
-    };
-    read_holder_sets(&plan.config, &placement).unwrap_or_default()
-}
-
-/// What the pending call of a planned refresh answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PlannedStep {
-    Holder,
-    Install,
-    Failed,
 }
 
 /// Asks the document's holders in turn until one answers, then joins its graph into the replica.
@@ -113,6 +222,47 @@ struct PlannedRefreshOperation {
 }
 
 type Refreshing = Result<Next<RefreshOutcome>, IoError>;
+
+/// What the pending call of a planned refresh answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlannedStep {
+    Holder,
+    Install,
+    Failed,
+}
+
+impl Operation for PlannedRefreshOperation {
+    type Output = RefreshOutcome;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        shuffle(self.holders.make_contiguous(), entropy);
+    }
+
+    fn first(&mut self) -> Refreshing {
+        self.ask_next()
+    }
+
+    fn next(&mut self, result: IoResult) -> Refreshing {
+        match self.step {
+            PlannedStep::Holder => self.answered(result),
+            PlannedStep::Install => Ok(Next::Done(match result.child::<bool, InstallError>()? {
+                Ok(true) => RefreshOutcome::Installed,
+                _ => RefreshOutcome::Unreachable,
+            })),
+            // The refusal stands even when it could not be noted on the replica.
+            PlannedStep::Failed => {
+                result.child::<(), IoError>()?.ok();
+                let refusal = self.refusal.take().ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(RefreshOutcome::Refused(refusal)))
+            }
+        }
+    }
+}
 
 impl PlannedRefreshOperation {
     fn new(plan: RefreshPlan, replica: ReplicaRecord) -> Self {
@@ -198,184 +348,34 @@ impl PlannedRefreshOperation {
     }
 }
 
-impl Operation for PlannedRefreshOperation {
-    type Output = RefreshOutcome;
-    type Error = IoError;
+/// Who this device is and whom it may ask.
+#[derive(Clone, Debug, PartialEq)]
+struct RefreshPlan {
+    realm_id: RealmId,
+    owner: UserId,
+    config: RealmConfigDocument,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        shuffle(self.holders.make_contiguous(), entropy);
-    }
-
-    fn first(&mut self) -> Refreshing {
-        self.ask_next()
-    }
-
-    fn next(&mut self, result: IoResult) -> Refreshing {
-        match self.step {
-            PlannedStep::Holder => self.answered(result),
-            PlannedStep::Install => Ok(Next::Done(match result.child::<bool, InstallError>()? {
-                Ok(true) => RefreshOutcome::Installed,
-                _ => RefreshOutcome::Unreachable,
-            })),
-            // The refusal stands even when it could not be noted on the replica.
-            PlannedStep::Failed => {
-                result.child::<(), IoError>()?.ok();
-                let refusal = self.refusal.take().ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(RefreshOutcome::Refused(refusal)))
-            }
-        }
+impl RefreshPlan {
+    fn of(ids: NodeRealm, config: Option<RealmConfigDocument>) -> Option<Self> {
+        let (node_id, realm_id) = ids?;
+        let config = config?;
+        let owner = node_kind(&config, node_id).and_then(|kind| kind.owner())?;
+        Some(Self {
+            realm_id,
+            owner,
+            config,
+        })
     }
 }
 
-/// What the pending call of a replica refresh answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OneStep {
-    Config,
-    Replica,
-    Refresh,
-}
-
-/// Refreshes one replica now.
-#[derive(Debug, PartialEq)]
-pub struct RefreshReplicaOperation {
-    ids: NodeRealm,
-    document_id: Ulid,
-    step: OneStep,
-    plan: Option<RefreshPlan>,
-}
-
-impl RefreshReplicaOperation {
-    pub fn new(ids: NodeRealm, document_id: Ulid) -> Self {
-        Self {
-            ids,
-            document_id,
-            step: OneStep::Config,
-            plan: None,
-        }
-    }
-}
-
-impl Operation for RefreshReplicaOperation {
-    type Output = RefreshOutcome;
-    type Error = IoError;
-
-    fn first(&mut self) -> Refreshing {
-        match self.ids {
-            Some((_, realm_id)) => Ok(Next::Call(realm_config(realm_id))),
-            None => Ok(Next::Done(RefreshOutcome::Unreachable)),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Refreshing {
-        match self.step {
-            OneStep::Config => {
-                self.plan = RefreshPlan::of(self.ids, config_of(result)?);
-                if self.plan.is_none() {
-                    return Ok(Next::Done(RefreshOutcome::Unreachable));
-                }
-                self.step = OneStep::Replica;
-                Ok(Next::Call(IoCall::child(read_replica(self.document_id))))
-            }
-            OneStep::Replica => {
-                let Some(replica) = result.child::<Option<ReplicaRecord>, IoError>()?? else {
-                    return Ok(Next::Done(RefreshOutcome::Unreachable));
-                };
-                let plan = self.plan.take().ok_or(IoError::Unfinished)?;
-                self.step = OneStep::Refresh;
-                let refresh = PlannedRefreshOperation::new(plan, replica);
-                Ok(Next::Call(IoCall::child(refresh)))
-            }
-            OneStep::Refresh => Ok(Next::Done(result.child::<RefreshOutcome, IoError>()??)),
-        }
-    }
-}
-
-/// What the pending call of a refresh pass answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PassStep {
-    Config,
-    List,
-    Refresh,
-}
-
-/// Refreshes the least recently synced selected replicas, and answers how many of them a holder
-/// served.
-#[derive(Debug, PartialEq)]
-pub struct RefreshReplicasOperation {
-    ids: NodeRealm,
-    step: PassStep,
-    plan: Option<RefreshPlan>,
-    replicas: VecDeque<ReplicaRecord>,
-    refreshed: usize,
-}
-
-/// One refresh pass of this device; see [`RefreshReplicasOperation`].
-pub fn refresh_replicas(ids: Option<(NodeId, RealmId)>) -> RefreshReplicasOperation {
-    RefreshReplicasOperation {
-        ids,
-        step: PassStep::Config,
-        plan: None,
-        replicas: VecDeque::new(),
-        refreshed: 0,
-    }
-}
-
-impl RefreshReplicasOperation {
-    fn next_replica(&mut self) -> Result<Next<usize>, IoError> {
-        let Some(replica) = self.replicas.pop_front() else {
-            return Ok(Next::Done(self.refreshed));
-        };
-        let plan = self.plan.clone().ok_or(IoError::Unfinished)?;
-        self.step = PassStep::Refresh;
-        let refresh = PlannedRefreshOperation::new(plan, replica);
-        Ok(Next::Call(IoCall::child(refresh)))
-    }
-}
-
-impl Operation for RefreshReplicasOperation {
-    type Output = usize;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<usize>, IoError> {
-        match self.ids {
-            Some((_, realm_id)) => Ok(Next::Call(realm_config(realm_id))),
-            None => Ok(Next::Done(0)),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
-        match self.step {
-            PassStep::Config => {
-                self.plan = RefreshPlan::of(self.ids, config_of(result)?);
-                if self.plan.is_none() {
-                    return Ok(Next::Done(0));
-                }
-                self.step = PassStep::List;
-                Ok(Next::Call(IoCall::child(list_replicas())))
-            }
-            PassStep::List => {
-                let Ok(mut replicas) = result.child::<Vec<ReplicaRecord>, ReplicaScanError>()?
-                else {
-                    return Ok(Next::Done(0));
-                };
-                replicas.retain(|replica| replica.selected);
-                replicas.sort_by_key(|replica| replica.last_synced_ms.unwrap_or(0));
-                replicas.truncate(MAX_REFRESH_PASS);
-                self.replicas = replicas.into();
-                self.next_replica()
-            }
-            PassStep::Refresh => {
-                if result.child::<RefreshOutcome, IoError>()?? == RefreshOutcome::Installed {
-                    self.refreshed += 1;
-                }
-                self.next_replica()
-            }
-        }
-    }
+/// The document's holders; each run shuffles them so one lagging holder never owns this
+/// device's view.
+fn holders_for(plan: &RefreshPlan, document_id: Ulid) -> Vec<NodeId> {
+    let Ok(placement) = resolve_metadata_id(&plan.config, plan.realm_id, None, document_id) else {
+        return Vec::new();
+    };
+    read_holder_sets(&plan.config, &placement).unwrap_or_default()
 }
 
 #[cfg(test)]

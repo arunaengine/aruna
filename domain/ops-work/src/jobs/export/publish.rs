@@ -40,96 +40,15 @@ use aruna_ops_data::metadata::profile::validation::{
     MetadataProfilePreview, ProfileAssessOperation, profile_verdict,
 };
 
-/// Reads the entries of a stored artifact.
+/// Publishes the finished export to its repository: checks the crate against the repository's
+/// requirements, runs the upload and queues the identifiers the record received.
 #[derive(Debug, PartialEq)]
-struct ReadEntriesOperation {
-    read: Option<ArchiveRead>,
-}
-
-impl Operation for ReadEntriesOperation {
-    type Output = ArchiveInspection;
-    type Error = TransferError;
-
-    fn first(&mut self) -> Result<Next<ArchiveInspection>, TransferError> {
-        let read = (self.read.take())
-            .ok_or_else(|| TransferError::Retryable("the artifact was already read".into()))?;
-        let inspect = JobEffect::InspectArchive(Box::new(read));
-        Ok(Next::Call(job_call(inspect)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ArchiveInspection>, TransferError> {
-        match result.event()? {
-            Event::Job(JobEvent::ArchiveInspected(found)) => {
-                let (inspection, _) = found.map_err(TransferError::Permanent)?;
-                Ok(Next::Done(inspection))
-            }
-            other => Err(unexpected("the inspected artifact", &other).into()),
-        }
-    }
-}
-
-/// The export artifact's entries, with the limits an export archive may reach; a stop of the job
-/// ends the inspection.
-#[derive(Debug, PartialEq)]
-struct InspectArtifactOperation {
-    read: Option<ArchiveRead>,
-    stopped: bool,
-}
-
-impl InspectArtifactOperation {
-    fn new(spec: &ExportRoCrateSpec, artifact: &ArtifactRef) -> Self {
-        let mut limits = spec.limits.clone();
-        limits.import_source_bytes = spec.limits.export_artifact_bytes;
-        limits.expanded_import_bytes = spec.limits.export_artifact_bytes;
-        limits.max_entries = limits.max_entries.saturating_add(2);
-        Self {
-            read: Some(ArchiveRead {
-                location: artifact.location.clone(),
-                size: artifact.size,
-                eln: false,
-                limits,
-                metadata_bytes: None,
-            }),
-            stopped: false,
-        }
-    }
-}
-
-impl Operation for InspectArtifactOperation {
-    type Output = ArchiveInspection;
-    type Error = TransferError;
-
-    fn first(&mut self) -> Result<Next<ArchiveInspection>, TransferError> {
-        let read = ReadEntriesOperation {
-            read: self.read.take(),
-        };
-        let child = boxed_suboperation(read, |result| Event::Child(ChildOutcome::new(result)));
-        Ok(Next::Call(job_call(JobEffect::UntilStop(child))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ArchiveInspection>, TransferError> {
-        if self.stopped {
-            return Err(match stops_of(result)?.cancelled {
-                true => TransferError::Cancelled,
-                false => TransferError::Interrupted,
-            });
-        }
-        match result.event()? {
-            Event::Job(JobEvent::Finished(finished)) => match *finished {
-                Event::Child(outcome) => {
-                    let inspected = IoResult::Child(outcome);
-                    let found = inspected.child::<ArchiveInspection, TransferError>()?;
-                    Ok(Next::Done(found?))
-                }
-                other => Err(unexpected("the finished inspection", &other).into()),
-            },
-            Event::Job(JobEvent::Stopped) => {
-                self.stopped = true;
-                Ok(Next::Call(job_call(JobEffect::Stops)))
-            }
-            other => Err(unexpected("the finished inspection", &other).into()),
-        }
-    }
+pub(super) struct RepositoryStepOperation {
+    run: ExportScope,
+    destination: RepositoryDestination,
+    checkpoint: ExportCheckpoint,
+    now_ms: u64,
+    step: RepositoryStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -149,33 +68,39 @@ enum RepositoryStep {
 
 type RepositoryTurn = Result<Next<ExportCheckpoint>, TransferError>;
 
-/// Publishes the finished export to its repository: checks the crate against the repository's
-/// requirements, runs the upload and queues the identifiers the record received.
-#[derive(Debug, PartialEq)]
-pub(super) struct RepositoryStepOperation {
-    run: ExportScope,
-    destination: RepositoryDestination,
-    checkpoint: ExportCheckpoint,
-    now_ms: u64,
-    step: RepositoryStep,
-}
+impl Operation for RepositoryStepOperation {
+    type Output = ExportCheckpoint;
+    type Error = ExportFailure;
 
-fn export_artifact(checkpoint: &ExportCheckpoint) -> Result<ArtifactRef, TransferError> {
-    (checkpoint.artifact.clone())
-        .ok_or_else(|| TransferError::Permanent("export artifact missing".into()))
-}
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 
-/// The plain message of a refused export; a requirement failure names its findings.
-fn refusal_message(error: &TransferError) -> String {
-    match error {
-        TransferError::Refused(LinkFailure::RequirementsUnmet(findings)) => format!(
-            "the crate does not meet the repository's requirements: {}",
-            (findings.iter())
-                .map(|finding| finding.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
-        ),
-        error => error.to_string(),
+    fn first(&mut self) -> Result<Next<ExportCheckpoint>, ExportFailure> {
+        let complete = self.checkpoint.repository_complete;
+        if !complete && blocking_omissions(&self.checkpoint.report) > 0 {
+            return Err(ExportFailure::Permanent(
+                "repository export requires a complete crate with no omitted files".to_string(),
+            ));
+        }
+        let turn = if complete {
+            self.register()
+        } else {
+            let destination = &self.destination;
+            let view = ConnectorViewOperation::new(destination.group_id, destination.connector_id);
+            Ok(Next::Call(IoCall::child(view)))
+        };
+        turn.or_else(|error| self.failed(error))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ExportCheckpoint>, ExportFailure> {
+        if let RepositoryStep::Refused(message) = &self.step {
+            let message = message.clone();
+            (result.child::<(), JobMutationError>()?)
+                .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
+            return Err(ExportFailure::Permanent(message));
+        }
+        self.advance(result).or_else(|error| self.failed(error))
     }
 }
 
@@ -369,48 +294,6 @@ impl RepositoryStepOperation {
     }
 }
 
-impl Operation for RepositoryStepOperation {
-    type Output = ExportCheckpoint;
-    type Error = ExportFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<ExportCheckpoint>, ExportFailure> {
-        let complete = self.checkpoint.repository_complete;
-        if !complete && blocking_omissions(&self.checkpoint.report) > 0 {
-            return Err(ExportFailure::Permanent(
-                "repository export requires a complete crate with no omitted files".to_string(),
-            ));
-        }
-        let turn = if complete {
-            self.register()
-        } else {
-            let destination = &self.destination;
-            let view = ConnectorViewOperation::new(destination.group_id, destination.connector_id);
-            Ok(Next::Call(IoCall::child(view)))
-        };
-        turn.or_else(|error| self.failed(error))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ExportCheckpoint>, ExportFailure> {
-        if let RepositoryStep::Refused(message) = &self.step {
-            let message = message.clone();
-            (result.child::<(), JobMutationError>()?)
-                .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
-            return Err(ExportFailure::Permanent(message));
-        }
-        self.advance(result).or_else(|error| self.failed(error))
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum RowStep {
-    Stops,
-    Write,
-}
-
 /// Writes report rows of the job one after the other; when `stoppable`, a stop of the job ends
 /// the writing.
 #[derive(Debug, PartialEq)]
@@ -421,7 +304,36 @@ pub(super) struct WriteRowsOperation {
     step: RowStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum RowStep {
+    Stops,
+    Write,
+}
+
 type RowTurn = Result<Next<()>, ExportFailure>;
+
+impl Operation for WriteRowsOperation {
+    type Output = ();
+    type Error = ExportFailure;
+
+    fn first(&mut self) -> RowTurn {
+        self.next_row()
+    }
+
+    fn next(&mut self, result: IoResult) -> RowTurn {
+        match self.step {
+            RowStep::Stops => match stop_failure(stops_of(result)?) {
+                Some(stopped) => Err(stopped),
+                None => self.write_row(),
+            },
+            RowStep::Write => {
+                (result.child::<(), JobMutationError>()?)
+                    .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
+                self.next_row()
+            }
+        }
+    }
+}
 
 impl WriteRowsOperation {
     pub(super) fn new(run: ExportScope, rows: Vec<ExportReportRow>, stoppable: bool) -> Self {
@@ -461,26 +373,114 @@ impl WriteRowsOperation {
     }
 }
 
-impl Operation for WriteRowsOperation {
-    type Output = ();
-    type Error = ExportFailure;
+/// The export artifact's entries, with the limits an export archive may reach; a stop of the job
+/// ends the inspection.
+#[derive(Debug, PartialEq)]
+struct InspectArtifactOperation {
+    read: Option<ArchiveRead>,
+    stopped: bool,
+}
 
-    fn first(&mut self) -> RowTurn {
-        self.next_row()
+impl Operation for InspectArtifactOperation {
+    type Output = ArchiveInspection;
+    type Error = TransferError;
+
+    fn first(&mut self) -> Result<Next<ArchiveInspection>, TransferError> {
+        let read = ReadEntriesOperation {
+            read: self.read.take(),
+        };
+        let child = boxed_suboperation(read, |result| Event::Child(ChildOutcome::new(result)));
+        Ok(Next::Call(job_call(JobEffect::UntilStop(child))))
     }
 
-    fn next(&mut self, result: IoResult) -> RowTurn {
-        match self.step {
-            RowStep::Stops => match stop_failure(stops_of(result)?) {
-                Some(stopped) => Err(stopped),
-                None => self.write_row(),
-            },
-            RowStep::Write => {
-                (result.child::<(), JobMutationError>()?)
-                    .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
-                self.next_row()
-            }
+    fn next(&mut self, result: IoResult) -> Result<Next<ArchiveInspection>, TransferError> {
+        if self.stopped {
+            return Err(match stops_of(result)?.cancelled {
+                true => TransferError::Cancelled,
+                false => TransferError::Interrupted,
+            });
         }
+        match result.event()? {
+            Event::Job(JobEvent::Finished(finished)) => match *finished {
+                Event::Child(outcome) => {
+                    let inspected = IoResult::Child(outcome);
+                    let found = inspected.child::<ArchiveInspection, TransferError>()?;
+                    Ok(Next::Done(found?))
+                }
+                other => Err(unexpected("the finished inspection", &other).into()),
+            },
+            Event::Job(JobEvent::Stopped) => {
+                self.stopped = true;
+                Ok(Next::Call(job_call(JobEffect::Stops)))
+            }
+            other => Err(unexpected("the finished inspection", &other).into()),
+        }
+    }
+}
+
+impl InspectArtifactOperation {
+    fn new(spec: &ExportRoCrateSpec, artifact: &ArtifactRef) -> Self {
+        let mut limits = spec.limits.clone();
+        limits.import_source_bytes = spec.limits.export_artifact_bytes;
+        limits.expanded_import_bytes = spec.limits.export_artifact_bytes;
+        limits.max_entries = limits.max_entries.saturating_add(2);
+        Self {
+            read: Some(ArchiveRead {
+                location: artifact.location.clone(),
+                size: artifact.size,
+                eln: false,
+                limits,
+                metadata_bytes: None,
+            }),
+            stopped: false,
+        }
+    }
+}
+
+/// Reads the entries of a stored artifact.
+#[derive(Debug, PartialEq)]
+struct ReadEntriesOperation {
+    read: Option<ArchiveRead>,
+}
+
+impl Operation for ReadEntriesOperation {
+    type Output = ArchiveInspection;
+    type Error = TransferError;
+
+    fn first(&mut self) -> Result<Next<ArchiveInspection>, TransferError> {
+        let read = (self.read.take())
+            .ok_or_else(|| TransferError::Retryable("the artifact was already read".into()))?;
+        let inspect = JobEffect::InspectArchive(Box::new(read));
+        Ok(Next::Call(job_call(inspect)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ArchiveInspection>, TransferError> {
+        match result.event()? {
+            Event::Job(JobEvent::ArchiveInspected(found)) => {
+                let (inspection, _) = found.map_err(TransferError::Permanent)?;
+                Ok(Next::Done(inspection))
+            }
+            other => Err(unexpected("the inspected artifact", &other).into()),
+        }
+    }
+}
+
+fn export_artifact(checkpoint: &ExportCheckpoint) -> Result<ArtifactRef, TransferError> {
+    (checkpoint.artifact.clone())
+        .ok_or_else(|| TransferError::Permanent("export artifact missing".into()))
+}
+
+/// The plain message of a refused export; a requirement failure names its findings.
+fn refusal_message(error: &TransferError) -> String {
+    match error {
+        TransferError::Refused(LinkFailure::RequirementsUnmet(findings)) => format!(
+            "the crate does not meet the repository's requirements: {}",
+            (findings.iter())
+                .map(|finding| finding.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        error => error.to_string(),
     }
 }
 

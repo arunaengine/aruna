@@ -41,144 +41,346 @@ use aruna_core::metadata::api::MetadataRawView;
 type Document = MetadataRegistryRecord;
 type PendingRows = Vec<(Vec<u8>, PendingMerge)>;
 
+/// The event a graph shows and the graph as JSON-LD, when there is one to snapshot.
+pub type Source = Option<(Ulid, String)>;
+
 /// How long other holders leave a new revision to the first holder before generating it.
 const FAILOVER_MS: u64 = 60_000;
 /// Background snapshot work at least this long is logged with its stages.
 const SLOW_WORK_MS: u64 = 300;
 
-fn overdue(now_ms: u64, document: &Document) -> bool {
-    now_ms.saturating_sub(document.updated_at_ms) > FAILOVER_MS
-}
-
-fn pending_rows(document: &Document) -> IoCall {
-    let prefix = document.document_id.to_bytes().to_vec();
-    IoCall::child(records::prefixed::<PendingMerge>(PENDING, prefix))
-}
-
-/// What the pending call of reading the current graph answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CurrentStep {
-    Capture,
-    Raw,
-    Status,
-    Export,
-}
-
-/// The materialized graph this node would snapshot, if it is ready. During materialization
-/// the graph is current before its status says so, which `materializing` states.
-pub(super) fn current(document: &Document, graph: Source, materializing: bool) -> CurrentOperation {
-    CurrentOperation {
+/// Brings the repository up to date, or reuses the last refresh when nothing changed. The
+/// caller holds the document's repository.
+pub fn refresh(node: &GitNode, document: &Document) -> RefreshOperation {
+    RefreshOperation {
+        node: node.clone(),
         document: document.clone(),
-        graph,
-        materializing,
-        step: CurrentStep::Capture,
+        now_ms: 0,
+        step: RefreshStep::Recent,
+        projection: None,
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct CurrentOperation {
+pub struct RefreshOperation {
+    node: GitNode,
     document: Document,
-    graph: Source,
-    materializing: bool,
-    step: CurrentStep,
+    now_ms: u64,
+    step: RefreshStep,
+    projection: Option<Projection>,
 }
 
-/// The event a graph shows and the graph as JSON-LD, when there is one to snapshot.
-pub type Source = Option<(Ulid, String)>;
-type CurrentTurn = Result<Next<Source>, GitError>;
-
-impl CurrentOperation {
-    fn read_raw(&mut self) -> CurrentTurn {
-        if let Some(graph) = self.graph.take() {
-            return Ok(Next::Done(Some(graph)));
-        }
-        self.step = CurrentStep::Raw;
-        let read = RawDisplayOperation::new(self.document.document_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
+/// What the pending call of a refresh answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefreshStep {
+    Recent,
+    Update,
+    Pending,
 }
 
-impl Operation for CurrentOperation {
-    type Output = Source;
+impl Operation for RefreshOperation {
+    type Output = Projection;
     type Error = GitError;
 
-    fn first(&mut self) -> CurrentTurn {
-        if self.materializing {
-            return self.read_raw();
-        }
-        // A job that published its graph, a late merge too, stores it only when it finishes, so
-        // until then the raw view can be older. A job still waiting for dependencies holds nothing.
-        Ok(Next::Call(IoCall::Page {
-            space: MATERIALIZATION_CAPTURE_KEYSPACE,
-            prefix: document_job_prefix(self.document.document_id),
-            after: None,
-            limit: 1,
-        }))
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
 
-    fn next(&mut self, result: IoResult) -> CurrentTurn {
-        let document = &self.document;
+    fn first(&mut self) -> UpdateTurn {
+        let known = recent(self.node.node(), &self.document, self.overdue());
+        Ok(Next::Call(IoCall::child(known)))
+    }
+
+    fn next(&mut self, result: IoResult) -> UpdateTurn {
         match self.step {
-            CurrentStep::Capture => {
-                let (rows, _) = result.page()?;
-                if !rows.is_empty() {
-                    return Ok(Next::Done(None));
+            RefreshStep::Recent => {
+                if let Some(known) = result.child::<Option<Projection>, GitError>()?? {
+                    return Ok(Next::Done(known));
                 }
-                self.read_raw()
+                self.step = RefreshStep::Update;
+                let run = update(&self.node, &self.document, None, false);
+                Ok(Next::Call(IoCall::child(run)))
             }
-            CurrentStep::Raw => {
-                let raw = result.child::<Option<MetadataRawView>, RawReadError>()?;
-                let raw = raw.map_err(|_| GitError::Unavailable)?;
-                if let Some(view) = raw {
-                    let raw = view.revision;
-                    return Ok(Next::Done(Some((raw.winning_event_id, raw.jsonld))));
+            RefreshStep::Update => {
+                self.projection = Some(result.child::<Projection, GitError>()??);
+                self.step = RefreshStep::Pending;
+                Ok(Next::Call(pending_rows(&self.document)))
+            }
+            RefreshStep::Pending => {
+                // Pushed metadata that still waits must be retried by the next refresh.
+                let rows = result.child::<PendingRows, GitError>()?;
+                let output = self.projection.take().ok_or(IoError::Unfinished)?;
+                if !rows.is_ok_and(|rows| rows.is_empty()) {
+                    return Ok(Next::Done(output));
                 }
-                let key = materialization_status_key(document.document_id).to_vec();
-                let load = records::load::<MaterializationStatusRecord>(
-                    MATERIALIZATION_STATUS_KEYSPACE,
-                    key,
-                );
-                self.step = CurrentStep::Status;
-                Ok(Next::Call(IoCall::child(load)))
+                let due = self.overdue();
+                let keep = keep_call(&self.node, &self.document, due, &output);
+                Ok(Next::Then {
+                    output,
+                    calls: vec![keep],
+                })
             }
-            CurrentStep::Status => {
-                let status = result.child::<Option<MaterializationStatusRecord>, GitError>()??;
-                let materializing = self.materializing;
-                let ready = status.is_some_and(|status| {
-                    (materializing || status.state == MaterializationState::Materialized)
-                        && status.event_id == document.last_event_id
+        }
+    }
+}
+
+impl RefreshOperation {
+    fn overdue(&self) -> bool {
+        overdue(self.now_ms, &self.document)
+    }
+}
+
+/// Called after materialization; nodes that do not hold the document have nothing to do.
+pub fn capture(node: &GitNode, record: &Document, graph: Source) -> CaptureOperation {
+    CaptureOperation {
+        held: Some(HeldCaptureOperation {
+            node: node.clone(),
+            record: record.clone(),
+            graph,
+            forgotten: false,
+        }),
+        document_id: record.document_id,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CaptureOperation {
+    held: Option<HeldCaptureOperation>,
+    document_id: Ulid,
+}
+
+impl Operation for CaptureOperation {
+    type Output = ();
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<()>, GitError> {
+        Ok(Next::Call(configured_call(self.document_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, GitError> {
+        let Some(held) = self.held.take() else {
+            result.child::<(), GitError>()??;
+            return Ok(Next::Done(()));
+        };
+        if !has_store(result)? {
+            return Ok(Next::Done(()));
+        }
+        let work = timed_work(self.document_id, held);
+        Ok(Next::Call(IoCall::child(work)))
+    }
+}
+
+/// The snapshot status, the projection, the layout of main when main exists, the document and
+/// whether a newer snapshot is still being made.
+pub type StatusView = (
+    Option<GitStatus>,
+    Projection,
+    Option<Layout>,
+    Document,
+    bool,
+);
+
+/// Reads the repository status. It never waits for a first snapshot either; a repository
+/// another run holds reports its last projection, or an empty pending state.
+pub fn status(node: &GitNode, auth: &AuthContext, id: Ulid) -> StatusOperation {
+    StatusOperation {
+        node: node.clone(),
+        auth: auth.clone(),
+        id,
+        step: StatusStep::Repository,
+        document: None,
+        viewed: None,
+        status: None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct StatusOperation {
+    node: GitNode,
+    auth: AuthContext,
+    id: Ulid,
+    step: StatusStep,
+    document: Option<Document>,
+    viewed: Option<Viewed>,
+    status: Option<GitStatus>,
+}
+
+type StatusTurn = Result<Next<StatusView>, GitError>;
+
+/// What the pending call of reading the repository status answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusStep {
+    Repository,
+    Busy,
+    Last,
+    View,
+    Status,
+    Layout,
+}
+
+impl Operation for StatusOperation {
+    type Output = StatusView;
+    type Error = GitError;
+
+    fn first(&mut self) -> StatusTurn {
+        let read = repository(self.node.node(), &self.auth, self.id, Permission::READ);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> StatusTurn {
+        match self.step {
+            StatusStep::Repository => {
+                let (document, _) = result.child::<Repository, GitError>()??;
+                self.document = Some(document);
+                self.step = StatusStep::Busy;
+                Ok(Next::Call(busy_call(self.id)))
+            }
+            StatusStep::Busy => {
+                if !git_flag(result)? {
+                    let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
+                    let run = view(&self.node, document);
+                    self.step = StatusStep::View;
+                    return Ok(Next::Call(IoCall::child(run)));
+                }
+                self.step = StatusStep::Last;
+                Ok(Next::Call(last_call(self.id)))
+            }
+            StatusStep::Last => {
+                let projection = kept_projection(result)?.unwrap_or_else(|| Projection {
+                    state: GitState::default(),
+                    records: Default::default(),
+                    holders: Vec::new(),
+                    writes: 0,
                 });
-                if !ready {
-                    return Ok(Next::Done(None));
-                }
-                let graph_iri = document.graph_iri.clone();
-                self.step = CurrentStep::Export;
-                Ok(Next::Call(metadata_call(MetadataEffect::ExportRoCrate {
-                    graph_iri,
-                })))
+                self.read_status((projection, true))
             }
-            CurrentStep::Export => match metadata_event(result)? {
-                MetadataEvent::RoCrateExportResult { jsonld, .. } => {
-                    Ok(Next::Done(Some((document.last_event_id, jsonld))))
-                }
+            StatusStep::View => {
+                let viewed = result.child::<Viewed, GitError>()??;
+                self.read_status(viewed)
+            }
+            StatusStep::Status => {
+                self.status = result.child::<Option<GitStatus>, GitError>()??;
+                let viewed = self.viewed.as_ref().ok_or(IoError::Unfinished)?;
+                let Some(main) = viewed.0.state.refs.get("refs/heads/main") else {
+                    return self.finish(None);
+                };
+                let effect = GitEffect::Layout {
+                    document_id: self.id,
+                    revision: main.clone(),
+                };
+                self.step = StatusStep::Layout;
+                Ok(Next::Call(git_call(effect, self.auth.user_id)))
+            }
+            StatusStep::Layout => match git_event(result)? {
+                GitEvent::Layout(layout) => self.finish(layout),
                 _ => Err(GitError::Unavailable),
             },
         }
     }
 }
 
-/// What the pending call of updating a repository answers.
+impl StatusOperation {
+    fn read_status(&mut self, viewed: Viewed) -> StatusTurn {
+        self.viewed = Some(viewed);
+        self.step = StatusStep::Status;
+        let key = self.id.to_bytes().to_vec();
+        Ok(Next::Call(IoCall::child(records::load::<GitStatus>(
+            STATUS, key,
+        ))))
+    }
+
+    fn finish(&mut self, layout: Option<Layout>) -> StatusTurn {
+        let (projection, pending) = self.viewed.take().ok_or(IoError::Unfinished)?;
+        let document = self.document.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Done((
+            self.status.take(),
+            projection,
+            layout,
+            document,
+            pending,
+        )))
+    }
+}
+
+/// Exports one revision as RO-Crate metadata.
+pub fn export(node: &GitNode, auth: &AuthContext, id: Ulid, revision: String) -> ExportOperation {
+    ExportOperation {
+        node: node.clone(),
+        auth: auth.clone(),
+        id,
+        revision,
+        step: ExportStep::Document,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ExportOperation {
+    node: GitNode,
+    auth: AuthContext,
+    id: Ulid,
+    revision: String,
+    step: ExportStep,
+}
+
+/// What the pending call of exporting a revision answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UpdateStep {
-    Project,
-    Pending,
-    Current,
-    Canonical,
-    Misplaced,
-    Generate,
-    Reproject,
-    Checkpoint,
-    Final,
+enum ExportStep {
+    Document,
+    View,
+    Resolve,
+    Export,
+}
+
+impl Operation for ExportOperation {
+    type Output = Bytes;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<Bytes>, GitError> {
+        let access = document(&self.auth, self.id, Permission::READ);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Bytes>, GitError> {
+        let actor = self.auth.user_id;
+        match self.step {
+            ExportStep::Document => {
+                let document = result.child::<Document, GitError>()??;
+                self.step = ExportStep::View;
+                Ok(Next::Call(IoCall::child(read_view(&self.node, &document))))
+            }
+            ExportStep::View => {
+                result.child::<Viewed, GitError>()??;
+                let known = GitEffect::Resolve {
+                    document_id: self.id,
+                    revision: self.revision.clone(),
+                };
+                self.step = ExportStep::Resolve;
+                Ok(Next::Call(git_call(known, actor)))
+            }
+            ExportStep::Resolve => {
+                if !matches!(git_event(result)?, GitEvent::Resolved(Some(_))) {
+                    return Err(GitError::NotFound);
+                }
+                let effect = GitEffect::Export {
+                    document_id: self.id,
+                    revision: std::mem::take(&mut self.revision),
+                };
+                self.step = ExportStep::Export;
+                Ok(Next::Call(git_call(effect, actor)))
+            }
+            ExportStep::Export => {
+                let GitEvent::Exported(bytes) = git_event(result)? else {
+                    return Err(GitError::Unavailable);
+                };
+                let exported: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|_| GitError::Unavailable)?;
+                if exported.get("error").is_some() {
+                    return Err(GitError::Invalid);
+                }
+                Ok(Next::Done(bytes))
+            }
+        }
+    }
 }
 
 /// Projects the records, applies pushed metadata, then publishes a missing snapshot or a due
@@ -215,6 +417,90 @@ struct UpdateOperation {
 }
 
 type UpdateTurn = Result<Next<Projection>, GitError>;
+
+/// What the pending call of updating a repository answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpdateStep {
+    Project,
+    Pending,
+    Current,
+    Canonical,
+    Misplaced,
+    Generate,
+    Reproject,
+    Checkpoint,
+    Final,
+}
+
+impl Operation for UpdateOperation {
+    type Output = Projection;
+    type Error = GitError;
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.stages.report()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.stages.stamp(now_ms);
+    }
+
+    fn first(&mut self) -> UpdateTurn {
+        self.stages.start("git_project");
+        self.project(UpdateStep::Project)
+    }
+
+    fn next(&mut self, result: IoResult) -> UpdateTurn {
+        self.stages.stop();
+        match self.step {
+            UpdateStep::Project => {
+                self.projection = Some(result.child::<Projection, GitError>()??);
+                self.step = UpdateStep::Pending;
+                let apply = pending::apply(&self.node, &self.document);
+                Ok(Next::Call(IoCall::child(apply)))
+            }
+            UpdateStep::Pending => {
+                if let Err(error) = result.child::<(), GitError>()? {
+                    let document_id = self.document.document_id;
+                    warn!(%document_id, %error, "Pushed metadata waits");
+                }
+                self.step = UpdateStep::Current;
+                self.stages.start("git_source");
+                let graph = self.graph.clone();
+                let read = current(&self.document, graph, self.materializing);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            UpdateStep::Current => self.canonicalize(result.child::<Source, GitError>()??),
+            UpdateStep::Canonical => self.with_digest(canonical_answer(result)?),
+            UpdateStep::Misplaced => {
+                // A switch records no digest, so the next refresh confirms the new snapshot.
+                match git_event(result)? {
+                    GitEvent::Layout(Some(Layout::Arc)) => self.generate(None),
+                    _ => self.fold(),
+                }
+            }
+            UpdateStep::Generate => {
+                result.child::<(), GitError>()??;
+                self.project(UpdateStep::Reproject)
+            }
+            UpdateStep::Reproject => {
+                self.projection = Some(result.child::<Projection, GitError>()??);
+                self.fold()
+            }
+            // A missing checkpoint only delays folding; it must never fail the request.
+            UpdateStep::Checkpoint => match result.child::<GitRecord, GitError>()? {
+                Ok(_) => self.project(UpdateStep::Final),
+                Err(error) => {
+                    warn!(%error, "Git checkpoint not written");
+                    self.finish()
+                }
+            },
+            UpdateStep::Final => {
+                self.projection = Some(result.child::<Projection, GitError>()??);
+                self.finish()
+            }
+        }
+    }
+}
 
 impl UpdateOperation {
     fn projection(&self) -> Result<&Projection, IoError> {
@@ -310,195 +596,148 @@ impl UpdateOperation {
     }
 }
 
-impl Operation for UpdateOperation {
-    type Output = Projection;
-    type Error = GitError;
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.stages.report()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.stages.stamp(now_ms);
-    }
-
-    fn first(&mut self) -> UpdateTurn {
-        self.stages.start("git_project");
-        self.project(UpdateStep::Project)
-    }
-
-    fn next(&mut self, result: IoResult) -> UpdateTurn {
-        self.stages.stop();
-        match self.step {
-            UpdateStep::Project => {
-                self.projection = Some(result.child::<Projection, GitError>()??);
-                self.step = UpdateStep::Pending;
-                let apply = pending::apply(&self.node, &self.document);
-                Ok(Next::Call(IoCall::child(apply)))
-            }
-            UpdateStep::Pending => {
-                if let Err(error) = result.child::<(), GitError>()? {
-                    let document_id = self.document.document_id;
-                    warn!(%document_id, %error, "Pushed metadata waits");
-                }
-                self.step = UpdateStep::Current;
-                self.stages.start("git_source");
-                let graph = self.graph.clone();
-                let read = current(&self.document, graph, self.materializing);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            UpdateStep::Current => self.canonicalize(result.child::<Source, GitError>()??),
-            UpdateStep::Canonical => self.with_digest(canonical_answer(result)?),
-            UpdateStep::Misplaced => {
-                // A switch records no digest, so the next refresh confirms the new snapshot.
-                match git_event(result)? {
-                    GitEvent::Layout(Some(Layout::Arc)) => self.generate(None),
-                    _ => self.fold(),
-                }
-            }
-            UpdateStep::Generate => {
-                result.child::<(), GitError>()??;
-                self.project(UpdateStep::Reproject)
-            }
-            UpdateStep::Reproject => {
-                self.projection = Some(result.child::<Projection, GitError>()??);
-                self.fold()
-            }
-            // A missing checkpoint only delays folding; it must never fail the request.
-            UpdateStep::Checkpoint => match result.child::<GitRecord, GitError>()? {
-                Ok(_) => self.project(UpdateStep::Final),
-                Err(error) => {
-                    warn!(%error, "Git checkpoint not written");
-                    self.finish()
-                }
-            },
-            UpdateStep::Final => {
-                self.projection = Some(result.child::<Projection, GitError>()??);
-                self.finish()
-            }
-        }
-    }
-}
-
-/// What the pending call of a refresh answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RefreshStep {
-    Recent,
-    Update,
-    Pending,
-}
-
-/// Brings the repository up to date, or reuses the last refresh when nothing changed. The
-/// caller holds the document's repository.
-pub fn refresh(node: &GitNode, document: &Document) -> RefreshOperation {
-    RefreshOperation {
-        node: node.clone(),
+/// The materialized graph this node would snapshot, if it is ready. During materialization
+/// the graph is current before its status says so, which `materializing` states.
+pub(super) fn current(document: &Document, graph: Source, materializing: bool) -> CurrentOperation {
+    CurrentOperation {
         document: document.clone(),
-        now_ms: 0,
-        step: RefreshStep::Recent,
-        projection: None,
+        graph,
+        materializing,
+        step: CurrentStep::Capture,
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub struct RefreshOperation {
-    node: GitNode,
+pub(super) struct CurrentOperation {
     document: Document,
-    now_ms: u64,
-    step: RefreshStep,
-    projection: Option<Projection>,
+    graph: Source,
+    materializing: bool,
+    step: CurrentStep,
 }
 
-impl RefreshOperation {
-    fn overdue(&self) -> bool {
-        overdue(self.now_ms, &self.document)
-    }
+type CurrentTurn = Result<Next<Source>, GitError>;
+
+/// What the pending call of reading the current graph answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CurrentStep {
+    Capture,
+    Raw,
+    Status,
+    Export,
 }
 
-/// Keeps a projection for later refreshes under the state it was made in.
-fn keep_call(node: &GitNode, document: &Document, due: bool, projection: &Projection) -> IoCall {
-    let made = inputs(node.node(), document, due);
-    remember_call(document.document_id, made, projection)
-}
-
-impl Operation for RefreshOperation {
-    type Output = Projection;
+impl Operation for CurrentOperation {
+    type Output = Source;
     type Error = GitError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn first(&mut self) -> CurrentTurn {
+        if self.materializing {
+            return self.read_raw();
+        }
+        // A job that published its graph, a late merge too, stores it only when it finishes, so
+        // until then the raw view can be older. A job still waiting for dependencies holds nothing.
+        Ok(Next::Call(IoCall::Page {
+            space: MATERIALIZATION_CAPTURE_KEYSPACE,
+            prefix: document_job_prefix(self.document.document_id),
+            after: None,
+            limit: 1,
+        }))
     }
 
-    fn first(&mut self) -> UpdateTurn {
-        let known = recent(self.node.node(), &self.document, self.overdue());
-        Ok(Next::Call(IoCall::child(known)))
-    }
-
-    fn next(&mut self, result: IoResult) -> UpdateTurn {
+    fn next(&mut self, result: IoResult) -> CurrentTurn {
+        let document = &self.document;
         match self.step {
-            RefreshStep::Recent => {
-                if let Some(known) = result.child::<Option<Projection>, GitError>()?? {
-                    return Ok(Next::Done(known));
+            CurrentStep::Capture => {
+                let (rows, _) = result.page()?;
+                if !rows.is_empty() {
+                    return Ok(Next::Done(None));
                 }
-                self.step = RefreshStep::Update;
-                let run = update(&self.node, &self.document, None, false);
-                Ok(Next::Call(IoCall::child(run)))
+                self.read_raw()
             }
-            RefreshStep::Update => {
-                self.projection = Some(result.child::<Projection, GitError>()??);
-                self.step = RefreshStep::Pending;
-                Ok(Next::Call(pending_rows(&self.document)))
-            }
-            RefreshStep::Pending => {
-                // Pushed metadata that still waits must be retried by the next refresh.
-                let rows = result.child::<PendingRows, GitError>()?;
-                let output = self.projection.take().ok_or(IoError::Unfinished)?;
-                if !rows.is_ok_and(|rows| rows.is_empty()) {
-                    return Ok(Next::Done(output));
+            CurrentStep::Raw => {
+                let raw = result.child::<Option<MetadataRawView>, RawReadError>()?;
+                let raw = raw.map_err(|_| GitError::Unavailable)?;
+                if let Some(view) = raw {
+                    let raw = view.revision;
+                    return Ok(Next::Done(Some((raw.winning_event_id, raw.jsonld))));
                 }
-                let due = self.overdue();
-                let keep = keep_call(&self.node, &self.document, due, &output);
-                Ok(Next::Then {
-                    output,
-                    calls: vec![keep],
-                })
+                let key = materialization_status_key(document.document_id).to_vec();
+                let load = records::load::<MaterializationStatusRecord>(
+                    MATERIALIZATION_STATUS_KEYSPACE,
+                    key,
+                );
+                self.step = CurrentStep::Status;
+                Ok(Next::Call(IoCall::child(load)))
             }
+            CurrentStep::Status => {
+                let status = result.child::<Option<MaterializationStatusRecord>, GitError>()??;
+                let materializing = self.materializing;
+                let ready = status.is_some_and(|status| {
+                    (materializing || status.state == MaterializationState::Materialized)
+                        && status.event_id == document.last_event_id
+                });
+                if !ready {
+                    return Ok(Next::Done(None));
+                }
+                let graph_iri = document.graph_iri.clone();
+                self.step = CurrentStep::Export;
+                Ok(Next::Call(metadata_call(MetadataEffect::ExportRoCrate {
+                    graph_iri,
+                })))
+            }
+            CurrentStep::Export => match metadata_event(result)? {
+                MetadataEvent::RoCrateExportResult { jsonld, .. } => {
+                    Ok(Next::Done(Some((document.last_event_id, jsonld))))
+                }
+                _ => Err(GitError::Unavailable),
+            },
         }
     }
 }
 
-/// Refreshes one document under its repository hold and logs a failure.
-pub(super) fn held_refresh(node: &GitNode, document: &Document) -> HeldRefreshOperation {
-    HeldRefreshOperation {
-        refresh: Some(refresh(node, document)),
-        document_id: document.document_id,
+impl CurrentOperation {
+    fn read_raw(&mut self) -> CurrentTurn {
+        if let Some(graph) = self.graph.take() {
+            return Ok(Next::Done(Some(graph)));
+        }
+        self.step = CurrentStep::Raw;
+        let read = RawDisplayOperation::new(self.document.document_id);
+        Ok(Next::Call(IoCall::child(read)))
     }
 }
 
+/// Snapshots the materialized graph under the repository hold.
 #[derive(Debug, PartialEq)]
-pub(super) struct HeldRefreshOperation {
-    refresh: Option<RefreshOperation>,
-    document_id: Ulid,
+struct HeldCaptureOperation {
+    node: GitNode,
+    record: Document,
+    graph: Source,
+    forgotten: bool,
 }
 
-impl Operation for HeldRefreshOperation {
+impl Operation for HeldCaptureOperation {
     type Output = ();
     type Error = GitError;
 
     fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::GitRepository(self.document_id))
+        Some(HoldScope::GitRepository(self.record.document_id))
     }
 
     fn first(&mut self) -> Result<Next<()>, GitError> {
-        let refresh = self.refresh.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(refresh)))
+        Ok(Next::Call(forget_call(self.record.document_id)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, GitError> {
-        if let Err(error) = result.child::<Projection, GitError>()? {
-            warn!(document_id = %self.document_id, %error, "Git refresh failed");
+        if !self.forgotten {
+            self.forgotten = true;
+            noted(result)?;
+            let run = update(&self.node, &self.record, self.graph.take(), true);
+            return Ok(Next::Call(IoCall::child(run)));
         }
-        Ok(Next::Done(()))
+        match result.child::<Projection, GitError>()? {
+            Ok(_) | Err(GitError::NotHolder) => Ok(Next::Done(())),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -548,23 +787,6 @@ impl Operation for TimedWorkOperation {
     }
 }
 
-/// Starts the full refresh once beside the caller, while a background slot is free. A lost
-/// run is found again by the next read; what it acts on is stored durably.
-fn background_call(node: &GitNode, document: &Document) -> IoCall {
-    let id = document.document_id;
-    let run = timed_work(id, held_refresh(node, document));
-    refresh_once_call(id, boxed_suboperation(run, |_| Event::Delayed))
-}
-
-/// What the pending call of viewing a repository answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ViewStep {
-    Recent,
-    Project,
-    Pending,
-    Background,
-}
-
 /// Like [`refresh`] for reads, which never wait for a snapshot. When the records lag behind
 /// the metadata, pushed metadata waits or a checkpoint is due, the full refresh runs in the
 /// background and `true` marks the projection as pending. Holds the repository.
@@ -590,27 +812,13 @@ pub(super) struct ViewOperation {
 type Viewed = (Projection, bool);
 type ViewTurn = Result<Next<Viewed>, GitError>;
 
-impl ViewOperation {
-    fn overdue(&self) -> bool {
-        overdue(self.now_ms, &self.document)
-    }
-
-    fn settle(&mut self, waiting: bool) -> ViewTurn {
-        let projection = self.projection.as_ref().ok_or(IoError::Unfinished)?;
-        let pending = waiting
-            || projection.state.revision != Some(self.document.last_event_id)
-            || publish::uncovered(&projection.records).len() > CHECKPOINT_AFTER;
-        if pending {
-            self.step = ViewStep::Background;
-            return Ok(Next::Call(background_call(&self.node, &self.document)));
-        }
-        let keep = keep_call(&self.node, &self.document, self.overdue(), projection);
-        let projection = self.projection.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Then {
-            output: (projection, false),
-            calls: vec![keep],
-        })
-    }
+/// What the pending call of viewing a repository answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewStep {
+    Recent,
+    Project,
+    Pending,
+    Background,
 }
 
 impl Operation for ViewOperation {
@@ -658,12 +866,62 @@ impl Operation for ViewOperation {
     }
 }
 
-/// What the pending call of a read view answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReadStep {
-    Busy,
-    Last,
-    View,
+impl ViewOperation {
+    fn overdue(&self) -> bool {
+        overdue(self.now_ms, &self.document)
+    }
+
+    fn settle(&mut self, waiting: bool) -> ViewTurn {
+        let projection = self.projection.as_ref().ok_or(IoError::Unfinished)?;
+        let pending = waiting
+            || projection.state.revision != Some(self.document.last_event_id)
+            || publish::uncovered(&projection.records).len() > CHECKPOINT_AFTER;
+        if pending {
+            self.step = ViewStep::Background;
+            return Ok(Next::Call(background_call(&self.node, &self.document)));
+        }
+        let keep = keep_call(&self.node, &self.document, self.overdue(), projection);
+        let projection = self.projection.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Then {
+            output: (projection, false),
+            calls: vec![keep],
+        })
+    }
+}
+
+/// Refreshes one document under its repository hold and logs a failure.
+pub(super) fn held_refresh(node: &GitNode, document: &Document) -> HeldRefreshOperation {
+    HeldRefreshOperation {
+        refresh: Some(refresh(node, document)),
+        document_id: document.document_id,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct HeldRefreshOperation {
+    refresh: Option<RefreshOperation>,
+    document_id: Ulid,
+}
+
+impl Operation for HeldRefreshOperation {
+    type Output = ();
+    type Error = GitError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::GitRepository(self.document_id))
+    }
+
+    fn first(&mut self) -> Result<Next<()>, GitError> {
+        let refresh = self.refresh.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(refresh)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, GitError> {
+        if let Err(error) = result.child::<Projection, GitError>()? {
+            warn!(document_id = %self.document_id, %error, "Git refresh failed");
+        }
+        Ok(Next::Done(()))
+    }
 }
 
 /// [`view`] without waiting behind a running snapshot: while one holds the repository, the last
@@ -683,11 +941,12 @@ pub(super) struct ReadViewOperation {
     step: ReadStep,
 }
 
-impl ReadViewOperation {
-    fn view(&mut self) -> ViewTurn {
-        self.step = ReadStep::View;
-        Ok(Next::Call(IoCall::child(view(&self.node, &self.document))))
-    }
+/// What the pending call of a read view answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadStep {
+    Busy,
+    Last,
+    View,
 }
 
 impl Operation for ReadViewOperation {
@@ -716,292 +975,34 @@ impl Operation for ReadViewOperation {
     }
 }
 
-/// Called after materialization; nodes that do not hold the document have nothing to do.
-pub fn capture(node: &GitNode, record: &Document, graph: Source) -> CaptureOperation {
-    CaptureOperation {
-        held: Some(HeldCaptureOperation {
-            node: node.clone(),
-            record: record.clone(),
-            graph,
-            forgotten: false,
-        }),
-        document_id: record.document_id,
+impl ReadViewOperation {
+    fn view(&mut self) -> ViewTurn {
+        self.step = ReadStep::View;
+        Ok(Next::Call(IoCall::child(view(&self.node, &self.document))))
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub struct CaptureOperation {
-    held: Option<HeldCaptureOperation>,
-    document_id: Ulid,
+fn overdue(now_ms: u64, document: &Document) -> bool {
+    now_ms.saturating_sub(document.updated_at_ms) > FAILOVER_MS
 }
 
-impl Operation for CaptureOperation {
-    type Output = ();
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<()>, GitError> {
-        Ok(Next::Call(configured_call(self.document_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, GitError> {
-        let Some(held) = self.held.take() else {
-            result.child::<(), GitError>()??;
-            return Ok(Next::Done(()));
-        };
-        if !has_store(result)? {
-            return Ok(Next::Done(()));
-        }
-        let work = timed_work(self.document_id, held);
-        Ok(Next::Call(IoCall::child(work)))
-    }
+fn pending_rows(document: &Document) -> IoCall {
+    let prefix = document.document_id.to_bytes().to_vec();
+    IoCall::child(records::prefixed::<PendingMerge>(PENDING, prefix))
 }
 
-/// Snapshots the materialized graph under the repository hold.
-#[derive(Debug, PartialEq)]
-struct HeldCaptureOperation {
-    node: GitNode,
-    record: Document,
-    graph: Source,
-    forgotten: bool,
+/// Keeps a projection for later refreshes under the state it was made in.
+fn keep_call(node: &GitNode, document: &Document, due: bool, projection: &Projection) -> IoCall {
+    let made = inputs(node.node(), document, due);
+    remember_call(document.document_id, made, projection)
 }
 
-impl Operation for HeldCaptureOperation {
-    type Output = ();
-    type Error = GitError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::GitRepository(self.record.document_id))
-    }
-
-    fn first(&mut self) -> Result<Next<()>, GitError> {
-        Ok(Next::Call(forget_call(self.record.document_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, GitError> {
-        if !self.forgotten {
-            self.forgotten = true;
-            noted(result)?;
-            let run = update(&self.node, &self.record, self.graph.take(), true);
-            return Ok(Next::Call(IoCall::child(run)));
-        }
-        match result.child::<Projection, GitError>()? {
-            Ok(_) | Err(GitError::NotHolder) => Ok(Next::Done(())),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-/// The snapshot status, the projection, the layout of main when main exists, the document and
-/// whether a newer snapshot is still being made.
-pub type StatusView = (
-    Option<GitStatus>,
-    Projection,
-    Option<Layout>,
-    Document,
-    bool,
-);
-
-/// What the pending call of reading the repository status answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StatusStep {
-    Repository,
-    Busy,
-    Last,
-    View,
-    Status,
-    Layout,
-}
-
-/// Reads the repository status. It never waits for a first snapshot either; a repository
-/// another run holds reports its last projection, or an empty pending state.
-pub fn status(node: &GitNode, auth: &AuthContext, id: Ulid) -> StatusOperation {
-    StatusOperation {
-        node: node.clone(),
-        auth: auth.clone(),
-        id,
-        step: StatusStep::Repository,
-        document: None,
-        viewed: None,
-        status: None,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct StatusOperation {
-    node: GitNode,
-    auth: AuthContext,
-    id: Ulid,
-    step: StatusStep,
-    document: Option<Document>,
-    viewed: Option<Viewed>,
-    status: Option<GitStatus>,
-}
-
-type StatusTurn = Result<Next<StatusView>, GitError>;
-
-impl StatusOperation {
-    fn read_status(&mut self, viewed: Viewed) -> StatusTurn {
-        self.viewed = Some(viewed);
-        self.step = StatusStep::Status;
-        let key = self.id.to_bytes().to_vec();
-        Ok(Next::Call(IoCall::child(records::load::<GitStatus>(
-            STATUS, key,
-        ))))
-    }
-
-    fn finish(&mut self, layout: Option<Layout>) -> StatusTurn {
-        let (projection, pending) = self.viewed.take().ok_or(IoError::Unfinished)?;
-        let document = self.document.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Done((
-            self.status.take(),
-            projection,
-            layout,
-            document,
-            pending,
-        )))
-    }
-}
-
-impl Operation for StatusOperation {
-    type Output = StatusView;
-    type Error = GitError;
-
-    fn first(&mut self) -> StatusTurn {
-        let read = repository(self.node.node(), &self.auth, self.id, Permission::READ);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> StatusTurn {
-        match self.step {
-            StatusStep::Repository => {
-                let (document, _) = result.child::<Repository, GitError>()??;
-                self.document = Some(document);
-                self.step = StatusStep::Busy;
-                Ok(Next::Call(busy_call(self.id)))
-            }
-            StatusStep::Busy => {
-                if !git_flag(result)? {
-                    let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
-                    let run = view(&self.node, document);
-                    self.step = StatusStep::View;
-                    return Ok(Next::Call(IoCall::child(run)));
-                }
-                self.step = StatusStep::Last;
-                Ok(Next::Call(last_call(self.id)))
-            }
-            StatusStep::Last => {
-                let projection = kept_projection(result)?.unwrap_or_else(|| Projection {
-                    state: GitState::default(),
-                    records: Default::default(),
-                    holders: Vec::new(),
-                    writes: 0,
-                });
-                self.read_status((projection, true))
-            }
-            StatusStep::View => {
-                let viewed = result.child::<Viewed, GitError>()??;
-                self.read_status(viewed)
-            }
-            StatusStep::Status => {
-                self.status = result.child::<Option<GitStatus>, GitError>()??;
-                let viewed = self.viewed.as_ref().ok_or(IoError::Unfinished)?;
-                let Some(main) = viewed.0.state.refs.get("refs/heads/main") else {
-                    return self.finish(None);
-                };
-                let effect = GitEffect::Layout {
-                    document_id: self.id,
-                    revision: main.clone(),
-                };
-                self.step = StatusStep::Layout;
-                Ok(Next::Call(git_call(effect, self.auth.user_id)))
-            }
-            StatusStep::Layout => match git_event(result)? {
-                GitEvent::Layout(layout) => self.finish(layout),
-                _ => Err(GitError::Unavailable),
-            },
-        }
-    }
-}
-
-/// What the pending call of exporting a revision answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExportStep {
-    Document,
-    View,
-    Resolve,
-    Export,
-}
-
-/// Exports one revision as RO-Crate metadata.
-pub fn export(node: &GitNode, auth: &AuthContext, id: Ulid, revision: String) -> ExportOperation {
-    ExportOperation {
-        node: node.clone(),
-        auth: auth.clone(),
-        id,
-        revision,
-        step: ExportStep::Document,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct ExportOperation {
-    node: GitNode,
-    auth: AuthContext,
-    id: Ulid,
-    revision: String,
-    step: ExportStep,
-}
-
-impl Operation for ExportOperation {
-    type Output = Bytes;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<Bytes>, GitError> {
-        let access = document(&self.auth, self.id, Permission::READ);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Bytes>, GitError> {
-        let actor = self.auth.user_id;
-        match self.step {
-            ExportStep::Document => {
-                let document = result.child::<Document, GitError>()??;
-                self.step = ExportStep::View;
-                Ok(Next::Call(IoCall::child(read_view(&self.node, &document))))
-            }
-            ExportStep::View => {
-                result.child::<Viewed, GitError>()??;
-                let known = GitEffect::Resolve {
-                    document_id: self.id,
-                    revision: self.revision.clone(),
-                };
-                self.step = ExportStep::Resolve;
-                Ok(Next::Call(git_call(known, actor)))
-            }
-            ExportStep::Resolve => {
-                if !matches!(git_event(result)?, GitEvent::Resolved(Some(_))) {
-                    return Err(GitError::NotFound);
-                }
-                let effect = GitEffect::Export {
-                    document_id: self.id,
-                    revision: std::mem::take(&mut self.revision),
-                };
-                self.step = ExportStep::Export;
-                Ok(Next::Call(git_call(effect, actor)))
-            }
-            ExportStep::Export => {
-                let GitEvent::Exported(bytes) = git_event(result)? else {
-                    return Err(GitError::Unavailable);
-                };
-                let exported: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|_| GitError::Unavailable)?;
-                if exported.get("error").is_some() {
-                    return Err(GitError::Invalid);
-                }
-                Ok(Next::Done(bytes))
-            }
-        }
-    }
+/// Starts the full refresh once beside the caller, while a background slot is free. A lost
+/// run is found again by the next read; what it acts on is stored durably.
+fn background_call(node: &GitNode, document: &Document) -> IoCall {
+    let id = document.document_id;
+    let run = timed_work(id, held_refresh(node, document));
+    refresh_once_call(id, boxed_suboperation(run, |_| Event::Delayed))
 }
 
 #[cfg(test)]

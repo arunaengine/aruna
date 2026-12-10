@@ -46,6 +46,13 @@ use crate::connectors::resolver::{ResolveBindingInput, ResolveBindingOperation};
 use crate::s3::bucket::dataset::{BucketMetadataError, BucketMetadataOperation};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 
+/// Current files one runs lookup reads at most; a larger scope answers incomplete.
+const RUN_SCAN_LIMIT: usize = 5000;
+/// Runs one lookup names at most.
+const RUN_LIMIT: usize = 50;
+
+type OriginTurn<T> = Result<Next<T>, OriginError>;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum OriginError {
     #[error("bucket not found")]
@@ -86,22 +93,6 @@ pub struct SourcePlace {
     pub connector_name: Option<String>,
 }
 
-fn places(source: &VersionSourceBinding) -> Vec<SourcePlace> {
-    (0..source.source_count())
-        .filter_map(|slot| source.source_at(slot))
-        .map(|single| place(&single))
-        .collect()
-}
-
-fn place(single: &VersionSourceBinding) -> SourcePlace {
-    SourcePlace {
-        url: public_source_url(&single.descriptor),
-        path: single.descriptor.source_path.clone(),
-        connector_id: single.connector_id,
-        connector_name: None,
-    }
-}
-
 /// One source of a version with this node's measurements of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceHealth {
@@ -110,95 +101,35 @@ pub struct SourceHealth {
     pub stats: Option<SourceStats>,
 }
 
-type OriginTurn<T> = Result<Next<T>, OriginError>;
-
-fn storage(error: impl std::fmt::Display) -> OriginError {
-    OriginError::Storage(error.to_string())
+/// Everything file readers see about one version's origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OriginView {
+    pub version_id: Ulid,
+    /// The global id, for a version of a distributed bucket.
+    pub global: Option<GlobalId>,
+    pub created_by: UserId,
+    pub created_at: SystemTime,
+    pub origin: Option<VersionOrigin>,
+    pub hop: Option<SyncHop>,
+    pub source: Option<SourceView>,
+    /// What a dataset may add about the origin: never users, devices or storage paths.
+    pub projection: Vec<OriginProjection>,
+    /// The bucket's metadata now; it may have changed since the version was made.
+    pub bucket_metadata: Option<BucketMetadata>,
+    /// What the metadata's identifier rules find in the key and source URL.
+    pub identifiers: Vec<Identifier>,
+    /// The BLAKE3 of the bytes, for a materialized version only; never a reference identity.
+    pub content_hash: Option<[u8; 32]>,
+    /// The size of exactly this version: its stored blob, or a reference's observed length.
+    pub size: Option<u64>,
 }
 
-#[derive(Debug, PartialEq)]
-enum VersionStep {
-    Head,
-    Version(Ulid),
-    Root(Ulid, Box<BlobVersion>),
-}
-
-/// Reads `version_id`, or the current version, of a local bucket's key, with its source root.
-#[derive(Debug, PartialEq)]
-struct ReadVersionOperation {
-    bucket: String,
-    key: String,
-    version_id: Option<Ulid>,
-    step: VersionStep,
-}
-
-type VersionTurn = OriginTurn<(Ulid, BlobVersion)>;
-
-impl ReadVersionOperation {
-    fn new(bucket: &str, key: &str, version_id: Option<Ulid>) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            version_id,
-            step: VersionStep::Head,
-        }
-    }
-
-    fn read_version(&mut self, version_id: Ulid) -> VersionTurn {
-        let row = VersionKey::new(&self.bucket, &self.key, version_id)
-            .to_bytes()
-            .map_err(storage)?;
-        self.step = VersionStep::Version(version_id);
-        Ok(Next::Call(read_row(BLOB_VERSIONS_KEYSPACE, row)))
-    }
-}
-
-impl Operation for ReadVersionOperation {
-    type Output = (Ulid, BlobVersion);
-    type Error = OriginError;
-
-    fn first(&mut self) -> VersionTurn {
-        if let Some(version_id) = self.version_id {
-            return self.read_version(version_id);
-        }
-        let head = BlobHeadKey::new(&self.bucket, &self.key)
-            .to_bytes()
-            .map_err(storage)?;
-        Ok(Next::Call(read_row(BLOB_HEAD_KEYSPACE, head)))
-    }
-
-    fn next(&mut self, result: IoResult) -> VersionTurn {
-        match std::mem::replace(&mut self.step, VersionStep::Head) {
-            VersionStep::Head => {
-                let value = result.value()?.ok_or(OriginError::VersionMissing)?;
-                let pointer = CurrentVersionPointer::from_bytes(&value).map_err(storage)?;
-                self.read_version(pointer.version_id)
-            }
-            VersionStep::Version(version_id) => {
-                let value = result.value()?.ok_or(OriginError::VersionMissing)?;
-                let version = BlobVersion::from_bytes(&value).map_err(storage)?;
-                // The source's public address comes from the root this node keeps once.
-                let Some(digest) = named_root(&version) else {
-                    return Ok(Next::Done((version_id, version)));
-                };
-                self.step = VersionStep::Root(version_id, Box::new(version));
-                Ok(Next::Call(Effect::Storage(read_root(digest, None)).into()))
-            }
-            VersionStep::Root(version_id, version) => {
-                let root = parse_root(result.event()?).map_err(storage)?;
-                let root = root.ok_or_else(|| storage("the source root record is missing"))?;
-                let version = hydrated(*version, &root).map_err(OriginError::Storage)?;
-                Ok(Next::Done((version_id, version)))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum HealthStep {
-    Version,
-    Resolve,
-    Measure,
+/// The runs whose results are current files of a bucket under a prefix, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BucketRuns {
+    pub run_ids: Vec<Ulid>,
+    /// Every current file under the prefix was read and no run was left out.
+    pub complete: bool,
 }
 
 /// This node's measurements of every source of `version_id`, or of the current version, in the
@@ -214,7 +145,58 @@ pub struct SourceHealthOperation {
     step: HealthStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum HealthStep {
+    Version,
+    Resolve,
+    Measure,
+}
+
 type HealthTurn = OriginTurn<Vec<SourceHealth>>;
+
+impl Operation for SourceHealthOperation {
+    type Output = Vec<SourceHealth>;
+    type Error = OriginError;
+
+    fn first(&mut self) -> HealthTurn {
+        let read = ReadVersionOperation::new(&self.bucket, &self.key, self.version_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> HealthTurn {
+        match self.step {
+            HealthStep::Version => {
+                let (_, version) = result.child::<(Ulid, BlobVersion), OriginError>()??;
+                let binding = match version.state {
+                    BlobVersionState::Reference { source, .. }
+                    | BlobVersionState::Materialized {
+                        source: Some(source),
+                        ..
+                    }
+                    | BlobVersionState::PendingContent {
+                        source: Some(source),
+                        ..
+                    } => source,
+                    _ => return Ok(Next::Done(Vec::new())),
+                };
+                self.pending = (0..binding.source_count())
+                    .filter_map(|slot| binding.source_at(slot))
+                    .collect();
+                self.resolve_next()
+            }
+            HealthStep::Resolve => {
+                let access = result.child::<ResolvedSourceAccess, SourceResolutionError>()?;
+                let single = self.pending.pop_front().ok_or(IoError::Unfinished)?;
+                self.sources.push((place(&single), access.ok()));
+                self.resolve_next()
+            }
+            HealthStep::Measure => match result.event()?.into_staging() {
+                Ok(StagingSourceEvent::HealthResult { stats, .. }) => self.finish(stats),
+                _ => Err(storage("no source health answer")),
+            },
+        }
+    }
+}
 
 impl SourceHealthOperation {
     pub fn new(group_id: GroupId, (bucket, key): (&str, &str), version_id: Option<Ulid>) -> Self {
@@ -268,82 +250,6 @@ impl SourceHealthOperation {
     }
 }
 
-impl Operation for SourceHealthOperation {
-    type Output = Vec<SourceHealth>;
-    type Error = OriginError;
-
-    fn first(&mut self) -> HealthTurn {
-        let read = ReadVersionOperation::new(&self.bucket, &self.key, self.version_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> HealthTurn {
-        match self.step {
-            HealthStep::Version => {
-                let (_, version) = result.child::<(Ulid, BlobVersion), OriginError>()??;
-                let binding = match version.state {
-                    BlobVersionState::Reference { source, .. }
-                    | BlobVersionState::Materialized {
-                        source: Some(source),
-                        ..
-                    }
-                    | BlobVersionState::PendingContent {
-                        source: Some(source),
-                        ..
-                    } => source,
-                    _ => return Ok(Next::Done(Vec::new())),
-                };
-                self.pending = (0..binding.source_count())
-                    .filter_map(|slot| binding.source_at(slot))
-                    .collect();
-                self.resolve_next()
-            }
-            HealthStep::Resolve => {
-                let access = result.child::<ResolvedSourceAccess, SourceResolutionError>()?;
-                let single = self.pending.pop_front().ok_or(IoError::Unfinished)?;
-                self.sources.push((place(&single), access.ok()));
-                self.resolve_next()
-            }
-            HealthStep::Measure => match result.event()?.into_staging() {
-                Ok(StagingSourceEvent::HealthResult { stats, .. }) => self.finish(stats),
-                _ => Err(storage("no source health answer")),
-            },
-        }
-    }
-}
-
-/// Everything file readers see about one version's origin.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OriginView {
-    pub version_id: Ulid,
-    /// The global id, for a version of a distributed bucket.
-    pub global: Option<GlobalId>,
-    pub created_by: UserId,
-    pub created_at: SystemTime,
-    pub origin: Option<VersionOrigin>,
-    pub hop: Option<SyncHop>,
-    pub source: Option<SourceView>,
-    /// What a dataset may add about the origin: never users, devices or storage paths.
-    pub projection: Vec<OriginProjection>,
-    /// The bucket's metadata now; it may have changed since the version was made.
-    pub bucket_metadata: Option<BucketMetadata>,
-    /// What the metadata's identifier rules find in the key and source URL.
-    pub identifiers: Vec<Identifier>,
-    /// The BLAKE3 of the bytes, for a materialized version only; never a reference identity.
-    pub content_hash: Option<[u8; 32]>,
-    /// The size of exactly this version: its stored blob, or a reference's observed length.
-    pub size: Option<u64>,
-}
-
-#[derive(Debug, PartialEq)]
-enum OriginStep {
-    Bucket,
-    Version,
-    Metadata,
-    Size,
-    Connectors(Vec<usize>),
-}
-
 /// Reads the origin of `version_id`, or of the current version, of a local bucket's key.
 #[derive(Debug, PartialEq)]
 pub struct ReadOriginOperation {
@@ -358,7 +264,79 @@ pub struct ReadOriginOperation {
     step: OriginStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum OriginStep {
+    Bucket,
+    Version,
+    Metadata,
+    Size,
+    Connectors(Vec<usize>),
+}
+
 type ReadTurn = OriginTurn<OriginView>;
+
+impl Operation for ReadOriginOperation {
+    type Output = OriginView;
+    type Error = OriginError;
+
+    fn first(&mut self) -> ReadTurn {
+        let bucket = GetBucketOperation::new(self.bucket.clone());
+        Ok(Next::Call(IoCall::child(bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadTurn {
+        match std::mem::replace(&mut self.step, OriginStep::Version) {
+            OriginStep::Bucket => {
+                let info =
+                    (result.child::<BucketInfo, GetBucketError>()?).map_err(
+                        |error| match error {
+                            GetBucketError::NotFound => OriginError::BucketMissing,
+                            other => storage(other),
+                        },
+                    )?;
+                self.info = Some(info);
+                let read = ReadVersionOperation::new(&self.bucket, &self.key, self.version_id);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            OriginStep::Version => {
+                self.version = Some(result.child::<(Ulid, BlobVersion), OriginError>()??);
+                let info = self.info.as_ref().ok_or(IoError::Unfinished)?;
+                let metadata = BucketMetadataOperation::new(&self.bucket, info);
+                self.step = OriginStep::Metadata;
+                Ok(Next::Call(IoCall::child(metadata)))
+            }
+            OriginStep::Metadata => {
+                let metadata = result.child::<Option<BucketMetadata>, BucketMetadataError>()?;
+                self.metadata = metadata.map_err(storage)?;
+                self.read_size()
+            }
+            OriginStep::Size => {
+                let size = match result.value()? {
+                    Some(value) => {
+                        let location = BackendLocation::from_bytes(&value).map_err(storage)?;
+                        Some(location.blob_size)
+                    }
+                    None => None,
+                };
+                self.sized(size)
+            }
+            OriginStep::Connectors(slots) => {
+                let view = self.view.as_mut().ok_or(IoError::Unfinished)?;
+                let source = view.source.as_mut().ok_or(IoError::Unfinished)?;
+                for (slot, value) in slots.into_iter().zip(result.values()?) {
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    let connector = SourceConnector::from_bytes(&value).map_err(storage)?;
+                    if let Some(place) = source.sources.get_mut(slot) {
+                        place.connector_name = Some(connector.name);
+                    }
+                }
+                self.finish()
+            }
+        }
+    }
+}
 
 impl ReadOriginOperation {
     pub fn new(realm_id: RealmId, bucket: &str, key: &str, version_id: Option<Ulid>) -> Self {
@@ -447,66 +425,178 @@ impl ReadOriginOperation {
     }
 }
 
-impl Operation for ReadOriginOperation {
-    type Output = OriginView;
+/// The runs that wrote the current files of a bucket under a prefix that `rule` lets the caller
+/// read, from their origins.
+#[derive(Debug, PartialEq)]
+pub struct BucketRunsOperation<R> {
+    bucket: String,
+    scope: Vec<u8>,
+    rule: R,
+    runs: BTreeSet<Ulid>,
+    after: Option<Key>,
+    next: Option<Key>,
+    scanned: usize,
+    reading: bool,
+}
+
+impl<R: KeyRule> Operation for BucketRunsOperation<R> {
+    type Output = BucketRuns;
     type Error = OriginError;
 
-    fn first(&mut self) -> ReadTurn {
-        let bucket = GetBucketOperation::new(self.bucket.clone());
-        Ok(Next::Call(IoCall::child(bucket)))
+    fn first(&mut self) -> OriginTurn<BucketRuns> {
+        self.page()
     }
 
-    fn next(&mut self, result: IoResult) -> ReadTurn {
-        match std::mem::replace(&mut self.step, OriginStep::Version) {
-            OriginStep::Bucket => {
-                let info =
-                    (result.child::<BucketInfo, GetBucketError>()?).map_err(
-                        |error| match error {
-                            GetBucketError::NotFound => OriginError::BucketMissing,
-                            other => storage(other),
-                        },
-                    )?;
-                self.info = Some(info);
-                let read = ReadVersionOperation::new(&self.bucket, &self.key, self.version_id);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            OriginStep::Version => {
-                self.version = Some(result.child::<(Ulid, BlobVersion), OriginError>()??);
-                let info = self.info.as_ref().ok_or(IoError::Unfinished)?;
-                let metadata = BucketMetadataOperation::new(&self.bucket, info);
-                self.step = OriginStep::Metadata;
-                Ok(Next::Call(IoCall::child(metadata)))
-            }
-            OriginStep::Metadata => {
-                let metadata = result.child::<Option<BucketMetadata>, BucketMetadataError>()?;
-                self.metadata = metadata.map_err(storage)?;
-                self.read_size()
-            }
-            OriginStep::Size => {
-                let size = match result.value()? {
-                    Some(value) => {
-                        let location = BackendLocation::from_bytes(&value).map_err(storage)?;
-                        Some(location.blob_size)
-                    }
-                    None => None,
-                };
-                self.sized(size)
-            }
-            OriginStep::Connectors(slots) => {
-                let view = self.view.as_mut().ok_or(IoError::Unfinished)?;
-                let source = view.source.as_mut().ok_or(IoError::Unfinished)?;
-                for (slot, value) in slots.into_iter().zip(result.values()?) {
-                    let Some(value) = value else {
-                        continue;
-                    };
-                    let connector = SourceConnector::from_bytes(&value).map_err(storage)?;
-                    if let Some(place) = source.sources.get_mut(slot) {
-                        place.connector_name = Some(connector.name);
-                    }
+    fn next(&mut self, result: IoResult) -> OriginTurn<BucketRuns> {
+        if self.reading {
+            for value in result.values()?.into_iter().flatten() {
+                let version = BlobVersion::from_bytes(&value).map_err(storage)?;
+                if let Some(VersionOrigin::Job { run_id, .. }) = version.origin {
+                    self.runs.insert(run_id);
                 }
-                self.finish()
+            }
+            return self.page_done();
+        }
+        let (heads, next) = result.page()?;
+        self.scanned += heads.len();
+        self.next = next;
+        let mut reads = Vec::new();
+        for (head, pointer) in heads {
+            let key = BlobHeadKey::from_bytes(&head).map_err(storage)?;
+            if !self.rule.allows(&key.key) {
+                continue;
+            }
+            let pointer = CurrentVersionPointer::from_bytes(&pointer).map_err(storage)?;
+            let row = VersionKey::new(&self.bucket, &key.key, pointer.version_id)
+                .to_bytes()
+                .map_err(storage)?;
+            reads.push((BLOB_VERSIONS_KEYSPACE, Key::from(row)));
+        }
+        if reads.is_empty() {
+            return self.page_done();
+        }
+        self.reading = true;
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+}
+
+impl<R: KeyRule> BucketRunsOperation<R> {
+    pub fn new(bucket: &str, prefix: &str, rule: R) -> Result<Self, OriginError> {
+        Ok(Self {
+            bucket: bucket.to_string(),
+            scope: BlobHeadKey::object_prefix(bucket, prefix).map_err(storage)?,
+            rule,
+            runs: BTreeSet::new(),
+            after: None,
+            next: None,
+            scanned: 0,
+            reading: false,
+        })
+    }
+
+    fn page(&mut self) -> OriginTurn<BucketRuns> {
+        self.reading = false;
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_HEAD_KEYSPACE,
+            prefix: Key::from(self.scope.clone()),
+            after: self.after.take(),
+            limit: RUN_SCAN_LIMIT.saturating_sub(self.scanned).min(500),
+        }))
+    }
+
+    fn page_done(&mut self) -> OriginTurn<BucketRuns> {
+        let next = self.next.take();
+        let complete = match next {
+            None => true,
+            Some(_) if self.scanned >= RUN_SCAN_LIMIT => false,
+            next => {
+                self.after = next;
+                return self.page();
+            }
+        };
+        let runs = std::mem::take(&mut self.runs);
+        Ok(Next::Done(BucketRuns {
+            complete: complete && runs.len() <= RUN_LIMIT,
+            run_ids: runs.into_iter().rev().take(RUN_LIMIT).collect(),
+        }))
+    }
+}
+
+/// Reads `version_id`, or the current version, of a local bucket's key, with its source root.
+#[derive(Debug, PartialEq)]
+struct ReadVersionOperation {
+    bucket: String,
+    key: String,
+    version_id: Option<Ulid>,
+    step: VersionStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum VersionStep {
+    Head,
+    Version(Ulid),
+    Root(Ulid, Box<BlobVersion>),
+}
+
+type VersionTurn = OriginTurn<(Ulid, BlobVersion)>;
+
+impl Operation for ReadVersionOperation {
+    type Output = (Ulid, BlobVersion);
+    type Error = OriginError;
+
+    fn first(&mut self) -> VersionTurn {
+        if let Some(version_id) = self.version_id {
+            return self.read_version(version_id);
+        }
+        let head = BlobHeadKey::new(&self.bucket, &self.key)
+            .to_bytes()
+            .map_err(storage)?;
+        Ok(Next::Call(read_row(BLOB_HEAD_KEYSPACE, head)))
+    }
+
+    fn next(&mut self, result: IoResult) -> VersionTurn {
+        match std::mem::replace(&mut self.step, VersionStep::Head) {
+            VersionStep::Head => {
+                let value = result.value()?.ok_or(OriginError::VersionMissing)?;
+                let pointer = CurrentVersionPointer::from_bytes(&value).map_err(storage)?;
+                self.read_version(pointer.version_id)
+            }
+            VersionStep::Version(version_id) => {
+                let value = result.value()?.ok_or(OriginError::VersionMissing)?;
+                let version = BlobVersion::from_bytes(&value).map_err(storage)?;
+                // The source's public address comes from the root this node keeps once.
+                let Some(digest) = named_root(&version) else {
+                    return Ok(Next::Done((version_id, version)));
+                };
+                self.step = VersionStep::Root(version_id, Box::new(version));
+                Ok(Next::Call(Effect::Storage(read_root(digest, None)).into()))
+            }
+            VersionStep::Root(version_id, version) => {
+                let root = parse_root(result.event()?).map_err(storage)?;
+                let root = root.ok_or_else(|| storage("the source root record is missing"))?;
+                let version = hydrated(*version, &root).map_err(OriginError::Storage)?;
+                Ok(Next::Done((version_id, version)))
             }
         }
+    }
+}
+
+impl ReadVersionOperation {
+    fn new(bucket: &str, key: &str, version_id: Option<Ulid>) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            version_id,
+            step: VersionStep::Head,
+        }
+    }
+
+    fn read_version(&mut self, version_id: Ulid) -> VersionTurn {
+        let row = VersionKey::new(&self.bucket, &self.key, version_id)
+            .to_bytes()
+            .map_err(storage)?;
+        self.step = VersionStep::Version(version_id);
+        Ok(Next::Call(read_row(BLOB_VERSIONS_KEYSPACE, row)))
     }
 }
 
@@ -581,114 +671,24 @@ fn view(version_id: Ulid, global: Option<GlobalId>, version: BlobVersion) -> Ori
     }
 }
 
-/// Current files one runs lookup reads at most; a larger scope answers incomplete.
-const RUN_SCAN_LIMIT: usize = 5000;
-/// Runs one lookup names at most.
-const RUN_LIMIT: usize = 50;
-
-/// The runs whose results are current files of a bucket under a prefix, newest first.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BucketRuns {
-    pub run_ids: Vec<Ulid>,
-    /// Every current file under the prefix was read and no run was left out.
-    pub complete: bool,
+fn places(source: &VersionSourceBinding) -> Vec<SourcePlace> {
+    (0..source.source_count())
+        .filter_map(|slot| source.source_at(slot))
+        .map(|single| place(&single))
+        .collect()
 }
 
-/// The runs that wrote the current files of a bucket under a prefix that `rule` lets the caller
-/// read, from their origins.
-#[derive(Debug, PartialEq)]
-pub struct BucketRunsOperation<R> {
-    bucket: String,
-    scope: Vec<u8>,
-    rule: R,
-    runs: BTreeSet<Ulid>,
-    after: Option<Key>,
-    next: Option<Key>,
-    scanned: usize,
-    reading: bool,
-}
-
-impl<R: KeyRule> BucketRunsOperation<R> {
-    pub fn new(bucket: &str, prefix: &str, rule: R) -> Result<Self, OriginError> {
-        Ok(Self {
-            bucket: bucket.to_string(),
-            scope: BlobHeadKey::object_prefix(bucket, prefix).map_err(storage)?,
-            rule,
-            runs: BTreeSet::new(),
-            after: None,
-            next: None,
-            scanned: 0,
-            reading: false,
-        })
-    }
-
-    fn page(&mut self) -> OriginTurn<BucketRuns> {
-        self.reading = false;
-        Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE,
-            prefix: Key::from(self.scope.clone()),
-            after: self.after.take(),
-            limit: RUN_SCAN_LIMIT.saturating_sub(self.scanned).min(500),
-        }))
-    }
-
-    fn page_done(&mut self) -> OriginTurn<BucketRuns> {
-        let next = self.next.take();
-        let complete = match next {
-            None => true,
-            Some(_) if self.scanned >= RUN_SCAN_LIMIT => false,
-            next => {
-                self.after = next;
-                return self.page();
-            }
-        };
-        let runs = std::mem::take(&mut self.runs);
-        Ok(Next::Done(BucketRuns {
-            complete: complete && runs.len() <= RUN_LIMIT,
-            run_ids: runs.into_iter().rev().take(RUN_LIMIT).collect(),
-        }))
+fn place(single: &VersionSourceBinding) -> SourcePlace {
+    SourcePlace {
+        url: public_source_url(&single.descriptor),
+        path: single.descriptor.source_path.clone(),
+        connector_id: single.connector_id,
+        connector_name: None,
     }
 }
 
-impl<R: KeyRule> Operation for BucketRunsOperation<R> {
-    type Output = BucketRuns;
-    type Error = OriginError;
-
-    fn first(&mut self) -> OriginTurn<BucketRuns> {
-        self.page()
-    }
-
-    fn next(&mut self, result: IoResult) -> OriginTurn<BucketRuns> {
-        if self.reading {
-            for value in result.values()?.into_iter().flatten() {
-                let version = BlobVersion::from_bytes(&value).map_err(storage)?;
-                if let Some(VersionOrigin::Job { run_id, .. }) = version.origin {
-                    self.runs.insert(run_id);
-                }
-            }
-            return self.page_done();
-        }
-        let (heads, next) = result.page()?;
-        self.scanned += heads.len();
-        self.next = next;
-        let mut reads = Vec::new();
-        for (head, pointer) in heads {
-            let key = BlobHeadKey::from_bytes(&head).map_err(storage)?;
-            if !self.rule.allows(&key.key) {
-                continue;
-            }
-            let pointer = CurrentVersionPointer::from_bytes(&pointer).map_err(storage)?;
-            let row = VersionKey::new(&self.bucket, &key.key, pointer.version_id)
-                .to_bytes()
-                .map_err(storage)?;
-            reads.push((BLOB_VERSIONS_KEYSPACE, Key::from(row)));
-        }
-        if reads.is_empty() {
-            return self.page_done();
-        }
-        self.reading = true;
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
+fn storage(error: impl std::fmt::Display) -> OriginError {
+    OriginError::Storage(error.to_string())
 }
 
 #[cfg(test)]

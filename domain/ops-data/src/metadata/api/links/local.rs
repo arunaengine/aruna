@@ -42,271 +42,6 @@ const DESCRIBE_LIMIT: usize = 8;
 type Postings = Vec<(DataLink, LinkPosting)>;
 type Rows = Vec<(Key, Value)>;
 
-fn internal(error: impl ToString) -> MetadataApiError {
-    MetadataApiError::Internal(error.to_string())
-}
-
-fn iter(prefix: Vec<u8>, start: Option<IterStart>, limit: usize, space: &'static str) -> Effect {
-    Effect::Storage(StorageEffect::Iter {
-        key_space: space,
-        prefix: (!prefix.is_empty()).then(|| Key::from(prefix)),
-        start,
-        limit,
-        txn_id: None,
-    })
-}
-
-fn iter_call(prefix: Vec<u8>, start: Option<IterStart>, limit: usize) -> IoCall {
-    IoCall::Effect(Box::new(iter(prefix, start, limit, DATA_LINK_KEYSPACE)))
-}
-
-fn child_member<O>(operation: O) -> Effect
-where
-    O: Operation + Send + 'static,
-    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
-    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
-{
-    Effect::SubOperation(boxed_suboperation(operation, |result| {
-        Event::Child(ChildOutcome::new(result))
-    }))
-}
-
-fn group(members: Vec<Effect>, limit: usize) -> IoCall {
-    IoCall::Group(EffectGroup {
-        members,
-        limit,
-        form: GroupForm::All { deadline: None },
-    })
-}
-
-/// The rows of an iteration member of a group.
-fn member_rows(member: GroupResult) -> Result<Rows, MetadataApiError> {
-    match member {
-        GroupResult::Done(event) => match *event {
-            Event::Storage(StorageEvent::IterResult { values, .. }) => Ok(values),
-            Event::Storage(StorageEvent::Error { error }) => Err(internal(error)),
-            other => Err(internal(other.label())),
-        },
-        _ => Err(MetadataApiError::ServiceUnavailable),
-    }
-}
-
-/// What one matched document adds to a page.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Described {
-    /// Deleted, or only older postings of the document matched.
-    Skipped,
-    /// The caller may not read it.
-    Hidden,
-    Shown(LinkDocument),
-}
-
-#[derive(Debug, PartialEq)]
-enum DescribeStage {
-    Record,
-    Readable(MetadataRegistryRecord),
-    Title(MetadataRegistryRecord),
-}
-
-/// Describes one matched document: postings of an older document event are dropped, and an
-/// unreadable document is only hidden.
-#[derive(Debug, PartialEq)]
-pub(crate) struct DescribeOperation {
-    realm_id: RealmId,
-    auth: Option<AuthContext>,
-    document_id: Ulid,
-    postings: Postings,
-    stage: DescribeStage,
-}
-
-impl Operation for DescribeOperation {
-    type Output = Described;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<Described>, MetadataApiError> {
-        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
-            self.document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Described>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, DescribeStage::Record) {
-            DescribeStage::Record => {
-                let record =
-                    result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
-                let Some(record) = record else {
-                    return Ok(Next::Done(Described::Skipped));
-                };
-                self.postings
-                    .retain(|(_, posting)| posting.cursor == record.last_event_id);
-                if self.postings.is_empty() {
-                    return Ok(Next::Done(Described::Skipped));
-                }
-                let readable =
-                    RecordReadableOperation::new(self.realm_id, self.auth.clone(), record.clone());
-                self.stage = DescribeStage::Readable(record);
-                Ok(Next::Call(IoCall::child(readable)))
-            }
-            DescribeStage::Readable(record) => {
-                if result.child::<(), MetadataApiError>()?.is_err() {
-                    return Ok(Next::Done(Described::Hidden));
-                }
-                let title = DocumentTitleOperation::new(&record);
-                self.stage = DescribeStage::Title(record);
-                Ok(Next::Call(IoCall::child(title)))
-            }
-            DescribeStage::Title(record) => {
-                let title = result.child::<Option<String>, MetadataApiError>()??;
-                let links = std::mem::take(&mut self.postings)
-                    .into_iter()
-                    .map(|(link, posting)| LinkHit {
-                        id: link.to_id(),
-                        part: posting.part,
-                        subject_iris: posting.subjects,
-                    })
-                    .collect();
-                Ok(Next::Done(Described::Shown(LinkDocument {
-                    document_id: self.document_id,
-                    group_id: record.group_id.to_string(),
-                    document_path: record.document_path,
-                    graph_iri: record.graph_iri,
-                    title,
-                    links,
-                })))
-            }
-        }
-    }
-}
-
-/// The checks of every matched document, at most [`DESCRIBE_LIMIT`] at a time.
-fn describe_all(
-    (realm_id, auth): (RealmId, &Option<AuthContext>),
-    matches: &mut BTreeMap<Ulid, Postings>,
-) -> (Vec<Ulid>, IoCall) {
-    let documents = matches.keys().copied().collect();
-    let members = std::mem::take(matches)
-        .into_iter()
-        .map(|(document_id, postings)| {
-            child_member(DescribeOperation {
-                realm_id,
-                auth: auth.clone(),
-                document_id,
-                postings,
-                stage: DescribeStage::Record,
-            })
-        })
-        .collect();
-    (documents, group(members, DESCRIBE_LIMIT))
-}
-
-/// Adds the answers of [`describe_all`] to `page`; `confirm` reports a hidden match.
-fn described(
-    documents: Vec<Ulid>,
-    result: IoResult,
-    confirm: Option<Ulid>,
-    page: &mut LinkNodePage,
-) -> Result<(), MetadataApiError> {
-    let IoResult::Group(GroupEvent::Finished { results }) = result else {
-        return Err(MetadataApiError::ServiceUnavailable);
-    };
-    for (document_id, member) in documents.into_iter().zip(results) {
-        let GroupResult::Done(event) = member else {
-            return Err(MetadataApiError::ServiceUnavailable);
-        };
-        let Event::Child(outcome) = *event else {
-            return Err(MetadataApiError::ServiceUnavailable);
-        };
-        let described = outcome.take::<Described, MetadataApiError>();
-        match described.ok_or(MetadataApiError::ServiceUnavailable)?? {
-            Described::Skipped => {}
-            Described::Hidden => {
-                page.hidden = true;
-                page.confirmed |= confirm == Some(document_id);
-            }
-            Described::Shown(document) => page.documents.push(document),
-        }
-    }
-    Ok(())
-}
-
-/// The counts of queued and parked materializations and of truncated documents, and with
-/// `unverified` the version links no member could verify yet.
-fn status_call(unverified: bool) -> IoCall {
-    let mut members = vec![
-        iter(
-            Vec::new(),
-            None,
-            UNSETTLED_CAP,
-            MATERIALIZATION_JOB_KEYSPACE,
-        ),
-        iter(Vec::new(), None, UNSETTLED_CAP, DEAD_LETTER_KEYSPACE),
-        iter(truncated_key(), None, UNSETTLED_CAP, DATA_LINK_KEYSPACE),
-    ];
-    if unverified {
-        members.push(iter(
-            unverified_key(),
-            None,
-            UNSETTLED_CAP,
-            DATA_LINK_KEYSPACE,
-        ));
-    }
-    let limit = members.len();
-    group(members, limit)
-}
-
-/// Adds the counts of [`status_call`] to `page`; the unverified count comes back.
-fn status(result: IoResult, page: &mut LinkNodePage) -> Result<usize, MetadataApiError> {
-    let IoResult::Group(GroupEvent::Finished { results }) = result else {
-        return Err(MetadataApiError::ServiceUnavailable);
-    };
-    let mut counts = results
-        .into_iter()
-        .map(|member| member_rows(member).map(|rows| rows.len()));
-    let mut count = || counts.next().unwrap_or(Ok(0));
-    page.pending_materializations = count()?;
-    page.failed_materializations = count()?;
-    page.truncated_documents = count()?;
-    count()
-}
-
-/// A walk over the prefix lengths a scope's postings use, one seek per length found.
-#[derive(Debug, PartialEq)]
-struct PrefixWalk {
-    scope: LinkScope,
-    key: String,
-    max: u16,
-    next_length: u16,
-    lengths: Vec<u16>,
-}
-
-impl PrefixWalk {
-    fn new(scope: LinkScope, key: String) -> Self {
-        let max = key.len().min(MAX_PREFIX_BYTES) as u16;
-        Self {
-            scope,
-            key,
-            max,
-            next_length: 0,
-            lengths: Vec::new(),
-        }
-    }
-
-    /// The identifiers the walk found: one exact prefix of the key per length used.
-    fn links(&self) -> impl Iterator<Item = DataLink> + '_ {
-        (self.lengths.iter())
-            .filter_map(|length| self.key.get(..usize::from(*length)))
-            .map(|prefix| self.scope.link(prefix))
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum LinkStage {
-    Prefixes,
-    Postings,
-    Describe(Vec<Ulid>),
-    Status,
-}
-
 /// Answers a link lookup from this node's postings within one shared budget: the prefixes a
 /// bucket uses, then each identifier's postings after the page start, then the readable
 /// documents and the states that may leave postings missing or stale.
@@ -324,6 +59,46 @@ pub struct LinksLocalOperation {
     matches: BTreeMap<Ulid, Postings>,
     end: Option<Ulid>,
     stage: LinkStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum LinkStage {
+    Prefixes,
+    Postings,
+    Describe(Vec<Ulid>),
+    Status,
+}
+
+impl Operation for LinksLocalOperation {
+    type Output = LinkNodePage;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> Result<Next<LinkNodePage>, MetadataApiError> {
+        self.seek_length()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LinkNodePage>, MetadataApiError> {
+        match std::mem::replace(&mut self.stage, LinkStage::Status) {
+            LinkStage::Prefixes => {
+                self.stage = LinkStage::Prefixes;
+                let (rows, _) = result.page().map_err(internal)?;
+                self.length_found(rows)
+            }
+            LinkStage::Postings => {
+                self.stage = LinkStage::Postings;
+                self.postings_read(result)
+            }
+            LinkStage::Describe(documents) => {
+                described(documents, result, self.request.confirm, &mut self.page)?;
+                self.stage = LinkStage::Status;
+                Ok(Next::Call(status_call(false)))
+            }
+            LinkStage::Status => {
+                status(result, &mut self.page)?;
+                Ok(Next::Done(std::mem::take(&mut self.page)))
+            }
+        }
+    }
 }
 
 impl LinksLocalOperation {
@@ -469,52 +244,6 @@ impl LinksLocalOperation {
     }
 }
 
-impl Operation for LinksLocalOperation {
-    type Output = LinkNodePage;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<LinkNodePage>, MetadataApiError> {
-        self.seek_length()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LinkNodePage>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, LinkStage::Status) {
-            LinkStage::Prefixes => {
-                self.stage = LinkStage::Prefixes;
-                let (rows, _) = result.page().map_err(internal)?;
-                self.length_found(rows)
-            }
-            LinkStage::Postings => {
-                self.stage = LinkStage::Postings;
-                self.postings_read(result)
-            }
-            LinkStage::Describe(documents) => {
-                described(documents, result, self.request.confirm, &mut self.page)?;
-                self.stage = LinkStage::Status;
-                Ok(Next::Call(status_call(false)))
-            }
-            LinkStage::Status => {
-                status(result, &mut self.page)?;
-                Ok(Next::Done(std::mem::take(&mut self.page)))
-            }
-        }
-    }
-}
-
-/// The version a set version posting names: the 16 bytes before its document id.
-fn version_of(key: &[u8]) -> Option<Ulid> {
-    let end = key.len().checked_sub(16)?;
-    let bytes: [u8; 16] = key.get(end.checked_sub(16)?..end)?.try_into().ok()?;
-    Some(Ulid::from_bytes(bytes))
-}
-
-#[derive(Debug, PartialEq)]
-enum PreviewStage {
-    Ranges,
-    Describe(Vec<Ulid>),
-    Status,
-}
-
 /// One page of the postings on this node that name a set, for its deletion preview: its prefix
 /// links, then its verified versions, in key order after `after`, with the readable documents
 /// and the states that leave the preview incomplete.
@@ -532,6 +261,40 @@ pub struct SetPreviewOperation {
     matches: BTreeMap<Ulid, Postings>,
     preview: SetPreviewPage,
     stage: PreviewStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum PreviewStage {
+    Ranges,
+    Describe(Vec<Ulid>),
+    Status,
+}
+
+impl Operation for SetPreviewOperation {
+    type Output = SetPreviewPage;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> Result<Next<SetPreviewPage>, MetadataApiError> {
+        self.next_range()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<SetPreviewPage>, MetadataApiError> {
+        match std::mem::replace(&mut self.stage, PreviewStage::Status) {
+            PreviewStage::Ranges => {
+                self.stage = PreviewStage::Ranges;
+                self.range_read(result)
+            }
+            PreviewStage::Describe(documents) => {
+                described(documents, result, None, &mut self.preview.page)?;
+                self.stage = PreviewStage::Status;
+                Ok(Next::Call(status_call(true)))
+            }
+            PreviewStage::Status => {
+                self.preview.unverified = status(result, &mut self.preview.page)?;
+                Ok(Next::Done(std::mem::take(&mut self.preview)))
+            }
+        }
+    }
 }
 
 impl SetPreviewOperation {
@@ -636,31 +399,268 @@ impl SetPreviewOperation {
     }
 }
 
-impl Operation for SetPreviewOperation {
-    type Output = SetPreviewPage;
+/// What one matched document adds to a page.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Described {
+    /// Deleted, or only older postings of the document matched.
+    Skipped,
+    /// The caller may not read it.
+    Hidden,
+    Shown(LinkDocument),
+}
+
+/// Describes one matched document: postings of an older document event are dropped, and an
+/// unreadable document is only hidden.
+#[derive(Debug, PartialEq)]
+pub(crate) struct DescribeOperation {
+    realm_id: RealmId,
+    auth: Option<AuthContext>,
+    document_id: Ulid,
+    postings: Postings,
+    stage: DescribeStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum DescribeStage {
+    Record,
+    Readable(MetadataRegistryRecord),
+    Title(MetadataRegistryRecord),
+}
+
+impl Operation for DescribeOperation {
+    type Output = Described;
     type Error = MetadataApiError;
 
-    fn first(&mut self) -> Result<Next<SetPreviewPage>, MetadataApiError> {
-        self.next_range()
+    fn first(&mut self) -> Result<Next<Described>, MetadataApiError> {
+        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
+            self.document_id,
+        ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<SetPreviewPage>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, PreviewStage::Status) {
-            PreviewStage::Ranges => {
-                self.stage = PreviewStage::Ranges;
-                self.range_read(result)
+    fn next(&mut self, result: IoResult) -> Result<Next<Described>, MetadataApiError> {
+        match std::mem::replace(&mut self.stage, DescribeStage::Record) {
+            DescribeStage::Record => {
+                let record =
+                    result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
+                let Some(record) = record else {
+                    return Ok(Next::Done(Described::Skipped));
+                };
+                self.postings
+                    .retain(|(_, posting)| posting.cursor == record.last_event_id);
+                if self.postings.is_empty() {
+                    return Ok(Next::Done(Described::Skipped));
+                }
+                let readable =
+                    RecordReadableOperation::new(self.realm_id, self.auth.clone(), record.clone());
+                self.stage = DescribeStage::Readable(record);
+                Ok(Next::Call(IoCall::child(readable)))
             }
-            PreviewStage::Describe(documents) => {
-                described(documents, result, None, &mut self.preview.page)?;
-                self.stage = PreviewStage::Status;
-                Ok(Next::Call(status_call(true)))
+            DescribeStage::Readable(record) => {
+                if result.child::<(), MetadataApiError>()?.is_err() {
+                    return Ok(Next::Done(Described::Hidden));
+                }
+                let title = DocumentTitleOperation::new(&record);
+                self.stage = DescribeStage::Title(record);
+                Ok(Next::Call(IoCall::child(title)))
             }
-            PreviewStage::Status => {
-                self.preview.unverified = status(result, &mut self.preview.page)?;
-                Ok(Next::Done(std::mem::take(&mut self.preview)))
+            DescribeStage::Title(record) => {
+                let title = result.child::<Option<String>, MetadataApiError>()??;
+                let links = std::mem::take(&mut self.postings)
+                    .into_iter()
+                    .map(|(link, posting)| LinkHit {
+                        id: link.to_id(),
+                        part: posting.part,
+                        subject_iris: posting.subjects,
+                    })
+                    .collect();
+                Ok(Next::Done(Described::Shown(LinkDocument {
+                    document_id: self.document_id,
+                    group_id: record.group_id.to_string(),
+                    document_path: record.document_path,
+                    graph_iri: record.graph_iri,
+                    title,
+                    links,
+                })))
             }
         }
     }
+}
+
+/// A walk over the prefix lengths a scope's postings use, one seek per length found.
+#[derive(Debug, PartialEq)]
+struct PrefixWalk {
+    scope: LinkScope,
+    key: String,
+    max: u16,
+    next_length: u16,
+    lengths: Vec<u16>,
+}
+
+impl PrefixWalk {
+    fn new(scope: LinkScope, key: String) -> Self {
+        let max = key.len().min(MAX_PREFIX_BYTES) as u16;
+        Self {
+            scope,
+            key,
+            max,
+            next_length: 0,
+            lengths: Vec::new(),
+        }
+    }
+
+    /// The identifiers the walk found: one exact prefix of the key per length used.
+    fn links(&self) -> impl Iterator<Item = DataLink> + '_ {
+        (self.lengths.iter())
+            .filter_map(|length| self.key.get(..usize::from(*length)))
+            .map(|prefix| self.scope.link(prefix))
+    }
+}
+
+/// The checks of every matched document, at most [`DESCRIBE_LIMIT`] at a time.
+fn describe_all(
+    (realm_id, auth): (RealmId, &Option<AuthContext>),
+    matches: &mut BTreeMap<Ulid, Postings>,
+) -> (Vec<Ulid>, IoCall) {
+    let documents = matches.keys().copied().collect();
+    let members = std::mem::take(matches)
+        .into_iter()
+        .map(|(document_id, postings)| {
+            child_member(DescribeOperation {
+                realm_id,
+                auth: auth.clone(),
+                document_id,
+                postings,
+                stage: DescribeStage::Record,
+            })
+        })
+        .collect();
+    (documents, group(members, DESCRIBE_LIMIT))
+}
+
+/// Adds the answers of [`describe_all`] to `page`; `confirm` reports a hidden match.
+fn described(
+    documents: Vec<Ulid>,
+    result: IoResult,
+    confirm: Option<Ulid>,
+    page: &mut LinkNodePage,
+) -> Result<(), MetadataApiError> {
+    let IoResult::Group(GroupEvent::Finished { results }) = result else {
+        return Err(MetadataApiError::ServiceUnavailable);
+    };
+    for (document_id, member) in documents.into_iter().zip(results) {
+        let GroupResult::Done(event) = member else {
+            return Err(MetadataApiError::ServiceUnavailable);
+        };
+        let Event::Child(outcome) = *event else {
+            return Err(MetadataApiError::ServiceUnavailable);
+        };
+        let described = outcome.take::<Described, MetadataApiError>();
+        match described.ok_or(MetadataApiError::ServiceUnavailable)?? {
+            Described::Skipped => {}
+            Described::Hidden => {
+                page.hidden = true;
+                page.confirmed |= confirm == Some(document_id);
+            }
+            Described::Shown(document) => page.documents.push(document),
+        }
+    }
+    Ok(())
+}
+
+/// The counts of queued and parked materializations and of truncated documents, and with
+/// `unverified` the version links no member could verify yet.
+fn status_call(unverified: bool) -> IoCall {
+    let mut members = vec![
+        iter(
+            Vec::new(),
+            None,
+            UNSETTLED_CAP,
+            MATERIALIZATION_JOB_KEYSPACE,
+        ),
+        iter(Vec::new(), None, UNSETTLED_CAP, DEAD_LETTER_KEYSPACE),
+        iter(truncated_key(), None, UNSETTLED_CAP, DATA_LINK_KEYSPACE),
+    ];
+    if unverified {
+        members.push(iter(
+            unverified_key(),
+            None,
+            UNSETTLED_CAP,
+            DATA_LINK_KEYSPACE,
+        ));
+    }
+    let limit = members.len();
+    group(members, limit)
+}
+
+/// Adds the counts of [`status_call`] to `page`; the unverified count comes back.
+fn status(result: IoResult, page: &mut LinkNodePage) -> Result<usize, MetadataApiError> {
+    let IoResult::Group(GroupEvent::Finished { results }) = result else {
+        return Err(MetadataApiError::ServiceUnavailable);
+    };
+    let mut counts = results
+        .into_iter()
+        .map(|member| member_rows(member).map(|rows| rows.len()));
+    let mut count = || counts.next().unwrap_or(Ok(0));
+    page.pending_materializations = count()?;
+    page.failed_materializations = count()?;
+    page.truncated_documents = count()?;
+    count()
+}
+
+fn iter_call(prefix: Vec<u8>, start: Option<IterStart>, limit: usize) -> IoCall {
+    IoCall::Effect(Box::new(iter(prefix, start, limit, DATA_LINK_KEYSPACE)))
+}
+
+fn iter(prefix: Vec<u8>, start: Option<IterStart>, limit: usize, space: &'static str) -> Effect {
+    Effect::Storage(StorageEffect::Iter {
+        key_space: space,
+        prefix: (!prefix.is_empty()).then(|| Key::from(prefix)),
+        start,
+        limit,
+        txn_id: None,
+    })
+}
+
+fn child_member<O>(operation: O) -> Effect
+where
+    O: Operation + Send + 'static,
+    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
+    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
+{
+    Effect::SubOperation(boxed_suboperation(operation, |result| {
+        Event::Child(ChildOutcome::new(result))
+    }))
+}
+
+fn group(members: Vec<Effect>, limit: usize) -> IoCall {
+    IoCall::Group(EffectGroup {
+        members,
+        limit,
+        form: GroupForm::All { deadline: None },
+    })
+}
+
+/// The rows of an iteration member of a group.
+fn member_rows(member: GroupResult) -> Result<Rows, MetadataApiError> {
+    match member {
+        GroupResult::Done(event) => match *event {
+            Event::Storage(StorageEvent::IterResult { values, .. }) => Ok(values),
+            Event::Storage(StorageEvent::Error { error }) => Err(internal(error)),
+            other => Err(internal(other.label())),
+        },
+        _ => Err(MetadataApiError::ServiceUnavailable),
+    }
+}
+
+fn internal(error: impl ToString) -> MetadataApiError {
+    MetadataApiError::Internal(error.to_string())
+}
+
+/// The version a set version posting names: the 16 bytes before its document id.
+fn version_of(key: &[u8]) -> Option<Ulid> {
+    let end = key.len().checked_sub(16)?;
+    let bytes: [u8; 16] = key.get(end.checked_sub(16)?..end)?.try_into().ok()?;
+    Some(Ulid::from_bytes(bytes))
 }
 
 #[cfg(test)]

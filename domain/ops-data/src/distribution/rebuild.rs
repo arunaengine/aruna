@@ -73,69 +73,220 @@ pub struct RebuildConfig {
     pub group_id: Option<GroupId>,
 }
 
+/// Rebuilds a range's counters: decides each step from the last committed account and runs it
+/// as its own [`RebuildStepOperation`].
+#[derive(Debug, PartialEq)]
+pub struct RebuildOperation {
+    config: RebuildConfig,
+    state: State,
+    account: Option<RangeAccount>,
+    pages: usize,
+    conflicts: usize,
+}
+
+/// What the pending call of a rebuild run answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Walk {
-    Versions,
-    Uploads,
+enum State {
+    Account,
+    Probe(Walk),
+    Step,
 }
 
-/// What the open transaction commits: the next account rows and the deletes that go along.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Plan {
-    writes: Vec<(&'static str, Key, Value)>,
-    deletes: Vec<(&'static str, Key)>,
-    counters: Vec<(Key, RangeCounters)>,
-}
+impl Operation for RebuildOperation {
+    type Output = RebuildOutcome;
+    type Error = RebuildError;
 
-/// What one walked row contributes to the new generation.
-fn contribution(walk: Walk, key: &[u8], value: &[u8]) -> Result<RangeCounters, ConversionError> {
-    if walk == Walk::Uploads {
-        return Ok(RangeCounters::of_upload(1));
+    fn first(&mut self) -> Result<Next<RebuildOutcome>, RebuildError> {
+        Ok(self.read_account())
     }
-    Ok(match Position::decode(key)?.entry {
-        Entry::Head => RangeCounters::of_head(&HeadEntry::from_bytes(value)?),
-        Entry::Version { epoch, .. } => {
-            RangeCounters::of_version(epoch, &VersionEntry::from_bytes(value)?)
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RebuildOutcome>, RebuildError> {
+        match self.state {
+            State::Account => {
+                let stored = result.value()?;
+                let account = decode_account(stored.as_ref(), self.config.range_id)?;
+                self.advance(account)
+            }
+            State::Probe(walk) => {
+                let (rows, more) = result.page()?;
+                let kind = StepKind::Page {
+                    walk,
+                    probe_end: rows.last().map(|(key, _)| key.to_vec()),
+                    terminal: more.is_none(),
+                };
+                let account = self.account.clone().ok_or(RebuildError::InvalidAccount {
+                    range_id: self.config.range_id,
+                    reason: "a page needs a read account",
+                })?;
+                Ok(self.step(account, kind))
+            }
+            State::Step => match result.child::<StepEnd, RebuildError>()? {
+                Ok(StepEnd::Advanced { account, page }) => {
+                    self.pages += usize::from(page);
+                    self.advance(account)
+                }
+                Ok(StepEnd::Finished(outcome)) => Ok(Next::Done(outcome)),
+                Ok(StepEnd::Stale) | Err(RebuildError::Io(IoError::Conflict)) => Ok(self.restart()),
+                Err(error) => Err(error),
+            },
         }
-        Entry::Upload(_) => RangeCounters::default(),
-    })
-}
-
-fn walked(walk: Walk, rebuild: &Rebuild) -> &Cursor {
-    match walk {
-        Walk::Versions => &rebuild.versions,
-        Walk::Uploads => &rebuild.uploads,
     }
 }
 
-/// One page read of `walk`, from its cursor in `account` up to `end`.
-fn walk_read(config: &RebuildConfig, walk: Walk, account: &RangeAccount, end: IterEnd) -> IoCall {
-    let (lower, _) = range_interval(config.set_id, &account.lower, account.upper.as_deref());
-    let cursor = account
-        .rebuild
-        .as_ref()
-        .map(|rebuild| walked(walk, rebuild));
-    let start = match cursor {
-        Some(Cursor::At(position)) => IterStart::After(position.clone().into()),
-        _ => IterStart::At(lower.into()),
-    };
-    let key_space = match walk {
-        Walk::Versions => INVENTORY_KEYSPACE,
-        Walk::Uploads => UPLOAD_INVENTORY_KEYSPACE,
-    };
-    let range = StorageEffect::IterRange {
-        key_space,
-        start,
-        end,
-        limit: config.page_rows,
-        max_bytes: config.page_bytes,
-        txn_id: None,
-    };
-    IoCall::Effect(Box::new(Effect::Storage(range)))
+impl RebuildOperation {
+    pub fn new(config: RebuildConfig) -> Self {
+        Self {
+            config,
+            state: State::Account,
+            account: None,
+            pages: 0,
+            conflicts: 0,
+        }
+    }
+
+    fn read_account(&mut self) -> Next<RebuildOutcome> {
+        self.state = State::Account;
+        let key = account_key(self.config.set_id, self.config.range_id);
+        Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, key))
+    }
+
+    fn step(&mut self, account: RangeAccount, kind: StepKind) -> Next<RebuildOutcome> {
+        self.state = State::Step;
+        let step = RebuildStepOperation::new(self.config.clone(), account, kind);
+        Next::Call(IoCall::child(step))
+    }
+
+    /// Decides the next step from the last committed account row.
+    fn advance(&mut self, account: RangeAccount) -> Result<Next<RebuildOutcome>, RebuildError> {
+        let range_id = self.config.range_id;
+        self.account = Some(account.clone());
+        let Some(rebuild) = account.rebuild.as_ref() else {
+            return match account.charge {
+                Charge::Active(_) => Ok(self.step(account, StepKind::Begin)),
+                Charge::Retired { .. } => Err(HandoffError::RangeRetired(range_id).into()),
+                Charge::Child { .. } => Err(RebuildError::InvalidAccount {
+                    range_id,
+                    reason: "a split child has no rebuild",
+                }),
+            };
+        };
+        if rebuild.is_done() {
+            return Ok(self.step(account, StepKind::Activate));
+        }
+        if self.pages >= self.config.max_pages {
+            return Ok(Next::Done(RebuildOutcome::Paused));
+        }
+        let walk = match rebuild.versions {
+            Cursor::End => Walk::Uploads,
+            _ => Walk::Versions,
+        };
+        self.state = State::Probe(walk);
+        let end = IterEnd::Before(range_end(&self.config, &account).into());
+        Ok(Next::Call(walk_read(&self.config, walk, &account, end)))
+    }
+
+    /// Starts over from the committed account, until the conflict budget runs out.
+    fn restart(&mut self) -> Next<RebuildOutcome> {
+        self.conflicts += 1;
+        if self.conflicts > MAX_CONFLICTS {
+            return Next::Done(RebuildOutcome::Paused);
+        }
+        self.account = None;
+        self.read_account()
+    }
 }
 
-fn range_end(config: &RebuildConfig, account: &RangeAccount) -> Vec<u8> {
-    range_interval(config.set_id, &account.lower, account.upper.as_deref()).1
+#[derive(Debug, Error, PartialEq)]
+#[error("{0}")]
+pub struct BeginRebuildsError(String);
+
+impl From<IoError> for BeginRebuildsError {
+    fn from(error: IoError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Begins a counter rebuild of every active range account without one, a page at a time, and
+/// outputs how many began. A rebuild that does not begin is logged and skipped.
+#[derive(Debug, PartialEq)]
+pub struct BeginRebuildsOperation {
+    walk: (usize, usize),
+    pages: PrefixPages,
+    /// Accounts of the page still to begin, the next one last.
+    pending: Vec<(Ulid, Ulid)>,
+    /// The account whose rebuild is running.
+    current: Option<(Ulid, Ulid)>,
+    begun: usize,
+}
+
+impl Operation for BeginRebuildsOperation {
+    type Output = usize;
+    type Error = BeginRebuildsError;
+
+    fn first(&mut self) -> Result<Next<usize>, BeginRebuildsError> {
+        Ok(Next::Call(self.pages.call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, BeginRebuildsError> {
+        match self.current.take() {
+            Some((set_id, range_id)) => match result.child::<RebuildOutcome, RebuildError>()? {
+                Ok(_) => self.begun += 1,
+                Err(error) => {
+                    warn!(%set_id, %range_id, %error, "A range counter rebuild did not begin")
+                }
+            },
+            None => {
+                let rows = self.pages.take(result)?;
+                self.read_page(rows);
+            }
+        }
+        Ok(self.next_rebuild())
+    }
+}
+
+impl BeginRebuildsOperation {
+    /// Pages of `account_page` accounts; each rebuild records walk pages of `walk` rows and bytes.
+    pub fn new(account_page: usize, walk: (usize, usize)) -> Self {
+        Self {
+            walk,
+            pages: PrefixPages::new(RANGE_ACCOUNT_KEYSPACE, Vec::new(), account_page),
+            pending: Vec::new(),
+            current: None,
+            begun: 0,
+        }
+    }
+
+    fn read_page(&mut self, rows: Vec<(Key, Value)>) {
+        // Reversed, so the accounts are popped in key order.
+        for (key, value) in rows.into_iter().rev() {
+            let Some((set_id, range_id, account)) = decode(&key, &value) else {
+                continue;
+            };
+            if account.rebuild.is_none() && matches!(account.charge, Charge::Active(_)) {
+                self.pending.push((set_id, range_id));
+            }
+        }
+    }
+
+    fn next_rebuild(&mut self) -> Next<usize> {
+        let Some((set_id, range_id)) = self.pending.pop() else {
+            return match self.pages.done() {
+                true => Next::Done(self.begun),
+                false => Next::Call(self.pages.call()),
+            };
+        };
+        // No page budget: the run only records the new generation's rebuild.
+        let config = RebuildConfig {
+            set_id,
+            range_id,
+            page_rows: self.walk.0,
+            page_bytes: self.walk.1,
+            max_pages: 0,
+            group_id: None,
+        };
+        self.current = Some((set_id, range_id));
+        Next::Call(IoCall::child(RebuildOperation::new(config)))
+    }
 }
 
 /// What one transaction of a rebuild does.
@@ -166,16 +317,6 @@ enum StepEnd {
     Stale,
 }
 
-/// What the pending call of a step answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StepState {
-    Read,
-    PageRows,
-    Write,
-    Delete,
-    Count,
-}
-
 /// One rebuild transaction: re-reads the account, plans from it and commits the plan.
 #[derive(Debug, PartialEq)]
 struct RebuildStepOperation {
@@ -187,6 +328,68 @@ struct RebuildStepOperation {
     end: Option<StepEnd>,
     now_ms: u64,
     mint: IdMint,
+}
+
+/// What the pending call of a step answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StepState {
+    Read,
+    PageRows,
+    Write,
+    Delete,
+    Count,
+}
+
+impl Operation for RebuildStepOperation {
+    type Output = StepEnd;
+    type Error = RebuildError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<StepEnd>, RebuildError> {
+        let (set_id, range_id) = (self.config.set_id, self.config.range_id);
+        let reads = match self.kind {
+            StepKind::Activate => activation_reads(set_id, range_id, &self.account),
+            _ => {
+                let key = account_key(set_id, range_id).into();
+                vec![(RANGE_ACCOUNT_KEYSPACE, key)]
+            }
+        };
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StepEnd>, RebuildError> {
+        match self.state {
+            StepState::Read => self.planned(result.values()?),
+            StepState::PageRows => {
+                let (rows, truncated) = result.page()?;
+                self.plan_page(rows, truncated)
+            }
+            StepState::Write => {
+                result.done()?;
+                let deletes = std::mem::take(&mut self.plan.deletes);
+                self.call(StepState::Delete, IoCall::Delete(deletes))
+            }
+            StepState::Delete => {
+                result.done()?;
+                self.count_plan()
+            }
+            StepState::Count => {
+                result.done()?;
+                self.finish()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl RebuildStepOperation {
@@ -339,179 +542,69 @@ impl RebuildStepOperation {
     }
 }
 
-impl Operation for RebuildStepOperation {
-    type Output = StepEnd;
-    type Error = RebuildError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<StepEnd>, RebuildError> {
-        let (set_id, range_id) = (self.config.set_id, self.config.range_id);
-        let reads = match self.kind {
-            StepKind::Activate => activation_reads(set_id, range_id, &self.account),
-            _ => {
-                let key = account_key(set_id, range_id).into();
-                vec![(RANGE_ACCOUNT_KEYSPACE, key)]
-            }
-        };
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<StepEnd>, RebuildError> {
-        match self.state {
-            StepState::Read => self.planned(result.values()?),
-            StepState::PageRows => {
-                let (rows, truncated) = result.page()?;
-                self.plan_page(rows, truncated)
-            }
-            StepState::Write => {
-                result.done()?;
-                let deletes = std::mem::take(&mut self.plan.deletes);
-                self.call(StepState::Delete, IoCall::Delete(deletes))
-            }
-            StepState::Delete => {
-                result.done()?;
-                self.count_plan()
-            }
-            StepState::Count => {
-                result.done()?;
-                self.finish()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-/// What the pending call of a rebuild run answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum State {
-    Account,
-    Probe(Walk),
-    Step,
+enum Walk {
+    Versions,
+    Uploads,
 }
 
-/// Rebuilds a range's counters: decides each step from the last committed account and runs it
-/// as its own [`RebuildStepOperation`].
-#[derive(Debug, PartialEq)]
-pub struct RebuildOperation {
-    config: RebuildConfig,
-    state: State,
-    account: Option<RangeAccount>,
-    pages: usize,
-    conflicts: usize,
+/// What the open transaction commits: the next account rows and the deletes that go along.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Plan {
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
+    counters: Vec<(Key, RangeCounters)>,
 }
 
-impl RebuildOperation {
-    pub fn new(config: RebuildConfig) -> Self {
-        Self {
-            config,
-            state: State::Account,
-            account: None,
-            pages: 0,
-            conflicts: 0,
-        }
-    }
+/// One page read of `walk`, from its cursor in `account` up to `end`.
+fn walk_read(config: &RebuildConfig, walk: Walk, account: &RangeAccount, end: IterEnd) -> IoCall {
+    let (lower, _) = range_interval(config.set_id, &account.lower, account.upper.as_deref());
+    let cursor = account
+        .rebuild
+        .as_ref()
+        .map(|rebuild| walked(walk, rebuild));
+    let start = match cursor {
+        Some(Cursor::At(position)) => IterStart::After(position.clone().into()),
+        _ => IterStart::At(lower.into()),
+    };
+    let key_space = match walk {
+        Walk::Versions => INVENTORY_KEYSPACE,
+        Walk::Uploads => UPLOAD_INVENTORY_KEYSPACE,
+    };
+    let range = StorageEffect::IterRange {
+        key_space,
+        start,
+        end,
+        limit: config.page_rows,
+        max_bytes: config.page_bytes,
+        txn_id: None,
+    };
+    IoCall::Effect(Box::new(Effect::Storage(range)))
+}
 
-    fn read_account(&mut self) -> Next<RebuildOutcome> {
-        self.state = State::Account;
-        let key = account_key(self.config.set_id, self.config.range_id);
-        Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, key))
-    }
-
-    fn step(&mut self, account: RangeAccount, kind: StepKind) -> Next<RebuildOutcome> {
-        self.state = State::Step;
-        let step = RebuildStepOperation::new(self.config.clone(), account, kind);
-        Next::Call(IoCall::child(step))
-    }
-
-    /// Decides the next step from the last committed account row.
-    fn advance(&mut self, account: RangeAccount) -> Result<Next<RebuildOutcome>, RebuildError> {
-        let range_id = self.config.range_id;
-        self.account = Some(account.clone());
-        let Some(rebuild) = account.rebuild.as_ref() else {
-            return match account.charge {
-                Charge::Active(_) => Ok(self.step(account, StepKind::Begin)),
-                Charge::Retired { .. } => Err(HandoffError::RangeRetired(range_id).into()),
-                Charge::Child { .. } => Err(RebuildError::InvalidAccount {
-                    range_id,
-                    reason: "a split child has no rebuild",
-                }),
-            };
-        };
-        if rebuild.is_done() {
-            return Ok(self.step(account, StepKind::Activate));
-        }
-        if self.pages >= self.config.max_pages {
-            return Ok(Next::Done(RebuildOutcome::Paused));
-        }
-        let walk = match rebuild.versions {
-            Cursor::End => Walk::Uploads,
-            _ => Walk::Versions,
-        };
-        self.state = State::Probe(walk);
-        let end = IterEnd::Before(range_end(&self.config, &account).into());
-        Ok(Next::Call(walk_read(&self.config, walk, &account, end)))
-    }
-
-    /// Starts over from the committed account, until the conflict budget runs out.
-    fn restart(&mut self) -> Next<RebuildOutcome> {
-        self.conflicts += 1;
-        if self.conflicts > MAX_CONFLICTS {
-            return Next::Done(RebuildOutcome::Paused);
-        }
-        self.account = None;
-        self.read_account()
+fn walked(walk: Walk, rebuild: &Rebuild) -> &Cursor {
+    match walk {
+        Walk::Versions => &rebuild.versions,
+        Walk::Uploads => &rebuild.uploads,
     }
 }
 
-impl Operation for RebuildOperation {
-    type Output = RebuildOutcome;
-    type Error = RebuildError;
+fn range_end(config: &RebuildConfig, account: &RangeAccount) -> Vec<u8> {
+    range_interval(config.set_id, &account.lower, account.upper.as_deref()).1
+}
 
-    fn first(&mut self) -> Result<Next<RebuildOutcome>, RebuildError> {
-        Ok(self.read_account())
+/// What one walked row contributes to the new generation.
+fn contribution(walk: Walk, key: &[u8], value: &[u8]) -> Result<RangeCounters, ConversionError> {
+    if walk == Walk::Uploads {
+        return Ok(RangeCounters::of_upload(1));
     }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<RebuildOutcome>, RebuildError> {
-        match self.state {
-            State::Account => {
-                let stored = result.value()?;
-                let account = decode_account(stored.as_ref(), self.config.range_id)?;
-                self.advance(account)
-            }
-            State::Probe(walk) => {
-                let (rows, more) = result.page()?;
-                let kind = StepKind::Page {
-                    walk,
-                    probe_end: rows.last().map(|(key, _)| key.to_vec()),
-                    terminal: more.is_none(),
-                };
-                let account = self.account.clone().ok_or(RebuildError::InvalidAccount {
-                    range_id: self.config.range_id,
-                    reason: "a page needs a read account",
-                })?;
-                Ok(self.step(account, kind))
-            }
-            State::Step => match result.child::<StepEnd, RebuildError>()? {
-                Ok(StepEnd::Advanced { account, page }) => {
-                    self.pages += usize::from(page);
-                    self.advance(account)
-                }
-                Ok(StepEnd::Finished(outcome)) => Ok(Next::Done(outcome)),
-                Ok(StepEnd::Stale) | Err(RebuildError::Io(IoError::Conflict)) => Ok(self.restart()),
-                Err(error) => Err(error),
-            },
+    Ok(match Position::decode(key)?.entry {
+        Entry::Head => RangeCounters::of_head(&HeadEntry::from_bytes(value)?),
+        Entry::Version { epoch, .. } => {
+            RangeCounters::of_version(epoch, &VersionEntry::from_bytes(value)?)
         }
-    }
+        Entry::Upload(_) => RangeCounters::default(),
+    })
 }
 
 /// The set, range and account of one range account row; `None` for a malformed row.
@@ -520,99 +613,6 @@ pub fn decode(key: &[u8], value: &[u8]) -> Option<(Ulid, Ulid, RangeAccount)> {
     let range_id = Ulid::from_bytes(key.get(16..32)?.try_into().ok()?);
     let account = RangeAccount::from_bytes(value).ok()?;
     (key.len() == 32).then_some((set_id, range_id, account))
-}
-
-#[derive(Debug, Error, PartialEq)]
-#[error("{0}")]
-pub struct BeginRebuildsError(String);
-
-impl From<IoError> for BeginRebuildsError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
-}
-
-/// Begins a counter rebuild of every active range account without one, a page at a time, and
-/// outputs how many began. A rebuild that does not begin is logged and skipped.
-#[derive(Debug, PartialEq)]
-pub struct BeginRebuildsOperation {
-    walk: (usize, usize),
-    pages: PrefixPages,
-    /// Accounts of the page still to begin, the next one last.
-    pending: Vec<(Ulid, Ulid)>,
-    /// The account whose rebuild is running.
-    current: Option<(Ulid, Ulid)>,
-    begun: usize,
-}
-
-impl BeginRebuildsOperation {
-    /// Pages of `account_page` accounts; each rebuild records walk pages of `walk` rows and bytes.
-    pub fn new(account_page: usize, walk: (usize, usize)) -> Self {
-        Self {
-            walk,
-            pages: PrefixPages::new(RANGE_ACCOUNT_KEYSPACE, Vec::new(), account_page),
-            pending: Vec::new(),
-            current: None,
-            begun: 0,
-        }
-    }
-
-    fn read_page(&mut self, rows: Vec<(Key, Value)>) {
-        // Reversed, so the accounts are popped in key order.
-        for (key, value) in rows.into_iter().rev() {
-            let Some((set_id, range_id, account)) = decode(&key, &value) else {
-                continue;
-            };
-            if account.rebuild.is_none() && matches!(account.charge, Charge::Active(_)) {
-                self.pending.push((set_id, range_id));
-            }
-        }
-    }
-
-    fn next_rebuild(&mut self) -> Next<usize> {
-        let Some((set_id, range_id)) = self.pending.pop() else {
-            return match self.pages.done() {
-                true => Next::Done(self.begun),
-                false => Next::Call(self.pages.call()),
-            };
-        };
-        // No page budget: the run only records the new generation's rebuild.
-        let config = RebuildConfig {
-            set_id,
-            range_id,
-            page_rows: self.walk.0,
-            page_bytes: self.walk.1,
-            max_pages: 0,
-            group_id: None,
-        };
-        self.current = Some((set_id, range_id));
-        Next::Call(IoCall::child(RebuildOperation::new(config)))
-    }
-}
-
-impl Operation for BeginRebuildsOperation {
-    type Output = usize;
-    type Error = BeginRebuildsError;
-
-    fn first(&mut self) -> Result<Next<usize>, BeginRebuildsError> {
-        Ok(Next::Call(self.pages.call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<usize>, BeginRebuildsError> {
-        match self.current.take() {
-            Some((set_id, range_id)) => match result.child::<RebuildOutcome, RebuildError>()? {
-                Ok(_) => self.begun += 1,
-                Err(error) => {
-                    warn!(%set_id, %range_id, %error, "A range counter rebuild did not begin")
-                }
-            },
-            None => {
-                let rows = self.pages.take(result)?;
-                self.read_page(rows);
-            }
-        }
-        Ok(self.next_rebuild())
-    }
 }
 
 #[cfg(test)]

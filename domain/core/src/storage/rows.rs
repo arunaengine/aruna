@@ -9,28 +9,59 @@ use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::operation::{Operation, TransactionMode};
 use crate::types::{Key, KeySpace, Value};
 
+/// Deletes a set's marker row only while it still holds `seen`: a record installed since the
+/// pass read it wrote a newer revision, and its work is looked at again.
+#[derive(Debug, PartialEq)]
+pub struct SettleMarkerOperation {
+    key_space: KeySpace,
+    key: Vec<u8>,
+    seen: Vec<u8>,
+    deleting: bool,
+}
+
+impl Operation for SettleMarkerOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(Next::Call(IoCall::Read(vec![self.row()])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        if self.deleting {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        if result.value()?.as_deref() != Some(self.seen.as_slice()) {
+            return Ok(Next::Done(()));
+        }
+        self.deleting = true;
+        Ok(Next::Call(IoCall::Delete(vec![self.row()])))
+    }
+}
+
+impl SettleMarkerOperation {
+    pub fn new(key_space: KeySpace, key: Vec<u8>, seen: Vec<u8>) -> Self {
+        Self {
+            key_space,
+            key,
+            seen,
+            deleting: false,
+        }
+    }
+
+    fn row(&self) -> (&'static str, Key) {
+        (self.key_space, self.key.clone().into())
+    }
+}
+
 /// The call that reads one row.
 pub fn read_row(space: KeySpace, key: impl Into<Key>) -> IoCall {
     IoCall::Read(vec![(space, key.into())])
-}
-
-/// One call outside any transaction, run as a child of a host in a transaction.
-#[derive(Debug, PartialEq)]
-struct OutsideCall {
-    call: Option<IoCall>,
-}
-
-impl Operation for OutsideCall {
-    type Output = IoResult;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<IoResult>, IoError> {
-        self.call.take().map(Next::Call).ok_or(IoError::Unfinished)
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<IoResult>, IoError> {
-        Ok(Next::Done(result))
-    }
 }
 
 /// `call` as a child of its own, so its failure reaches the caller as an answer.
@@ -145,53 +176,22 @@ impl PrefixPages {
     }
 }
 
-/// Deletes a set's marker row only while it still holds `seen`: a record installed since the
-/// pass read it wrote a newer revision, and its work is looked at again.
+/// One call outside any transaction, run as a child of a host in a transaction.
 #[derive(Debug, PartialEq)]
-pub struct SettleMarkerOperation {
-    key_space: KeySpace,
-    key: Vec<u8>,
-    seen: Vec<u8>,
-    deleting: bool,
+struct OutsideCall {
+    call: Option<IoCall>,
 }
 
-impl SettleMarkerOperation {
-    pub fn new(key_space: KeySpace, key: Vec<u8>, seen: Vec<u8>) -> Self {
-        Self {
-            key_space,
-            key,
-            seen,
-            deleting: false,
-        }
-    }
-
-    fn row(&self) -> (&'static str, Key) {
-        (self.key_space, self.key.clone().into())
-    }
-}
-
-impl Operation for SettleMarkerOperation {
-    type Output = ();
+impl Operation for OutsideCall {
+    type Output = IoResult;
     type Error = IoError;
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
+    fn first(&mut self) -> Result<Next<IoResult>, IoError> {
+        self.call.take().map(Next::Call).ok_or(IoError::Unfinished)
     }
 
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(Next::Call(IoCall::Read(vec![self.row()])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if self.deleting {
-            result.done()?;
-            return Ok(Next::Done(()));
-        }
-        if result.value()?.as_deref() != Some(self.seen.as_slice()) {
-            return Ok(Next::Done(()));
-        }
-        self.deleting = true;
-        Ok(Next::Call(IoCall::Delete(vec![self.row()])))
+    fn next(&mut self, result: IoResult) -> Result<Next<IoResult>, IoError> {
+        Ok(Next::Done(result))
     }
 }
 

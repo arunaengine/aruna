@@ -26,6 +26,18 @@ pub struct AppletLinkTarget {
     pub expected_revision: Option<u64>,
 }
 
+/// Validates feature switches and applet write rights, then atomically validates target
+/// automations and updates the applet's linked automation list in one write transaction.
+#[derive(Debug, PartialEq)]
+pub struct LinkAppletOperation {
+    auth: AuthContext,
+    target: AppletLinkTarget,
+    automation_ids: Vec<Ulid>,
+    local: NodeId,
+    disabled_features: BTreeSet<Feature>,
+    step: LinkStep,
+}
+
 #[derive(Debug, PartialEq)]
 enum LinkStep {
     Access,
@@ -33,20 +45,81 @@ enum LinkStep {
     Write,
 }
 
-fn map_applet(error: AppletError) -> AutomationError {
-    match error {
-        AppletError::NotFound => AutomationError::NotFound,
-        AppletError::Forbidden => AutomationError::Forbidden,
-        AppletError::FeatureOff(feature, resolved) => {
-            AutomationError::FeatureOff(feature, resolved)
+impl Operation for LinkAppletOperation {
+    type Output = Applet;
+    type Error = AutomationError;
+
+    fn first(&mut self) -> Result<Next<Applet>, AutomationError> {
+        let access =
+            AppletAccessOperation::new(&self.auth, self.target.applet_id, AppletNeed::Write);
+        self.step = LinkStep::Access;
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AutomationError> {
+        match std::mem::replace(&mut self.step, LinkStep::Write) {
+            LinkStep::Access => {
+                let applet = result.child::<Applet, AppletError>()?.map_err(map_applet)?;
+                if applet.host_node != self.local {
+                    return Err(AutomationError::Conflict(format!(
+                        "the applet is hosted on node {}; send changes there",
+                        applet.host_node
+                    )));
+                }
+                self.step = LinkStep::Config(Box::new(applet));
+                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+                    self.auth.realm_id,
+                ))))
+            }
+            LinkStep::Config(applet) => {
+                let features: &[Feature] = if self.automation_ids.is_empty() {
+                    &[Feature::Applets]
+                } else {
+                    &[Feature::Applets, Feature::Automations]
+                };
+                check_features(result, &self.disabled_features, applet.group_id, features)?;
+                Ok(self.write_links())
+            }
+            LinkStep::Write => {
+                let updated = result.child::<Applet, AutomationError>()??;
+                Ok(Next::Done(updated))
+            }
         }
-        AppletError::Invalid(reason) => AutomationError::Invalid(reason),
-        AppletError::Conflict(reason) => AutomationError::Conflict(reason),
-        AppletError::Limited(reason) => AutomationError::limited(reason, APPLET_RETRY_SECONDS),
-        AppletError::Elsewhere(node) => AutomationError::Conflict(format!(
-            "the applet is hosted on node {node}; send changes there"
-        )),
-        AppletError::Storage(reason) => AutomationError::Storage(reason),
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
+}
+
+impl LinkAppletOperation {
+    pub fn new(
+        auth: &AuthContext,
+        target: AppletLinkTarget,
+        mut automation_ids: Vec<Ulid>,
+        local: NodeId,
+    ) -> Self {
+        let mut seen = BTreeSet::new();
+        automation_ids.retain(|id| seen.insert(*id));
+        Self {
+            auth: auth.clone(),
+            target,
+            automation_ids,
+            local,
+            disabled_features: BTreeSet::new(),
+            step: LinkStep::Access,
+        }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
+    }
+
+    fn write_links(&mut self) -> Next<Applet> {
+        let write = WriteLinkOperation::new(self.target, self.automation_ids.clone(), self.local);
+        self.step = LinkStep::Write;
+        Next::Call(IoCall::retry(write, &self.target.applet_id.to_bytes()))
     }
 }
 
@@ -58,17 +131,6 @@ pub(crate) struct WriteLinkOperation {
     automation_ids: Vec<Ulid>,
     local: NodeId,
     updated: Option<Box<Applet>>,
-}
-
-impl WriteLinkOperation {
-    pub(crate) fn new(target: AppletLinkTarget, automation_ids: Vec<Ulid>, local: NodeId) -> Self {
-        Self {
-            target,
-            automation_ids,
-            local,
-            updated: None,
-        }
-    }
 }
 
 impl Operation for WriteLinkOperation {
@@ -156,93 +218,31 @@ impl Operation for WriteLinkOperation {
     }
 }
 
-/// Validates feature switches and applet write rights, then atomically validates target
-/// automations and updates the applet's linked automation list in one write transaction.
-#[derive(Debug, PartialEq)]
-pub struct LinkAppletOperation {
-    auth: AuthContext,
-    target: AppletLinkTarget,
-    automation_ids: Vec<Ulid>,
-    local: NodeId,
-    disabled_features: BTreeSet<Feature>,
-    step: LinkStep,
-}
-
-impl LinkAppletOperation {
-    pub fn new(
-        auth: &AuthContext,
-        target: AppletLinkTarget,
-        mut automation_ids: Vec<Ulid>,
-        local: NodeId,
-    ) -> Self {
-        let mut seen = BTreeSet::new();
-        automation_ids.retain(|id| seen.insert(*id));
+impl WriteLinkOperation {
+    pub(crate) fn new(target: AppletLinkTarget, automation_ids: Vec<Ulid>, local: NodeId) -> Self {
         Self {
-            auth: auth.clone(),
             target,
             automation_ids,
             local,
-            disabled_features: BTreeSet::new(),
-            step: LinkStep::Access,
+            updated: None,
         }
-    }
-
-    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
-        self.disabled_features = disabled;
-        self
-    }
-
-    fn write_links(&mut self) -> Next<Applet> {
-        let write = WriteLinkOperation::new(self.target, self.automation_ids.clone(), self.local);
-        self.step = LinkStep::Write;
-        Next::Call(IoCall::retry(write, &self.target.applet_id.to_bytes()))
     }
 }
 
-impl Operation for LinkAppletOperation {
-    type Output = Applet;
-    type Error = AutomationError;
-
-    fn first(&mut self) -> Result<Next<Applet>, AutomationError> {
-        let access =
-            AppletAccessOperation::new(&self.auth, self.target.applet_id, AppletNeed::Write);
-        self.step = LinkStep::Access;
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AutomationError> {
-        match std::mem::replace(&mut self.step, LinkStep::Write) {
-            LinkStep::Access => {
-                let applet = result.child::<Applet, AppletError>()?.map_err(map_applet)?;
-                if applet.host_node != self.local {
-                    return Err(AutomationError::Conflict(format!(
-                        "the applet is hosted on node {}; send changes there",
-                        applet.host_node
-                    )));
-                }
-                self.step = LinkStep::Config(Box::new(applet));
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.auth.realm_id,
-                ))))
-            }
-            LinkStep::Config(applet) => {
-                let features: &[Feature] = if self.automation_ids.is_empty() {
-                    &[Feature::Applets]
-                } else {
-                    &[Feature::Applets, Feature::Automations]
-                };
-                check_features(result, &self.disabled_features, applet.group_id, features)?;
-                Ok(self.write_links())
-            }
-            LinkStep::Write => {
-                let updated = result.child::<Applet, AutomationError>()??;
-                Ok(Next::Done(updated))
-            }
+fn map_applet(error: AppletError) -> AutomationError {
+    match error {
+        AppletError::NotFound => AutomationError::NotFound,
+        AppletError::Forbidden => AutomationError::Forbidden,
+        AppletError::FeatureOff(feature, resolved) => {
+            AutomationError::FeatureOff(feature, resolved)
         }
-    }
-
-    fn expected_error(error: &AutomationError) -> bool {
-        error.is_expected()
+        AppletError::Invalid(reason) => AutomationError::Invalid(reason),
+        AppletError::Conflict(reason) => AutomationError::Conflict(reason),
+        AppletError::Limited(reason) => AutomationError::limited(reason, APPLET_RETRY_SECONDS),
+        AppletError::Elsewhere(node) => AutomationError::Conflict(format!(
+            "the applet is hosted on node {node}; send changes there"
+        )),
+        AppletError::Storage(reason) => AutomationError::Storage(reason),
     }
 }
 

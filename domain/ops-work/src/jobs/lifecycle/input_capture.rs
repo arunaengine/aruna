@@ -65,218 +65,72 @@ pub(super) struct CaptureCaller {
     pub(super) disallow_encrypted: bool,
 }
 
-/// The blake3 of a version this node does not hold locally, from its replicated record.
+/// Captures inputs held here in order. Inputs of one bucket share its metadata and its
+/// dataset's description, read once.
 #[derive(Debug, PartialEq)]
-struct VersionHashOperation {
-    key: Option<Key>,
+pub(super) struct CaptureInputsOperation {
+    caller: CaptureCaller,
+    inputs: Vec<InputSelection>,
+    captured: Vec<CapturedInput>,
+    databases: BTreeMap<String, Option<CapturedDatabase>>,
 }
 
-impl VersionHashOperation {
-    fn new(bucket: &str, key: &str, version: Ulid) -> Self {
-        let key = VersionKey::new(bucket, key, version).to_bytes().ok();
+type InputsNext = Result<Next<Vec<CapturedInput>>, SubmitJobError>;
+
+impl Operation for CaptureInputsOperation {
+    type Output = Vec<CapturedInput>;
+    type Error = SubmitJobError;
+
+    fn first(&mut self) -> InputsNext {
+        self.capture_next()
+    }
+
+    fn next(&mut self, result: IoResult) -> InputsNext {
+        let captured = result.child::<CapturedInput, SubmitJobError>()??;
+        if let Some(input) = self.inputs.get(self.captured.len()) {
+            let bucket = Self::bucket_of(input).to_string();
+            self.databases
+                .entry(bucket)
+                .or_insert_with(|| captured.database.clone());
+        }
+        self.captured.push(captured);
+        self.capture_next()
+    }
+}
+
+impl CaptureInputsOperation {
+    pub(super) fn new(caller: CaptureCaller, inputs: Vec<InputSelection>) -> Self {
         Self {
-            key: key.map(Key::from),
-        }
-    }
-}
-
-impl Operation for VersionHashOperation {
-    type Output = Option<[u8; 32]>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
-        Ok(match self.key.take() {
-            Some(key) => Next::Call(read_row(BLOB_VERSIONS_KEYSPACE, key)),
-            None => Next::Done(None),
-        })
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, IoError> {
-        let version =
-            (result.value()?).and_then(|row| postcard::from_bytes::<BlobVersion>(&row).ok());
-        Ok(Next::Done(version.and_then(
-            |version| match version.state {
-                BlobVersionState::Materialized { blob_hash, .. } => Some(blob_hash),
-                _ => None,
-            },
-        )))
-    }
-}
-
-/// Why the metadata a run captures could not be read.
-#[derive(Debug, Error, PartialEq)]
-#[error("{0}")]
-struct DatabaseError(String);
-
-impl From<IoError> for DatabaseError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DatabaseStep {
-    Check,
-    Policies,
-    Metadata,
-    Summary(BucketMetadata),
-}
-
-/// The bucket's metadata and dataset description when the caller may read the bucket itself, as
-/// the metadata route checks; READ on one key alone shows none of it and the run still starts.
-/// An unreadable dataset leaves the description empty; an unavailable one fails the admission.
-#[derive(Debug, PartialEq)]
-struct ReadableDatabaseOperation {
-    auth: AuthContext,
-    bucket: String,
-    info: BucketInfo,
-    bearer: Option<String>,
-    check: CheckPermissionsConfig,
-    step: DatabaseStep,
-}
-
-type DatabaseNext = Result<Next<Option<CapturedDatabase>>, DatabaseError>;
-
-impl ReadableDatabaseOperation {
-    fn new(caller: &CaptureCaller, bucket: &str, info: &BucketInfo) -> Self {
-        let auth = caller.input.auth();
-        let path = bucket_permission_path(auth.realm_id, info.group_id, caller.input.local, bucket);
-        Self {
-            check: CheckPermissionsConfig {
-                auth_context: auth.clone(),
-                path,
-                required_permission: Permission::READ,
-            },
-            auth,
-            bucket: bucket.to_string(),
-            info: info.clone(),
-            bearer: caller.bearer.clone(),
-            step: DatabaseStep::Check,
+            caller,
+            captured: Vec::with_capacity(inputs.len()),
+            inputs,
+            databases: BTreeMap::new(),
         }
     }
 
-    /// Only a refusal omits the metadata; unreadable state stays a retryable failure.
-    fn refused(error: AuthorizeError) -> DatabaseNext {
-        match error {
-            AuthorizeError::PermissionDenied
-            | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => Ok(Next::Done(None)),
-            error => Err(DatabaseError(error.to_string())),
-        }
+    fn bucket_of(input: &InputSelection) -> &str {
+        source_parts(input).0
     }
 
-    fn rule_failure(error: AuthorizationError) -> DatabaseNext {
-        Self::refused(check_error(error))
-    }
-
-    fn decide(&mut self, mut rows: Vec<Option<Value>>) -> DatabaseNext {
-        let split = match self.check.reads() {
-            Ok(reads) => reads.len(),
-            Err(error) => return Self::rule_failure(error),
+    fn capture_next(&mut self) -> InputsNext {
+        let Some(input) = self.inputs.get(self.captured.len()) else {
+            return Ok(Next::Done(std::mem::take(&mut self.captured)));
         };
-        let policies = rows.split_off(split.min(rows.len()));
-        match self.check.allowed(rows) {
-            Ok(true) => {}
-            Ok(false) => return Self::refused(AuthorizeError::PermissionDenied),
-            Err(error) => return Self::rule_failure(error),
-        }
-        let group = Some(self.info.group_id);
-        match read_policies(self.auth.realm_id, group, policies) {
-            Ok(sets) => {
-                self.step = DatabaseStep::Policies;
-                Ok(Next::Call(sets.compile()))
-            }
-            Err(error) => Self::refused(error.into()),
-        }
-    }
-
-    /// Runs the request policies once their sets are compiled.
-    fn policies(&mut self, result: IoResult) -> DatabaseNext {
-        let verdict = compiled_policies(result).and_then(|evaluator| {
-            evaluator.evaluate(&policy_request_with(
-                &self.check.path,
-                &Permission::READ,
-                Some(&self.auth),
-                PolicyRequestExtras::rest(),
-            ))
-        });
-        if let Err(error) = verdict {
-            return Self::refused(error.into());
-        }
-        self.step = DatabaseStep::Metadata;
-        let read = BucketMetadataOperation::new(&self.bucket, &self.info);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn described(&mut self, metadata: Option<BucketMetadata>) -> DatabaseNext {
-        let Some(metadata) = metadata else {
-            return Ok(Next::Done(None));
-        };
-        let Some(dataset) = metadata.dataset else {
-            let database = CapturedDatabase::new(metadata, DatasetDescription::default());
-            return Ok(Next::Done(Some(database)));
-        };
-        let token = (self.bearer.as_deref()).and_then(|token| AuthToken::bearer(token).ok());
-        let caller = (Some(&self.auth), token);
-        let read = DatasetSummaryOperation::new(self.auth.realm_id, dataset, caller);
-        self.step = DatabaseStep::Summary(metadata);
-        Ok(Next::Call(IoCall::child(read)))
+        let known = self.databases.get(Self::bucket_of(input)).cloned();
+        let capture = CaptureInputOperation::new(self.caller.clone(), input.clone(), known);
+        Ok(Next::Call(IoCall::child(capture)))
     }
 }
 
-impl Operation for ReadableDatabaseOperation {
-    type Output = Option<CapturedDatabase>;
-    type Error = DatabaseError;
-
-    fn first(&mut self) -> DatabaseNext {
-        let mut reads = match self.check.reads() {
-            Ok(reads) => reads,
-            Err(error) => return Self::rule_failure(error),
-        };
-        reads.extend(policy_reads(self.auth.realm_id, Some(self.info.group_id)));
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> DatabaseNext {
-        match std::mem::replace(&mut self.step, DatabaseStep::Check) {
-            DatabaseStep::Check => {
-                let IoResult::Values(rows) = result else {
-                    let got = result.label();
-                    let expected = "IoResult::Values";
-                    return Err(IoError::Unexpected { expected, got }.into());
-                };
-                self.decide(rows)
-            }
-            DatabaseStep::Policies => self.policies(result),
-            DatabaseStep::Metadata => {
-                let read = result.child::<Option<BucketMetadata>, BucketMetadataError>()?;
-                self.described(read.map_err(|error| DatabaseError(error.to_string()))?)
-            }
-            DatabaseStep::Summary(metadata) => {
-                let read = result.child::<DatasetDescription, DescriptionError>()?;
-                let described = admitted_description(read).map_err(DatabaseError)?;
-                let database = CapturedDatabase::new(metadata, described);
-                Ok(Next::Done(Some(database)))
-            }
-        }
-    }
-}
-
-/// What the version head settled about an input.
+/// Captures one input held here. `known` is its bucket's metadata when an earlier input of the
+/// same bucket already read it.
 #[derive(Debug, PartialEq)]
-struct Located {
-    version: Ulid,
-    content: InputContent,
-    source_pin: Option<SourcePin>,
-    bytes: u64,
-    policies: Vec<PlacementPolicyRef>,
-}
-
-/// An input the caller may read, with whether everyone may.
-#[derive(Debug, PartialEq)]
-struct Readable {
-    located: Located,
-    group_id: GroupId,
-    public: bool,
+struct CaptureInputOperation {
+    caller: CaptureCaller,
+    input: InputSelection,
+    reference: String,
+    known: Option<Option<CapturedDatabase>>,
+    step: CaptureStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -293,18 +147,112 @@ enum CaptureStep {
     Finished,
 }
 
-/// Captures one input held here. `known` is its bucket's metadata when an earlier input of the
-/// same bucket already read it.
-#[derive(Debug, PartialEq)]
-struct CaptureInputOperation {
-    caller: CaptureCaller,
-    input: InputSelection,
-    reference: String,
-    known: Option<Option<CapturedDatabase>>,
-    step: CaptureStep,
-}
-
 type CaptureNext = Result<Next<CapturedInput>, SubmitJobError>;
+
+impl Operation for CaptureInputOperation {
+    type Output = CapturedInput;
+    type Error = SubmitJobError;
+
+    fn first(&mut self) -> CaptureNext {
+        let (bucket, key, version_id) = source_parts(&self.input);
+        // Every refusal names the input it is about: the object store's own
+        // message says only that some key is missing.
+        let version_id = version_id
+            .map(Ulid::from_string)
+            .transpose()
+            .map_err(|error| self.invalid(error))?;
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            version_id,
+        });
+        Ok(Next::Call(IoCall::child(head)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CaptureNext {
+        match std::mem::replace(&mut self.step, CaptureStep::Finished) {
+            CaptureStep::Head => {
+                let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+                self.headed(head.map_err(|error| self.head_failure(error))?)
+            }
+            // A version record that cannot be read gives no hash, like one without any.
+            CaptureStep::Hash(head, version) => {
+                let hash = result.child::<Option<[u8; 32]>, IoError>()?;
+                self.located(&head, version, hash.ok().flatten())
+            }
+            CaptureStep::Access(located) => {
+                let read = result.child::<GroupId, SourceReadError>()?;
+                let group_id = read.map_err(|error| source_error(&self.reference, error))?;
+                if self.caller.disallow_encrypted {
+                    let (bucket, _, _) = source_parts(&self.input);
+                    let key = Key::from(bucket.as_bytes().to_vec());
+                    self.step = CaptureStep::Encryption(located, group_id);
+                    return Ok(Next::Call(read_row(BUCKET_ENCRYPTION_KEYSPACE, key)));
+                }
+                self.step = CaptureStep::Public(located, group_id);
+                Ok(Next::Call(IoCall::child(self.public_check(group_id))))
+            }
+            CaptureStep::Encryption(located, group_id) => {
+                let row = result.value()?;
+                let settings = BucketEncryption::from_row(row.as_deref())
+                    .map_err(|error| self.unavailable(error))?;
+                if settings.is_encrypted() {
+                    return Err(SubmitJobError::InputDenied(format!(
+                        "{}: encrypted input requires a protected run",
+                        self.reference
+                    )));
+                }
+                self.step = CaptureStep::Public(located, group_id);
+                Ok(Next::Call(IoCall::child(self.public_check(group_id))))
+            }
+            CaptureStep::Public(located, group_id) => {
+                let public = match result.child::<GroupId, SourceReadError>()? {
+                    Ok(_) => true,
+                    Err(SourceReadError::Denied) => false,
+                    Err(error) => return Err(source_error(&self.reference, error)),
+                };
+                self.step = CaptureStep::Bucket(Readable {
+                    located,
+                    group_id,
+                    public,
+                });
+                let (bucket, _, _) = source_parts(&self.input);
+                let read = GetBucketOperation::new(bucket.to_string());
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            CaptureStep::Bucket(readable) => {
+                let info = result.child::<BucketInfo, GetBucketError>()?;
+                let info = info.map_err(|error| self.unavailable(error))?;
+                self.with_bucket(readable, info)
+            }
+            CaptureStep::Database(readable, info) => {
+                let read = result.child::<Option<CapturedDatabase>, DatabaseError>()?;
+                let database = read.map_err(|error| self.unavailable(error))?;
+                self.with_database(readable, &info, database)
+            }
+            // A check that fails leaves the releases unproven rather than refusing the run.
+            CaptureStep::Releases(readable, database) => {
+                let found = result.child::<MembersOutput, ReleaseError>()?;
+                let answer = found
+                    .ok()
+                    .and_then(|found| found.answers.into_iter().next());
+                let (releases, complete) = answer.map_or((Vec::new(), false), |answer| {
+                    (answer.releases, answer.complete)
+                });
+                let grant = self.grant(readable.located.version);
+                self.step = CaptureStep::Grant(readable, database, releases, complete);
+                let effect = Effect::Net(NetEffect::GrantSign(Box::new(grant)));
+                Ok(Next::Call(IoCall::Effect(Box::new(effect))))
+            }
+            CaptureStep::Grant(readable, database, releases, complete) => {
+                let grant = signed_grant(result)?;
+                let releases = (releases, complete);
+                Ok(Next::Done(self.finish(readable, database, releases, grant)))
+            }
+            CaptureStep::Finished => Err(IoError::Unfinished.into()),
+        }
+    }
+}
 
 impl CaptureInputOperation {
     fn new(
@@ -491,6 +439,220 @@ impl CaptureInputOperation {
     }
 }
 
+/// The blake3 of a version this node does not hold locally, from its replicated record.
+#[derive(Debug, PartialEq)]
+struct VersionHashOperation {
+    key: Option<Key>,
+}
+
+impl Operation for VersionHashOperation {
+    type Output = Option<[u8; 32]>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
+        Ok(match self.key.take() {
+            Some(key) => Next::Call(read_row(BLOB_VERSIONS_KEYSPACE, key)),
+            None => Next::Done(None),
+        })
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, IoError> {
+        let version =
+            (result.value()?).and_then(|row| postcard::from_bytes::<BlobVersion>(&row).ok());
+        Ok(Next::Done(version.and_then(
+            |version| match version.state {
+                BlobVersionState::Materialized { blob_hash, .. } => Some(blob_hash),
+                _ => None,
+            },
+        )))
+    }
+}
+
+impl VersionHashOperation {
+    fn new(bucket: &str, key: &str, version: Ulid) -> Self {
+        let key = VersionKey::new(bucket, key, version).to_bytes().ok();
+        Self {
+            key: key.map(Key::from),
+        }
+    }
+}
+
+/// Why the metadata a run captures could not be read.
+#[derive(Debug, Error, PartialEq)]
+#[error("{0}")]
+struct DatabaseError(String);
+
+impl From<IoError> for DatabaseError {
+    fn from(error: IoError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// The bucket's metadata and dataset description when the caller may read the bucket itself, as
+/// the metadata route checks; READ on one key alone shows none of it and the run still starts.
+/// An unreadable dataset leaves the description empty; an unavailable one fails the admission.
+#[derive(Debug, PartialEq)]
+struct ReadableDatabaseOperation {
+    auth: AuthContext,
+    bucket: String,
+    info: BucketInfo,
+    bearer: Option<String>,
+    check: CheckPermissionsConfig,
+    step: DatabaseStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum DatabaseStep {
+    Check,
+    Policies,
+    Metadata,
+    Summary(BucketMetadata),
+}
+
+type DatabaseNext = Result<Next<Option<CapturedDatabase>>, DatabaseError>;
+
+impl Operation for ReadableDatabaseOperation {
+    type Output = Option<CapturedDatabase>;
+    type Error = DatabaseError;
+
+    fn first(&mut self) -> DatabaseNext {
+        let mut reads = match self.check.reads() {
+            Ok(reads) => reads,
+            Err(error) => return Self::rule_failure(error),
+        };
+        reads.extend(policy_reads(self.auth.realm_id, Some(self.info.group_id)));
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> DatabaseNext {
+        match std::mem::replace(&mut self.step, DatabaseStep::Check) {
+            DatabaseStep::Check => {
+                let IoResult::Values(rows) = result else {
+                    let got = result.label();
+                    let expected = "IoResult::Values";
+                    return Err(IoError::Unexpected { expected, got }.into());
+                };
+                self.decide(rows)
+            }
+            DatabaseStep::Policies => self.policies(result),
+            DatabaseStep::Metadata => {
+                let read = result.child::<Option<BucketMetadata>, BucketMetadataError>()?;
+                self.described(read.map_err(|error| DatabaseError(error.to_string()))?)
+            }
+            DatabaseStep::Summary(metadata) => {
+                let read = result.child::<DatasetDescription, DescriptionError>()?;
+                let described = admitted_description(read).map_err(DatabaseError)?;
+                let database = CapturedDatabase::new(metadata, described);
+                Ok(Next::Done(Some(database)))
+            }
+        }
+    }
+}
+
+impl ReadableDatabaseOperation {
+    fn new(caller: &CaptureCaller, bucket: &str, info: &BucketInfo) -> Self {
+        let auth = caller.input.auth();
+        let path = bucket_permission_path(auth.realm_id, info.group_id, caller.input.local, bucket);
+        Self {
+            check: CheckPermissionsConfig {
+                auth_context: auth.clone(),
+                path,
+                required_permission: Permission::READ,
+            },
+            auth,
+            bucket: bucket.to_string(),
+            info: info.clone(),
+            bearer: caller.bearer.clone(),
+            step: DatabaseStep::Check,
+        }
+    }
+
+    /// Only a refusal omits the metadata; unreadable state stays a retryable failure.
+    fn refused(error: AuthorizeError) -> DatabaseNext {
+        match error {
+            AuthorizeError::PermissionDenied
+            | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => Ok(Next::Done(None)),
+            error => Err(DatabaseError(error.to_string())),
+        }
+    }
+
+    fn rule_failure(error: AuthorizationError) -> DatabaseNext {
+        Self::refused(check_error(error))
+    }
+
+    fn decide(&mut self, mut rows: Vec<Option<Value>>) -> DatabaseNext {
+        let split = match self.check.reads() {
+            Ok(reads) => reads.len(),
+            Err(error) => return Self::rule_failure(error),
+        };
+        let policies = rows.split_off(split.min(rows.len()));
+        match self.check.allowed(rows) {
+            Ok(true) => {}
+            Ok(false) => return Self::refused(AuthorizeError::PermissionDenied),
+            Err(error) => return Self::rule_failure(error),
+        }
+        let group = Some(self.info.group_id);
+        match read_policies(self.auth.realm_id, group, policies) {
+            Ok(sets) => {
+                self.step = DatabaseStep::Policies;
+                Ok(Next::Call(sets.compile()))
+            }
+            Err(error) => Self::refused(error.into()),
+        }
+    }
+
+    /// Runs the request policies once their sets are compiled.
+    fn policies(&mut self, result: IoResult) -> DatabaseNext {
+        let verdict = compiled_policies(result).and_then(|evaluator| {
+            evaluator.evaluate(&policy_request_with(
+                &self.check.path,
+                &Permission::READ,
+                Some(&self.auth),
+                PolicyRequestExtras::rest(),
+            ))
+        });
+        if let Err(error) = verdict {
+            return Self::refused(error.into());
+        }
+        self.step = DatabaseStep::Metadata;
+        let read = BucketMetadataOperation::new(&self.bucket, &self.info);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn described(&mut self, metadata: Option<BucketMetadata>) -> DatabaseNext {
+        let Some(metadata) = metadata else {
+            return Ok(Next::Done(None));
+        };
+        let Some(dataset) = metadata.dataset else {
+            let database = CapturedDatabase::new(metadata, DatasetDescription::default());
+            return Ok(Next::Done(Some(database)));
+        };
+        let token = (self.bearer.as_deref()).and_then(|token| AuthToken::bearer(token).ok());
+        let caller = (Some(&self.auth), token);
+        let read = DatasetSummaryOperation::new(self.auth.realm_id, dataset, caller);
+        self.step = DatabaseStep::Summary(metadata);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+}
+
+/// What the version head settled about an input.
+#[derive(Debug, PartialEq)]
+struct Located {
+    version: Ulid,
+    content: InputContent,
+    source_pin: Option<SourcePin>,
+    bytes: u64,
+    policies: Vec<PlacementPolicyRef>,
+}
+
+/// An input the caller may read, with whether everyone may.
+#[derive(Debug, PartialEq)]
+struct Readable {
+    located: Located,
+    group_id: GroupId,
+    public: bool,
+}
+
 /// The signed grant an answer carries; a node that cannot sign gives none.
 fn signed_grant(result: IoResult) -> Result<Option<SignedGrant>, IoError> {
     let expected = "Event::Net(NetEvent::GrantSign)";
@@ -503,168 +665,6 @@ fn signed_grant(result: IoResult) -> Result<Option<SignedGrant>, IoError> {
         return Err(IoError::Unexpected { expected, got });
     };
     Ok(grant.map(|grant| *grant))
-}
-
-impl Operation for CaptureInputOperation {
-    type Output = CapturedInput;
-    type Error = SubmitJobError;
-
-    fn first(&mut self) -> CaptureNext {
-        let (bucket, key, version_id) = source_parts(&self.input);
-        // Every refusal names the input it is about: the object store's own
-        // message says only that some key is missing.
-        let version_id = version_id
-            .map(Ulid::from_string)
-            .transpose()
-            .map_err(|error| self.invalid(error))?;
-        let head = HeadObjectOperation::new(HeadObjectInput {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            version_id,
-        });
-        Ok(Next::Call(IoCall::child(head)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CaptureNext {
-        match std::mem::replace(&mut self.step, CaptureStep::Finished) {
-            CaptureStep::Head => {
-                let head = result.child::<HeadObjectResult, HeadObjectError>()?;
-                self.headed(head.map_err(|error| self.head_failure(error))?)
-            }
-            // A version record that cannot be read gives no hash, like one without any.
-            CaptureStep::Hash(head, version) => {
-                let hash = result.child::<Option<[u8; 32]>, IoError>()?;
-                self.located(&head, version, hash.ok().flatten())
-            }
-            CaptureStep::Access(located) => {
-                let read = result.child::<GroupId, SourceReadError>()?;
-                let group_id = read.map_err(|error| source_error(&self.reference, error))?;
-                if self.caller.disallow_encrypted {
-                    let (bucket, _, _) = source_parts(&self.input);
-                    let key = Key::from(bucket.as_bytes().to_vec());
-                    self.step = CaptureStep::Encryption(located, group_id);
-                    return Ok(Next::Call(read_row(BUCKET_ENCRYPTION_KEYSPACE, key)));
-                }
-                self.step = CaptureStep::Public(located, group_id);
-                Ok(Next::Call(IoCall::child(self.public_check(group_id))))
-            }
-            CaptureStep::Encryption(located, group_id) => {
-                let row = result.value()?;
-                let settings = BucketEncryption::from_row(row.as_deref())
-                    .map_err(|error| self.unavailable(error))?;
-                if settings.is_encrypted() {
-                    return Err(SubmitJobError::InputDenied(format!(
-                        "{}: encrypted input requires a protected run",
-                        self.reference
-                    )));
-                }
-                self.step = CaptureStep::Public(located, group_id);
-                Ok(Next::Call(IoCall::child(self.public_check(group_id))))
-            }
-            CaptureStep::Public(located, group_id) => {
-                let public = match result.child::<GroupId, SourceReadError>()? {
-                    Ok(_) => true,
-                    Err(SourceReadError::Denied) => false,
-                    Err(error) => return Err(source_error(&self.reference, error)),
-                };
-                self.step = CaptureStep::Bucket(Readable {
-                    located,
-                    group_id,
-                    public,
-                });
-                let (bucket, _, _) = source_parts(&self.input);
-                let read = GetBucketOperation::new(bucket.to_string());
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            CaptureStep::Bucket(readable) => {
-                let info = result.child::<BucketInfo, GetBucketError>()?;
-                let info = info.map_err(|error| self.unavailable(error))?;
-                self.with_bucket(readable, info)
-            }
-            CaptureStep::Database(readable, info) => {
-                let read = result.child::<Option<CapturedDatabase>, DatabaseError>()?;
-                let database = read.map_err(|error| self.unavailable(error))?;
-                self.with_database(readable, &info, database)
-            }
-            // A check that fails leaves the releases unproven rather than refusing the run.
-            CaptureStep::Releases(readable, database) => {
-                let found = result.child::<MembersOutput, ReleaseError>()?;
-                let answer = found
-                    .ok()
-                    .and_then(|found| found.answers.into_iter().next());
-                let (releases, complete) = answer.map_or((Vec::new(), false), |answer| {
-                    (answer.releases, answer.complete)
-                });
-                let grant = self.grant(readable.located.version);
-                self.step = CaptureStep::Grant(readable, database, releases, complete);
-                let effect = Effect::Net(NetEffect::GrantSign(Box::new(grant)));
-                Ok(Next::Call(IoCall::Effect(Box::new(effect))))
-            }
-            CaptureStep::Grant(readable, database, releases, complete) => {
-                let grant = signed_grant(result)?;
-                let releases = (releases, complete);
-                Ok(Next::Done(self.finish(readable, database, releases, grant)))
-            }
-            CaptureStep::Finished => Err(IoError::Unfinished.into()),
-        }
-    }
-}
-
-/// Captures inputs held here in order. Inputs of one bucket share its metadata and its
-/// dataset's description, read once.
-#[derive(Debug, PartialEq)]
-pub(super) struct CaptureInputsOperation {
-    caller: CaptureCaller,
-    inputs: Vec<InputSelection>,
-    captured: Vec<CapturedInput>,
-    databases: BTreeMap<String, Option<CapturedDatabase>>,
-}
-
-type InputsNext = Result<Next<Vec<CapturedInput>>, SubmitJobError>;
-
-impl CaptureInputsOperation {
-    pub(super) fn new(caller: CaptureCaller, inputs: Vec<InputSelection>) -> Self {
-        Self {
-            caller,
-            captured: Vec::with_capacity(inputs.len()),
-            inputs,
-            databases: BTreeMap::new(),
-        }
-    }
-
-    fn bucket_of(input: &InputSelection) -> &str {
-        source_parts(input).0
-    }
-
-    fn capture_next(&mut self) -> InputsNext {
-        let Some(input) = self.inputs.get(self.captured.len()) else {
-            return Ok(Next::Done(std::mem::take(&mut self.captured)));
-        };
-        let known = self.databases.get(Self::bucket_of(input)).cloned();
-        let capture = CaptureInputOperation::new(self.caller.clone(), input.clone(), known);
-        Ok(Next::Call(IoCall::child(capture)))
-    }
-}
-
-impl Operation for CaptureInputsOperation {
-    type Output = Vec<CapturedInput>;
-    type Error = SubmitJobError;
-
-    fn first(&mut self) -> InputsNext {
-        self.capture_next()
-    }
-
-    fn next(&mut self, result: IoResult) -> InputsNext {
-        let captured = result.child::<CapturedInput, SubmitJobError>()??;
-        if let Some(input) = self.inputs.get(self.captured.len()) {
-            let bucket = Self::bucket_of(input).to_string();
-            self.databases
-                .entry(bucket)
-                .or_insert_with(|| captured.database.clone());
-        }
-        self.captured.push(captured);
-        self.capture_next()
-    }
 }
 
 #[cfg(test)]

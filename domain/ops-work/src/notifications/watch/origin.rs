@@ -27,19 +27,84 @@ use crate::notifications::watch::listing::{ListWatchesOperation, WatchPage, Watc
 use crate::notifications::watch::records::WatchSubscriptionError;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
-#[derive(Debug, Default, PartialEq)]
-enum EmitState {
-    #[default]
-    Config,
-    List,
-    /// Asks for a publish after this node's stale watches, then delivers.
-    Stale,
-    Expand,
-    Wake {
-        dropped: bool,
-    },
-    Dropped,
-    Forward(NodeId),
+type Turn = Result<Next<Vec<NodeId>>, IoError>;
+
+/// Post-commit emission of an origin watch event to the holders this node's interest matches
+/// and to this node when it holds a matching watch; answers the holders it is still open for. A
+/// node without a net handle emits nothing.
+#[derive(Debug, PartialEq)]
+pub struct EmitEventOperation {
+    event: WatchEvent,
+    only: Option<Vec<NodeId>>,
+    emitting: bool,
+}
+
+impl Operation for EmitEventOperation {
+    type Output = Vec<NodeId>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Turn {
+        let holders = NetEffect::WatchHolders {
+            realm_id: self.event.realm_id,
+            path: self.event.path.clone(),
+            kind: self.event.kind,
+        };
+        Ok(Next::Call(IoCall::from(Effect::Net(holders))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        if self.emitting {
+            return result.child::<Vec<NodeId>, IoError>()?.map(Next::Done);
+        }
+        match result.event()? {
+            Event::Net(NetEvent::WatchHolders(None)) => Ok(Next::Done(Vec::new())),
+            Event::Net(NetEvent::WatchHolders(Some((local, holders)))) => {
+                self.emitting = true;
+                let emit = EmitWatchOperation::new(self.event.clone(), local, holders);
+                let emit = emit.only(self.only.clone());
+                Ok(Next::Call(IoCall::child(emit)))
+            }
+            other => Err(unexpected_event("NetEvent::WatchHolders", &other)),
+        }
+    }
+}
+
+impl EmitEventOperation {
+    pub fn new(event: WatchEvent) -> Self {
+        Self {
+            event,
+            only: None,
+            emitting: false,
+        }
+    }
+
+    /// Delivers again only to the holders an earlier delivery left open; `None` asks them all.
+    pub fn retrying(event: WatchEvent, holders: Option<Vec<NodeId>>) -> Self {
+        Self {
+            only: holders,
+            ..Self::new(event)
+        }
+    }
+
+    /// The event of every dataset creation path, so an import or a job notifies exactly like
+    /// `POST /metadata`. `event_id` dates it, keeping a retried create's inbox key stable.
+    pub fn metadata_created(
+        realm_id: RealmId,
+        actor: UserId,
+        group_id: GroupId,
+        document_id: Ulid,
+        document_path: &str,
+        event_id: Ulid,
+    ) -> Self {
+        Self::new(WatchEvent::metadata_created(
+            realm_id,
+            actor,
+            group_id,
+            document_id,
+            document_path,
+            event_id,
+        ))
+    }
 }
 
 /// Delivers one event to known holders and answers the holders it is still open for: an
@@ -62,7 +127,73 @@ pub(crate) struct EmitWatchOperation {
     state: EmitState,
 }
 
-type Turn = Result<Next<Vec<NodeId>>, IoError>;
+#[derive(Debug, Default, PartialEq)]
+enum EmitState {
+    #[default]
+    Config,
+    List,
+    /// Asks for a publish after this node's stale watches, then delivers.
+    Stale,
+    Expand,
+    Wake {
+        dropped: bool,
+    },
+    Dropped,
+    Forward(NodeId),
+}
+
+impl Operation for EmitWatchOperation {
+    type Output = Vec<NodeId>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Turn {
+        if self.event.actor == UserId::nil(self.event.realm_id) {
+            return Ok(Next::Done(Vec::new()));
+        }
+        let config = GetConfigOperation::new(self.event.realm_id);
+        Ok(Next::Call(IoCall::child(config)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::take(&mut self.state) {
+            EmitState::Config => {
+                self.configured(result.child::<RealmConfigDocument, GetConfigError>()?)
+            }
+            EmitState::List => self.listed(result.child::<WatchPage, WatchSubscriptionError>()?),
+            EmitState::Stale => {
+                if let Err(error) = result.child::<bool, InterestError>()? {
+                    warn!(%error, "Failed to mark stale watch interest dirty while emitting event");
+                }
+                self.deliver()
+            }
+            EmitState::Expand => self.expanded(result.child::<ExpandOutcome, ExpandError>()?),
+            EmitState::Wake { dropped } => match result.event()? {
+                Event::Net(NetEvent::InboxWoken) => self.after_wake(dropped),
+                other => Err(unexpected_event("NetEvent::InboxWoken", &other)),
+            },
+            EmitState::Dropped => {
+                if let Err(error) = result.child::<bool, InterestError>()? {
+                    warn!(%error, "Failed to retract dropped local watch interest");
+                }
+                self.next_holder()
+            }
+            EmitState::Forward(holder) => {
+                // Only an ack or a lasting refusal settles the holder; anything else is retried.
+                match result.child::<NotificationTransportMessage, RemoteError>()? {
+                    Ok(NotificationTransportMessage::WatchEventsAck { .. }) => {}
+                    Ok(NotificationTransportMessage::Reject(reason)) => {
+                        warn!(holder = %holder, %reason, "A remote holder refused the watch event");
+                    }
+                    other => {
+                        warn!(%holder, answer = ?other, "Watch event not forwarded; retried");
+                        self.open.push(holder);
+                    }
+                }
+                self.next_holder()
+            }
+        }
+    }
+}
 
 impl EmitWatchOperation {
     /// `holders` are the nodes this node's interest table matches for the event.
@@ -257,137 +388,6 @@ impl EmitWatchOperation {
         self.state = EmitState::Dropped;
         let mark = InterestOperation::mark(self.event.realm_id);
         Ok(Next::Call(IoCall::child(mark)))
-    }
-}
-
-impl Operation for EmitWatchOperation {
-    type Output = Vec<NodeId>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Turn {
-        if self.event.actor == UserId::nil(self.event.realm_id) {
-            return Ok(Next::Done(Vec::new()));
-        }
-        let config = GetConfigOperation::new(self.event.realm_id);
-        Ok(Next::Call(IoCall::child(config)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::take(&mut self.state) {
-            EmitState::Config => {
-                self.configured(result.child::<RealmConfigDocument, GetConfigError>()?)
-            }
-            EmitState::List => self.listed(result.child::<WatchPage, WatchSubscriptionError>()?),
-            EmitState::Stale => {
-                if let Err(error) = result.child::<bool, InterestError>()? {
-                    warn!(%error, "Failed to mark stale watch interest dirty while emitting event");
-                }
-                self.deliver()
-            }
-            EmitState::Expand => self.expanded(result.child::<ExpandOutcome, ExpandError>()?),
-            EmitState::Wake { dropped } => match result.event()? {
-                Event::Net(NetEvent::InboxWoken) => self.after_wake(dropped),
-                other => Err(unexpected_event("NetEvent::InboxWoken", &other)),
-            },
-            EmitState::Dropped => {
-                if let Err(error) = result.child::<bool, InterestError>()? {
-                    warn!(%error, "Failed to retract dropped local watch interest");
-                }
-                self.next_holder()
-            }
-            EmitState::Forward(holder) => {
-                // Only an ack or a lasting refusal settles the holder; anything else is retried.
-                match result.child::<NotificationTransportMessage, RemoteError>()? {
-                    Ok(NotificationTransportMessage::WatchEventsAck { .. }) => {}
-                    Ok(NotificationTransportMessage::Reject(reason)) => {
-                        warn!(holder = %holder, %reason, "A remote holder refused the watch event");
-                    }
-                    other => {
-                        warn!(%holder, answer = ?other, "Watch event not forwarded; retried");
-                        self.open.push(holder);
-                    }
-                }
-                self.next_holder()
-            }
-        }
-    }
-}
-
-/// Post-commit emission of an origin watch event to the holders this node's interest matches
-/// and to this node when it holds a matching watch; answers the holders it is still open for. A
-/// node without a net handle emits nothing.
-#[derive(Debug, PartialEq)]
-pub struct EmitEventOperation {
-    event: WatchEvent,
-    only: Option<Vec<NodeId>>,
-    emitting: bool,
-}
-
-impl EmitEventOperation {
-    pub fn new(event: WatchEvent) -> Self {
-        Self {
-            event,
-            only: None,
-            emitting: false,
-        }
-    }
-
-    /// Delivers again only to the holders an earlier delivery left open; `None` asks them all.
-    pub fn retrying(event: WatchEvent, holders: Option<Vec<NodeId>>) -> Self {
-        Self {
-            only: holders,
-            ..Self::new(event)
-        }
-    }
-
-    /// The event of every dataset creation path, so an import or a job notifies exactly like
-    /// `POST /metadata`. `event_id` dates it, keeping a retried create's inbox key stable.
-    pub fn metadata_created(
-        realm_id: RealmId,
-        actor: UserId,
-        group_id: GroupId,
-        document_id: Ulid,
-        document_path: &str,
-        event_id: Ulid,
-    ) -> Self {
-        Self::new(WatchEvent::metadata_created(
-            realm_id,
-            actor,
-            group_id,
-            document_id,
-            document_path,
-            event_id,
-        ))
-    }
-}
-
-impl Operation for EmitEventOperation {
-    type Output = Vec<NodeId>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Turn {
-        let holders = NetEffect::WatchHolders {
-            realm_id: self.event.realm_id,
-            path: self.event.path.clone(),
-            kind: self.event.kind,
-        };
-        Ok(Next::Call(IoCall::from(Effect::Net(holders))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        if self.emitting {
-            return result.child::<Vec<NodeId>, IoError>()?.map(Next::Done);
-        }
-        match result.event()? {
-            Event::Net(NetEvent::WatchHolders(None)) => Ok(Next::Done(Vec::new())),
-            Event::Net(NetEvent::WatchHolders(Some((local, holders)))) => {
-                self.emitting = true;
-                let emit = EmitWatchOperation::new(self.event.clone(), local, holders);
-                let emit = emit.only(self.only.clone());
-                Ok(Next::Call(IoCall::child(emit)))
-            }
-            other => Err(unexpected_event("NetEvent::WatchHolders", &other)),
-        }
     }
 }
 

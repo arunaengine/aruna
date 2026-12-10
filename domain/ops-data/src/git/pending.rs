@@ -30,6 +30,92 @@ type PendingRows = Vec<(Vec<u8>, PendingMerge)>;
 /// How often a merge is planned again after the graph moved under it.
 const MERGE_ATTEMPTS: usize = 8;
 
+/// Refreshes every document with a pending merge, the same way Git traffic does: that rebuilds
+/// a missing cache and applies the merges, so one left by a restart still lands.
+pub fn drain_merges(node: &GitNode) -> DrainMergesOperation {
+    DrainMergesOperation {
+        node: node.clone(),
+        step: DrainStep::Store,
+        documents: VecDeque::new(),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct DrainMergesOperation {
+    node: GitNode,
+    step: DrainStep,
+    documents: VecDeque<Ulid>,
+}
+
+/// What the pending call of draining pending merges answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainStep {
+    Store,
+    Rows,
+    Document,
+    Refresh,
+}
+
+impl Operation for DrainMergesOperation {
+    type Output = ();
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<()>, GitError> {
+        Ok(Next::Call(configured_call(Ulid::nil())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, GitError> {
+        match self.step {
+            DrainStep::Store => {
+                if !has_store(result)? {
+                    return Ok(Next::Done(()));
+                }
+                self.step = DrainStep::Rows;
+                let rows = records::prefixed::<PendingMerge>(PENDING, Vec::new());
+                Ok(Next::Call(IoCall::child(rows)))
+            }
+            DrainStep::Rows => {
+                let rows = match result.child::<PendingRows, GitError>()? {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        warn!(%error, "Pending metadata merges unreadable");
+                        return Ok(Next::Done(()));
+                    }
+                };
+                let documents: BTreeSet<Ulid> = (rows.iter())
+                    .filter_map(|(key, _)| <[u8; 16]>::try_from(key.get(..16)?).ok())
+                    .map(Ulid::from_bytes)
+                    .collect();
+                self.documents = documents.into_iter().collect();
+                self.next_document()
+            }
+            DrainStep::Document => {
+                let found = result.child::<Option<Document>, StorageReadError>()?;
+                let Ok(Some(document)) = found else {
+                    return self.next_document();
+                };
+                self.step = DrainStep::Refresh;
+                let refresh = held_refresh(&self.node, &document);
+                Ok(Next::Call(IoCall::child(refresh)))
+            }
+            DrainStep::Refresh => {
+                result.child::<(), GitError>()??;
+                self.next_document()
+            }
+        }
+    }
+}
+
+impl DrainMergesOperation {
+    fn next_document(&mut self) -> Result<Next<()>, GitError> {
+        let Some(id) = self.documents.pop_front() else {
+            return Ok(Next::Done(()));
+        };
+        self.step = DrainStep::Document;
+        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(id))))
+    }
+}
+
 /// The local row of a pending merge, written with the push record that brings it. Keys
 /// sort by `sequence`, so merges apply in the order their pushes moved `main`.
 pub fn entry(
@@ -41,14 +127,6 @@ pub fn entry(
     key.extend_from_slice(&sequence.to_bytes());
     let value = postcard::to_allocvec(merge).map_err(|_| GitError::Invalid)?;
     Ok((PENDING, key.into(), value.into()))
-}
-
-/// What the pending call of applying a document's merges answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ApplyStep {
-    Rows,
-    Merge,
-    Remove,
 }
 
 /// Applies every pending merge of the document. A merge that cannot apply yet stays for the
@@ -74,23 +152,12 @@ pub(super) struct ApplyPendingOperation {
     commit: String,
 }
 
-impl ApplyPendingOperation {
-    fn next_row(&mut self) -> Result<Next<()>, GitError> {
-        let Some((key, merge)) = self.rows.pop_front() else {
-            return Ok(Next::Done(()));
-        };
-        self.key = Some(key);
-        self.commit.clone_from(&merge.new);
-        self.step = ApplyStep::Merge;
-        let run = apply_merge(&self.node, &self.document, merge);
-        Ok(Next::Call(IoCall::child(run)))
-    }
-
-    fn remove_row(&mut self) -> Result<Next<()>, GitError> {
-        let key = self.key.take().ok_or(IoError::Unfinished)?;
-        self.step = ApplyStep::Remove;
-        Ok(Next::Call(IoCall::child(records::remove(PENDING, key))))
-    }
+/// What the pending call of applying a document's merges answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApplyStep {
+    Rows,
+    Merge,
+    Remove,
 }
 
 impl Operation for ApplyPendingOperation {
@@ -127,14 +194,23 @@ impl Operation for ApplyPendingOperation {
     }
 }
 
-/// What the pending call of applying one merge answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MergeStep {
-    Target,
-    Export,
-    Merge,
-    Store,
-    Update,
+impl ApplyPendingOperation {
+    fn next_row(&mut self) -> Result<Next<()>, GitError> {
+        let Some((key, merge)) = self.rows.pop_front() else {
+            return Ok(Next::Done(()));
+        };
+        self.key = Some(key);
+        self.commit.clone_from(&merge.new);
+        self.step = ApplyStep::Merge;
+        let run = apply_merge(&self.node, &self.document, merge);
+        Ok(Next::Call(IoCall::child(run)))
+    }
+
+    fn remove_row(&mut self) -> Result<Next<()>, GitError> {
+        let key = self.key.take().ok_or(IoError::Unfinished)?;
+        self.step = ApplyStep::Remove;
+        Ok(Next::Call(IoCall::child(records::remove(PENDING, key))))
+    }
 }
 
 /// Merges the values `merge` changed onto the current graph. The update is planned against
@@ -168,52 +244,14 @@ struct ApplyMergeOperation {
 
 type MergeTurn = Result<Next<()>, GitError>;
 
-impl ApplyMergeOperation {
-    fn export(&mut self) -> MergeTurn {
-        if self.attempts >= MERGE_ATTEMPTS {
-            return Err(GitError::Stale);
-        }
-        self.attempts += 1;
-        self.step = MergeStep::Export;
-        Ok(Next::Call(metadata_call(MetadataEffect::ExportVersioned {
-            graph_iri: self.document.graph_iri.clone(),
-        })))
-    }
-
-    /// Pushed files are stored and named by content even when no metadata changed.
-    fn store_files(&mut self) -> MergeTurn {
-        let Some(target) = self.target.take() else {
-            return self.update(None);
-        };
-        let graph = self.merged.as_deref().unwrap_or(&self.graph);
-        let store = dataset::store_files(&self.node, &self.document, &self.merge, target, graph);
-        self.step = MergeStep::Store;
-        Ok(Next::Call(IoCall::child(store)))
-    }
-
-    fn update(&mut self, stored: Option<String>) -> MergeTurn {
-        let Some(jsonld) = stored.or_else(|| self.merged.take()) else {
-            return Ok(Next::Done(()));
-        };
-        let node_id = self.node.node().ok_or(GitError::Unavailable)?;
-        let document = &self.document;
-        let operation = UpdateDocumentOperation::new(UpdateDocumentConfig {
-            actor: Actor {
-                node_id,
-                user_id: self.merge.user_id,
-                realm_id: document.realm_id,
-            },
-            group_id: document.group_id,
-            document_id: document.document_id,
-            public: document.public,
-            mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
-            expected_revision: None,
-        })
-        .with_expected_graph(std::mem::take(&mut self.version));
-        self.step = MergeStep::Update;
-        let update = UpdateEntryOperation::new(operation, Some(node_id));
-        Ok(Next::Call(IoCall::child(update)))
-    }
+/// What the pending call of applying one merge answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MergeStep {
+    Target,
+    Export,
+    Merge,
+    Store,
+    Update,
 }
 
 impl Operation for ApplyMergeOperation {
@@ -285,89 +323,51 @@ impl Operation for ApplyMergeOperation {
     }
 }
 
-/// What the pending call of draining pending merges answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DrainStep {
-    Store,
-    Rows,
-    Document,
-    Refresh,
-}
-
-/// Refreshes every document with a pending merge, the same way Git traffic does: that rebuilds
-/// a missing cache and applies the merges, so one left by a restart still lands.
-pub fn drain_merges(node: &GitNode) -> DrainMergesOperation {
-    DrainMergesOperation {
-        node: node.clone(),
-        step: DrainStep::Store,
-        documents: VecDeque::new(),
+impl ApplyMergeOperation {
+    fn export(&mut self) -> MergeTurn {
+        if self.attempts >= MERGE_ATTEMPTS {
+            return Err(GitError::Stale);
+        }
+        self.attempts += 1;
+        self.step = MergeStep::Export;
+        Ok(Next::Call(metadata_call(MetadataEffect::ExportVersioned {
+            graph_iri: self.document.graph_iri.clone(),
+        })))
     }
-}
 
-#[derive(Debug, PartialEq)]
-pub struct DrainMergesOperation {
-    node: GitNode,
-    step: DrainStep,
-    documents: VecDeque<Ulid>,
-}
+    /// Pushed files are stored and named by content even when no metadata changed.
+    fn store_files(&mut self) -> MergeTurn {
+        let Some(target) = self.target.take() else {
+            return self.update(None);
+        };
+        let graph = self.merged.as_deref().unwrap_or(&self.graph);
+        let store = dataset::store_files(&self.node, &self.document, &self.merge, target, graph);
+        self.step = MergeStep::Store;
+        Ok(Next::Call(IoCall::child(store)))
+    }
 
-impl DrainMergesOperation {
-    fn next_document(&mut self) -> Result<Next<()>, GitError> {
-        let Some(id) = self.documents.pop_front() else {
+    fn update(&mut self, stored: Option<String>) -> MergeTurn {
+        let Some(jsonld) = stored.or_else(|| self.merged.take()) else {
             return Ok(Next::Done(()));
         };
-        self.step = DrainStep::Document;
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(id))))
-    }
-}
-
-impl Operation for DrainMergesOperation {
-    type Output = ();
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<()>, GitError> {
-        Ok(Next::Call(configured_call(Ulid::nil())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, GitError> {
-        match self.step {
-            DrainStep::Store => {
-                if !has_store(result)? {
-                    return Ok(Next::Done(()));
-                }
-                self.step = DrainStep::Rows;
-                let rows = records::prefixed::<PendingMerge>(PENDING, Vec::new());
-                Ok(Next::Call(IoCall::child(rows)))
-            }
-            DrainStep::Rows => {
-                let rows = match result.child::<PendingRows, GitError>()? {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        warn!(%error, "Pending metadata merges unreadable");
-                        return Ok(Next::Done(()));
-                    }
-                };
-                let documents: BTreeSet<Ulid> = (rows.iter())
-                    .filter_map(|(key, _)| <[u8; 16]>::try_from(key.get(..16)?).ok())
-                    .map(Ulid::from_bytes)
-                    .collect();
-                self.documents = documents.into_iter().collect();
-                self.next_document()
-            }
-            DrainStep::Document => {
-                let found = result.child::<Option<Document>, StorageReadError>()?;
-                let Ok(Some(document)) = found else {
-                    return self.next_document();
-                };
-                self.step = DrainStep::Refresh;
-                let refresh = held_refresh(&self.node, &document);
-                Ok(Next::Call(IoCall::child(refresh)))
-            }
-            DrainStep::Refresh => {
-                result.child::<(), GitError>()??;
-                self.next_document()
-            }
-        }
+        let node_id = self.node.node().ok_or(GitError::Unavailable)?;
+        let document = &self.document;
+        let operation = UpdateDocumentOperation::new(UpdateDocumentConfig {
+            actor: Actor {
+                node_id,
+                user_id: self.merge.user_id,
+                realm_id: document.realm_id,
+            },
+            group_id: document.group_id,
+            document_id: document.document_id,
+            public: document.public,
+            mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
+            expected_revision: None,
+        })
+        .with_expected_graph(std::mem::take(&mut self.version));
+        self.step = MergeStep::Update;
+        let update = UpdateEntryOperation::new(operation, Some(node_id));
+        Ok(Next::Call(IoCall::child(update)))
     }
 }
 

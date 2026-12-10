@@ -23,6 +23,13 @@ use super::repository::{
     MAX_HASH_BATCH, SyncUpload, UploadState, base_entry, base_key, upload_entry,
 };
 
+/// How long a file must have been still before its stat may stand in for its
+/// bytes. Below it a rewrite can share the timestamps of the observation that
+/// preceded it, whatever resolution the filesystem keeps.
+const SETTLE_WINDOW_MS: u64 = 2_000;
+
+type ReconcileNext = Result<Next<ReconcilePlan>, ReconcileError>;
+
 /// One remote version the plan asks the driver to fetch and write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Download {
@@ -85,45 +92,6 @@ impl From<IoError> for ReconcileError {
     }
 }
 
-type ReconcileNext = Result<Next<ReconcilePlan>, ReconcileError>;
-
-/// What the pending call of a page answers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ReconcileState {
-    ReadBases,
-    HashEntry { index: usize },
-    CommitRows,
-}
-
-/// Commits the rows one page decided, together.
-#[derive(Debug, PartialEq)]
-struct CommitRowsOperation {
-    writes: Vec<(&'static str, Key, Value)>,
-    deletes: Option<Vec<(&'static str, Key)>>,
-}
-
-impl Operation for CommitRowsOperation {
-    type Output = ();
-    type Error = ReconcileError;
-
-    fn first(&mut self) -> Result<Next<()>, ReconcileError> {
-        let writes = std::mem::take(&mut self.writes);
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, ReconcileError> {
-        result.done()?;
-        Ok(match self.deletes.take() {
-            Some(deletes) => Next::Call(IoCall::Delete(deletes)),
-            None => Next::Done(()),
-        })
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub struct ReconcileFolderOperation {
     input: ReconcileInput,
@@ -145,6 +113,59 @@ pub struct ReconcileFolderOperation {
     writes: Vec<(&'static str, Key, Value)>,
     deletes: Vec<(&'static str, Key)>,
     plan: ReconcilePlan,
+}
+
+/// What the pending call of a page answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReconcileState {
+    ReadBases,
+    HashEntry { index: usize },
+    CommitRows,
+}
+
+impl Operation for ReconcileFolderOperation {
+    type Output = ReconcilePlan;
+    type Error = ReconcileError;
+
+    fn first(&mut self) -> ReconcileNext {
+        let mut paths: Vec<String> = self
+            .input
+            .local
+            .keys()
+            .chain(self.input.remote.keys())
+            .cloned()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return Ok(Next::Done(ReconcilePlan::default()));
+        }
+        let folder_id = self.input.folder.folder_id;
+        // Both rows of every path in one read: the base decides, and the outbox
+        // row says whether an upload is already owed.
+        let reads = paths
+            .iter()
+            .map(|relative| (SYNC_BASE_KEYSPACE, base_key(folder_id, relative)))
+            .chain(
+                paths
+                    .iter()
+                    .map(|relative| (SYNC_UPLOAD_KEYSPACE, base_key(folder_id, relative))),
+            )
+            .collect();
+        self.paths = paths;
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReconcileNext {
+        match self.state {
+            ReconcileState::ReadBases => self.read_bases(result.values()?),
+            ReconcileState::HashEntry { index } => self.hashed(index, result.event()?),
+            ReconcileState::CommitRows => {
+                result.child::<(), ReconcileError>()??;
+                Ok(Next::Done(std::mem::take(&mut self.plan)))
+            }
+        }
+    }
 }
 
 impl ReconcileFolderOperation {
@@ -496,10 +517,106 @@ impl ReconcileFolderOperation {
     }
 }
 
-/// How long a file must have been still before its stat may stand in for its
-/// bytes. Below it a rewrite can share the timestamps of the observation that
-/// preceded it, whatever resolution the filesystem keeps.
-const SETTLE_WINDOW_MS: u64 = 2_000;
+impl ReconcileFolderOperation {
+    /// Whether the realm is already owed exactly these local bytes. The queued
+    /// row is the decision this pass would take again, and repeating it before
+    /// the realm answers adds a second conflicted copy of the same file.
+    fn awaits_upload(
+        &self,
+        index: usize,
+        local: Option<&Observed>,
+        base: Option<&SyncBase>,
+    ) -> bool {
+        if base.is_some_and(|base| base.synced.is_some()) {
+            return false;
+        }
+        let Some(version) = local.and_then(|local| local.version_id) else {
+            return false;
+        };
+        self.queued
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|queued| {
+                matches!(
+                    &queued.state,
+                    UploadState::Pending { .. } | UploadState::Transferring { .. }
+                ) && !queued.deleted
+                    && queued.local_version == Some(version)
+            })
+    }
+
+    /// Paths the recorded stat no longer vouches for: it moved, it was never
+    /// recorded, or the filesystem could not answer for it. Only those need a
+    /// strong hash, and only the first [`MAX_HASH_BATCH`] of them are read here.
+    fn hash_batch(&self) -> Vec<usize> {
+        self.paths
+            .iter()
+            .enumerate()
+            .filter(|(index, relative)| {
+                self.input
+                    .local
+                    .get(*relative)
+                    .is_some_and(|local| !self.reuses_hash(*index, local))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Whether the recorded hash may stand in for reading this file. Only a
+    /// settled observation may: the same complete stat, a filesystem that
+    /// timestamps finely, and a file still since before the window.
+    fn reuses_hash(&self, index: usize, local: &Observed) -> bool {
+        let Some(synced) = self
+            .bases
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|base| base.synced.as_ref())
+        else {
+            return false;
+        };
+        synced.fingerprint == local.fingerprint
+            && fingerprint_complete(&local.fingerprint)
+            && self.fine_timestamps
+            && stat_settled(local, self.input.now_ms)
+    }
+}
+
+/// Commits the rows one page decided, together.
+#[derive(Debug, PartialEq)]
+struct CommitRowsOperation {
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Option<Vec<(&'static str, Key)>>,
+}
+
+impl Operation for CommitRowsOperation {
+    type Output = ();
+    type Error = ReconcileError;
+
+    fn first(&mut self) -> Result<Next<()>, ReconcileError> {
+        let writes = std::mem::take(&mut self.writes);
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, ReconcileError> {
+        result.done()?;
+        Ok(match self.deletes.take() {
+            Some(deletes) => Next::Call(IoCall::Delete(deletes)),
+            None => Next::Done(()),
+        })
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+/// One decided download, so the recording call keeps a readable signature.
+struct Planned {
+    remote_version: Ulid,
+    guard: WriteGuard,
+    conflicted: bool,
+    entry: EntryState,
+}
 
 /// Whether one observation shows sub-second timestamps. A whole-second stat may
 /// be a coarse filesystem or a file that happened to land on the second, so the
@@ -566,128 +683,11 @@ fn unsynced(local: Option<&Observed>, now_ms: u64) -> SyncBase {
     }
 }
 
-/// One decided download, so the recording call keeps a readable signature.
-struct Planned {
-    remote_version: Ulid,
-    guard: WriteGuard,
-    conflicted: bool,
-    entry: EntryState,
-}
-
 fn upload_entry_state(deleted: bool, had_base: bool) -> EntryState {
     match (deleted, had_base) {
         (true, _) => EntryState::LocalDeleted,
         (false, true) => EntryState::LocalChanged,
         (false, false) => EntryState::LocalNew,
-    }
-}
-
-impl Operation for ReconcileFolderOperation {
-    type Output = ReconcilePlan;
-    type Error = ReconcileError;
-
-    fn first(&mut self) -> ReconcileNext {
-        let mut paths: Vec<String> = self
-            .input
-            .local
-            .keys()
-            .chain(self.input.remote.keys())
-            .cloned()
-            .collect();
-        paths.sort();
-        paths.dedup();
-        if paths.is_empty() {
-            return Ok(Next::Done(ReconcilePlan::default()));
-        }
-        let folder_id = self.input.folder.folder_id;
-        // Both rows of every path in one read: the base decides, and the outbox
-        // row says whether an upload is already owed.
-        let reads = paths
-            .iter()
-            .map(|relative| (SYNC_BASE_KEYSPACE, base_key(folder_id, relative)))
-            .chain(
-                paths
-                    .iter()
-                    .map(|relative| (SYNC_UPLOAD_KEYSPACE, base_key(folder_id, relative))),
-            )
-            .collect();
-        self.paths = paths;
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReconcileNext {
-        match self.state {
-            ReconcileState::ReadBases => self.read_bases(result.values()?),
-            ReconcileState::HashEntry { index } => self.hashed(index, result.event()?),
-            ReconcileState::CommitRows => {
-                result.child::<(), ReconcileError>()??;
-                Ok(Next::Done(std::mem::take(&mut self.plan)))
-            }
-        }
-    }
-}
-
-impl ReconcileFolderOperation {
-    /// Whether the realm is already owed exactly these local bytes. The queued
-    /// row is the decision this pass would take again, and repeating it before
-    /// the realm answers adds a second conflicted copy of the same file.
-    fn awaits_upload(
-        &self,
-        index: usize,
-        local: Option<&Observed>,
-        base: Option<&SyncBase>,
-    ) -> bool {
-        if base.is_some_and(|base| base.synced.is_some()) {
-            return false;
-        }
-        let Some(version) = local.and_then(|local| local.version_id) else {
-            return false;
-        };
-        self.queued
-            .get(index)
-            .and_then(Option::as_ref)
-            .is_some_and(|queued| {
-                matches!(
-                    &queued.state,
-                    UploadState::Pending { .. } | UploadState::Transferring { .. }
-                ) && !queued.deleted
-                    && queued.local_version == Some(version)
-            })
-    }
-
-    /// Paths the recorded stat no longer vouches for: it moved, it was never
-    /// recorded, or the filesystem could not answer for it. Only those need a
-    /// strong hash, and only the first [`MAX_HASH_BATCH`] of them are read here.
-    fn hash_batch(&self) -> Vec<usize> {
-        self.paths
-            .iter()
-            .enumerate()
-            .filter(|(index, relative)| {
-                self.input
-                    .local
-                    .get(*relative)
-                    .is_some_and(|local| !self.reuses_hash(*index, local))
-            })
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    /// Whether the recorded hash may stand in for reading this file. Only a
-    /// settled observation may: the same complete stat, a filesystem that
-    /// timestamps finely, and a file still since before the window.
-    fn reuses_hash(&self, index: usize, local: &Observed) -> bool {
-        let Some(synced) = self
-            .bases
-            .get(index)
-            .and_then(Option::as_ref)
-            .and_then(|base| base.synced.as_ref())
-        else {
-            return false;
-        };
-        synced.fingerprint == local.fingerprint
-            && fingerprint_complete(&local.fingerprint)
-            && self.fine_timestamps
-            && stat_settled(local, self.input.now_ms)
     }
 }
 

@@ -28,16 +28,14 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+type SendTurn = Result<Next<()>, RegistrationError>;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum RegistrationError {
     #[error(transparent)]
     Io(#[from] IoError),
     #[error("{0}")]
     Failed(String),
-}
-
-fn failed(error: impl std::fmt::Display) -> RegistrationError {
-    RegistrationError::Failed(error.to_string())
 }
 
 /// The counts a registration reports, read before it is signed.
@@ -48,13 +46,158 @@ pub(crate) struct RegistrationCounts {
     pub totals: Option<RealmTotals>,
 }
 
-/// The signed bodies of one publication and where the first one goes.
+/// Decides what this node publishes, reads the counts a registration reports and sends it.
+/// Totals need the dataset count and the usage sum, so either one unknown omits them.
 #[derive(Debug, PartialEq)]
-struct SignedRequest {
-    method: HttpMethod,
-    url: Url,
-    body: Vec<u8>,
-    totals: Option<Vec<u8>>,
+pub struct PublishRegistrationOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    publication: Publication,
+    counts: RegistrationCounts,
+    now: u64,
+    step: PublishStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum PublishStep {
+    Decide,
+    Documents,
+    Groups,
+    Totals,
+    Send,
+}
+
+impl Operation for PublishRegistrationOperation {
+    type Output = ();
+    type Error = RegistrationError;
+
+    fn first(&mut self) -> SendTurn {
+        let decide = PublishOperation::new(self.realm_id, self.node_id);
+        Ok(Next::Call(IoCall::child(decide)))
+    }
+
+    fn next(&mut self, result: IoResult) -> SendTurn {
+        match self.step {
+            PublishStep::Decide => {
+                let publication = result.child::<Publication, PublishError>()?;
+                self.publication = publication.map_err(failed)?;
+                if !matches!(self.publication, Publication::Register { .. }) {
+                    return self.send();
+                }
+                self.step = PublishStep::Documents;
+                let documents = RealmDocumentsOperation::new(self.realm_id);
+                Ok(Next::Call(IoCall::child(documents)))
+            }
+            PublishStep::Documents => {
+                let documents = result.child::<Option<u64>, RealmCountError>()?;
+                self.counts.kpis.live_datasets = known(documents, "datasets").flatten();
+                self.step = PublishStep::Groups;
+                let groups = RealmGroupsOperation::new(self.realm_id);
+                Ok(Next::Call(IoCall::child(groups)))
+            }
+            PublishStep::Groups => {
+                let groups = result.child::<u64, RealmCountError>()?;
+                self.counts.kpis.groups = known(groups, "groups");
+                if self.counts.kpis.live_datasets.is_none() {
+                    return self.send();
+                }
+                self.step = PublishStep::Totals;
+                let totals = DataTotalsOperation::new(self.node_id, Some(self.realm_id));
+                Ok(Next::Call(IoCall::child(totals)))
+            }
+            PublishStep::Totals => {
+                let totals = result.child::<(u64, u64), DataTotalsError>()?;
+                let datasets = self.counts.kpis.live_datasets;
+                if let (Some((objects, data_bytes)), Some(datasets)) =
+                    (known(totals, "totals"), datasets)
+                {
+                    self.counts.totals = Some(RealmTotals {
+                        realm_id: self.realm_id,
+                        data_bytes,
+                        objects,
+                        datasets,
+                        observed_at: self.now,
+                    });
+                }
+                self.send()
+            }
+            PublishStep::Send => {
+                result.child::<(), RegistrationError>()??;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now = now_ms / 1_000;
+    }
+}
+
+impl PublishRegistrationOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            publication: Publication::Nothing,
+            counts: RegistrationCounts::default(),
+            now: 0,
+            step: PublishStep::Decide,
+        }
+    }
+
+    fn send(&mut self) -> SendTurn {
+        self.step = PublishStep::Send;
+        let publication = std::mem::replace(&mut self.publication, Publication::Nothing);
+        let key = (self.realm_id, self.node_id);
+        let send = SendRegistrationOperation::new(key, publication, self.counts, self.now);
+        Ok(Next::Call(IoCall::child(send)))
+    }
+}
+
+/// One registry renewal timer run: publishes what this node decides and plans the next renewal,
+/// also after a failed one, so a transient failure never lets the registration lapse.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenewalTimerOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+}
+
+impl Operation for RenewalTimerOperation {
+    type Output = Option<Duration>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Option<Duration>>, IoError> {
+        let publish = PublishRegistrationOperation::new(self.realm_id, self.node_id);
+        Ok(Next::Call(IoCall::child(publish)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<Duration>>, IoError> {
+        if let Err(error) = result.child::<(), RegistrationError>()? {
+            warn!(%error, "Failed to publish registry registration");
+        }
+        Ok(Next::Done(Some(PUBLISH_INTERVAL)))
+    }
+}
+
+impl RenewalTimerOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
+        Self { realm_id, node_id }
+    }
+}
+
+/// Sends one publication unless the settings changed since it was decided; counting takes time.
+/// The net adapter signs each body with the node's key, which never enters this operation. A
+/// refused totals report, or totals that cannot be signed, only warn.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SendRegistrationOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    publication: Publication,
+    counts: RegistrationCounts,
+    now: u64,
+    unsigned: Option<Unsigned>,
+    request: Option<SignedRequest>,
+    step: SendStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,37 +216,60 @@ enum Unsigned {
     Withdrawal(Withdrawal),
 }
 
-type SendTurn = Result<Next<()>, RegistrationError>;
+impl Operation for SendRegistrationOperation {
+    type Output = ();
+    type Error = RegistrationError;
 
-/// Sends one publication unless the settings changed since it was decided; counting takes time.
-/// The net adapter signs each body with the node's key, which never enters this operation. A
-/// refused totals report, or totals that cannot be signed, only warn.
-#[derive(Debug, PartialEq)]
-pub(crate) struct SendRegistrationOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    publication: Publication,
-    counts: RegistrationCounts,
-    now: u64,
-    unsigned: Option<Unsigned>,
-    request: Option<SignedRequest>,
-    step: SendStep,
-}
+    fn first(&mut self) -> SendTurn {
+        let call = match self.payload() {
+            None => return Ok(Next::Done(())),
+            Some(Unsigned::Registration(payload)) => {
+                let call = sign_call(&payload)?;
+                self.unsigned = Some(Unsigned::Registration(payload));
+                call
+            }
+            Some(Unsigned::Withdrawal(payload)) => {
+                let call = sign_call(&payload)?;
+                self.unsigned = Some(Unsigned::Withdrawal(payload));
+                call
+            }
+        };
+        Ok(Next::Call(call))
+    }
 
-/// The call that asks the net adapter to sign `payload` with the node's federation key.
-fn sign_call<T: Signable>(payload: &T) -> Result<IoCall, RegistrationError> {
-    let bytes = signing_bytes(payload).map_err(failed)?;
-    Ok(IoCall::from(Effect::Net(NetEffect::FederationSign(bytes))))
-}
-
-/// The signature the net adapter answered, or why it could not sign.
-fn signature(result: IoResult) -> Result<Result<FederationSignature, String>, IoError> {
-    let Event::Net(NetEvent::FederationSigned(signed)) = result.event()? else {
-        let expected = "NetEvent::FederationSigned";
-        let got = "another event";
-        return Err(IoError::Unexpected { expected, got });
-    };
-    Ok(signed)
+    fn next(&mut self, result: IoResult) -> SendTurn {
+        match self.step {
+            SendStep::Sign => {
+                let signature = signature(result)?.map_err(RegistrationError::Failed)?;
+                self.signed(signature)
+            }
+            SendStep::SignTotals => {
+                let signature = signature(result)?;
+                self.totals_signed(signature)
+            }
+            SendStep::Config => {
+                let current = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let current = current.map_err(failed)?;
+                if !still_due(&current, self.node_id, &self.publication) {
+                    return Ok(Next::Done(()));
+                }
+                let request = self.request.as_mut().ok_or(IoError::Unfinished)?;
+                let body = std::mem::take(&mut request.body);
+                self.step = SendStep::Publication;
+                Ok(Next::Call(json_request(request.method, &request.url, body)))
+            }
+            SendStep::Publication => {
+                accepted(result)?.map_err(RegistrationError::Failed)?;
+                self.send_totals()
+            }
+            SendStep::Totals => {
+                if let Err(error) = accepted(result)? {
+                    warn!(error = %error, "Registry refused the realm totals");
+                }
+                Ok(Next::Done(()))
+            }
+        }
+    }
 }
 
 impl SendRegistrationOperation {
@@ -230,6 +396,38 @@ impl SendRegistrationOperation {
     }
 }
 
+/// The signed bodies of one publication and where the first one goes.
+#[derive(Debug, PartialEq)]
+struct SignedRequest {
+    method: HttpMethod,
+    url: Url,
+    body: Vec<u8>,
+    totals: Option<Vec<u8>>,
+}
+
+/// A count's value; a count that fails only warns and stays unknown, never zero.
+fn known<T, E: std::fmt::Display>(count: Result<T, E>, name: &'static str) -> Option<T> {
+    count
+        .inspect_err(|error| warn!(error = %error, count = name, "Realm count unavailable"))
+        .ok()
+}
+
+/// The call that asks the net adapter to sign `payload` with the node's federation key.
+fn sign_call<T: Signable>(payload: &T) -> Result<IoCall, RegistrationError> {
+    let bytes = signing_bytes(payload).map_err(failed)?;
+    Ok(IoCall::from(Effect::Net(NetEffect::FederationSign(bytes))))
+}
+
+/// The signature the net adapter answered, or why it could not sign.
+fn signature(result: IoResult) -> Result<Result<FederationSignature, String>, IoError> {
+    let Event::Net(NetEvent::FederationSigned(signed)) = result.event()? else {
+        let expected = "NetEvent::FederationSigned";
+        let got = "another event";
+        return Err(IoError::Unexpected { expected, got });
+    };
+    Ok(signed)
+}
+
 /// One signed JSON body as a call through the screened egress client.
 fn json_request(method: HttpMethod, url: &Url, body: Vec<u8>) -> IoCall {
     let request = HttpRequest {
@@ -259,177 +457,6 @@ fn accepted(result: IoResult) -> Result<Result<(), String>, IoError> {
     })
 }
 
-impl Operation for SendRegistrationOperation {
-    type Output = ();
-    type Error = RegistrationError;
-
-    fn first(&mut self) -> SendTurn {
-        let call = match self.payload() {
-            None => return Ok(Next::Done(())),
-            Some(Unsigned::Registration(payload)) => {
-                let call = sign_call(&payload)?;
-                self.unsigned = Some(Unsigned::Registration(payload));
-                call
-            }
-            Some(Unsigned::Withdrawal(payload)) => {
-                let call = sign_call(&payload)?;
-                self.unsigned = Some(Unsigned::Withdrawal(payload));
-                call
-            }
-        };
-        Ok(Next::Call(call))
-    }
-
-    fn next(&mut self, result: IoResult) -> SendTurn {
-        match self.step {
-            SendStep::Sign => {
-                let signature = signature(result)?.map_err(RegistrationError::Failed)?;
-                self.signed(signature)
-            }
-            SendStep::SignTotals => {
-                let signature = signature(result)?;
-                self.totals_signed(signature)
-            }
-            SendStep::Config => {
-                let current = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let current = current.map_err(failed)?;
-                if !still_due(&current, self.node_id, &self.publication) {
-                    return Ok(Next::Done(()));
-                }
-                let request = self.request.as_mut().ok_or(IoError::Unfinished)?;
-                let body = std::mem::take(&mut request.body);
-                self.step = SendStep::Publication;
-                Ok(Next::Call(json_request(request.method, &request.url, body)))
-            }
-            SendStep::Publication => {
-                accepted(result)?.map_err(RegistrationError::Failed)?;
-                self.send_totals()
-            }
-            SendStep::Totals => {
-                if let Err(error) = accepted(result)? {
-                    warn!(error = %error, "Registry refused the realm totals");
-                }
-                Ok(Next::Done(()))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum PublishStep {
-    Decide,
-    Documents,
-    Groups,
-    Totals,
-    Send,
-}
-
-/// A count's value; a count that fails only warns and stays unknown, never zero.
-fn known<T, E: std::fmt::Display>(count: Result<T, E>, name: &'static str) -> Option<T> {
-    count
-        .inspect_err(|error| warn!(error = %error, count = name, "Realm count unavailable"))
-        .ok()
-}
-
-/// Decides what this node publishes, reads the counts a registration reports and sends it.
-/// Totals need the dataset count and the usage sum, so either one unknown omits them.
-#[derive(Debug, PartialEq)]
-pub struct PublishRegistrationOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    publication: Publication,
-    counts: RegistrationCounts,
-    now: u64,
-    step: PublishStep,
-}
-
-impl PublishRegistrationOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            publication: Publication::Nothing,
-            counts: RegistrationCounts::default(),
-            now: 0,
-            step: PublishStep::Decide,
-        }
-    }
-
-    fn send(&mut self) -> SendTurn {
-        self.step = PublishStep::Send;
-        let publication = std::mem::replace(&mut self.publication, Publication::Nothing);
-        let key = (self.realm_id, self.node_id);
-        let send = SendRegistrationOperation::new(key, publication, self.counts, self.now);
-        Ok(Next::Call(IoCall::child(send)))
-    }
-}
-
-impl Operation for PublishRegistrationOperation {
-    type Output = ();
-    type Error = RegistrationError;
-
-    fn first(&mut self) -> SendTurn {
-        let decide = PublishOperation::new(self.realm_id, self.node_id);
-        Ok(Next::Call(IoCall::child(decide)))
-    }
-
-    fn next(&mut self, result: IoResult) -> SendTurn {
-        match self.step {
-            PublishStep::Decide => {
-                let publication = result.child::<Publication, PublishError>()?;
-                self.publication = publication.map_err(failed)?;
-                if !matches!(self.publication, Publication::Register { .. }) {
-                    return self.send();
-                }
-                self.step = PublishStep::Documents;
-                let documents = RealmDocumentsOperation::new(self.realm_id);
-                Ok(Next::Call(IoCall::child(documents)))
-            }
-            PublishStep::Documents => {
-                let documents = result.child::<Option<u64>, RealmCountError>()?;
-                self.counts.kpis.live_datasets = known(documents, "datasets").flatten();
-                self.step = PublishStep::Groups;
-                let groups = RealmGroupsOperation::new(self.realm_id);
-                Ok(Next::Call(IoCall::child(groups)))
-            }
-            PublishStep::Groups => {
-                let groups = result.child::<u64, RealmCountError>()?;
-                self.counts.kpis.groups = known(groups, "groups");
-                if self.counts.kpis.live_datasets.is_none() {
-                    return self.send();
-                }
-                self.step = PublishStep::Totals;
-                let totals = DataTotalsOperation::new(self.node_id, Some(self.realm_id));
-                Ok(Next::Call(IoCall::child(totals)))
-            }
-            PublishStep::Totals => {
-                let totals = result.child::<(u64, u64), DataTotalsError>()?;
-                let datasets = self.counts.kpis.live_datasets;
-                if let (Some((objects, data_bytes)), Some(datasets)) =
-                    (known(totals, "totals"), datasets)
-                {
-                    self.counts.totals = Some(RealmTotals {
-                        realm_id: self.realm_id,
-                        data_bytes,
-                        objects,
-                        datasets,
-                        observed_at: self.now,
-                    });
-                }
-                self.send()
-            }
-            PublishStep::Send => {
-                result.child::<(), RegistrationError>()??;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now = now_ms / 1_000;
-    }
-}
-
 /// The totals route below a realm's registry route.
 fn totals_url(mut realm_url: Url) -> Result<Url, String> {
     realm_url
@@ -449,35 +476,8 @@ fn realm_url(registry_url: &Url, realm_id: &RealmId) -> Result<Url, String> {
         .map_err(|error| error.to_string())
 }
 
-/// One registry renewal timer run: publishes what this node decides and plans the next renewal,
-/// also after a failed one, so a transient failure never lets the registration lapse.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RenewalTimerOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-}
-
-impl RenewalTimerOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
-        Self { realm_id, node_id }
-    }
-}
-
-impl Operation for RenewalTimerOperation {
-    type Output = Option<Duration>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<Option<Duration>>, IoError> {
-        let publish = PublishRegistrationOperation::new(self.realm_id, self.node_id);
-        Ok(Next::Call(IoCall::child(publish)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<Duration>>, IoError> {
-        if let Err(error) = result.child::<(), RegistrationError>()? {
-            warn!(%error, "Failed to publish registry registration");
-        }
-        Ok(Next::Done(Some(PUBLISH_INTERVAL)))
-    }
+fn failed(error: impl std::fmt::Display) -> RegistrationError {
+    RegistrationError::Failed(error.to_string())
 }
 
 #[cfg(test)]

@@ -47,6 +47,10 @@ const HANDOVER_PREFIX: &[u8] = b"import_handover/";
 const RESUME_PREFIX: &[u8] = b"import_resume/";
 const JOBS_PREFIX: &[u8] = b"import_jobs/";
 
+type Fetching = Result<Next<bool>, ImportError>;
+
+type Continuing = Result<Next<Vec<KeptStart>>, ImportError>;
+
 /// Why handing over imports stopped.
 #[derive(Clone, Debug, Error, PartialEq)]
 #[error("{0}")]
@@ -58,18 +62,6 @@ impl From<IoError> for ImportError {
     }
 }
 
-fn failed(error: impl std::fmt::Display) -> ImportError {
-    ImportError(error.to_string())
-}
-
-/// A fenced job as its former coordinator keeps it until the transfer is no longer open: its
-/// spec, so pruning its job record loses nothing, and where it stood before the fence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FencedJob {
-    spec: StagingJobSpec,
-    at: Option<StagingJobCheckpoint>,
-}
-
 /// What a new coordinator keeps of a range's imports: jobs still to fetch from the former
 /// coordinator, and jobs ready to run here with their connector and position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,103 +71,12 @@ pub struct Kept {
     pub ready: Vec<(StagingJobSpec, Option<StagingJobCheckpoint>)>,
 }
 
-fn resume_key(transfer_id: Ulid, job_id: JobId) -> Vec<u8> {
-    [RESUME_PREFIX, &transfer_id.to_bytes(), &job_id.to_bytes()].concat()
-}
-
-pub fn jobs_key(transfer_id: Ulid) -> Vec<u8> {
-    [JOBS_PREFIX, &transfer_id.to_bytes()].concat()
-}
-
-/// The prefix of the rows that resume the imports of a transfer.
-pub fn resume_prefix(transfer_id: Ulid) -> Vec<u8> {
-    [RESUME_PREFIX, &transfer_id.to_bytes()].concat()
-}
-
-fn handover_key(set_id: Ulid, range_id: Ulid) -> Vec<u8> {
-    [HANDOVER_PREFIX, &set_id.to_bytes(), &range_id.to_bytes()].concat()
-}
-
-fn handover_parts(key: &[u8]) -> Option<(Ulid, Ulid)> {
-    let rest = key.strip_prefix(HANDOVER_PREFIX)?;
-    let set: [u8; 16] = rest.get(..16)?.try_into().ok()?;
-    let range: [u8; 16] = rest.get(16..32)?.try_into().ok()?;
-    Some((Ulid::from_bytes(set), Ulid::from_bytes(range)))
-}
-
-fn state_row(key: Vec<u8>, value: Vec<u8>) -> IoCall {
-    let row = (NODE_STATE_KEYSPACE, key.into(), value.into());
-    IoCall::Write(vec![row])
-}
-
-fn encoded_row<T: Serialize>(key: Vec<u8>, row: &T) -> Result<IoCall, ImportError> {
-    Ok(state_row(key, postcard::to_allocvec(row).map_err(failed)?))
-}
-
-fn state_read(key: Vec<u8>) -> IoCall {
-    read_row(NODE_STATE_KEYSPACE, key)
-}
-
-fn state_delete(key: Vec<u8>) -> IoCall {
-    IoCall::Delete(vec![(NODE_STATE_KEYSPACE, key.into())])
-}
-
-fn record_read(set_id: Ulid) -> IoCall {
-    read_row(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec())
-}
-
-/// The open staging jobs of this node that import into `bucket`, with their specs.
-#[derive(Debug, PartialEq)]
-struct OpenImportsOperation {
-    bucket: String,
-    pages: PrefixPages,
-    jobs: Vec<(JobId, StagingJobSpec)>,
-}
-
-impl OpenImportsOperation {
-    fn new(bucket: &str) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            pages: PrefixPages::new(JOB_KEYSPACE, RECORD_KEY_PREFIX.to_vec(), JOB_PAGE),
-            jobs: Vec::new(),
-        }
-    }
-}
-
-impl Operation for OpenImportsOperation {
-    type Output = Vec<(JobId, StagingJobSpec)>;
-    type Error = ImportError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, ImportError> {
-        Ok(Next::Call(self.pages.call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ImportError> {
-        for (_, value) in self.pages.take(result)? {
-            let Ok(record) = JobRecord::from_bytes(&value) else {
-                continue;
-            };
-            if let JobPayload::Staging(spec) = record.payload
-                && spec.bucket == self.bucket
-                && !record.state.is_terminal()
-            {
-                self.jobs.push((record.job_id, spec));
-            }
-        }
-        Ok(match self.pages.done() {
-            true => Next::Done(std::mem::take(&mut self.jobs)),
-            false => Next::Call(self.pages.call()),
-        })
-    }
-}
-
-/// What the pending call of keeping a transfer's imports answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum KeepStep {
-    Open,
-    Checkpoint,
-    Kept,
-    Listed,
+/// Kept imports of a range this node now coordinates, ready to run as its own jobs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptStart {
+    pub key: Vec<u8>,
+    pub kept: Kept,
+    pub bucket: BucketInfo,
 }
 
 /// Keeps the open imports of `bucket` and where each stands, before the range of `transfer_id`
@@ -190,30 +91,13 @@ pub struct KeepResumeOperation {
     jobs: Vec<JobId>,
 }
 
-impl KeepResumeOperation {
-    pub fn new(bucket: &str, transfer_id: Ulid) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            transfer_id,
-            step: KeepStep::Open,
-            open: VecDeque::new(),
-            current: None,
-            jobs: Vec::new(),
-        }
-    }
-
-    fn next_job(&mut self) -> Result<Next<()>, ImportError> {
-        let Some((job_id, spec)) = self.open.pop_front() else {
-            self.step = KeepStep::Listed;
-            let row = encoded_row(jobs_key(self.transfer_id), &self.jobs)?;
-            return Ok(Next::Call(row));
-        };
-        self.current = Some((job_id, spec));
-        self.step = KeepStep::Checkpoint;
-        Ok(Next::Call(IoCall::child(ReadCheckpointOperation::new(
-            job_id,
-        ))))
-    }
+/// What the pending call of keeping a transfer's imports answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeepStep {
+    Open,
+    Checkpoint,
+    Kept,
+    Listed,
 }
 
 impl Operation for KeepResumeOperation {
@@ -253,12 +137,30 @@ impl Operation for KeepResumeOperation {
     }
 }
 
-/// What the pending call of listing a transfer's imports answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FencedStep {
-    Kept,
-    Open,
-    Write,
+impl KeepResumeOperation {
+    pub fn new(bucket: &str, transfer_id: Ulid) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            transfer_id,
+            step: KeepStep::Open,
+            open: VecDeque::new(),
+            current: None,
+            jobs: Vec::new(),
+        }
+    }
+
+    fn next_job(&mut self) -> Result<Next<()>, ImportError> {
+        let Some((job_id, spec)) = self.open.pop_front() else {
+            self.step = KeepStep::Listed;
+            let row = encoded_row(jobs_key(self.transfer_id), &self.jobs)?;
+            return Ok(Next::Call(row));
+        };
+        self.current = Some((job_id, spec));
+        self.step = KeepStep::Checkpoint;
+        Ok(Next::Call(IoCall::child(ReadCheckpointOperation::new(
+            job_id,
+        ))))
+    }
 }
 
 /// The imports of `bucket` to hand over: those open now and those kept before the fence of
@@ -272,30 +174,12 @@ pub struct FencedImportsOperation {
     open: VecDeque<(JobId, StagingJobSpec)>,
 }
 
-impl FencedImportsOperation {
-    pub fn new(bucket: &str, transfer_id: Ulid) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            transfer_id,
-            step: FencedStep::Kept,
-            jobs: Vec::new(),
-            open: VecDeque::new(),
-        }
-    }
-
-    fn next_open(&mut self) -> Result<Next<Vec<JobId>>, ImportError> {
-        while let Some((job_id, spec)) = self.open.pop_front() {
-            if self.jobs.contains(&job_id) {
-                continue;
-            }
-            self.jobs.push(job_id);
-            self.step = FencedStep::Write;
-            let key = resume_key(self.transfer_id, job_id);
-            let job = FencedJob { spec, at: None };
-            return Ok(Next::Call(encoded_row(key, &job)?));
-        }
-        Ok(Next::Done(std::mem::take(&mut self.jobs)))
-    }
+/// What the pending call of listing a transfer's imports answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FencedStep {
+    Kept,
+    Open,
+    Write,
 }
 
 impl Operation for FencedImportsOperation {
@@ -329,13 +213,30 @@ impl Operation for FencedImportsOperation {
     }
 }
 
-/// What the pending call of serving a handed job answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SpecStep {
-    Resume,
-    Bucket,
-    Record,
-    Source,
+impl FencedImportsOperation {
+    pub fn new(bucket: &str, transfer_id: Ulid) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            transfer_id,
+            step: FencedStep::Kept,
+            jobs: Vec::new(),
+            open: VecDeque::new(),
+        }
+    }
+
+    fn next_open(&mut self) -> Result<Next<Vec<JobId>>, ImportError> {
+        while let Some((job_id, spec)) = self.open.pop_front() {
+            if self.jobs.contains(&job_id) {
+                continue;
+            }
+            self.jobs.push(job_id);
+            self.step = FencedStep::Write;
+            let key = resume_key(self.transfer_id, job_id);
+            let job = FencedJob { spec, at: None };
+            return Ok(Next::Call(encoded_row(key, &job)?));
+        }
+        Ok(Next::Done(std::mem::take(&mut self.jobs)))
+    }
 }
 
 /// A staging job of this node as it hands it over to a member of the set its bucket is bound
@@ -349,38 +250,13 @@ pub struct StagingSpecOperation {
     job: Option<FencedJob>,
 }
 
-impl StagingSpecOperation {
-    pub fn new(peer: NodeId, (transfer_id, job_id): (Ulid, JobId)) -> Self {
-        Self {
-            peer,
-            transfer_id,
-            job_id,
-            step: SpecStep::Resume,
-            job: None,
-        }
-    }
-
-    fn job(&self) -> Result<&FencedJob, MetadataReadError> {
-        self.job.as_ref().ok_or(MetadataReadError::Unavailable)
-    }
-
-    fn handed(&mut self, source: GetSourceResult) -> Result<HandedImport, MetadataReadError> {
-        let FencedJob { spec, at } = self.job.take().ok_or(MetadataReadError::Unavailable)?;
-        let connector = source.connector;
-        let shared = (!source.has_secret_config).then(|| connector.clone());
-        let root = SourceRoot {
-            kind: connector.kind,
-            public_config: connector.source_config().into_iter().collect(),
-            namespace: connector.namespace,
-        };
-        let resume = at.map(|at| handed_checkpoint(&spec, &at));
-        Ok(HandedImport {
-            spec,
-            root,
-            resume,
-            shared,
-        })
-    }
+/// What the pending call of serving a handed job answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SpecStep {
+    Resume,
+    Bucket,
+    Record,
+    Source,
 }
 
 impl Operation for StagingSpecOperation {
@@ -435,15 +311,38 @@ impl Operation for StagingSpecOperation {
     }
 }
 
-/// What the pending call of fetching handed imports answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FetchStep {
-    Kept,
-    Peer,
-    List,
-    Share,
-    Write,
-    Last,
+impl StagingSpecOperation {
+    pub fn new(peer: NodeId, (transfer_id, job_id): (Ulid, JobId)) -> Self {
+        Self {
+            peer,
+            transfer_id,
+            job_id,
+            step: SpecStep::Resume,
+            job: None,
+        }
+    }
+
+    fn job(&self) -> Result<&FencedJob, MetadataReadError> {
+        self.job.as_ref().ok_or(MetadataReadError::Unavailable)
+    }
+
+    fn handed(&mut self, source: GetSourceResult) -> Result<HandedImport, MetadataReadError> {
+        let FencedJob { spec, at } = self.job.take().ok_or(MetadataReadError::Unavailable)?;
+        let connector = source.connector;
+        let shared = (!source.has_secret_config).then(|| connector.clone());
+        let root = SourceRoot {
+            kind: connector.kind,
+            public_config: connector.source_config().into_iter().collect(),
+            namespace: connector.namespace,
+        };
+        let resume = at.map(|at| handed_checkpoint(&spec, &at));
+        Ok(HandedImport {
+            spec,
+            root,
+            resume,
+            shared,
+        })
+    }
 }
 
 /// Fetches the former coordinator's open jobs of a range, bound to this node's connector of each
@@ -462,7 +361,73 @@ pub struct FetchImportsOperation {
     handed: Option<HandedImport>,
 }
 
-type Fetching = Result<Next<bool>, ImportError>;
+/// What the pending call of fetching handed imports answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FetchStep {
+    Kept,
+    Peer,
+    List,
+    Share,
+    Write,
+    Last,
+}
+
+impl Operation for FetchImportsOperation {
+    type Output = bool;
+    type Error = ImportError;
+
+    fn first(&mut self) -> Fetching {
+        Ok(Next::Call(state_read(self.key())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Fetching {
+        match self.step {
+            FetchStep::Kept => {
+                self.kept = Some(match result.value()? {
+                    Some(stored) => postcard::from_bytes(&stored).map_err(failed)?,
+                    None => Kept {
+                        from: self.from,
+                        pending: std::mem::take(&mut self.jobs),
+                        ready: Vec::new(),
+                    },
+                });
+                self.ask()
+            }
+            FetchStep::Peer => {
+                let answer = match peer_answer(result)? {
+                    Ok(MetadataTransportMessage::StagingSpecResult { result }) => {
+                        result.map(|spec| *spec)
+                    }
+                    _ => Err(MetadataReadError::Unavailable),
+                };
+                self.answered(answer)
+            }
+            FetchStep::List => {
+                let listed = result.child::<ListSourceResult, ListSourceError>()?;
+                self.listed(listed.map_err(failed)?.connectors)
+            }
+            FetchStep::Share => {
+                let created = result.child::<SourceConnectorResult, SourceConnectorError>()?;
+                match created {
+                    Ok(created) => self.bound(Some(created.connector.connector_id)),
+                    Err(error) => {
+                        warn!(%error, "A handed-over import's connector cannot be registered");
+                        self.bound(None)
+                    }
+                }
+            }
+            FetchStep::Write => {
+                result.done()?;
+                self.ask()
+            }
+            FetchStep::Last => {
+                result.done()?;
+                let kept = self.kept.as_ref().ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(kept.pending.is_empty()))
+            }
+        }
+    }
+}
 
 impl FetchImportsOperation {
     pub fn new(
@@ -601,80 +566,6 @@ impl FetchImportsOperation {
     }
 }
 
-impl Operation for FetchImportsOperation {
-    type Output = bool;
-    type Error = ImportError;
-
-    fn first(&mut self) -> Fetching {
-        Ok(Next::Call(state_read(self.key())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Fetching {
-        match self.step {
-            FetchStep::Kept => {
-                self.kept = Some(match result.value()? {
-                    Some(stored) => postcard::from_bytes(&stored).map_err(failed)?,
-                    None => Kept {
-                        from: self.from,
-                        pending: std::mem::take(&mut self.jobs),
-                        ready: Vec::new(),
-                    },
-                });
-                self.ask()
-            }
-            FetchStep::Peer => {
-                let answer = match peer_answer(result)? {
-                    Ok(MetadataTransportMessage::StagingSpecResult { result }) => {
-                        result.map(|spec| *spec)
-                    }
-                    _ => Err(MetadataReadError::Unavailable),
-                };
-                self.answered(answer)
-            }
-            FetchStep::List => {
-                let listed = result.child::<ListSourceResult, ListSourceError>()?;
-                self.listed(listed.map_err(failed)?.connectors)
-            }
-            FetchStep::Share => {
-                let created = result.child::<SourceConnectorResult, SourceConnectorError>()?;
-                match created {
-                    Ok(created) => self.bound(Some(created.connector.connector_id)),
-                    Err(error) => {
-                        warn!(%error, "A handed-over import's connector cannot be registered");
-                        self.bound(None)
-                    }
-                }
-            }
-            FetchStep::Write => {
-                result.done()?;
-                self.ask()
-            }
-            FetchStep::Last => {
-                result.done()?;
-                let kept = self.kept.as_ref().ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(kept.pending.is_empty()))
-            }
-        }
-    }
-}
-
-/// Kept imports of a range this node now coordinates, ready to run as its own jobs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct KeptStart {
-    pub key: Vec<u8>,
-    pub kept: Kept,
-    pub bucket: BucketInfo,
-}
-
-/// What the pending call of looking at handed imports answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ContinueStep {
-    Page,
-    Record,
-    Bucket,
-    Delete,
-}
-
 /// Finds the kept imports of every range this node now coordinates; a transfer that ended
 /// without this node drops them, one still on its way leaves them waiting.
 #[derive(Debug, PartialEq)]
@@ -688,7 +579,58 @@ pub struct ContinueImportsOperation {
     starts: Vec<KeptStart>,
 }
 
-type Continuing = Result<Next<Vec<KeptStart>>, ImportError>;
+/// What the pending call of looking at handed imports answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContinueStep {
+    Page,
+    Record,
+    Bucket,
+    Delete,
+}
+
+impl Operation for ContinueImportsOperation {
+    type Output = Vec<KeptStart>;
+    type Error = ImportError;
+
+    fn first(&mut self) -> Continuing {
+        let page = IoCall::Page {
+            space: NODE_STATE_KEYSPACE,
+            prefix: HANDOVER_PREFIX.to_vec().into(),
+            after: None,
+            limit: JOB_PAGE,
+        };
+        Ok(Next::Call(page))
+    }
+
+    fn next(&mut self, result: IoResult) -> Continuing {
+        match self.step {
+            ContinueStep::Page => {
+                let (rows, _) = result.page()?;
+                self.rows = rows.into();
+                self.next_row()
+            }
+            ContinueStep::Record => {
+                let Some(record) = result.value()? else {
+                    return self.drop_row();
+                };
+                let view = DistributionView::from_bytes(&record).map_err(failed)?;
+                self.recorded(view.snapshot())
+            }
+            ContinueStep::Bucket => {
+                let info = result.child::<BucketInfo, GetBucketError>()?;
+                let bucket = info.map_err(failed)?;
+                let (key, ..) = self.current.take().ok_or(IoError::Unfinished)?;
+                let kept = self.kept.take().ok_or(IoError::Unfinished)?;
+                self.starts.push(KeptStart { key, kept, bucket });
+                self.next_row()
+            }
+            ContinueStep::Delete => {
+                result.done()?;
+                self.next_row()
+            }
+        }
+    }
+}
 
 impl ContinueImportsOperation {
     pub fn new(local: NodeId) -> Self {
@@ -744,48 +686,106 @@ impl ContinueImportsOperation {
     }
 }
 
-impl Operation for ContinueImportsOperation {
-    type Output = Vec<KeptStart>;
+/// The open staging jobs of this node that import into `bucket`, with their specs.
+#[derive(Debug, PartialEq)]
+struct OpenImportsOperation {
+    bucket: String,
+    pages: PrefixPages,
+    jobs: Vec<(JobId, StagingJobSpec)>,
+}
+
+impl Operation for OpenImportsOperation {
+    type Output = Vec<(JobId, StagingJobSpec)>;
     type Error = ImportError;
 
-    fn first(&mut self) -> Continuing {
-        let page = IoCall::Page {
-            space: NODE_STATE_KEYSPACE,
-            prefix: HANDOVER_PREFIX.to_vec().into(),
-            after: None,
-            limit: JOB_PAGE,
-        };
-        Ok(Next::Call(page))
+    fn first(&mut self) -> Result<Next<Self::Output>, ImportError> {
+        Ok(Next::Call(self.pages.call()))
     }
 
-    fn next(&mut self, result: IoResult) -> Continuing {
-        match self.step {
-            ContinueStep::Page => {
-                let (rows, _) = result.page()?;
-                self.rows = rows.into();
-                self.next_row()
-            }
-            ContinueStep::Record => {
-                let Some(record) = result.value()? else {
-                    return self.drop_row();
-                };
-                let view = DistributionView::from_bytes(&record).map_err(failed)?;
-                self.recorded(view.snapshot())
-            }
-            ContinueStep::Bucket => {
-                let info = result.child::<BucketInfo, GetBucketError>()?;
-                let bucket = info.map_err(failed)?;
-                let (key, ..) = self.current.take().ok_or(IoError::Unfinished)?;
-                let kept = self.kept.take().ok_or(IoError::Unfinished)?;
-                self.starts.push(KeptStart { key, kept, bucket });
-                self.next_row()
-            }
-            ContinueStep::Delete => {
-                result.done()?;
-                self.next_row()
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ImportError> {
+        for (_, value) in self.pages.take(result)? {
+            let Ok(record) = JobRecord::from_bytes(&value) else {
+                continue;
+            };
+            if let JobPayload::Staging(spec) = record.payload
+                && spec.bucket == self.bucket
+                && !record.state.is_terminal()
+            {
+                self.jobs.push((record.job_id, spec));
             }
         }
+        Ok(match self.pages.done() {
+            true => Next::Done(std::mem::take(&mut self.jobs)),
+            false => Next::Call(self.pages.call()),
+        })
     }
+}
+
+impl OpenImportsOperation {
+    fn new(bucket: &str) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            pages: PrefixPages::new(JOB_KEYSPACE, RECORD_KEY_PREFIX.to_vec(), JOB_PAGE),
+            jobs: Vec::new(),
+        }
+    }
+}
+
+/// A fenced job as its former coordinator keeps it until the transfer is no longer open: its
+/// spec, so pruning its job record loses nothing, and where it stood before the fence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FencedJob {
+    spec: StagingJobSpec,
+    at: Option<StagingJobCheckpoint>,
+}
+
+fn resume_key(transfer_id: Ulid, job_id: JobId) -> Vec<u8> {
+    [RESUME_PREFIX, &transfer_id.to_bytes(), &job_id.to_bytes()].concat()
+}
+
+pub fn jobs_key(transfer_id: Ulid) -> Vec<u8> {
+    [JOBS_PREFIX, &transfer_id.to_bytes()].concat()
+}
+
+/// The prefix of the rows that resume the imports of a transfer.
+pub fn resume_prefix(transfer_id: Ulid) -> Vec<u8> {
+    [RESUME_PREFIX, &transfer_id.to_bytes()].concat()
+}
+
+fn handover_key(set_id: Ulid, range_id: Ulid) -> Vec<u8> {
+    [HANDOVER_PREFIX, &set_id.to_bytes(), &range_id.to_bytes()].concat()
+}
+
+fn handover_parts(key: &[u8]) -> Option<(Ulid, Ulid)> {
+    let rest = key.strip_prefix(HANDOVER_PREFIX)?;
+    let set: [u8; 16] = rest.get(..16)?.try_into().ok()?;
+    let range: [u8; 16] = rest.get(16..32)?.try_into().ok()?;
+    Some((Ulid::from_bytes(set), Ulid::from_bytes(range)))
+}
+
+fn encoded_row<T: Serialize>(key: Vec<u8>, row: &T) -> Result<IoCall, ImportError> {
+    Ok(state_row(key, postcard::to_allocvec(row).map_err(failed)?))
+}
+
+fn state_row(key: Vec<u8>, value: Vec<u8>) -> IoCall {
+    let row = (NODE_STATE_KEYSPACE, key.into(), value.into());
+    IoCall::Write(vec![row])
+}
+
+fn state_read(key: Vec<u8>) -> IoCall {
+    read_row(NODE_STATE_KEYSPACE, key)
+}
+
+fn state_delete(key: Vec<u8>) -> IoCall {
+    IoCall::Delete(vec![(NODE_STATE_KEYSPACE, key.into())])
+}
+
+fn record_read(set_id: Ulid) -> IoCall {
+    read_row(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec())
+}
+
+fn failed(error: impl std::fmt::Display) -> ImportError {
+    ImportError(error.to_string())
 }
 
 #[cfg(test)]

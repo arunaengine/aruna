@@ -42,84 +42,6 @@ const LIST_PAGE: usize = 512;
 /// rather than offered half.
 const MAX_OFFERED_FILES: usize = 100_000;
 
-/// Whether one more page would take the offer past the file cap.
-fn over_cap(collected: usize, page: usize) -> bool {
-    collected.saturating_add(page) > MAX_OFFERED_FILES
-}
-
-fn millis_since_epoch(time: SystemTime) -> Option<u64> {
-    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_millis()).ok()
-}
-
-fn local_access(root: &str) -> ResolvedSourceAccess {
-    ResolvedSourceAccess::OpenDal {
-        kind: SourceConnectorKind::LocalDirectory,
-        config: HashMap::from([(OFFERED_DIRECTORY_ROOT.to_string(), root.to_string())]),
-        path: String::new(),
-        version: None,
-    }
-}
-
-fn source_call(effect: StagingSourceEffect) -> IoCall {
-    IoCall::from(Effect::staging(effect))
-}
-
-/// The source's answer; a node without local directory access says so.
-fn source_answer(result: IoResult) -> Result<StagingSourceEvent, OfferError> {
-    match (result.event()?).into_staging() {
-        Ok(StagingSourceEvent::Error { error }) => Err(match error {
-            StagingSourceError::HandleMissing => OfferError::HandleMissing,
-            other => other.into(),
-        }),
-        Ok(event) => Ok(event),
-        _ => Err(StagingSourceError::InvalidEffect.into()),
-    }
-}
-
-fn offer_key(bucket: &str) -> Key {
-    Key::from(bucket.as_bytes().to_vec())
-}
-
-/// Checks that `root` is a directory this node can read.
-pub(crate) fn check_root(root: &str) -> CheckRootOperation {
-    CheckRootOperation {
-        root: root.to_string(),
-        recover_kept: false,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) struct CheckRootOperation {
-    root: String,
-    recover_kept: bool,
-}
-
-impl Operation for CheckRootOperation {
-    type Output = ();
-    type Error = OfferError;
-
-    fn first(&mut self) -> Result<Next<()>, OfferError> {
-        let effect = if self.recover_kept {
-            StagingSourceEffect::PrepareFolder {
-                root: self.root.clone(),
-            }
-        } else {
-            StagingSourceEffect::Check {
-                access: local_access(&self.root),
-            }
-        };
-        Ok(Next::Call(source_call(effect)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, OfferError> {
-        match source_answer(result)? {
-            StagingSourceEvent::CheckResult => Ok(Next::Done(())),
-            _ => Err(StagingSourceError::InvalidEffect.into()),
-        }
-    }
-}
-
 /// Registers a root as a read-only bucket and mints one reference version per file. Offering
 /// again refreshes the inventory: unchanged files keep their version, changed ones gain a
 /// successor, and vanished files are tombstoned.
@@ -133,6 +55,15 @@ pub fn offer_directory(input: OfferDirectoryInput) -> OfferDirectoryOperation {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub struct OfferDirectoryOperation {
+    pub(crate) recover_kept: bool,
+    input: OfferDirectoryInput,
+    step: OfferStep,
+    entries: Vec<SourceEntry>,
+    observed: Vec<ObservedFile>,
+}
+
 /// What the pending call of an offer answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OfferStep {
@@ -143,16 +74,45 @@ enum OfferStep {
     Sweep,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct OfferDirectoryOperation {
-    pub(crate) recover_kept: bool,
-    input: OfferDirectoryInput,
-    step: OfferStep,
-    entries: Vec<SourceEntry>,
-    observed: Vec<ObservedFile>,
-}
-
 type OfferTurn = Result<Next<OfferDirectoryResult>, OfferError>;
+
+impl Operation for OfferDirectoryOperation {
+    type Output = OfferDirectoryResult;
+    type Error = OfferError;
+
+    fn first(&mut self) -> OfferTurn {
+        let mut check = check_root(&self.input.root);
+        check.recover_kept = self.recover_kept;
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> OfferTurn {
+        match self.step {
+            OfferStep::Check => {
+                result.child::<(), OfferError>()??;
+                self.list(None)
+            }
+            OfferStep::Walk => self.walked(source_answer(result)?),
+            OfferStep::Register => {
+                result.child::<(), OfferError>()??;
+                self.observe_next()
+            }
+            OfferStep::Observe => {
+                self.record(result.child::<Ulid, OfferError>()??)?;
+                self.observe_next()
+            }
+            OfferStep::Sweep => {
+                let removed = result.child::<usize, OfferError>()??;
+                Ok(Next::Done(OfferDirectoryResult {
+                    bucket: self.input.bucket.clone(),
+                    files: self.entries.len(),
+                    removed,
+                    observed: std::mem::take(&mut self.observed),
+                }))
+            }
+        }
+    }
+}
 
 impl OfferDirectoryOperation {
     fn list(&mut self, cursor: Option<ListCursor>) -> OfferTurn {
@@ -223,50 +183,111 @@ impl OfferDirectoryOperation {
     }
 }
 
-impl Operation for OfferDirectoryOperation {
-    type Output = OfferDirectoryResult;
+/// Withdraws one offer: the registration first, then observations become delete markers. An
+/// interrupted sweep leaves the bucket unservable, and realm nodes can no longer resolve its
+/// versions. Outputs the live count removed.
+pub fn withdraw_offer(input: WithdrawOfferInput) -> WithdrawOfferOperation {
+    WithdrawOfferOperation {
+        input,
+        step: WithdrawStep::Read,
+        group_id: None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct WithdrawOfferOperation {
+    input: WithdrawOfferInput,
+    step: WithdrawStep,
+    group_id: Option<aruna_core::types::GroupId>,
+}
+
+/// What the pending call of withdrawing an offer answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WithdrawStep {
+    Read,
+    Delete,
+    Sweep,
+}
+
+impl Operation for WithdrawOfferOperation {
+    type Output = usize;
     type Error = OfferError;
 
-    fn first(&mut self) -> OfferTurn {
-        let mut check = check_root(&self.input.root);
-        check.recover_kept = self.recover_kept;
-        Ok(Next::Call(IoCall::child(check)))
+    fn first(&mut self) -> SweepTurn {
+        let key = offer_key(&self.input.bucket);
+        Ok(Next::Call(read_row(OFFERED_DIRECTORY_KEYSPACE, key)))
     }
 
-    fn next(&mut self, result: IoResult) -> OfferTurn {
+    fn next(&mut self, result: IoResult) -> SweepTurn {
         match self.step {
-            OfferStep::Check => {
-                result.child::<(), OfferError>()??;
-                self.list(None)
+            WithdrawStep::Read => {
+                let bucket = &self.input.bucket;
+                let row = result
+                    .value()?
+                    .ok_or_else(|| OfferError::NotOffered(bucket.clone()))?;
+                self.group_id = Some(OfferedDirectory::from_bytes(&row)?.group_id);
+                self.step = WithdrawStep::Delete;
+                let row = (OFFERED_DIRECTORY_KEYSPACE, offer_key(bucket));
+                Ok(Next::Call(IoCall::Delete(vec![row])))
             }
-            OfferStep::Walk => self.walked(source_answer(result)?),
-            OfferStep::Register => {
-                result.child::<(), OfferError>()??;
-                self.observe_next()
-            }
-            OfferStep::Observe => {
-                self.record(result.child::<Ulid, OfferError>()??)?;
-                self.observe_next()
-            }
-            OfferStep::Sweep => {
-                let removed = result.child::<usize, OfferError>()??;
-                Ok(Next::Done(OfferDirectoryResult {
+            WithdrawStep::Delete => {
+                result.done()?;
+                let scope = ObservationScope {
                     bucket: self.input.bucket.clone(),
-                    files: self.entries.len(),
-                    removed,
-                    observed: std::mem::take(&mut self.observed),
-                }))
+                    group_id: self.group_id.ok_or(IoError::Unfinished)?,
+                    realm_id: self.input.realm_id,
+                    node_id: self.input.node_id,
+                    user_id: self.input.user_id,
+                };
+                self.step = WithdrawStep::Sweep;
+                let sweep = SweepOperation::new(scope, BTreeSet::new());
+                Ok(Next::Call(IoCall::child(sweep)))
+            }
+            WithdrawStep::Sweep => {
+                let removed = result.child::<usize, OfferError>()??;
+                Ok(Next::Done(removed))
             }
         }
     }
 }
 
-/// What the pending call of claiming the bucket answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegisterStep {
-    Rows,
-    Create,
-    Record,
+/// Checks that `root` is a directory this node can read.
+pub(crate) fn check_root(root: &str) -> CheckRootOperation {
+    CheckRootOperation {
+        root: root.to_string(),
+        recover_kept: false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct CheckRootOperation {
+    root: String,
+    recover_kept: bool,
+}
+
+impl Operation for CheckRootOperation {
+    type Output = ();
+    type Error = OfferError;
+
+    fn first(&mut self) -> Result<Next<()>, OfferError> {
+        let effect = if self.recover_kept {
+            StagingSourceEffect::PrepareFolder {
+                root: self.root.clone(),
+            }
+        } else {
+            StagingSourceEffect::Check {
+                access: local_access(&self.root),
+            }
+        };
+        Ok(Next::Call(source_call(effect)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, OfferError> {
+        match source_answer(result)? {
+            StagingSourceEvent::CheckResult => Ok(Next::Done(())),
+            _ => Err(StagingSourceError::InvalidEffect.into()),
+        }
+    }
 }
 
 /// Claims the bucket for an offer. An existing bucket that is not already this offer's is left
@@ -279,52 +300,15 @@ struct RegisterBucketOperation {
     now_ms: u64,
 }
 
-type RegisterTurn = Result<Next<()>, OfferError>;
-
-impl RegisterBucketOperation {
-    fn new(input: OfferDirectoryInput) -> Self {
-        Self {
-            now_ms: 0,
-            input,
-            step: RegisterStep::Rows,
-            created_at: None,
-        }
-    }
-
-    fn record(&mut self, now: SystemTime) -> RegisterTurn {
-        let record = OfferedDirectory {
-            bucket: self.input.bucket.clone(),
-            group_id: self.input.group_id,
-            root: self.input.root.clone(),
-            created_at: self.created_at.unwrap_or(now),
-            created_by: self.input.user_id,
-        };
-        let row = (
-            OFFERED_DIRECTORY_KEYSPACE,
-            offer_key(&self.input.bucket),
-            Value::from(record.to_bytes()?),
-        );
-        self.step = RegisterStep::Record;
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-
-    fn create(&mut self, now: SystemTime) -> RegisterTurn {
-        let info = BucketInfo {
-            group_id: self.input.group_id,
-            created_at: now,
-            created_by: self.input.user_id,
-            cors_configuration: None,
-            storage_routing: Vec::new(),
-            placement_policies: Vec::new(),
-            placement_policy_generation: 0,
-            compression: Compression::Off,
-            distribution: None,
-        };
-        self.step = RegisterStep::Create;
-        let create = CreateBucketOperation::new(self.input.bucket.clone(), info);
-        Ok(Next::Call(IoCall::child(create)))
-    }
+/// What the pending call of claiming the bucket answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RegisterStep {
+    Rows,
+    Create,
+    Record,
 }
+
+type RegisterTurn = Result<Next<()>, OfferError>;
 
 impl Operation for RegisterBucketOperation {
     type Output = ();
@@ -371,6 +355,51 @@ impl Operation for RegisterBucketOperation {
     }
 }
 
+impl RegisterBucketOperation {
+    fn new(input: OfferDirectoryInput) -> Self {
+        Self {
+            now_ms: 0,
+            input,
+            step: RegisterStep::Rows,
+            created_at: None,
+        }
+    }
+
+    fn record(&mut self, now: SystemTime) -> RegisterTurn {
+        let record = OfferedDirectory {
+            bucket: self.input.bucket.clone(),
+            group_id: self.input.group_id,
+            root: self.input.root.clone(),
+            created_at: self.created_at.unwrap_or(now),
+            created_by: self.input.user_id,
+        };
+        let row = (
+            OFFERED_DIRECTORY_KEYSPACE,
+            offer_key(&self.input.bucket),
+            Value::from(record.to_bytes()?),
+        );
+        self.step = RegisterStep::Record;
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+
+    fn create(&mut self, now: SystemTime) -> RegisterTurn {
+        let info = BucketInfo {
+            group_id: self.input.group_id,
+            created_at: now,
+            created_by: self.input.user_id,
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        };
+        self.step = RegisterStep::Create;
+        let create = CreateBucketOperation::new(self.input.bucket.clone(), info);
+        Ok(Next::Call(IoCall::child(create)))
+    }
+}
+
 /// Tombstones every observation whose file the walk did not see: a file the owner deleted or
 /// moved must stop being offered. Outputs how many live objects it removed.
 #[derive(Debug, PartialEq)]
@@ -385,6 +414,33 @@ struct SweepOperation {
 }
 
 type SweepTurn = Result<Next<usize>, OfferError>;
+
+impl Operation for SweepOperation {
+    type Output = usize;
+    type Error = OfferError;
+
+    fn first(&mut self) -> SweepTurn {
+        let prefix = BlobHeadKey::bucket_prefix(&self.scope.bucket)?;
+        self.prefix = Some(Key::from(prefix.to_vec()));
+        self.page()
+    }
+
+    fn next(&mut self, result: IoResult) -> SweepTurn {
+        if self.marking {
+            self.removed += usize::from(result.child::<bool, OfferError>()??);
+            return self.advance();
+        }
+        let (rows, next) = result.page()?;
+        for (key, _) in rows {
+            let key = BlobHeadKey::from_bytes(key.as_ref())?.key;
+            if !self.offered.contains(&key) {
+                self.queue.push_back(key);
+            }
+        }
+        self.after = next;
+        self.advance()
+    }
+}
 
 impl SweepOperation {
     fn new(scope: ObservationScope, offered: BTreeSet<String>) -> Self {
@@ -422,99 +478,43 @@ impl SweepOperation {
     }
 }
 
-impl Operation for SweepOperation {
-    type Output = usize;
-    type Error = OfferError;
+/// Whether one more page would take the offer past the file cap.
+fn over_cap(collected: usize, page: usize) -> bool {
+    collected.saturating_add(page) > MAX_OFFERED_FILES
+}
 
-    fn first(&mut self) -> SweepTurn {
-        let prefix = BlobHeadKey::bucket_prefix(&self.scope.bucket)?;
-        self.prefix = Some(Key::from(prefix.to_vec()));
-        self.page()
-    }
+fn millis_since_epoch(time: SystemTime) -> Option<u64> {
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
 
-    fn next(&mut self, result: IoResult) -> SweepTurn {
-        if self.marking {
-            self.removed += usize::from(result.child::<bool, OfferError>()??);
-            return self.advance();
-        }
-        let (rows, next) = result.page()?;
-        for (key, _) in rows {
-            let key = BlobHeadKey::from_bytes(key.as_ref())?.key;
-            if !self.offered.contains(&key) {
-                self.queue.push_back(key);
-            }
-        }
-        self.after = next;
-        self.advance()
+fn local_access(root: &str) -> ResolvedSourceAccess {
+    ResolvedSourceAccess::OpenDal {
+        kind: SourceConnectorKind::LocalDirectory,
+        config: HashMap::from([(OFFERED_DIRECTORY_ROOT.to_string(), root.to_string())]),
+        path: String::new(),
+        version: None,
     }
 }
 
-/// Withdraws one offer: the registration first, then observations become delete markers. An
-/// interrupted sweep leaves the bucket unservable, and realm nodes can no longer resolve its
-/// versions. Outputs the live count removed.
-pub fn withdraw_offer(input: WithdrawOfferInput) -> WithdrawOfferOperation {
-    WithdrawOfferOperation {
-        input,
-        step: WithdrawStep::Read,
-        group_id: None,
+fn source_call(effect: StagingSourceEffect) -> IoCall {
+    IoCall::from(Effect::staging(effect))
+}
+
+/// The source's answer; a node without local directory access says so.
+fn source_answer(result: IoResult) -> Result<StagingSourceEvent, OfferError> {
+    match (result.event()?).into_staging() {
+        Ok(StagingSourceEvent::Error { error }) => Err(match error {
+            StagingSourceError::HandleMissing => OfferError::HandleMissing,
+            other => other.into(),
+        }),
+        Ok(event) => Ok(event),
+        _ => Err(StagingSourceError::InvalidEffect.into()),
     }
 }
 
-/// What the pending call of withdrawing an offer answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WithdrawStep {
-    Read,
-    Delete,
-    Sweep,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct WithdrawOfferOperation {
-    input: WithdrawOfferInput,
-    step: WithdrawStep,
-    group_id: Option<aruna_core::types::GroupId>,
-}
-
-impl Operation for WithdrawOfferOperation {
-    type Output = usize;
-    type Error = OfferError;
-
-    fn first(&mut self) -> SweepTurn {
-        let key = offer_key(&self.input.bucket);
-        Ok(Next::Call(read_row(OFFERED_DIRECTORY_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> SweepTurn {
-        match self.step {
-            WithdrawStep::Read => {
-                let bucket = &self.input.bucket;
-                let row = result
-                    .value()?
-                    .ok_or_else(|| OfferError::NotOffered(bucket.clone()))?;
-                self.group_id = Some(OfferedDirectory::from_bytes(&row)?.group_id);
-                self.step = WithdrawStep::Delete;
-                let row = (OFFERED_DIRECTORY_KEYSPACE, offer_key(bucket));
-                Ok(Next::Call(IoCall::Delete(vec![row])))
-            }
-            WithdrawStep::Delete => {
-                result.done()?;
-                let scope = ObservationScope {
-                    bucket: self.input.bucket.clone(),
-                    group_id: self.group_id.ok_or(IoError::Unfinished)?,
-                    realm_id: self.input.realm_id,
-                    node_id: self.input.node_id,
-                    user_id: self.input.user_id,
-                };
-                self.step = WithdrawStep::Sweep;
-                let sweep = SweepOperation::new(scope, BTreeSet::new());
-                Ok(Next::Call(IoCall::child(sweep)))
-            }
-            WithdrawStep::Sweep => {
-                let removed = result.child::<usize, OfferError>()??;
-                Ok(Next::Done(removed))
-            }
-        }
-    }
+fn offer_key(bucket: &str) -> Key {
+    Key::from(bucket.as_bytes().to_vec())
 }
 
 #[cfg(test)]

@@ -52,71 +52,6 @@ impl From<StoreError> for AccountError {
     }
 }
 
-fn refused(message: &str) -> AccountError {
-    AccountError(message.to_string())
-}
-
-fn decoded<T, E: ToString>(
-    row: Option<Vec<u8>>,
-    decode: impl FnOnce(&[u8]) -> Result<T, E>,
-) -> Result<Option<T>, AccountError> {
-    row.map(|bytes| decode(&bytes))
-        .transpose()
-        .map_err(|error| AccountError(error.to_string()))
-}
-
-fn user_row(user_id: UserId) -> (&'static str, Vec<u8>) {
-    (USER_KEYSPACE, user_id.to_bytes().to_vec())
-}
-
-fn group_auth_row(group_id: GroupId) -> (&'static str, Vec<u8>) {
-    (AUTH_KEYSPACE, group_id.to_bytes().to_vec())
-}
-
-fn realm_auth_row(realm_id: RealmId) -> (&'static str, Vec<u8>) {
-    (AUTH_KEYSPACE, realm_id.as_bytes().to_vec())
-}
-
-fn state_row(target: &AdminDocumentTarget) -> (&'static str, Vec<u8>) {
-    (DOCUMENT_STATE_KEYSPACE, reducer_state_key(target).to_vec())
-}
-
-fn stored_user(row: Option<Vec<u8>>) -> Result<Option<User>, AccountError> {
-    decoded(row, User::from_bytes)
-}
-
-fn stored_auth(row: Option<Vec<u8>>) -> Result<Option<GroupAuthorizationDocument>, AccountError> {
-    decoded(row, GroupAuthorizationDocument::from_bytes)
-}
-
-/// The actor an account sync acts as: the approver who granted the account, on this node.
-pub(crate) fn approver_actor(
-    granter: Option<UserId>,
-    (node_id, realm_id): (NodeId, RealmId),
-) -> Option<Actor> {
-    granter.map(|user_id| Actor {
-        node_id,
-        user_id,
-        realm_id,
-    })
-}
-
-/// Runs `operation` as a child that answers only whether it worked and why not.
-pub(crate) fn step<O>(operation: O) -> IoCall
-where
-    O: Operation + 'static,
-    O::Output: Send + 'static,
-    O::Error: std::fmt::Display + Send + 'static,
-{
-    mapped_child(operation, |result| {
-        result.map(drop).map_err(|error| error.to_string())
-    })
-}
-
-fn stepped(result: IoResult) -> Result<(), AccountError> {
-    result.child::<(), String>()?.map_err(AccountError)
-}
-
 /// The account and role an install record names. Both are chosen by the node that writes the
 /// record first, so a caller-chosen install id never names an existing user or role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,43 +66,6 @@ impl Identity {
             account: install.account,
             role_id: install.role_id,
         }
-    }
-}
-
-/// The guard that ties a prerequisite write to the record revision it was computed from.
-pub(crate) fn guard_of(install: &PluginInstall) -> InstallGuard {
-    InstallGuard::Revision {
-        install_id: install.install_id,
-        revision: install.revision,
-    }
-}
-
-/// Whether a role is the install's own: a plugin role held by the account alone, or by no one.
-fn ours(role: &Role, identity: Identity) -> bool {
-    let named = [READ_ROLE, WRITE_ROLE].contains(&role.name.as_str());
-    named
-        && role
-            .assigned_users
-            .iter()
-            .all(|user| *user == identity.account)
-}
-
-/// Refuses an account that holds a realm role, or a role of the group other than the install's.
-fn check_alone(
-    identity: Identity,
-    realm: Option<Vec<u8>>,
-    group: Option<&GroupAuthorizationDocument>,
-) -> Result<(), AccountError> {
-    let realm = decoded(realm, RealmAuthorizationDocument::from_bytes)?;
-    let holds = |role: &Role| role.assigned_users.contains(&identity.account);
-    if realm.is_some_and(|realm| realm.roles.values().any(holds)) {
-        return Err(refused("the account holds a realm role"));
-    }
-    let other = (group.iter().flat_map(|auth_doc| auth_doc.roles.iter()))
-        .any(|(role_id, role)| *role_id != identity.role_id && holds(role));
-    match other {
-        true => Err(refused("the account holds another role of the group")),
-        false => Ok(()),
     }
 }
 
@@ -217,73 +115,28 @@ impl AccountChange {
     }
 }
 
-/// Creates the account, or reactivates it. An account with another owner or marker, or one that
-/// holds any role but the install's, fails the install.
-#[derive(Debug, PartialEq)]
-pub(crate) struct EnsureAccount {
-    change: AccountChange,
-    name: String,
-    writing: bool,
+/// A step of making an install's account and role right that failed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{step}: {error}")]
+pub struct StepError {
+    pub step: &'static str,
+    pub error: String,
 }
 
-impl EnsureAccount {
-    pub(crate) fn new(change: AccountChange, name: String) -> Self {
+impl StepError {
+    fn at(step: &'static str) -> impl FnOnce(AccountError) -> Self {
+        move |error| Self {
+            step,
+            error: error.0,
+        }
+    }
+}
+
+impl From<IoError> for StepError {
+    fn from(error: IoError) -> Self {
         Self {
-            change,
-            name,
-            writing: false,
-        }
-    }
-
-    fn create(&self) -> CreateServiceOperation {
-        let change = &self.change;
-        CreateServiceOperation::new(CreateServiceConfig {
-            actor: change.actor.clone(),
-            auth_context: change.auth.clone(),
-            group_id: change.scope.group_id,
-            name: self.name.clone(),
-            user_id: change.identity.account,
-            install: Some(change.scope.install_id),
-        })
-        .guarded(change.guard)
-    }
-}
-
-impl Operation for EnsureAccount {
-    type Output = ();
-    type Error = AccountError;
-
-    fn first(&mut self) -> Result<Next<()>, AccountError> {
-        let scope = &self.change.scope;
-        Ok(Next::Call(read_call(vec![
-            realm_auth_row(scope.realm_id),
-            group_auth_row(scope.group_id),
-            user_row(self.change.identity.account),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, AccountError> {
-        if self.writing {
-            stepped(result)?;
-            return Ok(Next::Done(()));
-        }
-        let [realm, group, user] = values::<3>(result)?;
-        let group = stored_auth(group)?;
-        check_alone(self.change.identity, realm, group.as_ref())?;
-        self.writing = true;
-        match stored_user(user)? {
-            None => Ok(Next::Call(step(self.create()))),
-            Some(user)
-                if !owns_install(
-                    &user,
-                    self.change.scope.group_id,
-                    self.change.scope.install_id,
-                ) =>
-            {
-                Err(refused("an account with this id belongs elsewhere"))
-            }
-            Some(user) if user.is_deactivated() => Ok(Next::Call(step(self.change.status(true)))),
-            Some(_) => Ok(Next::Done(())),
+            step: "storage",
+            error: error.to_string(),
         }
     }
 }
@@ -295,16 +148,6 @@ pub struct EnsureRole {
     change: AccountChange,
     paths: HashMap<String, Access>,
     writing: bool,
-}
-
-impl EnsureRole {
-    pub fn new(change: AccountChange, paths: HashMap<String, Access>) -> Self {
-        Self {
-            change,
-            paths,
-            writing: false,
-        }
-    }
 }
 
 impl Operation for EnsureRole {
@@ -346,6 +189,172 @@ impl Operation for EnsureRole {
     }
 }
 
+impl EnsureRole {
+    pub fn new(change: AccountChange, paths: HashMap<String, Access>) -> Self {
+        Self {
+            change,
+            paths,
+            writing: false,
+        }
+    }
+}
+
+/// Makes one settled install's account and role match its record again; answers whether it
+/// changed anything. An administrator's deactivation stands: repair restores only what the
+/// install stopped.
+#[derive(Debug, PartialEq)]
+pub struct RepairAccount {
+    provision: Provision,
+    phase: RepairPhase,
+}
+
+#[derive(Debug, PartialEq)]
+enum RepairPhase {
+    Checking,
+    ReadingUser,
+    Provisioning,
+}
+
+impl Operation for RepairAccount {
+    type Output = bool;
+    type Error = StepError;
+
+    fn first(&mut self) -> Result<Next<bool>, StepError> {
+        let change = &self.provision.change;
+        let paths = self.provision.paths.clone();
+        let check = CheckReady::new(change.scope, change.identity, paths);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, StepError> {
+        match self.phase {
+            RepairPhase::Checking => {
+                if (result.child::<Vec<Prerequisite>, AccountError>()?).is_ok() {
+                    return Ok(Next::Done(false));
+                }
+                self.phase = RepairPhase::ReadingUser;
+                let account = self.provision.change.identity.account;
+                Ok(Next::Call(read_user_call(account)))
+            }
+            RepairPhase::ReadingUser => {
+                let user = read_user_result(result)
+                    .map_err(AccountError::from)
+                    .map_err(StepError::at("account"))?;
+                if user.is_some_and(|user| user.is_deactivated() && !user.stopped_by_install()) {
+                    return Ok(Next::Done(false));
+                }
+                self.phase = RepairPhase::Provisioning;
+                Ok(Next::Call(self.provision.start()))
+            }
+            RepairPhase::Provisioning => Ok(match self.provision.advance(result)? {
+                Some(call) => Next::Call(call),
+                None => Next::Done(true),
+            }),
+        }
+    }
+}
+
+impl RepairAccount {
+    pub fn new(change: AccountChange, install: &PluginInstall) -> Self {
+        let paths = role_paths(&parse_grants(&install.grants));
+        Self {
+            provision: Provision::new(change, &install.plugin, paths),
+            phase: RepairPhase::Checking,
+        }
+    }
+}
+
+/// Whether the account acts for a plugin install; it changes only through that install.
+#[derive(Debug, PartialEq)]
+pub struct PluginAccount(pub UserId);
+
+impl Operation for PluginAccount {
+    type Output = bool;
+    type Error = AccountError;
+
+    fn first(&mut self) -> Result<Next<bool>, AccountError> {
+        Ok(Next::Call(read_user_call(self.0)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, AccountError> {
+        let user = read_user_result(result)?;
+        Ok(Next::Done(
+            user.is_some_and(|user| user.install().is_some()),
+        ))
+    }
+}
+
+/// Creates the account, or reactivates it. An account with another owner or marker, or one that
+/// holds any role but the install's, fails the install.
+#[derive(Debug, PartialEq)]
+pub(crate) struct EnsureAccount {
+    change: AccountChange,
+    name: String,
+    writing: bool,
+}
+
+impl Operation for EnsureAccount {
+    type Output = ();
+    type Error = AccountError;
+
+    fn first(&mut self) -> Result<Next<()>, AccountError> {
+        let scope = &self.change.scope;
+        Ok(Next::Call(read_call(vec![
+            realm_auth_row(scope.realm_id),
+            group_auth_row(scope.group_id),
+            user_row(self.change.identity.account),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, AccountError> {
+        if self.writing {
+            stepped(result)?;
+            return Ok(Next::Done(()));
+        }
+        let [realm, group, user] = values::<3>(result)?;
+        let group = stored_auth(group)?;
+        check_alone(self.change.identity, realm, group.as_ref())?;
+        self.writing = true;
+        match stored_user(user)? {
+            None => Ok(Next::Call(step(self.create()))),
+            Some(user)
+                if !owns_install(
+                    &user,
+                    self.change.scope.group_id,
+                    self.change.scope.install_id,
+                ) =>
+            {
+                Err(refused("an account with this id belongs elsewhere"))
+            }
+            Some(user) if user.is_deactivated() => Ok(Next::Call(step(self.change.status(true)))),
+            Some(_) => Ok(Next::Done(())),
+        }
+    }
+}
+
+impl EnsureAccount {
+    pub(crate) fn new(change: AccountChange, name: String) -> Self {
+        Self {
+            change,
+            name,
+            writing: false,
+        }
+    }
+
+    fn create(&self) -> CreateServiceOperation {
+        let change = &self.change;
+        CreateServiceOperation::new(CreateServiceConfig {
+            actor: change.actor.clone(),
+            auth_context: change.auth.clone(),
+            group_id: change.scope.group_id,
+            name: self.name.clone(),
+            user_id: change.identity.account,
+            install: Some(change.scope.install_id),
+        })
+        .guarded(change.guard)
+    }
+}
+
 /// Checks the account and role once more against current state and answers the writes the
 /// install depends on. The install's role must be the account's only role.
 #[derive(Debug, PartialEq)]
@@ -353,31 +362,6 @@ pub(crate) struct CheckReady {
     scope: InstallScope,
     identity: Identity,
     paths: HashMap<String, Access>,
-}
-
-impl CheckReady {
-    pub(crate) fn new(
-        scope: InstallScope,
-        identity: Identity,
-        paths: HashMap<String, Access>,
-    ) -> Self {
-        Self {
-            scope,
-            identity,
-            paths,
-        }
-    }
-
-    fn targets(&self) -> [AdminDocumentTarget; 2] {
-        [
-            AdminDocumentTarget::User {
-                user_id: self.identity.account,
-            },
-            AdminDocumentTarget::Group {
-                group_id: self.scope.group_id,
-            },
-        ]
-    }
 }
 
 impl Operation for CheckReady {
@@ -426,12 +410,29 @@ impl Operation for CheckReady {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum TeardownPhase {
-    ReadingUser,
-    Deactivating,
-    ReadingRole,
-    Removing,
+impl CheckReady {
+    pub(crate) fn new(
+        scope: InstallScope,
+        identity: Identity,
+        paths: HashMap<String, Access>,
+    ) -> Self {
+        Self {
+            scope,
+            identity,
+            paths,
+        }
+    }
+
+    fn targets(&self) -> [AdminDocumentTarget; 2] {
+        [
+            AdminDocumentTarget::User {
+                user_id: self.identity.account,
+            },
+            AdminDocumentTarget::Group {
+                group_id: self.scope.group_id,
+            },
+        ]
+    }
 }
 
 /// Undoes the account and role steps: deactivates the account and removes the install's own
@@ -442,33 +443,12 @@ pub(crate) struct Teardown {
     phase: TeardownPhase,
 }
 
-impl Teardown {
-    pub(crate) fn new(change: AccountChange) -> Self {
-        Self {
-            change,
-            phase: TeardownPhase::ReadingUser,
-        }
-    }
-
-    fn read_role(&mut self) -> Next<()> {
-        self.phase = TeardownPhase::ReadingRole;
-        let row = group_auth_row(self.change.scope.group_id);
-        Next::Call(read_call(vec![row]))
-    }
-
-    fn remove(&mut self) -> IoCall {
-        self.phase = TeardownPhase::Removing;
-        let change = &self.change;
-        let remove = RemoveGroupOperation::new(RemoveGroupConfig {
-            auth_context: change.auth.clone(),
-            actor: change.actor.clone(),
-            realm_id: change.scope.realm_id,
-            group_id: change.scope.group_id,
-            role_id: change.identity.role_id,
-        })
-        .guarded(change.guard);
-        step(remove)
-    }
+#[derive(Debug, PartialEq)]
+enum TeardownPhase {
+    ReadingUser,
+    Deactivating,
+    ReadingRole,
+    Removing,
 }
 
 impl Operation for Teardown {
@@ -515,29 +495,40 @@ impl Operation for Teardown {
     }
 }
 
+impl Teardown {
+    pub(crate) fn new(change: AccountChange) -> Self {
+        Self {
+            change,
+            phase: TeardownPhase::ReadingUser,
+        }
+    }
+
+    fn read_role(&mut self) -> Next<()> {
+        self.phase = TeardownPhase::ReadingRole;
+        let row = group_auth_row(self.change.scope.group_id);
+        Next::Call(read_call(vec![row]))
+    }
+
+    fn remove(&mut self) -> IoCall {
+        self.phase = TeardownPhase::Removing;
+        let change = &self.change;
+        let remove = RemoveGroupOperation::new(RemoveGroupConfig {
+            auth_context: change.auth.clone(),
+            actor: change.actor.clone(),
+            realm_id: change.scope.realm_id,
+            group_id: change.scope.group_id,
+            role_id: change.identity.role_id,
+        })
+        .guarded(change.guard);
+        step(remove)
+    }
+}
+
 /// `plugin <name> (<group>)`, with the group's display name when it is known.
 #[derive(Debug, PartialEq)]
 pub(crate) struct AccountName {
     plugin: String,
     group_id: GroupId,
-}
-
-impl AccountName {
-    pub(crate) fn new(plugin: &str, group_id: GroupId) -> Self {
-        Self {
-            plugin: plugin.to_string(),
-            group_id,
-        }
-    }
-
-    fn named(&self, label: String) -> String {
-        format!("plugin {} ({label})", self.plugin)
-    }
-
-    /// The name while the group cannot be read.
-    fn unnamed(&self) -> String {
-        self.named(self.group_id.to_string())
-    }
 }
 
 impl Operation for AccountName {
@@ -559,87 +550,21 @@ impl Operation for AccountName {
     }
 }
 
-/// A step of making an install's account and role right that failed.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{step}: {error}")]
-pub struct StepError {
-    pub step: &'static str,
-    pub error: String,
-}
-
-impl StepError {
-    fn at(step: &'static str) -> impl FnOnce(AccountError) -> Self {
-        move |error| Self {
-            step,
-            error: error.0,
-        }
-    }
-}
-
-impl From<IoError> for StepError {
-    fn from(error: IoError) -> Self {
+impl AccountName {
+    pub(crate) fn new(plugin: &str, group_id: GroupId) -> Self {
         Self {
-            step: "storage",
-            error: error.to_string(),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ProvisionPhase {
-    Naming,
-    Account,
-    Role,
-}
-
-/// The name, account and role steps both a new install and a repair run, in this order.
-#[derive(Debug, PartialEq)]
-struct Provision {
-    change: AccountChange,
-    plugin: String,
-    paths: HashMap<String, Access>,
-    phase: ProvisionPhase,
-}
-
-impl Provision {
-    fn new(change: AccountChange, plugin: &str, paths: HashMap<String, Access>) -> Self {
-        Self {
-            change,
             plugin: plugin.to_string(),
-            paths,
-            phase: ProvisionPhase::Naming,
+            group_id,
         }
     }
 
-    fn naming(&self) -> AccountName {
-        AccountName::new(&self.plugin, self.change.scope.group_id)
+    fn named(&self, label: String) -> String {
+        format!("plugin {} ({label})", self.plugin)
     }
 
-    fn start(&self) -> IoCall {
-        IoCall::child(self.naming())
-    }
-
-    /// The next step's call, or `None` once the role is written.
-    fn advance(&mut self, result: IoResult) -> Result<Option<IoCall>, StepError> {
-        match self.phase {
-            ProvisionPhase::Naming => {
-                let name = (result.child::<String, AccountError>()?)
-                    .unwrap_or_else(|_| self.naming().unnamed());
-                self.phase = ProvisionPhase::Account;
-                let ensure = EnsureAccount::new(self.change.clone(), name);
-                Ok(Some(IoCall::child(ensure)))
-            }
-            ProvisionPhase::Account => {
-                (result.child::<(), AccountError>()?).map_err(StepError::at("account"))?;
-                self.phase = ProvisionPhase::Role;
-                let ensure = EnsureRole::new(self.change.clone(), self.paths.clone());
-                Ok(Some(IoCall::child(ensure)))
-            }
-            ProvisionPhase::Role => {
-                (result.child::<(), AccountError>()?).map_err(StepError::at("role"))?;
-                Ok(None)
-            }
-        }
+    /// The name while the group cannot be read.
+    fn unnamed(&self) -> String {
+        self.named(self.group_id.to_string())
     }
 }
 
@@ -649,16 +574,6 @@ impl Provision {
 pub(crate) struct MakeReady {
     provision: Provision,
     checking: bool,
-}
-
-impl MakeReady {
-    pub(crate) fn new(change: AccountChange, record: &PluginInstall) -> Self {
-        let paths = role_paths(&parse_grants(&record.grants));
-        Self {
-            provision: Provision::new(change, &record.plugin, paths),
-            checking: false,
-        }
-    }
 }
 
 impl Operation for MakeReady {
@@ -685,67 +600,12 @@ impl Operation for MakeReady {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum RepairPhase {
-    Checking,
-    ReadingUser,
-    Provisioning,
-}
-
-/// Makes one settled install's account and role match its record again; answers whether it
-/// changed anything. An administrator's deactivation stands: repair restores only what the
-/// install stopped.
-#[derive(Debug, PartialEq)]
-pub struct RepairAccount {
-    provision: Provision,
-    phase: RepairPhase,
-}
-
-impl RepairAccount {
-    pub fn new(change: AccountChange, install: &PluginInstall) -> Self {
-        let paths = role_paths(&parse_grants(&install.grants));
+impl MakeReady {
+    pub(crate) fn new(change: AccountChange, record: &PluginInstall) -> Self {
+        let paths = role_paths(&parse_grants(&record.grants));
         Self {
-            provision: Provision::new(change, &install.plugin, paths),
-            phase: RepairPhase::Checking,
-        }
-    }
-}
-
-impl Operation for RepairAccount {
-    type Output = bool;
-    type Error = StepError;
-
-    fn first(&mut self) -> Result<Next<bool>, StepError> {
-        let change = &self.provision.change;
-        let paths = self.provision.paths.clone();
-        let check = CheckReady::new(change.scope, change.identity, paths);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, StepError> {
-        match self.phase {
-            RepairPhase::Checking => {
-                if (result.child::<Vec<Prerequisite>, AccountError>()?).is_ok() {
-                    return Ok(Next::Done(false));
-                }
-                self.phase = RepairPhase::ReadingUser;
-                let account = self.provision.change.identity.account;
-                Ok(Next::Call(read_user_call(account)))
-            }
-            RepairPhase::ReadingUser => {
-                let user = read_user_result(result)
-                    .map_err(AccountError::from)
-                    .map_err(StepError::at("account"))?;
-                if user.is_some_and(|user| user.is_deactivated() && !user.stopped_by_install()) {
-                    return Ok(Next::Done(false));
-                }
-                self.phase = RepairPhase::Provisioning;
-                Ok(Next::Call(self.provision.start()))
-            }
-            RepairPhase::Provisioning => Ok(match self.provision.advance(result)? {
-                Some(call) => Next::Call(call),
-                None => Next::Done(true),
-            }),
+            provision: Provision::new(change, &record.plugin, paths),
+            checking: false,
         }
     }
 }
@@ -794,12 +654,6 @@ impl Operation for RealmAdmin {
 #[derive(Debug, PartialEq)]
 pub(crate) struct PrerequisitesHeld(Vec<Prerequisite>);
 
-impl PrerequisitesHeld {
-    pub(crate) fn new(install: &PluginInstall) -> Self {
-        Self(install.prerequisites.clone())
-    }
-}
-
 impl Operation for PrerequisitesHeld {
     type Output = bool;
     type Error = AccountError;
@@ -824,24 +678,170 @@ impl Operation for PrerequisitesHeld {
     }
 }
 
-/// Whether the account acts for a plugin install; it changes only through that install.
+impl PrerequisitesHeld {
+    pub(crate) fn new(install: &PluginInstall) -> Self {
+        Self(install.prerequisites.clone())
+    }
+}
+
+/// The name, account and role steps both a new install and a repair run, in this order.
 #[derive(Debug, PartialEq)]
-pub struct PluginAccount(pub UserId);
+struct Provision {
+    change: AccountChange,
+    plugin: String,
+    paths: HashMap<String, Access>,
+    phase: ProvisionPhase,
+}
 
-impl Operation for PluginAccount {
-    type Output = bool;
-    type Error = AccountError;
+#[derive(Debug, PartialEq)]
+enum ProvisionPhase {
+    Naming,
+    Account,
+    Role,
+}
 
-    fn first(&mut self) -> Result<Next<bool>, AccountError> {
-        Ok(Next::Call(read_user_call(self.0)))
+impl Provision {
+    fn new(change: AccountChange, plugin: &str, paths: HashMap<String, Access>) -> Self {
+        Self {
+            change,
+            plugin: plugin.to_string(),
+            paths,
+            phase: ProvisionPhase::Naming,
+        }
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, AccountError> {
-        let user = read_user_result(result)?;
-        Ok(Next::Done(
-            user.is_some_and(|user| user.install().is_some()),
-        ))
+    fn naming(&self) -> AccountName {
+        AccountName::new(&self.plugin, self.change.scope.group_id)
     }
+
+    fn start(&self) -> IoCall {
+        IoCall::child(self.naming())
+    }
+
+    /// The next step's call, or `None` once the role is written.
+    fn advance(&mut self, result: IoResult) -> Result<Option<IoCall>, StepError> {
+        match self.phase {
+            ProvisionPhase::Naming => {
+                let name = (result.child::<String, AccountError>()?)
+                    .unwrap_or_else(|_| self.naming().unnamed());
+                self.phase = ProvisionPhase::Account;
+                let ensure = EnsureAccount::new(self.change.clone(), name);
+                Ok(Some(IoCall::child(ensure)))
+            }
+            ProvisionPhase::Account => {
+                (result.child::<(), AccountError>()?).map_err(StepError::at("account"))?;
+                self.phase = ProvisionPhase::Role;
+                let ensure = EnsureRole::new(self.change.clone(), self.paths.clone());
+                Ok(Some(IoCall::child(ensure)))
+            }
+            ProvisionPhase::Role => {
+                (result.child::<(), AccountError>()?).map_err(StepError::at("role"))?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// The actor an account sync acts as: the approver who granted the account, on this node.
+pub(crate) fn approver_actor(
+    granter: Option<UserId>,
+    (node_id, realm_id): (NodeId, RealmId),
+) -> Option<Actor> {
+    granter.map(|user_id| Actor {
+        node_id,
+        user_id,
+        realm_id,
+    })
+}
+
+/// Runs `operation` as a child that answers only whether it worked and why not.
+pub(crate) fn step<O>(operation: O) -> IoCall
+where
+    O: Operation + 'static,
+    O::Output: Send + 'static,
+    O::Error: std::fmt::Display + Send + 'static,
+{
+    mapped_child(operation, |result| {
+        result.map(drop).map_err(|error| error.to_string())
+    })
+}
+
+/// The guard that ties a prerequisite write to the record revision it was computed from.
+pub(crate) fn guard_of(install: &PluginInstall) -> InstallGuard {
+    InstallGuard::Revision {
+        install_id: install.install_id,
+        revision: install.revision,
+    }
+}
+
+/// Whether a role is the install's own: a plugin role held by the account alone, or by no one.
+fn ours(role: &Role, identity: Identity) -> bool {
+    let named = [READ_ROLE, WRITE_ROLE].contains(&role.name.as_str());
+    named
+        && role
+            .assigned_users
+            .iter()
+            .all(|user| *user == identity.account)
+}
+
+/// Refuses an account that holds a realm role, or a role of the group other than the install's.
+fn check_alone(
+    identity: Identity,
+    realm: Option<Vec<u8>>,
+    group: Option<&GroupAuthorizationDocument>,
+) -> Result<(), AccountError> {
+    let realm = decoded(realm, RealmAuthorizationDocument::from_bytes)?;
+    let holds = |role: &Role| role.assigned_users.contains(&identity.account);
+    if realm.is_some_and(|realm| realm.roles.values().any(holds)) {
+        return Err(refused("the account holds a realm role"));
+    }
+    let other = (group.iter().flat_map(|auth_doc| auth_doc.roles.iter()))
+        .any(|(role_id, role)| *role_id != identity.role_id && holds(role));
+    match other {
+        true => Err(refused("the account holds another role of the group")),
+        false => Ok(()),
+    }
+}
+
+fn refused(message: &str) -> AccountError {
+    AccountError(message.to_string())
+}
+
+fn user_row(user_id: UserId) -> (&'static str, Vec<u8>) {
+    (USER_KEYSPACE, user_id.to_bytes().to_vec())
+}
+
+fn group_auth_row(group_id: GroupId) -> (&'static str, Vec<u8>) {
+    (AUTH_KEYSPACE, group_id.to_bytes().to_vec())
+}
+
+fn realm_auth_row(realm_id: RealmId) -> (&'static str, Vec<u8>) {
+    (AUTH_KEYSPACE, realm_id.as_bytes().to_vec())
+}
+
+fn state_row(target: &AdminDocumentTarget) -> (&'static str, Vec<u8>) {
+    (DOCUMENT_STATE_KEYSPACE, reducer_state_key(target).to_vec())
+}
+
+fn stored_user(row: Option<Vec<u8>>) -> Result<Option<User>, AccountError> {
+    decoded(row, User::from_bytes)
+}
+
+fn stored_auth(row: Option<Vec<u8>>) -> Result<Option<GroupAuthorizationDocument>, AccountError> {
+    decoded(row, GroupAuthorizationDocument::from_bytes)
+}
+
+fn decoded<T, E: ToString>(
+    row: Option<Vec<u8>>,
+    decode: impl FnOnce(&[u8]) -> Result<T, E>,
+) -> Result<Option<T>, AccountError> {
+    row.map(|bytes| decode(&bytes))
+        .transpose()
+        .map_err(|error| AccountError(error.to_string()))
+}
+
+fn stepped(result: IoResult) -> Result<(), AccountError> {
+    result.child::<(), String>()?.map_err(AccountError)
 }
 
 #[cfg(test)]

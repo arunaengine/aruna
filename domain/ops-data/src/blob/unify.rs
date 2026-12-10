@@ -36,6 +36,21 @@ const JOB_KEYS: usize = 64;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
 
+/// A key the caller may read and, to continue within it, the content groups already shown.
+pub type Cursor = (String, Option<usize>);
+
+/// A version with its stored row, and the linked file it reads.
+type Member = (Ulid, Vec<u8>, Ulid);
+/// A version with its stored row.
+type Reader = (Ulid, Vec<u8>);
+/// A linked file with the versions that read it.
+type File = (BackendLocation, Vec<Reader>);
+/// The members of one content on one backend.
+type Group = (([u8; 32], Vec<u8>), Vec<Member>);
+
+/// The members of each content and backend.
+type Groups = BTreeMap<([u8; 32], Vec<u8>), Vec<Member>>;
+
 /// The linked files with the same content of one key: the one its versions keep and the
 /// copies the cleanup releases.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,369 +83,6 @@ pub struct UnifyPage {
     pub next: Option<Cursor>,
 }
 
-/// A key the caller may read and, to continue within it, the content groups already shown.
-pub type Cursor = (String, Option<usize>);
-
-/// What a [`KeyWalk`] needs or found next.
-#[derive(Debug, PartialEq)]
-enum WalkStep {
-    Read(IoCall),
-    Key(String, Vec<Reader>),
-    End,
-}
-
-/// The versions of the keys of a bucket in storage order, one key at a time.
-#[derive(Debug, PartialEq)]
-struct KeyWalk {
-    bucket: String,
-    start: Option<Key>,
-    rows: VecDeque<(Key, Value)>,
-    end: bool,
-    scanned: usize,
-    /// Versions one key yields at most; a key with more is skipped and marks `cut`.
-    limit: usize,
-    cut: bool,
-    key: Option<String>,
-    versions: Vec<Reader>,
-}
-
-impl KeyWalk {
-    /// Starts after every version of `after`.
-    fn new(bucket: &str, after: Option<&str>) -> Self {
-        let start = after.and_then(|key| VersionKey::object_prefix(bucket, key).ok());
-        // Every version of the key sorts before its prefix followed by these bytes.
-        let start = start.map(|mut prefix| {
-            prefix.extend([u8::MAX; 32]);
-            prefix.into()
-        });
-        Self {
-            bucket: bucket.to_string(),
-            start,
-            rows: VecDeque::new(),
-            end: false,
-            scanned: 0,
-            limit: usize::MAX,
-            cut: false,
-            key: None,
-            versions: Vec::new(),
-        }
-    }
-
-    /// Reads at most `limit` versions of one key before skipping the rest of it.
-    fn capped(mut self, limit: usize) -> Self {
-        self.limit = limit;
-        self
-    }
-
-    /// Starts at the first version of `key`.
-    fn from_key(bucket: &str, key: &str) -> Self {
-        let mut walk = Self::new(bucket, None);
-        walk.start = VersionKey::object_prefix(bucket, key).ok().map(Into::into);
-        walk
-    }
-
-    /// Takes the page a [`WalkStep::Read`] asked for.
-    fn fill(&mut self, result: IoResult) -> Result<(), MigrationError> {
-        let (rows, next) = result.page()?;
-        self.end = next.is_none();
-        self.start = rows.last().map(|(key, _)| key.clone());
-        self.rows.extend(rows);
-        Ok(())
-    }
-
-    fn emit(&mut self) -> WalkStep {
-        match self.key.take() {
-            Some(key) => WalkStep::Key(key, std::mem::take(&mut self.versions)),
-            None => WalkStep::End,
-        }
-    }
-
-    /// The next key and its versions, the page it needs first, or the end of the bucket.
-    fn advance(&mut self) -> Result<WalkStep, MigrationError> {
-        if self.key.is_none() {
-            self.cut = false;
-        }
-        loop {
-            let Some((raw, value)) = self.rows.front().cloned() else {
-                if self.end {
-                    return Ok(self.emit());
-                }
-                return Ok(WalkStep::Read(IoCall::Page {
-                    space: BLOB_VERSIONS_KEYSPACE,
-                    prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
-                    after: self.start.take(),
-                    limit: VERSION_PAGE,
-                }));
-            };
-            let version = VersionKey::from_bytes(&raw)?;
-            match self.key.as_deref() {
-                Some(current) if current != version.key => return Ok(self.emit()),
-                Some(current) if self.versions.len() == self.limit => {
-                    // Every version of the key sorts before its prefix followed by these bytes.
-                    let mut after = VersionKey::object_prefix(&self.bucket, current)?;
-                    after.extend([u8::MAX; 32]);
-                    (self.start, self.end, self.cut) = (Some(after.into()), false, true);
-                    self.rows.clear();
-                    return Ok(self.emit());
-                }
-                Some(_) => {}
-                None => self.key = Some(version.key.clone()),
-            }
-            self.versions.push((version.version_id, value.to_vec()));
-            self.scanned += 1;
-            self.rows.pop_front();
-        }
-    }
-}
-
-/// A version with its stored row, and the linked file it reads.
-type Member = (Ulid, Vec<u8>, Ulid);
-/// A version with its stored row.
-type Reader = (Ulid, Vec<u8>);
-/// A linked file with the versions that read it.
-type File = (BackendLocation, Vec<Reader>);
-/// The members of one content on one backend.
-type Group = (([u8; 32], Vec<u8>), Vec<Member>);
-
-/// The members of each content and backend.
-type Groups = BTreeMap<([u8; 32], Vec<u8>), Vec<Member>>;
-
-#[derive(Debug, PartialEq)]
-enum DuplicateStep {
-    Twins,
-    Locations(Group, Vec<Reader>),
-}
-
-/// The linked files of `key` with the same content as another of its files, by content.
-#[derive(Debug, PartialEq)]
-struct DuplicatesOperation {
-    routing: Option<Arc<RoutingSnapshot>>,
-    bucket: String,
-    key: String,
-    versions: Vec<Reader>,
-    groups: VecDeque<Group>,
-    twins: Vec<SecondCopy>,
-    step: DuplicateStep,
-    found: Vec<Duplicate>,
-}
-
-impl DuplicatesOperation {
-    fn new(
-        routing: Option<Arc<RoutingSnapshot>>,
-        (bucket, key): (&str, &str),
-        versions: Vec<Reader>,
-    ) -> Self {
-        Self {
-            routing,
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            versions,
-            groups: VecDeque::new(),
-            twins: Vec::new(),
-            step: DuplicateStep::Twins,
-            found: Vec::new(),
-        }
-    }
-
-    fn twins_of(&self, (hash, backend): &([u8; 32], Vec<u8>)) -> Vec<SecondCopy> {
-        (self.twins.iter())
-            .filter(|(file, ..)| {
-                file.get_blake3() == Some(&hash[..]) && file.backend.key_bytes() == *backend
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn next_group(&mut self) -> Turn<Vec<Duplicate>> {
-        while let Some(group) = self.groups.pop_front() {
-            // Only content that two files hold needs its location rows read.
-            let twins = self.twins_of(&group.0);
-            let mut files: HashSet<_> = group.1.iter().map(|(.., at)| *at).collect();
-            files.extend(twins.iter().map(|(file, ..)| file.ulid));
-            if files.len() < 2 {
-                continue;
-            }
-            let mut reads = Vec::new();
-            let mut readers = Vec::new();
-            for (id, value, _) in &group.1 {
-                let version = BlobVersion::from_bytes(value)?;
-                let Some(location_key) = version.location_key() else {
-                    continue;
-                };
-                reads.push((BLOB_LOCATIONS_KEYSPACE, location_key.to_bytes().into()));
-                readers.push((*id, value.clone()));
-            }
-            if reads.is_empty() {
-                self.add_group(&group, Vec::new(), Vec::new())?;
-                continue;
-            }
-            self.step = DuplicateStep::Locations(group, readers);
-            return Ok(Next::Call(IoCall::Read(reads)));
-        }
-        Ok(Next::Done(std::mem::take(&mut self.found)))
-    }
-
-    fn add_group(
-        &mut self,
-        group: &Group,
-        readers: Vec<Reader>,
-        values: Vec<Option<Value>>,
-    ) -> Result<(), MigrationError> {
-        let mut files: Vec<File> = Vec::new();
-        for ((id, value), row) in readers.into_iter().zip(values) {
-            let Some(row) = row else {
-                continue;
-            };
-            let location = BackendLocation::from_bytes(&row)?;
-            if !location.is_external() || location.staging || location.partial {
-                continue;
-            }
-            let known = files
-                .iter_mut()
-                .find(|(file, _)| file.ulid == location.ulid);
-            match known {
-                Some((_, readers)) => readers.push((id, value)),
-                None => files.push((location, vec![(id, value)])),
-            }
-        }
-        let twins = self.twins_of(&group.0);
-        for (file, ..) in &twins {
-            if !files.iter().any(|(known, _)| known.ulid == file.ulid) {
-                files.push((file.clone(), Vec::new()));
-            }
-        }
-        if files.len() < 2 {
-            return Ok(());
-        }
-        let routing = self.routing.as_deref();
-        let keep = kept_file(routing, (&self.bucket, &self.key), &files);
-        let (keep, _) = files.remove(keep);
-        let versions = files
-            .iter()
-            .flat_map(|(_, readers)| readers.clone())
-            .collect();
-        let copies: Vec<BackendLocation> = files.into_iter().map(|(file, _)| file).collect();
-        let listed = |file: &BackendLocation| {
-            file.ulid == keep.ulid || copies.iter().any(|copy| copy.ulid == file.ulid)
-        };
-        let twins = (twins.into_iter())
-            .filter(|(file, ..)| listed(file))
-            .map(|(file, index, version)| (file.ulid, index, version))
-            .collect();
-        self.found.push(Duplicate {
-            key: self.key.clone(),
-            keep,
-            copies,
-            versions,
-            twins,
-        });
-        Ok(())
-    }
-}
-
-impl Operation for DuplicatesOperation {
-    type Output = Vec<Duplicate>;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<Vec<Duplicate>> {
-        let groups = content_groups(std::mem::take(&mut self.versions))?;
-        let ids = versions_of(&groups);
-        self.groups = groups.into_iter().collect();
-        let twins =
-            SecondCopiesOperation::new(self.routing.as_deref(), (&self.bucket, &self.key), &ids)
-                .map_err(MigrationError::failed)?;
-        Ok(Next::Call(IoCall::child(twins)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Vec<Duplicate>> {
-        match std::mem::replace(&mut self.step, DuplicateStep::Twins) {
-            DuplicateStep::Twins => {
-                self.twins = (result.child::<Vec<SecondCopy>, ImportRowsError>()?)
-                    .map_err(MigrationError::failed)?;
-                self.next_group()
-            }
-            DuplicateStep::Locations(group, readers) => {
-                self.add_group(&group, readers, result.values()?)?;
-                self.next_group()
-            }
-        }
-    }
-}
-
-/// The versions on tenant storage with a linked or shared raw file, by content and backend.
-fn content_groups(versions: Vec<Reader>) -> Result<Groups, MigrationError> {
-    let mut groups: Groups = BTreeMap::new();
-    for (id, value) in versions {
-        let version = BlobVersion::from_bytes(&value)?;
-        let BlobVersionState::Materialized {
-            blob_hash,
-            backend: backend @ BackendRef::Group(_),
-            encoding,
-            ..
-        } = &version.state
-        else {
-            continue;
-        };
-        // An import's shared raw copy is one file for all its readers.
-        let file = match encoding {
-            EncodingClass::Plain { location } => *location,
-            EncodingClass::Raw => Ulid::nil(),
-            _ => continue,
-        };
-        let group = (*blob_hash, backend.key_bytes());
-        groups.entry(group).or_default().push((id, value, file));
-    }
-    Ok(groups)
-}
-
-/// The file a key keeps. A plain name is kept, one a version read before a second copy first; a
-/// file whose name carries the id of a version reading it goes. Without a plain name the newest
-/// stays.
-fn kept_file(
-    routing: Option<&RoutingSnapshot>,
-    (bucket, key): (&str, &str),
-    files: &[File],
-) -> usize {
-    let rules = routing.map_or(&[][..], |routing| routing.imports.as_slice());
-    let plain = |(file, readers): &File| {
-        !readers
-            .iter()
-            .any(|(id, _)| id_named(rules, &file.backend_path, *id))
-    };
-    let newest = |(_, readers): &File| readers.iter().map(|(id, _)| *id).max();
-    // Among files all named by ids, the one the current pattern names stays.
-    let current = |(file, readers): &File| {
-        readers.iter().any(|(id, _)| {
-            let target = routing.and_then(|routing| routing.plain_target(bucket, key, *id));
-            target.is_some_and(|target| target.path == file.backend_path)
-        })
-    };
-    let read = files
-        .iter()
-        .position(|file| plain(file) && !file.1.is_empty());
-    let named = files.iter().position(current);
-    match read.or_else(|| files.iter().position(plain)).or(named) {
-        Some(at) => at,
-        None => (0..files.len())
-            .max_by_key(|at| newest(&files[*at]))
-            .unwrap_or_default(),
-    }
-}
-
-/// Whether a rule's write pattern gives `path` the version id `id`, or its file name has it
-/// in the id slot of Aruna's names.
-pub(super) fn id_named(rules: &[BackendImport], path: &str, id: Ulid) -> bool {
-    names_version(path, id)
-        || rules.iter().any(|rule| {
-        matches!(rule.decode_any(path, &[]), PathIdentity::Decoded { id: named, .. } if named == id)
-    })
-}
-
-/// The ids of the versions grouped by content.
-fn versions_of(groups: &Groups) -> Vec<Ulid> {
-    groups.values().flatten().map(|(id, ..)| *id).collect()
-}
-
 /// Which keys a duplicate preview covers and which part of them it shows.
 #[derive(Debug, Default, PartialEq)]
 pub struct PreviewQuery {
@@ -438,15 +90,6 @@ pub struct PreviewQuery {
     pub filter: Option<String>,
     pub after: Option<Cursor>,
     pub limit: usize,
-}
-
-#[derive(Debug, PartialEq)]
-enum PreviewStep {
-    Routing,
-    TotalPage,
-    TotalKey,
-    ListPage,
-    ListKey(String),
 }
 
 /// One preview page of the keys under the prefix after `after` with copies, as far as the
@@ -463,6 +106,51 @@ pub struct PreviewPageOperation {
     checked: usize,
     last: Option<Cursor>,
     page: UnifyPage,
+}
+
+#[derive(Debug, PartialEq)]
+enum PreviewStep {
+    Routing,
+    TotalPage,
+    TotalKey,
+    ListPage,
+    ListKey(String),
+}
+
+impl Operation for PreviewPageOperation {
+    type Output = UnifyPage;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<UnifyPage> {
+        Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<UnifyPage> {
+        match std::mem::replace(&mut self.step, PreviewStep::TotalPage) {
+            PreviewStep::Routing => {
+                self.snapshot = routing_result(result)?.map(Arc::new);
+                self.walk_totals()
+            }
+            PreviewStep::TotalPage => {
+                self.walk.fill(result)?;
+                self.walk_totals()
+            }
+            PreviewStep::TotalKey => {
+                let found = result.child::<Vec<Duplicate>, MigrationError>()??;
+                self.page.keys += u64::from(!found.is_empty());
+                self.page.bytes += found.iter().map(Duplicate::freed).sum::<u64>();
+                self.walk_totals()
+            }
+            PreviewStep::ListPage => {
+                self.walk.fill(result)?;
+                self.walk_list()
+            }
+            PreviewStep::ListKey(key) => {
+                let found = result.child::<Vec<Duplicate>, MigrationError>()??;
+                self.listed(key, found)
+            }
+        }
+    }
 }
 
 impl PreviewPageOperation {
@@ -607,50 +295,6 @@ impl PreviewPageOperation {
     }
 }
 
-impl Operation for PreviewPageOperation {
-    type Output = UnifyPage;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<UnifyPage> {
-        Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<UnifyPage> {
-        match std::mem::replace(&mut self.step, PreviewStep::TotalPage) {
-            PreviewStep::Routing => {
-                self.snapshot = routing_result(result)?.map(Arc::new);
-                self.walk_totals()
-            }
-            PreviewStep::TotalPage => {
-                self.walk.fill(result)?;
-                self.walk_totals()
-            }
-            PreviewStep::TotalKey => {
-                let found = result.child::<Vec<Duplicate>, MigrationError>()??;
-                self.page.keys += u64::from(!found.is_empty());
-                self.page.bytes += found.iter().map(Duplicate::freed).sum::<u64>();
-                self.walk_totals()
-            }
-            PreviewStep::ListPage => {
-                self.walk.fill(result)?;
-                self.walk_list()
-            }
-            PreviewStep::ListKey(key) => {
-                let found = result.child::<Vec<Duplicate>, MigrationError>()??;
-                self.listed(key, found)
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum JobStage {
-    Routing,
-    Page,
-    Key(String, bool),
-    Unify(String, bool, Box<LinkedJob>),
-}
-
 /// Unifies the next keys after the job's cursor; keys the caller may not write or written
 /// after the start keep their files. Each key changes with the job's progress, and only while
 /// the job is stored as read, so a paused or aborted job changes nothing more.
@@ -668,6 +312,45 @@ pub struct UnifyJobOperation {
     walk: KeyWalk,
     found: VecDeque<Duplicate>,
     unified: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum JobStage {
+    Routing,
+    Page,
+    Key(String, bool),
+    Unify(String, bool, Box<LinkedJob>),
+}
+
+impl Operation for UnifyJobOperation {
+    type Output = JobStep;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<JobStep> {
+        Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<JobStep> {
+        match std::mem::replace(&mut self.stage, JobStage::Page) {
+            JobStage::Routing => {
+                self.snapshot = routing_result(result)?.map(Arc::new);
+                self.next_key()
+            }
+            JobStage::Page => {
+                self.walk.fill(result)?;
+                self.next_key()
+            }
+            JobStage::Key(key, allowed) => {
+                let found = result.child::<Vec<Duplicate>, MigrationError>()??;
+                self.found = found.into();
+                self.next_duplicate(key, allowed)
+            }
+            JobStage::Unify(key, allowed, next) => {
+                let outcome = result.child::<Unified, MigrationError>()??;
+                self.unified((key, allowed, *next), outcome)
+            }
+        }
+    }
 }
 
 impl UnifyJobOperation {
@@ -779,35 +462,352 @@ impl UnifyJobOperation {
     }
 }
 
-impl Operation for UnifyJobOperation {
-    type Output = JobStep;
+/// The linked files of `key` with the same content as another of its files, by content.
+#[derive(Debug, PartialEq)]
+struct DuplicatesOperation {
+    routing: Option<Arc<RoutingSnapshot>>,
+    bucket: String,
+    key: String,
+    versions: Vec<Reader>,
+    groups: VecDeque<Group>,
+    twins: Vec<SecondCopy>,
+    step: DuplicateStep,
+    found: Vec<Duplicate>,
+}
+
+#[derive(Debug, PartialEq)]
+enum DuplicateStep {
+    Twins,
+    Locations(Group, Vec<Reader>),
+}
+
+impl Operation for DuplicatesOperation {
+    type Output = Vec<Duplicate>;
     type Error = MigrationError;
 
-    fn first(&mut self) -> Turn<JobStep> {
-        Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
+    fn first(&mut self) -> Turn<Vec<Duplicate>> {
+        let groups = content_groups(std::mem::take(&mut self.versions))?;
+        let ids = versions_of(&groups);
+        self.groups = groups.into_iter().collect();
+        let twins =
+            SecondCopiesOperation::new(self.routing.as_deref(), (&self.bucket, &self.key), &ids)
+                .map_err(MigrationError::failed)?;
+        Ok(Next::Call(IoCall::child(twins)))
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<JobStep> {
-        match std::mem::replace(&mut self.stage, JobStage::Page) {
-            JobStage::Routing => {
-                self.snapshot = routing_result(result)?.map(Arc::new);
-                self.next_key()
+    fn next(&mut self, result: IoResult) -> Turn<Vec<Duplicate>> {
+        match std::mem::replace(&mut self.step, DuplicateStep::Twins) {
+            DuplicateStep::Twins => {
+                self.twins = (result.child::<Vec<SecondCopy>, ImportRowsError>()?)
+                    .map_err(MigrationError::failed)?;
+                self.next_group()
             }
-            JobStage::Page => {
-                self.walk.fill(result)?;
-                self.next_key()
-            }
-            JobStage::Key(key, allowed) => {
-                let found = result.child::<Vec<Duplicate>, MigrationError>()??;
-                self.found = found.into();
-                self.next_duplicate(key, allowed)
-            }
-            JobStage::Unify(key, allowed, next) => {
-                let outcome = result.child::<Unified, MigrationError>()??;
-                self.unified((key, allowed, *next), outcome)
+            DuplicateStep::Locations(group, readers) => {
+                self.add_group(&group, readers, result.values()?)?;
+                self.next_group()
             }
         }
     }
+}
+
+impl DuplicatesOperation {
+    fn new(
+        routing: Option<Arc<RoutingSnapshot>>,
+        (bucket, key): (&str, &str),
+        versions: Vec<Reader>,
+    ) -> Self {
+        Self {
+            routing,
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            versions,
+            groups: VecDeque::new(),
+            twins: Vec::new(),
+            step: DuplicateStep::Twins,
+            found: Vec::new(),
+        }
+    }
+
+    fn twins_of(&self, (hash, backend): &([u8; 32], Vec<u8>)) -> Vec<SecondCopy> {
+        (self.twins.iter())
+            .filter(|(file, ..)| {
+                file.get_blake3() == Some(&hash[..]) && file.backend.key_bytes() == *backend
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn next_group(&mut self) -> Turn<Vec<Duplicate>> {
+        while let Some(group) = self.groups.pop_front() {
+            // Only content that two files hold needs its location rows read.
+            let twins = self.twins_of(&group.0);
+            let mut files: HashSet<_> = group.1.iter().map(|(.., at)| *at).collect();
+            files.extend(twins.iter().map(|(file, ..)| file.ulid));
+            if files.len() < 2 {
+                continue;
+            }
+            let mut reads = Vec::new();
+            let mut readers = Vec::new();
+            for (id, value, _) in &group.1 {
+                let version = BlobVersion::from_bytes(value)?;
+                let Some(location_key) = version.location_key() else {
+                    continue;
+                };
+                reads.push((BLOB_LOCATIONS_KEYSPACE, location_key.to_bytes().into()));
+                readers.push((*id, value.clone()));
+            }
+            if reads.is_empty() {
+                self.add_group(&group, Vec::new(), Vec::new())?;
+                continue;
+            }
+            self.step = DuplicateStep::Locations(group, readers);
+            return Ok(Next::Call(IoCall::Read(reads)));
+        }
+        Ok(Next::Done(std::mem::take(&mut self.found)))
+    }
+
+    fn add_group(
+        &mut self,
+        group: &Group,
+        readers: Vec<Reader>,
+        values: Vec<Option<Value>>,
+    ) -> Result<(), MigrationError> {
+        let mut files: Vec<File> = Vec::new();
+        for ((id, value), row) in readers.into_iter().zip(values) {
+            let Some(row) = row else {
+                continue;
+            };
+            let location = BackendLocation::from_bytes(&row)?;
+            if !location.is_external() || location.staging || location.partial {
+                continue;
+            }
+            let known = files
+                .iter_mut()
+                .find(|(file, _)| file.ulid == location.ulid);
+            match known {
+                Some((_, readers)) => readers.push((id, value)),
+                None => files.push((location, vec![(id, value)])),
+            }
+        }
+        let twins = self.twins_of(&group.0);
+        for (file, ..) in &twins {
+            if !files.iter().any(|(known, _)| known.ulid == file.ulid) {
+                files.push((file.clone(), Vec::new()));
+            }
+        }
+        if files.len() < 2 {
+            return Ok(());
+        }
+        let routing = self.routing.as_deref();
+        let keep = kept_file(routing, (&self.bucket, &self.key), &files);
+        let (keep, _) = files.remove(keep);
+        let versions = files
+            .iter()
+            .flat_map(|(_, readers)| readers.clone())
+            .collect();
+        let copies: Vec<BackendLocation> = files.into_iter().map(|(file, _)| file).collect();
+        let listed = |file: &BackendLocation| {
+            file.ulid == keep.ulid || copies.iter().any(|copy| copy.ulid == file.ulid)
+        };
+        let twins = (twins.into_iter())
+            .filter(|(file, ..)| listed(file))
+            .map(|(file, index, version)| (file.ulid, index, version))
+            .collect();
+        self.found.push(Duplicate {
+            key: self.key.clone(),
+            keep,
+            copies,
+            versions,
+            twins,
+        });
+        Ok(())
+    }
+}
+
+/// The versions of the keys of a bucket in storage order, one key at a time.
+#[derive(Debug, PartialEq)]
+struct KeyWalk {
+    bucket: String,
+    start: Option<Key>,
+    rows: VecDeque<(Key, Value)>,
+    end: bool,
+    scanned: usize,
+    /// Versions one key yields at most; a key with more is skipped and marks `cut`.
+    limit: usize,
+    cut: bool,
+    key: Option<String>,
+    versions: Vec<Reader>,
+}
+
+/// What a [`KeyWalk`] needs or found next.
+#[derive(Debug, PartialEq)]
+enum WalkStep {
+    Read(IoCall),
+    Key(String, Vec<Reader>),
+    End,
+}
+
+impl KeyWalk {
+    /// Starts after every version of `after`.
+    fn new(bucket: &str, after: Option<&str>) -> Self {
+        let start = after.and_then(|key| VersionKey::object_prefix(bucket, key).ok());
+        // Every version of the key sorts before its prefix followed by these bytes.
+        let start = start.map(|mut prefix| {
+            prefix.extend([u8::MAX; 32]);
+            prefix.into()
+        });
+        Self {
+            bucket: bucket.to_string(),
+            start,
+            rows: VecDeque::new(),
+            end: false,
+            scanned: 0,
+            limit: usize::MAX,
+            cut: false,
+            key: None,
+            versions: Vec::new(),
+        }
+    }
+
+    /// Reads at most `limit` versions of one key before skipping the rest of it.
+    fn capped(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Starts at the first version of `key`.
+    fn from_key(bucket: &str, key: &str) -> Self {
+        let mut walk = Self::new(bucket, None);
+        walk.start = VersionKey::object_prefix(bucket, key).ok().map(Into::into);
+        walk
+    }
+
+    /// Takes the page a [`WalkStep::Read`] asked for.
+    fn fill(&mut self, result: IoResult) -> Result<(), MigrationError> {
+        let (rows, next) = result.page()?;
+        self.end = next.is_none();
+        self.start = rows.last().map(|(key, _)| key.clone());
+        self.rows.extend(rows);
+        Ok(())
+    }
+
+    fn emit(&mut self) -> WalkStep {
+        match self.key.take() {
+            Some(key) => WalkStep::Key(key, std::mem::take(&mut self.versions)),
+            None => WalkStep::End,
+        }
+    }
+
+    /// The next key and its versions, the page it needs first, or the end of the bucket.
+    fn advance(&mut self) -> Result<WalkStep, MigrationError> {
+        if self.key.is_none() {
+            self.cut = false;
+        }
+        loop {
+            let Some((raw, value)) = self.rows.front().cloned() else {
+                if self.end {
+                    return Ok(self.emit());
+                }
+                return Ok(WalkStep::Read(IoCall::Page {
+                    space: BLOB_VERSIONS_KEYSPACE,
+                    prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
+                    after: self.start.take(),
+                    limit: VERSION_PAGE,
+                }));
+            };
+            let version = VersionKey::from_bytes(&raw)?;
+            match self.key.as_deref() {
+                Some(current) if current != version.key => return Ok(self.emit()),
+                Some(current) if self.versions.len() == self.limit => {
+                    // Every version of the key sorts before its prefix followed by these bytes.
+                    let mut after = VersionKey::object_prefix(&self.bucket, current)?;
+                    after.extend([u8::MAX; 32]);
+                    (self.start, self.end, self.cut) = (Some(after.into()), false, true);
+                    self.rows.clear();
+                    return Ok(self.emit());
+                }
+                Some(_) => {}
+                None => self.key = Some(version.key.clone()),
+            }
+            self.versions.push((version.version_id, value.to_vec()));
+            self.scanned += 1;
+            self.rows.pop_front();
+        }
+    }
+}
+
+/// The versions on tenant storage with a linked or shared raw file, by content and backend.
+fn content_groups(versions: Vec<Reader>) -> Result<Groups, MigrationError> {
+    let mut groups: Groups = BTreeMap::new();
+    for (id, value) in versions {
+        let version = BlobVersion::from_bytes(&value)?;
+        let BlobVersionState::Materialized {
+            blob_hash,
+            backend: backend @ BackendRef::Group(_),
+            encoding,
+            ..
+        } = &version.state
+        else {
+            continue;
+        };
+        // An import's shared raw copy is one file for all its readers.
+        let file = match encoding {
+            EncodingClass::Plain { location } => *location,
+            EncodingClass::Raw => Ulid::nil(),
+            _ => continue,
+        };
+        let group = (*blob_hash, backend.key_bytes());
+        groups.entry(group).or_default().push((id, value, file));
+    }
+    Ok(groups)
+}
+
+/// The file a key keeps. A plain name is kept, one a version read before a second copy first; a
+/// file whose name carries the id of a version reading it goes. Without a plain name the newest
+/// stays.
+fn kept_file(
+    routing: Option<&RoutingSnapshot>,
+    (bucket, key): (&str, &str),
+    files: &[File],
+) -> usize {
+    let rules = routing.map_or(&[][..], |routing| routing.imports.as_slice());
+    let plain = |(file, readers): &File| {
+        !readers
+            .iter()
+            .any(|(id, _)| id_named(rules, &file.backend_path, *id))
+    };
+    let newest = |(_, readers): &File| readers.iter().map(|(id, _)| *id).max();
+    // Among files all named by ids, the one the current pattern names stays.
+    let current = |(file, readers): &File| {
+        readers.iter().any(|(id, _)| {
+            let target = routing.and_then(|routing| routing.plain_target(bucket, key, *id));
+            target.is_some_and(|target| target.path == file.backend_path)
+        })
+    };
+    let read = files
+        .iter()
+        .position(|file| plain(file) && !file.1.is_empty());
+    let named = files.iter().position(current);
+    match read.or_else(|| files.iter().position(plain)).or(named) {
+        Some(at) => at,
+        None => (0..files.len())
+            .max_by_key(|at| newest(&files[*at]))
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether a rule's write pattern gives `path` the version id `id`, or its file name has it
+/// in the id slot of Aruna's names.
+pub(super) fn id_named(rules: &[BackendImport], path: &str, id: Ulid) -> bool {
+    names_version(path, id)
+        || rules.iter().any(|rule| {
+        matches!(rule.decode_any(path, &[]), PathIdentity::Decoded { id: named, .. } if named == id)
+    })
+}
+
+/// The ids of the versions grouped by content.
+fn versions_of(groups: &Groups) -> Vec<Ulid> {
+    groups.values().flatten().map(|(id, ..)| *id).collect()
 }
 
 #[cfg(test)]

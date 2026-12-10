@@ -89,108 +89,11 @@ type Turn<T> = Result<Next<T>, MigrationError>;
 /// This node and its realm, where it serves one.
 type Serving = Option<(NodeId, RealmId)>;
 
-fn bucket_key(bucket: &str) -> Key {
-    bucket.as_bytes().to_vec().into()
-}
+type RunTurn = Turn<MigrationRun>;
 
-fn soonest(next: &mut Option<Duration>, after: Duration) {
-    *next = Some(next.map_or(after, |next| next.min(after)));
-}
+type PageTurn = Turn<Option<Duration>>;
 
-/// The rename request `value` holds, if the move `record` was started for it.
-pub(super) fn decode_request(
-    value: Option<Value>,
-    record: (bool, u64),
-) -> Result<Option<RenameRequest>, MigrationError> {
-    let request = value
-        .map(|value| RenameRequest::from_bytes(&value))
-        .transpose()
-        .map_err(MigrationError::failed)?;
-    let (moving, started_at_ms) = record;
-    Ok(request.filter(|request| moving && request.started_at_ms == started_at_ms))
-}
-
-/// A denial ends the rename; policy state that cannot be read is an error to retry.
-pub(super) fn granted<T>(loaded: Result<T, AuthorizeError>) -> Result<Option<T>, String> {
-    match loaded {
-        Ok(access) => Ok(Some(access)),
-        Err(AuthorizeError::PermissionDenied)
-        | Err(AuthorizeError::Policy(PolicyEnforcementError::Denied { .. })) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum AccessStep {
-    Grant,
-    Admin,
-    Bucket,
-}
-
-/// The caller's WRITE on the bucket's keys, loaded once for a page of a rename; `None` when
-/// the caller's token no longer holds or the caller may not use the bucket any more. State
-/// that cannot be read is an error, so the page is retried rather than passed over.
-#[derive(Debug, PartialEq)]
-pub(super) struct RenameAccessOperation {
-    request: RenameRequest,
-    group_id: ulid::Ulid,
-    bucket: String,
-    step: AccessStep,
-}
-
-impl RenameAccessOperation {
-    pub(super) fn new(request: &RenameRequest, group_id: ulid::Ulid, bucket: &str) -> Self {
-        Self {
-            request: request.clone(),
-            group_id,
-            bucket: bucket.to_string(),
-            step: AccessStep::Grant,
-        }
-    }
-}
-
-impl Operation for RenameAccessOperation {
-    type Output = Option<BucketAccess>;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<Option<BucketAccess>> {
-        let request = &self.request;
-        let valid = GrantValidOperation::new(&request.grant, &request.auth.user_id);
-        Ok(Next::Call(IoCall::child(valid)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Option<BucketAccess>> {
-        let request = &self.request;
-        match self.step {
-            AccessStep::Grant => {
-                let valid =
-                    (result.child::<bool, ArunaBearerError>()?).map_err(MigrationError::failed)?;
-                if !valid {
-                    return Ok(Next::Done(None));
-                }
-                let admin = StillAdminOperation::new(&request.auth, self.group_id);
-                self.step = AccessStep::Admin;
-                Ok(Next::Call(IoCall::child(admin)))
-            }
-            AccessStep::Admin => {
-                if !result.child::<bool, MigrationError>()?? {
-                    return Ok(Next::Done(None));
-                }
-                let scope = (request.auth.realm_id, self.group_id, request.node_id);
-                let load = BucketAccessOperation::new(&request.auth, scope, &self.bucket);
-                self.step = AccessStep::Bucket;
-                Ok(Next::Call(IoCall::child(load)))
-            }
-            AccessStep::Bucket => {
-                let loaded = result.child::<BucketAccess, AuthorizeError>()?;
-                let access = granted(loaded).map_err(MigrationError::Failed)?;
-                let write = Permission::WRITE;
-                let access = access.filter(|access| access.allows(None, &write));
-                Ok(Next::Done(access))
-            }
-        }
-    }
-}
+type SettleTurn = Turn<bool>;
 
 /// What one task run left behind.
 #[derive(Debug, PartialEq)]
@@ -199,20 +102,6 @@ pub struct MigrationRun {
     pub next: Option<Duration>,
     /// Queue key the next run resumes after; `None` starts at the head.
     pub cursor: Option<Key>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum RunStep {
-    Queue,
-    Progress(Key),
-    Encryption(String, CompressionMigration),
-    Handover(String, CompressionMigration),
-    Retired,
-    Page,
-    Transitions,
-    Checks,
-    Counts,
-    Linked,
 }
 
 /// Advances the unfinished migrations of one page of queued buckets by one page each.
@@ -229,7 +118,97 @@ pub struct ProcessMigrationsOperation {
     next: Option<Duration>,
 }
 
-type RunTurn = Turn<MigrationRun>;
+#[derive(Clone, Debug, PartialEq)]
+enum RunStep {
+    Queue,
+    Progress(Key),
+    Encryption(String, CompressionMigration),
+    Handover(String, CompressionMigration),
+    Retired,
+    Page,
+    Transitions,
+    Checks,
+    Counts,
+    Linked,
+}
+
+impl Operation for ProcessMigrationsOperation {
+    type Output = MigrationRun;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> RunTurn {
+        Ok(Next::Call(IoCall::Page {
+            space: COMPRESSION_QUEUE_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: self.after.take(),
+            limit: BUCKET_PAGE,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> RunTurn {
+        match std::mem::replace(&mut self.step, RunStep::Page) {
+            RunStep::Queue => {
+                let (rows, cursor) = result.page()?;
+                self.cursor = cursor;
+                self.rows = rows.into_iter().map(|(key, _)| key).collect();
+                self.next_bucket()
+            }
+            RunStep::Progress(key) => self.progress_read(key, result.value()?),
+            RunStep::Encryption(bucket, record) => {
+                if !is_encrypted(result.value()?)? {
+                    let budget = MIGRATION_TIME;
+                    let page =
+                        MigratePageOperation::new(self.routing.clone(), &bucket, record, budget);
+                    return self.call(RunStep::Page, IoCall::child(page));
+                }
+                if !record.moving {
+                    return self.retire(bucket, record);
+                }
+                let started = record.started_at_ms;
+                let hand_over = HandOverOperation::new(self.routing.clone(), &bucket, started);
+                self.call(RunStep::Handover(bucket, record), IoCall::child(hand_over))
+            }
+            RunStep::Handover(bucket, record) => {
+                if result.child::<bool, MigrationError>()?? {
+                    return self.retire(bucket, record);
+                }
+                soonest(&mut self.next, MIGRATION_CONTINUE);
+                self.next_bucket()
+            }
+            RunStep::Retired => {
+                result.child::<(), MigrationError>()??;
+                self.next_bucket()
+            }
+            RunStep::Page => {
+                self.take_wait(result)?;
+                self.next_bucket()
+            }
+            RunStep::Transitions => {
+                self.take_wait(result)?;
+                let checks = ProcessChecksOperation::new();
+                self.call(RunStep::Checks, IoCall::child(checks))
+            }
+            RunStep::Checks => {
+                self.take_wait(result)?;
+                let counts = ProcessCountsOperation::new();
+                self.call(RunStep::Counts, IoCall::child(counts))
+            }
+            RunStep::Counts => {
+                self.take_wait(result)?;
+                let linked = ProcessLinkedOperation::new(self.routing.clone());
+                self.call(RunStep::Linked, IoCall::child(linked))
+            }
+            RunStep::Linked => {
+                self.take_wait(result)?;
+                self.finish()
+            }
+        }
+    }
+}
 
 impl ProcessMigrationsOperation {
     pub fn new(routing: NodeRouting, serving: Serving, after: Option<Key>) -> Self {
@@ -314,225 +293,183 @@ impl ProcessMigrationsOperation {
     }
 }
 
-impl Operation for ProcessMigrationsOperation {
-    type Output = MigrationRun;
-    type Error = MigrationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> RunTurn {
-        Ok(Next::Call(IoCall::Page {
-            space: COMPRESSION_QUEUE_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: self.after.take(),
-            limit: BUCKET_PAGE,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> RunTurn {
-        match std::mem::replace(&mut self.step, RunStep::Page) {
-            RunStep::Queue => {
-                let (rows, cursor) = result.page()?;
-                self.cursor = cursor;
-                self.rows = rows.into_iter().map(|(key, _)| key).collect();
-                self.next_bucket()
-            }
-            RunStep::Progress(key) => self.progress_read(key, result.value()?),
-            RunStep::Encryption(bucket, record) => {
-                if !is_encrypted(result.value()?)? {
-                    let budget = MIGRATION_TIME;
-                    let page =
-                        MigratePageOperation::new(self.routing.clone(), &bucket, record, budget);
-                    return self.call(RunStep::Page, IoCall::child(page));
-                }
-                if !record.moving {
-                    return self.retire(bucket, record);
-                }
-                let started = record.started_at_ms;
-                let hand_over = HandOverOperation::new(self.routing.clone(), &bucket, started);
-                self.call(RunStep::Handover(bucket, record), IoCall::child(hand_over))
-            }
-            RunStep::Handover(bucket, record) => {
-                if result.child::<bool, MigrationError>()?? {
-                    return self.retire(bucket, record);
-                }
-                soonest(&mut self.next, MIGRATION_CONTINUE);
-                self.next_bucket()
-            }
-            RunStep::Retired => {
-                result.child::<(), MigrationError>()??;
-                self.next_bucket()
-            }
-            RunStep::Page => {
-                self.take_wait(result)?;
-                self.next_bucket()
-            }
-            RunStep::Transitions => {
-                self.take_wait(result)?;
-                let checks = ProcessChecksOperation::new();
-                self.call(RunStep::Checks, IoCall::child(checks))
-            }
-            RunStep::Checks => {
-                self.take_wait(result)?;
-                let counts = ProcessCountsOperation::new();
-                self.call(RunStep::Counts, IoCall::child(counts))
-            }
-            RunStep::Counts => {
-                self.take_wait(result)?;
-                let linked = ProcessLinkedOperation::new(self.routing.clone());
-                self.call(RunStep::Linked, IoCall::child(linked))
-            }
-            RunStep::Linked => {
-                self.take_wait(result)?;
-                self.finish()
-            }
-        }
-    }
-}
-
-fn decode_progress(value: Option<Value>) -> Result<Option<CompressionMigration>, MigrationError> {
-    value
-        .map(|value| CompressionMigration::from_bytes(value.as_ref()))
-        .transpose()
-        .map_err(MigrationError::failed)
-}
-
-/// How one version of a run ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RowEnd {
-    /// The rename was paused or aborted before the version started.
-    Halted,
-    Migrated,
-    Skipped,
-    /// A move found a copy it cannot read, which a storage check recorded.
-    Broken,
-    Failed,
-}
-
-/// What a version of a run moves with, when it moves.
+/// Runs a version once more as a rename, which adopts a copy that reached its new name, then
+/// retires its intents; a copy no version reads goes to the release first. Outputs `true` once
+/// settled, `false` while the version cannot run yet.
 #[derive(Debug, PartialEq)]
-struct RowMove {
-    routing: RoutingSnapshot,
-    earlier: Earlier,
-    started_ms: u64,
-}
-
-#[derive(Debug, PartialEq)]
-enum RowStep {
-    Rename,
-    Migrate,
-    Broken(String),
-}
-
-/// Checks that a rename still runs, migrates one version, and checks a copy a move could not
-/// read.
-#[derive(Debug, PartialEq)]
-struct MigrateRowOperation {
-    bucket: String,
+pub struct SettleMoveOperation {
+    routing: NodeRouting,
     version: VersionKey,
-    target: Compression,
-    moved: Option<RowMove>,
-    moving: bool,
-    /// The moving flag and start of a move whose rename must still run.
-    rename: Option<(bool, u64)>,
+    intents: VecDeque<(Vec<u8>, WriteIntent)>,
+    keys: Vec<Vec<u8>>,
+    read_path: Option<String>,
     now_ms: u64,
-    step: RowStep,
+    step: SettleStep,
 }
 
-impl MigrateRowOperation {
-    fn migrate(&mut self) -> Turn<RowEnd> {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        let mut operation = MigrateVersionOperation::new(self.version.clone(), self.target, now);
-        if let Some(moved) = self.moved.take() {
-            self.moving = true;
-            operation = (operation.with_routing(moved.routing))
-                .with_earlier(moved.earlier)
-                .with_mover(moved.started_ms);
-        }
-        self.step = RowStep::Migrate;
-        Ok(Next::Call(IoCall::child(operation)))
-    }
-
-    fn migrated(&mut self, moved: Result<MigrateOutcome, MigrateVersionError>) -> Turn<RowEnd> {
-        let error = match moved {
-            Ok(MigrateOutcome::Migrated) => return Ok(Next::Done(RowEnd::Migrated)),
-            Ok(MigrateOutcome::Skipped) => return Ok(Next::Done(RowEnd::Skipped)),
-            Err(error) => error,
-        };
-        // A taken name says nothing about the old copy, so the provider is not asked about it.
-        let taken = matches!(error, MigrateVersionError::Blob(BlobError::PathTaken));
-        if !self.moving || taken {
-            return self.failed(&error.to_string());
-        }
-        self.step = RowStep::Broken(error.to_string());
-        let check = CheckVersionOperation::new(self.version.clone(), self.now_ms);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn failed(&self, error: &str) -> Turn<RowEnd> {
-        tracing::warn!(bucket = %self.bucket, %error, "Failed to re-encode a version");
-        Ok(Next::Done(RowEnd::Failed))
-    }
+#[derive(Debug, PartialEq)]
+enum SettleStep {
+    Version,
+    Routing,
+    Earlier(Box<RoutingSnapshot>),
+    Migrate,
+    Check(String),
+    ReadVersion,
+    ReadLocation,
+    Abandon,
+    Dropped,
 }
 
-impl Operation for MigrateRowOperation {
-    type Output = RowEnd;
+impl Operation for SettleMoveOperation {
+    type Output = bool;
     type Error = MigrationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Turn<RowEnd> {
-        if self.rename.is_some() {
-            return Ok(Next::Call(read_row(
-                RENAME_MOVE_KEYSPACE,
-                bucket_key(&self.bucket),
-            )));
-        }
-        self.migrate()
+    fn first(&mut self) -> SettleTurn {
+        Ok(Next::Call(self.version_row()?))
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<RowEnd> {
-        match std::mem::replace(&mut self.step, RowStep::Migrate) {
-            RowStep::Rename => {
-                let record = self.rename.unwrap_or((false, 0));
-                let request = decode_request(result.value()?, record)?;
-                if request.is_none_or(|request| request.paused || request.aborted_at_ms.is_some()) {
-                    return Ok(Next::Done(RowEnd::Halted));
+    fn next(&mut self, result: IoResult) -> SettleTurn {
+        match std::mem::replace(&mut self.step, SettleStep::Migrate) {
+            SettleStep::Version => {
+                if result.value()?.is_none() {
+                    return self.retire();
                 }
-                self.migrate()
+                let call = routing_call(self.routing.clone(), &self.version.bucket);
+                self.call(SettleStep::Routing, call)
             }
-            RowStep::Migrate => self.migrated(result.child()?),
-            RowStep::Broken(error) => {
+            SettleStep::Routing => {
+                let Some(routing) = routing_result(result)? else {
+                    return self.retire();
+                };
+                let earlier = EarlierPatternsOperation::new(&routing);
+                self.call(
+                    SettleStep::Earlier(Box::new(routing)),
+                    IoCall::child(earlier),
+                )
+            }
+            SettleStep::Earlier(routing) => {
+                let earlier = result.child::<Earlier, MigrationError>()??;
+                let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
+                let version = self.version.clone();
+                let migrate = MigrateVersionOperation::new(version, Compression::Off, now)
+                    .with_routing(*routing)
+                    .with_earlier(earlier);
+                self.call(SettleStep::Migrate, IoCall::child(migrate))
+            }
+            SettleStep::Migrate => self.migrated(result.child()?),
+            SettleStep::Check(error) => {
+                // A copy the storage check records as broken never moves, so its intents are
+                // stale too.
                 let checked = result.child::<CheckOutcome, CheckVersionError>()?;
-                match checked {
-                    Ok(CheckOutcome::Broken(_)) => Ok(Next::Done(RowEnd::Broken)),
-                    _ => self.failed(&error),
+                if matches!(checked, Ok(CheckOutcome::Broken(_))) {
+                    let (bucket, version_id) = (&self.version.bucket, self.version.version_id);
+                    tracing::warn!(%bucket, %version_id, "A moved version has no stored copy");
+                    return self.retire();
                 }
+                tracing::warn!(%error, "A move did not settle yet");
+                Ok(Next::Done(false))
+            }
+            SettleStep::ReadVersion => self.version_read(result.value()?),
+            SettleStep::ReadLocation => {
+                self.read_path = result
+                    .value()?
+                    .map(|value| BackendLocation::from_bytes(&value))
+                    .transpose()?
+                    .map(|found| found.backend_path);
+                self.next_intent()
+            }
+            SettleStep::Abandon => match result.child::<bool, MigrationError>()?? {
+                true => self.next_intent(),
+                false => Ok(Next::Done(false)),
+            },
+            SettleStep::Dropped => {
+                result.done()?;
+                Ok(Next::Done(true))
             }
         }
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PageStep {
-    Handover,
-    HandedOver,
-    Routing,
-    Request,
-    Access,
-    Earlier,
-    Versions,
-    Ahead,
-    Window,
-    StopRequest,
-    FinalHandOver,
-    /// The child that decides the answer of this operation.
-    Tail,
-    Store(Option<Duration>),
+impl SettleMoveOperation {
+    pub fn new(
+        routing: NodeRouting,
+        version: &VersionKey,
+        intents: Vec<(Vec<u8>, WriteIntent)>,
+    ) -> Self {
+        Self {
+            routing,
+            version: version.clone(),
+            keys: intents.iter().map(|(key, _)| key.clone()).collect(),
+            intents: intents.into(),
+            read_path: None,
+            now_ms: 0,
+            step: SettleStep::Version,
+        }
+    }
+
+    fn call(&mut self, step: SettleStep, call: IoCall) -> SettleTurn {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn version_row(&self) -> Result<IoCall, MigrationError> {
+        Ok(read_row(BLOB_VERSIONS_KEYSPACE, self.version.to_bytes()?))
+    }
+
+    /// Retires the intents of a settled move, starting from the file the version reads now.
+    fn retire(&mut self) -> SettleTurn {
+        let read = self.version_row()?;
+        self.call(SettleStep::ReadVersion, read)
+    }
+
+    fn version_read(&mut self, value: Option<Value>) -> SettleTurn {
+        let Some(value) = value else {
+            return self.next_intent();
+        };
+        let Some(location) = BlobVersion::from_bytes(&value)?.location_key() else {
+            return self.next_intent();
+        };
+        let read = read_row(BLOB_LOCATIONS_KEYSPACE, location.to_bytes());
+        self.call(SettleStep::ReadLocation, read)
+    }
+
+    /// The next intent whose file no version reads goes to the release.
+    fn next_intent(&mut self) -> SettleTurn {
+        while let Some((key, intent)) = self.intents.pop_front() {
+            // The key is the rule, the path, a zero byte and the version id.
+            let end = key.len().saturating_sub(17);
+            let (Some(import), Some(path)) = (key.get(..16), key.get(16..end)) else {
+                continue;
+            };
+            let path = String::from_utf8_lossy(path).into_owned();
+            if self.read_path.as_deref() == Some(path.as_str()) {
+                continue;
+            }
+            let import = <[u8; 16]>::try_from(import).map_err(MigrationError::failed)?;
+            let abandon = AbandonOperation::new(key, intent, Ulid::from_bytes(import), path);
+            return self.call(SettleStep::Abandon, IoCall::child(abandon));
+        }
+        let deletes = (self.keys.iter())
+            .map(|key| (IMPORT_INTENT_KEYSPACE, key.clone().into()))
+            .collect();
+        self.call(SettleStep::Dropped, IoCall::Delete(deletes))
+    }
+
+    fn migrated(&mut self, moved: Result<MigrateOutcome, MigrateVersionError>) -> SettleTurn {
+        match moved {
+            // A run that ends on its own decided the version's file; any intent it leaves is
+            // stale.
+            Ok(_) => self.retire(),
+            Err(error) => {
+                let check = CheckVersionOperation::new(self.version.clone(), self.now_ms);
+                self.call(SettleStep::Check(error.to_string()), IoCall::child(check))
+            }
+        }
+    }
 }
 
 /// Migrates one page of a bucket's versions and stores the progress, unless a newer setting
@@ -566,7 +503,116 @@ pub(super) struct MigratePageOperation {
     pending_after: Option<MigrationAhead>,
 }
 
-type PageTurn = Turn<Option<Duration>>;
+#[derive(Debug, PartialEq)]
+enum PageStep {
+    Handover,
+    HandedOver,
+    Routing,
+    Request,
+    Access,
+    Earlier,
+    Versions,
+    Ahead,
+    Window,
+    StopRequest,
+    FinalHandOver,
+    /// The child that decides the answer of this operation.
+    Tail,
+    Store(Option<Duration>),
+}
+
+impl Operation for MigratePageOperation {
+    type Output = Option<Duration>;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> PageTurn {
+        // A hand-over under way finishes before anything else of the move.
+        if self.record.moving {
+            let read = read_row(MOVE_HANDOVER_KEYSPACE, bucket_key(&self.bucket));
+            return Ok(Next::Call(read));
+        }
+        self.after_handover()
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn {
+        match std::mem::replace(&mut self.step, PageStep::Tail) {
+            PageStep::Handover => {
+                let handover = decode_handover(result.value()?)?;
+                let started = self.record.started_at_ms;
+                if handover.is_some_and(|handover| handover.started_ms == started) {
+                    let call = self.hand_over();
+                    return self.call(PageStep::HandedOver, call);
+                }
+                self.after_handover()
+            }
+            PageStep::HandedOver => match result.child::<bool, MigrationError>()?? {
+                true => self.end_now(),
+                false => Ok(Next::Done(Some(MIGRATION_CONTINUE))),
+            },
+            PageStep::Routing => {
+                self.snapshot = routing_result(result)?;
+                if self.snapshot.is_none() {
+                    return self.end_now();
+                }
+                let read = read_row(RENAME_MOVE_KEYSPACE, bucket_key(&self.bucket));
+                self.call(PageStep::Request, read)
+            }
+            PageStep::Request => self.request_read(result.value()?),
+            PageStep::Access => {
+                let access = result.child::<Option<BucketAccess>, MigrationError>()??;
+                let Some(access) = access else {
+                    return self.read_versions();
+                };
+                self.access = Some(Arc::new(access));
+                let Some(routing) = self.snapshot.as_ref() else {
+                    return self.read_versions();
+                };
+                let earlier = EarlierPatternsOperation::new(routing);
+                self.call(PageStep::Earlier, IoCall::child(earlier))
+            }
+            PageStep::Earlier => {
+                self.earlier = result.child::<Earlier, MigrationError>()??;
+                self.read_versions()
+            }
+            PageStep::Versions => {
+                let (rows, next) = result.page()?;
+                self.versions_read(rows, next)
+            }
+            PageStep::Ahead => self.ahead_read(result.value()?),
+            PageStep::Window => match result {
+                IoResult::Group(event) => self.window_event(event),
+                other => Err(MigrationError::Failed(other.label().to_string())),
+            },
+            PageStep::StopRequest => {
+                let record = (self.record.moving, self.record.started_at_ms);
+                let request = decode_request(result.value()?, record)?;
+                if request.is_some_and(|request| request.aborted_at_ms.is_some()) {
+                    return self.end_aborted();
+                }
+                self.store_ahead(None)
+            }
+            PageStep::FinalHandOver => match result.child::<bool, MigrationError>()?? {
+                true => {
+                    self.record.finished_at_ms = Some(self.now_ms);
+                    self.store_ahead(None)
+                }
+                false => self.store_ahead(Some(MIGRATION_CONTINUE)),
+            },
+            PageStep::Tail => {
+                let after = result.child::<Option<Duration>, MigrationError>()??;
+                Ok(Next::Done(after))
+            }
+            PageStep::Store(after) => {
+                result.child::<(), MigrationError>()??;
+                Ok(Next::Done(after))
+            }
+        }
+    }
+}
 
 impl MigratePageOperation {
     pub(super) fn new(
@@ -922,95 +968,74 @@ impl MigratePageOperation {
     }
 }
 
-impl Operation for MigratePageOperation {
-    type Output = Option<Duration>;
+/// The caller's WRITE on the bucket's keys, loaded once for a page of a rename; `None` when
+/// the caller's token no longer holds or the caller may not use the bucket any more. State
+/// that cannot be read is an error, so the page is retried rather than passed over.
+#[derive(Debug, PartialEq)]
+pub(super) struct RenameAccessOperation {
+    request: RenameRequest,
+    group_id: ulid::Ulid,
+    bucket: String,
+    step: AccessStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum AccessStep {
+    Grant,
+    Admin,
+    Bucket,
+}
+
+impl Operation for RenameAccessOperation {
+    type Output = Option<BucketAccess>;
     type Error = MigrationError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn first(&mut self) -> Turn<Option<BucketAccess>> {
+        let request = &self.request;
+        let valid = GrantValidOperation::new(&request.grant, &request.auth.user_id);
+        Ok(Next::Call(IoCall::child(valid)))
     }
 
-    fn first(&mut self) -> PageTurn {
-        // A hand-over under way finishes before anything else of the move.
-        if self.record.moving {
-            let read = read_row(MOVE_HANDOVER_KEYSPACE, bucket_key(&self.bucket));
-            return Ok(Next::Call(read));
+    fn next(&mut self, result: IoResult) -> Turn<Option<BucketAccess>> {
+        let request = &self.request;
+        match self.step {
+            AccessStep::Grant => {
+                let valid =
+                    (result.child::<bool, ArunaBearerError>()?).map_err(MigrationError::failed)?;
+                if !valid {
+                    return Ok(Next::Done(None));
+                }
+                let admin = StillAdminOperation::new(&request.auth, self.group_id);
+                self.step = AccessStep::Admin;
+                Ok(Next::Call(IoCall::child(admin)))
+            }
+            AccessStep::Admin => {
+                if !result.child::<bool, MigrationError>()?? {
+                    return Ok(Next::Done(None));
+                }
+                let scope = (request.auth.realm_id, self.group_id, request.node_id);
+                let load = BucketAccessOperation::new(&request.auth, scope, &self.bucket);
+                self.step = AccessStep::Bucket;
+                Ok(Next::Call(IoCall::child(load)))
+            }
+            AccessStep::Bucket => {
+                let loaded = result.child::<BucketAccess, AuthorizeError>()?;
+                let access = granted(loaded).map_err(MigrationError::Failed)?;
+                let write = Permission::WRITE;
+                let access = access.filter(|access| access.allows(None, &write));
+                Ok(Next::Done(access))
+            }
         }
-        self.after_handover()
     }
+}
 
-    fn next(&mut self, result: IoResult) -> PageTurn {
-        match std::mem::replace(&mut self.step, PageStep::Tail) {
-            PageStep::Handover => {
-                let handover = decode_handover(result.value()?)?;
-                let started = self.record.started_at_ms;
-                if handover.is_some_and(|handover| handover.started_ms == started) {
-                    let call = self.hand_over();
-                    return self.call(PageStep::HandedOver, call);
-                }
-                self.after_handover()
-            }
-            PageStep::HandedOver => match result.child::<bool, MigrationError>()?? {
-                true => self.end_now(),
-                false => Ok(Next::Done(Some(MIGRATION_CONTINUE))),
-            },
-            PageStep::Routing => {
-                self.snapshot = routing_result(result)?;
-                if self.snapshot.is_none() {
-                    return self.end_now();
-                }
-                let read = read_row(RENAME_MOVE_KEYSPACE, bucket_key(&self.bucket));
-                self.call(PageStep::Request, read)
-            }
-            PageStep::Request => self.request_read(result.value()?),
-            PageStep::Access => {
-                let access = result.child::<Option<BucketAccess>, MigrationError>()??;
-                let Some(access) = access else {
-                    return self.read_versions();
-                };
-                self.access = Some(Arc::new(access));
-                let Some(routing) = self.snapshot.as_ref() else {
-                    return self.read_versions();
-                };
-                let earlier = EarlierPatternsOperation::new(routing);
-                self.call(PageStep::Earlier, IoCall::child(earlier))
-            }
-            PageStep::Earlier => {
-                self.earlier = result.child::<Earlier, MigrationError>()??;
-                self.read_versions()
-            }
-            PageStep::Versions => {
-                let (rows, next) = result.page()?;
-                self.versions_read(rows, next)
-            }
-            PageStep::Ahead => self.ahead_read(result.value()?),
-            PageStep::Window => match result {
-                IoResult::Group(event) => self.window_event(event),
-                other => Err(MigrationError::Failed(other.label().to_string())),
-            },
-            PageStep::StopRequest => {
-                let record = (self.record.moving, self.record.started_at_ms);
-                let request = decode_request(result.value()?, record)?;
-                if request.is_some_and(|request| request.aborted_at_ms.is_some()) {
-                    return self.end_aborted();
-                }
-                self.store_ahead(None)
-            }
-            PageStep::FinalHandOver => match result.child::<bool, MigrationError>()?? {
-                true => {
-                    self.record.finished_at_ms = Some(self.now_ms);
-                    self.store_ahead(None)
-                }
-                false => self.store_ahead(Some(MIGRATION_CONTINUE)),
-            },
-            PageStep::Tail => {
-                let after = result.child::<Option<Duration>, MigrationError>()??;
-                Ok(Next::Done(after))
-            }
-            PageStep::Store(after) => {
-                result.child::<(), MigrationError>()??;
-                Ok(Next::Done(after))
-            }
+impl RenameAccessOperation {
+    pub(super) fn new(request: &RenameRequest, group_id: ulid::Ulid, bucket: &str) -> Self {
+        Self {
+            request: request.clone(),
+            group_id,
+            bucket: bucket.to_string(),
+            step: AccessStep::Grant,
         }
     }
 }
@@ -1024,18 +1049,6 @@ pub(super) struct EndAbortedOperation {
     record: CompressionMigration,
     now_ms: u64,
     storing: bool,
-}
-
-impl EndAbortedOperation {
-    pub(super) fn new(routing: NodeRouting, bucket: &str, record: CompressionMigration) -> Self {
-        Self {
-            routing,
-            bucket: bucket.to_string(),
-            record,
-            now_ms: 0,
-            storing: false,
-        }
-    }
 }
 
 impl Operation for EndAbortedOperation {
@@ -1068,42 +1081,24 @@ impl Operation for EndAbortedOperation {
     }
 }
 
+impl EndAbortedOperation {
+    pub(super) fn new(routing: NodeRouting, bucket: &str, record: CompressionMigration) -> Self {
+        Self {
+            routing,
+            bucket: bucket.to_string(),
+            record,
+            now_ms: 0,
+            storing: false,
+        }
+    }
+}
+
 /// Where a move's hand-over of its intents stands: the move, the rule and the last intent.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Handover {
     pub(super) started_ms: u64,
     pub(super) import_id: Option<Ulid>,
     pub(super) after: Option<Vec<u8>>,
-}
-
-pub(super) fn decode_handover(value: Option<Value>) -> Result<Option<Handover>, MigrationError> {
-    value
-        .map(|value| postcard::from_bytes(&value))
-        .transpose()
-        .map_err(MigrationError::failed)
-}
-
-/// The row that stores `handover`, or the delete that ends it.
-pub(super) fn handover_call(
-    bucket: &str,
-    handover: Option<&Handover>,
-) -> Result<IoCall, MigrationError> {
-    let key = bucket_key(bucket);
-    let Some(handover) = handover else {
-        return Ok(IoCall::Delete(vec![(MOVE_HANDOVER_KEYSPACE, key)]));
-    };
-    let value = postcard::to_allocvec(handover).map_err(MigrationError::failed)?;
-    let row = (MOVE_HANDOVER_KEYSPACE, key, value.into());
-    Ok(IoCall::Write(vec![row]))
-}
-
-#[derive(Debug, PartialEq)]
-enum HandStep {
-    Routing,
-    Place,
-    Page,
-    Written,
-    Stored(bool),
 }
 
 /// Writes one `SettleMove` work per intent this move still owns, with the intent itself, a
@@ -1118,6 +1113,65 @@ pub(super) struct HandOverOperation {
     place: Option<Handover>,
     pages: usize,
     more: Option<Key>,
+}
+
+#[derive(Debug, PartialEq)]
+enum HandStep {
+    Routing,
+    Place,
+    Page,
+    Written,
+    Stored(bool),
+}
+
+impl Operation for HandOverOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match std::mem::replace(&mut self.step, HandStep::Page) {
+            HandStep::Routing => {
+                let Some(routing) = routing_result(result)? else {
+                    return self.store(None, true);
+                };
+                self.rules = (routing.imports.iter())
+                    .filter(|rule| rule.bucket == self.bucket)
+                    .map(|rule| rule.import_id)
+                    .collect();
+                self.rules.sort();
+                self.step = HandStep::Place;
+                let read = read_row(MOVE_HANDOVER_KEYSPACE, bucket_key(&self.bucket));
+                Ok(Next::Call(read))
+            }
+            HandStep::Place => {
+                let stored = decode_handover(result.value()?)?;
+                let started_ms = self.started_ms;
+                let stored = stored.filter(|handover| handover.started_ms == started_ms);
+                self.place = Some(stored.unwrap_or(Handover {
+                    started_ms,
+                    import_id: self.rules.first().copied(),
+                    after: None,
+                }));
+                self.next_page()
+            }
+            HandStep::Page => {
+                let (rows, next) = result.page()?;
+                self.page_read(rows, next)
+            }
+            HandStep::Written => {
+                result.done()?;
+                self.advance_place()
+            }
+            HandStep::Stored(finished) => {
+                result.done()?;
+                Ok(Next::Done(finished))
+            }
+        }
+    }
 }
 
 impl HandOverOperation {
@@ -1204,65 +1258,6 @@ impl HandOverOperation {
     }
 }
 
-impl Operation for HandOverOperation {
-    type Output = bool;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<bool> {
-        Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<bool> {
-        match std::mem::replace(&mut self.step, HandStep::Page) {
-            HandStep::Routing => {
-                let Some(routing) = routing_result(result)? else {
-                    return self.store(None, true);
-                };
-                self.rules = (routing.imports.iter())
-                    .filter(|rule| rule.bucket == self.bucket)
-                    .map(|rule| rule.import_id)
-                    .collect();
-                self.rules.sort();
-                self.step = HandStep::Place;
-                let read = read_row(MOVE_HANDOVER_KEYSPACE, bucket_key(&self.bucket));
-                Ok(Next::Call(read))
-            }
-            HandStep::Place => {
-                let stored = decode_handover(result.value()?)?;
-                let started_ms = self.started_ms;
-                let stored = stored.filter(|handover| handover.started_ms == started_ms);
-                self.place = Some(stored.unwrap_or(Handover {
-                    started_ms,
-                    import_id: self.rules.first().copied(),
-                    after: None,
-                }));
-                self.next_page()
-            }
-            HandStep::Page => {
-                let (rows, next) = result.page()?;
-                self.page_read(rows, next)
-            }
-            HandStep::Written => {
-                result.done()?;
-                self.advance_place()
-            }
-            HandStep::Stored(finished) => {
-                result.done()?;
-                Ok(Next::Done(finished))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum StoreStep {
-    Current,
-    Progress,
-    Ahead,
-    Request,
-    Left,
-}
-
 /// Stores the progress, with the rows a run finished ahead of its cursor where given, unless a
 /// newer setting replaced the record. A finished migration leaves the queue and its rename
 /// request with its last progress; the request of an aborted rename stays to show the abort.
@@ -1274,46 +1269,13 @@ pub(super) struct StoreMigrationOperation {
     step: StoreStep,
 }
 
-impl StoreMigrationOperation {
-    pub(super) fn new(
-        bucket: &str,
-        record: CompressionMigration,
-        ahead: Option<MigrationAhead>,
-    ) -> Self {
-        Self {
-            key: bucket_key(bucket),
-            record,
-            ahead,
-            step: StoreStep::Current,
-        }
-    }
-
-    /// The rows go in the transaction of the progress, so they count exactly when it does;
-    /// without any the row goes.
-    fn store_ahead(&mut self) -> Turn<()> {
-        let Some(ahead) = self.ahead.take() else {
-            return self.leave();
-        };
-        self.step = StoreStep::Ahead;
-        let space = MIGRATION_AHEAD_KEYSPACE;
-        let key = self.key.clone();
-        if ahead.rows.is_empty() {
-            return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
-        }
-        Ok(Next::Call(IoCall::Write(vec![(
-            space,
-            key,
-            ahead.to_bytes()?.into(),
-        )])))
-    }
-
-    fn leave(&mut self) -> Turn<()> {
-        if self.record.finished_at_ms.is_none() {
-            return Ok(Next::Done(()));
-        }
-        self.step = StoreStep::Request;
-        Ok(Next::Call(read_row(RENAME_MOVE_KEYSPACE, self.key.clone())))
-    }
+#[derive(Debug, PartialEq)]
+enum StoreStep {
+    Current,
+    Progress,
+    Ahead,
+    Request,
+    Left,
 }
 
 impl Operation for StoreMigrationOperation {
@@ -1380,198 +1342,164 @@ impl Operation for StoreMigrationOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum SettleStep {
-    Version,
-    Routing,
-    Earlier(Box<RoutingSnapshot>),
-    Migrate,
-    Check(String),
-    ReadVersion,
-    ReadLocation,
-    Abandon,
-    Dropped,
-}
-
-/// Runs a version once more as a rename, which adopts a copy that reached its new name, then
-/// retires its intents; a copy no version reads goes to the release first. Outputs `true` once
-/// settled, `false` while the version cannot run yet.
-#[derive(Debug, PartialEq)]
-pub struct SettleMoveOperation {
-    routing: NodeRouting,
-    version: VersionKey,
-    intents: VecDeque<(Vec<u8>, WriteIntent)>,
-    keys: Vec<Vec<u8>>,
-    read_path: Option<String>,
-    now_ms: u64,
-    step: SettleStep,
-}
-
-type SettleTurn = Turn<bool>;
-
-impl SettleMoveOperation {
-    pub fn new(
-        routing: NodeRouting,
-        version: &VersionKey,
-        intents: Vec<(Vec<u8>, WriteIntent)>,
+impl StoreMigrationOperation {
+    pub(super) fn new(
+        bucket: &str,
+        record: CompressionMigration,
+        ahead: Option<MigrationAhead>,
     ) -> Self {
         Self {
-            routing,
-            version: version.clone(),
-            keys: intents.iter().map(|(key, _)| key.clone()).collect(),
-            intents: intents.into(),
-            read_path: None,
-            now_ms: 0,
-            step: SettleStep::Version,
+            key: bucket_key(bucket),
+            record,
+            ahead,
+            step: StoreStep::Current,
         }
     }
 
-    fn call(&mut self, step: SettleStep, call: IoCall) -> SettleTurn {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn version_row(&self) -> Result<IoCall, MigrationError> {
-        Ok(read_row(BLOB_VERSIONS_KEYSPACE, self.version.to_bytes()?))
-    }
-
-    /// Retires the intents of a settled move, starting from the file the version reads now.
-    fn retire(&mut self) -> SettleTurn {
-        let read = self.version_row()?;
-        self.call(SettleStep::ReadVersion, read)
-    }
-
-    fn version_read(&mut self, value: Option<Value>) -> SettleTurn {
-        let Some(value) = value else {
-            return self.next_intent();
+    /// The rows go in the transaction of the progress, so they count exactly when it does;
+    /// without any the row goes.
+    fn store_ahead(&mut self) -> Turn<()> {
+        let Some(ahead) = self.ahead.take() else {
+            return self.leave();
         };
-        let Some(location) = BlobVersion::from_bytes(&value)?.location_key() else {
-            return self.next_intent();
-        };
-        let read = read_row(BLOB_LOCATIONS_KEYSPACE, location.to_bytes());
-        self.call(SettleStep::ReadLocation, read)
+        self.step = StoreStep::Ahead;
+        let space = MIGRATION_AHEAD_KEYSPACE;
+        let key = self.key.clone();
+        if ahead.rows.is_empty() {
+            return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
+        }
+        Ok(Next::Call(IoCall::Write(vec![(
+            space,
+            key,
+            ahead.to_bytes()?.into(),
+        )])))
     }
 
-    /// The next intent whose file no version reads goes to the release.
-    fn next_intent(&mut self) -> SettleTurn {
-        while let Some((key, intent)) = self.intents.pop_front() {
-            // The key is the rule, the path, a zero byte and the version id.
-            let end = key.len().saturating_sub(17);
-            let (Some(import), Some(path)) = (key.get(..16), key.get(16..end)) else {
-                continue;
-            };
-            let path = String::from_utf8_lossy(path).into_owned();
-            if self.read_path.as_deref() == Some(path.as_str()) {
-                continue;
-            }
-            let import = <[u8; 16]>::try_from(import).map_err(MigrationError::failed)?;
-            let abandon = AbandonOperation::new(key, intent, Ulid::from_bytes(import), path);
-            return self.call(SettleStep::Abandon, IoCall::child(abandon));
+    fn leave(&mut self) -> Turn<()> {
+        if self.record.finished_at_ms.is_none() {
+            return Ok(Next::Done(()));
         }
-        let deletes = (self.keys.iter())
-            .map(|key| (IMPORT_INTENT_KEYSPACE, key.clone().into()))
-            .collect();
-        self.call(SettleStep::Dropped, IoCall::Delete(deletes))
-    }
-
-    fn migrated(&mut self, moved: Result<MigrateOutcome, MigrateVersionError>) -> SettleTurn {
-        match moved {
-            // A run that ends on its own decided the version's file; any intent it leaves is
-            // stale.
-            Ok(_) => self.retire(),
-            Err(error) => {
-                let check = CheckVersionOperation::new(self.version.clone(), self.now_ms);
-                self.call(SettleStep::Check(error.to_string()), IoCall::child(check))
-            }
-        }
+        self.step = StoreStep::Request;
+        Ok(Next::Call(read_row(RENAME_MOVE_KEYSPACE, self.key.clone())))
     }
 }
 
-impl Operation for SettleMoveOperation {
-    type Output = bool;
+/// How one version of a run ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowEnd {
+    /// The rename was paused or aborted before the version started.
+    Halted,
+    Migrated,
+    Skipped,
+    /// A move found a copy it cannot read, which a storage check recorded.
+    Broken,
+    Failed,
+}
+
+/// What a version of a run moves with, when it moves.
+#[derive(Debug, PartialEq)]
+struct RowMove {
+    routing: RoutingSnapshot,
+    earlier: Earlier,
+    started_ms: u64,
+}
+
+/// Checks that a rename still runs, migrates one version, and checks a copy a move could not
+/// read.
+#[derive(Debug, PartialEq)]
+struct MigrateRowOperation {
+    bucket: String,
+    version: VersionKey,
+    target: Compression,
+    moved: Option<RowMove>,
+    moving: bool,
+    /// The moving flag and start of a move whose rename must still run.
+    rename: Option<(bool, u64)>,
+    now_ms: u64,
+    step: RowStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum RowStep {
+    Rename,
+    Migrate,
+    Broken(String),
+}
+
+impl Operation for MigrateRowOperation {
+    type Output = RowEnd;
     type Error = MigrationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> SettleTurn {
-        Ok(Next::Call(self.version_row()?))
+    fn first(&mut self) -> Turn<RowEnd> {
+        if self.rename.is_some() {
+            return Ok(Next::Call(read_row(
+                RENAME_MOVE_KEYSPACE,
+                bucket_key(&self.bucket),
+            )));
+        }
+        self.migrate()
     }
 
-    fn next(&mut self, result: IoResult) -> SettleTurn {
-        match std::mem::replace(&mut self.step, SettleStep::Migrate) {
-            SettleStep::Version => {
-                if result.value()?.is_none() {
-                    return self.retire();
+    fn next(&mut self, result: IoResult) -> Turn<RowEnd> {
+        match std::mem::replace(&mut self.step, RowStep::Migrate) {
+            RowStep::Rename => {
+                let record = self.rename.unwrap_or((false, 0));
+                let request = decode_request(result.value()?, record)?;
+                if request.is_none_or(|request| request.paused || request.aborted_at_ms.is_some()) {
+                    return Ok(Next::Done(RowEnd::Halted));
                 }
-                let call = routing_call(self.routing.clone(), &self.version.bucket);
-                self.call(SettleStep::Routing, call)
+                self.migrate()
             }
-            SettleStep::Routing => {
-                let Some(routing) = routing_result(result)? else {
-                    return self.retire();
-                };
-                let earlier = EarlierPatternsOperation::new(&routing);
-                self.call(
-                    SettleStep::Earlier(Box::new(routing)),
-                    IoCall::child(earlier),
-                )
-            }
-            SettleStep::Earlier(routing) => {
-                let earlier = result.child::<Earlier, MigrationError>()??;
-                let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-                let version = self.version.clone();
-                let migrate = MigrateVersionOperation::new(version, Compression::Off, now)
-                    .with_routing(*routing)
-                    .with_earlier(earlier);
-                self.call(SettleStep::Migrate, IoCall::child(migrate))
-            }
-            SettleStep::Migrate => self.migrated(result.child()?),
-            SettleStep::Check(error) => {
-                // A copy the storage check records as broken never moves, so its intents are
-                // stale too.
+            RowStep::Migrate => self.migrated(result.child()?),
+            RowStep::Broken(error) => {
                 let checked = result.child::<CheckOutcome, CheckVersionError>()?;
-                if matches!(checked, Ok(CheckOutcome::Broken(_))) {
-                    let (bucket, version_id) = (&self.version.bucket, self.version.version_id);
-                    tracing::warn!(%bucket, %version_id, "A moved version has no stored copy");
-                    return self.retire();
+                match checked {
+                    Ok(CheckOutcome::Broken(_)) => Ok(Next::Done(RowEnd::Broken)),
+                    _ => self.failed(&error),
                 }
-                tracing::warn!(%error, "A move did not settle yet");
-                Ok(Next::Done(false))
-            }
-            SettleStep::ReadVersion => self.version_read(result.value()?),
-            SettleStep::ReadLocation => {
-                self.read_path = result
-                    .value()?
-                    .map(|value| BackendLocation::from_bytes(&value))
-                    .transpose()?
-                    .map(|found| found.backend_path);
-                self.next_intent()
-            }
-            SettleStep::Abandon => match result.child::<bool, MigrationError>()?? {
-                true => self.next_intent(),
-                false => Ok(Next::Done(false)),
-            },
-            SettleStep::Dropped => {
-                result.done()?;
-                Ok(Next::Done(true))
             }
         }
     }
 }
 
-/// The cleanup key of the release of an abandoned copy: its intent, a tag and its version.
-pub(super) fn release_key(intent_row: &[u8], version: &str) -> Vec<u8> {
-    [intent_row, &[1], version.as_bytes()].concat()
-}
+impl MigrateRowOperation {
+    fn migrate(&mut self) -> Turn<RowEnd> {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
+        let mut operation = MigrateVersionOperation::new(self.version.clone(), self.target, now);
+        if let Some(moved) = self.moved.take() {
+            self.moving = true;
+            operation = (operation.with_routing(moved.routing))
+                .with_earlier(moved.earlier)
+                .with_mover(moved.started_ms);
+        }
+        self.step = RowStep::Migrate;
+        Ok(Next::Call(IoCall::child(operation)))
+    }
 
-#[derive(Debug, PartialEq)]
-enum AbandonStep {
-    Stat,
-    Dropped,
-    Copies(Box<BackendLocation>, String, Option<String>, PrefixPages),
-    Queued,
+    fn migrated(&mut self, moved: Result<MigrateOutcome, MigrateVersionError>) -> Turn<RowEnd> {
+        let error = match moved {
+            Ok(MigrateOutcome::Migrated) => return Ok(Next::Done(RowEnd::Migrated)),
+            Ok(MigrateOutcome::Skipped) => return Ok(Next::Done(RowEnd::Skipped)),
+            Err(error) => error,
+        };
+        // A taken name says nothing about the old copy, so the provider is not asked about it.
+        let taken = matches!(error, MigrateVersionError::Blob(BlobError::PathTaken));
+        if !self.moving || taken {
+            return self.failed(&error.to_string());
+        }
+        self.step = RowStep::Broken(error.to_string());
+        let check = CheckVersionOperation::new(self.version.clone(), self.now_ms);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn failed(&self, error: &str) -> Turn<RowEnd> {
+        tracing::warn!(bucket = %self.bucket, %error, "Failed to re-encode a version");
+        Ok(Next::Done(RowEnd::Failed))
+    }
 }
 
 /// Queues the release of the file at `path`, once per intent and version, if it has a backend
@@ -1584,6 +1512,56 @@ struct AbandonOperation {
     import_id: Ulid,
     path: String,
     step: AbandonStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum AbandonStep {
+    Stat,
+    Dropped,
+    Copies(Box<BackendLocation>, String, Option<String>, PrefixPages),
+    Queued,
+}
+
+impl Operation for AbandonOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        let stat = Effect::blob(BlobEffect::StatExternal {
+            resolved: ResolvedBackend::new(self.intent.backend.clone(), None),
+            path: self.path.clone(),
+            created_by: self.intent.created_by,
+        });
+        Ok(Next::Call(stat.into()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match std::mem::replace(&mut self.step, AbandonStep::Queued) {
+            AbandonStep::Stat => self.stat_read(result.event()?),
+            AbandonStep::Dropped => Ok(Next::Done(matches!(
+                (result.event()?).as_blob(),
+                Some(BlobEvent::DeleteFinished)
+            ))),
+            AbandonStep::Copies(location, version, etag, mut pages) => {
+                for (_, value) in pages.take(result)? {
+                    let source = BackendLocation::from_bytes(&value)?;
+                    if source.hashes.contains_key(HASH_MD5) {
+                        return self.queue_release(*location, version, etag, source);
+                    }
+                }
+                if pages.done() {
+                    return Ok(Next::Done(true));
+                }
+                let page = pages.call();
+                self.step = AbandonStep::Copies(location, version, etag, pages);
+                Ok(Next::Call(page))
+            }
+            AbandonStep::Queued => {
+                result.done()?;
+                Ok(Next::Done(true))
+            }
+        }
+    }
 }
 
 impl AbandonOperation {
@@ -1653,46 +1631,68 @@ impl AbandonOperation {
     }
 }
 
-impl Operation for AbandonOperation {
-    type Output = bool;
-    type Error = MigrationError;
+fn soonest(next: &mut Option<Duration>, after: Duration) {
+    *next = Some(next.map_or(after, |next| next.min(after)));
+}
 
-    fn first(&mut self) -> Turn<bool> {
-        let stat = Effect::blob(BlobEffect::StatExternal {
-            resolved: ResolvedBackend::new(self.intent.backend.clone(), None),
-            path: self.path.clone(),
-            created_by: self.intent.created_by,
-        });
-        Ok(Next::Call(stat.into()))
-    }
+fn decode_progress(value: Option<Value>) -> Result<Option<CompressionMigration>, MigrationError> {
+    value
+        .map(|value| CompressionMigration::from_bytes(value.as_ref()))
+        .transpose()
+        .map_err(MigrationError::failed)
+}
 
-    fn next(&mut self, result: IoResult) -> Turn<bool> {
-        match std::mem::replace(&mut self.step, AbandonStep::Queued) {
-            AbandonStep::Stat => self.stat_read(result.event()?),
-            AbandonStep::Dropped => Ok(Next::Done(matches!(
-                (result.event()?).as_blob(),
-                Some(BlobEvent::DeleteFinished)
-            ))),
-            AbandonStep::Copies(location, version, etag, mut pages) => {
-                for (_, value) in pages.take(result)? {
-                    let source = BackendLocation::from_bytes(&value)?;
-                    if source.hashes.contains_key(HASH_MD5) {
-                        return self.queue_release(*location, version, etag, source);
-                    }
-                }
-                if pages.done() {
-                    return Ok(Next::Done(true));
-                }
-                let page = pages.call();
-                self.step = AbandonStep::Copies(location, version, etag, pages);
-                Ok(Next::Call(page))
-            }
-            AbandonStep::Queued => {
-                result.done()?;
-                Ok(Next::Done(true))
-            }
-        }
+/// The rename request `value` holds, if the move `record` was started for it.
+pub(super) fn decode_request(
+    value: Option<Value>,
+    record: (bool, u64),
+) -> Result<Option<RenameRequest>, MigrationError> {
+    let request = value
+        .map(|value| RenameRequest::from_bytes(&value))
+        .transpose()
+        .map_err(MigrationError::failed)?;
+    let (moving, started_at_ms) = record;
+    Ok(request.filter(|request| moving && request.started_at_ms == started_at_ms))
+}
+
+/// A denial ends the rename; policy state that cannot be read is an error to retry.
+pub(super) fn granted<T>(loaded: Result<T, AuthorizeError>) -> Result<Option<T>, String> {
+    match loaded {
+        Ok(access) => Ok(Some(access)),
+        Err(AuthorizeError::PermissionDenied)
+        | Err(AuthorizeError::Policy(PolicyEnforcementError::Denied { .. })) => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
+}
+
+pub(super) fn decode_handover(value: Option<Value>) -> Result<Option<Handover>, MigrationError> {
+    value
+        .map(|value| postcard::from_bytes(&value))
+        .transpose()
+        .map_err(MigrationError::failed)
+}
+
+/// The row that stores `handover`, or the delete that ends it.
+pub(super) fn handover_call(
+    bucket: &str,
+    handover: Option<&Handover>,
+) -> Result<IoCall, MigrationError> {
+    let key = bucket_key(bucket);
+    let Some(handover) = handover else {
+        return Ok(IoCall::Delete(vec![(MOVE_HANDOVER_KEYSPACE, key)]));
+    };
+    let value = postcard::to_allocvec(handover).map_err(MigrationError::failed)?;
+    let row = (MOVE_HANDOVER_KEYSPACE, key, value.into());
+    Ok(IoCall::Write(vec![row]))
+}
+
+/// The cleanup key of the release of an abandoned copy: its intent, a tag and its version.
+pub(super) fn release_key(intent_row: &[u8], version: &str) -> Vec<u8> {
+    [intent_row, &[1], version.as_bytes()].concat()
+}
+
+fn bucket_key(bucket: &str) -> Key {
+    bucket.as_bytes().to_vec().into()
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@ use crate::jobs::run_rows::{
 use crate::jobs::store::mutation_error::JobMutationError;
 use aruna_core::jobs::JobRunOutcome;
 
+type Turn = Result<Next<JobRunOutcome>, ExportJobError>;
+
 /// A runner failure of the export job; its checkpoint stays for the next attempt.
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[error("{0}")]
@@ -40,6 +42,63 @@ impl From<IoError> for ExportJobError {
     fn from(error: IoError) -> Self {
         Self(error.to_string())
     }
+}
+
+/// Runs an export and, for a push of a link, records how it ended.
+#[derive(Debug, PartialEq)]
+pub struct ExportJobOperation {
+    run: ExportScope,
+    outcome: Option<JobRunOutcome>,
+}
+
+impl Operation for ExportJobOperation {
+    type Output = JobRunOutcome;
+    type Error = ExportJobError;
+
+    fn first(&mut self) -> Turn {
+        let run = ExportRunOperation::new(self.run.clone());
+        Ok(Next::Call(IoCall::child(run)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        if let Some(outcome) = self.outcome.take() {
+            let settled = result.child::<Option<String>, LinkError>()?;
+            return ended(settled_outcome(outcome, settled));
+        }
+        let outcome = result.child::<JobRunOutcome, ExportJobError>()??;
+        let spec = &self.run.spec;
+        let link = (spec.destination.as_ref()).and_then(|target| target.link.as_ref());
+        let Some(link) = link else {
+            return ended(outcome);
+        };
+        let settle = SettlePushOperation::new(
+            self.run.scope.clone(),
+            self.run.job_id,
+            spec.document_id,
+            link.clone(),
+            ExportEnd::of(&outcome),
+        );
+        self.outcome = Some(outcome);
+        Ok(Next::Call(IoCall::child(settle)))
+    }
+}
+
+impl ExportJobOperation {
+    pub fn new(run: ExportScope) -> Self {
+        Self { run, outcome: None }
+    }
+}
+
+/// Runs the export's phases, saving the checkpoint after each. A candidate that fails while the
+/// archive is written is set aside and the sources are probed again.
+#[derive(Debug, PartialEq)]
+struct ExportRunOperation {
+    run: ExportScope,
+    checkpoint: ExportCheckpoint,
+    probed: Option<Vec<ProbedEntry>>,
+    failures: CandidateFailures,
+    aliases: AliasState,
+    step: Step,
 }
 
 /// What ends the job once its artifact is discarded.
@@ -69,22 +128,103 @@ enum Step {
     Validation(ExportFailure),
 }
 
-type Turn = Result<Next<JobRunOutcome>, ExportJobError>;
+impl Operation for ExportRunOperation {
+    type Output = JobRunOutcome;
+    type Error = ExportJobError;
 
-fn ended(outcome: JobRunOutcome) -> Turn {
-    Ok(Next::Done(outcome))
-}
+    fn first(&mut self) -> Turn {
+        let read = ReadStateOperation::<ExportCheckpoint>::new(self.run.job_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
 
-/// Runs the export's phases, saving the checkpoint after each. A candidate that fails while the
-/// archive is written is set aside and the sources are probed again.
-#[derive(Debug, PartialEq)]
-struct ExportRunOperation {
-    run: ExportScope,
-    checkpoint: ExportCheckpoint,
-    probed: Option<Vec<ProbedEntry>>,
-    failures: CandidateFailures,
-    aliases: AliasState,
-    step: Step,
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Saved) {
+            Step::Checkpoint => {
+                match result.child::<Option<ExportCheckpoint>, StateReadError>()? {
+                    Ok(stored) => self.resumed(stored),
+                    Err(error) => ended(retryable(error.0)),
+                }
+            }
+            Step::Resumed => {
+                reported(result)?;
+                self.turn()
+            }
+            Step::Stops => {
+                let stops = stops_of(result)?;
+                self.stopped(stops)
+            }
+            Step::Policies(pending) => {
+                let realm_id = self.run.spec.auth_context.realm_id;
+                match self.aliases.keep_policies(realm_id, &pending, result) {
+                    Ok(()) => self.dispatch(),
+                    Err(error) => self.fail(error),
+                }
+            }
+            Step::Snapshot => match result.child::<ExportCheckpoint, ExportFailure>()? {
+                Ok(checkpoint) => {
+                    self.checkpoint = checkpoint;
+                    self.report(None, Step::SnapshotReported)
+                }
+                Err(error) => self.fail(error),
+            },
+            Step::SnapshotReported => {
+                reported(result)?;
+                self.save()
+            }
+            Step::Resolve => match result.child::<Resolved, ExportFailure>()? {
+                Ok(resolved) => {
+                    self.checkpoint.entities = resolved.entities;
+                    self.aliases = resolved.aliases;
+                    self.checkpoint.phase = ExportPhase::Plan;
+                    self.save()
+                }
+                Err(error) => self.fail(error),
+            },
+            Step::Probe => match result.child::<Probed, ExportFailure>()? {
+                Ok(probed) => self.probed(probed),
+                Err(error) => self.fail(error),
+            },
+            Step::Assemble => {
+                let assembled = result.child::<ArtifactRef, ExportFailure>()?;
+                self.assembled(assembled)
+            }
+            Step::Repository => match result.child::<ExportCheckpoint, ExportFailure>()? {
+                Ok(checkpoint) => {
+                    self.checkpoint = checkpoint;
+                    self.publish()
+                }
+                Err(error) => ended(failure_outcome(error)),
+            },
+            Step::Rows(artifact) => match result.child::<(), ExportFailure>()? {
+                Ok(()) => self.published(artifact),
+                Err(ExportFailure::Cancelled) => {
+                    self.discard(true, After::Outcome(JobRunOutcome::Cancelled))
+                }
+                Err(error) => ended(failure_outcome(error)),
+            },
+            Step::Saved => match result.child::<(), JobMutationError>()? {
+                Ok(()) => self.turn(),
+                Err(error) => {
+                    let outcome = retryable(error.to_string());
+                    self.discard(false, After::Outcome(outcome))
+                }
+            },
+            Step::Discarded { persist, after } => self.discarded(persist, after),
+            Step::DiscardSaved(after) => self.conclude(after),
+            Step::Waits(error) => {
+                let waits = result.child::<Vec<KeyWait>, IoError>()?.unwrap_or_default();
+                match waits.is_empty() {
+                    true => ended(failure_outcome(error)),
+                    false => ended(JobRunOutcome::AwaitingKey(waits)),
+                }
+            }
+            Step::Validation(error) => match result.child::<(), ExportFailure>()? {
+                Ok(()) => ended(failure_outcome(error)),
+                Err(ExportFailure::Retryable(message)) => ended(retryable(message)),
+                Err(other) => ended(failure_outcome(other)),
+            },
+        }
+    }
 }
 
 impl ExportRunOperation {
@@ -346,148 +486,8 @@ impl ExportRunOperation {
     }
 }
 
-impl Operation for ExportRunOperation {
-    type Output = JobRunOutcome;
-    type Error = ExportJobError;
-
-    fn first(&mut self) -> Turn {
-        let read = ReadStateOperation::<ExportCheckpoint>::new(self.run.job_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Saved) {
-            Step::Checkpoint => {
-                match result.child::<Option<ExportCheckpoint>, StateReadError>()? {
-                    Ok(stored) => self.resumed(stored),
-                    Err(error) => ended(retryable(error.0)),
-                }
-            }
-            Step::Resumed => {
-                reported(result)?;
-                self.turn()
-            }
-            Step::Stops => {
-                let stops = stops_of(result)?;
-                self.stopped(stops)
-            }
-            Step::Policies(pending) => {
-                let realm_id = self.run.spec.auth_context.realm_id;
-                match self.aliases.keep_policies(realm_id, &pending, result) {
-                    Ok(()) => self.dispatch(),
-                    Err(error) => self.fail(error),
-                }
-            }
-            Step::Snapshot => match result.child::<ExportCheckpoint, ExportFailure>()? {
-                Ok(checkpoint) => {
-                    self.checkpoint = checkpoint;
-                    self.report(None, Step::SnapshotReported)
-                }
-                Err(error) => self.fail(error),
-            },
-            Step::SnapshotReported => {
-                reported(result)?;
-                self.save()
-            }
-            Step::Resolve => match result.child::<Resolved, ExportFailure>()? {
-                Ok(resolved) => {
-                    self.checkpoint.entities = resolved.entities;
-                    self.aliases = resolved.aliases;
-                    self.checkpoint.phase = ExportPhase::Plan;
-                    self.save()
-                }
-                Err(error) => self.fail(error),
-            },
-            Step::Probe => match result.child::<Probed, ExportFailure>()? {
-                Ok(probed) => self.probed(probed),
-                Err(error) => self.fail(error),
-            },
-            Step::Assemble => {
-                let assembled = result.child::<ArtifactRef, ExportFailure>()?;
-                self.assembled(assembled)
-            }
-            Step::Repository => match result.child::<ExportCheckpoint, ExportFailure>()? {
-                Ok(checkpoint) => {
-                    self.checkpoint = checkpoint;
-                    self.publish()
-                }
-                Err(error) => ended(failure_outcome(error)),
-            },
-            Step::Rows(artifact) => match result.child::<(), ExportFailure>()? {
-                Ok(()) => self.published(artifact),
-                Err(ExportFailure::Cancelled) => {
-                    self.discard(true, After::Outcome(JobRunOutcome::Cancelled))
-                }
-                Err(error) => ended(failure_outcome(error)),
-            },
-            Step::Saved => match result.child::<(), JobMutationError>()? {
-                Ok(()) => self.turn(),
-                Err(error) => {
-                    let outcome = retryable(error.to_string());
-                    self.discard(false, After::Outcome(outcome))
-                }
-            },
-            Step::Discarded { persist, after } => self.discarded(persist, after),
-            Step::DiscardSaved(after) => self.conclude(after),
-            Step::Waits(error) => {
-                let waits = result.child::<Vec<KeyWait>, IoError>()?.unwrap_or_default();
-                match waits.is_empty() {
-                    true => ended(failure_outcome(error)),
-                    false => ended(JobRunOutcome::AwaitingKey(waits)),
-                }
-            }
-            Step::Validation(error) => match result.child::<(), ExportFailure>()? {
-                Ok(()) => ended(failure_outcome(error)),
-                Err(ExportFailure::Retryable(message)) => ended(retryable(message)),
-                Err(other) => ended(failure_outcome(other)),
-            },
-        }
-    }
-}
-
-/// Runs an export and, for a push of a link, records how it ended.
-#[derive(Debug, PartialEq)]
-pub struct ExportJobOperation {
-    run: ExportScope,
-    outcome: Option<JobRunOutcome>,
-}
-
-impl ExportJobOperation {
-    pub fn new(run: ExportScope) -> Self {
-        Self { run, outcome: None }
-    }
-}
-
-impl Operation for ExportJobOperation {
-    type Output = JobRunOutcome;
-    type Error = ExportJobError;
-
-    fn first(&mut self) -> Turn {
-        let run = ExportRunOperation::new(self.run.clone());
-        Ok(Next::Call(IoCall::child(run)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        if let Some(outcome) = self.outcome.take() {
-            let settled = result.child::<Option<String>, LinkError>()?;
-            return ended(settled_outcome(outcome, settled));
-        }
-        let outcome = result.child::<JobRunOutcome, ExportJobError>()??;
-        let spec = &self.run.spec;
-        let link = (spec.destination.as_ref()).and_then(|target| target.link.as_ref());
-        let Some(link) = link else {
-            return ended(outcome);
-        };
-        let settle = SettlePushOperation::new(
-            self.run.scope.clone(),
-            self.run.job_id,
-            spec.document_id,
-            link.clone(),
-            ExportEnd::of(&outcome),
-        );
-        self.outcome = Some(outcome);
-        Ok(Next::Call(IoCall::child(settle)))
-    }
+fn ended(outcome: JobRunOutcome) -> Turn {
+    Ok(Next::Done(outcome))
 }
 
 #[cfg(test)]

@@ -32,14 +32,61 @@ pub enum HeartbeatError {
 
 type Turn = Result<Next<()>, HeartbeatError>;
 
-fn heartbeat_call(effect: HeartbeatEffect) -> Turn {
-    let effect = Effect::Net(NetEffect::Heartbeat(Box::new(effect)));
-    Ok(Next::Call(IoCall::Effect(Box::new(effect))))
+/// Keeps one heartbeat frame `peer` sent when it decodes, names this node's realm, and is newer
+/// than the held one of a sync peer. Every refusal is only logged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceiveHeartbeatOperation {
+    peer: NodeId,
+    realm_id: RealmId,
+    frame: Vec<u8>,
 }
 
-fn unexpected(got: &'static str) -> HeartbeatError {
-    let expected = "a heartbeat event";
-    IoError::Unexpected { expected, got }.into()
+impl Operation for ReceiveHeartbeatOperation {
+    type Output = ();
+    type Error = HeartbeatError;
+
+    fn first(&mut self) -> Turn {
+        let peer = self.peer;
+        let heartbeat = match NodeHeartbeat::from_bytes(&self.frame) {
+            Ok(heartbeat) => heartbeat,
+            Err(error) => {
+                debug!(%peer, %error, "Dropping an invalid heartbeat");
+                return Ok(Next::Done(()));
+            }
+        };
+        if heartbeat.realm_id != self.realm_id {
+            debug!(%peer, "Dropping a heartbeat of another realm");
+            return Ok(Next::Done(()));
+        }
+        let heartbeat = Box::new(heartbeat);
+        heartbeat_call(HeartbeatEffect::Store { peer, heartbeat })
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        let peer = self.peer;
+        let IoResult::Event(event) = result else {
+            return Err(unexpected("another result"));
+        };
+        match *event {
+            Event::Net(NetEvent::Heartbeat(HeartbeatEvent::Stored(stored))) => {
+                if !stored {
+                    debug!(%peer, "Heartbeat not stored: not newer, too frequent or not a sync peer");
+                }
+                Ok(Next::Done(()))
+            }
+            event => Err(unexpected(event.label())),
+        }
+    }
+}
+
+impl ReceiveHeartbeatOperation {
+    pub fn new(peer: NodeId, realm_id: RealmId, frame: Vec<u8>) -> Self {
+        Self {
+            peer,
+            realm_id,
+            frame,
+        }
+    }
 }
 
 /// Keeps this node's own heartbeat and pushes it to every sync peer, at most
@@ -50,42 +97,6 @@ pub(crate) struct SendHeartbeatOperation {
     heartbeat: Option<NodeHeartbeat>,
     sequence: u64,
     frame: Value,
-}
-
-impl SendHeartbeatOperation {
-    pub(crate) fn new(heartbeat: NodeHeartbeat) -> Self {
-        Self {
-            sequence: heartbeat.sequence,
-            heartbeat: Some(heartbeat),
-            frame: Value::from(Vec::new()),
-        }
-    }
-
-    /// One push per peer; each pass starts at another peer, so peers that time out cannot
-    /// starve the ones after them.
-    fn push(&self, mut peers: Vec<NodeId>) -> Turn {
-        if peers.is_empty() {
-            return Ok(Next::Done(()));
-        }
-        let start = self.sequence % peers.len() as u64;
-        peers.rotate_left(start as usize);
-        let members = peers
-            .into_iter()
-            .map(|peer| {
-                Effect::Net(NetEffect::Heartbeat(Box::new(HeartbeatEffect::Push {
-                    peer,
-                    frame: self.frame.clone(),
-                })))
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Group(EffectGroup {
-            members,
-            limit: PARALLEL_SENDS,
-            form: GroupForm::All {
-                deadline: Some(SEND_PASS_TIMEOUT),
-            },
-        })))
-    }
 }
 
 impl Operation for SendHeartbeatOperation {
@@ -139,61 +150,50 @@ impl Operation for SendHeartbeatOperation {
     }
 }
 
-/// Keeps one heartbeat frame `peer` sent when it decodes, names this node's realm, and is newer
-/// than the held one of a sync peer. Every refusal is only logged.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReceiveHeartbeatOperation {
-    peer: NodeId,
-    realm_id: RealmId,
-    frame: Vec<u8>,
-}
-
-impl ReceiveHeartbeatOperation {
-    pub fn new(peer: NodeId, realm_id: RealmId, frame: Vec<u8>) -> Self {
+impl SendHeartbeatOperation {
+    pub(crate) fn new(heartbeat: NodeHeartbeat) -> Self {
         Self {
-            peer,
-            realm_id,
-            frame,
+            sequence: heartbeat.sequence,
+            heartbeat: Some(heartbeat),
+            frame: Value::from(Vec::new()),
         }
     }
-}
 
-impl Operation for ReceiveHeartbeatOperation {
-    type Output = ();
-    type Error = HeartbeatError;
-
-    fn first(&mut self) -> Turn {
-        let peer = self.peer;
-        let heartbeat = match NodeHeartbeat::from_bytes(&self.frame) {
-            Ok(heartbeat) => heartbeat,
-            Err(error) => {
-                debug!(%peer, %error, "Dropping an invalid heartbeat");
-                return Ok(Next::Done(()));
-            }
-        };
-        if heartbeat.realm_id != self.realm_id {
-            debug!(%peer, "Dropping a heartbeat of another realm");
+    /// One push per peer; each pass starts at another peer, so peers that time out cannot
+    /// starve the ones after them.
+    fn push(&self, mut peers: Vec<NodeId>) -> Turn {
+        if peers.is_empty() {
             return Ok(Next::Done(()));
         }
-        let heartbeat = Box::new(heartbeat);
-        heartbeat_call(HeartbeatEffect::Store { peer, heartbeat })
+        let start = self.sequence % peers.len() as u64;
+        peers.rotate_left(start as usize);
+        let members = peers
+            .into_iter()
+            .map(|peer| {
+                Effect::Net(NetEffect::Heartbeat(Box::new(HeartbeatEffect::Push {
+                    peer,
+                    frame: self.frame.clone(),
+                })))
+            })
+            .collect();
+        Ok(Next::Call(IoCall::Group(EffectGroup {
+            members,
+            limit: PARALLEL_SENDS,
+            form: GroupForm::All {
+                deadline: Some(SEND_PASS_TIMEOUT),
+            },
+        })))
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Turn {
-        let peer = self.peer;
-        let IoResult::Event(event) = result else {
-            return Err(unexpected("another result"));
-        };
-        match *event {
-            Event::Net(NetEvent::Heartbeat(HeartbeatEvent::Stored(stored))) => {
-                if !stored {
-                    debug!(%peer, "Heartbeat not stored: not newer, too frequent or not a sync peer");
-                }
-                Ok(Next::Done(()))
-            }
-            event => Err(unexpected(event.label())),
-        }
-    }
+fn heartbeat_call(effect: HeartbeatEffect) -> Turn {
+    let effect = Effect::Net(NetEffect::Heartbeat(Box::new(effect)));
+    Ok(Next::Call(IoCall::Effect(Box::new(effect))))
+}
+
+fn unexpected(got: &'static str) -> HeartbeatError {
+    let expected = "a heartbeat event";
+    IoError::Unexpected { expected, got }.into()
 }
 
 #[cfg(test)]

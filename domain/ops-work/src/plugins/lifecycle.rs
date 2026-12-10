@@ -39,134 +39,15 @@ use super::settings::check_settings;
 use aruna_ops_identity::auth::install_access::{Grants, parse_grants, patterns_for};
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 
-/// An install as the realm config holds it now, for a caller proven group admin.
+/// Replaces the grants: a permission left out gets all of the group, an empty list removes an
+/// optional one. The caller must hold every grant. It also retries a failed earlier change.
 #[derive(Debug, PartialEq)]
-pub(crate) struct LoadedInstall {
-    config: Arc<RealmConfigDocument>,
-    current: PluginInstall,
-}
-
-/// Reads the install and refuses a caller who is not an admin of its group.
-#[derive(Debug, PartialEq)]
-pub(crate) struct LoadInstall {
-    auth: AuthContext,
-    realm_id: RealmId,
-    install_id: Ulid,
-    loaded: Option<Box<LoadedInstall>>,
-}
-
-impl LoadInstall {
-    fn new(caller: &InstallCaller, install_id: Ulid) -> Self {
-        Self {
-            auth: caller.auth.clone(),
-            realm_id: caller.actor.realm_id,
-            install_id,
-            loaded: None,
-        }
-    }
-}
-
-impl Operation for LoadInstall {
-    type Output = LoadedInstall;
-    type Error = InstallError;
-
-    fn first(&mut self) -> Result<Next<LoadedInstall>, InstallError> {
-        Ok(Next::Call(config_call(self.realm_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LoadedInstall>, InstallError> {
-        if let Some(loaded) = self.loaded.take() {
-            admin_answer(result)?;
-            return Ok(Next::Done(*loaded));
-        }
-        let config = config_answer(result)?;
-        let current = (config.installs.iter())
-            .find(|install| install.install_id == self.install_id)
-            .cloned()
-            .ok_or(InstallError::NotFound)?;
-        let admin = admin_call(&self.auth, current.group_id);
-        self.loaded = Some(Box::new(LoadedInstall {
-            config: Arc::new(config),
-            current,
-        }));
-        Ok(Next::Call(admin))
-    }
-}
-
-fn load_call(caller: &InstallCaller, install_id: Ulid) -> IoCall {
-    IoCall::child(LoadInstall::new(caller, install_id))
-}
-
-fn load_answer(result: IoResult) -> Result<LoadedInstall, InstallError> {
-    result.child::<LoadedInstall, InstallError>()?
-}
-
-fn holder_answer(result: IoResult) -> Result<(), InstallError> {
-    result.child::<(), InstallError>()?
-}
-
-fn settled_answer(result: IoResult) -> Result<PluginInstall, InstallError> {
-    result.child::<PluginInstall, InstallError>()?
-}
-
-/// Writes the audited `preparing` record of a role change, then settles it.
-#[derive(Debug, PartialEq)]
-struct CommitChange {
+pub struct SetGrants {
     caller: InstallCaller,
-    expected: u64,
-    next: Option<PluginInstall>,
-    action: AdminAuditAction,
-    ids: IdMint,
-    now_ms: u64,
-}
-
-impl CommitChange {
-    fn call(
-        caller: &InstallCaller,
-        current: &PluginInstall,
-        next: PluginInstall,
-        action: AdminAuditAction,
-    ) -> IoCall {
-        IoCall::child(Self {
-            caller: caller.clone(),
-            expected: current.revision,
-            next: Some(next),
-            action,
-            ids: IdMint::default(),
-            now_ms: 0,
-        })
-    }
-}
-
-impl Operation for CommitChange {
-    type Output = PluginInstall;
-    type Error = InstallError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<PluginInstall>, InstallError> {
-        let next = self.next.as_ref().ok_or(IoError::Unfinished)?;
-        let audit = self
-            .caller
-            .audit(self.ids.mint(self.now_ms), self.action, next);
-        let write = self.caller.write(Some(self.expected), next, Some(audit));
-        Ok(Next::Call(write))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PluginInstall>, InstallError> {
-        let Some(next) = self.next.take() else {
-            return Ok(Next::Done(settled_answer(result)?));
-        };
-        written(result)?;
-        let settle = SettleInstall::new(self.caller.clone(), next, None);
-        Ok(Next::Call(IoCall::child(settle)))
-    }
+    install_id: Ulid,
+    expected: Option<u64>,
+    choices: BTreeMap<String, Vec<String>>,
+    phase: GrantsPhase,
 }
 
 /// A new grant set waiting for the holder check.
@@ -182,49 +63,6 @@ enum GrantsPhase {
     Load,
     Holder(Box<GrantPlan>),
     Commit,
-}
-
-/// Replaces the grants: a permission left out gets all of the group, an empty list removes an
-/// optional one. The caller must hold every grant. It also retries a failed earlier change.
-#[derive(Debug, PartialEq)]
-pub struct SetGrants {
-    caller: InstallCaller,
-    install_id: Ulid,
-    expected: Option<u64>,
-    choices: BTreeMap<String, Vec<String>>,
-    phase: GrantsPhase,
-}
-
-impl SetGrants {
-    pub fn new(
-        caller: InstallCaller,
-        (install_id, expected): (Ulid, Option<u64>),
-        choices: &BTreeMap<String, Vec<String>>,
-    ) -> Self {
-        Self {
-            caller,
-            install_id,
-            expected,
-            choices: choices.clone(),
-            phase: GrantsPhase::Load,
-        }
-    }
-
-    fn plan(&mut self, loaded: LoadedInstall) -> Result<Next<PluginInstall>, InstallError> {
-        let LoadedInstall { config, current } = loaded;
-        changeable(&current, self.expected)?;
-        let plugin = pick_version(&config, &current.plugin, Some(&current.digest))?;
-        let manifest = read_manifest(&plugin)?;
-        let scope = scope_of(self.caller.actor.realm_id, &current);
-        let grants = narrow_grants(&manifest, &scope, &self.choices)?;
-        let holder = CheckHolder::new(&self.caller.auth, (&scope, &grants), &config);
-        self.phase = GrantsPhase::Holder(Box::new(GrantPlan {
-            current,
-            manifest,
-            grants,
-        }));
-        Ok(Next::Call(IoCall::child(holder)))
-    }
 }
 
 impl Operation for SetGrants {
@@ -261,6 +99,52 @@ impl Operation for SetGrants {
     }
 }
 
+impl SetGrants {
+    pub fn new(
+        caller: InstallCaller,
+        (install_id, expected): (Ulid, Option<u64>),
+        choices: &BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            caller,
+            install_id,
+            expected,
+            choices: choices.clone(),
+            phase: GrantsPhase::Load,
+        }
+    }
+
+    fn plan(&mut self, loaded: LoadedInstall) -> Result<Next<PluginInstall>, InstallError> {
+        let LoadedInstall { config, current } = loaded;
+        changeable(&current, self.expected)?;
+        let plugin = pick_version(&config, &current.plugin, Some(&current.digest))?;
+        let manifest = read_manifest(&plugin)?;
+        let scope = scope_of(self.caller.actor.realm_id, &current);
+        let grants = narrow_grants(&manifest, &scope, &self.choices)?;
+        let holder = CheckHolder::new(&self.caller.auth, (&scope, &grants), &config);
+        self.phase = GrantsPhase::Holder(Box::new(GrantPlan {
+            current,
+            manifest,
+            grants,
+        }));
+        Ok(Next::Call(IoCall::child(holder)))
+    }
+}
+
+/// Moves the install to another published version of the same plugin. It keeps the grants the
+/// new version still requests, which the caller must hold now, and grants nothing new; it is
+/// blocked while something it requires is not granted. Answers the record and what is missing.
+#[derive(Debug, PartialEq)]
+pub struct UpdateInstall {
+    caller: InstallCaller,
+    local: Option<NodeId>,
+    install_id: Ulid,
+    expected: Option<u64>,
+    digest: String,
+    settings: Option<Map<String, Value>>,
+    phase: UpdatePhase,
+}
+
 /// A version move waiting for its holder and secret checks.
 #[derive(Debug, PartialEq)]
 struct UpdatePlan {
@@ -281,18 +165,34 @@ enum UpdatePhase {
     Commit(Vec<String>),
 }
 
-/// Moves the install to another published version of the same plugin. It keeps the grants the
-/// new version still requests, which the caller must hold now, and grants nothing new; it is
-/// blocked while something it requires is not granted. Answers the record and what is missing.
-#[derive(Debug, PartialEq)]
-pub struct UpdateInstall {
-    caller: InstallCaller,
-    local: Option<NodeId>,
-    install_id: Ulid,
-    expected: Option<u64>,
-    digest: String,
-    settings: Option<Map<String, Value>>,
-    phase: UpdatePhase,
+impl Operation for UpdateInstall {
+    type Output = (PluginInstall, Vec<String>);
+    type Error = InstallError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::PluginInstall(self.install_id))
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, InstallError> {
+        Ok(Next::Call(load_call(&self.caller, self.install_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, InstallError> {
+        match std::mem::replace(&mut self.phase, UpdatePhase::Load) {
+            UpdatePhase::Load => self.plan(load_answer(result)?),
+            UpdatePhase::Holder(plan) => {
+                holder_answer(result)?;
+                let rebind = self.rebind(&plan);
+                self.phase = UpdatePhase::Binding(plan);
+                Ok(Next::Call(rebind))
+            }
+            UpdatePhase::Binding(plan) => {
+                let bound = result.child::<BoundSlots, BindError>()??;
+                self.commit(*plan, bound)
+            }
+            UpdatePhase::Commit(missing) => Ok(Next::Done((settled_answer(result)?, missing))),
+        }
+    }
 }
 
 impl UpdateInstall {
@@ -398,36 +298,6 @@ impl UpdateInstall {
     }
 }
 
-impl Operation for UpdateInstall {
-    type Output = (PluginInstall, Vec<String>);
-    type Error = InstallError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::PluginInstall(self.install_id))
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, InstallError> {
-        Ok(Next::Call(load_call(&self.caller, self.install_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, InstallError> {
-        match std::mem::replace(&mut self.phase, UpdatePhase::Load) {
-            UpdatePhase::Load => self.plan(load_answer(result)?),
-            UpdatePhase::Holder(plan) => {
-                holder_answer(result)?;
-                let rebind = self.rebind(&plan);
-                self.phase = UpdatePhase::Binding(plan);
-                Ok(Next::Call(rebind))
-            }
-            UpdatePhase::Binding(plan) => {
-                let bound = result.child::<BoundSlots, BindError>()??;
-                self.commit(*plan, bound)
-            }
-            UpdatePhase::Commit(missing) => Ok(Next::Done((settled_answer(result)?, missing))),
-        }
-    }
-}
-
 /// Pauses or resumes an install. A pause stops runs and keeps everything else; a blocked install
 /// stays blocked, and paused. A resume makes it active only while everything it requires is
 /// granted, else it stays blocked; events from the pause are not replayed.
@@ -439,6 +309,47 @@ pub struct SetPaused {
     written: Option<Box<PluginInstall>>,
     ids: IdMint,
     now_ms: u64,
+}
+
+impl Operation for SetPaused {
+    type Output = PluginInstall;
+    type Error = InstallError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::PluginInstall(self.install_id))
+    }
+
+    fn first(&mut self) -> Result<Next<PluginInstall>, InstallError> {
+        Ok(Next::Call(load_call(&self.caller, self.install_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PluginInstall>, InstallError> {
+        if let Some(next) = self.written.take() {
+            written(result)?;
+            return Ok(Next::Done(*next));
+        }
+        let loaded = load_answer(result)?;
+        let (next, action) = match self.paused {
+            true => (
+                Self::paused(&loaded.current)?,
+                AdminAuditAction::PluginPaused,
+            ),
+            false => (self.resumed(&loaded)?, AdminAuditAction::PluginResumed),
+        };
+        let audit = self.caller.audit(self.ids.mint(self.now_ms), action, &next);
+        let expected = Some(loaded.current.revision);
+        let write = self.caller.write(expected, &next, Some(audit));
+        self.written = Some(Box::new(next));
+        Ok(Next::Call(write))
+    }
 }
 
 impl SetPaused {
@@ -493,56 +404,6 @@ impl SetPaused {
     }
 }
 
-impl Operation for SetPaused {
-    type Output = PluginInstall;
-    type Error = InstallError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::PluginInstall(self.install_id))
-    }
-
-    fn first(&mut self) -> Result<Next<PluginInstall>, InstallError> {
-        Ok(Next::Call(load_call(&self.caller, self.install_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PluginInstall>, InstallError> {
-        if let Some(next) = self.written.take() {
-            written(result)?;
-            return Ok(Next::Done(*next));
-        }
-        let loaded = load_answer(result)?;
-        let (next, action) = match self.paused {
-            true => (
-                Self::paused(&loaded.current)?,
-                AdminAuditAction::PluginPaused,
-            ),
-            false => (self.resumed(&loaded)?, AdminAuditAction::PluginResumed),
-        };
-        let audit = self.caller.audit(self.ids.mint(self.now_ms), action, &next);
-        let expected = Some(loaded.current.revision);
-        let write = self.caller.write(expected, &next, Some(audit));
-        self.written = Some(Box::new(next));
-        Ok(Next::Call(write))
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum RemovePhase {
-    Load,
-    Marked(Box<PluginInstall>),
-    Teardown(Box<PluginInstall>),
-    Rules(Box<PluginInstall>),
-    Deleted(Box<PluginInstall>),
-}
-
 /// Marks the install `removing`, deactivates its account, removes its role, then deletes the
 /// record. A retry after a failure resumes from `removing`. The account id stays in audit rows.
 #[derive(Debug, PartialEq)]
@@ -554,39 +415,13 @@ pub struct RemoveInstall {
     now_ms: u64,
 }
 
-impl RemoveInstall {
-    pub fn new(caller: InstallCaller, install_id: Ulid) -> Self {
-        Self {
-            caller,
-            install_id,
-            phase: RemovePhase::Load,
-            ids: IdMint::default(),
-            now_ms: 0,
-        }
-    }
-
-    fn teardown(&mut self, removing: Box<PluginInstall>) -> Next<PluginInstall> {
-        let teardown = Teardown::new(self.caller.change(&removing));
-        self.phase = RemovePhase::Teardown(removing);
-        Next::Call(IoCall::child(teardown))
-    }
-
-    fn delete(&mut self, removing: &PluginInstall) -> IoCall {
-        let action = AdminAuditAction::PluginRemoved;
-        IoCall::child(InstallEntryOperation::new(InstallEntryConfig {
-            actor: self.caller.actor.clone(),
-            auth_context: self.caller.auth.clone(),
-            install_id: self.install_id,
-            group_id: removing.group_id,
-            expected: Some(removing.revision),
-            install: None,
-            audit: Some(
-                self.caller
-                    .audit(self.ids.mint(self.now_ms), action, removing),
-            ),
-            proven: Default::default(),
-        }))
-    }
+#[derive(Debug, PartialEq)]
+enum RemovePhase {
+    Load,
+    Marked(Box<PluginInstall>),
+    Teardown(Box<PluginInstall>),
+    Rules(Box<PluginInstall>),
+    Deleted(Box<PluginInstall>),
 }
 
 impl Operation for RemoveInstall {
@@ -657,12 +492,39 @@ impl Operation for RemoveInstall {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum ConflictPhase {
-    Entry,
-    Teardown(Box<PluginInstall>, VecDeque<PluginInstall>),
-    Rules(VecDeque<PluginInstall>),
-    Deleted,
+impl RemoveInstall {
+    pub fn new(caller: InstallCaller, install_id: Ulid) -> Self {
+        Self {
+            caller,
+            install_id,
+            phase: RemovePhase::Load,
+            ids: IdMint::default(),
+            now_ms: 0,
+        }
+    }
+
+    fn teardown(&mut self, removing: Box<PluginInstall>) -> Next<PluginInstall> {
+        let teardown = Teardown::new(self.caller.change(&removing));
+        self.phase = RemovePhase::Teardown(removing);
+        Next::Call(IoCall::child(teardown))
+    }
+
+    fn delete(&mut self, removing: &PluginInstall) -> IoCall {
+        let action = AdminAuditAction::PluginRemoved;
+        IoCall::child(InstallEntryOperation::new(InstallEntryConfig {
+            actor: self.caller.actor.clone(),
+            auth_context: self.caller.auth.clone(),
+            install_id: self.install_id,
+            group_id: removing.group_id,
+            expected: Some(removing.revision),
+            install: None,
+            audit: Some(
+                self.caller
+                    .audit(self.ids.mint(self.now_ms), action, removing),
+            ),
+            proven: Default::default(),
+        }))
+    }
 }
 
 /// Removes an install whose path holds a conflict with a deletion: every record candidate is
@@ -677,49 +539,15 @@ pub struct RemoveConflicted {
     phase: ConflictPhase,
 }
 
-type ConflictNext = Result<Next<()>, InstallError>;
-
-impl RemoveConflicted {
-    pub fn new(caller: InstallCaller, (install_id, proven): (Ulid, BTreeSet<GroupId>)) -> Self {
-        Self {
-            caller,
-            install_id,
-            proven,
-            group_id: Ulid::nil(),
-            phase: ConflictPhase::Entry,
-        }
-    }
-
-    /// Tears down the next candidate; no install is materialized at a conflicted path, so the
-    /// guard names the candidate's account.
-    fn teardown_next(&mut self, mut candidates: VecDeque<PluginInstall>) -> ConflictNext {
-        let Some(candidate) = candidates.pop_front() else {
-            return self.delete();
-        };
-        let mut change = self.caller.change(&candidate);
-        change.guard = InstallGuard::Unnamed {
-            install_id: self.install_id,
-            account: candidate.account,
-        };
-        self.phase = ConflictPhase::Teardown(Box::new(candidate), candidates);
-        Ok(Next::Call(IoCall::child(Teardown::new(change))))
-    }
-
-    fn delete(&mut self) -> ConflictNext {
-        let delete = InstallEntryOperation::new(InstallEntryConfig {
-            actor: self.caller.actor.clone(),
-            auth_context: self.caller.auth.clone(),
-            install_id: self.install_id,
-            group_id: self.group_id,
-            expected: None,
-            install: None,
-            audit: None,
-            proven: std::mem::take(&mut self.proven),
-        });
-        self.phase = ConflictPhase::Deleted;
-        Ok(Next::Call(IoCall::child(delete)))
-    }
+#[derive(Debug, PartialEq)]
+enum ConflictPhase {
+    Entry,
+    Teardown(Box<PluginInstall>, VecDeque<PluginInstall>),
+    Rules(VecDeque<PluginInstall>),
+    Deleted,
 }
+
+type ConflictNext = Result<Next<()>, InstallError>;
 
 impl Operation for RemoveConflicted {
     type Output = ();
@@ -774,6 +602,178 @@ impl Operation for RemoveConflicted {
     }
 }
 
+impl RemoveConflicted {
+    pub fn new(caller: InstallCaller, (install_id, proven): (Ulid, BTreeSet<GroupId>)) -> Self {
+        Self {
+            caller,
+            install_id,
+            proven,
+            group_id: Ulid::nil(),
+            phase: ConflictPhase::Entry,
+        }
+    }
+
+    /// Tears down the next candidate; no install is materialized at a conflicted path, so the
+    /// guard names the candidate's account.
+    fn teardown_next(&mut self, mut candidates: VecDeque<PluginInstall>) -> ConflictNext {
+        let Some(candidate) = candidates.pop_front() else {
+            return self.delete();
+        };
+        let mut change = self.caller.change(&candidate);
+        change.guard = InstallGuard::Unnamed {
+            install_id: self.install_id,
+            account: candidate.account,
+        };
+        self.phase = ConflictPhase::Teardown(Box::new(candidate), candidates);
+        Ok(Next::Call(IoCall::child(Teardown::new(change))))
+    }
+
+    fn delete(&mut self) -> ConflictNext {
+        let delete = InstallEntryOperation::new(InstallEntryConfig {
+            actor: self.caller.actor.clone(),
+            auth_context: self.caller.auth.clone(),
+            install_id: self.install_id,
+            group_id: self.group_id,
+            expected: None,
+            install: None,
+            audit: None,
+            proven: std::mem::take(&mut self.proven),
+        });
+        self.phase = ConflictPhase::Deleted;
+        Ok(Next::Call(IoCall::child(delete)))
+    }
+}
+
+/// An install as the realm config holds it now, for a caller proven group admin.
+#[derive(Debug, PartialEq)]
+pub(crate) struct LoadedInstall {
+    config: Arc<RealmConfigDocument>,
+    current: PluginInstall,
+}
+
+/// Reads the install and refuses a caller who is not an admin of its group.
+#[derive(Debug, PartialEq)]
+pub(crate) struct LoadInstall {
+    auth: AuthContext,
+    realm_id: RealmId,
+    install_id: Ulid,
+    loaded: Option<Box<LoadedInstall>>,
+}
+
+impl Operation for LoadInstall {
+    type Output = LoadedInstall;
+    type Error = InstallError;
+
+    fn first(&mut self) -> Result<Next<LoadedInstall>, InstallError> {
+        Ok(Next::Call(config_call(self.realm_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LoadedInstall>, InstallError> {
+        if let Some(loaded) = self.loaded.take() {
+            admin_answer(result)?;
+            return Ok(Next::Done(*loaded));
+        }
+        let config = config_answer(result)?;
+        let current = (config.installs.iter())
+            .find(|install| install.install_id == self.install_id)
+            .cloned()
+            .ok_or(InstallError::NotFound)?;
+        let admin = admin_call(&self.auth, current.group_id);
+        self.loaded = Some(Box::new(LoadedInstall {
+            config: Arc::new(config),
+            current,
+        }));
+        Ok(Next::Call(admin))
+    }
+}
+
+impl LoadInstall {
+    fn new(caller: &InstallCaller, install_id: Ulid) -> Self {
+        Self {
+            auth: caller.auth.clone(),
+            realm_id: caller.actor.realm_id,
+            install_id,
+            loaded: None,
+        }
+    }
+}
+
+/// Writes the audited `preparing` record of a role change, then settles it.
+#[derive(Debug, PartialEq)]
+struct CommitChange {
+    caller: InstallCaller,
+    expected: u64,
+    next: Option<PluginInstall>,
+    action: AdminAuditAction,
+    ids: IdMint,
+    now_ms: u64,
+}
+
+impl Operation for CommitChange {
+    type Output = PluginInstall;
+    type Error = InstallError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<PluginInstall>, InstallError> {
+        let next = self.next.as_ref().ok_or(IoError::Unfinished)?;
+        let audit = self
+            .caller
+            .audit(self.ids.mint(self.now_ms), self.action, next);
+        let write = self.caller.write(Some(self.expected), next, Some(audit));
+        Ok(Next::Call(write))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PluginInstall>, InstallError> {
+        let Some(next) = self.next.take() else {
+            return Ok(Next::Done(settled_answer(result)?));
+        };
+        written(result)?;
+        let settle = SettleInstall::new(self.caller.clone(), next, None);
+        Ok(Next::Call(IoCall::child(settle)))
+    }
+}
+
+impl CommitChange {
+    fn call(
+        caller: &InstallCaller,
+        current: &PluginInstall,
+        next: PluginInstall,
+        action: AdminAuditAction,
+    ) -> IoCall {
+        IoCall::child(Self {
+            caller: caller.clone(),
+            expected: current.revision,
+            next: Some(next),
+            action,
+            ids: IdMint::default(),
+            now_ms: 0,
+        })
+    }
+}
+
+fn load_call(caller: &InstallCaller, install_id: Ulid) -> IoCall {
+    IoCall::child(LoadInstall::new(caller, install_id))
+}
+
+fn load_answer(result: IoResult) -> Result<LoadedInstall, InstallError> {
+    result.child::<LoadedInstall, InstallError>()?
+}
+
+fn holder_answer(result: IoResult) -> Result<(), InstallError> {
+    result.child::<(), InstallError>()?
+}
+
+fn settled_answer(result: IoResult) -> Result<PluginInstall, InstallError> {
+    result.child::<PluginInstall, InstallError>()?
+}
+
 /// Refuses a change based on a stale revision, or while the install is removed or not installed
 /// yet. A `preparing` install that was active before failed an earlier change, which it retries.
 fn changeable(install: &PluginInstall, expected: Option<u64>) -> Result<(), InstallError> {
@@ -799,16 +799,32 @@ fn preparing(current: &PluginInstall, grants: &Grants) -> PluginInstall {
     next
 }
 
-/// The event coverage of an install: per event trigger kind, the grant patterns its permission
-/// needs. A kind without a needed permission covers everything of the group.
-pub fn coverage(manifest: &Manifest, grants: &Grants) -> BTreeMap<TriggerKind, BTreeSet<String>> {
-    (manifest.triggers.keys())
-        .filter(|kind| kind.needs().is_some())
-        .map(|kind| {
-            let needed = kind
-                .needs()
-                .map(|permission| patterns_for(grants, permission));
-            (*kind, needed.unwrap_or_default())
+/// The installs this node matches pending rows to, and whether it keeps its journal: a user
+/// node keeps none, so its rows are deleted unmatched.
+pub fn match_targets(config: &RealmConfigDocument, local: NodeId) -> (Vec<Target>, bool) {
+    let keep = !matches!(node_kind(config, local), Some(RealmNodeKind::User { .. }));
+    let targets = match keep {
+        true => targets(config),
+        false => Vec::new(),
+    };
+    (targets, keep)
+}
+
+/// The active installs whose manifest declares event triggers, with their coverage.
+pub fn targets(config: &RealmConfigDocument) -> Vec<Target> {
+    (config.installs.iter())
+        .filter(|install| install.state == InstallState::Active)
+        .filter_map(|install| {
+            let plugin = pick_version(config, &install.plugin, Some(&install.digest)).ok()?;
+            let manifest = read_manifest(&plugin).ok()?;
+            let coverage = coverage(&manifest, &parse_grants(&install.grants));
+            (!coverage.is_empty()).then_some(Target {
+                install_id: install.install_id,
+                group_id: install.group_id,
+                revision: install.revision,
+                coverage,
+                account: install.account,
+            })
         })
         .collect()
 }
@@ -836,34 +852,18 @@ fn widen(
     }
 }
 
-/// The active installs whose manifest declares event triggers, with their coverage.
-pub fn targets(config: &RealmConfigDocument) -> Vec<Target> {
-    (config.installs.iter())
-        .filter(|install| install.state == InstallState::Active)
-        .filter_map(|install| {
-            let plugin = pick_version(config, &install.plugin, Some(&install.digest)).ok()?;
-            let manifest = read_manifest(&plugin).ok()?;
-            let coverage = coverage(&manifest, &parse_grants(&install.grants));
-            (!coverage.is_empty()).then_some(Target {
-                install_id: install.install_id,
-                group_id: install.group_id,
-                revision: install.revision,
-                coverage,
-                account: install.account,
-            })
+/// The event coverage of an install: per event trigger kind, the grant patterns its permission
+/// needs. A kind without a needed permission covers everything of the group.
+pub fn coverage(manifest: &Manifest, grants: &Grants) -> BTreeMap<TriggerKind, BTreeSet<String>> {
+    (manifest.triggers.keys())
+        .filter(|kind| kind.needs().is_some())
+        .map(|kind| {
+            let needed = kind
+                .needs()
+                .map(|permission| patterns_for(grants, permission));
+            (*kind, needed.unwrap_or_default())
         })
         .collect()
-}
-
-/// The installs this node matches pending rows to, and whether it keeps its journal: a user
-/// node keeps none, so its rows are deleted unmatched.
-pub fn match_targets(config: &RealmConfigDocument, local: NodeId) -> (Vec<Target>, bool) {
-    let keep = !matches!(node_kind(config, local), Some(RealmNodeKind::User { .. }));
-    let targets = match keep {
-        true => targets(config),
-        false => Vec::new(),
-    };
-    (targets, keep)
 }
 
 #[cfg(test)]

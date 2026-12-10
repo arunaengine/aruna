@@ -25,69 +25,163 @@ use crate::notifications::watch::records::{
 };
 use aruna_ops_identity::sync::outbox::record::{outbox_write_entry, schedule_drain_effect};
 
-/// What to store.
-#[derive(Clone, Debug, PartialEq)]
-enum Change {
-    Create(Box<WatchSubscription>),
-    Delete { owner: UserId, watch_id: Ulid },
+/// Creates or deletes one watch in one transaction with the realm's interest marker and, on the
+/// holder, its replication rows, once more after a conflict. The output is whether the store
+/// changed: a create under the cap always, a delete only for an existing watch.
+#[derive(Debug, PartialEq)]
+pub struct StoreWatchOperation {
+    change: Change,
+    replication: Option<WatchReplication>,
+    retried: bool,
 }
 
-impl Change {
-    fn owner(&self) -> UserId {
-        match self {
-            Change::Create(subscription) => subscription.owner,
-            Change::Delete { owner, .. } => *owner,
-        }
+impl Operation for StoreWatchOperation {
+    type Output = bool;
+    type Error = WatchSubscriptionError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
+        Ok(self.rows())
     }
 
-    fn watch_id(&self) -> Ulid {
-        match self {
-            Change::Create(subscription) => subscription.watch_id,
-            Change::Delete { watch_id, .. } => *watch_id,
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
+        match result.child::<bool, WatchSubscriptionError>()? {
+            // The changes are stored; a failed schedule waits for the drain's own re-arm.
+            Ok(true) if self.replication.is_some() => Ok(Next::Then {
+                output: true,
+                calls: vec![IoCall::from(schedule_drain_effect())],
+            }),
+            Ok(changed) => Ok(Next::Done(changed)),
+            Err(error) => self.failed(error),
         }
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Change::Create(_) => "create",
-            Change::Delete { .. } => "delete",
-        }
-    }
-
-    /// The rows written with the change: the subscription on create, the interest marker,
-    /// and the replication revision and outbox rows on the holder.
-    fn writes(
-        &self,
-        replication: Option<&WatchReplication>,
-        generation: Ulid,
-    ) -> Result<Vec<(KeySpace, Key, Value)>, String> {
-        let mut writes = Vec::with_capacity(4);
-        if let Change::Create(subscription) = self {
-            writes.push(watch_write_entry(subscription).map_err(|error| error.to_string())?);
-        }
-        writes.push(dirty_marker_write(self.owner().realm_id, generation));
-        if let Some(replication) = replication {
-            let target = watch_subscription_target(self.owner(), self.watch_id());
-            let revision = sync_revision_entry(&target, &replication.revision)
-                .map_err(|error| error.to_string())?;
-            let outbox =
-                outbox_write_entry(&replication.outbox).map_err(|error| error.to_string())?;
-            writes.push(revision);
-            writes.push(outbox);
-        }
-        Ok(writes)
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
-enum RowsState {
-    /// Create: counts the owner's watches against the per-user cap.
-    #[default]
-    Count,
-    /// Delete: reads the row so a missing watch changes nothing.
-    Read,
-    Remove,
-    Write,
+impl StoreWatchOperation {
+    pub fn create(subscription: WatchSubscription, replication: Option<WatchReplication>) -> Self {
+        Self::build(Change::Create(Box::new(subscription)), replication)
+    }
+
+    pub fn delete(owner: UserId, watch_id: Ulid, replication: Option<WatchReplication>) -> Self {
+        Self::build(Change::Delete { owner, watch_id }, replication)
+    }
+
+    fn build(change: Change, replication: Option<WatchReplication>) -> Self {
+        Self {
+            change,
+            replication,
+            retried: false,
+        }
+    }
+
+    /// The rows run as a child, so the drain is scheduled only after their commit.
+    fn rows(&self) -> Next<bool> {
+        let rows = WatchRowsOperation {
+            change: self.change.clone(),
+            replication: self.replication.clone(),
+            state: RowsState::Count,
+            now_ms: 0,
+            ids: IdMint::default(),
+        };
+        Next::Call(IoCall::child(rows))
+    }
+
+    /// A first conflict runs the rows once more.
+    fn failed(
+        &mut self,
+        error: WatchSubscriptionError,
+    ) -> Result<Next<bool>, WatchSubscriptionError> {
+        if error != WatchSubscriptionError::from(IoError::Conflict) {
+            return Err(error);
+        }
+        if !self.retried {
+            self.retried = true;
+            return Ok(self.rows());
+        }
+        let name = self.change.name();
+        let error = format!("watch subscription {name} conflicted twice");
+        Err(WatchSubscriptionError::Storage(error))
+    }
+}
+
+/// Creates a watch on the holder: the holder checks the owner's READ on the watched path itself,
+/// since a proxying peer's assertion is not authority, then stores the watch and its replication.
+#[derive(Debug, PartialEq)]
+pub struct CreateWatchOperation {
+    subscription: WatchSubscription,
+    replication: Option<WatchReplication>,
+    storing: bool,
+}
+
+impl Operation for CreateWatchOperation {
+    type Output = WatchSubscription;
+    type Error = WatchSubscriptionError;
+
+    fn first(&mut self) -> Result<Next<WatchSubscription>, WatchSubscriptionError> {
+        let owner = self.subscription.owner;
+        let auth = AuthContext {
+            user_id: owner,
+            realm_id: owner.realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let watch = &self.subscription;
+        let check = WatchCheckOperation::creation(
+            owner.realm_id,
+            &auth,
+            &watch.path_prefix,
+            watch.event_mask,
+        );
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<WatchSubscription>, WatchSubscriptionError> {
+        if self.storing {
+            result.child::<bool, WatchSubscriptionError>()??;
+            return Ok(Next::Done(self.subscription.clone()));
+        }
+        let check = result.child::<WatchAuthorization, WatchCheckError>()?;
+        match check.map_err(|error| WatchSubscriptionError::Storage(error.to_string()))? {
+            WatchAuthorization::Authorized => {}
+            WatchAuthorization::Denied(reason) => {
+                return Err(WatchSubscriptionError::Unauthorized(reason.metric_reason()));
+            }
+            WatchAuthorization::Unavailable(error) => {
+                return Err(WatchSubscriptionError::AuthorizationUnavailable(error));
+            }
+        }
+        self.storing = true;
+        let store = StoreWatchOperation::create(self.subscription.clone(), self.replication.take());
+        Ok(Next::Call(IoCall::child(store)))
+    }
+}
+
+impl CreateWatchOperation {
+    pub fn new(
+        (watch_id, outbox_id): (Ulid, Ulid),
+        local: aruna_core::id::NodeId,
+        owner: UserId,
+        (path_prefix, event_mask): (String, WatchEventMask),
+        authorization: WatchAuthorizationBinding,
+        now_ms: u64,
+    ) -> Result<Self, WatchSubscriptionError> {
+        let subscription = validated_subscription(
+            watch_id,
+            owner,
+            path_prefix,
+            event_mask,
+            now_ms,
+            authorization,
+        )?;
+        let replication = watch_upsert_replication((local, outbox_id), &subscription)?;
+        Ok(Self {
+            subscription,
+            replication: Some(replication),
+            storing: false,
+        })
+    }
 }
 
 /// The rows of one change in one transaction; the output is whether anything changed.
@@ -100,16 +194,15 @@ struct WatchRowsOperation {
     ids: IdMint,
 }
 
-impl WatchRowsOperation {
-    fn write(&mut self) -> Result<Next<bool>, WatchSubscriptionError> {
-        let generation = self.ids.mint(self.now_ms);
-        let writes = self
-            .change
-            .writes(self.replication.as_ref(), generation)
-            .map_err(WatchSubscriptionError::Storage)?;
-        self.state = RowsState::Write;
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
+#[derive(Debug, Default, PartialEq)]
+enum RowsState {
+    /// Create: counts the owner's watches against the per-user cap.
+    #[default]
+    Count,
+    /// Delete: reads the row so a missing watch changes nothing.
+    Read,
+    Remove,
+    Write,
 }
 
 impl Operation for WatchRowsOperation {
@@ -171,162 +264,69 @@ impl Operation for WatchRowsOperation {
     }
 }
 
-/// Creates or deletes one watch in one transaction with the realm's interest marker and, on the
-/// holder, its replication rows, once more after a conflict. The output is whether the store
-/// changed: a create under the cap always, a delete only for an existing watch.
-#[derive(Debug, PartialEq)]
-pub struct StoreWatchOperation {
-    change: Change,
-    replication: Option<WatchReplication>,
-    retried: bool,
-}
-
-impl StoreWatchOperation {
-    pub fn create(subscription: WatchSubscription, replication: Option<WatchReplication>) -> Self {
-        Self::build(Change::Create(Box::new(subscription)), replication)
-    }
-
-    pub fn delete(owner: UserId, watch_id: Ulid, replication: Option<WatchReplication>) -> Self {
-        Self::build(Change::Delete { owner, watch_id }, replication)
-    }
-
-    fn build(change: Change, replication: Option<WatchReplication>) -> Self {
-        Self {
-            change,
-            replication,
-            retried: false,
-        }
-    }
-
-    /// The rows run as a child, so the drain is scheduled only after their commit.
-    fn rows(&self) -> Next<bool> {
-        let rows = WatchRowsOperation {
-            change: self.change.clone(),
-            replication: self.replication.clone(),
-            state: RowsState::Count,
-            now_ms: 0,
-            ids: IdMint::default(),
-        };
-        Next::Call(IoCall::child(rows))
-    }
-
-    /// A first conflict runs the rows once more.
-    fn failed(
-        &mut self,
-        error: WatchSubscriptionError,
-    ) -> Result<Next<bool>, WatchSubscriptionError> {
-        if error != WatchSubscriptionError::from(IoError::Conflict) {
-            return Err(error);
-        }
-        if !self.retried {
-            self.retried = true;
-            return Ok(self.rows());
-        }
-        let name = self.change.name();
-        let error = format!("watch subscription {name} conflicted twice");
-        Err(WatchSubscriptionError::Storage(error))
+impl WatchRowsOperation {
+    fn write(&mut self) -> Result<Next<bool>, WatchSubscriptionError> {
+        let generation = self.ids.mint(self.now_ms);
+        let writes = self
+            .change
+            .writes(self.replication.as_ref(), generation)
+            .map_err(WatchSubscriptionError::Storage)?;
+        self.state = RowsState::Write;
+        Ok(Next::Call(IoCall::Write(writes)))
     }
 }
 
-impl Operation for StoreWatchOperation {
-    type Output = bool;
-    type Error = WatchSubscriptionError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
-        Ok(self.rows())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
-        match result.child::<bool, WatchSubscriptionError>()? {
-            // The changes are stored; a failed schedule waits for the drain's own re-arm.
-            Ok(true) if self.replication.is_some() => Ok(Next::Then {
-                output: true,
-                calls: vec![IoCall::from(schedule_drain_effect())],
-            }),
-            Ok(changed) => Ok(Next::Done(changed)),
-            Err(error) => self.failed(error),
-        }
-    }
+/// What to store.
+#[derive(Clone, Debug, PartialEq)]
+enum Change {
+    Create(Box<WatchSubscription>),
+    Delete { owner: UserId, watch_id: Ulid },
 }
 
-/// Creates a watch on the holder: the holder checks the owner's READ on the watched path itself,
-/// since a proxying peer's assertion is not authority, then stores the watch and its replication.
-#[derive(Debug, PartialEq)]
-pub struct CreateWatchOperation {
-    subscription: WatchSubscription,
-    replication: Option<WatchReplication>,
-    storing: bool,
-}
-
-impl CreateWatchOperation {
-    pub fn new(
-        (watch_id, outbox_id): (Ulid, Ulid),
-        local: aruna_core::id::NodeId,
-        owner: UserId,
-        (path_prefix, event_mask): (String, WatchEventMask),
-        authorization: WatchAuthorizationBinding,
-        now_ms: u64,
-    ) -> Result<Self, WatchSubscriptionError> {
-        let subscription = validated_subscription(
-            watch_id,
-            owner,
-            path_prefix,
-            event_mask,
-            now_ms,
-            authorization,
-        )?;
-        let replication = watch_upsert_replication((local, outbox_id), &subscription)?;
-        Ok(Self {
-            subscription,
-            replication: Some(replication),
-            storing: false,
-        })
-    }
-}
-
-impl Operation for CreateWatchOperation {
-    type Output = WatchSubscription;
-    type Error = WatchSubscriptionError;
-
-    fn first(&mut self) -> Result<Next<WatchSubscription>, WatchSubscriptionError> {
-        let owner = self.subscription.owner;
-        let auth = AuthContext {
-            user_id: owner,
-            realm_id: owner.realm_id,
-            path_restrictions: None,
-            session: None,
-        };
-        let watch = &self.subscription;
-        let check = WatchCheckOperation::creation(
-            owner.realm_id,
-            &auth,
-            &watch.path_prefix,
-            watch.event_mask,
-        );
-        Ok(Next::Call(IoCall::child(check)))
+impl Change {
+    fn owner(&self) -> UserId {
+        match self {
+            Change::Create(subscription) => subscription.owner,
+            Change::Delete { owner, .. } => *owner,
+        }
     }
 
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<WatchSubscription>, WatchSubscriptionError> {
-        if self.storing {
-            result.child::<bool, WatchSubscriptionError>()??;
-            return Ok(Next::Done(self.subscription.clone()));
+    fn watch_id(&self) -> Ulid {
+        match self {
+            Change::Create(subscription) => subscription.watch_id,
+            Change::Delete { watch_id, .. } => *watch_id,
         }
-        let check = result.child::<WatchAuthorization, WatchCheckError>()?;
-        match check.map_err(|error| WatchSubscriptionError::Storage(error.to_string()))? {
-            WatchAuthorization::Authorized => {}
-            WatchAuthorization::Denied(reason) => {
-                return Err(WatchSubscriptionError::Unauthorized(reason.metric_reason()));
-            }
-            WatchAuthorization::Unavailable(error) => {
-                return Err(WatchSubscriptionError::AuthorizationUnavailable(error));
-            }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Change::Create(_) => "create",
+            Change::Delete { .. } => "delete",
         }
-        self.storing = true;
-        let store = StoreWatchOperation::create(self.subscription.clone(), self.replication.take());
-        Ok(Next::Call(IoCall::child(store)))
+    }
+
+    /// The rows written with the change: the subscription on create, the interest marker,
+    /// and the replication revision and outbox rows on the holder.
+    fn writes(
+        &self,
+        replication: Option<&WatchReplication>,
+        generation: Ulid,
+    ) -> Result<Vec<(KeySpace, Key, Value)>, String> {
+        let mut writes = Vec::with_capacity(4);
+        if let Change::Create(subscription) = self {
+            writes.push(watch_write_entry(subscription).map_err(|error| error.to_string())?);
+        }
+        writes.push(dirty_marker_write(self.owner().realm_id, generation));
+        if let Some(replication) = replication {
+            let target = watch_subscription_target(self.owner(), self.watch_id());
+            let revision = sync_revision_entry(&target, &replication.revision)
+                .map_err(|error| error.to_string())?;
+            let outbox =
+                outbox_write_entry(&replication.outbox).map_err(|error| error.to_string())?;
+            writes.push(revision);
+            writes.push(outbox);
+        }
+        Ok(writes)
     }
 }
 

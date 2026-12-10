@@ -32,6 +32,8 @@ use super::repository::{base_entry, base_key};
 
 pub(super) type Blob = BackendStream<Result<Bytes, StreamError>>;
 
+type DownloadTurn = Result<Next<usize>, IoError>;
+
 /// Why a remote version could not be read; the text is shown on the entry.
 #[derive(Debug, Error, PartialEq)]
 #[error("{0}")]
@@ -41,111 +43,6 @@ impl From<IoError> for FetchError {
     fn from(error: IoError) -> Self {
         Self(error.to_string())
     }
-}
-
-/// Reads one remote version from the folder's realm node. A member keeping only the record of
-/// a distributed version names a holder of its bytes, which is asked once.
-#[derive(Debug, PartialEq)]
-pub(super) struct FetchRemoteOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    owner: aruna_core::user::id::UserId,
-    bucket: String,
-    key: String,
-    version: Ulid,
-    request: Option<BaoReadRequest>,
-    redirected: bool,
-}
-
-impl FetchRemoteOperation {
-    pub(super) fn new(
-        realm_id: RealmId,
-        folder: &SyncedFolder,
-        relative: &str,
-        version: Ulid,
-    ) -> Self {
-        Self {
-            realm_id,
-            node_id: folder.remote.node_id,
-            owner: folder.created_by,
-            bucket: folder.remote.bucket.clone(),
-            key: folder.remote.remote_key(relative),
-            version,
-            request: None,
-            redirected: false,
-        }
-    }
-}
-
-impl Operation for FetchRemoteOperation {
-    type Output = Blob;
-    type Error = FetchError;
-
-    fn first(&mut self) -> Result<Next<Blob>, FetchError> {
-        let source = VersionedObjectArn::new(
-            self.realm_id,
-            self.node_id,
-            self.bucket.clone(),
-            self.key.clone(),
-            self.version,
-        )
-        .map_err(|error| FetchError(error.to_string()))?;
-        let request = BaoReadRequest {
-            auth_context: AuthContext {
-                user_id: self.owner,
-                realm_id: self.realm_id,
-                path_restrictions: None,
-                session: None,
-            },
-            realm_id: self.realm_id,
-            target: BaoReadTarget::ExactVersion(source),
-            expected_blake3: None,
-            metadata_only: false,
-            destination: None,
-            known_refs: Vec::new(),
-            range: None,
-            disallow_encrypted: false,
-        };
-        self.request = Some(request.clone());
-        let read = ManagedReadOperation::new(self.node_id, request);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Blob>, FetchError> {
-        match result.child::<BaoReadOutput, BaoReadError>()? {
-            Ok(BaoReadOutput::Stream { blob, .. }) => Ok(Next::Done(blob)),
-            Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => Err(FetchError(
-                "the remote version returned no bytes".to_string(),
-            )),
-            Err(BaoReadError::Refused(BaoReadRefusal::HeldBy { holder, set_id }))
-                if !self.redirected =>
-            {
-                self.redirected = true;
-                let request = self.request.take().ok_or(IoError::Unfinished)?;
-                let held = BaoReadRequest {
-                    target: BaoReadTarget::Version {
-                        set_id,
-                        version_id: self.version,
-                    },
-                    ..request
-                };
-                let read = ManagedReadOperation::new(holder, held);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            Err(error) => {
-                debug!(key = %self.key, %error, "Could not read the remote version");
-                Err(FetchError(error.to_string()))
-            }
-        }
-    }
-}
-
-/// What the pending call of applying the downloads answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DownloadStep {
-    Fetch,
-    Write,
-    Mark,
 }
 
 /// Fetches every planned remote version and writes it under its guard. Answers how many
@@ -160,7 +57,42 @@ pub struct ApplyDownloadsOperation {
     applied: usize,
 }
 
-type DownloadTurn = Result<Next<usize>, IoError>;
+/// What the pending call of applying the downloads answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DownloadStep {
+    Fetch,
+    Write,
+    Mark,
+}
+
+impl Operation for ApplyDownloadsOperation {
+    type Output = usize;
+    type Error = IoError;
+
+    fn first(&mut self) -> DownloadTurn {
+        self.next_download()
+    }
+
+    fn next(&mut self, result: IoResult) -> DownloadTurn {
+        match self.step {
+            DownloadStep::Fetch => match result.child::<Blob, FetchError>()? {
+                Ok(blob) => self.write(blob),
+                Err(error) => self.mark(error.to_string()),
+            },
+            DownloadStep::Write => {
+                let outcome = result.child::<MaterializeOutcome, MaterializeError>()?;
+                self.written(outcome);
+                self.next_download()
+            }
+            DownloadStep::Mark => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(%error, "Could not store the failed download row");
+                }
+                self.next_download()
+            }
+        }
+    }
+}
 
 impl ApplyDownloadsOperation {
     pub fn new(realm_id: RealmId, folder: SyncedFolder, downloads: Vec<Download>) -> Self {
@@ -233,31 +165,99 @@ impl ApplyDownloadsOperation {
     }
 }
 
-impl Operation for ApplyDownloadsOperation {
-    type Output = usize;
-    type Error = IoError;
+/// Reads one remote version from the folder's realm node. A member keeping only the record of
+/// a distributed version names a holder of its bytes, which is asked once.
+#[derive(Debug, PartialEq)]
+pub(super) struct FetchRemoteOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    owner: aruna_core::user::id::UserId,
+    bucket: String,
+    key: String,
+    version: Ulid,
+    request: Option<BaoReadRequest>,
+    redirected: bool,
+}
 
-    fn first(&mut self) -> DownloadTurn {
-        self.next_download()
+impl Operation for FetchRemoteOperation {
+    type Output = Blob;
+    type Error = FetchError;
+
+    fn first(&mut self) -> Result<Next<Blob>, FetchError> {
+        let source = VersionedObjectArn::new(
+            self.realm_id,
+            self.node_id,
+            self.bucket.clone(),
+            self.key.clone(),
+            self.version,
+        )
+        .map_err(|error| FetchError(error.to_string()))?;
+        let request = BaoReadRequest {
+            auth_context: AuthContext {
+                user_id: self.owner,
+                realm_id: self.realm_id,
+                path_restrictions: None,
+                session: None,
+            },
+            realm_id: self.realm_id,
+            target: BaoReadTarget::ExactVersion(source),
+            expected_blake3: None,
+            metadata_only: false,
+            destination: None,
+            known_refs: Vec::new(),
+            range: None,
+            disallow_encrypted: false,
+        };
+        self.request = Some(request.clone());
+        let read = ManagedReadOperation::new(self.node_id, request);
+        Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn next(&mut self, result: IoResult) -> DownloadTurn {
-        match self.step {
-            DownloadStep::Fetch => match result.child::<Blob, FetchError>()? {
-                Ok(blob) => self.write(blob),
-                Err(error) => self.mark(error.to_string()),
-            },
-            DownloadStep::Write => {
-                let outcome = result.child::<MaterializeOutcome, MaterializeError>()?;
-                self.written(outcome);
-                self.next_download()
+    fn next(&mut self, result: IoResult) -> Result<Next<Blob>, FetchError> {
+        match result.child::<BaoReadOutput, BaoReadError>()? {
+            Ok(BaoReadOutput::Stream { blob, .. }) => Ok(Next::Done(blob)),
+            Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => Err(FetchError(
+                "the remote version returned no bytes".to_string(),
+            )),
+            Err(BaoReadError::Refused(BaoReadRefusal::HeldBy { holder, set_id }))
+                if !self.redirected =>
+            {
+                self.redirected = true;
+                let request = self.request.take().ok_or(IoError::Unfinished)?;
+                let held = BaoReadRequest {
+                    target: BaoReadTarget::Version {
+                        set_id,
+                        version_id: self.version,
+                    },
+                    ..request
+                };
+                let read = ManagedReadOperation::new(holder, held);
+                Ok(Next::Call(IoCall::child(read)))
             }
-            DownloadStep::Mark => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(%error, "Could not store the failed download row");
-                }
-                self.next_download()
+            Err(error) => {
+                debug!(key = %self.key, %error, "Could not read the remote version");
+                Err(FetchError(error.to_string()))
             }
+        }
+    }
+}
+
+impl FetchRemoteOperation {
+    pub(super) fn new(
+        realm_id: RealmId,
+        folder: &SyncedFolder,
+        relative: &str,
+        version: Ulid,
+    ) -> Self {
+        Self {
+            realm_id,
+            node_id: folder.remote.node_id,
+            owner: folder.created_by,
+            bucket: folder.remote.bucket.clone(),
+            key: folder.remote.remote_key(relative),
+            version,
+            request: None,
+            redirected: false,
         }
     }
 }
@@ -270,18 +270,6 @@ struct MarkFailedOperation {
     message: String,
     writing: bool,
     now_ms: u64,
-}
-
-impl MarkFailedOperation {
-    fn new(folder_id: Ulid, relative: String, message: String) -> Self {
-        Self {
-            now_ms: 0,
-            folder_id,
-            relative,
-            message,
-            writing: false,
-        }
-    }
 }
 
 impl Operation for MarkFailedOperation {
@@ -322,6 +310,18 @@ impl Operation for MarkFailedOperation {
         let row = base_entry(self.folder_id, &self.relative, &base).map_err(codec)?;
         self.writing = true;
         Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+}
+
+impl MarkFailedOperation {
+    fn new(folder_id: Ulid, relative: String, message: String) -> Self {
+        Self {
+            now_ms: 0,
+            folder_id,
+            relative,
+            message,
+            writing: false,
+        }
     }
 }
 
