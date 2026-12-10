@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::BAO_BLOCK_SIZE;
 use super::BlobHandler;
 use super::backend::rebuild_backend_path;
 use super::control_plane::{
@@ -41,8 +42,6 @@ use ulid::Ulid;
 
 /// A copy to serve: its location, the root it must hash to, and the range to serve of it.
 pub(super) type ServeTarget = (BackendLocation, [u8; 32], Option<Range<u64>>);
-
-use super::BAO_BLOCK_SIZE;
 
 /// Outboards kept for reuse; with [`OUTBOARD_BYTES`] at most 64 MiB of memory.
 const OUTBOARD_ENTRIES: usize = 256;
