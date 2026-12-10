@@ -12,6 +12,61 @@ pub const MAX_EXPANSIONS: usize = 32;
 /// Largest repeat count.
 pub const MAX_COUNT: usize = 64;
 
+/// Checks that `pattern` is well formed and within the limits.
+pub fn check_glob(pattern: &str) -> Result<(), String> {
+    compile(pattern).map(|_| ())
+}
+
+/// Matches the whole name against the pattern; a malformed pattern matches nothing.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    let Ok(machine) = compile(pattern) else {
+        return false;
+    };
+    let mut states = machine.close([0]);
+    for c in name.chars() {
+        let next = states.iter().flat_map(|state| &machine.edges[*state]);
+        let next = next
+            .filter(|(class, _)| class.accepts(c))
+            .map(|(_, to)| *to);
+        states = machine.close(next.collect::<Vec<_>>());
+        if states.is_empty() {
+            return false;
+        }
+    }
+    states.contains(&machine.accept())
+}
+
+/// Whether some name matches both patterns, by walking both graphs side by side.
+pub fn globs_overlap(left: &str, right: &str) -> bool {
+    let (Ok(a), Ok(b)) = (compile(left), compile(right)) else {
+        return false;
+    };
+    let mut seen = HashSet::new();
+    let mut stack = vec![(0, 0)];
+    while let Some((i, j)) = stack.pop() {
+        let pairs = a.close([i]).into_iter().flat_map(|i| {
+            let b = &b;
+            b.close([j]).into_iter().map(move |j| (i, j))
+        });
+        for (i, j) in pairs.collect::<Vec<_>>() {
+            if !seen.insert((i, j)) {
+                continue;
+            }
+            if i == a.accept() && j == b.accept() {
+                return true;
+            }
+            for (x, to_a) in &a.edges[i] {
+                for (y, to_b) in &b.edges[j] {
+                    if x.meets(y) {
+                        stack.push((*to_a, *to_b));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// One character a pattern accepts at a position.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Class {
@@ -78,24 +133,6 @@ impl Class {
             }
         }
     }
-}
-
-/// Whether the negated `set` refuses every file name character of `range`; `/` never counts.
-fn covered((lo, hi): (char, char), set: &Class) -> bool {
-    let Class::Set { ranges, .. } = set else {
-        return false;
-    };
-    let mut ranges = ranges.clone();
-    ranges.push(('/', '/'));
-    ranges.sort();
-    let mut next = lo as u32;
-    for (start, end) in ranges {
-        if start as u32 > next {
-            break;
-        }
-        next = next.max(end as u32 + 1);
-    }
-    next > hi as u32
 }
 
 /// A pattern as a graph of states: edges consume one character, jumps consume none.
@@ -281,59 +318,22 @@ fn repeat(machine: &mut Machine, from: usize, class: Class, body: &str) -> Resul
     Ok(end)
 }
 
-/// Checks that `pattern` is well formed and within the limits.
-pub fn check_glob(pattern: &str) -> Result<(), String> {
-    compile(pattern).map(|_| ())
-}
-
-/// Matches the whole name against the pattern; a malformed pattern matches nothing.
-pub fn glob_match(pattern: &str, name: &str) -> bool {
-    let Ok(machine) = compile(pattern) else {
+/// Whether the negated `set` refuses every file name character of `range`; `/` never counts.
+fn covered((lo, hi): (char, char), set: &Class) -> bool {
+    let Class::Set { ranges, .. } = set else {
         return false;
     };
-    let mut states = machine.close([0]);
-    for c in name.chars() {
-        let next = states.iter().flat_map(|state| &machine.edges[*state]);
-        let next = next
-            .filter(|(class, _)| class.accepts(c))
-            .map(|(_, to)| *to);
-        states = machine.close(next.collect::<Vec<_>>());
-        if states.is_empty() {
-            return false;
+    let mut ranges = ranges.clone();
+    ranges.push(('/', '/'));
+    ranges.sort();
+    let mut next = lo as u32;
+    for (start, end) in ranges {
+        if start as u32 > next {
+            break;
         }
+        next = next.max(end as u32 + 1);
     }
-    states.contains(&machine.accept())
-}
-
-/// Whether some name matches both patterns, by walking both graphs side by side.
-pub fn globs_overlap(left: &str, right: &str) -> bool {
-    let (Ok(a), Ok(b)) = (compile(left), compile(right)) else {
-        return false;
-    };
-    let mut seen = HashSet::new();
-    let mut stack = vec![(0, 0)];
-    while let Some((i, j)) = stack.pop() {
-        let pairs = a.close([i]).into_iter().flat_map(|i| {
-            let b = &b;
-            b.close([j]).into_iter().map(move |j| (i, j))
-        });
-        for (i, j) in pairs.collect::<Vec<_>>() {
-            if !seen.insert((i, j)) {
-                continue;
-            }
-            if i == a.accept() && j == b.accept() {
-                return true;
-            }
-            for (x, to_a) in &a.edges[i] {
-                for (y, to_b) in &b.edges[j] {
-                    if x.meets(y) {
-                        stack.push((*to_a, *to_b));
-                    }
-                }
-            }
-        }
-    }
-    false
+    next > hi as u32
 }
 
 #[cfg(test)]
