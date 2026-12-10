@@ -15,6 +15,13 @@ use crate::startup::listeners::{
 };
 use crate::startup::resources::NodeResources;
 
+pub async fn run_node() -> Result<ProcessOutcome, Box<dyn std::error::Error>> {
+    let mut signals = SignalTasks::install();
+    let outcome = run_node_owned(&mut signals).await;
+    signals.finish().await;
+    outcome
+}
+
 /// What the node process accomplished, mapped to one exit behavior by the
 /// process entry.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,15 +104,6 @@ pub fn supervision(service: Service) -> ServiceExit {
         | Service::Smb
         | Service::Nfs => ServiceExit::StopsNode,
         Service::SessionS3 | Service::Ops => ServiceExit::ReportedOnly,
-    }
-}
-
-/// Applies the policy to one observed exit: `Some` stops the node with that
-/// message, `None` reports it and keeps serving.
-fn exit_effect(service: Service, message: &str) -> Option<&str> {
-    match supervision(service) {
-        ServiceExit::StopsNode => Some(message),
-        ServiceExit::ReportedOnly => None,
     }
 }
 
@@ -193,11 +191,15 @@ impl SignalTasks {
     }
 }
 
-pub async fn run_node() -> Result<ProcessOutcome, Box<dyn std::error::Error>> {
-    let mut signals = SignalTasks::install();
-    let outcome = run_node_owned(&mut signals).await;
-    signals.finish().await;
-    outcome
+/// The long-lived listeners the node supervises once its start has run.
+struct Listeners {
+    rest: Option<tokio::task::JoinHandle<Result<(), aruna_api::error::ServerSetupError>>>,
+    s3: Option<aruna_api::s3::server::S3ServerHandle>,
+    portal: Option<tokio::task::JoinHandle<()>>,
+    session_s3: Option<aruna_api::s3::server::S3ServerHandle>,
+    smb: Option<aruna_smb::SmbServerHandle>,
+    nfs: Option<aruna_nfs::NfsServerHandle>,
+    https: Option<aruna_api::https::listener::HttpsHandle>,
 }
 
 async fn run_node_owned(
@@ -396,17 +398,6 @@ async fn run_node_owned(
     })
 }
 
-/// The long-lived listeners the node supervises once its start has run.
-struct Listeners {
-    rest: Option<tokio::task::JoinHandle<Result<(), aruna_api::error::ServerSetupError>>>,
-    s3: Option<aruna_api::s3::server::S3ServerHandle>,
-    portal: Option<tokio::task::JoinHandle<()>>,
-    session_s3: Option<aruna_api::s3::server::S3ServerHandle>,
-    smb: Option<aruna_smb::SmbServerHandle>,
-    nfs: Option<aruna_nfs::NfsServerHandle>,
-    https: Option<aruna_api::https::listener::HttpsHandle>,
-}
-
 /// Waits until serving ends and answers the failure that ended it. Every long-lived server exit
 /// is classified by the one named policy: a `StopsNode` exit ends serving with its message, a
 /// `ReportedOnly` exit is logged. A start that already failed ends at once, healthy listeners or not.
@@ -466,6 +457,15 @@ async fn supervise(
         }
     }
     None
+}
+
+/// Applies the policy to one observed exit: `Some` stops the node with that
+/// message, `None` reports it and keeps serving.
+fn exit_effect(service: Service, message: &str) -> Option<&str> {
+    match supervision(service) {
+        ServiceExit::StopsNode => Some(message),
+        ServiceExit::ReportedOnly => None,
+    }
 }
 
 /// Decides the armed wipe: an unfinished shutdown declines the destructive
