@@ -19,6 +19,126 @@ use crate::structs::identity::realm::RealmId;
 use crate::types::{GroupId, Key};
 use crate::user::id::UserId;
 
+/// One workflow run of a group on this node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunRecord {
+    pub run_id: Ulid,
+    /// The realm the run was admitted in, which its permission checks name.
+    pub realm_id: RealmId,
+    pub group_id: GroupId,
+    pub workflow_id: Ulid,
+    pub workflow_name: String,
+    pub version: u32,
+    /// The first run of the lineage this run belongs to; a new lineage starts with the run.
+    pub lineage: Ulid,
+    pub state: RunState,
+    pub node_id: NodeId,
+    pub created_by: UserId,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub error: Option<String>,
+    pub values_json: String,
+    /// The pinned inputs of the request, as JSON text.
+    pub inputs_json: Option<String>,
+    pub output: Option<RunOutput>,
+    /// The files the run delivered to its output.
+    pub outputs: Vec<RunFile>,
+    pub provenance_crate: bool,
+    pub provenance_document_id: Option<Ulid>,
+    pub provenance_status: Option<String>,
+    /// The sequence of the newest event row; event sequences start at 1.
+    pub last_event_seq: u64,
+    pub local_only: bool,
+    pub origin: Option<RunOrigin>,
+    pub parent_job_id: Option<JobId>,
+    pub claim_token_digest: Option<String>,
+    /// Coordinator attempts started so far.
+    pub attempts: u32,
+    /// The task counts of each step, in the order the steps first appeared.
+    pub steps: Vec<StepRecord>,
+    /// The run this run resumes; finished tasks of its lineage are not run again.
+    pub resumes_run_id: Option<Ulid>,
+    /// The run this run repeats from the same sources, values and images.
+    pub repeats_run_id: Option<Ulid>,
+    pub cache_scope: CacheScope,
+    /// The site the request placed the run's tasks at; a task names no other site.
+    #[serde(default)]
+    pub placement_site: Option<String>,
+    /// An input or the output bucket encrypts: the run reuses no other run's tasks, keeps its task
+    /// files in the output bucket and publishes no group document of its crate.
+    #[serde(default)]
+    pub protected: bool,
+    /// When the run first turned running.
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    /// Vault secret bindings of the run, by workflow secret name; carries only references.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, WorkflowSecretBinding>,
+    /// Caller path restrictions captured at admission and enforced throughout execution.
+    #[serde(default)]
+    pub path_restrictions: Option<Vec<PathRestriction>>,
+    /// Remote pinned inputs resolved and granted at admission for reuse by child tasks.
+    #[serde(default)]
+    pub captured_remote: Vec<PrecapturedInput>,
+    /// Versioned file entries captured from directory-valued parameters for cross-node resume.
+    #[serde(default)]
+    pub directory_pins: Vec<DirectoryPin>,
+    /// Admitted directory prefixes (including empty directories) captured at run start.
+    #[serde(default)]
+    pub directory_roots: Vec<DirectoryRoot>,
+    /// Resolved `(tool_id, version)` pairs a composed workflow lowered against for this run.
+    #[serde(default)]
+    pub used_tools: Vec<(String, String)>,
+    /// Compute and concurrency caps captured at admission from an applet or automation.
+    #[serde(default)]
+    pub limits: Option<RunLimits>,
+    /// Automation firing that started this workflow run, when triggered automatically.
+    #[serde(default)]
+    pub automation: Option<AutomationOrigin>,
+    /// Direct applet start origin, when started by a visitor through an applet.
+    #[serde(default)]
+    pub applet: Option<AppletOrigin>,
+}
+
+impl WorkflowRunRecord {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    /// Decodes a postcard row and rejects trailing bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
+        match postcard::take_from_bytes::<Self>(bytes) {
+            Ok((record, [])) => Ok(record),
+            Ok(_) => Err(ConversionError::from(
+                postcard::Error::DeserializeBadEncoding,
+            )),
+            Err(err) => Err(ConversionError::from(err)),
+        }
+    }
+
+    /// Applet visitor-run index key for this run when an applet visitor triggered it.
+    pub fn visitor_index_key(&self) -> Option<Key> {
+        if let Some(applet) = &self.applet {
+            let visitor = applet.visitor.as_deref()?;
+            return Some(crate::applet::record::visitor_run_key(
+                applet.applet_id,
+                visitor,
+                self.run_id,
+            ));
+        }
+        if let Some(automation) = &self.automation {
+            let applet_id = automation.applet_id?;
+            let visitor = automation.visitor.as_deref()?;
+            return Some(crate::applet::record::visitor_run_key(
+                applet_id,
+                visitor,
+                self.run_id,
+            ));
+        }
+        None
+    }
+}
+
 /// One remote pin resolved and granted at workflow admission, keyed by the requested pin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrecapturedInput {
@@ -362,126 +482,6 @@ pub struct AppletOrigin {
     pub visitor: Option<String>,
 }
 
-/// One workflow run of a group on this node.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowRunRecord {
-    pub run_id: Ulid,
-    /// The realm the run was admitted in, which its permission checks name.
-    pub realm_id: RealmId,
-    pub group_id: GroupId,
-    pub workflow_id: Ulid,
-    pub workflow_name: String,
-    pub version: u32,
-    /// The first run of the lineage this run belongs to; a new lineage starts with the run.
-    pub lineage: Ulid,
-    pub state: RunState,
-    pub node_id: NodeId,
-    pub created_by: UserId,
-    pub created_at_ms: u64,
-    pub finished_at_ms: Option<u64>,
-    pub error: Option<String>,
-    pub values_json: String,
-    /// The pinned inputs of the request, as JSON text.
-    pub inputs_json: Option<String>,
-    pub output: Option<RunOutput>,
-    /// The files the run delivered to its output.
-    pub outputs: Vec<RunFile>,
-    pub provenance_crate: bool,
-    pub provenance_document_id: Option<Ulid>,
-    pub provenance_status: Option<String>,
-    /// The sequence of the newest event row; event sequences start at 1.
-    pub last_event_seq: u64,
-    pub local_only: bool,
-    pub origin: Option<RunOrigin>,
-    pub parent_job_id: Option<JobId>,
-    pub claim_token_digest: Option<String>,
-    /// Coordinator attempts started so far.
-    pub attempts: u32,
-    /// The task counts of each step, in the order the steps first appeared.
-    pub steps: Vec<StepRecord>,
-    /// The run this run resumes; finished tasks of its lineage are not run again.
-    pub resumes_run_id: Option<Ulid>,
-    /// The run this run repeats from the same sources, values and images.
-    pub repeats_run_id: Option<Ulid>,
-    pub cache_scope: CacheScope,
-    /// The site the request placed the run's tasks at; a task names no other site.
-    #[serde(default)]
-    pub placement_site: Option<String>,
-    /// An input or the output bucket encrypts: the run reuses no other run's tasks, keeps its task
-    /// files in the output bucket and publishes no group document of its crate.
-    #[serde(default)]
-    pub protected: bool,
-    /// When the run first turned running.
-    #[serde(default)]
-    pub started_at_ms: Option<u64>,
-    /// Vault secret bindings of the run, by workflow secret name; carries only references.
-    #[serde(default)]
-    pub secrets: BTreeMap<String, WorkflowSecretBinding>,
-    /// Caller path restrictions captured at admission and enforced throughout execution.
-    #[serde(default)]
-    pub path_restrictions: Option<Vec<PathRestriction>>,
-    /// Remote pinned inputs resolved and granted at admission for reuse by child tasks.
-    #[serde(default)]
-    pub captured_remote: Vec<PrecapturedInput>,
-    /// Versioned file entries captured from directory-valued parameters for cross-node resume.
-    #[serde(default)]
-    pub directory_pins: Vec<DirectoryPin>,
-    /// Admitted directory prefixes (including empty directories) captured at run start.
-    #[serde(default)]
-    pub directory_roots: Vec<DirectoryRoot>,
-    /// Resolved `(tool_id, version)` pairs a composed workflow lowered against for this run.
-    #[serde(default)]
-    pub used_tools: Vec<(String, String)>,
-    /// Compute and concurrency caps captured at admission from an applet or automation.
-    #[serde(default)]
-    pub limits: Option<RunLimits>,
-    /// Automation firing that started this workflow run, when triggered automatically.
-    #[serde(default)]
-    pub automation: Option<AutomationOrigin>,
-    /// Direct applet start origin, when started by a visitor through an applet.
-    #[serde(default)]
-    pub applet: Option<AppletOrigin>,
-}
-
-impl WorkflowRunRecord {
-    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(self)?)
-    }
-
-    /// Decodes a postcard row and rejects trailing bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        match postcard::take_from_bytes::<Self>(bytes) {
-            Ok((record, [])) => Ok(record),
-            Ok(_) => Err(ConversionError::from(
-                postcard::Error::DeserializeBadEncoding,
-            )),
-            Err(err) => Err(ConversionError::from(err)),
-        }
-    }
-
-    /// Applet visitor-run index key for this run when an applet visitor triggered it.
-    pub fn visitor_index_key(&self) -> Option<Key> {
-        if let Some(applet) = &self.applet {
-            let visitor = applet.visitor.as_deref()?;
-            return Some(crate::applet::record::visitor_run_key(
-                applet.applet_id,
-                visitor,
-                self.run_id,
-            ));
-        }
-        if let Some(automation) = &self.automation {
-            let applet_id = automation.applet_id?;
-            let visitor = automation.visitor.as_deref()?;
-            return Some(crate::applet::record::visitor_run_key(
-                applet_id,
-                visitor,
-                self.run_id,
-            ));
-        }
-        None
-    }
-}
-
 /// One task of a run, with the state of its newest attempt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowTaskRecord {
@@ -534,6 +534,15 @@ pub struct RunKeyRecord {
     pub request_digest: [u8; 32],
 }
 
+/// Where the run log of a run stands: how many pages it has and the newest change it holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogHead {
+    pub pages: u32,
+    pub entries: u32,
+    pub last_seq: Option<u64>,
+    pub begun: bool,
+}
+
 macro_rules! postcard_codec {
     ($($record:ty),*) => {$(
         impl $record {
@@ -583,15 +592,6 @@ pub fn task_key(run_id: Ulid, task_id: u64) -> Key {
 /// The row of an event: the run id, then its sequence big-endian, so rows list in order.
 pub fn event_key(run_id: Ulid, seq: u64) -> Key {
     numbered(run_id, &seq.to_be_bytes())
-}
-
-/// Where the run log of a run stands: how many pages it has and the newest change it holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogHead {
-    pub pages: u32,
-    pub entries: u32,
-    pub last_seq: Option<u64>,
-    pub begun: bool,
 }
 
 /// The row of a run log's head; it sorts after every page of the run.
@@ -665,12 +665,6 @@ pub fn cache_row(namespace: &str, task_key: &str) -> Key {
     Key::from(row)
 }
 
-fn numbered(run_id: Ulid, number: &[u8]) -> Key {
-    let mut key = run_id.to_bytes().to_vec();
-    key.extend_from_slice(number);
-    Key::from(key)
-}
-
 /// The task number a sequence-free name maps to: a stable hash with the high bit set, so it never
 /// meets a number uwe gives.
 pub fn named_task(name: &str) -> u64 {
@@ -678,6 +672,12 @@ pub fn named_task(name: &str) -> u64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&hash.as_bytes()[..8]);
     u64::from_be_bytes(bytes) | (1 << 63)
+}
+
+fn numbered(run_id: Ulid, number: &[u8]) -> Key {
+    let mut key = run_id.to_bytes().to_vec();
+    key.extend_from_slice(number);
+    Key::from(key)
 }
 
 #[cfg(test)]
