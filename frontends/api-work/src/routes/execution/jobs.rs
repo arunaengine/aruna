@@ -449,36 +449,6 @@ pub enum ReportUnavailableResponse {
     NotFound(ErrorResponse),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReportCursor {
-    job_id: JobId,
-    report_digest: [u8; 32],
-    last_key: Vec<u8>,
-}
-
-fn decode_report_cursor(cursor: Option<&str>) -> ServerResult<Option<ReportCursor>> {
-    cursor
-        .map(|cursor| aruna_core::cursor::decode_value(cursor).map_err(|_| ServerError::BadRequest))
-        .transpose()
-}
-
-fn encode_report_cursor(
-    job_id: JobId,
-    report_digest: [u8; 32],
-    last_key: Option<Vec<u8>>,
-) -> ServerResult<Option<String>> {
-    last_key
-        .map(|last_key| {
-            aruna_core::cursor::encode_value(&ReportCursor {
-                job_id,
-                report_digest,
-                last_key,
-            })
-            .map_err(|error| ServerError::InternalError(error.into()))
-        })
-        .transpose()
-}
-
 #[utoipa::path(
     get,
     path = "/compute/jobs",
@@ -1035,115 +1005,174 @@ pub async fn get_job(
     Ok((StatusCode::OK, Json(response)))
 }
 
-/// The `owner_node_url` of `job_urls` on the node that owns `job_id`, if known here.
-async fn owner_url(state: &ServerState, job_id: JobId) -> Option<String> {
-    let ctx = state.get_ctx();
-    // Without a network every routed read is answered by this node.
-    let owner = match ctx.net_handle {
-        Some(_) => resolve_job_owner(&ctx, job_id).await.ok()?,
-        None => state.get_node_id(),
-    };
-    node_url(state, owner, job_id).await
+#[utoipa::path(
+    delete,
+    path = "/compute/jobs/{job_id}",
+    tag = "compute/jobs",
+    summary = "Delete the caller's finished job",
+    description = r#"Removes a finished run from the run and job lists of this node.
+
+**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
+Self-scoped like the status read: only the submitter may delete, and anybody else's run answers
+404.
+
+**Behavior**
+- A run is listed only by the node that admitted it, so this call is sent to the node whose list
+  showed the run. Every client listing through that node stops seeing it on its next read.
+- The node removes the run's row, its list entry, its report rows and its local attempt records in
+  one transaction, the same rows retention pruning removes.
+- A run of a replicated family first gets a signed deletion record in its history, so a read by
+  id answers 404 on every node that received it. The history itself stays on the nodes that hold
+  it; captured outputs and the run dataset are not deleted. When the record cannot be written,
+  the run is kept and the call answers 503, so a retry records it again.
+- Repeating the call answers 404 once the run is gone.
+
+- Any other job of the caller, such as a staging import, is taken off the list at once and its
+  rows are removed by the next prune pass, so a read by id may still find it for a moment.
+
+**Limits**
+- An execution can be deleted once it succeeded, failed or was cancelled; another job once it
+  stopped, including `indeterminate`. A live job answers 409 naming its state: cancel it first.
+  A run whose container cleanup is still queued answers 409 as well."#,
+    params(("job_id" = String, Path, description = "Job id as returned at submission, for example `01JJRSTVWXYZ0123456789ABCD`")),
+    responses(
+        (status = 204, description = "The run was removed from this node's lists"),
+        (status = 400, description = "The job id is malformed", body = ErrorResponse),
+        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
+        (status = 404, description = "This node lists no such run of the caller; absence and foreign ownership are deliberately indistinguishable", body = ErrorResponse),
+        (status = 409, description = "The job is still live, named by its state, or a run's container cleanup is still queued; cancel it or retry once it settled", body = ErrorResponse),
+        (status = 503, description = "The run's deletion could not be recorded in its replicated history, so the run was kept; retryable", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn delete_job(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Path(job_id): Path<String>,
+) -> ServerResult<StatusCode> {
+    let job_id = crate::jobs::parse_job_id(&job_id).map_err(ServerError::from)?;
+    let outcome = delete_owned_run(&state.get_ctx(), &auth, job_id)
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    match outcome {
+        RunDelete::Deleted => Ok(StatusCode::NO_CONTENT),
+        RunDelete::Unrecorded(error) => Err(ServerError::ServiceUnavailableReason(format!(
+            "the run's deletion could not be recorded, so it was kept; retry: {error}"
+        ))),
+        RunDelete::NotFound => Err(ServerError::NotFound),
+        RunDelete::Unfinished(state) => Err(ServerError::Conflict(format!(
+            "the job is {}; cancel it before deleting it",
+            state.name()
+        ))),
+        RunDelete::CleanupPending => Err(ServerError::Conflict(
+            "the run's container cleanup is still queued; retry once it settled".to_string(),
+        )),
+    }
 }
 
-async fn node_url(state: &ServerState, node_id: NodeId, job_id: JobId) -> Option<String> {
-    if node_id == state.get_node_id() {
-        return job_urls(state, job_id)
-            .await
-            .ok()
-            .map(|urls| urls.owner_node_url);
-    }
-    let documents = drive(
-        ReadInfoOperation::new(vec![node_id]),
-        state.get_ctx().as_ref(),
+#[utoipa::path(
+    post,
+    path = "/compute/jobs/{job_id}/cancel",
+    tag = "compute/jobs",
+    summary = "Request cancellation of the caller's job",
+    description = r#"Records a cancellation request on the caller's job; it does not stop the work synchronously.
+
+**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
+Self-scoped like the status read: only the submitter may cancel, and anybody else's job answers
+404.
+
+**Behavior**
+- Cancellation is asynchronous: 202 means the request was durably recorded on the job, not that
+  work has stopped.
+- A job that never started is settled immediately, while one already running is asked to stop and
+  reaches `cancelled` some time later, and may still finish on its own first, so the caller polls
+  the status to learn the outcome.
+- The call is idempotent: repeating it on a job that is still live keeps answering 202 with
+  `cancel_requested` true, and a job that has already reached a terminal state answers 200 with
+  that state unchanged.
+- Cancelling a distributed execution job publishes an append-only cancellation intent into its
+  replicated family, which every holder observes and which suppresses further launches; it never
+  claims that a partitioned execution stopped.
+- An execution that already holds a receipt may still finish, and that late success stays visible
+  with `cancel_requested` true rather than being erased.
+- Cancellation of any other job stays anchored to the node that owns it."#,
+    params(("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404")),
+    responses(
+        (
+            status = 202,
+            description = "Cancellation was recorded on the job; it is not stopped yet, poll the status for the outcome",
+            body = JobStatusResponse,
+            example = json!({
+                "job_id": "01JJRSTVWXYZ0123456789ABCD",
+                "kind": "execution",
+                "state": "running",
+                "attempts": 1,
+                "cancel_requested": true,
+                "created_at": "2026-04-09T14:23:11.123+00:00",
+                "updated_at": "2026-04-09T14:29:55.004+00:00",
+                "progress": {
+                    "current": 3,
+                    "total": 5,
+                    "unit": "phases"
+                },
+                "workspace_mode": "none"
+            })
+        ),
+        (
+            status = 200,
+            description = "The job had already finished, so nothing was cancelled and its terminal state is returned unchanged",
+            body = JobStatusResponse,
+            example = json!({
+                "job_id": "01JJRSTVWXYZ0123456789ABCD",
+                "kind": "execution",
+                "state": "succeeded",
+                "attempts": 1,
+                "cancel_requested": false,
+                "created_at": "2026-04-09T14:23:11.123+00:00",
+                "updated_at": "2026-04-09T14:31:47.902+00:00",
+                "finished_at": "2026-04-09T14:31:47.902+00:00",
+                "progress": {
+                    "current": 5,
+                    "total": 5,
+                    "unit": "phases"
+                },
+                "workspace_mode": "none"
+            })
+        ),
+        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
+        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
+        (status = 404, description = "No such job, or it was submitted by somebody else; absence and foreign ownership are deliberately indistinguishable", body = ErrorResponse),
+        (status = 503, description = "The node owning this job could not be reached, so no cancellation was recorded; retryable, the caller may repeat the request", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn cancel_job(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path(job_id): Path<String>,
+) -> ServerResult<(StatusCode, Json<JobStatusResponse>)> {
+    let job_id = crate::jobs::parse_job_id(&job_id).map_err(ServerError::from)?;
+
+    let outcome = cancel_job_routed(
+        &state.get_ctx(),
+        &state.jobs_runtime(),
+        auth.user_id,
+        job_id,
+        forwarded_job_auth(bearer)?,
     )
     .await
-    .ok()?;
-    let published = documents.get(&node_id)?.urls.api.clone()?;
-    // The owner derives its url from this published one, which is absolute, so no address is used.
-    let unused = SocketAddr::from(([0, 0, 0, 0], 0));
-    Some(RestInterfaceRuntime::from_bind_address(unused, Some(&published)).api_base_url)
-}
+    .map_err(map_job_route)?;
 
-pub(crate) fn coded_response(status: StatusCode, error: &str, code: &str) -> Response {
-    (
-        status,
-        Json(ErrorResponse::new(error).with_code(code.to_string())),
-    )
-        .into_response()
-}
-
-fn decode_report_row(
-    kind: JobKind,
-    entry_key: &[u8],
-    value: &[u8],
-) -> ServerResult<serde_json::Value> {
-    let row = match kind {
-        JobKind::ImportRoCrate => {
-            let row: ImportReportRow = postcard::from_bytes(value)
-                .map_err(|error| ServerError::InternalError(error.into()))?;
-            let visible_key = entry_key
-                .strip_prefix(&[SYSTEM_ENTRY_PREFIX])
-                .unwrap_or(entry_key);
-            if row.entry_key.as_bytes() != visible_key {
-                return Err(ServerError::InternalError(
-                    "stored import report entry key does not match its row"
-                        .to_string()
-                        .into(),
-                ));
-            }
-            serde_json::to_value(row)
+    match outcome {
+        RoutedCancelOutcome::NotFound => Err(ServerError::NotFound),
+        RoutedCancelOutcome::AlreadyTerminal(job) => {
+            Ok((StatusCode::OK, Json(job_view_response(&job))))
         }
-        JobKind::ExportRoCrate => {
-            let row: ExportReportRow = postcard::from_bytes(value)
-                .map_err(|error| ServerError::InternalError(error.into()))?;
-            if row.entry_key.as_bytes() != entry_key {
-                return Err(ServerError::InternalError(
-                    "stored export report entry key does not match its row"
-                        .to_string()
-                        .into(),
-                ));
-            }
-            serde_json::to_value(row)
+        RoutedCancelOutcome::Requested(job) => {
+            Ok((StatusCode::ACCEPTED, Json(job_view_response(&job))))
         }
-        JobKind::Execution => {
-            use aruna_core::structs::execution::job::input::{
-                SessionReportDetail, SessionReportRow,
-            };
-
-            let row: SessionReportRow = postcard::from_bytes(value)
-                .map_err(|error| ServerError::InternalError(error.into()))?;
-            if row.entry_key.as_bytes() != entry_key {
-                return Err(ServerError::InternalError(
-                    "stored session report entry key does not match its row"
-                        .to_string()
-                        .into(),
-                ));
-            }
-            let (code, message) = match &row.detail {
-                SessionReportDetail::Input {
-                    dest_key,
-                    bytes,
-                    version_id,
-                    ..
-                } => (
-                    "input",
-                    format!("{dest_key} ({bytes} bytes, source version {version_id})"),
-                ),
-                SessionReportDetail::Touched {
-                    bucket,
-                    key,
-                    operation,
-                } => (operation.as_str(), format!("{bucket}/{key}")),
-                SessionReportDetail::End { reason } => ("ended", reason.clone()),
-            };
-            Ok(
-                serde_json::json!({ "entry_key": row.entry_key, "code": code, "message": message, "detail": row.detail }),
-            )
-        }
-        _ => return Err(ServerError::NotFound),
-    };
-    row.map_err(|error| ServerError::InternalError(error.into()))
+    }
 }
 
 #[utoipa::path(
@@ -1299,53 +1328,246 @@ pub async fn get_job_report(
     }
 }
 
-fn ascii_filename(filename: &str) -> String {
-    filename
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
+#[utoipa::path(
+    get,
+    path = "/compute/jobs/{job_id}/artifacts/rocrate",
+    tag = "compute/jobs",
+    summary = "Download a finished export job's RO-Crate",
+    description = r#"Downloads the packaged RO-Crate an export job produced, as a binary `application/zip` body.
+
+**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
+Self-scoped like the status read: a job submitted by somebody else answers 404, and so does a job
+kind that produces no crate.
+
+**Behavior**
+- Without a bearer token, another realm reads an export into it with its signed grant in header
+  `x-aruna-export-grant` (base64url JSON), only at the owning node. Every request rechecks the
+  grant, its revoked flag and the exporting user's current access.
+- A successful answer always carries `Content-Type: application/zip`, `Content-Length`,
+  `Accept-Ranges: bytes`, an `ETag` that is the artifact's quoted hex BLAKE3 digest, and a
+  `Content-Disposition: attachment` naming the crate file with both an ASCII fallback and a UTF-8
+  form; a partial answer adds `Content-Range`.
+- While the export job has not finished the crate is a 404 coded `artifact_pending` with the job's
+  current state, so the caller should poll the status instead of retrying blindly.
+- Downloads are admission-limited, so a saturated node refuses rather than queueing.
+
+**Limits**
+- `Range` accepts one byte range only."#,
+    params(
+        ("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404"),
+        ("Range" = Option<String>, Header, description = "One byte range: `bytes=<first>-<last>`, `bytes=<first>-` or `bytes=-<suffix length>`; absent returns the whole crate")
+    ),
+    responses(
+        (status = 200, description = "The complete RO-Crate as an `application/zip` byte stream, with `Content-Length`, `ETag`, `Accept-Ranges: bytes` and an attachment `Content-Disposition`"),
+        (status = 206, description = "The requested byte range of the crate as `application/zip`, with `Content-Range` and a `Content-Length` covering the range only"),
+        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
+        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
+        (status = 404, description = "No downloadable crate: unknown job, a foreign job, a kind that produces none, or an unfinished export, coded `artifact_pending` with the job's state", body = ErrorResponse),
+        (status = 410, description = "The crate's retention window has passed and it has been deleted; a retry will not bring it back", body = ErrorResponse),
+        (status = 416, description = "The requested range is not a single satisfiable byte range; the answer repeats `Accept-Ranges` and reports the crate size in `Content-Range`", body = ErrorResponse),
+        (status = 503, description = "The node owning this job could not be reached, or this node's download capacity is exhausted; retryable, the caller may repeat the download", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_job_artifact(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    artifact_response(state, auth, bearer, job_id, headers, true).await
 }
 
-fn artifact_headers(owned: &OwnedArtifact) -> ServerResult<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    headers.insert(
-        ETAG,
-        HeaderValue::from_str(&format!("\"{}\"", hex::encode(owned.blake3)))
-            .map_err(|error| ServerError::InternalError(error.into()))?,
-    );
-    let encoded = utf8_percent_encode(&owned.filename, NON_ALPHANUMERIC);
-    let fallback = ascii_filename(&owned.filename);
-    headers.insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!(
-            "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
-        ))
-        .map_err(|error| ServerError::InternalError(error.into()))?,
-    );
-    Ok(headers)
+#[utoipa::path(
+    head,
+    path = "/compute/jobs/{job_id}/artifacts/rocrate",
+    tag = "compute/jobs",
+    summary = "Probe a finished export job's RO-Crate headers",
+    description = r#"Answers exactly what the download would answer, with the headers but no body.
+
+**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
+Self-scoped like the status read: a job submitted by somebody else answers 404. An export grant
+in header `x-aruna-export-grant` is accepted as for the download.
+
+**Behavior**
+- Lets a client learn a crate's size, digest and filename before fetching it.
+- The headers describe an `application/zip` crate: `Content-Type`, `Content-Length` for the whole
+  crate or for the requested range, `Accept-Ranges: bytes`, an `ETag` that is the artifact's
+  quoted hex BLAKE3 digest, an attachment `Content-Disposition`, and `Content-Range` when a range
+  was asked for.
+- Readiness behaves as it does for the download: a crate whose export has not finished is a 404
+  coded `artifact_pending` with the job's current state, and one past its retention window is a
+  410.
+- Probing does not consume download capacity.
+
+**Limits**
+- `Range` accepts one byte range only."#,
+    params(
+        ("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404"),
+        ("Range" = Option<String>, Header, description = "One byte range: `bytes=<first>-<last>`, `bytes=<first>-` or `bytes=-<suffix length>`; absent describes the whole crate")
+    ),
+    responses(
+        (status = 200, description = "Headers for the complete `application/zip` crate: `Content-Length`, `ETag`, `Accept-Ranges: bytes` and an attachment `Content-Disposition`. No body is sent"),
+        (status = 206, description = "Headers for the requested byte range, including `Content-Range` and a `Content-Length` covering the range only. No body is sent"),
+        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
+        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
+        (status = 404, description = "No crate to describe: unknown job, a foreign job, a kind that produces none, or an unfinished export, coded `artifact_pending` with the job's state", body = ErrorResponse),
+        (status = 410, description = "The crate's retention window has passed and it has been deleted; a retry will not bring it back", body = ErrorResponse),
+        (status = 416, description = "The requested range is not a single satisfiable byte range; the answer repeats `Accept-Ranges` and reports the crate size in `Content-Range`", body = ErrorResponse),
+        (status = 503, description = "The node owning this job could not be reached or is not yet known here; retryable, the caller may repeat the probe", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn head_job_artifact(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    artifact_response(state, auth, bearer, job_id, headers, false).await
 }
 
-fn range_error(size: u64) -> Response {
-    let mut response = coded_response(
-        StatusCode::RANGE_NOT_SATISFIABLE,
-        "requested artifact range is not satisfiable",
-        "invalid_range",
-    );
-    response
-        .headers_mut()
-        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
-        response.headers_mut().insert(CONTENT_RANGE, value);
+pub(crate) fn coded_response(status: StatusCode, error: &str, code: &str) -> Response {
+    (
+        status,
+        Json(ErrorResponse::new(error).with_code(code.to_string())),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReportCursor {
+    job_id: JobId,
+    report_digest: [u8; 32],
+    last_key: Vec<u8>,
+}
+
+/// The `owner_node_url` of `job_urls` on the node that owns `job_id`, if known here.
+async fn owner_url(state: &ServerState, job_id: JobId) -> Option<String> {
+    let ctx = state.get_ctx();
+    // Without a network every routed read is answered by this node.
+    let owner = match ctx.net_handle {
+        Some(_) => resolve_job_owner(&ctx, job_id).await.ok()?,
+        None => state.get_node_id(),
+    };
+    node_url(state, owner, job_id).await
+}
+
+async fn node_url(state: &ServerState, node_id: NodeId, job_id: JobId) -> Option<String> {
+    if node_id == state.get_node_id() {
+        return job_urls(state, job_id)
+            .await
+            .ok()
+            .map(|urls| urls.owner_node_url);
     }
-    response
+    let documents = drive(
+        ReadInfoOperation::new(vec![node_id]),
+        state.get_ctx().as_ref(),
+    )
+    .await
+    .ok()?;
+    let published = documents.get(&node_id)?.urls.api.clone()?;
+    // The owner derives its url from this published one, which is absolute, so no address is used.
+    let unused = SocketAddr::from(([0, 0, 0, 0], 0));
+    Some(RestInterfaceRuntime::from_bind_address(unused, Some(&published)).api_base_url)
+}
+
+fn decode_report_cursor(cursor: Option<&str>) -> ServerResult<Option<ReportCursor>> {
+    cursor
+        .map(|cursor| aruna_core::cursor::decode_value(cursor).map_err(|_| ServerError::BadRequest))
+        .transpose()
+}
+
+fn decode_report_row(
+    kind: JobKind,
+    entry_key: &[u8],
+    value: &[u8],
+) -> ServerResult<serde_json::Value> {
+    let row = match kind {
+        JobKind::ImportRoCrate => {
+            let row: ImportReportRow = postcard::from_bytes(value)
+                .map_err(|error| ServerError::InternalError(error.into()))?;
+            let visible_key = entry_key
+                .strip_prefix(&[SYSTEM_ENTRY_PREFIX])
+                .unwrap_or(entry_key);
+            if row.entry_key.as_bytes() != visible_key {
+                return Err(ServerError::InternalError(
+                    "stored import report entry key does not match its row"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            serde_json::to_value(row)
+        }
+        JobKind::ExportRoCrate => {
+            let row: ExportReportRow = postcard::from_bytes(value)
+                .map_err(|error| ServerError::InternalError(error.into()))?;
+            if row.entry_key.as_bytes() != entry_key {
+                return Err(ServerError::InternalError(
+                    "stored export report entry key does not match its row"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            serde_json::to_value(row)
+        }
+        JobKind::Execution => {
+            use aruna_core::structs::execution::job::input::{
+                SessionReportDetail, SessionReportRow,
+            };
+
+            let row: SessionReportRow = postcard::from_bytes(value)
+                .map_err(|error| ServerError::InternalError(error.into()))?;
+            if row.entry_key.as_bytes() != entry_key {
+                return Err(ServerError::InternalError(
+                    "stored session report entry key does not match its row"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            let (code, message) = match &row.detail {
+                SessionReportDetail::Input {
+                    dest_key,
+                    bytes,
+                    version_id,
+                    ..
+                } => (
+                    "input",
+                    format!("{dest_key} ({bytes} bytes, source version {version_id})"),
+                ),
+                SessionReportDetail::Touched {
+                    bucket,
+                    key,
+                    operation,
+                } => (operation.as_str(), format!("{bucket}/{key}")),
+                SessionReportDetail::End { reason } => ("ended", reason.clone()),
+            };
+            Ok(
+                serde_json::json!({ "entry_key": row.entry_key, "code": code, "message": message, "detail": row.detail }),
+            )
+        }
+        _ => return Err(ServerError::NotFound),
+    };
+    row.map_err(|error| ServerError::InternalError(error.into()))
+}
+
+fn encode_report_cursor(
+    job_id: JobId,
+    report_digest: [u8; 32],
+    last_key: Option<Vec<u8>>,
+) -> ServerResult<Option<String>> {
+    last_key
+        .map(|last_key| {
+            aruna_core::cursor::encode_value(&ReportCursor {
+                job_id,
+                report_digest,
+                last_key,
+            })
+            .map_err(|error| ServerError::InternalError(error.into()))
+        })
+        .transpose()
 }
 
 async fn artifact_response(
@@ -1523,275 +1745,53 @@ async fn artifact_response(
     Ok(response)
 }
 
-#[utoipa::path(
-    get,
-    path = "/compute/jobs/{job_id}/artifacts/rocrate",
-    tag = "compute/jobs",
-    summary = "Download a finished export job's RO-Crate",
-    description = r#"Downloads the packaged RO-Crate an export job produced, as a binary `application/zip` body.
-
-**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
-Self-scoped like the status read: a job submitted by somebody else answers 404, and so does a job
-kind that produces no crate.
-
-**Behavior**
-- Without a bearer token, another realm reads an export into it with its signed grant in header
-  `x-aruna-export-grant` (base64url JSON), only at the owning node. Every request rechecks the
-  grant, its revoked flag and the exporting user's current access.
-- A successful answer always carries `Content-Type: application/zip`, `Content-Length`,
-  `Accept-Ranges: bytes`, an `ETag` that is the artifact's quoted hex BLAKE3 digest, and a
-  `Content-Disposition: attachment` naming the crate file with both an ASCII fallback and a UTF-8
-  form; a partial answer adds `Content-Range`.
-- While the export job has not finished the crate is a 404 coded `artifact_pending` with the job's
-  current state, so the caller should poll the status instead of retrying blindly.
-- Downloads are admission-limited, so a saturated node refuses rather than queueing.
-
-**Limits**
-- `Range` accepts one byte range only."#,
-    params(
-        ("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404"),
-        ("Range" = Option<String>, Header, description = "One byte range: `bytes=<first>-<last>`, `bytes=<first>-` or `bytes=-<suffix length>`; absent returns the whole crate")
-    ),
-    responses(
-        (status = 200, description = "The complete RO-Crate as an `application/zip` byte stream, with `Content-Length`, `ETag`, `Accept-Ranges: bytes` and an attachment `Content-Disposition`"),
-        (status = 206, description = "The requested byte range of the crate as `application/zip`, with `Content-Range` and a `Content-Length` covering the range only"),
-        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
-        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
-        (status = 404, description = "No downloadable crate: unknown job, a foreign job, a kind that produces none, or an unfinished export, coded `artifact_pending` with the job's state", body = ErrorResponse),
-        (status = 410, description = "The crate's retention window has passed and it has been deleted; a retry will not bring it back", body = ErrorResponse),
-        (status = 416, description = "The requested range is not a single satisfiable byte range; the answer repeats `Accept-Ranges` and reports the crate size in `Content-Range`", body = ErrorResponse),
-        (status = 503, description = "The node owning this job could not be reached, or this node's download capacity is exhausted; retryable, the caller may repeat the download", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_job_artifact(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Path(job_id): Path<String>,
-    headers: HeaderMap,
-) -> ServerResult<Response> {
-    artifact_response(state, auth, bearer, job_id, headers, true).await
-}
-
-#[utoipa::path(
-    head,
-    path = "/compute/jobs/{job_id}/artifacts/rocrate",
-    tag = "compute/jobs",
-    summary = "Probe a finished export job's RO-Crate headers",
-    description = r#"Answers exactly what the download would answer, with the headers but no body.
-
-**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
-Self-scoped like the status read: a job submitted by somebody else answers 404. An export grant
-in header `x-aruna-export-grant` is accepted as for the download.
-
-**Behavior**
-- Lets a client learn a crate's size, digest and filename before fetching it.
-- The headers describe an `application/zip` crate: `Content-Type`, `Content-Length` for the whole
-  crate or for the requested range, `Accept-Ranges: bytes`, an `ETag` that is the artifact's
-  quoted hex BLAKE3 digest, an attachment `Content-Disposition`, and `Content-Range` when a range
-  was asked for.
-- Readiness behaves as it does for the download: a crate whose export has not finished is a 404
-  coded `artifact_pending` with the job's current state, and one past its retention window is a
-  410.
-- Probing does not consume download capacity.
-
-**Limits**
-- `Range` accepts one byte range only."#,
-    params(
-        ("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404"),
-        ("Range" = Option<String>, Header, description = "One byte range: `bytes=<first>-<last>`, `bytes=<first>-` or `bytes=-<suffix length>`; absent describes the whole crate")
-    ),
-    responses(
-        (status = 200, description = "Headers for the complete `application/zip` crate: `Content-Length`, `ETag`, `Accept-Ranges: bytes` and an attachment `Content-Disposition`. No body is sent"),
-        (status = 206, description = "Headers for the requested byte range, including `Content-Range` and a `Content-Length` covering the range only. No body is sent"),
-        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
-        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
-        (status = 404, description = "No crate to describe: unknown job, a foreign job, a kind that produces none, or an unfinished export, coded `artifact_pending` with the job's state", body = ErrorResponse),
-        (status = 410, description = "The crate's retention window has passed and it has been deleted; a retry will not bring it back", body = ErrorResponse),
-        (status = 416, description = "The requested range is not a single satisfiable byte range; the answer repeats `Accept-Ranges` and reports the crate size in `Content-Range`", body = ErrorResponse),
-        (status = 503, description = "The node owning this job could not be reached or is not yet known here; retryable, the caller may repeat the probe", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn head_job_artifact(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Path(job_id): Path<String>,
-    headers: HeaderMap,
-) -> ServerResult<Response> {
-    artifact_response(state, auth, bearer, job_id, headers, false).await
-}
-
-#[utoipa::path(
-    delete,
-    path = "/compute/jobs/{job_id}",
-    tag = "compute/jobs",
-    summary = "Delete the caller's finished job",
-    description = r#"Removes a finished run from the run and job lists of this node.
-
-**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
-Self-scoped like the status read: only the submitter may delete, and anybody else's run answers
-404.
-
-**Behavior**
-- A run is listed only by the node that admitted it, so this call is sent to the node whose list
-  showed the run. Every client listing through that node stops seeing it on its next read.
-- The node removes the run's row, its list entry, its report rows and its local attempt records in
-  one transaction, the same rows retention pruning removes.
-- A run of a replicated family first gets a signed deletion record in its history, so a read by
-  id answers 404 on every node that received it. The history itself stays on the nodes that hold
-  it; captured outputs and the run dataset are not deleted. When the record cannot be written,
-  the run is kept and the call answers 503, so a retry records it again.
-- Repeating the call answers 404 once the run is gone.
-
-- Any other job of the caller, such as a staging import, is taken off the list at once and its
-  rows are removed by the next prune pass, so a read by id may still find it for a moment.
-
-**Limits**
-- An execution can be deleted once it succeeded, failed or was cancelled; another job once it
-  stopped, including `indeterminate`. A live job answers 409 naming its state: cancel it first.
-  A run whose container cleanup is still queued answers 409 as well."#,
-    params(("job_id" = String, Path, description = "Job id as returned at submission, for example `01JJRSTVWXYZ0123456789ABCD`")),
-    responses(
-        (status = 204, description = "The run was removed from this node's lists"),
-        (status = 400, description = "The job id is malformed", body = ErrorResponse),
-        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
-        (status = 404, description = "This node lists no such run of the caller; absence and foreign ownership are deliberately indistinguishable", body = ErrorResponse),
-        (status = 409, description = "The job is still live, named by its state, or a run's container cleanup is still queued; cancel it or retry once it settled", body = ErrorResponse),
-        (status = 503, description = "The run's deletion could not be recorded in its replicated history, so the run was kept; retryable", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn delete_job(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Path(job_id): Path<String>,
-) -> ServerResult<StatusCode> {
-    let job_id = crate::jobs::parse_job_id(&job_id).map_err(ServerError::from)?;
-    let outcome = delete_owned_run(&state.get_ctx(), &auth, job_id)
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    match outcome {
-        RunDelete::Deleted => Ok(StatusCode::NO_CONTENT),
-        RunDelete::Unrecorded(error) => Err(ServerError::ServiceUnavailableReason(format!(
-            "the run's deletion could not be recorded, so it was kept; retry: {error}"
-        ))),
-        RunDelete::NotFound => Err(ServerError::NotFound),
-        RunDelete::Unfinished(state) => Err(ServerError::Conflict(format!(
-            "the job is {}; cancel it before deleting it",
-            state.name()
-        ))),
-        RunDelete::CleanupPending => Err(ServerError::Conflict(
-            "the run's container cleanup is still queued; retry once it settled".to_string(),
-        )),
+fn range_error(size: u64) -> Response {
+    let mut response = coded_response(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "requested artifact range is not satisfiable",
+        "invalid_range",
+    );
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+        response.headers_mut().insert(CONTENT_RANGE, value);
     }
+    response
 }
 
-#[utoipa::path(
-    post,
-    path = "/compute/jobs/{job_id}/cancel",
-    tag = "compute/jobs",
-    summary = "Request cancellation of the caller's job",
-    description = r#"Records a cancellation request on the caller's job; it does not stop the work synchronously.
+fn artifact_headers(owned: &OwnedArtifact) -> ServerResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        ETAG,
+        HeaderValue::from_str(&format!("\"{}\"", hex::encode(owned.blake3)))
+            .map_err(|error| ServerError::InternalError(error.into()))?,
+    );
+    let encoded = utf8_percent_encode(&owned.filename, NON_ALPHANUMERIC);
+    let fallback = ascii_filename(&owned.filename);
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!(
+            "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+        ))
+        .map_err(|error| ServerError::InternalError(error.into()))?,
+    );
+    Ok(headers)
+}
 
-**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
-Self-scoped like the status read: only the submitter may cancel, and anybody else's job answers
-404.
-
-**Behavior**
-- Cancellation is asynchronous: 202 means the request was durably recorded on the job, not that
-  work has stopped.
-- A job that never started is settled immediately, while one already running is asked to stop and
-  reaches `cancelled` some time later, and may still finish on its own first, so the caller polls
-  the status to learn the outcome.
-- The call is idempotent: repeating it on a job that is still live keeps answering 202 with
-  `cancel_requested` true, and a job that has already reached a terminal state answers 200 with
-  that state unchanged.
-- Cancelling a distributed execution job publishes an append-only cancellation intent into its
-  replicated family, which every holder observes and which suppresses further launches; it never
-  claims that a partitioned execution stopped.
-- An execution that already holds a receipt may still finish, and that late success stays visible
-  with `cancel_requested` true rather than being erased.
-- Cancellation of any other job stays anchored to the node that owns it."#,
-    params(("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404")),
-    responses(
-        (
-            status = 202,
-            description = "Cancellation was recorded on the job; it is not stopped yet, poll the status for the outcome",
-            body = JobStatusResponse,
-            example = json!({
-                "job_id": "01JJRSTVWXYZ0123456789ABCD",
-                "kind": "execution",
-                "state": "running",
-                "attempts": 1,
-                "cancel_requested": true,
-                "created_at": "2026-04-09T14:23:11.123+00:00",
-                "updated_at": "2026-04-09T14:29:55.004+00:00",
-                "progress": {
-                    "current": 3,
-                    "total": 5,
-                    "unit": "phases"
-                },
-                "workspace_mode": "none"
-            })
-        ),
-        (
-            status = 200,
-            description = "The job had already finished, so nothing was cancelled and its terminal state is returned unchanged",
-            body = JobStatusResponse,
-            example = json!({
-                "job_id": "01JJRSTVWXYZ0123456789ABCD",
-                "kind": "execution",
-                "state": "succeeded",
-                "attempts": 1,
-                "cancel_requested": false,
-                "created_at": "2026-04-09T14:23:11.123+00:00",
-                "updated_at": "2026-04-09T14:31:47.902+00:00",
-                "finished_at": "2026-04-09T14:31:47.902+00:00",
-                "progress": {
-                    "current": 5,
-                    "total": 5,
-                    "unit": "phases"
-                },
-                "workspace_mode": "none"
-            })
-        ),
-        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
-        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
-        (status = 404, description = "No such job, or it was submitted by somebody else; absence and foreign ownership are deliberately indistinguishable", body = ErrorResponse),
-        (status = 503, description = "The node owning this job could not be reached, so no cancellation was recorded; retryable, the caller may repeat the request", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn cancel_job(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Path(job_id): Path<String>,
-) -> ServerResult<(StatusCode, Json<JobStatusResponse>)> {
-    let job_id = crate::jobs::parse_job_id(&job_id).map_err(ServerError::from)?;
-
-    let outcome = cancel_job_routed(
-        &state.get_ctx(),
-        &state.jobs_runtime(),
-        auth.user_id,
-        job_id,
-        forwarded_job_auth(bearer)?,
-    )
-    .await
-    .map_err(map_job_route)?;
-
-    match outcome {
-        RoutedCancelOutcome::NotFound => Err(ServerError::NotFound),
-        RoutedCancelOutcome::AlreadyTerminal(job) => {
-            Ok((StatusCode::OK, Json(job_view_response(&job))))
-        }
-        RoutedCancelOutcome::Requested(job) => {
-            Ok((StatusCode::ACCEPTED, Json(job_view_response(&job))))
-        }
-    }
+fn ascii_filename(filename: &str) -> String {
+    filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
