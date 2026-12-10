@@ -49,6 +49,106 @@ use url::form_urlencoded::Serializer;
 /// Longest commit message a metadata write accepts, in bytes.
 pub(crate) const MAX_COMMIT_MESSAGE: usize = 4096;
 
+/// A write that could neither be applied locally nor forwarded to a holder is a
+/// loud failure: the caller is told it was not accepted, rather than being
+/// answered `201` for a record that can never replicate.
+impl From<MetadataWriteError> for ServerError {
+    fn from(error: MetadataWriteError) -> Self {
+        match error {
+            MetadataWriteError::Unauthorized => ServerError::Unauthorized,
+            MetadataWriteError::Forbidden => ServerError::Forbidden,
+            MetadataWriteError::NotFound => ServerError::NotFound,
+            MetadataWriteError::Create(error) => ServerError::from(error),
+            MetadataWriteError::Update(error) => ServerError::from(error),
+            MetadataWriteError::Delete(error) => ServerError::InternalError(error.into()),
+            MetadataWriteError::Undeliverable(error) => ServerError::ServiceUnavailableReason(
+                format!("metadata write is undeliverable: {error}"),
+            ),
+        }
+    }
+}
+
+impl From<CreateDocumentError> for ServerError {
+    fn from(error: CreateDocumentError) -> Self {
+        match error {
+            CreateDocumentError::MetadataError(metadata_error) => ServerError::from(metadata_error),
+            CreateDocumentError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict("concurrent metadata create conflict; retry".to_string())
+            }
+            CreateDocumentError::PlacementBinding(
+                aruna_core::structs::placement::binding_directory::BindingError::Conflicted(_),
+            ) => ServerError::ServiceUnavailableReason("placement_binding_conflict".to_string()),
+            CreateDocumentError::PlacementBinding(_)
+            | CreateDocumentError::PlacementBindingUnavailable(_) => {
+                ServerError::ServiceUnavailableReason("placement_binding_unavailable".to_string())
+            }
+            CreateDocumentError::ClockHealth(_) => {
+                ServerError::ServiceUnavailableReason("structured_id_clock_unhealthy".to_string())
+            }
+            CreateDocumentError::RawLimit => ServerError::ServiceUnavailable,
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<UpdateDocumentError> for ServerError {
+    fn from(error: UpdateDocumentError) -> Self {
+        match error {
+            UpdateDocumentError::DocumentNotFound => ServerError::NotFound,
+            UpdateDocumentError::RawLimit => ServerError::ServiceUnavailable,
+            UpdateDocumentError::MetadataError(metadata_error) => ServerError::from(metadata_error),
+            UpdateDocumentError::RevisionConflict { .. } | UpdateDocumentError::GraphChanged => {
+                ServerError::PreconditionFailed(error.to_string())
+            }
+            UpdateDocumentError::GraphPending { .. } => {
+                ServerError::ServiceUnavailableReason(error.to_string())
+            }
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<MetadataError> for ServerError {
+    fn from(error: MetadataError) -> Self {
+        match error {
+            MetadataError::InvalidInput(reason) => ServerError::BadRequestReason(reason),
+            MetadataError::Validation(violations) => ServerError::MetadataValidation(violations),
+            MetadataError::ProfileValidation(findings) => {
+                ServerError::MetadataProfileValidation(findings)
+            }
+            MetadataError::GraphNotFound => ServerError::ServiceUnavailable,
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<MetadataApiError> for ServerError {
+    fn from(error: MetadataApiError) -> Self {
+        match error {
+            MetadataApiError::BadRequest => ServerError::BadRequest,
+            MetadataApiError::Unauthorized => ServerError::Unauthorized,
+            MetadataApiError::Forbidden => ServerError::Forbidden,
+            MetadataApiError::NotFound => ServerError::NotFound,
+            MetadataApiError::ServiceUnavailable | MetadataApiError::TooLarge => {
+                ServerError::ServiceUnavailable
+            }
+            MetadataApiError::SearchIncomplete(reason) => {
+                ServerError::ServiceUnavailableReason(reason)
+            }
+            MetadataApiError::PlacementUnavailable(
+                aruna_core::placement::PlacementResolveError::ActivationConflicted(_),
+            ) => ServerError::ServiceUnavailableReason("placement_activation_conflict".to_string()),
+            MetadataApiError::PlacementUnavailable(_) => ServerError::ServiceUnavailableReason(
+                "placement_activation_unavailable".to_string(),
+            ),
+            MetadataApiError::InvalidCursor(message) | MetadataApiError::InvalidQuery(message) => {
+                ServerError::BadRequestMessage(message)
+            }
+            MetadataApiError::Internal(message) => ServerError::InternalError(message.into()),
+        }
+    }
+}
+
 /// Trims a commit message; an empty one means none. Refuses control characters other than
 /// line breaks and tabs, and messages over [`MAX_COMMIT_MESSAGE`] bytes.
 pub fn commit_message(message: Option<String>) -> ServerResult<Option<String>> {
@@ -116,18 +216,6 @@ pub fn map_references_response(
     }
 }
 
-fn map_reference_entry(entry: MetadataReferenceEntry) -> MetadataReferenceItem {
-    MetadataReferenceItem {
-        document_id: entry.document_id,
-        group_id: entry.group_id,
-        document_path: entry.document_path,
-        graph_iri: entry.graph_iri,
-        predicate: entry.predicate,
-        subject_iris: entry.subject_iris,
-        title: entry.title,
-    }
-}
-
 pub fn parse_document_id(document_id: &str) -> ServerResult<Ulid> {
     MetaResourceId::parse(document_id)
         .map(|id| id.as_ulid())
@@ -175,41 +263,6 @@ pub async fn run_document_list(
     })
 }
 
-fn parse_include_flags(include: Option<&str>) -> ServerResult<MetadataIncludeFlags> {
-    let mut flags = MetadataIncludeFlags::default();
-    let Some(include) = include else {
-        return Ok(flags);
-    };
-    for value in include.split(',').map(str::trim) {
-        if value.is_empty() {
-            continue;
-        }
-        match value {
-            "summary" => flags.summary = true,
-            _ => return Err(ServerError::BadRequest),
-        }
-    }
-    Ok(flags)
-}
-
-fn parse_metadata_order(order: Option<&str>) -> ServerResult<MetadataListOrder> {
-    match order.map(str::trim) {
-        None | Some("") | Some("created") => Ok(MetadataListOrder::Created),
-        Some("recent") => Ok(MetadataListOrder::Recent),
-        Some(_) => Err(ServerError::BadRequestMessage(
-            "order must be created or recent".to_string(),
-        )),
-    }
-}
-
-fn format_timestamp_ms(timestamp_ms: u64) -> String {
-    i64::try_from(timestamp_ms)
-        .ok()
-        .and_then(|timestamp_ms| Utc.timestamp_millis_opt(timestamp_ms).single())
-        .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
-}
-
 /// The crate or entity with objects of local distributed member buckets named by global id.
 pub async fn with_global_ids(state: &ServerState, value: &Value) -> ServerResult<Value> {
     use aruna_ops_data::metadata::global_entries::NormalizeEntriesOperation;
@@ -227,111 +280,13 @@ pub fn serialize_jsonld_object(value: &Value) -> ServerResult<String> {
     }
     serde_json::to_string(value).map_err(|_| ServerError::BadRequest)
 }
-/// A write that could neither be applied locally nor forwarded to a holder is a
-/// loud failure: the caller is told it was not accepted, rather than being
-/// answered `201` for a record that can never replicate.
-impl From<MetadataWriteError> for ServerError {
-    fn from(error: MetadataWriteError) -> Self {
-        match error {
-            MetadataWriteError::Unauthorized => ServerError::Unauthorized,
-            MetadataWriteError::Forbidden => ServerError::Forbidden,
-            MetadataWriteError::NotFound => ServerError::NotFound,
-            MetadataWriteError::Create(error) => ServerError::from(error),
-            MetadataWriteError::Update(error) => ServerError::from(error),
-            MetadataWriteError::Delete(error) => ServerError::InternalError(error.into()),
-            MetadataWriteError::Undeliverable(error) => ServerError::ServiceUnavailableReason(
-                format!("metadata write is undeliverable: {error}"),
-            ),
-        }
-    }
-}
 
-impl From<CreateDocumentError> for ServerError {
-    fn from(error: CreateDocumentError) -> Self {
-        match error {
-            CreateDocumentError::MetadataError(metadata_error) => ServerError::from(metadata_error),
-            CreateDocumentError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict("concurrent metadata create conflict; retry".to_string())
-            }
-            CreateDocumentError::PlacementBinding(
-                aruna_core::structs::placement::binding_directory::BindingError::Conflicted(_),
-            ) => ServerError::ServiceUnavailableReason("placement_binding_conflict".to_string()),
-            CreateDocumentError::PlacementBinding(_)
-            | CreateDocumentError::PlacementBindingUnavailable(_) => {
-                ServerError::ServiceUnavailableReason("placement_binding_unavailable".to_string())
-            }
-            CreateDocumentError::ClockHealth(_) => {
-                ServerError::ServiceUnavailableReason("structured_id_clock_unhealthy".to_string())
-            }
-            CreateDocumentError::RawLimit => ServerError::ServiceUnavailable,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<UpdateDocumentError> for ServerError {
-    fn from(error: UpdateDocumentError) -> Self {
-        match error {
-            UpdateDocumentError::DocumentNotFound => ServerError::NotFound,
-            UpdateDocumentError::RawLimit => ServerError::ServiceUnavailable,
-            UpdateDocumentError::MetadataError(metadata_error) => ServerError::from(metadata_error),
-            UpdateDocumentError::RevisionConflict { .. } | UpdateDocumentError::GraphChanged => {
-                ServerError::PreconditionFailed(error.to_string())
-            }
-            UpdateDocumentError::GraphPending { .. } => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
 /// The caller's own bearer token, carried to the holder a write is forwarded to
 /// so it re-runs the same permission checks under the same authority.
 pub fn forwarded_auth_token(
     bearer_token: Option<ValidatedBearer>,
 ) -> ServerResult<Option<aruna_core::metadata::AuthToken>> {
     forwarded_bearer(bearer_token_string(bearer_token).as_deref()).map_err(ServerError::from)
-}
-
-impl From<MetadataError> for ServerError {
-    fn from(error: MetadataError) -> Self {
-        match error {
-            MetadataError::InvalidInput(reason) => ServerError::BadRequestReason(reason),
-            MetadataError::Validation(violations) => ServerError::MetadataValidation(violations),
-            MetadataError::ProfileValidation(findings) => {
-                ServerError::MetadataProfileValidation(findings)
-            }
-            MetadataError::GraphNotFound => ServerError::ServiceUnavailable,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<MetadataApiError> for ServerError {
-    fn from(error: MetadataApiError) -> Self {
-        match error {
-            MetadataApiError::BadRequest => ServerError::BadRequest,
-            MetadataApiError::Unauthorized => ServerError::Unauthorized,
-            MetadataApiError::Forbidden => ServerError::Forbidden,
-            MetadataApiError::NotFound => ServerError::NotFound,
-            MetadataApiError::ServiceUnavailable | MetadataApiError::TooLarge => {
-                ServerError::ServiceUnavailable
-            }
-            MetadataApiError::SearchIncomplete(reason) => {
-                ServerError::ServiceUnavailableReason(reason)
-            }
-            MetadataApiError::PlacementUnavailable(
-                aruna_core::placement::PlacementResolveError::ActivationConflicted(_),
-            ) => ServerError::ServiceUnavailableReason("placement_activation_conflict".to_string()),
-            MetadataApiError::PlacementUnavailable(_) => ServerError::ServiceUnavailableReason(
-                "placement_activation_unavailable".to_string(),
-            ),
-            MetadataApiError::InvalidCursor(message) | MetadataApiError::InvalidQuery(message) => {
-                ServerError::BadRequestMessage(message)
-            }
-            MetadataApiError::Internal(message) => ServerError::InternalError(message.into()),
-        }
-    }
 }
 
 pub fn map_query_mode(mode: Option<MetadataQueryMode>) -> Option<ApiQueryMode> {
@@ -353,22 +308,6 @@ pub async fn ensure_metadata_scope(
 ) -> ServerResult<()> {
     let path = format!("/{}/g/{group_id}/meta/**", state.get_realm_id());
     ensure_permission(state, auth.clone(), path, permission).await
-}
-
-async fn ensure_record_writable(
-    state: &ServerState,
-    auth: &AuthContext,
-    record: &MetadataRegistryRecord,
-    extras: PolicyRequestExtras,
-) -> ServerResult<()> {
-    crate::auth::ensure_permission_with(
-        state,
-        auth,
-        record.permission_path.clone(),
-        Permission::WRITE,
-        extras,
-    )
-    .await
 }
 
 /// A restricted writer may name only objects it can read, since the ARC links them as the author.
@@ -393,35 +332,6 @@ pub fn crate_entities(value: &serde_json::Value) -> Vec<serde_json::Value> {
     match value["@graph"].as_array() {
         Some(graph) => graph.clone(),
         None => vec![value.clone()],
-    }
-}
-
-/// A device edits its replica without a holder's check, so only its unrestricted owner may write.
-async fn ensure_device_owner(state: &ServerState, auth: &AuthContext) -> ServerResult<()> {
-    if !matches!(state.node_capabilities(), NodeCapabilities::User { .. }) {
-        return Ok(());
-    }
-    let config = match drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(config) => config,
-        Err(GetConfigError::DocumentNotFound) => return Ok(()),
-        Err(_) => return Err(ServerError::ServiceUnavailable),
-    };
-    let node_id = state.get_node_id().to_string();
-    let owner = config
-        .nodes
-        .iter()
-        .find(|node| node.node_id == node_id)
-        .and_then(|node| node.kind.owner());
-    match owner {
-        Some(owner) if owner != auth.user_id || auth.path_restrictions.is_some() => {
-            Err(ServerError::Forbidden)
-        }
-        _ => Ok(()),
     }
 }
 
@@ -452,19 +362,6 @@ pub async fn local_write_record(
     ensure_record_writable(state, auth, &record, extras).await?;
     Ok(Some(record))
 }
-async fn ensure_permission(
-    state: &ServerState,
-    auth: AuthContext,
-    path: String,
-    required_permission: Permission,
-) -> ServerResult<()> {
-    if auth.realm_id != state.get_realm_id() {
-        return Err(ServerError::Forbidden);
-    }
-    // Route metadata writes through the single authorization boundary so realm
-    // and group request policies apply here as on every other REST path.
-    crate::auth::ensure_permission(state, &auth, path, required_permission).await
-}
 
 pub async fn load_document_record(
     state: &ServerState,
@@ -478,7 +375,6 @@ pub async fn load_document_record(
         Err(ReadError::Conversion(error)) => Err(ServerError::InternalError(error.into())),
     }
 }
-type ReadError = aruna_core::errors::StorageReadError;
 
 pub fn map_export_view(view: &MetadataRoCrateView) -> OperationMetadataRoCrateExportView {
     match view {
@@ -554,6 +450,150 @@ pub fn map_export_response(
     }
 }
 
+pub fn map_query_results(
+    results: MetadataQueryResults,
+    fanout_stats: MetadataFanoutStats,
+) -> ServerResult<MetadataQueryResponse> {
+    let result = match results {
+        MetadataQueryResults::Solutions(rows) => MetadataQueryResult::Solutions(
+            rows.into_iter()
+                .map(|row| row.into_iter().collect::<HashMap<_, _>>())
+                .collect(),
+        ),
+        MetadataQueryResults::Boolean(value) => MetadataQueryResult::Boolean(value),
+        MetadataQueryResults::Graph(_) => return Err(ServerError::BadRequest),
+    };
+    let mut failed_partitions = fanout_stats
+        .failed_partitions
+        .into_iter()
+        .map(|node_id| node_id.to_string())
+        .collect::<Vec<_>>();
+    if fanout_stats.discovery_failed {
+        failed_partitions.push("partition-discovery".to_string());
+    }
+    Ok(MetadataQueryResponse {
+        result,
+        nodes_queried: fanout_stats.nodes_queried,
+        nodes_failed: fanout_stats.nodes_failed,
+        complete: fanout_stats.nodes_failed == 0,
+        failed_partitions,
+    })
+}
+
+pub fn map_search_hit(hit: MetadataSearchHit) -> SearchHitResponse {
+    SearchHitResponse {
+        document_id: hit.document_id,
+        group_id: hit.group_id,
+        document_path: hit.document_path,
+        graph_iri: hit.graph_iri,
+        subject_iri: hit.subject_iri,
+        score: hit.score,
+        title: hit.title,
+        snippet: hit.snippet,
+        subject_types: hit.subject_types,
+    }
+}
+
+type ReadError = aruna_core::errors::StorageReadError;
+
+fn map_reference_entry(entry: MetadataReferenceEntry) -> MetadataReferenceItem {
+    MetadataReferenceItem {
+        document_id: entry.document_id,
+        group_id: entry.group_id,
+        document_path: entry.document_path,
+        graph_iri: entry.graph_iri,
+        predicate: entry.predicate,
+        subject_iris: entry.subject_iris,
+        title: entry.title,
+    }
+}
+
+fn parse_include_flags(include: Option<&str>) -> ServerResult<MetadataIncludeFlags> {
+    let mut flags = MetadataIncludeFlags::default();
+    let Some(include) = include else {
+        return Ok(flags);
+    };
+    for value in include.split(',').map(str::trim) {
+        if value.is_empty() {
+            continue;
+        }
+        match value {
+            "summary" => flags.summary = true,
+            _ => return Err(ServerError::BadRequest),
+        }
+    }
+    Ok(flags)
+}
+
+fn parse_metadata_order(order: Option<&str>) -> ServerResult<MetadataListOrder> {
+    match order.map(str::trim) {
+        None | Some("") | Some("created") => Ok(MetadataListOrder::Created),
+        Some("recent") => Ok(MetadataListOrder::Recent),
+        Some(_) => Err(ServerError::BadRequestMessage(
+            "order must be created or recent".to_string(),
+        )),
+    }
+}
+
+async fn ensure_permission(
+    state: &ServerState,
+    auth: AuthContext,
+    path: String,
+    required_permission: Permission,
+) -> ServerResult<()> {
+    if auth.realm_id != state.get_realm_id() {
+        return Err(ServerError::Forbidden);
+    }
+    // Route metadata writes through the single authorization boundary so realm
+    // and group request policies apply here as on every other REST path.
+    crate::auth::ensure_permission(state, &auth, path, required_permission).await
+}
+
+/// A device edits its replica without a holder's check, so only its unrestricted owner may write.
+async fn ensure_device_owner(state: &ServerState, auth: &AuthContext) -> ServerResult<()> {
+    if !matches!(state.node_capabilities(), NodeCapabilities::User { .. }) {
+        return Ok(());
+    }
+    let config = match drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok(config) => config,
+        Err(GetConfigError::DocumentNotFound) => return Ok(()),
+        Err(_) => return Err(ServerError::ServiceUnavailable),
+    };
+    let node_id = state.get_node_id().to_string();
+    let owner = config
+        .nodes
+        .iter()
+        .find(|node| node.node_id == node_id)
+        .and_then(|node| node.kind.owner());
+    match owner {
+        Some(owner) if owner != auth.user_id || auth.path_restrictions.is_some() => {
+            Err(ServerError::Forbidden)
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn ensure_record_writable(
+    state: &ServerState,
+    auth: &AuthContext,
+    record: &MetadataRegistryRecord,
+    extras: PolicyRequestExtras,
+) -> ServerResult<()> {
+    crate::auth::ensure_permission_with(
+        state,
+        auth,
+        record.permission_path.clone(),
+        Permission::WRITE,
+        extras,
+    )
+    .await
+}
+
 fn map_page_response(
     page: MetadataRoCratePage,
     graph_iri: &str,
@@ -601,11 +641,6 @@ fn build_view_id(
     }
 }
 
-fn parse_jsonld(jsonld: String) -> ServerResult<Value> {
-    serde_json::from_str(&jsonld)
-        .map_err(|_| ServerError::InternalError("invalid jsonld export".to_string().into()))
-}
-
 fn rewrite_view_jsonld(mut value: Value, graph_iri: &str, view_id: &str) -> ServerResult<Value> {
     rewrite_identifier_value(&mut value, None, graph_iri, view_id);
     Ok(value)
@@ -643,48 +678,17 @@ fn rewrite_identifier_value(
     }
 }
 
-pub fn map_query_results(
-    results: MetadataQueryResults,
-    fanout_stats: MetadataFanoutStats,
-) -> ServerResult<MetadataQueryResponse> {
-    let result = match results {
-        MetadataQueryResults::Solutions(rows) => MetadataQueryResult::Solutions(
-            rows.into_iter()
-                .map(|row| row.into_iter().collect::<HashMap<_, _>>())
-                .collect(),
-        ),
-        MetadataQueryResults::Boolean(value) => MetadataQueryResult::Boolean(value),
-        MetadataQueryResults::Graph(_) => return Err(ServerError::BadRequest),
-    };
-    let mut failed_partitions = fanout_stats
-        .failed_partitions
-        .into_iter()
-        .map(|node_id| node_id.to_string())
-        .collect::<Vec<_>>();
-    if fanout_stats.discovery_failed {
-        failed_partitions.push("partition-discovery".to_string());
-    }
-    Ok(MetadataQueryResponse {
-        result,
-        nodes_queried: fanout_stats.nodes_queried,
-        nodes_failed: fanout_stats.nodes_failed,
-        complete: fanout_stats.nodes_failed == 0,
-        failed_partitions,
-    })
+fn parse_jsonld(jsonld: String) -> ServerResult<Value> {
+    serde_json::from_str(&jsonld)
+        .map_err(|_| ServerError::InternalError("invalid jsonld export".to_string().into()))
 }
 
-pub fn map_search_hit(hit: MetadataSearchHit) -> SearchHitResponse {
-    SearchHitResponse {
-        document_id: hit.document_id,
-        group_id: hit.group_id,
-        document_path: hit.document_path,
-        graph_iri: hit.graph_iri,
-        subject_iri: hit.subject_iri,
-        score: hit.score,
-        title: hit.title,
-        snippet: hit.snippet,
-        subject_types: hit.subject_types,
-    }
+fn format_timestamp_ms(timestamp_ms: u64) -> String {
+    i64::try_from(timestamp_ms)
+        .ok()
+        .and_then(|timestamp_ms| Utc.timestamp_millis_opt(timestamp_ms).single())
+        .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
 }
 
 #[cfg(test)]
