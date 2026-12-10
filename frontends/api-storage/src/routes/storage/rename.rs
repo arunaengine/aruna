@@ -73,71 +73,6 @@ pub struct RenameResponse {
     pub truncated: bool,
 }
 
-fn item_response(item: RenameItem) -> RenameItemResponse {
-    RenameItemResponse {
-        from: item.from,
-        to: item.to,
-        versions: item.versions.iter().map(ToString::to_string).collect(),
-        current: item.current.map(|id| id.to_string()),
-        deleted: item.deleted,
-        files: item.files,
-        conflict: item.conflict,
-    }
-}
-
-fn plan_response(bucket: String, plan: RenamePlan) -> RenameResponse {
-    RenameResponse {
-        bucket,
-        items: plan.items.into_iter().map(item_response).collect(),
-        truncated: plan.truncated,
-    }
-}
-
-/// Renaming rewrites the keys of a group's mappings, so it takes group admin and bucket WRITE.
-/// A restricted token could reach keys outside its paths, so it is refused.
-async fn authorize(
-    state: &ServerState,
-    auth: AuthContext,
-    bucket: &str,
-) -> ServerResult<(AuthContext, ulid::Ulid)> {
-    let group_id = match drive(
-        GetBucketOperation::new(bucket.to_string()),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(info) => info.group_id,
-        Err(GetBucketError::NotFound) => return Err(ServerError::NotFound),
-        Err(other) => return Err(ServerError::InternalError(other.into())),
-    };
-    ensure_group_admin(state, &auth, group_id).await?;
-    let path = bucket_permission_path(state.get_realm_id(), group_id, state.get_node_id(), bucket);
-    ensure_permission(state, &auth, path, Permission::WRITE).await?;
-    Ok((auth, group_id))
-}
-
-fn rename_input(
-    state: &ServerState,
-    group_id: ulid::Ulid,
-    bucket: &str,
-    (from, to): (String, String),
-    keys: Option<Vec<String>>,
-) -> RenameInput {
-    RenameInput {
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        group_id,
-        bucket: bucket.to_string(),
-        from,
-        to,
-        apply: keys.is_some(),
-        keys,
-        pairs: Vec::new(),
-        cutoff_ms: None,
-        job: None,
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/data/buckets/{bucket}/storage/rename/preview",
@@ -288,6 +223,71 @@ pub async fn rename_keys(
     .await
     .map_err(ServerError::from)?;
     Ok(Json(plan_response(bucket, plan)))
+}
+
+/// Renaming rewrites the keys of a group's mappings, so it takes group admin and bucket WRITE.
+/// A restricted token could reach keys outside its paths, so it is refused.
+async fn authorize(
+    state: &ServerState,
+    auth: AuthContext,
+    bucket: &str,
+) -> ServerResult<(AuthContext, ulid::Ulid)> {
+    let group_id = match drive(
+        GetBucketOperation::new(bucket.to_string()),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok(info) => info.group_id,
+        Err(GetBucketError::NotFound) => return Err(ServerError::NotFound),
+        Err(other) => return Err(ServerError::InternalError(other.into())),
+    };
+    ensure_group_admin(state, &auth, group_id).await?;
+    let path = bucket_permission_path(state.get_realm_id(), group_id, state.get_node_id(), bucket);
+    ensure_permission(state, &auth, path, Permission::WRITE).await?;
+    Ok((auth, group_id))
+}
+
+fn rename_input(
+    state: &ServerState,
+    group_id: ulid::Ulid,
+    bucket: &str,
+    (from, to): (String, String),
+    keys: Option<Vec<String>>,
+) -> RenameInput {
+    RenameInput {
+        realm_id: state.get_realm_id(),
+        node_id: state.get_node_id(),
+        group_id,
+        bucket: bucket.to_string(),
+        from,
+        to,
+        apply: keys.is_some(),
+        keys,
+        pairs: Vec::new(),
+        cutoff_ms: None,
+        job: None,
+    }
+}
+
+fn plan_response(bucket: String, plan: RenamePlan) -> RenameResponse {
+    RenameResponse {
+        bucket,
+        items: plan.items.into_iter().map(item_response).collect(),
+        truncated: plan.truncated,
+    }
+}
+
+fn item_response(item: RenameItem) -> RenameItemResponse {
+    RenameItemResponse {
+        from: item.from,
+        to: item.to,
+        versions: item.versions.iter().map(ToString::to_string).collect(),
+        current: item.current.map(|id| id.to_string()),
+        deleted: item.deleted,
+        files: item.files,
+        conflict: item.conflict,
+    }
 }
 
 #[cfg(test)]
