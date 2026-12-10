@@ -32,6 +32,8 @@ use crate::sync::outbox::record::{
 };
 use aruna_core::placement::{PlacementResolveError, fence, holds_placement, plan_target_placement};
 
+type PolicyTurn = Result<Next<PlacementPolicyDocument>, CreatePolicyError>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreatePolicyConfig {
     pub actor: Actor,
@@ -40,25 +42,6 @@ pub struct CreatePolicyConfig {
     /// bytes is a no-op; different bytes are refused.
     pub policy: PlacementPolicy,
     pub created_at_ms: u64,
-}
-
-/// Publishes one immutable policy document to the holders its policy id
-/// resolves to. The document's holders are a replication detail only: nothing
-/// here consults the policy's own selectors, which govern data residency.
-#[derive(Debug, PartialEq)]
-pub struct CreatePolicyOperation {
-    config: CreatePolicyConfig,
-    authorized: bool,
-}
-
-/// Everything the write needs once this node's key has signed the publication.
-#[derive(Debug, Clone, PartialEq)]
-struct PendingPublication {
-    policy: VerifiedPolicy,
-    claim: PolicyPublicationClaim,
-    placement: PlacementRef,
-    holders: Vec<NodeId>,
-    generation: u64,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -120,15 +103,23 @@ impl From<IoError> for CreatePolicyError {
     }
 }
 
-type PolicyTurn = Result<Next<PlacementPolicyDocument>, CreatePolicyError>;
+/// Publishes one immutable policy document to the holders its policy id
+/// resolves to. The document's holders are a replication detail only: nothing
+/// here consults the policy's own selectors, which govern data residency.
+#[derive(Debug, PartialEq)]
+pub struct CreatePolicyOperation {
+    config: CreatePolicyConfig,
+    authorized: bool,
+}
 
-impl CreatePolicyOperation {
-    pub fn new(config: CreatePolicyConfig) -> Self {
-        Self {
-            config,
-            authorized: false,
-        }
-    }
+/// Everything the write needs once this node's key has signed the publication.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingPublication {
+    policy: VerifiedPolicy,
+    claim: PolicyPublicationClaim,
+    placement: PlacementRef,
+    holders: Vec<NodeId>,
+    generation: u64,
 }
 
 impl Operation for CreatePolicyOperation {
@@ -182,13 +173,13 @@ impl Operation for CreatePolicyOperation {
     }
 }
 
-/// What the policy write transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Read,
-    Fence,
-    Sign,
-    Write,
+impl CreatePolicyOperation {
+    pub fn new(config: CreatePolicyConfig) -> Self {
+        Self {
+            config,
+            authorized: false,
+        }
+    }
 }
 
 /// Plans, fences, signs and writes the policy document in one write transaction.
@@ -199,6 +190,97 @@ struct PolicyWrite {
     pending: Option<Box<PendingPublication>>,
     document: Option<PlacementPolicyDocument>,
     ids: IdMint,
+}
+
+/// What the policy write transaction waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Read,
+    Fence,
+    Sign,
+    Write,
+}
+
+impl Operation for PolicyWrite {
+    type Output = PlacementPolicyDocument;
+    type Error = CreatePolicyError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> PolicyTurn {
+        let config_target = DocumentTarget::RealmConfig {
+            realm_id: self.config.actor.realm_id,
+        };
+        let target = self.target();
+        let mut reads = vec![
+            (
+                config_target.storage_keyspace(),
+                config_target.storage_key(),
+            ),
+            (target.storage_keyspace(), target.storage_key()),
+        ];
+        if let Some(group_id) = self.config.policy.owner_group_id {
+            reads.push(crate::groups::fence::group_fence_key(group_id));
+        }
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PolicyTurn {
+        match self.stage {
+            Stage::Read => {
+                let IoResult::Values(values) = result else {
+                    return Err(IoError::Unexpected {
+                        expected: "IoResult::Values",
+                        got: result.label(),
+                    }
+                    .into());
+                };
+                self.read(values)
+            }
+            Stage::Fence => {
+                let [value] = aruna_core::rows::values::<1>(result)?;
+                let pending = self.pending()?;
+                if !fence::admits(value.as_ref(), pending.generation) {
+                    return Err(CreatePolicyError::PlacementFenced);
+                }
+                Ok(self.sign(pending))
+            }
+            Stage::Sign => {
+                let pending = self.pending()?;
+                let IoResult::Event(event) = result else {
+                    return Err(IoError::Unexpected {
+                        expected: "the policy publication signature",
+                        got: result.label(),
+                    }
+                    .into());
+                };
+                match *event {
+                    Event::Net(NetEvent::PolicySign(PolicySignEvent::Signed(publication))) => {
+                        self.bind_publication(*pending, *publication)
+                    }
+                    Event::Net(NetEvent::PolicySign(PolicySignEvent::Unavailable(reason))) => {
+                        Err(CreatePolicyError::PublicationUnavailable(reason))
+                    }
+                    other => Err(CreatePolicyError::UnexpectedEvent {
+                        state: "Sign".to_string(),
+                        expected: "policy publication signature",
+                        got: other.label(),
+                    }),
+                }
+            }
+            Stage::Write => {
+                result.done()?;
+                let document = self.document.take().ok_or(CreatePolicyError::NotFinished)?;
+                Ok(Self::committed(document))
+            }
+        }
+    }
 }
 
 impl PolicyWrite {
@@ -383,88 +465,6 @@ impl PolicyWrite {
             }
         }
         self.plan_write(config_value.clone(), policy_value.clone())
-    }
-}
-
-impl Operation for PolicyWrite {
-    type Output = PlacementPolicyDocument;
-    type Error = CreatePolicyError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> PolicyTurn {
-        let config_target = DocumentTarget::RealmConfig {
-            realm_id: self.config.actor.realm_id,
-        };
-        let target = self.target();
-        let mut reads = vec![
-            (
-                config_target.storage_keyspace(),
-                config_target.storage_key(),
-            ),
-            (target.storage_keyspace(), target.storage_key()),
-        ];
-        if let Some(group_id) = self.config.policy.owner_group_id {
-            reads.push(crate::groups::fence::group_fence_key(group_id));
-        }
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PolicyTurn {
-        match self.stage {
-            Stage::Read => {
-                let IoResult::Values(values) = result else {
-                    return Err(IoError::Unexpected {
-                        expected: "IoResult::Values",
-                        got: result.label(),
-                    }
-                    .into());
-                };
-                self.read(values)
-            }
-            Stage::Fence => {
-                let [value] = aruna_core::rows::values::<1>(result)?;
-                let pending = self.pending()?;
-                if !fence::admits(value.as_ref(), pending.generation) {
-                    return Err(CreatePolicyError::PlacementFenced);
-                }
-                Ok(self.sign(pending))
-            }
-            Stage::Sign => {
-                let pending = self.pending()?;
-                let IoResult::Event(event) = result else {
-                    return Err(IoError::Unexpected {
-                        expected: "the policy publication signature",
-                        got: result.label(),
-                    }
-                    .into());
-                };
-                match *event {
-                    Event::Net(NetEvent::PolicySign(PolicySignEvent::Signed(publication))) => {
-                        self.bind_publication(*pending, *publication)
-                    }
-                    Event::Net(NetEvent::PolicySign(PolicySignEvent::Unavailable(reason))) => {
-                        Err(CreatePolicyError::PublicationUnavailable(reason))
-                    }
-                    other => Err(CreatePolicyError::UnexpectedEvent {
-                        state: "Sign".to_string(),
-                        expected: "policy publication signature",
-                        got: other.label(),
-                    }),
-                }
-            }
-            Stage::Write => {
-                result.done()?;
-                let document = self.document.take().ok_or(CreatePolicyError::NotFinished)?;
-                Ok(Self::committed(document))
-            }
-        }
     }
 }
 
