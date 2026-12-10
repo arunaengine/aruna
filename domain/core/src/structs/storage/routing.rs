@@ -46,18 +46,6 @@ pub enum RoutingError {
     AmbiguousRules { first: String, second: String },
 }
 
-/// A storage class identifier is `[a-z0-9-]` of 1..=32 characters.
-pub fn validate_storage_class(class: &str) -> Result<(), RoutingError> {
-    let valid = !class.is_empty()
-        && class.len() <= CLASS_MAX_LEN
-        && class
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-    valid
-        .then_some(())
-        .ok_or_else(|| RoutingError::InvalidClass(class.to_string()))
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RoutingTarget {
     Backend(BackendRef),
@@ -199,16 +187,6 @@ impl NodeRoutingRule {
         }
         parts.join(", ")
     }
-}
-
-/// One row of a node's class table, without credentials.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CatalogEntry {
-    class: Option<String>,
-    allow_tenants: bool,
-    cleanup: CleanupStrategy,
-    quota_bytes: Option<u64>,
-    full: bool,
 }
 
 /// The node's registered backends and the group's own backend ids, without any
@@ -582,64 +560,16 @@ impl RoutingSnapshot {
     }
 }
 
-/// One rule that could decide a write, with the provenance class lookup needs.
-struct Candidate<'a> {
-    target: &'a RoutingTarget,
-    source: RuleSource,
-}
-
-/// Every rule that could apply, most specific first: exact key, longest bucket
-/// prefix, bucket default, group default, node rules. Stable sorts keep record
-/// and file order as the last tie-breaker, so the ladder is a total order.
-fn candidates<'a>(snapshot: &'a RoutingSnapshot, bucket: &str, key: &str) -> Vec<Candidate<'a>> {
-    let tenant = |target| Candidate {
-        target,
-        source: RuleSource::Tenant,
-    };
-    let mut ordered: Vec<Candidate<'a>> = snapshot
-        .bucket_rules
-        .iter()
-        .filter(|rule| rule.exact && rule.key_prefix == key)
-        .map(|rule| tenant(&rule.target))
-        .collect();
-
-    // An empty prefix is the bucket default, so longest-prefix covers it too.
-    let mut prefixed: Vec<&StorageRoutingRule> = snapshot
-        .bucket_rules
-        .iter()
-        .filter(|rule| !rule.exact && key.starts_with(&rule.key_prefix))
-        .collect();
-    prefixed.sort_by_key(|rule| Reverse(rule.key_prefix.len()));
-    ordered.extend(prefixed.into_iter().map(|rule| tenant(&rule.target)));
-
-    ordered.extend(snapshot.group_default.as_ref().map(tenant));
-
-    let mut scoped: Vec<&NodeRoutingRule> = snapshot
-        .node_rules
-        .iter()
-        .filter(|rule| rule.matches(snapshot.group_id, bucket, key))
-        .collect();
-    scoped.sort_by_key(|rule| Reverse(rule.specificity()));
-    ordered.extend(scoped.into_iter().map(|rule| Candidate {
-        target: &rule.target,
-        source: RuleSource::Operator,
-    }));
-
-    ordered
-}
-
-/// A class this node does not offer reroutes the write, so record it rather
-/// than let the specificity ladder degrade silently.
-fn warn_missed(missed: &[&str], chosen: &ResolvedBackend) {
-    if missed.is_empty() {
-        return;
-    }
-    tracing::warn!(
-        missed_classes = ?missed,
-        backend = %chosen.backend,
-        storage_class = ?chosen.storage_class,
-        "storage class not offered on this node, routing fell through"
-    );
+/// A storage class identifier is `[a-z0-9-]` of 1..=32 characters.
+pub fn validate_storage_class(class: &str) -> Result<(), RoutingError> {
+    let valid = !class.is_empty()
+        && class.len() <= CLASS_MAX_LEN
+        && class
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    valid
+        .then_some(())
+        .ok_or_else(|| RoutingError::InvalidClass(class.to_string()))
 }
 
 /// Picks the target for one write. Candidates are tried in strict specificity
@@ -751,6 +681,76 @@ pub fn target_warnings<'a>(
             },
         )
         .collect()
+}
+
+/// One row of a node's class table, without credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CatalogEntry {
+    class: Option<String>,
+    allow_tenants: bool,
+    cleanup: CleanupStrategy,
+    quota_bytes: Option<u64>,
+    full: bool,
+}
+
+/// One rule that could decide a write, with the provenance class lookup needs.
+struct Candidate<'a> {
+    target: &'a RoutingTarget,
+    source: RuleSource,
+}
+
+/// Every rule that could apply, most specific first: exact key, longest bucket
+/// prefix, bucket default, group default, node rules. Stable sorts keep record
+/// and file order as the last tie-breaker, so the ladder is a total order.
+fn candidates<'a>(snapshot: &'a RoutingSnapshot, bucket: &str, key: &str) -> Vec<Candidate<'a>> {
+    let tenant = |target| Candidate {
+        target,
+        source: RuleSource::Tenant,
+    };
+    let mut ordered: Vec<Candidate<'a>> = snapshot
+        .bucket_rules
+        .iter()
+        .filter(|rule| rule.exact && rule.key_prefix == key)
+        .map(|rule| tenant(&rule.target))
+        .collect();
+
+    // An empty prefix is the bucket default, so longest-prefix covers it too.
+    let mut prefixed: Vec<&StorageRoutingRule> = snapshot
+        .bucket_rules
+        .iter()
+        .filter(|rule| !rule.exact && key.starts_with(&rule.key_prefix))
+        .collect();
+    prefixed.sort_by_key(|rule| Reverse(rule.key_prefix.len()));
+    ordered.extend(prefixed.into_iter().map(|rule| tenant(&rule.target)));
+
+    ordered.extend(snapshot.group_default.as_ref().map(tenant));
+
+    let mut scoped: Vec<&NodeRoutingRule> = snapshot
+        .node_rules
+        .iter()
+        .filter(|rule| rule.matches(snapshot.group_id, bucket, key))
+        .collect();
+    scoped.sort_by_key(|rule| Reverse(rule.specificity()));
+    ordered.extend(scoped.into_iter().map(|rule| Candidate {
+        target: &rule.target,
+        source: RuleSource::Operator,
+    }));
+
+    ordered
+}
+
+/// A class this node does not offer reroutes the write, so record it rather
+/// than let the specificity ladder degrade silently.
+fn warn_missed(missed: &[&str], chosen: &ResolvedBackend) {
+    if missed.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        missed_classes = ?missed,
+        backend = %chosen.backend,
+        storage_class = ?chosen.storage_class,
+        "storage class not offered on this node, routing fell through"
+    );
 }
 
 #[cfg(test)]
