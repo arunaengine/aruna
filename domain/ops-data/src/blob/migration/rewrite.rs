@@ -33,6 +33,12 @@ use aruna_core::types::{GroupId, Key, Value};
 use std::time::SystemTime;
 use thiserror::Error;
 
+#[path = "../rewrite/rows.rs"]
+mod rows;
+
+#[path = "../rewrite/abe.rs"]
+mod abe;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RewriteState {
     ReadVersion,
@@ -464,11 +470,6 @@ impl Operation for RewriteVersionOperation {
         self.ids = IdMint::new(entropy);
     }
 }
-#[path = "../rewrite/rows.rs"]
-mod rows;
-
-#[path = "../rewrite/abe.rs"]
-mod abe;
 
 #[cfg(test)]
 #[path = "../rewrite/tests.rs"]
