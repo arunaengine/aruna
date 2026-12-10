@@ -32,82 +32,6 @@ const AFTER_MARK: char = 'a';
 const HIDDEN_MARK: char = 'h';
 const PENDING_MARK: char = 'p';
 
-/// One request's reading of a run: its loaded view and deterministic tree.
-struct View {
-    loaded: LoadedView,
-    tree: JobTree,
-}
-
-impl View {
-    fn entry(&self, path: &str) -> Option<&ViewEntry> {
-        self.loaded.entry(path)
-    }
-
-    /// The tree node of a share-relative path: the exact spelling first, then one fold.
-    fn node(&self, path: &str) -> Option<&JobTreeItem> {
-        let mut node = self.tree.item(JOB_ROOT)?;
-        if path.is_empty() {
-            return Some(node);
-        }
-        for part in path.split('/') {
-            node = match self.tree.lookup(node.node_id, part) {
-                Some(found) => found,
-                None => {
-                    let children: Vec<&JobTreeItem> = self
-                        .tree
-                        .children(node.node_id, |_: &JobEntry| true)
-                        .collect();
-                    let names = children.iter().map(|child| child.name.as_str());
-                    let Resolved::Folded(name) = resolve_name(part, names, VfsProtocol::Smb) else {
-                        return None;
-                    };
-                    children.into_iter().find(|child| child.name == name)?
-                }
-            };
-        }
-        Some(node)
-    }
-}
-
-fn job_kind(kind: JobNodeKind) -> ObjectKind {
-    match kind {
-        JobNodeKind::File => ObjectKind::File,
-        JobNodeKind::Directory => ObjectKind::Directory,
-    }
-}
-
-pub(super) fn view_cursor(from: &ViewFrom) -> String {
-    match from {
-        ViewFrom::After(marker) => format!("{AFTER_MARK}{marker}"),
-        ViewFrom::Hidden { at, pending: None } => format!("{HIDDEN_MARK}{}:{at}", at.len()),
-        ViewFrom::Hidden {
-            at,
-            pending: Some(pending),
-        } => format!("{PENDING_MARK}{}:{at}{pending}", at.len()),
-    }
-}
-
-pub(super) fn view_resume(cursor: &str) -> Result<ViewFrom, BackendError> {
-    if let Some(marker) = cursor.strip_prefix(AFTER_MARK) {
-        return Ok(ViewFrom::After(marker.to_string()));
-    }
-    let (pending, rest) = match (
-        cursor.strip_prefix(HIDDEN_MARK),
-        cursor.strip_prefix(PENDING_MARK),
-    ) {
-        (Some(rest), _) => (false, rest),
-        (_, Some(rest)) => (true, rest),
-        _ => return Err(BackendError::Invalid),
-    };
-    let (length, rest) = rest.split_once(':').ok_or(BackendError::Invalid)?;
-    let length = length.parse::<usize>().map_err(|_| BackendError::Invalid)?;
-    let (at, tail) = rest.split_at_checked(length).ok_or(BackendError::Invalid)?;
-    Ok(ViewFrom::Hidden {
-        at: at.to_string(),
-        pending: pending.then(|| tail.to_string()),
-    })
-}
-
 impl ArunaSmbBackend {
     /// The run behind an `in-<job_id>` share, only for that run's own attempt credential and
     /// only while the run is not finished.
@@ -350,5 +274,81 @@ impl ArunaSmbBackend {
             entries,
             next: listing.next.as_ref().map(view_cursor),
         })
+    }
+}
+
+pub(super) fn view_cursor(from: &ViewFrom) -> String {
+    match from {
+        ViewFrom::After(marker) => format!("{AFTER_MARK}{marker}"),
+        ViewFrom::Hidden { at, pending: None } => format!("{HIDDEN_MARK}{}:{at}", at.len()),
+        ViewFrom::Hidden {
+            at,
+            pending: Some(pending),
+        } => format!("{PENDING_MARK}{}:{at}{pending}", at.len()),
+    }
+}
+
+pub(super) fn view_resume(cursor: &str) -> Result<ViewFrom, BackendError> {
+    if let Some(marker) = cursor.strip_prefix(AFTER_MARK) {
+        return Ok(ViewFrom::After(marker.to_string()));
+    }
+    let (pending, rest) = match (
+        cursor.strip_prefix(HIDDEN_MARK),
+        cursor.strip_prefix(PENDING_MARK),
+    ) {
+        (Some(rest), _) => (false, rest),
+        (_, Some(rest)) => (true, rest),
+        _ => return Err(BackendError::Invalid),
+    };
+    let (length, rest) = rest.split_once(':').ok_or(BackendError::Invalid)?;
+    let length = length.parse::<usize>().map_err(|_| BackendError::Invalid)?;
+    let (at, tail) = rest.split_at_checked(length).ok_or(BackendError::Invalid)?;
+    Ok(ViewFrom::Hidden {
+        at: at.to_string(),
+        pending: pending.then(|| tail.to_string()),
+    })
+}
+
+/// One request's reading of a run: its loaded view and deterministic tree.
+struct View {
+    loaded: LoadedView,
+    tree: JobTree,
+}
+
+impl View {
+    fn entry(&self, path: &str) -> Option<&ViewEntry> {
+        self.loaded.entry(path)
+    }
+
+    /// The tree node of a share-relative path: the exact spelling first, then one fold.
+    fn node(&self, path: &str) -> Option<&JobTreeItem> {
+        let mut node = self.tree.item(JOB_ROOT)?;
+        if path.is_empty() {
+            return Some(node);
+        }
+        for part in path.split('/') {
+            node = match self.tree.lookup(node.node_id, part) {
+                Some(found) => found,
+                None => {
+                    let children: Vec<&JobTreeItem> = self
+                        .tree
+                        .children(node.node_id, |_: &JobEntry| true)
+                        .collect();
+                    let names = children.iter().map(|child| child.name.as_str());
+                    let Resolved::Folded(name) = resolve_name(part, names, VfsProtocol::Smb) else {
+                        return None;
+                    };
+                    children.into_iter().find(|child| child.name == name)?
+                }
+            };
+        }
+        Some(node)
+    }
+}
+
+fn job_kind(kind: JobNodeKind) -> ObjectKind {
+    match kind {
+        JobNodeKind::File => ObjectKind::File,
+        JobNodeKind::Directory => ObjectKind::Directory,
     }
 }
