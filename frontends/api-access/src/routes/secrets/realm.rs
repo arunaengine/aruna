@@ -42,56 +42,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(rotate_realm_secret))
 }
 
-/// This node's copy of the realm secret records, sorted by name.
-async fn records(state: &Arc<ServerState>) -> ServerResult<Vec<SecretRecord>> {
-    let config = drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| match error {
-        GetConfigError::DocumentNotFound => ServerError::NotFound,
-        other => ServerError::InternalError(other.into()),
-    })?;
-    Ok(config.secrets)
-}
-
-async fn change(
-    state: &Arc<ServerState>,
-    auth: &AuthContext,
-    change: SecretChange,
-) -> ServerResult<Option<SecretRecord>> {
-    // The relay sends writes to a management node; only it holds the realm signing key.
-    let NodeCapabilities::Management {
-        realm_signing_key, ..
-    } = state.node_capabilities()
-    else {
-        return Err(ServerError::Forbidden);
-    };
-    let input = RealmChange {
-        actor: actor(state, auth),
-        vault_key: RealmVaultKey::derive(realm_signing_key),
-        change,
-        now_ms: unix_timestamp_millis(),
-        write_id: Ulid::generate(),
-    };
-    drive(RealmSecretOperation::new(input), &state.get_ctx())
-        .await
-        .map_err(realm_error)
-}
-
-fn realm_error(error: RealmSecretError) -> ServerError {
-    match error {
-        RealmSecretError::Change(error) => change_error(error),
-        RealmSecretError::ConfigMissing => ServerError::NotFound,
-        RealmSecretError::NotManagementNode => ServerError::Forbidden,
-        RealmSecretError::Storage(StorageError::TransactionConflict) => {
-            ServerError::config_conflict()
-        }
-        other => ServerError::InternalError(other.into()),
-    }
-}
-
 const SECRET_EXAMPLE: &str = r#"{"name": "catalog-key", "kind": "bearer", "description": "Catalog API token",
 "settings": {}, "fields": ["token"], "uses": [{"consumer": {"plugin": {"plugin_id": "dataset-announcer",
 "install_id": "01JINSTALL0123456789ABCDEF"}}, "delivery": "inject", "origins": ["https://catalog.example.org"],
@@ -142,39 +92,6 @@ pub async fn list_realm_secrets(
 }
 
 #[utoipa::path(
-    get,
-    path = "/system/realm/secrets/{name}",
-    tag = "system/secrets",
-    summary = "Read one named realm secret",
-    description = r#"Returns one realm secret without its field values, from this node's copy of the realm config.
-
-**Authentication**: as for listing realm secrets."#,
-    params(("name" = String, Path, description = "Secret name")),
-    responses(
-        (status = 200, description = "The secret", body = SecretView,
-            example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
-        (status = 400, description = "Invalid name", body = ErrorResponse),
-        (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
-        (status = 404, description = "No realm secret with this name", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_realm_secret(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Path(name): Path<String>,
-) -> ServerResult<Json<SecretView>> {
-    manager(&state, auth).await?;
-    let name = parse_name(&name)?;
-    let info = records(&state)
-        .await?
-        .into_iter()
-        .find(|info| info.name == name);
-    info.map(|info| Json(view(info)))
-        .ok_or(ServerError::NotFound)
-}
-
-#[utoipa::path(
     post,
     path = "/system/realm/secrets",
     tag = "system/secrets",
@@ -222,6 +139,39 @@ pub async fn create_realm_secret(
 }
 
 #[utoipa::path(
+    get,
+    path = "/system/realm/secrets/{name}",
+    tag = "system/secrets",
+    summary = "Read one named realm secret",
+    description = r#"Returns one realm secret without its field values, from this node's copy of the realm config.
+
+**Authentication**: as for listing realm secrets."#,
+    params(("name" = String, Path, description = "Secret name")),
+    responses(
+        (status = 200, description = "The secret", body = SecretView,
+            example = json!(serde_json::from_str::<serde_json::Value>(SECRET_EXAMPLE).unwrap_or_default())),
+        (status = 400, description = "Invalid name", body = ErrorResponse),
+        (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
+        (status = 404, description = "No realm secret with this name", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_realm_secret(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Path(name): Path<String>,
+) -> ServerResult<Json<SecretView>> {
+    manager(&state, auth).await?;
+    let name = parse_name(&name)?;
+    let info = records(&state)
+        .await?
+        .into_iter()
+        .find(|info| info.name == name);
+    info.map(|info| Json(view(info)))
+        .ok_or(ServerError::NotFound)
+}
+
+#[utoipa::path(
     put,
     path = "/system/realm/secrets/{name}",
     tag = "system/secrets",
@@ -257,6 +207,43 @@ pub async fn replace_realm_secret(
     let auth = manager(&state, auth).await?;
     let change_request = replace_change(parse_name(&name)?, request, expected(&headers)?);
     stored_view(change(&state, &auth, change_request).await?)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/system/realm/secrets/{name}",
+    tag = "system/secrets",
+    summary = "Delete a realm secret",
+    description = r#"Removes the record and retires the sealed value from the realm configuration.
+
+**Authentication**: as for storing a realm secret; relayed to a management node.
+
+**Behavior**
+- Older sealed values stay in replicated history; holders of the realm signing key can still
+  open them. Rotate the credential at its provider to revoke it."#,
+    params(
+        ("name" = String, Path, description = "Secret name"),
+        ("If-Match" = Option<String>, Header, description = "The revision the change applies to")
+    ),
+    responses(
+        (status = 204, description = "The secret is gone"),
+        (status = 400, description = "Invalid name", body = ErrorResponse),
+        (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
+        (status = 404, description = "No realm secret with this name", body = ErrorResponse),
+        (status = 409, description = "A concurrent realm configuration update; retry", body = ErrorResponse),
+        (status = 412, description = "The secret changed since the given revision", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn delete_realm_secret(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ServerResult<StatusCode> {
+    let auth = manager(&state, auth).await?;
+    change(&state, &auth, delete_change(&name, &headers)?).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -302,39 +289,52 @@ pub async fn rotate_realm_secret(
     stored_view(change(&state, &auth, change_request).await?)
 }
 
-#[utoipa::path(
-    delete,
-    path = "/system/realm/secrets/{name}",
-    tag = "system/secrets",
-    summary = "Delete a realm secret",
-    description = r#"Removes the record and retires the sealed value from the realm configuration.
+/// This node's copy of the realm secret records, sorted by name.
+async fn records(state: &Arc<ServerState>) -> ServerResult<Vec<SecretRecord>> {
+    let config = drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| match error {
+        GetConfigError::DocumentNotFound => ServerError::NotFound,
+        other => ServerError::InternalError(other.into()),
+    })?;
+    Ok(config.secrets)
+}
 
-**Authentication**: as for storing a realm secret; relayed to a management node.
+async fn change(
+    state: &Arc<ServerState>,
+    auth: &AuthContext,
+    change: SecretChange,
+) -> ServerResult<Option<SecretRecord>> {
+    // The relay sends writes to a management node; only it holds the realm signing key.
+    let NodeCapabilities::Management {
+        realm_signing_key, ..
+    } = state.node_capabilities()
+    else {
+        return Err(ServerError::Forbidden);
+    };
+    let input = RealmChange {
+        actor: actor(state, auth),
+        vault_key: RealmVaultKey::derive(realm_signing_key),
+        change,
+        now_ms: unix_timestamp_millis(),
+        write_id: Ulid::generate(),
+    };
+    drive(RealmSecretOperation::new(input), &state.get_ctx())
+        .await
+        .map_err(realm_error)
+}
 
-**Behavior**
-- Older sealed values stay in replicated history; holders of the realm signing key can still
-  open them. Rotate the credential at its provider to revoke it."#,
-    params(
-        ("name" = String, Path, description = "Secret name"),
-        ("If-Match" = Option<String>, Header, description = "The revision the change applies to")
-    ),
-    responses(
-        (status = 204, description = "The secret is gone"),
-        (status = 400, description = "Invalid name", body = ErrorResponse),
-        (status = 403, description = "A path-restricted token, or not a realm admin", body = ErrorResponse),
-        (status = 404, description = "No realm secret with this name", body = ErrorResponse),
-        (status = 409, description = "A concurrent realm configuration update; retry", body = ErrorResponse),
-        (status = 412, description = "The secret changed since the given revision", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn delete_realm_secret(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-) -> ServerResult<StatusCode> {
-    let auth = manager(&state, auth).await?;
-    change(&state, &auth, delete_change(&name, &headers)?).await?;
-    Ok(StatusCode::NO_CONTENT)
+fn realm_error(error: RealmSecretError) -> ServerError {
+    match error {
+        RealmSecretError::Change(error) => change_error(error),
+        RealmSecretError::ConfigMissing => ServerError::NotFound,
+        RealmSecretError::NotManagementNode => ServerError::Forbidden,
+        RealmSecretError::Storage(StorageError::TransactionConflict) => {
+            ServerError::config_conflict()
+        }
+        other => ServerError::InternalError(other.into()),
+    }
 }
