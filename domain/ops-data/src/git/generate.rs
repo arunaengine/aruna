@@ -33,80 +33,6 @@ use super::{GitError, objects, publish, records};
 
 type Document = MetadataRegistryRecord;
 
-/// A subject that says what changed since the last snapshot, for metadata without a message.
-fn subject(
-    document: &Document,
-    refs: &BTreeMap<String, String>,
-    jsonld: &str,
-    user: UserId,
-) -> SubjectOperation {
-    SubjectOperation {
-        document_id: document.document_id,
-        commit: refs.get("refs/heads/aruna").cloned(),
-        user,
-        after: serde_json::from_str(jsonld).map_or(Value::Null, copied),
-        paths: VecDeque::from([ARUNA_FILE, CRATE_FILE]),
-    }
-}
-
-/// Reads the metadata a snapshot commit stores as the file itself: the ARC graph file, else
-/// the RO-Crate. The full version view also adds file entities, which a subject never needs.
-#[derive(Debug, PartialEq)]
-struct SubjectOperation {
-    document_id: Ulid,
-    commit: Option<String>,
-    user: UserId,
-    after: Value,
-    paths: VecDeque<&'static str>,
-}
-
-impl SubjectOperation {
-    fn next_path(&mut self) -> Result<Next<String>, GitError> {
-        let path = self.paths.pop_front();
-        let (Some(path), Some(commit)) = (path, self.commit.as_ref()) else {
-            return Ok(Next::Done(summary(None, &self.after)));
-        };
-        let effect = GitEffect::ReadFile {
-            document_id: self.document_id,
-            revision: commit.clone(),
-            path: path.to_string(),
-        };
-        Ok(Next::Call(git_call(effect, self.user)))
-    }
-}
-
-impl Operation for SubjectOperation {
-    type Output = String;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<String>, GitError> {
-        self.next_path()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<String>, GitError> {
-        let before = match git_event(result) {
-            Ok(GitEvent::File(None)) => return self.next_path(),
-            Ok(GitEvent::File(Some(bytes))) => serde_json::from_slice(&bytes).ok().map(copied),
-            _ => None,
-        };
-        Ok(Next::Done(summary(before.as_ref(), &self.after)))
-    }
-}
-
-/// What the pending call of generating a snapshot answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GenerateStep {
-    Event,
-    Message,
-    Subject,
-    Linked,
-    Generate,
-    Pack,
-    Publish,
-    Mark,
-    Status,
-}
-
 /// Generates the snapshot of `source` from the graph and publishes it as a Git record. A
 /// conversion failure is stored as the document's status and is no error.
 pub(super) fn generate(
@@ -156,94 +82,18 @@ pub(super) struct GenerateOperation {
 
 type GenerateTurn = Result<Next<()>, GitError>;
 
-impl GenerateOperation {
-    fn id(&self) -> Ulid {
-        self.document.document_id
-    }
-
-    fn event_key(&self) -> Vec<u8> {
-        event_log_key(self.id(), self.event_id).to_vec()
-    }
-
-    fn find_links(&mut self) -> GenerateTurn {
-        // Linked objects are read in the realm that holds the document, not the author's home.
-        let linker = AuthContext {
-            realm_id: self.document.realm_id,
-            ..author(self.user)
-        };
-        self.step = GenerateStep::Linked;
-        self.stages.start("git_linked");
-        let find = linked(self.ids, &self.document, &self.jsonld, &linker);
-        Ok(Next::Call(IoCall::child(find)))
-    }
-
-    fn store_status(&mut self, commit: Option<String>, error: Option<String>) -> GenerateTurn {
-        let status = GitStatus {
-            event_id: self.event_id,
-            commit,
-            error,
-        };
-        self.step = GenerateStep::Status;
-        let key = self.id().to_bytes().to_vec();
-        Ok(Next::Call(IoCall::child(records::save(
-            STATUS, key, &status,
-        ))))
-    }
-
-    fn store_written(&mut self) -> GenerateTurn {
-        self.stages.start("git_status");
-        self.store_status(Some(self.aruna.clone()), None)
-    }
-
-    fn publish(&mut self, pack: Option<Bytes>) -> GenerateTurn {
-        let described = pack.as_ref().map(objects::describe_pack).transpose()?;
-        let refs = &self.refs;
-        let update = |name: &str, new: String| RefUpdate {
-            name: name.into(),
-            old: refs.get(name).cloned().unwrap_or_else(|| ZERO_OID.into()),
-            new,
-        };
-        let main = self.main.take();
-        let mut made = vec![self.aruna.clone()];
-        made.extend(main.iter().cloned());
-        let mut updates = vec![update("refs/heads/aruna", self.aruna.clone())];
-        updates.extend(main.map(|main| update("refs/heads/main", main)));
-        updates.retain(|update| update.old != update.new);
-        made.retain(|commit| updates.iter().any(|update| update.new == *commit));
-        self.marked = described.clone();
-        let change = GitChange::Objects {
-            pack: described,
-            refs: updates,
-            lfs: std::mem::take(&mut self.lfs),
-            revision: Some(self.event_id),
-            digest: self.digest,
-            made,
-        };
-        let node = self.ids.map(|(node_id, _)| node_id);
-        let extras = (pack, Vec::new());
-        let record = publish::publish_with(node, &self.document, self.user, change, extras);
-        self.step = GenerateStep::Publish;
-        self.stages.start("git_publish");
-        Ok(Next::Call(IoCall::child(record)))
-    }
-
-    fn generated(&mut self, aruna: String, main: Option<String>) -> GenerateTurn {
-        let unchanged = self.refs.get("refs/heads/aruna") == Some(&aruna) && main.is_none();
-        self.aruna = aruna;
-        self.main = main;
-        if unchanged {
-            return self.publish(None);
-        }
-        let mut include = vec![self.aruna.clone()];
-        include.extend(self.main.iter().cloned());
-        let effect = GitEffect::Pack {
-            document_id: self.id(),
-            include,
-            exclude: self.refs.values().cloned().collect(),
-        };
-        self.step = GenerateStep::Pack;
-        Ok(Next::Call(git_call(effect, self.user)))
-    }
+/// What the pending call of generating a snapshot answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GenerateStep {
+    Event,
+    Message,
+    Subject,
+    Linked,
+    Generate,
+    Pack,
+    Publish,
+    Mark,
+    Status,
 }
 
 impl Operation for GenerateOperation {
@@ -348,6 +198,156 @@ impl Operation for GenerateOperation {
                 Ok(self.stages.finish((), Vec::new()))
             }
         }
+    }
+}
+
+impl GenerateOperation {
+    fn id(&self) -> Ulid {
+        self.document.document_id
+    }
+
+    fn event_key(&self) -> Vec<u8> {
+        event_log_key(self.id(), self.event_id).to_vec()
+    }
+
+    fn find_links(&mut self) -> GenerateTurn {
+        // Linked objects are read in the realm that holds the document, not the author's home.
+        let linker = AuthContext {
+            realm_id: self.document.realm_id,
+            ..author(self.user)
+        };
+        self.step = GenerateStep::Linked;
+        self.stages.start("git_linked");
+        let find = linked(self.ids, &self.document, &self.jsonld, &linker);
+        Ok(Next::Call(IoCall::child(find)))
+    }
+
+    fn store_status(&mut self, commit: Option<String>, error: Option<String>) -> GenerateTurn {
+        let status = GitStatus {
+            event_id: self.event_id,
+            commit,
+            error,
+        };
+        self.step = GenerateStep::Status;
+        let key = self.id().to_bytes().to_vec();
+        Ok(Next::Call(IoCall::child(records::save(
+            STATUS, key, &status,
+        ))))
+    }
+
+    fn store_written(&mut self) -> GenerateTurn {
+        self.stages.start("git_status");
+        self.store_status(Some(self.aruna.clone()), None)
+    }
+
+    fn publish(&mut self, pack: Option<Bytes>) -> GenerateTurn {
+        let described = pack.as_ref().map(objects::describe_pack).transpose()?;
+        let refs = &self.refs;
+        let update = |name: &str, new: String| RefUpdate {
+            name: name.into(),
+            old: refs.get(name).cloned().unwrap_or_else(|| ZERO_OID.into()),
+            new,
+        };
+        let main = self.main.take();
+        let mut made = vec![self.aruna.clone()];
+        made.extend(main.iter().cloned());
+        let mut updates = vec![update("refs/heads/aruna", self.aruna.clone())];
+        updates.extend(main.map(|main| update("refs/heads/main", main)));
+        updates.retain(|update| update.old != update.new);
+        made.retain(|commit| updates.iter().any(|update| update.new == *commit));
+        self.marked = described.clone();
+        let change = GitChange::Objects {
+            pack: described,
+            refs: updates,
+            lfs: std::mem::take(&mut self.lfs),
+            revision: Some(self.event_id),
+            digest: self.digest,
+            made,
+        };
+        let node = self.ids.map(|(node_id, _)| node_id);
+        let extras = (pack, Vec::new());
+        let record = publish::publish_with(node, &self.document, self.user, change, extras);
+        self.step = GenerateStep::Publish;
+        self.stages.start("git_publish");
+        Ok(Next::Call(IoCall::child(record)))
+    }
+
+    fn generated(&mut self, aruna: String, main: Option<String>) -> GenerateTurn {
+        let unchanged = self.refs.get("refs/heads/aruna") == Some(&aruna) && main.is_none();
+        self.aruna = aruna;
+        self.main = main;
+        if unchanged {
+            return self.publish(None);
+        }
+        let mut include = vec![self.aruna.clone()];
+        include.extend(self.main.iter().cloned());
+        let effect = GitEffect::Pack {
+            document_id: self.id(),
+            include,
+            exclude: self.refs.values().cloned().collect(),
+        };
+        self.step = GenerateStep::Pack;
+        Ok(Next::Call(git_call(effect, self.user)))
+    }
+}
+
+/// A subject that says what changed since the last snapshot, for metadata without a message.
+fn subject(
+    document: &Document,
+    refs: &BTreeMap<String, String>,
+    jsonld: &str,
+    user: UserId,
+) -> SubjectOperation {
+    SubjectOperation {
+        document_id: document.document_id,
+        commit: refs.get("refs/heads/aruna").cloned(),
+        user,
+        after: serde_json::from_str(jsonld).map_or(Value::Null, copied),
+        paths: VecDeque::from([ARUNA_FILE, CRATE_FILE]),
+    }
+}
+
+/// Reads the metadata a snapshot commit stores as the file itself: the ARC graph file, else
+/// the RO-Crate. The full version view also adds file entities, which a subject never needs.
+#[derive(Debug, PartialEq)]
+struct SubjectOperation {
+    document_id: Ulid,
+    commit: Option<String>,
+    user: UserId,
+    after: Value,
+    paths: VecDeque<&'static str>,
+}
+
+impl Operation for SubjectOperation {
+    type Output = String;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<String>, GitError> {
+        self.next_path()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<String>, GitError> {
+        let before = match git_event(result) {
+            Ok(GitEvent::File(None)) => return self.next_path(),
+            Ok(GitEvent::File(Some(bytes))) => serde_json::from_slice(&bytes).ok().map(copied),
+            _ => None,
+        };
+        Ok(Next::Done(summary(before.as_ref(), &self.after)))
+    }
+}
+
+impl SubjectOperation {
+    fn next_path(&mut self) -> Result<Next<String>, GitError> {
+        let path = self.paths.pop_front();
+        let (Some(path), Some(commit)) = (path, self.commit.as_ref()) else {
+            return Ok(Next::Done(summary(None, &self.after)));
+        };
+        let effect = GitEffect::ReadFile {
+            document_id: self.document_id,
+            revision: commit.clone(),
+            path: path.to_string(),
+        };
+        Ok(Next::Call(git_call(effect, self.user)))
     }
 }
 
