@@ -51,36 +51,25 @@ pub struct BatchOutcome {
     pub overflowed: bool,
 }
 
-/// An admin event that passed the shared checks, or waits for them to pass.
-#[derive(Debug, Clone, PartialEq)]
-struct AdminItem {
-    target: DocumentTarget,
-    event: AdminDocumentEvent,
-    placement: PlacementRef,
-    identity: SyncQuarantineIdentity,
-    signature: iroh::Signature,
-}
-
+/// Applies the events of one batch in order and reports what the pass does next.
 #[derive(Debug, PartialEq)]
-struct DeferredAdmin {
-    item: AdminItem,
-    dependency: Option<DocumentSyncDependency>,
-    reason: String,
-}
-
-impl AdminItem {
-    fn rejection(self, reason: impl Into<String>) -> SyncRejection {
-        SyncRejection::new(
-            self.identity,
-            DocumentEvent::AdminOperation {
-                target: self.target,
-                event: Box::new(self.event),
-                placement: self.placement,
-                origin_signature: self.signature,
-            },
-            reason.into(),
-        )
-    }
+pub struct ApplyBatchOperation {
+    topic_id: irokle::TopicId,
+    realm_id: RealmId,
+    events: VecDeque<BatchEvent>,
+    current: Option<BatchEvent>,
+    outcome: BatchOutcome,
+    run: Option<(DocumentTarget, Vec<AdminDocumentEvent>)>,
+    /// The last event of the run, whose identity keys the run's follow-up row.
+    run_identity: Option<SyncQuarantineIdentity>,
+    /// The node whose drain runs the follow-ups, stored with each apply when set.
+    followups: Option<FollowUpNode>,
+    snapshot: Option<Arc<ConfigSnapshot>>,
+    deferred: Vec<DeferredAdmin>,
+    retrying: VecDeque<DeferredAdmin>,
+    still_waiting: Vec<DeferredAdmin>,
+    progressed: bool,
+    wait: Option<Wait>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -108,25 +97,104 @@ enum Wait {
     RetryParked(Box<AdminItem>),
 }
 
-/// Applies the events of one batch in order and reports what the pass does next.
-#[derive(Debug, PartialEq)]
-pub struct ApplyBatchOperation {
-    topic_id: irokle::TopicId,
-    realm_id: RealmId,
-    events: VecDeque<BatchEvent>,
-    current: Option<BatchEvent>,
-    outcome: BatchOutcome,
-    run: Option<(DocumentTarget, Vec<AdminDocumentEvent>)>,
-    /// The last event of the run, whose identity keys the run's follow-up row.
-    run_identity: Option<SyncQuarantineIdentity>,
-    /// The node whose drain runs the follow-ups, stored with each apply when set.
-    followups: Option<FollowUpNode>,
-    snapshot: Option<Arc<ConfigSnapshot>>,
-    deferred: Vec<DeferredAdmin>,
-    retrying: VecDeque<DeferredAdmin>,
-    still_waiting: Vec<DeferredAdmin>,
-    progressed: bool,
-    wait: Option<Wait>,
+impl Operation for ApplyBatchOperation {
+    type Output = BatchOutcome;
+    type Error = ApplyError;
+
+    fn first(&mut self) -> BatchNext {
+        self.advance()
+    }
+
+    fn next(&mut self, result: IoResult) -> BatchNext {
+        let Some(wait) = self.wait.take() else {
+            return Err(crate::calls::IoError::Unfinished.into());
+        };
+        match wait {
+            Wait::Flushed => {
+                result.child::<(), ApplyError>()??;
+                self.snapshot = None;
+                self.handle_current()
+            }
+            Wait::FlushedForRun(item) => {
+                result.child::<(), ApplyError>()??;
+                self.snapshot = None;
+                self.start_run(*item)
+            }
+            Wait::FlushedLast => {
+                result.child::<(), ApplyError>()??;
+                self.snapshot = None;
+                self.start_retry()
+            }
+            Wait::Checked(item) => {
+                let validation = self.checked(result)?;
+                self.on_checked(*item, validation)
+            }
+            Wait::Applied(cleanup) => {
+                let outcome = result.child::<ApplyOutcome, ApplyError>()??;
+                let applied = matches!(outcome, ApplyOutcome::Applied { .. });
+                match self.on_event(outcome) {
+                    Some(document_id) => self.note_git_record(document_id),
+                    None => match cleanup.filter(|_| applied) {
+                        Some(plan) => self.call(Wait::Cleared(plan.clone()), plan_call(*plan)),
+                        None => self.advance(),
+                    },
+                }
+            }
+            Wait::Cleared(plan) => {
+                // Earlier rejections of this batch are not stored yet, so they are dropped here.
+                if result.child::<bool, ApplyError>()?? {
+                    let rejections = std::mem::take(&mut self.outcome.rejections);
+                    self.outcome.rejections = (rejections.into_iter())
+                        .filter(|rejection| !superseded_by(&pending_record(rejection), &plan))
+                        .collect();
+                }
+                self.advance()
+            }
+            Wait::GitNoted => match net_answer(result, "DocumentNetEvent::GitRecordNoted")? {
+                DocumentNetEvent::GitRecordNoted => self.advance(),
+                other => Err(ApplyError::Failed(format!(
+                    "unexpected git record answer: {other:?}"
+                ))),
+            },
+            Wait::AdminApplied(item) => {
+                let follow = result.child::<AdminFollowUp, ApplyError>()??;
+                self.follow_up(follow, *item)
+            }
+            Wait::Synced(parked, item) => {
+                result.done()?;
+                self.after_sync(parked, *item)
+            }
+            Wait::Parked(item) => {
+                result.child::<(), ApplyError>()??;
+                self.admin_done(*item)
+            }
+            Wait::Distributed(item) => {
+                // The cursor still moves on; an overflow replay revisits this batch later.
+                let handled = result.child::<Handled, ApplyError>()??;
+                self.outcome.overflowed |= handled == Handled::Full;
+                self.admin_done(*item)
+            }
+            Wait::RetryChecked(item) => {
+                let validation = self.checked(result)?;
+                self.on_retry_checked(*item, validation)
+            }
+            Wait::RetryApplied(item) => {
+                let follow = result.child::<AdminFollowUp, ApplyError>()??;
+                if follow.sync {
+                    return self.call(Wait::RetrySynced(follow.retry_parked, item), IoCall::Sync);
+                }
+                self.retry_sync(follow.retry_parked, *item)
+            }
+            Wait::RetrySynced(parked, item) => {
+                result.done()?;
+                self.retry_sync(parked, *item)
+            }
+            Wait::RetryParked(item) => {
+                result.child::<(), ApplyError>()??;
+                self.retry_done(*item)
+            }
+        }
+    }
 }
 
 type BatchNext = Result<Next<BatchOutcome>, ApplyError>;
@@ -525,6 +593,38 @@ impl ApplyBatchOperation {
     }
 }
 
+/// An admin event that passed the shared checks, or waits for them to pass.
+#[derive(Debug, Clone, PartialEq)]
+struct AdminItem {
+    target: DocumentTarget,
+    event: AdminDocumentEvent,
+    placement: PlacementRef,
+    identity: SyncQuarantineIdentity,
+    signature: iroh::Signature,
+}
+
+impl AdminItem {
+    fn rejection(self, reason: impl Into<String>) -> SyncRejection {
+        SyncRejection::new(
+            self.identity,
+            DocumentEvent::AdminOperation {
+                target: self.target,
+                event: Box::new(self.event),
+                placement: self.placement,
+                origin_signature: self.signature,
+            },
+            reason.into(),
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct DeferredAdmin {
+    item: AdminItem,
+    dependency: Option<DocumentSyncDependency>,
+    reason: String,
+}
+
 /// Whether an event may join a buffered run of realm config events.
 /// A rejection of this batch as the quarantine row it would become.
 fn pending_record(rejection: &SyncRejection) -> SyncQuarantineRecord {
@@ -539,106 +639,6 @@ fn is_config_candidate(event: &DocumentEvent) -> bool {
             if matches!(target, DocumentTarget::RealmConfig { .. })
                 && coalescible_config_op(&event.op)
     )
-}
-
-impl Operation for ApplyBatchOperation {
-    type Output = BatchOutcome;
-    type Error = ApplyError;
-
-    fn first(&mut self) -> BatchNext {
-        self.advance()
-    }
-
-    fn next(&mut self, result: IoResult) -> BatchNext {
-        let Some(wait) = self.wait.take() else {
-            return Err(crate::calls::IoError::Unfinished.into());
-        };
-        match wait {
-            Wait::Flushed => {
-                result.child::<(), ApplyError>()??;
-                self.snapshot = None;
-                self.handle_current()
-            }
-            Wait::FlushedForRun(item) => {
-                result.child::<(), ApplyError>()??;
-                self.snapshot = None;
-                self.start_run(*item)
-            }
-            Wait::FlushedLast => {
-                result.child::<(), ApplyError>()??;
-                self.snapshot = None;
-                self.start_retry()
-            }
-            Wait::Checked(item) => {
-                let validation = self.checked(result)?;
-                self.on_checked(*item, validation)
-            }
-            Wait::Applied(cleanup) => {
-                let outcome = result.child::<ApplyOutcome, ApplyError>()??;
-                let applied = matches!(outcome, ApplyOutcome::Applied { .. });
-                match self.on_event(outcome) {
-                    Some(document_id) => self.note_git_record(document_id),
-                    None => match cleanup.filter(|_| applied) {
-                        Some(plan) => self.call(Wait::Cleared(plan.clone()), plan_call(*plan)),
-                        None => self.advance(),
-                    },
-                }
-            }
-            Wait::Cleared(plan) => {
-                // Earlier rejections of this batch are not stored yet, so they are dropped here.
-                if result.child::<bool, ApplyError>()?? {
-                    let rejections = std::mem::take(&mut self.outcome.rejections);
-                    self.outcome.rejections = (rejections.into_iter())
-                        .filter(|rejection| !superseded_by(&pending_record(rejection), &plan))
-                        .collect();
-                }
-                self.advance()
-            }
-            Wait::GitNoted => match net_answer(result, "DocumentNetEvent::GitRecordNoted")? {
-                DocumentNetEvent::GitRecordNoted => self.advance(),
-                other => Err(ApplyError::Failed(format!(
-                    "unexpected git record answer: {other:?}"
-                ))),
-            },
-            Wait::AdminApplied(item) => {
-                let follow = result.child::<AdminFollowUp, ApplyError>()??;
-                self.follow_up(follow, *item)
-            }
-            Wait::Synced(parked, item) => {
-                result.done()?;
-                self.after_sync(parked, *item)
-            }
-            Wait::Parked(item) => {
-                result.child::<(), ApplyError>()??;
-                self.admin_done(*item)
-            }
-            Wait::Distributed(item) => {
-                // The cursor still moves on; an overflow replay revisits this batch later.
-                let handled = result.child::<Handled, ApplyError>()??;
-                self.outcome.overflowed |= handled == Handled::Full;
-                self.admin_done(*item)
-            }
-            Wait::RetryChecked(item) => {
-                let validation = self.checked(result)?;
-                self.on_retry_checked(*item, validation)
-            }
-            Wait::RetryApplied(item) => {
-                let follow = result.child::<AdminFollowUp, ApplyError>()??;
-                if follow.sync {
-                    return self.call(Wait::RetrySynced(follow.retry_parked, item), IoCall::Sync);
-                }
-                self.retry_sync(follow.retry_parked, *item)
-            }
-            Wait::RetrySynced(parked, item) => {
-                result.done()?;
-                self.retry_sync(parked, *item)
-            }
-            Wait::RetryParked(item) => {
-                result.child::<(), ApplyError>()??;
-                self.retry_done(*item)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
