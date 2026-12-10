@@ -24,36 +24,51 @@ use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
 use aruna_ops_data::metadata::forward::routed::export::RoutedExportOperation;
 use aruna_ops_data::metadata::pid_read::ReadPidOperation;
 
-fn unexpected_view() -> ExportFailure {
-    ExportFailure::Permanent("metadata export returned an unexpected view".to_string())
+/// A crate with its event and context digest.
+pub(super) type CrateRead = (String, Ulid, [u8; 32]);
+
+/// The crate JSON-LD a repository export of the dataset would start from, with its revision.
+#[derive(Debug, PartialEq)]
+pub struct CrateJsonOperation {
+    read: Option<ReadCrateOperation>,
 }
 
-fn snapshot_read_failure(error: MetadataApiError) -> ExportFailure {
-    match error {
-        MetadataApiError::NotFound => {
-            ExportFailure::Permanent("metadata document has no raw RO-Crate revision".to_string())
+impl Operation for CrateJsonOperation {
+    type Output = (String, Ulid);
+    type Error = TransferError;
+
+    fn first(&mut self) -> Result<Next<(String, Ulid)>, TransferError> {
+        let read = self
+            .read
+            .take()
+            .ok_or_else(|| TransferError::Retryable("the crate was already read".to_string()))?;
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<(String, Ulid)>, TransferError> {
+        match result.child::<CrateRead, ExportFailure>()? {
+            Ok((jsonld, event_id, _)) => Ok(Next::Done((jsonld, event_id))),
+            Err(ExportFailure::Permanent(message)) => Err(TransferError::Permanent(message)),
+            Err(ExportFailure::Validation(_)) => Err(TransferError::Permanent(
+                "the dataset crate is invalid".to_string(),
+            )),
+            Err(error) => Err(TransferError::Retryable(format!("{error:?}"))),
         }
-        MetadataApiError::Unauthorized | MetadataApiError::Forbidden => {
-            ExportFailure::Permanent("metadata document READ permission denied".to_string())
-        }
-        MetadataApiError::BadRequest => {
-            ExportFailure::Permanent("invalid metadata export request".to_string())
-        }
-        MetadataApiError::InvalidQuery(message) => ExportFailure::Permanent(message),
-        MetadataApiError::ServiceUnavailable | MetadataApiError::TooLarge => {
-            ExportFailure::Retryable("metadata document is unavailable".to_string())
-        }
-        MetadataApiError::PlacementUnavailable(error) => {
-            ExportFailure::Retryable(error.to_string())
-        }
-        MetadataApiError::InvalidCursor(message)
-        | MetadataApiError::SearchIncomplete(message)
-        | MetadataApiError::Internal(message) => ExportFailure::Retryable(message),
     }
 }
 
-/// A crate with its event and context digest.
-pub(super) type CrateRead = (String, Ulid, [u8; 32]);
+impl CrateJsonOperation {
+    /// `local_node` is this node on the network, if it has one.
+    pub fn new(
+        local_node: Option<NodeId>,
+        auth: AuthContext,
+        document_id: Ulid,
+        metadata_bytes: u64,
+    ) -> Self {
+        let read = ReadCrateOperation::new(local_node, auth, document_id, metadata_bytes);
+        Self { read: Some(read) }
+    }
+}
 
 /// Reads the crate a dataset exports: the raw revision, else a scaffold's rendered graph, the
 /// crate the dataset view shows. A document holder answers, and it re-checks READ for this peer,
@@ -65,6 +80,37 @@ pub(super) struct ReadCrateOperation {
     document_id: Ulid,
     metadata_bytes: u64,
     full: bool,
+}
+
+impl Operation for ReadCrateOperation {
+    type Output = CrateRead;
+    type Error = ExportFailure;
+
+    fn first(&mut self) -> Result<Next<CrateRead>, ExportFailure> {
+        Ok(Next::Call(self.read(RoCrateExportView::Raw)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<CrateRead>, ExportFailure> {
+        let read = result.child::<ExportMetadataResult, MetadataApiError>()?;
+        Ok(Next::Done(match (self.full, read) {
+            (false, Ok(ExportMetadataResult::Raw { raw, .. })) => (
+                raw.revision.jsonld,
+                raw.revision.winning_event_id,
+                raw.revision.context_digest,
+            ),
+            (false, Err(MetadataApiError::NotFound)) => {
+                self.full = true;
+                return Ok(Next::Call(self.read(RoCrateExportView::Full)));
+            }
+            (true, Ok(ExportMetadataResult::Full { record, jsonld })) => {
+                let digest = aruna_core::metadata::raw_context_digest(&jsonld)
+                    .map_err(|error| ExportFailure::Permanent(error.to_string()))?;
+                (jsonld, record.last_event_id, digest)
+            }
+            (_, Ok(_)) => return Err(unexpected_view()),
+            (_, Err(error)) => return Err(snapshot_read_failure(error)),
+        }))
+    }
 }
 
 impl ReadCrateOperation {
@@ -101,78 +147,14 @@ impl ReadCrateOperation {
     }
 }
 
-impl Operation for ReadCrateOperation {
-    type Output = CrateRead;
-    type Error = ExportFailure;
-
-    fn first(&mut self) -> Result<Next<CrateRead>, ExportFailure> {
-        Ok(Next::Call(self.read(RoCrateExportView::Raw)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<CrateRead>, ExportFailure> {
-        let read = result.child::<ExportMetadataResult, MetadataApiError>()?;
-        Ok(Next::Done(match (self.full, read) {
-            (false, Ok(ExportMetadataResult::Raw { raw, .. })) => (
-                raw.revision.jsonld,
-                raw.revision.winning_event_id,
-                raw.revision.context_digest,
-            ),
-            (false, Err(MetadataApiError::NotFound)) => {
-                self.full = true;
-                return Ok(Next::Call(self.read(RoCrateExportView::Full)));
-            }
-            (true, Ok(ExportMetadataResult::Full { record, jsonld })) => {
-                let digest = aruna_core::metadata::raw_context_digest(&jsonld)
-                    .map_err(|error| ExportFailure::Permanent(error.to_string()))?;
-                (jsonld, record.last_event_id, digest)
-            }
-            (_, Ok(_)) => return Err(unexpected_view()),
-            (_, Err(error)) => return Err(snapshot_read_failure(error)),
-        }))
-    }
-}
-
-/// The crate JSON-LD a repository export of the dataset would start from, with its revision.
+/// Takes the snapshot an export works from: the validated crate, its File entities and the
+/// dataset's identifiers.
 #[derive(Debug, PartialEq)]
-pub struct CrateJsonOperation {
-    read: Option<ReadCrateOperation>,
-}
-
-impl CrateJsonOperation {
-    /// `local_node` is this node on the network, if it has one.
-    pub fn new(
-        local_node: Option<NodeId>,
-        auth: AuthContext,
-        document_id: Ulid,
-        metadata_bytes: u64,
-    ) -> Self {
-        let read = ReadCrateOperation::new(local_node, auth, document_id, metadata_bytes);
-        Self { read: Some(read) }
-    }
-}
-
-impl Operation for CrateJsonOperation {
-    type Output = (String, Ulid);
-    type Error = TransferError;
-
-    fn first(&mut self) -> Result<Next<(String, Ulid)>, TransferError> {
-        let read = self
-            .read
-            .take()
-            .ok_or_else(|| TransferError::Retryable("the crate was already read".to_string()))?;
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<(String, Ulid)>, TransferError> {
-        match result.child::<CrateRead, ExportFailure>()? {
-            Ok((jsonld, event_id, _)) => Ok(Next::Done((jsonld, event_id))),
-            Err(ExportFailure::Permanent(message)) => Err(TransferError::Permanent(message)),
-            Err(ExportFailure::Validation(_)) => Err(TransferError::Permanent(
-                "the dataset crate is invalid".to_string(),
-            )),
-            Err(error) => Err(TransferError::Retryable(format!("{error:?}"))),
-        }
-    }
+pub(super) struct SnapshotOperation {
+    spec: Arc<ExportRoCrateSpec>,
+    local_node: Option<NodeId>,
+    checkpoint: ExportCheckpoint,
+    read: Option<ReadSnapshot>,
 }
 
 /// The crate as read and validated, while its identifiers are fetched.
@@ -186,28 +168,34 @@ struct ReadSnapshot {
     entities: Vec<ExportEntity>,
 }
 
-/// Takes the snapshot an export works from: the validated crate, its File entities and the
-/// dataset's identifiers.
-#[derive(Debug, PartialEq)]
-pub(super) struct SnapshotOperation {
-    spec: Arc<ExportRoCrateSpec>,
-    local_node: Option<NodeId>,
-    checkpoint: ExportCheckpoint,
-    read: Option<ReadSnapshot>,
-}
+impl Operation for SnapshotOperation {
+    type Output = ExportCheckpoint;
+    type Error = ExportFailure;
 
-/// The dataset's own PID and live identifiers; a retired mapping has none.
-fn identity_of(mapping: Option<PersistentIdMapping>) -> ExportIdentity {
-    let Some(mapping) = mapping.filter(|mapping| !mapping.is_retired()) else {
-        return ExportIdentity::default();
-    };
-    ExportIdentity {
-        own: (mapping.is_active())
-            .then(|| mapping.pid.clone())
-            .into_iter()
-            .collect(),
-        identifiers: mapping.secondary_identifiers.into_iter().collect(),
-        references: Vec::new(),
+    fn first(&mut self) -> Result<Next<ExportCheckpoint>, ExportFailure> {
+        let spec = &self.spec;
+        let read = ReadCrateOperation::new(
+            self.local_node,
+            spec.auth_context.clone(),
+            spec.document_id,
+            spec.limits.metadata_bytes,
+        );
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ExportCheckpoint>, ExportFailure> {
+        let Some(read) = self.read.take() else {
+            let read = result.child::<CrateRead, ExportFailure>()??;
+            self.read = Some(self.validated(read)?);
+            let spec = &self.spec;
+            let realm_id = spec.auth_context.realm_id;
+            let pid = ReadPidOperation::new(self.local_node, realm_id, spec.document_id);
+            return Ok(Next::Call(IoCall::child(pid)));
+        };
+        let mapping = (result.child::<Option<PersistentIdMapping>, MetadataApiError>()?).map_err(
+            |error| ExportFailure::Retryable(format!("reading identifiers failed: {error}")),
+        )?;
+        Ok(Next::Done(self.finish(read, identity_of(mapping))))
     }
 }
 
@@ -283,34 +271,46 @@ impl SnapshotOperation {
     }
 }
 
-impl Operation for SnapshotOperation {
-    type Output = ExportCheckpoint;
-    type Error = ExportFailure;
+fn unexpected_view() -> ExportFailure {
+    ExportFailure::Permanent("metadata export returned an unexpected view".to_string())
+}
 
-    fn first(&mut self) -> Result<Next<ExportCheckpoint>, ExportFailure> {
-        let spec = &self.spec;
-        let read = ReadCrateOperation::new(
-            self.local_node,
-            spec.auth_context.clone(),
-            spec.document_id,
-            spec.limits.metadata_bytes,
-        );
-        Ok(Next::Call(IoCall::child(read)))
+fn snapshot_read_failure(error: MetadataApiError) -> ExportFailure {
+    match error {
+        MetadataApiError::NotFound => {
+            ExportFailure::Permanent("metadata document has no raw RO-Crate revision".to_string())
+        }
+        MetadataApiError::Unauthorized | MetadataApiError::Forbidden => {
+            ExportFailure::Permanent("metadata document READ permission denied".to_string())
+        }
+        MetadataApiError::BadRequest => {
+            ExportFailure::Permanent("invalid metadata export request".to_string())
+        }
+        MetadataApiError::InvalidQuery(message) => ExportFailure::Permanent(message),
+        MetadataApiError::ServiceUnavailable | MetadataApiError::TooLarge => {
+            ExportFailure::Retryable("metadata document is unavailable".to_string())
+        }
+        MetadataApiError::PlacementUnavailable(error) => {
+            ExportFailure::Retryable(error.to_string())
+        }
+        MetadataApiError::InvalidCursor(message)
+        | MetadataApiError::SearchIncomplete(message)
+        | MetadataApiError::Internal(message) => ExportFailure::Retryable(message),
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<ExportCheckpoint>, ExportFailure> {
-        let Some(read) = self.read.take() else {
-            let read = result.child::<CrateRead, ExportFailure>()??;
-            self.read = Some(self.validated(read)?);
-            let spec = &self.spec;
-            let realm_id = spec.auth_context.realm_id;
-            let pid = ReadPidOperation::new(self.local_node, realm_id, spec.document_id);
-            return Ok(Next::Call(IoCall::child(pid)));
-        };
-        let mapping = (result.child::<Option<PersistentIdMapping>, MetadataApiError>()?).map_err(
-            |error| ExportFailure::Retryable(format!("reading identifiers failed: {error}")),
-        )?;
-        Ok(Next::Done(self.finish(read, identity_of(mapping))))
+/// The dataset's own PID and live identifiers; a retired mapping has none.
+fn identity_of(mapping: Option<PersistentIdMapping>) -> ExportIdentity {
+    let Some(mapping) = mapping.filter(|mapping| !mapping.is_retired()) else {
+        return ExportIdentity::default();
+    };
+    ExportIdentity {
+        own: (mapping.is_active())
+            .then(|| mapping.pid.clone())
+            .into_iter()
+            .collect(),
+        identifiers: mapping.secondary_identifiers.into_iter().collect(),
+        references: Vec::new(),
     }
 }
 
