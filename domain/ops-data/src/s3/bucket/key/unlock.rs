@@ -32,6 +32,23 @@ use std::time::Duration;
 use thiserror::Error;
 use ulid::Ulid;
 
+type UnlockTurn = Result<Next<UnlockStatus>, UnlockError>;
+
+type IntentTurn = Result<Next<PreparedUnlock>, UnlockError>;
+
+/// One unlock request; the caller's implicit authority is read in the unlock's transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnlockInput {
+    pub bucket: String,
+    pub group_id: GroupId,
+    pub realm_id: RealmId,
+    pub node_id: NodeId,
+    pub caller: UserId,
+    pub key: BucketKeyRef,
+    pub duration: Option<Duration>,
+    pub now_ms: u64,
+}
+
 #[derive(Debug, Error, PartialEq)]
 pub enum UnlockError {
     #[error(transparent)]
@@ -68,262 +85,6 @@ impl From<IoError> for UnlockError {
 
 crate::s3::bucket::audit_retry::audit_failure!(UnlockError, "WriteOutcome");
 
-/// One unlock request; the caller's implicit authority is read in the unlock's transaction.
-#[derive(Clone, Debug, PartialEq)]
-pub struct UnlockInput {
-    pub bucket: String,
-    pub group_id: GroupId,
-    pub realm_id: RealmId,
-    pub node_id: NodeId,
-    pub caller: UserId,
-    pub key: BucketKeyRef,
-    pub duration: Option<Duration>,
-    pub now_ms: u64,
-}
-
-/// The audit record of an unlock of `input`'s key.
-fn audit_record(
-    input: &UnlockInput,
-    max: Option<Duration>,
-    session: Option<Ulid>,
-    (outcome, event_id): (AuditOutcome, Ulid),
-) -> BucketAuditRecord {
-    let deadline = input.duration.or(max);
-    BucketAuditRecord {
-        event_id,
-        bucket_id: input.key.bucket_id,
-        at_ms: input.now_ms,
-        action: AuditAction::Unlock,
-        actor: Some(input.caller),
-        node_id: input.node_id,
-        generation: Some(input.key.generation),
-        session_id: session,
-        intent_id: None,
-        sequence: None,
-        deadline_ms: deadline.and_then(|deadline| deadline_after(input.now_ms, deadline)),
-        reason: None,
-        outcome,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IntentStep {
-    ReadBucket,
-    ReadKey,
-    ReadCopy,
-    PrepareKey,
-    WriteIntent,
-}
-
-/// What the committed intent leaves the unlock with.
-#[derive(Debug, PartialEq)]
-struct PreparedUnlock {
-    ticket: KeyTicket,
-    intent: BucketAuditRecord,
-    max: Option<Duration>,
-}
-
-type IntentTurn = Result<Next<PreparedUnlock>, UnlockError>;
-
-/// Checks the caller, prepares the key and stores the audit intent in one transaction. A run that
-/// does not commit discards the prepared key.
-#[derive(Debug, PartialEq)]
-struct UnlockIntent {
-    input: UnlockInput,
-    step: IntentStep,
-    implicit: bool,
-    max: Option<Duration>,
-    private_key: Option<SharedSecret>,
-    record: Option<BucketKeyRecord>,
-    ticket: Option<KeyTicket>,
-    intent: Option<BucketAuditRecord>,
-    ids: IdMint,
-}
-
-impl UnlockIntent {
-    fn call(&mut self, step: IntentStep, call: IoCall) -> IntentTurn {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn read_key(&mut self, read: Vec<Option<Value>>) -> IntentTurn {
-        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-        let state = parse_authority(keyed(&read), realm_id, group_id)?;
-        let caller = self.input.caller;
-        self.implicit = state.info.created_by == caller || state.admins.contains(&caller);
-        let settings = state.settings;
-        let key = self.input.key;
-        if settings.bucket_id != Some(key.bucket_id) {
-            return Err(BucketKeyError::StaleGeneration {
-                requested: key.generation,
-                current: settings.key_generation,
-            }
-            .into());
-        }
-        self.max = settings.unlock_limit().map(Duration::from_millis);
-        if matches!((self.input.duration, self.max), (Some(asked), Some(max)) if asked > max) {
-            return Err(BucketKeyError::InvalidDuration.into());
-        }
-        let asked = self.input.duration.or(self.max);
-        if asked.is_some_and(|asked| deadline_after(self.input.now_ms, asked).is_none()) {
-            return Err(BucketKeyError::InvalidDuration.into());
-        }
-        let grant = [&key.bucket_id.to_bytes()[..], &caller.to_storage_key()].concat();
-        let reads = vec![
-            (BUCKET_KEY_KEYSPACE, key.key().into()),
-            (BUCKET_HOLDER_KEYSPACE, grant.into()),
-        ];
-        self.call(IntentStep::ReadKey, IoCall::Read(reads))
-    }
-
-    /// The generation must still be needed, and the caller must hold it now.
-    fn check_holder(&mut self, [record, grant]: [Option<Value>; 2]) -> IntentTurn {
-        let record = record
-            .map(|value| BucketKeyRecord::from_bytes(&value))
-            .transpose()?
-            .filter(|record| record.state != KeyState::Retired)
-            .ok_or(BucketKeyError::StaleGeneration {
-                requested: self.input.key.generation,
-                current: 0,
-            })?;
-        let grant = grant
-            .map(|value| BucketHolder::from_bytes(&value))
-            .transpose()?;
-        let explicit = grant.is_some_and(|grant| grant.origin == HolderOrigin::Explicit);
-        if !(explicit || self.implicit) {
-            return Err(UnlockError::NotHolder);
-        }
-        let prefix = SealedCopy::user_prefix(record.key, self.input.caller);
-        self.record = Some(record);
-        let page = IoCall::Page {
-            space: KEY_COPY_KEYSPACE,
-            prefix: prefix.into(),
-            after: None,
-            limit: 1,
-        };
-        self.call(IntentStep::ReadCopy, page)
-    }
-
-    /// Only a holder with a copy of this generation can have opened its key.
-    fn copy_read(&mut self, rows: Vec<(Key, Value)>) -> IntentTurn {
-        if rows.is_empty() {
-            return Err(UnlockError::NoCopy);
-        }
-        let record = self.record.take().ok_or(UnlockError::NotFinished)?;
-        let private_key = self.private_key.take().ok_or(UnlockError::NotFinished)?;
-        let prepare = Effect::blob(BlobEffect::PrepareKey {
-            key: record.key,
-            public_key: record.public_key,
-            private_key,
-            duration: self.input.duration,
-            max: self.max,
-        });
-        self.call(IntentStep::PrepareKey, prepare.into())
-    }
-
-    fn prepared(&mut self, event: Event) -> IntentTurn {
-        let ticket = match event.into_blob() {
-            Ok(BlobEvent::KeyPrepared { ticket }) if ticket.key == self.input.key => ticket,
-            Ok(other) => {
-                let other = Event::blob(other);
-                return refused("PrepareKey", other);
-            }
-            Err(other) => return refused("PrepareKey", other),
-        };
-        self.ticket = Some(ticket);
-        let session = Some(ticket.session_id);
-        let event_id = self.ids.mint(self.input.now_ms);
-        let intent = audit_record(
-            &self.input,
-            self.max,
-            session,
-            (AuditOutcome::Intent, event_id),
-        );
-        let row = (
-            BUCKET_AUDIT_KEYSPACE,
-            intent.key().into(),
-            intent.to_bytes()?.into(),
-        );
-        self.intent = Some(intent);
-        self.call(IntentStep::WriteIntent, IoCall::Write(vec![row]))
-    }
-}
-
-/// A registry error as itself; any other answer is refused.
-fn refused<T>(state: &str, received: Event) -> Result<T, UnlockError> {
-    match received.into_blob() {
-        Ok(BlobEvent::Error(error)) => Err(error.into()),
-        Ok(other) => Err(UnlockError::InvalidStateEvent {
-            state: state.to_string(),
-            expected: "the event of the current step",
-            received: other.label(),
-        }),
-        Err(other) => Err(UnlockError::InvalidStateEvent {
-            state: state.to_string(),
-            expected: "the event of the current step",
-            received: other.label(),
-        }),
-    }
-}
-
-impl Operation for UnlockIntent {
-    type Output = PreparedUnlock;
-    type Error = UnlockError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> IntentTurn {
-        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
-        self.call(IntentStep::ReadBucket, IoCall::Read(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> IntentTurn {
-        match self.step {
-            IntentStep::ReadBucket => self.read_key(result.values()?),
-            IntentStep::ReadKey => self.check_holder(values::<2>(result)?),
-            IntentStep::ReadCopy => self.copy_read(result.page()?.0),
-            IntentStep::PrepareKey => self.prepared(result.event()?),
-            IntentStep::WriteIntent => {
-                result.done()?;
-                let ticket = self.ticket.ok_or(UnlockError::NotFinished)?;
-                let intent = self.intent.take().ok_or(UnlockError::NotFinished)?;
-                let max = self.max;
-                Ok(Next::Done(PreparedUnlock {
-                    ticket,
-                    intent,
-                    max,
-                }))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// A prepared key whose intent did not commit is discarded.
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.private_key = None;
-        let discard = |ticket| Effect::blob(BlobEffect::DiscardKey { ticket }).into();
-        self.ticket.take().map(discard).into_iter().collect()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UnlockStep {
-    Intent,
-    SyncIntent,
-    ActivateKey,
-    ArmTimer,
-    DiscardKey,
-    WriteOutcome,
-}
-
-type UnlockTurn = Result<Next<UnlockStatus>, UnlockError>;
-
 /// Unlocks one generation: the intent commits and syncs first, then reads may see the key.
 #[derive(Debug, PartialEq)]
 pub struct UnlockBucketOperation {
@@ -340,6 +101,59 @@ pub struct UnlockBucketOperation {
     outcome: Option<BucketAuditRecord>,
     finished: Option<Result<UnlockStatus, UnlockError>>,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnlockStep {
+    Intent,
+    SyncIntent,
+    ActivateKey,
+    ArmTimer,
+    DiscardKey,
+    WriteOutcome,
+}
+
+impl Operation for UnlockBucketOperation {
+    type Output = UnlockStatus;
+    type Error = UnlockError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> UnlockTurn {
+        let private_key = self.private_key.take().ok_or(UnlockError::NotFinished)?;
+        let intent = UnlockIntent {
+            input: self.input.clone(),
+            step: IntentStep::ReadBucket,
+            implicit: false,
+            max: None,
+            private_key: Some(private_key),
+            record: None,
+            ticket: None,
+            intent: None,
+            ids: IdMint::default(),
+        };
+        self.call(UnlockStep::Intent, IoCall::child(intent))
+    }
+
+    fn next(&mut self, result: IoResult) -> UnlockTurn {
+        match self.step {
+            UnlockStep::Intent => {
+                let prepared = result.child::<PreparedUnlock, UnlockError>()??;
+                self.intent_committed(prepared)
+            }
+            UnlockStep::WriteOutcome => self.finish(result.child::<bool, AuditError>()?),
+            _ => self.event_answered(result.event()?),
+        }
+    }
+
+    /// A prepared key that never activated is discarded.
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.private_key = None;
+        let discard = |ticket| Effect::blob(BlobEffect::DiscardKey { ticket }).into();
+        self.ticket.take().map(discard).into_iter().collect()
+    }
 }
 
 impl UnlockBucketOperation {
@@ -472,46 +286,232 @@ impl UnlockBucketOperation {
     }
 }
 
-impl Operation for UnlockBucketOperation {
-    type Output = UnlockStatus;
+/// What the committed intent leaves the unlock with.
+#[derive(Debug, PartialEq)]
+struct PreparedUnlock {
+    ticket: KeyTicket,
+    intent: BucketAuditRecord,
+    max: Option<Duration>,
+}
+
+/// Checks the caller, prepares the key and stores the audit intent in one transaction. A run that
+/// does not commit discards the prepared key.
+#[derive(Debug, PartialEq)]
+struct UnlockIntent {
+    input: UnlockInput,
+    step: IntentStep,
+    implicit: bool,
+    max: Option<Duration>,
+    private_key: Option<SharedSecret>,
+    record: Option<BucketKeyRecord>,
+    ticket: Option<KeyTicket>,
+    intent: Option<BucketAuditRecord>,
+    ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntentStep {
+    ReadBucket,
+    ReadKey,
+    ReadCopy,
+    PrepareKey,
+    WriteIntent,
+}
+
+impl Operation for UnlockIntent {
+    type Output = PreparedUnlock;
     type Error = UnlockError;
 
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);
     }
 
-    fn first(&mut self) -> UnlockTurn {
-        let private_key = self.private_key.take().ok_or(UnlockError::NotFinished)?;
-        let intent = UnlockIntent {
-            input: self.input.clone(),
-            step: IntentStep::ReadBucket,
-            implicit: false,
-            max: None,
-            private_key: Some(private_key),
-            record: None,
-            ticket: None,
-            intent: None,
-            ids: IdMint::default(),
-        };
-        self.call(UnlockStep::Intent, IoCall::child(intent))
+    fn first(&mut self) -> IntentTurn {
+        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
+        self.call(IntentStep::ReadBucket, IoCall::Read(reads))
     }
 
-    fn next(&mut self, result: IoResult) -> UnlockTurn {
+    fn next(&mut self, result: IoResult) -> IntentTurn {
         match self.step {
-            UnlockStep::Intent => {
-                let prepared = result.child::<PreparedUnlock, UnlockError>()??;
-                self.intent_committed(prepared)
+            IntentStep::ReadBucket => self.read_key(result.values()?),
+            IntentStep::ReadKey => self.check_holder(values::<2>(result)?),
+            IntentStep::ReadCopy => self.copy_read(result.page()?.0),
+            IntentStep::PrepareKey => self.prepared(result.event()?),
+            IntentStep::WriteIntent => {
+                result.done()?;
+                let ticket = self.ticket.ok_or(UnlockError::NotFinished)?;
+                let intent = self.intent.take().ok_or(UnlockError::NotFinished)?;
+                let max = self.max;
+                Ok(Next::Done(PreparedUnlock {
+                    ticket,
+                    intent,
+                    max,
+                }))
             }
-            UnlockStep::WriteOutcome => self.finish(result.child::<bool, AuditError>()?),
-            _ => self.event_answered(result.event()?),
         }
     }
 
-    /// A prepared key that never activated is discarded.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// A prepared key whose intent did not commit is discarded.
     fn abort(&mut self) -> Vec<IoCall> {
         self.private_key = None;
         let discard = |ticket| Effect::blob(BlobEffect::DiscardKey { ticket }).into();
         self.ticket.take().map(discard).into_iter().collect()
+    }
+}
+
+impl UnlockIntent {
+    fn call(&mut self, step: IntentStep, call: IoCall) -> IntentTurn {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn read_key(&mut self, read: Vec<Option<Value>>) -> IntentTurn {
+        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+        let state = parse_authority(keyed(&read), realm_id, group_id)?;
+        let caller = self.input.caller;
+        self.implicit = state.info.created_by == caller || state.admins.contains(&caller);
+        let settings = state.settings;
+        let key = self.input.key;
+        if settings.bucket_id != Some(key.bucket_id) {
+            return Err(BucketKeyError::StaleGeneration {
+                requested: key.generation,
+                current: settings.key_generation,
+            }
+            .into());
+        }
+        self.max = settings.unlock_limit().map(Duration::from_millis);
+        if matches!((self.input.duration, self.max), (Some(asked), Some(max)) if asked > max) {
+            return Err(BucketKeyError::InvalidDuration.into());
+        }
+        let asked = self.input.duration.or(self.max);
+        if asked.is_some_and(|asked| deadline_after(self.input.now_ms, asked).is_none()) {
+            return Err(BucketKeyError::InvalidDuration.into());
+        }
+        let grant = [&key.bucket_id.to_bytes()[..], &caller.to_storage_key()].concat();
+        let reads = vec![
+            (BUCKET_KEY_KEYSPACE, key.key().into()),
+            (BUCKET_HOLDER_KEYSPACE, grant.into()),
+        ];
+        self.call(IntentStep::ReadKey, IoCall::Read(reads))
+    }
+
+    /// The generation must still be needed, and the caller must hold it now.
+    fn check_holder(&mut self, [record, grant]: [Option<Value>; 2]) -> IntentTurn {
+        let record = record
+            .map(|value| BucketKeyRecord::from_bytes(&value))
+            .transpose()?
+            .filter(|record| record.state != KeyState::Retired)
+            .ok_or(BucketKeyError::StaleGeneration {
+                requested: self.input.key.generation,
+                current: 0,
+            })?;
+        let grant = grant
+            .map(|value| BucketHolder::from_bytes(&value))
+            .transpose()?;
+        let explicit = grant.is_some_and(|grant| grant.origin == HolderOrigin::Explicit);
+        if !(explicit || self.implicit) {
+            return Err(UnlockError::NotHolder);
+        }
+        let prefix = SealedCopy::user_prefix(record.key, self.input.caller);
+        self.record = Some(record);
+        let page = IoCall::Page {
+            space: KEY_COPY_KEYSPACE,
+            prefix: prefix.into(),
+            after: None,
+            limit: 1,
+        };
+        self.call(IntentStep::ReadCopy, page)
+    }
+
+    /// Only a holder with a copy of this generation can have opened its key.
+    fn copy_read(&mut self, rows: Vec<(Key, Value)>) -> IntentTurn {
+        if rows.is_empty() {
+            return Err(UnlockError::NoCopy);
+        }
+        let record = self.record.take().ok_or(UnlockError::NotFinished)?;
+        let private_key = self.private_key.take().ok_or(UnlockError::NotFinished)?;
+        let prepare = Effect::blob(BlobEffect::PrepareKey {
+            key: record.key,
+            public_key: record.public_key,
+            private_key,
+            duration: self.input.duration,
+            max: self.max,
+        });
+        self.call(IntentStep::PrepareKey, prepare.into())
+    }
+
+    fn prepared(&mut self, event: Event) -> IntentTurn {
+        let ticket = match event.into_blob() {
+            Ok(BlobEvent::KeyPrepared { ticket }) if ticket.key == self.input.key => ticket,
+            Ok(other) => {
+                let other = Event::blob(other);
+                return refused("PrepareKey", other);
+            }
+            Err(other) => return refused("PrepareKey", other),
+        };
+        self.ticket = Some(ticket);
+        let session = Some(ticket.session_id);
+        let event_id = self.ids.mint(self.input.now_ms);
+        let intent = audit_record(
+            &self.input,
+            self.max,
+            session,
+            (AuditOutcome::Intent, event_id),
+        );
+        let row = (
+            BUCKET_AUDIT_KEYSPACE,
+            intent.key().into(),
+            intent.to_bytes()?.into(),
+        );
+        self.intent = Some(intent);
+        self.call(IntentStep::WriteIntent, IoCall::Write(vec![row]))
+    }
+}
+
+/// The audit record of an unlock of `input`'s key.
+fn audit_record(
+    input: &UnlockInput,
+    max: Option<Duration>,
+    session: Option<Ulid>,
+    (outcome, event_id): (AuditOutcome, Ulid),
+) -> BucketAuditRecord {
+    let deadline = input.duration.or(max);
+    BucketAuditRecord {
+        event_id,
+        bucket_id: input.key.bucket_id,
+        at_ms: input.now_ms,
+        action: AuditAction::Unlock,
+        actor: Some(input.caller),
+        node_id: input.node_id,
+        generation: Some(input.key.generation),
+        session_id: session,
+        intent_id: None,
+        sequence: None,
+        deadline_ms: deadline.and_then(|deadline| deadline_after(input.now_ms, deadline)),
+        reason: None,
+        outcome,
+    }
+}
+
+/// A registry error as itself; any other answer is refused.
+fn refused<T>(state: &str, received: Event) -> Result<T, UnlockError> {
+    match received.into_blob() {
+        Ok(BlobEvent::Error(error)) => Err(error.into()),
+        Ok(other) => Err(UnlockError::InvalidStateEvent {
+            state: state.to_string(),
+            expected: "the event of the current step",
+            received: other.label(),
+        }),
+        Err(other) => Err(UnlockError::InvalidStateEvent {
+            state: state.to_string(),
+            expected: "the event of the current step",
+            received: other.label(),
+        }),
     }
 }
 
