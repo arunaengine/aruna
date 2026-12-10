@@ -17,90 +17,6 @@ use super::super::records::pages::ServingNode;
 use super::super::route::{JobRouteError, JobRouteOperation, JobRouteOutcome, RoutedJobStatus};
 use super::reads::{JobReadError, LocalStatusOperation, RecordData, RecordDataOperation, internal};
 
-/// Routes a request to the family's responder, or to the owner its id names.
-#[derive(Debug, PartialEq)]
-pub(crate) struct FamilyRouteOperation {
-    job_id: JobId,
-    request: Option<JobRequest>,
-    node: (NodeId, RealmId),
-    now_ms: u64,
-    /// The caller, so the submitter of a pruned job is told so.
-    reader: Option<UserId>,
-    routing: bool,
-}
-
-impl FamilyRouteOperation {
-    pub(crate) fn new(
-        job_id: JobId,
-        request: Option<JobRequest>,
-        node: (NodeId, RealmId),
-        now_ms: u64,
-    ) -> Self {
-        Self {
-            job_id,
-            request,
-            node,
-            now_ms,
-            reader: None,
-            routing: false,
-        }
-    }
-
-    pub(crate) fn for_reader(mut self, reader: UserId) -> Self {
-        self.reader = Some(reader);
-        self
-    }
-}
-
-impl Operation for FamilyRouteOperation {
-    type Output = JobRouteOutcome;
-    type Error = JobRouteError;
-
-    fn first(&mut self) -> Result<Next<JobRouteOutcome>, JobRouteError> {
-        let mut responder = FamilyResponderOperation::new(self.job_id, self.now_ms);
-        if let Some(reader) = self.reader {
-            responder = responder.for_reader(reader);
-        }
-        Ok(Next::Call(IoCall::child(responder)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<JobRouteOutcome>, JobRouteError> {
-        if self.routing {
-            return Ok(Next::Done(
-                result.child::<JobRouteOutcome, JobRouteError>()??,
-            ));
-        }
-        let responder = result.child::<Option<NodeId>, JobRouteError>()??;
-        self.routing = true;
-        let (local, realm_id) = self.node;
-        let route = JobRouteOperation::new(realm_id, local, self.job_id, self.request.take())
-            .with_responder(responder);
-        Ok(Next::Call(IoCall::child(route)))
-    }
-
-    fn expected_error(error: &JobRouteError) -> bool {
-        JobRouteOperation::expected_error(error)
-    }
-}
-
-/// The answer every routed read gives for a response that is no verdict on the job itself.
-pub(in crate::jobs) fn refused(response: JobResponse, what: &str) -> JobRouteError {
-    match response {
-        JobResponse::Unauthorized => JobRouteError::Unauthorized,
-        JobResponse::Forbidden => JobRouteError::Forbidden,
-        JobResponse::Unavailable(error) => JobRouteError::Unavailable(error),
-        response => JobRouteError::Unavailable(format!(
-            "unexpected {what} response from the job owner: {response:?}"
-        )),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum RecordStep {
-    Route,
-    Local,
-}
-
 /// The full owner record for projections the status view cannot rebuild elsewhere. An
 /// unreachable owner is `Unavailable`; only the owner answers absence.
 #[derive(Debug, PartialEq)]
@@ -113,7 +29,51 @@ pub struct RecordRouteOperation {
     step: RecordStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum RecordStep {
+    Route,
+    Local,
+}
+
 type RecordNext = Result<Next<Option<RecordData>>, JobRouteError>;
+
+impl Operation for RecordRouteOperation {
+    type Output = Option<RecordData>;
+    type Error = JobRouteError;
+
+    fn first(&mut self) -> RecordNext {
+        let Some(node) = self.serving else {
+            return self.local();
+        };
+        let job_id = self.job_id;
+        let request = self
+            .token
+            .take()
+            .map(|auth_token| JobRequest::Record { auth_token, job_id });
+        let route = FamilyRouteOperation::new(job_id, request, node, self.now_ms);
+        let route = route.for_reader(self.user_id);
+        Ok(Next::Call(IoCall::child(route)))
+    }
+
+    fn next(&mut self, result: IoResult) -> RecordNext {
+        match self.step {
+            RecordStep::Route => match result.child::<JobRouteOutcome, JobRouteError>()?? {
+                JobRouteOutcome::Local => self.local(),
+                JobRouteOutcome::Remote(response) => self.answered(response),
+            },
+            RecordStep::Local => {
+                let data = result
+                    .child::<Option<RecordData>, JobReadError>()?
+                    .map_err(internal)?;
+                Ok(Next::Done(data))
+            }
+        }
+    }
+
+    fn expected_error(error: &JobRouteError) -> bool {
+        JobRouteOperation::expected_error(error)
+    }
+}
 
 impl RecordRouteOperation {
     pub fn new(
@@ -155,59 +115,6 @@ impl RecordRouteOperation {
     }
 }
 
-impl Operation for RecordRouteOperation {
-    type Output = Option<RecordData>;
-    type Error = JobRouteError;
-
-    fn first(&mut self) -> RecordNext {
-        let Some(node) = self.serving else {
-            return self.local();
-        };
-        let job_id = self.job_id;
-        let request = self
-            .token
-            .take()
-            .map(|auth_token| JobRequest::Record { auth_token, job_id });
-        let route = FamilyRouteOperation::new(job_id, request, node, self.now_ms);
-        let route = route.for_reader(self.user_id);
-        Ok(Next::Call(IoCall::child(route)))
-    }
-
-    fn next(&mut self, result: IoResult) -> RecordNext {
-        match self.step {
-            RecordStep::Route => match result.child::<JobRouteOutcome, JobRouteError>()?? {
-                JobRouteOutcome::Local => self.local(),
-                JobRouteOutcome::Remote(response) => self.answered(response),
-            },
-            RecordStep::Local => {
-                let data = result
-                    .child::<Option<RecordData>, JobReadError>()?
-                    .map_err(internal)?;
-                Ok(Next::Done(data))
-            }
-        }
-    }
-
-    fn expected_error(error: &JobRouteError) -> bool {
-        JobRouteOperation::expected_error(error)
-    }
-}
-
-pub(in crate::jobs) fn routed_job_matches(
-    job: &JobStatusView,
-    user_id: UserId,
-    job_id: JobId,
-) -> bool {
-    job.job_id == job_id && job.created_by == user_id && !job.kind.is_internal()
-}
-
-#[derive(Debug, PartialEq)]
-enum StatusStep {
-    Family,
-    Route,
-    Local,
-}
-
 /// A job's status. An external job is answered from its family projection, which any node that
 /// reduced the family can do; every other job is answered by its owner.
 #[derive(Debug, PartialEq)]
@@ -220,7 +127,46 @@ pub struct StatusRouteOperation {
     step: StatusStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum StatusStep {
+    Family,
+    Route,
+    Local,
+}
+
 type StatusNext = Result<Next<RoutedJobStatus>, JobRouteError>;
+
+impl Operation for StatusRouteOperation {
+    type Output = RoutedJobStatus;
+    type Error = JobRouteError;
+
+    fn first(&mut self) -> StatusNext {
+        let read = FamilyStatusOperation::new(&self.auth, self.job_id, self.now_ms);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> StatusNext {
+        match self.step {
+            StatusStep::Family => {
+                match result.child::<Option<RoutedJobStatus>, JobRouteError>()?? {
+                    Some(status) => Ok(Next::Done(status)),
+                    None => self.route(),
+                }
+            }
+            StatusStep::Route => match result.child::<JobRouteOutcome, JobRouteError>()?? {
+                JobRouteOutcome::Local => self.local(),
+                JobRouteOutcome::Remote(response) => self.answered(response),
+            },
+            StatusStep::Local => Ok(Next::Done(
+                result.child::<RoutedJobStatus, JobRouteError>()??,
+            )),
+        }
+    }
+
+    fn expected_error(error: &JobRouteError) -> bool {
+        JobRouteOperation::expected_error(error)
+    }
+}
 
 impl StatusRouteOperation {
     pub fn new(
@@ -277,36 +223,90 @@ impl StatusRouteOperation {
     }
 }
 
-impl Operation for StatusRouteOperation {
-    type Output = RoutedJobStatus;
+/// Routes a request to the family's responder, or to the owner its id names.
+#[derive(Debug, PartialEq)]
+pub(crate) struct FamilyRouteOperation {
+    job_id: JobId,
+    request: Option<JobRequest>,
+    node: (NodeId, RealmId),
+    now_ms: u64,
+    /// The caller, so the submitter of a pruned job is told so.
+    reader: Option<UserId>,
+    routing: bool,
+}
+
+impl Operation for FamilyRouteOperation {
+    type Output = JobRouteOutcome;
     type Error = JobRouteError;
 
-    fn first(&mut self) -> StatusNext {
-        let read = FamilyStatusOperation::new(&self.auth, self.job_id, self.now_ms);
-        Ok(Next::Call(IoCall::child(read)))
+    fn first(&mut self) -> Result<Next<JobRouteOutcome>, JobRouteError> {
+        let mut responder = FamilyResponderOperation::new(self.job_id, self.now_ms);
+        if let Some(reader) = self.reader {
+            responder = responder.for_reader(reader);
+        }
+        Ok(Next::Call(IoCall::child(responder)))
     }
 
-    fn next(&mut self, result: IoResult) -> StatusNext {
-        match self.step {
-            StatusStep::Family => {
-                match result.child::<Option<RoutedJobStatus>, JobRouteError>()?? {
-                    Some(status) => Ok(Next::Done(status)),
-                    None => self.route(),
-                }
-            }
-            StatusStep::Route => match result.child::<JobRouteOutcome, JobRouteError>()?? {
-                JobRouteOutcome::Local => self.local(),
-                JobRouteOutcome::Remote(response) => self.answered(response),
-            },
-            StatusStep::Local => Ok(Next::Done(
-                result.child::<RoutedJobStatus, JobRouteError>()??,
-            )),
+    fn next(&mut self, result: IoResult) -> Result<Next<JobRouteOutcome>, JobRouteError> {
+        if self.routing {
+            return Ok(Next::Done(
+                result.child::<JobRouteOutcome, JobRouteError>()??,
+            ));
         }
+        let responder = result.child::<Option<NodeId>, JobRouteError>()??;
+        self.routing = true;
+        let (local, realm_id) = self.node;
+        let route = JobRouteOperation::new(realm_id, local, self.job_id, self.request.take())
+            .with_responder(responder);
+        Ok(Next::Call(IoCall::child(route)))
     }
 
     fn expected_error(error: &JobRouteError) -> bool {
         JobRouteOperation::expected_error(error)
     }
+}
+
+impl FamilyRouteOperation {
+    pub(crate) fn new(
+        job_id: JobId,
+        request: Option<JobRequest>,
+        node: (NodeId, RealmId),
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            job_id,
+            request,
+            node,
+            now_ms,
+            reader: None,
+            routing: false,
+        }
+    }
+
+    pub(crate) fn for_reader(mut self, reader: UserId) -> Self {
+        self.reader = Some(reader);
+        self
+    }
+}
+
+/// The answer every routed read gives for a response that is no verdict on the job itself.
+pub(in crate::jobs) fn refused(response: JobResponse, what: &str) -> JobRouteError {
+    match response {
+        JobResponse::Unauthorized => JobRouteError::Unauthorized,
+        JobResponse::Forbidden => JobRouteError::Forbidden,
+        JobResponse::Unavailable(error) => JobRouteError::Unavailable(error),
+        response => JobRouteError::Unavailable(format!(
+            "unexpected {what} response from the job owner: {response:?}"
+        )),
+    }
+}
+
+pub(in crate::jobs) fn routed_job_matches(
+    job: &JobStatusView,
+    user_id: UserId,
+    job_id: JobId,
+) -> bool {
+    job.job_id == job_id && job.created_by == user_id && !job.kind.is_internal()
 }
 
 #[cfg(test)]
