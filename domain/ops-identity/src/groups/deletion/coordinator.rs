@@ -29,82 +29,26 @@ use super::peer::{NodeReplies, NodeReply, RequestNodeOperation, RequestNodesOper
 use super::prepare::PrepareOperation;
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 
-pub(super) fn coordinator(config: &RealmConfigDocument) -> Result<NodeId, GroupDeletionError> {
-    config
-        .nodes
-        .iter()
-        .filter(|node| node.kind.is_sync_eligible())
-        .map(|node| node.node_id.parse::<NodeId>())
-        .collect::<Result<BTreeSet<_>, _>>()
-        .map_err(|error| GroupDeletionError::Unavailable(error.to_string()))?
-        .first()
-        .copied()
-        .ok_or_else(|| GroupDeletionError::Unavailable("realm has no group coordinator".into()))
-}
+type DeleteTurn = Result<Next<()>, GroupDeletionError>;
 
-pub(super) fn member_nodes(
-    config: &RealmConfigDocument,
-) -> Result<BTreeSet<NodeId>, GroupDeletionError> {
-    (config.nodes.iter())
-        .map(|node| node.node_id.parse::<NodeId>())
-        .collect::<Result<BTreeSet<_>, _>>()
-        .map_err(|error| GroupDeletionError::Unavailable(error.to_string()))
-}
-
-pub(super) fn network_missing() -> GroupDeletionError {
-    GroupDeletionError::Unavailable("network handle is missing".into())
-}
-
-pub(super) fn clock_time(now_ms: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(now_ms)
-}
-
-pub(super) fn config_call(realm_id: RealmId) -> IoCall {
-    IoCall::child(GetConfigOperation::new(realm_id))
-}
-
-pub(super) fn read_config(result: IoResult) -> Result<RealmConfigDocument, GroupDeletionError> {
-    result
-        .child::<RealmConfigDocument, GetConfigError>()?
-        .map_err(|_| GroupDeletionError::Unavailable("realm configuration is missing".into()))
-}
-
-/// The outcome of a child that returns nothing.
-pub(super) fn finished(result: IoResult) -> Result<(), GroupDeletionError> {
-    result.child::<(), GroupDeletionError>()?
-}
-
-pub(super) fn prepare_call(
-    plan: &GroupDeletePlan,
-    phase: GroupDeletePhase,
-    node_id: NodeId,
-    now_ms: u64,
-) -> IoCall {
-    let time = clock_time(now_ms);
-    IoCall::child(PrepareOperation::new(plan.clone(), phase, node_id, time))
-}
-
-fn is_member(config: &RealmConfigDocument, node: NodeId) -> bool {
-    let node = node.to_string();
-    config.nodes.iter().any(|member| member.node_id == node)
-}
-
-/// Makes the deletion decision durable before anything acts on it.
+/// Deletes an empty group: all nodes confirm the plan, then the coordinator commits it.
 #[derive(Debug, PartialEq)]
-pub struct SyncDecisionOperation;
-
-impl Operation for SyncDecisionOperation {
-    type Output = ();
-    type Error = GroupDeletionError;
-
-    fn first(&mut self) -> Result<Next<()>, GroupDeletionError> {
-        Ok(Next::Call(IoCall::Sync))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, GroupDeletionError> {
-        result.done()?;
-        Ok(Next::Done(()))
-    }
+pub struct DeleteGroupOperation {
+    local: Option<(NodeId, RealmId)>,
+    auth: AuthContext,
+    token: Option<AuthToken>,
+    group_id: GroupId,
+    request_id: Ulid,
+    now_ms: u64,
+    stage: DeleteStage,
+    config: Option<RealmConfigDocument>,
+    group: Option<Group>,
+    record: Option<GroupDeleteRecord>,
+    plan: Option<GroupDeletePlan>,
+    /// Reversed, so the next reply pops off the end.
+    replies: NodeReplies,
+    proofs: Vec<GroupDeleteProof>,
+    failure: Option<GroupDeletionError>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -126,26 +70,104 @@ enum DeleteStage {
     Refuse,
 }
 
-type DeleteTurn = Result<Next<()>, GroupDeletionError>;
+impl Operation for DeleteGroupOperation {
+    type Output = ();
+    type Error = GroupDeletionError;
 
-/// Deletes an empty group: all nodes confirm the plan, then the coordinator commits it.
-#[derive(Debug, PartialEq)]
-pub struct DeleteGroupOperation {
-    local: Option<(NodeId, RealmId)>,
-    auth: AuthContext,
-    token: Option<AuthToken>,
-    group_id: GroupId,
-    request_id: Ulid,
-    now_ms: u64,
-    stage: DeleteStage,
-    config: Option<RealmConfigDocument>,
-    group: Option<Group>,
-    record: Option<GroupDeleteRecord>,
-    plan: Option<GroupDeletePlan>,
-    /// Reversed, so the next reply pops off the end.
-    replies: NodeReplies,
-    proofs: Vec<GroupDeleteProof>,
-    failure: Option<GroupDeletionError>,
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> DeleteTurn {
+        let (_, realm_id) = self.local.ok_or_else(network_missing)?;
+        if self.auth.realm_id != realm_id {
+            return Err(GroupDeletionError::Unauthorized);
+        }
+        Ok(Next::Call(config_call(realm_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> DeleteTurn {
+        match std::mem::replace(&mut self.stage, DeleteStage::Refuse) {
+            DeleteStage::Config => {
+                self.config = Some(read_config(result)?);
+                self.stage = DeleteStage::Load;
+                let load = LoadGroupOperation::new(self.group_id);
+                Ok(Next::Call(IoCall::child(load)))
+            }
+            DeleteStage::Load => {
+                let (group, record) = result.child::<LoadedGroup, GroupDeletionError>()??;
+                self.stage = DeleteStage::Authorize;
+                let check = AuthorizeDeleteOperation::new(
+                    &self.auth,
+                    self.group_id,
+                    record.as_ref(),
+                    group.is_some(),
+                );
+                self.group = group;
+                self.record = record;
+                Ok(Next::Call(IoCall::child(check)))
+            }
+            DeleteStage::Authorize => {
+                finished(result)?;
+                self.route()
+            }
+            DeleteStage::Forward => {
+                result.child::<Option<GroupDeleteProof>, GroupDeletionError>()??;
+                Ok(Next::Done(()))
+            }
+            DeleteStage::Publish => {
+                finished(result)?;
+                Ok(Next::Done(()))
+            }
+            DeleteStage::Prepare => match finished(result) {
+                Ok(()) => self.request_all(),
+                Err(error) => {
+                    let node_id = self.node_id()?;
+                    self.cancel(DeleteStage::CancelBlocked(node_id, error))
+                }
+            },
+            DeleteStage::Requests => {
+                let mut replies = result.child::<NodeReplies, GroupDeletionError>()??;
+                replies.reverse();
+                self.replies = replies;
+                self.walk_replies()
+            }
+            DeleteStage::Blocked => {
+                let worded = result.child::<GroupDeletionError, GroupDeletionError>()??;
+                self.failure = Some(worded);
+                self.walk_replies()
+            }
+            DeleteStage::Recheck => match finished(result) {
+                Ok(()) => self.commit(),
+                Err(error) => self.cancel(DeleteStage::Cancel(error)),
+            },
+            DeleteStage::Commit => {
+                match result.child::<AdminDocumentEvent, GroupDeletionError>()? {
+                    Ok(event) => {
+                        let plan = self.current_plan()?.clone();
+                        self.publish(plan, event)
+                    }
+                    Err(
+                        error @ (GroupDeletionError::Unauthorized
+                        | GroupDeletionError::NotFound
+                        | GroupDeletionError::Invalid(_)
+                        | GroupDeletionError::Conflict(_)),
+                    ) => self.cancel(DeleteStage::Cancel(error)),
+                    Err(error) => Err(error),
+                }
+            }
+            DeleteStage::Cancel(error) => {
+                finished(result)?;
+                Err(error)
+            }
+            DeleteStage::CancelBlocked(node, error) => {
+                finished(result)?;
+                self.stage = DeleteStage::Refuse;
+                Ok(Next::Call(self.blocked_call(node, error)))
+            }
+            DeleteStage::Refuse => Err(result.child::<GroupDeletionError, GroupDeletionError>()??),
+        }
+    }
 }
 
 impl DeleteGroupOperation {
@@ -318,112 +340,68 @@ impl DeleteGroupOperation {
     }
 }
 
-impl Operation for DeleteGroupOperation {
+/// Makes the deletion decision durable before anything acts on it.
+#[derive(Debug, PartialEq)]
+pub struct SyncDecisionOperation;
+
+impl Operation for SyncDecisionOperation {
     type Output = ();
     type Error = GroupDeletionError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn first(&mut self) -> Result<Next<()>, GroupDeletionError> {
+        Ok(Next::Call(IoCall::Sync))
     }
 
-    fn first(&mut self) -> DeleteTurn {
-        let (_, realm_id) = self.local.ok_or_else(network_missing)?;
-        if self.auth.realm_id != realm_id {
-            return Err(GroupDeletionError::Unauthorized);
-        }
-        Ok(Next::Call(config_call(realm_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> DeleteTurn {
-        match std::mem::replace(&mut self.stage, DeleteStage::Refuse) {
-            DeleteStage::Config => {
-                self.config = Some(read_config(result)?);
-                self.stage = DeleteStage::Load;
-                let load = LoadGroupOperation::new(self.group_id);
-                Ok(Next::Call(IoCall::child(load)))
-            }
-            DeleteStage::Load => {
-                let (group, record) = result.child::<LoadedGroup, GroupDeletionError>()??;
-                self.stage = DeleteStage::Authorize;
-                let check = AuthorizeDeleteOperation::new(
-                    &self.auth,
-                    self.group_id,
-                    record.as_ref(),
-                    group.is_some(),
-                );
-                self.group = group;
-                self.record = record;
-                Ok(Next::Call(IoCall::child(check)))
-            }
-            DeleteStage::Authorize => {
-                finished(result)?;
-                self.route()
-            }
-            DeleteStage::Forward => {
-                result.child::<Option<GroupDeleteProof>, GroupDeletionError>()??;
-                Ok(Next::Done(()))
-            }
-            DeleteStage::Publish => {
-                finished(result)?;
-                Ok(Next::Done(()))
-            }
-            DeleteStage::Prepare => match finished(result) {
-                Ok(()) => self.request_all(),
-                Err(error) => {
-                    let node_id = self.node_id()?;
-                    self.cancel(DeleteStage::CancelBlocked(node_id, error))
-                }
-            },
-            DeleteStage::Requests => {
-                let mut replies = result.child::<NodeReplies, GroupDeletionError>()??;
-                replies.reverse();
-                self.replies = replies;
-                self.walk_replies()
-            }
-            DeleteStage::Blocked => {
-                let worded = result.child::<GroupDeletionError, GroupDeletionError>()??;
-                self.failure = Some(worded);
-                self.walk_replies()
-            }
-            DeleteStage::Recheck => match finished(result) {
-                Ok(()) => self.commit(),
-                Err(error) => self.cancel(DeleteStage::Cancel(error)),
-            },
-            DeleteStage::Commit => {
-                match result.child::<AdminDocumentEvent, GroupDeletionError>()? {
-                    Ok(event) => {
-                        let plan = self.current_plan()?.clone();
-                        self.publish(plan, event)
-                    }
-                    Err(
-                        error @ (GroupDeletionError::Unauthorized
-                        | GroupDeletionError::NotFound
-                        | GroupDeletionError::Invalid(_)
-                        | GroupDeletionError::Conflict(_)),
-                    ) => self.cancel(DeleteStage::Cancel(error)),
-                    Err(error) => Err(error),
-                }
-            }
-            DeleteStage::Cancel(error) => {
-                finished(result)?;
-                Err(error)
-            }
-            DeleteStage::CancelBlocked(node, error) => {
-                finished(result)?;
-                self.stage = DeleteStage::Refuse;
-                Ok(Next::Call(self.blocked_call(node, error)))
-            }
-            DeleteStage::Refuse => Err(result.child::<GroupDeletionError, GroupDeletionError>()??),
-        }
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, GroupDeletionError> {
+        result.done()?;
+        Ok(Next::Done(()))
     }
 }
 
+/// Installs the deletion records an onboarding ticket carries, durably.
 #[derive(Debug, PartialEq)]
-enum CancelStage {
-    Abort,
-    Config,
-    Notify,
-    Cancelled,
+pub struct InstallOnboardingOperation {
+    /// Reversed, so the next record pops off the end.
+    records: Result<Vec<GroupDeleteRecord>, GroupDeletionError>,
+    syncing: bool,
+}
+
+impl Operation for InstallOnboardingOperation {
+    type Output = ();
+    type Error = GroupDeletionError;
+
+    fn first(&mut self) -> Result<Next<()>, GroupDeletionError> {
+        self.install_next()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, GroupDeletionError> {
+        if self.syncing {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        finished(result)?;
+        self.install_next()
+    }
+}
+
+impl InstallOnboardingOperation {
+    pub fn new(ticket: &OnboardingTicket, realm_id: RealmId, node_id: NodeId, now: u64) -> Self {
+        Self {
+            records: ticket_records(ticket, realm_id, node_id, now),
+            syncing: false,
+        }
+    }
+
+    fn install_next(&mut self) -> Result<Next<()>, GroupDeletionError> {
+        let records = self.records.as_mut().map_err(|error| error.clone())?;
+        match records.pop() {
+            Some(record) => Ok(Next::Call(IoCall::child(InstallOperation::new(record)))),
+            None => {
+                self.syncing = true;
+                Ok(Next::Call(IoCall::Sync))
+            }
+        }
+    }
 }
 
 /// Aborts a plan here, tells the other members, and records it as cancelled.
@@ -438,39 +416,12 @@ struct CancelPlanOperation {
     failure: Option<GroupDeletionError>,
 }
 
-impl CancelPlanOperation {
-    fn new(local: Option<(NodeId, RealmId)>, plan: GroupDeletePlan) -> Self {
-        Self {
-            local,
-            plan,
-            now_ms: 0,
-            stage: CancelStage::Abort,
-            members: Vec::new(),
-            failure: None,
-        }
-    }
-
-    fn node_id(&self) -> Result<NodeId, GroupDeletionError> {
-        Ok(self.local.ok_or_else(network_missing)?.0)
-    }
-
-    fn notify_next(&mut self) -> Result<Next<()>, GroupDeletionError> {
-        if let Some(node) = self.members.pop() {
-            self.stage = CancelStage::Notify;
-            let abort = GroupDeleteAction::Abort {
-                plan: Box::new(self.plan.clone()),
-            };
-            let notify = RequestNodeOperation::new(self.local, node, None, abort);
-            return Ok(Next::Call(IoCall::child(notify)));
-        }
-        if let Some(error) = self.failure.take() {
-            return Err(error);
-        }
-        self.stage = CancelStage::Cancelled;
-        let phase = GroupDeletePhase::Cancelled;
-        let call = prepare_call(&self.plan, phase, self.node_id()?, self.now_ms);
-        Ok(Next::Call(call))
-    }
+#[derive(Debug, PartialEq)]
+enum CancelStage {
+    Abort,
+    Config,
+    Notify,
+    Cancelled,
 }
 
 impl Operation for CancelPlanOperation {
@@ -517,11 +468,39 @@ impl Operation for CancelPlanOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PublishStage {
-    Sync,
-    Config,
-    Notify,
+impl CancelPlanOperation {
+    fn new(local: Option<(NodeId, RealmId)>, plan: GroupDeletePlan) -> Self {
+        Self {
+            local,
+            plan,
+            now_ms: 0,
+            stage: CancelStage::Abort,
+            members: Vec::new(),
+            failure: None,
+        }
+    }
+
+    fn node_id(&self) -> Result<NodeId, GroupDeletionError> {
+        Ok(self.local.ok_or_else(network_missing)?.0)
+    }
+
+    fn notify_next(&mut self) -> Result<Next<()>, GroupDeletionError> {
+        if let Some(node) = self.members.pop() {
+            self.stage = CancelStage::Notify;
+            let abort = GroupDeleteAction::Abort {
+                plan: Box::new(self.plan.clone()),
+            };
+            let notify = RequestNodeOperation::new(self.local, node, None, abort);
+            return Ok(Next::Call(IoCall::child(notify)));
+        }
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        self.stage = CancelStage::Cancelled;
+        let phase = GroupDeletePhase::Cancelled;
+        let call = prepare_call(&self.plan, phase, self.node_id()?, self.now_ms);
+        Ok(Next::Call(call))
+    }
 }
 
 /// Makes the decision durable, then hands it to every other member.
@@ -535,32 +514,11 @@ struct PublishDecisionOperation {
     members: Vec<NodeId>,
 }
 
-impl PublishDecisionOperation {
-    fn new(
-        local: Option<(NodeId, RealmId)>,
-        plan: GroupDeletePlan,
-        event: AdminDocumentEvent,
-    ) -> Self {
-        Self {
-            local,
-            plan,
-            event,
-            stage: PublishStage::Sync,
-            members: Vec::new(),
-        }
-    }
-
-    fn notify_next(&mut self) -> Result<Next<()>, GroupDeletionError> {
-        let Some(node) = self.members.pop() else {
-            return Ok(Next::Done(()));
-        };
-        self.stage = PublishStage::Notify;
-        let commit = GroupDeleteAction::Commit {
-            event: Box::new(self.event.clone()),
-        };
-        let notify = RequestNodeOperation::new(self.local, node, None, commit);
-        Ok(Next::Call(IoCall::child(notify)))
-    }
+#[derive(Debug, PartialEq)]
+enum PublishStage {
+    Sync,
+    Config,
+    Notify,
 }
 
 impl Operation for PublishDecisionOperation {
@@ -595,32 +553,92 @@ impl Operation for PublishDecisionOperation {
     }
 }
 
-/// Installs the deletion records an onboarding ticket carries, durably.
-#[derive(Debug, PartialEq)]
-pub struct InstallOnboardingOperation {
-    /// Reversed, so the next record pops off the end.
-    records: Result<Vec<GroupDeleteRecord>, GroupDeletionError>,
-    syncing: bool,
+impl PublishDecisionOperation {
+    fn new(
+        local: Option<(NodeId, RealmId)>,
+        plan: GroupDeletePlan,
+        event: AdminDocumentEvent,
+    ) -> Self {
+        Self {
+            local,
+            plan,
+            event,
+            stage: PublishStage::Sync,
+            members: Vec::new(),
+        }
+    }
+
+    fn notify_next(&mut self) -> Result<Next<()>, GroupDeletionError> {
+        let Some(node) = self.members.pop() else {
+            return Ok(Next::Done(()));
+        };
+        self.stage = PublishStage::Notify;
+        let commit = GroupDeleteAction::Commit {
+            event: Box::new(self.event.clone()),
+        };
+        let notify = RequestNodeOperation::new(self.local, node, None, commit);
+        Ok(Next::Call(IoCall::child(notify)))
+    }
 }
 
-impl InstallOnboardingOperation {
-    pub fn new(ticket: &OnboardingTicket, realm_id: RealmId, node_id: NodeId, now: u64) -> Self {
-        Self {
-            records: ticket_records(ticket, realm_id, node_id, now),
-            syncing: false,
-        }
-    }
+pub(super) fn coordinator(config: &RealmConfigDocument) -> Result<NodeId, GroupDeletionError> {
+    config
+        .nodes
+        .iter()
+        .filter(|node| node.kind.is_sync_eligible())
+        .map(|node| node.node_id.parse::<NodeId>())
+        .collect::<Result<BTreeSet<_>, _>>()
+        .map_err(|error| GroupDeletionError::Unavailable(error.to_string()))?
+        .first()
+        .copied()
+        .ok_or_else(|| GroupDeletionError::Unavailable("realm has no group coordinator".into()))
+}
 
-    fn install_next(&mut self) -> Result<Next<()>, GroupDeletionError> {
-        let records = self.records.as_mut().map_err(|error| error.clone())?;
-        match records.pop() {
-            Some(record) => Ok(Next::Call(IoCall::child(InstallOperation::new(record)))),
-            None => {
-                self.syncing = true;
-                Ok(Next::Call(IoCall::Sync))
-            }
-        }
-    }
+pub(super) fn member_nodes(
+    config: &RealmConfigDocument,
+) -> Result<BTreeSet<NodeId>, GroupDeletionError> {
+    (config.nodes.iter())
+        .map(|node| node.node_id.parse::<NodeId>())
+        .collect::<Result<BTreeSet<_>, _>>()
+        .map_err(|error| GroupDeletionError::Unavailable(error.to_string()))
+}
+
+pub(super) fn network_missing() -> GroupDeletionError {
+    GroupDeletionError::Unavailable("network handle is missing".into())
+}
+
+pub(super) fn config_call(realm_id: RealmId) -> IoCall {
+    IoCall::child(GetConfigOperation::new(realm_id))
+}
+
+pub(super) fn read_config(result: IoResult) -> Result<RealmConfigDocument, GroupDeletionError> {
+    result
+        .child::<RealmConfigDocument, GetConfigError>()?
+        .map_err(|_| GroupDeletionError::Unavailable("realm configuration is missing".into()))
+}
+
+/// The outcome of a child that returns nothing.
+pub(super) fn finished(result: IoResult) -> Result<(), GroupDeletionError> {
+    result.child::<(), GroupDeletionError>()?
+}
+
+pub(super) fn prepare_call(
+    plan: &GroupDeletePlan,
+    phase: GroupDeletePhase,
+    node_id: NodeId,
+    now_ms: u64,
+) -> IoCall {
+    let time = clock_time(now_ms);
+    IoCall::child(PrepareOperation::new(plan.clone(), phase, node_id, time))
+}
+
+pub(super) fn clock_time(now_ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(now_ms)
+}
+
+fn is_member(config: &RealmConfigDocument, node: NodeId) -> bool {
+    let node = node.to_string();
+    config.nodes.iter().any(|member| member.node_id == node)
 }
 
 fn ticket_records(
@@ -648,24 +666,6 @@ fn ticket_records(
         ));
     }
     Ok(records.iter().rev().cloned().collect())
-}
-
-impl Operation for InstallOnboardingOperation {
-    type Output = ();
-    type Error = GroupDeletionError;
-
-    fn first(&mut self) -> Result<Next<()>, GroupDeletionError> {
-        self.install_next()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, GroupDeletionError> {
-        if self.syncing {
-            result.done()?;
-            return Ok(Next::Done(()));
-        }
-        finished(result)?;
-        self.install_next()
-    }
 }
 
 #[cfg(test)]
