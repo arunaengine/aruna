@@ -15,76 +15,6 @@ use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
 
-/// Whether `source` to `target` is an upload: `s3://` decides, else a source that exists here.
-pub fn is_upload(source: &str, target: &str) -> Result<bool, CliError> {
-    match (remote::is_explicit(source), remote::is_explicit(target)) {
-        (true, true) => Err(CliError::usage("one side must be a local path")),
-        (true, false) => Ok(false),
-        (false, true) => Ok(true),
-        (false, false) => Ok(Path::new(source).exists()),
-    }
-}
-
-/// One bucket's node and group; its S3 access opens on first use and `close` revokes it.
-struct Bucket {
-    placement: Placement,
-    node_api: Api,
-    fallback: Option<String>,
-    read_only: bool,
-    access: Option<S3Access>,
-    records: PathBuf,
-}
-
-impl Bucket {
-    async fn open(context: &Context<'_>, bucket: &str, read_only: bool) -> Result<Self, CliError> {
-        let api = context.api()?;
-        let (placement, node_api) = remote::locate(&api, bucket, context.node.as_deref()).await?;
-        Ok(Self {
-            placement,
-            node_api,
-            fallback: context.s3_endpoint.clone(),
-            read_only,
-            access: None,
-            records: context.config.dir.join(transfer::UPLOAD_RECORDS),
-        })
-    }
-
-    async fn access(&mut self) -> Result<&mut S3Access, CliError> {
-        let access = match self.access.take() {
-            Some(access) => access,
-            None => {
-                S3Access::open(
-                    &self.node_api,
-                    &self.placement.group_id,
-                    self.fallback.as_deref(),
-                    self.read_only,
-                )
-                .await?
-            }
-        };
-        Ok(self.access.insert(access))
-    }
-
-    async fn close(self) {
-        if let Some(access) = self.access {
-            access.revoke().await;
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct Copied {
-    direction: Direction,
-    local: String,
-    bucket: String,
-    key: String,
-    node_id: String,
-    size: u64,
-    blake3: String,
-    verified: bool,
-    resumed: u64,
-}
-
 pub async fn copy(context: &mut Context<'_>, args: CopyArgs) -> Result<(), CliError> {
     let part_size = args.part_size * MIB;
     let copied = match is_upload(&args.source, &args.target)? {
@@ -138,106 +68,6 @@ pub async fn copy(context: &mut Context<'_>, args: CopyArgs) -> Result<(), CliEr
     context
         .out
         .line(format!("{arrow} ({}, {check})", human_size(copied.size)))
-}
-
-/// Downloads one object and checks it against the size and BLAKE3 the node lists.
-async fn download_one(
-    bucket: &mut Bucket,
-    source: &RemotePath,
-    dest: &Path,
-) -> Result<Copied, CliError> {
-    let entry = remote::find_object(&bucket.node_api, &source.bucket, &source.key)
-        .await?
-        .ok_or_else(|| CliError::usage(format!("no object {}/{}", source.bucket, source.key)))?;
-    if entry.blake3().is_none() {
-        eprintln!(
-            "warning: the node has no BLAKE3 for {}; only the size is checked",
-            entry.key
-        );
-    }
-    let client = bucket.access().await?.client().await?;
-    let done = transfer::download(
-        &client,
-        &source.bucket,
-        &source.key,
-        dest,
-        entry.size,
-        entry.blake3(),
-    )
-    .await?;
-    Ok(Copied {
-        direction: Direction::Download,
-        local: dest.display().to_string(),
-        bucket: source.bucket.clone(),
-        key: source.key.clone(),
-        node_id: bucket.placement.node_id.clone(),
-        size: done.size,
-        blake3: done.blake3,
-        verified: entry.blake3().is_some(),
-        resumed: 0,
-    })
-}
-
-/// Uploads one file and checks the node's BLAKE3 of the stored object against the local one.
-async fn upload_one(
-    bucket: &mut Bucket,
-    local: &Path,
-    key: &str,
-    part_size: u64,
-) -> Result<Copied, CliError> {
-    let (name, records) = (bucket.placement.bucket.clone(), bucket.records.clone());
-    let access = bucket.access().await?;
-    let done = transfer::upload(access, (&name, key), local, part_size, &records).await?;
-    let stored = remote::find_object(&bucket.node_api, &name, key).await?;
-    let verified = verify_stored(stored.as_ref(), key, done.size, &done.blake3)?;
-    Ok(Copied {
-        direction: Direction::Upload,
-        local: local.display().to_string(),
-        bucket: name,
-        key: key.to_string(),
-        node_id: bucket.placement.node_id.clone(),
-        size: done.size,
-        blake3: done.blake3,
-        verified,
-        resumed: done.reused_parts as u64,
-    })
-}
-
-/// Fails when the stored object differs; false when the node gives no BLAKE3 to compare.
-pub fn verify_stored(
-    stored: Option<&remote::ObjectEntry>,
-    key: &str,
-    size: u64,
-    blake3: &str,
-) -> Result<bool, CliError> {
-    let stored = stored
-        .ok_or_else(|| CliError::S3(format!("{key} was uploaded but is not listed on the node")))?;
-    if stored.size.is_some_and(|stored| stored != size) {
-        return Err(CliError::Checksum {
-            path: key.to_string(),
-            expected: format!("{size} bytes"),
-            actual: format!("{} bytes", stored.size.unwrap_or_default()),
-        });
-    }
-    match stored.blake3() {
-        Some(digest) if !digest.eq_ignore_ascii_case(blake3) => Err(CliError::Checksum {
-            path: key.to_string(),
-            expected: blake3.to_string(),
-            actual: digest.to_string(),
-        }),
-        Some(_) => Ok(true),
-        None => Ok(false),
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct SyncReport<'a> {
-    direction: Direction,
-    bucket: &'a str,
-    prefix: &'a str,
-    node_id: &'a str,
-    dry_run: bool,
-    plan: &'a Plan,
 }
 
 pub async fn sync(context: &mut Context<'_>, args: SyncArgs) -> Result<(), CliError> {
@@ -344,6 +174,176 @@ pub async fn sync(context: &mut Context<'_>, args: SyncArgs) -> Result<(), CliEr
             human_size(plan.bytes())
         )),
     }
+}
+
+/// Whether `source` to `target` is an upload: `s3://` decides, else a source that exists here.
+pub fn is_upload(source: &str, target: &str) -> Result<bool, CliError> {
+    match (remote::is_explicit(source), remote::is_explicit(target)) {
+        (true, true) => Err(CliError::usage("one side must be a local path")),
+        (true, false) => Ok(false),
+        (false, true) => Ok(true),
+        (false, false) => Ok(Path::new(source).exists()),
+    }
+}
+
+/// Fails when the stored object differs; false when the node gives no BLAKE3 to compare.
+pub fn verify_stored(
+    stored: Option<&remote::ObjectEntry>,
+    key: &str,
+    size: u64,
+    blake3: &str,
+) -> Result<bool, CliError> {
+    let stored = stored
+        .ok_or_else(|| CliError::S3(format!("{key} was uploaded but is not listed on the node")))?;
+    if stored.size.is_some_and(|stored| stored != size) {
+        return Err(CliError::Checksum {
+            path: key.to_string(),
+            expected: format!("{size} bytes"),
+            actual: format!("{} bytes", stored.size.unwrap_or_default()),
+        });
+    }
+    match stored.blake3() {
+        Some(digest) if !digest.eq_ignore_ascii_case(blake3) => Err(CliError::Checksum {
+            path: key.to_string(),
+            expected: blake3.to_string(),
+            actual: digest.to_string(),
+        }),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// One bucket's node and group; its S3 access opens on first use and `close` revokes it.
+struct Bucket {
+    placement: Placement,
+    node_api: Api,
+    fallback: Option<String>,
+    read_only: bool,
+    access: Option<S3Access>,
+    records: PathBuf,
+}
+
+impl Bucket {
+    async fn open(context: &Context<'_>, bucket: &str, read_only: bool) -> Result<Self, CliError> {
+        let api = context.api()?;
+        let (placement, node_api) = remote::locate(&api, bucket, context.node.as_deref()).await?;
+        Ok(Self {
+            placement,
+            node_api,
+            fallback: context.s3_endpoint.clone(),
+            read_only,
+            access: None,
+            records: context.config.dir.join(transfer::UPLOAD_RECORDS),
+        })
+    }
+
+    async fn access(&mut self) -> Result<&mut S3Access, CliError> {
+        let access = match self.access.take() {
+            Some(access) => access,
+            None => {
+                S3Access::open(
+                    &self.node_api,
+                    &self.placement.group_id,
+                    self.fallback.as_deref(),
+                    self.read_only,
+                )
+                .await?
+            }
+        };
+        Ok(self.access.insert(access))
+    }
+
+    async fn close(self) {
+        if let Some(access) = self.access {
+            access.revoke().await;
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Copied {
+    direction: Direction,
+    local: String,
+    bucket: String,
+    key: String,
+    node_id: String,
+    size: u64,
+    blake3: String,
+    verified: bool,
+    resumed: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncReport<'a> {
+    direction: Direction,
+    bucket: &'a str,
+    prefix: &'a str,
+    node_id: &'a str,
+    dry_run: bool,
+    plan: &'a Plan,
+}
+
+/// Downloads one object and checks it against the size and BLAKE3 the node lists.
+async fn download_one(
+    bucket: &mut Bucket,
+    source: &RemotePath,
+    dest: &Path,
+) -> Result<Copied, CliError> {
+    let entry = remote::find_object(&bucket.node_api, &source.bucket, &source.key)
+        .await?
+        .ok_or_else(|| CliError::usage(format!("no object {}/{}", source.bucket, source.key)))?;
+    if entry.blake3().is_none() {
+        eprintln!(
+            "warning: the node has no BLAKE3 for {}; only the size is checked",
+            entry.key
+        );
+    }
+    let client = bucket.access().await?.client().await?;
+    let done = transfer::download(
+        &client,
+        &source.bucket,
+        &source.key,
+        dest,
+        entry.size,
+        entry.blake3(),
+    )
+    .await?;
+    Ok(Copied {
+        direction: Direction::Download,
+        local: dest.display().to_string(),
+        bucket: source.bucket.clone(),
+        key: source.key.clone(),
+        node_id: bucket.placement.node_id.clone(),
+        size: done.size,
+        blake3: done.blake3,
+        verified: entry.blake3().is_some(),
+        resumed: 0,
+    })
+}
+
+/// Uploads one file and checks the node's BLAKE3 of the stored object against the local one.
+async fn upload_one(
+    bucket: &mut Bucket,
+    local: &Path,
+    key: &str,
+    part_size: u64,
+) -> Result<Copied, CliError> {
+    let (name, records) = (bucket.placement.bucket.clone(), bucket.records.clone());
+    let access = bucket.access().await?;
+    let done = transfer::upload(access, (&name, key), local, part_size, &records).await?;
+    let stored = remote::find_object(&bucket.node_api, &name, key).await?;
+    let verified = verify_stored(stored.as_ref(), key, done.size, &done.blake3)?;
+    Ok(Copied {
+        direction: Direction::Upload,
+        local: local.display().to_string(),
+        bucket: name,
+        key: key.to_string(),
+        node_id: bucket.placement.node_id.clone(),
+        size: done.size,
+        blake3: done.blake3,
+        verified,
+        resumed: done.reused_parts as u64,
+    })
 }
 
 /// Refuses a download whose keys leave `root` or overwrite each other on some file systems.
