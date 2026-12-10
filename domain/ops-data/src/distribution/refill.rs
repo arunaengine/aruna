@@ -53,51 +53,139 @@ pub struct RefillConfig {
     pub max_pages: usize,
 }
 
-fn cursor_key(config: &RefillConfig) -> Key {
-    refill_key(config.set_id, config.range_id).into()
+/// Walks the range's head rows page by page: each page is probed outside a transaction, then
+/// merged by its own [`RefillPageOperation`].
+#[derive(Debug, PartialEq)]
+pub struct RefillOperation {
+    config: RefillConfig,
+    state: State,
+    bounds: Option<(Vec<u8>, Vec<u8>)>,
+    cursor: Cursor,
+    start: Option<IterStart>,
+    pages: usize,
+    conflicts: usize,
 }
 
-fn read_cursor(config: &RefillConfig) -> IoCall {
-    read_row(KEY_SAMPLE_KEYSPACE, cursor_key(config))
+/// What the pending call of a refill run answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Account,
+    Cursor,
+    Probe,
+    Page,
 }
 
-fn decode_cursor(stored: Option<Value>) -> Result<Cursor, RefillError> {
-    match stored {
-        Some(stored) => Ok(postcard::from_bytes(&stored).map_err(ConversionError::from)?),
-        None => Ok(Cursor::Start),
+impl Operation for RefillOperation {
+    type Output = RefillOutcome;
+    type Error = RefillError;
+
+    fn first(&mut self) -> Result<Next<RefillOutcome>, RefillError> {
+        let key = account_key(self.config.set_id, self.config.range_id);
+        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RefillOutcome>, RefillError> {
+        let range_id = self.config.range_id;
+        match self.state {
+            State::Account => {
+                let stored = result.value()?.ok_or(RefillError::RangeMissing(range_id))?;
+                let account = RangeAccount::from_bytes(&stored)?;
+                if matches!(account.charge, Charge::Retired { .. }) {
+                    return Err(RefillError::RangeRetired(range_id));
+                }
+                let upper = account.upper.as_deref();
+                let bounds = range_interval(self.config.set_id, &account.lower, upper);
+                self.bounds = Some(bounds);
+                let read = read_cursor(&self.config);
+                self.call(State::Cursor, read)
+            }
+            State::Cursor => {
+                self.cursor = decode_cursor(result.value()?)?;
+                // A finished pass starts over: the sample is refilled because it ran low.
+                if self.cursor == Cursor::End {
+                    self.cursor = Cursor::Start;
+                }
+                self.probe()
+            }
+            State::Probe => {
+                let (rows, more) = result.page()?;
+                let probe_end = rows.last().map(|(key, _)| key.to_vec());
+                let Some(span) = self.span(probe_end, more.is_none()) else {
+                    return Ok(Next::Done(RefillOutcome::Done));
+                };
+                let (config, cursor) = (self.config.clone(), self.cursor.clone());
+                let page = RefillPageOperation::new(config, cursor, span);
+                self.call(State::Page, IoCall::child(page))
+            }
+            State::Page => match result.child::<PageEnd, RefillError>()? {
+                Ok(PageEnd::Committed(cursor)) => {
+                    self.pages += 1;
+                    self.cursor = cursor;
+                    match self.cursor {
+                        Cursor::End => Ok(Next::Done(RefillOutcome::Done)),
+                        _ => self.probe(),
+                    }
+                }
+                Ok(PageEnd::Stale) | Err(RefillError::Io(IoError::Conflict)) => self.restart(),
+                Err(error) => Err(error),
+            },
+        }
     }
 }
 
-/// The inventory rows one page walks.
-#[derive(Clone, Debug, PartialEq)]
-struct PageSpan {
-    start: IterStart,
-    upper: Vec<u8>,
-    /// The last row the probe saw, where the page ends unless the probe reached the range's end.
-    probe_end: Option<Vec<u8>>,
-    terminal: bool,
-}
-
-impl PageSpan {
-    fn read(&self, end: IterEnd, config: &RefillConfig) -> IoCall {
-        let range = StorageEffect::IterRange {
-            key_space: INVENTORY_KEYSPACE,
-            start: self.start.clone(),
-            end,
-            limit: config.page_rows,
-            max_bytes: config.page_bytes,
-            txn_id: None,
-        };
-        IoCall::Effect(Box::new(Effect::Storage(range)))
+impl RefillOperation {
+    pub fn new(config: RefillConfig) -> Self {
+        Self {
+            config,
+            state: State::Account,
+            bounds: None,
+            cursor: Cursor::Start,
+            start: None,
+            pages: 0,
+            conflicts: 0,
+        }
     }
 
-    /// The read of the page inside its transaction, bounded by what the probe saw.
-    fn page_read(&self, config: &RefillConfig) -> IoCall {
-        let end = match (&self.probe_end, self.terminal) {
-            (Some(probe_end), false) => IterEnd::Through(probe_end.clone().into()),
-            _ => IterEnd::Before(self.upper.clone().into()),
+    fn call(&mut self, state: State, call: IoCall) -> Result<Next<RefillOutcome>, RefillError> {
+        self.state = state;
+        Ok(Next::Call(call))
+    }
+
+    fn span(&self, probe_end: Option<Vec<u8>>, terminal: bool) -> Option<PageSpan> {
+        Some(PageSpan {
+            start: self.start.clone()?,
+            upper: self.bounds.as_ref()?.1.clone(),
+            probe_end,
+            terminal,
+        })
+    }
+
+    fn probe(&mut self) -> Result<Next<RefillOutcome>, RefillError> {
+        if self.pages >= self.config.max_pages {
+            return Ok(Next::Done(RefillOutcome::Paused));
+        }
+        let lower = self.bounds.as_ref().map(|(lower, _)| lower.clone());
+        self.start = match (&self.cursor, lower) {
+            (Cursor::Start, Some(lower)) => Some(IterStart::At(lower.into())),
+            (Cursor::At(position), Some(_)) => Some(IterStart::After(position.clone().into())),
+            (Cursor::End, _) | (_, None) => return Ok(Next::Done(RefillOutcome::Done)),
         };
-        self.read(end, config)
+        let Some(span) = self.span(None, true) else {
+            return Ok(Next::Done(RefillOutcome::Done));
+        };
+        let end = IterEnd::Before(span.upper.clone().into());
+        let read = span.read(end, &self.config);
+        self.call(State::Probe, read)
+    }
+
+    /// Starts over from the durable cursor, until the conflict budget runs out.
+    fn restart(&mut self) -> Result<Next<RefillOutcome>, RefillError> {
+        self.conflicts += 1;
+        if self.conflicts > MAX_CONFLICTS {
+            return Ok(Next::Done(RefillOutcome::Paused));
+        }
+        let read = read_cursor(&self.config);
+        self.call(State::Cursor, read)
     }
 }
 
@@ -108,18 +196,6 @@ enum PageEnd {
     Committed(Cursor),
     /// Another pass moved the durable cursor; nothing was changed.
     Stale,
-}
-
-/// What the pending call of a page reads or writes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PageStep {
-    Cursor,
-    Rows,
-    Sample,
-    Count,
-    Write,
-    Delete,
-    AddCount,
 }
 
 /// Merges one page of head keys into the sample and moves the cursor, in one transaction.
@@ -137,6 +213,77 @@ struct RefillPageOperation {
     /// The sample read stopped before its end, so the count is not corrected yet.
     truncated: bool,
     next_cursor: Cursor,
+}
+
+/// What the pending call of a page reads or writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PageStep {
+    Cursor,
+    Rows,
+    Sample,
+    Count,
+    Write,
+    Delete,
+    AddCount,
+}
+
+impl Operation for RefillPageOperation {
+    type Output = PageEnd;
+    type Error = RefillError;
+
+    fn first(&mut self) -> Result<Next<PageEnd>, RefillError> {
+        Ok(Next::Call(read_cursor(&self.config)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PageEnd>, RefillError> {
+        match self.step {
+            PageStep::Cursor => {
+                let stored = decode_cursor(result.value()?)?;
+                // A finished pass starts over, so its end marker still matches a fresh start.
+                let restarted = stored == Cursor::End && self.cursor == Cursor::Start;
+                if stored != self.cursor && !restarted {
+                    return Ok(Next::Done(PageEnd::Stale));
+                }
+                let read = self.span.page_read(&self.config);
+                self.call(PageStep::Rows, read)
+            }
+            PageStep::Rows => {
+                let (rows, truncated) = result.page()?;
+                self.collect(rows, truncated)
+            }
+            PageStep::Sample => {
+                let (rows, more) = result.page()?;
+                // A truncated read trims what it saw and repeats the page before it counts.
+                self.truncated = more.is_some();
+                if self.truncated {
+                    self.next_cursor = self.cursor.clone();
+                }
+                self.sample = (rows.iter())
+                    .filter_map(|(key, _)| SampleEntry::decode(key))
+                    .collect();
+                let key = sample_count_key(self.config.set_id, self.config.range_id);
+                self.call(PageStep::Count, read_row(RANGE_COUNTER_KEYSPACE, key))
+            }
+            PageStep::Count => self.write(result.value()?),
+            PageStep::Write => {
+                result.done()?;
+                let deletes = std::mem::take(&mut self.deletes);
+                self.call(PageStep::Delete, IoCall::Delete(deletes))
+            }
+            PageStep::Delete => {
+                result.done()?;
+                self.count()
+            }
+            PageStep::AddCount => {
+                result.done()?;
+                Ok(self.committed())
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl RefillPageOperation {
@@ -247,199 +394,52 @@ impl RefillPageOperation {
     }
 }
 
-impl Operation for RefillPageOperation {
-    type Output = PageEnd;
-    type Error = RefillError;
-
-    fn first(&mut self) -> Result<Next<PageEnd>, RefillError> {
-        Ok(Next::Call(read_cursor(&self.config)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PageEnd>, RefillError> {
-        match self.step {
-            PageStep::Cursor => {
-                let stored = decode_cursor(result.value()?)?;
-                // A finished pass starts over, so its end marker still matches a fresh start.
-                let restarted = stored == Cursor::End && self.cursor == Cursor::Start;
-                if stored != self.cursor && !restarted {
-                    return Ok(Next::Done(PageEnd::Stale));
-                }
-                let read = self.span.page_read(&self.config);
-                self.call(PageStep::Rows, read)
-            }
-            PageStep::Rows => {
-                let (rows, truncated) = result.page()?;
-                self.collect(rows, truncated)
-            }
-            PageStep::Sample => {
-                let (rows, more) = result.page()?;
-                // A truncated read trims what it saw and repeats the page before it counts.
-                self.truncated = more.is_some();
-                if self.truncated {
-                    self.next_cursor = self.cursor.clone();
-                }
-                self.sample = (rows.iter())
-                    .filter_map(|(key, _)| SampleEntry::decode(key))
-                    .collect();
-                let key = sample_count_key(self.config.set_id, self.config.range_id);
-                self.call(PageStep::Count, read_row(RANGE_COUNTER_KEYSPACE, key))
-            }
-            PageStep::Count => self.write(result.value()?),
-            PageStep::Write => {
-                result.done()?;
-                let deletes = std::mem::take(&mut self.deletes);
-                self.call(PageStep::Delete, IoCall::Delete(deletes))
-            }
-            PageStep::Delete => {
-                result.done()?;
-                self.count()
-            }
-            PageStep::AddCount => {
-                result.done()?;
-                Ok(self.committed())
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
+/// The inventory rows one page walks.
+#[derive(Clone, Debug, PartialEq)]
+struct PageSpan {
+    start: IterStart,
+    upper: Vec<u8>,
+    /// The last row the probe saw, where the page ends unless the probe reached the range's end.
+    probe_end: Option<Vec<u8>>,
+    terminal: bool,
 }
 
-/// What the pending call of a refill run answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum State {
-    Account,
-    Cursor,
-    Probe,
-    Page,
-}
-
-/// Walks the range's head rows page by page: each page is probed outside a transaction, then
-/// merged by its own [`RefillPageOperation`].
-#[derive(Debug, PartialEq)]
-pub struct RefillOperation {
-    config: RefillConfig,
-    state: State,
-    bounds: Option<(Vec<u8>, Vec<u8>)>,
-    cursor: Cursor,
-    start: Option<IterStart>,
-    pages: usize,
-    conflicts: usize,
-}
-
-impl RefillOperation {
-    pub fn new(config: RefillConfig) -> Self {
-        Self {
-            config,
-            state: State::Account,
-            bounds: None,
-            cursor: Cursor::Start,
-            start: None,
-            pages: 0,
-            conflicts: 0,
-        }
-    }
-
-    fn call(&mut self, state: State, call: IoCall) -> Result<Next<RefillOutcome>, RefillError> {
-        self.state = state;
-        Ok(Next::Call(call))
-    }
-
-    fn span(&self, probe_end: Option<Vec<u8>>, terminal: bool) -> Option<PageSpan> {
-        Some(PageSpan {
-            start: self.start.clone()?,
-            upper: self.bounds.as_ref()?.1.clone(),
-            probe_end,
-            terminal,
-        })
-    }
-
-    fn probe(&mut self) -> Result<Next<RefillOutcome>, RefillError> {
-        if self.pages >= self.config.max_pages {
-            return Ok(Next::Done(RefillOutcome::Paused));
-        }
-        let lower = self.bounds.as_ref().map(|(lower, _)| lower.clone());
-        self.start = match (&self.cursor, lower) {
-            (Cursor::Start, Some(lower)) => Some(IterStart::At(lower.into())),
-            (Cursor::At(position), Some(_)) => Some(IterStart::After(position.clone().into())),
-            (Cursor::End, _) | (_, None) => return Ok(Next::Done(RefillOutcome::Done)),
+impl PageSpan {
+    fn read(&self, end: IterEnd, config: &RefillConfig) -> IoCall {
+        let range = StorageEffect::IterRange {
+            key_space: INVENTORY_KEYSPACE,
+            start: self.start.clone(),
+            end,
+            limit: config.page_rows,
+            max_bytes: config.page_bytes,
+            txn_id: None,
         };
-        let Some(span) = self.span(None, true) else {
-            return Ok(Next::Done(RefillOutcome::Done));
-        };
-        let end = IterEnd::Before(span.upper.clone().into());
-        let read = span.read(end, &self.config);
-        self.call(State::Probe, read)
+        IoCall::Effect(Box::new(Effect::Storage(range)))
     }
 
-    /// Starts over from the durable cursor, until the conflict budget runs out.
-    fn restart(&mut self) -> Result<Next<RefillOutcome>, RefillError> {
-        self.conflicts += 1;
-        if self.conflicts > MAX_CONFLICTS {
-            return Ok(Next::Done(RefillOutcome::Paused));
-        }
-        let read = read_cursor(&self.config);
-        self.call(State::Cursor, read)
+    /// The read of the page inside its transaction, bounded by what the probe saw.
+    fn page_read(&self, config: &RefillConfig) -> IoCall {
+        let end = match (&self.probe_end, self.terminal) {
+            (Some(probe_end), false) => IterEnd::Through(probe_end.clone().into()),
+            _ => IterEnd::Before(self.upper.clone().into()),
+        };
+        self.read(end, config)
     }
 }
 
-impl Operation for RefillOperation {
-    type Output = RefillOutcome;
-    type Error = RefillError;
+fn read_cursor(config: &RefillConfig) -> IoCall {
+    read_row(KEY_SAMPLE_KEYSPACE, cursor_key(config))
+}
 
-    fn first(&mut self) -> Result<Next<RefillOutcome>, RefillError> {
-        let key = account_key(self.config.set_id, self.config.range_id);
-        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, key)))
+fn decode_cursor(stored: Option<Value>) -> Result<Cursor, RefillError> {
+    match stored {
+        Some(stored) => Ok(postcard::from_bytes(&stored).map_err(ConversionError::from)?),
+        None => Ok(Cursor::Start),
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<RefillOutcome>, RefillError> {
-        let range_id = self.config.range_id;
-        match self.state {
-            State::Account => {
-                let stored = result.value()?.ok_or(RefillError::RangeMissing(range_id))?;
-                let account = RangeAccount::from_bytes(&stored)?;
-                if matches!(account.charge, Charge::Retired { .. }) {
-                    return Err(RefillError::RangeRetired(range_id));
-                }
-                let upper = account.upper.as_deref();
-                let bounds = range_interval(self.config.set_id, &account.lower, upper);
-                self.bounds = Some(bounds);
-                let read = read_cursor(&self.config);
-                self.call(State::Cursor, read)
-            }
-            State::Cursor => {
-                self.cursor = decode_cursor(result.value()?)?;
-                // A finished pass starts over: the sample is refilled because it ran low.
-                if self.cursor == Cursor::End {
-                    self.cursor = Cursor::Start;
-                }
-                self.probe()
-            }
-            State::Probe => {
-                let (rows, more) = result.page()?;
-                let probe_end = rows.last().map(|(key, _)| key.to_vec());
-                let Some(span) = self.span(probe_end, more.is_none()) else {
-                    return Ok(Next::Done(RefillOutcome::Done));
-                };
-                let (config, cursor) = (self.config.clone(), self.cursor.clone());
-                let page = RefillPageOperation::new(config, cursor, span);
-                self.call(State::Page, IoCall::child(page))
-            }
-            State::Page => match result.child::<PageEnd, RefillError>()? {
-                Ok(PageEnd::Committed(cursor)) => {
-                    self.pages += 1;
-                    self.cursor = cursor;
-                    match self.cursor {
-                        Cursor::End => Ok(Next::Done(RefillOutcome::Done)),
-                        _ => self.probe(),
-                    }
-                }
-                Ok(PageEnd::Stale) | Err(RefillError::Io(IoError::Conflict)) => self.restart(),
-                Err(error) => Err(error),
-            },
-        }
-    }
+fn cursor_key(config: &RefillConfig) -> Key {
+    refill_key(config.set_id, config.range_id).into()
 }
 
 #[cfg(test)]
