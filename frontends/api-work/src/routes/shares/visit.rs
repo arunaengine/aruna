@@ -177,185 +177,6 @@ pub struct UploadResponse {
     pub size: u64,
 }
 
-/// The answer a visitor gets for an operation error.
-pub(crate) fn visit_error(error: ShareError) -> ServerError {
-    match error {
-        ShareError::Unavailable => unavailable(),
-        ShareError::PasswordRequired => ServerError::Refused(
-            StatusCode::UNAUTHORIZED,
-            "password_required",
-            "this link needs a password".to_string(),
-        ),
-        ShareError::WrongPassword => ServerError::Refused(
-            StatusCode::UNAUTHORIZED,
-            "wrong_password",
-            "the password is not correct".to_string(),
-        ),
-        ShareError::Denied => ServerError::Forbidden,
-        ShareError::Rule(error) => ServerError::BadRequestReason(error.to_string()),
-        error => ServerError::InternalError(error.into()),
-    }
-}
-
-/// The answer while the member holding part of a distributed bucket cannot be reached.
-pub(crate) fn range_unavailable(action: &str) -> ServerError {
-    ServerError::Refused(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "range_unavailable",
-        format!("part of this folder {action} right now; try again later"),
-    )
-}
-
-/// The one answer for unknown, expired, revoked and mistyped links.
-pub(crate) fn unavailable() -> ServerError {
-    ServerError::Refused(
-        StatusCode::NOT_FOUND,
-        "share_unavailable",
-        "this link does not work anymore".to_string(),
-    )
-}
-
-fn share_token(headers: &HeaderMap) -> Option<ShareToken> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    (scheme == SHARE_SCHEME)
-        .then(|| ShareToken::parse(token.trim()))
-        .flatten()
-}
-
-/// The visitor's address behind trusted proxies.
-pub(crate) fn visitor_ip(state: &ServerState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    client_ip(state.trusted_proxies(), peer.ip(), headers)
-}
-
-pub(crate) fn event(action: ShareAction, key: Option<String>, ip: IpAddr) -> ShareEvent {
-    ShareEvent {
-        at: unix_timestamp_millis(),
-        action,
-        key,
-        bytes: None,
-        client: Some(client_network(ip)),
-    }
-}
-
-async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<ShareLink> {
-    let link = drive(GetShareOperation::new(id), &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?
-        .filter(|link| link.active(now))
-        .ok_or_else(unavailable)?;
-    // Visitors get a plain explanation; the link itself stays stored for when sharing returns.
-    let sharing = crate::features::require(state, Feature::Shares, Some(link.group_id)).await;
-    if let Err(ServerError::FeatureOff(..)) = sharing {
-        return Err(ServerError::Refused(
-            StatusCode::FORBIDDEN,
-            "sharing_disabled",
-            "Sharing is turned off for this group. Ask the person who sent the link.".to_string(),
-        ));
-    }
-    sharing?;
-    // A deactivated creator ends every link at once.
-    crate::routes::access::users::ensure_active(state, link.created_by)
-        .await
-        .map_err(|_| unavailable())?;
-    Ok(link)
-}
-
-/// The link a visit token in `headers` opens and when the visit ends (Unix seconds); link
-/// tokens are only accepted by `open`.
-pub(crate) async fn visited_link(
-    state: &ServerState,
-    headers: &HeaderMap,
-) -> ServerResult<(ShareLink, u64)> {
-    let token = share_token(headers).ok_or_else(unavailable)?;
-    let ShareToken::Visit { expires_at, .. } = token else {
-        return Err(unavailable());
-    };
-    let now = unix_timestamp_secs();
-    let link = active_link(state, token.share_id(), now).await?;
-    match link.admits(&token, now) {
-        true => Ok((link, expires_at)),
-        false => Err(unavailable()),
-    }
-}
-
-/// The key prefix names below the link are relative to.
-fn root(target: &ShareTarget) -> &str {
-    match target {
-        ShareTarget::Object { key, .. } => key
-            .rsplit_once('/')
-            .map_or("", |(folder, _)| &key[..folder.len() + 1]),
-        target => target.prefix().unwrap_or(""),
-    }
-}
-
-/// The bucket of a bucket, folder or object link, and the narrowed creator acting on it.
-pub(crate) async fn visit_scope(
-    state: &ServerState,
-    link: &ShareLink,
-) -> ServerResult<(String, BucketInfo, AuthContext)> {
-    let bucket = link.target.bucket().ok_or(ServerError::Refused(
-        StatusCode::BAD_REQUEST,
-        "dataset_link",
-        "this link shares a dataset; use the dataset route".to_string(),
-    ))?;
-    let info = bucket_info(state, bucket)
-        .await
-        .map_err(|_| unavailable())?;
-    let nodes = NodeScope::of(&info, state.get_node_id());
-    let pattern = scope_pattern(link, state.get_realm_id(), nodes).ok_or_else(unavailable)?;
-    if info.group_id != link.group_id {
-        return Err(unavailable());
-    }
-    let auth = visit_context(link, state.get_realm_id(), pattern);
-    Ok((bucket.to_string(), info, auth))
-}
-
-/// Checks the creator's current permission on one object for this visit.
-pub(crate) async fn authorize_object(
-    state: &ServerState,
-    auth: &AuthContext,
-    (bucket, info): (&str, &BucketInfo),
-    key: &str,
-    (permission, operation): (Permission, &str),
-) -> ServerResult<()> {
-    let path = object_permission_path(
-        state.get_realm_id(),
-        info.group_id,
-        state.get_node_id(),
-        bucket,
-        key,
-    );
-    ensure_permission_with(
-        state,
-        auth,
-        path,
-        permission,
-        PolicyRequestExtras::operation(operation),
-    )
-    .await
-    .map_err(|error| match error {
-        ServerError::Forbidden => unavailable(),
-        error => error,
-    })
-}
-
-fn relative_folder(prefix: Option<&str>) -> ServerResult<String> {
-    let prefix = prefix.unwrap_or("");
-    let valid = prefix.is_empty()
-        || (prefix.ends_with('/')
-            && prefix
-                .trim_end_matches('/')
-                .split('/')
-                .all(|segment| !segment.is_empty() && segment != "." && segment != ".."));
-    match valid {
-        true => Ok(prefix.to_string()),
-        false => Err(ServerError::BadRequestReason(
-            "prefix must be a relative folder ending with `/`".into(),
-        )),
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/shares/open",
@@ -486,163 +307,6 @@ pub async fn list_files(
     Ok(Json(listing))
 }
 
-/// One folder level below `root` of a bucket as the narrowed creator sees it, names relative
-/// to `root`; only keys `covers` admits show. Other members list their ranges of a
-/// distributed bucket for the visit, which ends at `visit_end`.
-pub(crate) async fn list_below(
-    state: &ServerState,
-    (bucket, info, auth): (&str, &BucketInfo, &AuthContext),
-    root: &str,
-    query: VisitListQuery,
-    (link, visit_end): (&ShareLink, u64),
-    covers: impl Fn(&str) -> bool,
-) -> ServerResult<VisitListing> {
-    let limit = query.limit.unwrap_or(PAGE);
-    if !(1..=1000).contains(&limit) {
-        return Err(ServerError::BadRequestReason(
-            "limit must be 1 to 1000".into(),
-        ));
-    }
-    let folder = relative_folder(query.prefix.as_deref())?;
-    let request = ListRequest {
-        bucket: bucket.to_string(),
-        prefix: Some(format!("{root}{folder}")),
-        delimiter: Some("/".to_string()),
-        cursor: query.cursor,
-        limit,
-        partial: false,
-    };
-    let list = ObjectPageOperation::<ObjectOutput>::new(
-        page_node(state),
-        share_listing(state, link, (auth, info), visit_end),
-        info,
-        Some((auth, visit_end)),
-        request,
-    );
-    let page = drive(list, &state.get_ctx()).await;
-    let page = page.map_err(|error| match error {
-        PageError::Unanswered { .. } => range_unavailable("cannot be listed"),
-        PageError::Relay(refusal) => listing_refusal(refusal),
-        error => page_error(error),
-    })?;
-    let relative = |key: &str| key.strip_prefix(root).map(str::to_string);
-    Ok(VisitListing {
-        files: page
-            .objects
-            .iter()
-            .filter(|object| covers(&object.key))
-            .filter_map(|object| {
-                Some(VisitFile {
-                    name: relative(&object.key)?,
-                    size: object.size,
-                    last_modified: object.last_modified.clone(),
-                })
-            })
-            .collect(),
-        folders: page
-            .prefixes
-            .iter()
-            .filter_map(|prefix| relative(prefix))
-            .collect(),
-        next_cursor: page.next_cursor,
-    })
-}
-
-fn require_reads(link: &ShareLink) -> ServerResult<()> {
-    match link.mode.reads() {
-        true => Ok(()),
-        false => Err(ServerError::Refused(
-            StatusCode::FORBIDDEN,
-            "upload_only",
-            "this link only accepts uploads".to_string(),
-        )),
-    }
-}
-
-/// Signs a one-minute single-use ticket for `bucket`/`key` of `link`.
-/// A ticket never outlives the visit that asked for it.
-pub(crate) fn sign_ticket(
-    (link, visit_end): (&ShareLink, u64),
-    (bucket, key): (&str, &str),
-    version_id: Option<Ulid>,
-) -> ServerResult<TicketResponse> {
-    let expires_at = (unix_timestamp_secs() + TICKET_SECS).min(visit_end);
-    let body = TicketBody {
-        share_id: link.id,
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        version_id,
-        expires_at,
-        nonce: rand::random(),
-    };
-    let ticket = link
-        .ticket(&body)
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    Ok(TicketResponse {
-        path: format!("/api/v1/shares/download?ticket={ticket}"),
-        expires_at: rfc3339(expires_at),
-    })
-}
-
-/// The current version of `key`, or 404 when there is none.
-pub(crate) async fn current_version(
-    state: &ServerState,
-    bucket: &str,
-    key: &str,
-) -> ServerResult<Option<Ulid>> {
-    let head = HeadObjectOperation::new(HeadObjectInput {
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        version_id: None,
-    });
-    match drive(head, &state.get_ctx()).await {
-        Ok(head) => Ok(head.resolved_version_id.or(head.version_id)),
-        Err(
-            HeadObjectError::NoSuchKey
-            | HeadObjectError::NoSuchVersion
-            | HeadObjectError::DeleteMarker,
-        ) => Err(ServerError::NotFound),
-        Err(error) => Err(ServerError::InternalError(error.into())),
-    }
-}
-
-/// The current version of `key` as the range's coordinator of a distributed bucket names it,
-/// asked as `user`; an ordinary bucket answers here. 404 when there is none.
-pub(crate) async fn head_version(
-    state: &ServerState,
-    (bucket, info): (&str, &BucketInfo),
-    key: &str,
-    user: &UserAccess,
-) -> ServerResult<Option<Ulid>> {
-    if info.distribution.is_none() {
-        return current_version(state, bucket, key).await;
-    }
-    match read_member(state, user, info, MemberKey::head(bucket, key)).await? {
-        MemberRead::Local(_) => current_version(state, bucket, key).await,
-        MemberRead::Remote { body, .. } => Ok(body.version()),
-    }
-}
-
-/// Reads `key` where an S3 request of `user` would be answered.
-async fn read_member(
-    state: &ServerState,
-    user: &UserAccess,
-    info: &BucketInfo,
-    key: MemberKey,
-) -> ServerResult<MemberRead> {
-    let Some(binding) = info.distribution.clone() else {
-        return Ok(MemberRead::Local(None));
-    };
-    let context = state.get_ctx();
-    let ids = context.node_and_realm();
-    let read = MemberReadOperation::new(ids, delegated_caller(user), binding, key);
-    drive(read, &context).await.map_err(read_refusal)
-}
-
-async fn member_service(state: &ServerState) -> ArunaS3Service {
-    ArunaS3Service::new(state.get_ctx(), state.get_realm_id(), state.get_node_id()).await
-}
-
 #[utoipa::path(
     post,
     path = "/shares/visit/tickets",
@@ -692,18 +356,6 @@ pub async fn create_ticket(
         (&bucket, &key),
         version,
     )?))
-}
-
-/// Reads the share id out of a ticket before its signature can be checked.
-fn ticket_share(ticket: &str) -> Option<Ulid> {
-    use base64::Engine;
-    let (body, _) = ticket.split_once('.')?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(body)
-        .ok()?;
-    postcard::from_bytes::<TicketBody>(&bytes)
-        .ok()
-        .map(|body| body.share_id)
 }
 
 #[utoipa::path(
@@ -828,39 +480,6 @@ pub async fn download_file(
     Ok(response.into_response())
 }
 
-/// Claims the first free key of `wanted`, `wanted (1)` and so on that the visit may write.
-/// The claim keeps concurrent share uploads apart; the create-only write keeps every file.
-async fn claim_key(
-    state: &ServerState,
-    auth: &AuthContext,
-    (bucket, info): (&str, &BucketInfo),
-    wanted: &str,
-    user: &UserAccess,
-) -> ServerResult<String> {
-    let now = unix_timestamp_secs();
-    let until = now + UPLOAD_SECS.as_secs();
-    let mut number = 0;
-    loop {
-        let candidate = match number {
-            0 => wanted.to_string(),
-            number => numbered_key(wanted, number),
-        };
-        number += 1;
-        match head_version(state, (bucket, info), &candidate, user).await {
-            Err(ServerError::NotFound) => {}
-            Err(error) => return Err(error),
-            Ok(_) => continue,
-        }
-        let permission = (Permission::WRITE, "share.upload");
-        authorize_object(state, auth, (bucket, info), &candidate, permission).await?;
-        let claim = || ClaimNameOperation::new(bucket, &candidate, now, until);
-        let claimed = drive_retry(claim, &state.get_ctx(), candidate.as_bytes()).await;
-        if claimed.map_err(visit_error)? {
-            return Ok(candidate);
-        }
-    }
-}
-
 #[utoipa::path(
     put,
     path = "/shares/visit/uploads",
@@ -949,6 +568,367 @@ pub async fn upload_file(
     Ok((StatusCode::CREATED, Json(UploadResponse { name, size })))
 }
 
+/// The visitor's address behind trusted proxies.
+pub(crate) fn visitor_ip(state: &ServerState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    client_ip(state.trusted_proxies(), peer.ip(), headers)
+}
+
+/// The answer a visitor gets for an operation error.
+pub(crate) fn visit_error(error: ShareError) -> ServerError {
+    match error {
+        ShareError::Unavailable => unavailable(),
+        ShareError::PasswordRequired => ServerError::Refused(
+            StatusCode::UNAUTHORIZED,
+            "password_required",
+            "this link needs a password".to_string(),
+        ),
+        ShareError::WrongPassword => ServerError::Refused(
+            StatusCode::UNAUTHORIZED,
+            "wrong_password",
+            "the password is not correct".to_string(),
+        ),
+        ShareError::Denied => ServerError::Forbidden,
+        ShareError::Rule(error) => ServerError::BadRequestReason(error.to_string()),
+        error => ServerError::InternalError(error.into()),
+    }
+}
+
+/// The one answer for unknown, expired, revoked and mistyped links.
+pub(crate) fn unavailable() -> ServerError {
+    ServerError::Refused(
+        StatusCode::NOT_FOUND,
+        "share_unavailable",
+        "this link does not work anymore".to_string(),
+    )
+}
+
+/// The link a visit token in `headers` opens and when the visit ends (Unix seconds); link
+/// tokens are only accepted by `open`.
+pub(crate) async fn visited_link(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> ServerResult<(ShareLink, u64)> {
+    let token = share_token(headers).ok_or_else(unavailable)?;
+    let ShareToken::Visit { expires_at, .. } = token else {
+        return Err(unavailable());
+    };
+    let now = unix_timestamp_secs();
+    let link = active_link(state, token.share_id(), now).await?;
+    match link.admits(&token, now) {
+        true => Ok((link, expires_at)),
+        false => Err(unavailable()),
+    }
+}
+
+/// The bucket of a bucket, folder or object link, and the narrowed creator acting on it.
+pub(crate) async fn visit_scope(
+    state: &ServerState,
+    link: &ShareLink,
+) -> ServerResult<(String, BucketInfo, AuthContext)> {
+    let bucket = link.target.bucket().ok_or(ServerError::Refused(
+        StatusCode::BAD_REQUEST,
+        "dataset_link",
+        "this link shares a dataset; use the dataset route".to_string(),
+    ))?;
+    let info = bucket_info(state, bucket)
+        .await
+        .map_err(|_| unavailable())?;
+    let nodes = NodeScope::of(&info, state.get_node_id());
+    let pattern = scope_pattern(link, state.get_realm_id(), nodes).ok_or_else(unavailable)?;
+    if info.group_id != link.group_id {
+        return Err(unavailable());
+    }
+    let auth = visit_context(link, state.get_realm_id(), pattern);
+    Ok((bucket.to_string(), info, auth))
+}
+
+/// One folder level below `root` of a bucket as the narrowed creator sees it, names relative
+/// to `root`; only keys `covers` admits show. Other members list their ranges of a
+/// distributed bucket for the visit, which ends at `visit_end`.
+pub(crate) async fn list_below(
+    state: &ServerState,
+    (bucket, info, auth): (&str, &BucketInfo, &AuthContext),
+    root: &str,
+    query: VisitListQuery,
+    (link, visit_end): (&ShareLink, u64),
+    covers: impl Fn(&str) -> bool,
+) -> ServerResult<VisitListing> {
+    let limit = query.limit.unwrap_or(PAGE);
+    if !(1..=1000).contains(&limit) {
+        return Err(ServerError::BadRequestReason(
+            "limit must be 1 to 1000".into(),
+        ));
+    }
+    let folder = relative_folder(query.prefix.as_deref())?;
+    let request = ListRequest {
+        bucket: bucket.to_string(),
+        prefix: Some(format!("{root}{folder}")),
+        delimiter: Some("/".to_string()),
+        cursor: query.cursor,
+        limit,
+        partial: false,
+    };
+    let list = ObjectPageOperation::<ObjectOutput>::new(
+        page_node(state),
+        share_listing(state, link, (auth, info), visit_end),
+        info,
+        Some((auth, visit_end)),
+        request,
+    );
+    let page = drive(list, &state.get_ctx()).await;
+    let page = page.map_err(|error| match error {
+        PageError::Unanswered { .. } => range_unavailable("cannot be listed"),
+        PageError::Relay(refusal) => listing_refusal(refusal),
+        error => page_error(error),
+    })?;
+    let relative = |key: &str| key.strip_prefix(root).map(str::to_string);
+    Ok(VisitListing {
+        files: page
+            .objects
+            .iter()
+            .filter(|object| covers(&object.key))
+            .filter_map(|object| {
+                Some(VisitFile {
+                    name: relative(&object.key)?,
+                    size: object.size,
+                    last_modified: object.last_modified.clone(),
+                })
+            })
+            .collect(),
+        folders: page
+            .prefixes
+            .iter()
+            .filter_map(|prefix| relative(prefix))
+            .collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+/// The answer while the member holding part of a distributed bucket cannot be reached.
+pub(crate) fn range_unavailable(action: &str) -> ServerError {
+    ServerError::Refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "range_unavailable",
+        format!("part of this folder {action} right now; try again later"),
+    )
+}
+
+/// Checks the creator's current permission on one object for this visit.
+pub(crate) async fn authorize_object(
+    state: &ServerState,
+    auth: &AuthContext,
+    (bucket, info): (&str, &BucketInfo),
+    key: &str,
+    (permission, operation): (Permission, &str),
+) -> ServerResult<()> {
+    let path = object_permission_path(
+        state.get_realm_id(),
+        info.group_id,
+        state.get_node_id(),
+        bucket,
+        key,
+    );
+    ensure_permission_with(
+        state,
+        auth,
+        path,
+        permission,
+        PolicyRequestExtras::operation(operation),
+    )
+    .await
+    .map_err(|error| match error {
+        ServerError::Forbidden => unavailable(),
+        error => error,
+    })
+}
+
+/// The current version of `key` as the range's coordinator of a distributed bucket names it,
+/// asked as `user`; an ordinary bucket answers here. 404 when there is none.
+pub(crate) async fn head_version(
+    state: &ServerState,
+    (bucket, info): (&str, &BucketInfo),
+    key: &str,
+    user: &UserAccess,
+) -> ServerResult<Option<Ulid>> {
+    if info.distribution.is_none() {
+        return current_version(state, bucket, key).await;
+    }
+    match read_member(state, user, info, MemberKey::head(bucket, key)).await? {
+        MemberRead::Local(_) => current_version(state, bucket, key).await,
+        MemberRead::Remote { body, .. } => Ok(body.version()),
+    }
+}
+
+/// The current version of `key`, or 404 when there is none.
+pub(crate) async fn current_version(
+    state: &ServerState,
+    bucket: &str,
+    key: &str,
+) -> ServerResult<Option<Ulid>> {
+    let head = HeadObjectOperation::new(HeadObjectInput {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        version_id: None,
+    });
+    match drive(head, &state.get_ctx()).await {
+        Ok(head) => Ok(head.resolved_version_id.or(head.version_id)),
+        Err(
+            HeadObjectError::NoSuchKey
+            | HeadObjectError::NoSuchVersion
+            | HeadObjectError::DeleteMarker,
+        ) => Err(ServerError::NotFound),
+        Err(error) => Err(ServerError::InternalError(error.into())),
+    }
+}
+
+/// Signs a one-minute single-use ticket for `bucket`/`key` of `link`.
+/// A ticket never outlives the visit that asked for it.
+pub(crate) fn sign_ticket(
+    (link, visit_end): (&ShareLink, u64),
+    (bucket, key): (&str, &str),
+    version_id: Option<Ulid>,
+) -> ServerResult<TicketResponse> {
+    let expires_at = (unix_timestamp_secs() + TICKET_SECS).min(visit_end);
+    let body = TicketBody {
+        share_id: link.id,
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        version_id,
+        expires_at,
+        nonce: rand::random(),
+    };
+    let ticket = link
+        .ticket(&body)
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    Ok(TicketResponse {
+        path: format!("/api/v1/shares/download?ticket={ticket}"),
+        expires_at: rfc3339(expires_at),
+    })
+}
+
+pub(crate) fn event(action: ShareAction, key: Option<String>, ip: IpAddr) -> ShareEvent {
+    ShareEvent {
+        at: unix_timestamp_millis(),
+        action,
+        key,
+        bytes: None,
+        client: Some(client_network(ip)),
+    }
+}
+
+fn share_token(headers: &HeaderMap) -> Option<ShareToken> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme == SHARE_SCHEME)
+        .then(|| ShareToken::parse(token.trim()))
+        .flatten()
+}
+
+fn require_reads(link: &ShareLink) -> ServerResult<()> {
+    match link.mode.reads() {
+        true => Ok(()),
+        false => Err(ServerError::Refused(
+            StatusCode::FORBIDDEN,
+            "upload_only",
+            "this link only accepts uploads".to_string(),
+        )),
+    }
+}
+
+/// The key prefix names below the link are relative to.
+fn root(target: &ShareTarget) -> &str {
+    match target {
+        ShareTarget::Object { key, .. } => key
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| &key[..folder.len() + 1]),
+        target => target.prefix().unwrap_or(""),
+    }
+}
+
+/// Reads the share id out of a ticket before its signature can be checked.
+fn ticket_share(ticket: &str) -> Option<Ulid> {
+    use base64::Engine;
+    let (body, _) = ticket.split_once('.')?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .ok()?;
+    postcard::from_bytes::<TicketBody>(&bytes)
+        .ok()
+        .map(|body| body.share_id)
+}
+
+async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<ShareLink> {
+    let link = drive(GetShareOperation::new(id), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?
+        .filter(|link| link.active(now))
+        .ok_or_else(unavailable)?;
+    // Visitors get a plain explanation; the link itself stays stored for when sharing returns.
+    let sharing = crate::features::require(state, Feature::Shares, Some(link.group_id)).await;
+    if let Err(ServerError::FeatureOff(..)) = sharing {
+        return Err(ServerError::Refused(
+            StatusCode::FORBIDDEN,
+            "sharing_disabled",
+            "Sharing is turned off for this group. Ask the person who sent the link.".to_string(),
+        ));
+    }
+    sharing?;
+    // A deactivated creator ends every link at once.
+    crate::routes::access::users::ensure_active(state, link.created_by)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(link)
+}
+
+/// Reads `key` where an S3 request of `user` would be answered.
+async fn read_member(
+    state: &ServerState,
+    user: &UserAccess,
+    info: &BucketInfo,
+    key: MemberKey,
+) -> ServerResult<MemberRead> {
+    let Some(binding) = info.distribution.clone() else {
+        return Ok(MemberRead::Local(None));
+    };
+    let context = state.get_ctx();
+    let ids = context.node_and_realm();
+    let read = MemberReadOperation::new(ids, delegated_caller(user), binding, key);
+    drive(read, &context).await.map_err(read_refusal)
+}
+
+/// Claims the first free key of `wanted`, `wanted (1)` and so on that the visit may write.
+/// The claim keeps concurrent share uploads apart; the create-only write keeps every file.
+async fn claim_key(
+    state: &ServerState,
+    auth: &AuthContext,
+    (bucket, info): (&str, &BucketInfo),
+    wanted: &str,
+    user: &UserAccess,
+) -> ServerResult<String> {
+    let now = unix_timestamp_secs();
+    let until = now + UPLOAD_SECS.as_secs();
+    let mut number = 0;
+    loop {
+        let candidate = match number {
+            0 => wanted.to_string(),
+            number => numbered_key(wanted, number),
+        };
+        number += 1;
+        match head_version(state, (bucket, info), &candidate, user).await {
+            Err(ServerError::NotFound) => {}
+            Err(error) => return Err(error),
+            Ok(_) => continue,
+        }
+        let permission = (Permission::WRITE, "share.upload");
+        authorize_object(state, auth, (bucket, info), &candidate, permission).await?;
+        let claim = || ClaimNameOperation::new(bucket, &candidate, now, until);
+        let claimed = drive_retry(claim, &state.get_ctx(), candidate.as_bytes()).await;
+        if claimed.map_err(visit_error)? {
+            return Ok(candidate);
+        }
+    }
+}
+
 /// Stores an upload create-only at the coordinator of its key and returns its size. Another
 /// member's range takes it as `user`, and its quota is charged there.
 async fn store_upload(
@@ -985,6 +965,10 @@ async fn store_upload(
     Ok(counted.load(Ordering::Relaxed))
 }
 
+async fn member_service(state: &ServerState) -> ArunaS3Service {
+    ArunaS3Service::new(state.get_ctx(), state.get_realm_id(), state.get_node_id()).await
+}
+
 /// Tells the link's creator about an upload; a failed notice never fails the upload.
 async fn notify_owner(
     state: &ServerState,
@@ -1013,5 +997,21 @@ async fn notify_owner(
     });
     if let Err(error) = drive(operation, &state.get_ctx()).await {
         tracing::warn!(share_id = %link.id, error = %error, "Share upload notice not sent");
+    }
+}
+
+fn relative_folder(prefix: Option<&str>) -> ServerResult<String> {
+    let prefix = prefix.unwrap_or("");
+    let valid = prefix.is_empty()
+        || (prefix.ends_with('/')
+            && prefix
+                .trim_end_matches('/')
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != ".."));
+    match valid {
+        true => Ok(prefix.to_string()),
+        false => Err(ServerError::BadRequestReason(
+            "prefix must be a relative folder ending with `/`".into(),
+        )),
     }
 }
