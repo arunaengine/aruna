@@ -35,9 +35,6 @@ const TABLE_PART: u16 = 10_000;
 /// Largest provider part. Tests use a small one, so a plan that does not fit stays cheap.
 #[cfg(not(test))]
 const PART_MAX: u64 = aruna_core::structs::storage::multipart::MAX_PART_SIZE;
-#[cfg(test)]
-const PART_MAX: u64 = 10 << 20;
-
 /// How a compressed completion ended: the provider object with the reservation that must
 /// cover its final hash read, or a copy composed instead.
 pub(super) enum Finished {
@@ -621,6 +618,9 @@ impl BlobHandler {
             .is_ok_and(|tail| tail == *table)
     }
 }
+
+#[cfg(test)]
+const PART_MAX: u64 = 10 << 20;
 
 #[cfg(test)]
 mod tests {
