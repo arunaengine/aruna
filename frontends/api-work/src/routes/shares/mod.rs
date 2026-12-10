@@ -212,141 +212,6 @@ pub struct ShareLogQuery {
     pub limit: Option<usize>,
 }
 
-pub(crate) fn share_info(link: &ShareLink, uses: ShareUses, now: u64) -> ShareInfo {
-    let status = match (link.revoked_at, link.active(now)) {
-        (Some(_), _) => ShareStatus::Revoked,
-        (None, true) => ShareStatus::Active,
-        (None, false) => ShareStatus::Expired,
-    };
-    ShareInfo {
-        id: link.id.to_string(),
-        target: ShareTargetBody::from(&link.target),
-        mode: link.mode.into(),
-        label: link.label.clone(),
-        created_at: rfc3339(link.created_at),
-        expires_at: link.expires_at.map(rfc3339),
-        password: link.password.is_some(),
-        revoked_at: link.revoked_at.map(rfc3339),
-        status,
-        downloads: uses.downloads,
-        uploads: uses.uploads,
-        last_access_at: uses.last_access_at.map(|at| {
-            DateTime::<Utc>::from_timestamp_millis(at as i64)
-                .unwrap_or_default()
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-        }),
-    }
-}
-
-/// The use counters of `links`, in order.
-async fn link_uses(state: &ServerState, links: &[ShareLink]) -> ServerResult<Vec<ShareUses>> {
-    let ids = links.iter().map(|link| link.id).collect();
-    drive(ReadUsesOperation::new(ids), &state.get_ctx())
-        .await
-        .map_err(store_error)
-}
-
-fn store_error(error: impl std::fmt::Display) -> ServerError {
-    ServerError::InternalError(error.to_string().into())
-}
-
-/// Only a full portal or API session may act for its user beyond its own lifetime.
-fn require_creator(auth: AuthContext) -> ServerResult<AuthContext> {
-    let kind = auth.session.as_ref().map(|session| session.kind);
-    match kind {
-        None | Some(SessionKind::Portal | SessionKind::Api) => Ok(auth),
-        Some(SessionKind::Assistant | SessionKind::Federated | SessionKind::Share) => {
-            Err(ServerError::Forbidden)
-        }
-    }
-}
-
-/// Loads one of the caller's links; another user's link answers 404 like an unknown one.
-async fn own_share(state: &ServerState, auth: &AuthContext, id: &str) -> ServerResult<ShareLink> {
-    let id = Ulid::from_string(id).map_err(|_| ServerError::NotFound)?;
-    let read = GetShareOperation::for_owner(id, auth.user_id);
-    match drive(read, &state.get_ctx()).await {
-        Ok(Some(link)) => Ok(link),
-        Ok(None) => Err(ServerError::NotFound),
-        Err(error) => Err(store_error(error)),
-    }
-}
-
-/// The group, target and permission path of a requested link on this node.
-async fn resolve_target(
-    state: &ServerState,
-    auth: &AuthContext,
-    target: &ShareTargetBody,
-) -> ServerResult<(Ulid, ShareTarget, String)> {
-    let (bucket, target) = match target {
-        ShareTargetBody::Dataset { dataset_id } => {
-            return dataset::resolve_dataset(state, auth, dataset_id).await;
-        }
-        ShareTargetBody::Bucket { bucket } => (
-            bucket,
-            ShareTarget::Bucket {
-                bucket: bucket.clone(),
-            },
-        ),
-        ShareTargetBody::Folder { bucket, prefix } => (
-            bucket,
-            ShareTarget::Folder {
-                bucket: bucket.clone(),
-                prefix: prefix.clone(),
-            },
-        ),
-        ShareTargetBody::Object { bucket, key } => (
-            bucket,
-            ShareTarget::Object {
-                bucket: bucket.clone(),
-                key: key.clone(),
-            },
-        ),
-    };
-    let info = bucket_info(state, bucket).await?;
-    let (realm, node) = (state.get_realm_id(), state.get_node_id());
-    let path = match &target {
-        ShareTarget::Folder { prefix, .. } | ShareTarget::Object { key: prefix, .. } => {
-            object_permission_path(realm, info.group_id, node, bucket, prefix)
-        }
-        _ => bucket_permission_path(realm, info.group_id, node, bucket),
-    };
-    Ok((info.group_id, target, path))
-}
-
-/// Realm and group policies see the same `share.create` request for every kind of target.
-async fn share_policies(
-    state: &ServerState,
-    auth: &AuthContext,
-    path: &str,
-    request: &CreateShareRequest,
-) -> ServerResult<()> {
-    let mut extras = PolicyRequestExtras::operation("share.create");
-    extras.body = Some(serde_json::json!({
-        "target": request.target,
-        "mode": request.mode,
-        "expires": request.expires_at.is_some(),
-        "password": request.password.is_some(),
-    }));
-    let permission = required_permission(request.mode.into());
-    let policy = policy_request_with(path, &permission, Some(auth), extras);
-    drive(
-        EnforcePolicyOperation::new(state.get_realm_id(), policy.clone()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| ServerError::from(AuthorizeError::Policy(error)))
-}
-
-fn share_error(error: ShareError) -> ServerError {
-    match error {
-        ShareError::Rule(error) => ServerError::BadRequestReason(error.to_string()),
-        ShareError::Denied => ServerError::Forbidden,
-        ShareError::Unavailable => ServerError::NotFound,
-        error => ServerError::InternalError(error.into()),
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/shares",
@@ -630,12 +495,29 @@ pub async fn share_log(
     }))
 }
 
-fn action_name(action: ShareAction) -> &'static str {
-    match action {
-        ShareAction::Open => "open",
-        ShareAction::WrongPassword => "wrong_password",
-        ShareAction::Download => "download",
-        ShareAction::Upload => "upload",
+pub(crate) fn share_info(link: &ShareLink, uses: ShareUses, now: u64) -> ShareInfo {
+    let status = match (link.revoked_at, link.active(now)) {
+        (Some(_), _) => ShareStatus::Revoked,
+        (None, true) => ShareStatus::Active,
+        (None, false) => ShareStatus::Expired,
+    };
+    ShareInfo {
+        id: link.id.to_string(),
+        target: ShareTargetBody::from(&link.target),
+        mode: link.mode.into(),
+        label: link.label.clone(),
+        created_at: rfc3339(link.created_at),
+        expires_at: link.expires_at.map(rfc3339),
+        password: link.password.is_some(),
+        revoked_at: link.revoked_at.map(rfc3339),
+        status,
+        downloads: uses.downloads,
+        uploads: uses.uploads,
+        last_access_at: uses.last_access_at.map(|at| {
+            DateTime::<Utc>::from_timestamp_millis(at as i64)
+                .unwrap_or_default()
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        }),
     }
 }
 
@@ -646,6 +528,124 @@ pub(crate) async fn log_event(state: &ServerState, share_id: Ulid, event: ShareE
         || aruna_ops_data::shares::store::LogShareOperation::new(share_id, entry, event.clone());
     if let Err(error) = drive_retry(build, &state.get_ctx(), &entry.to_bytes()).await {
         tracing::warn!(share_id = %share_id, error = %error, "Share link log entry not written");
+    }
+}
+
+/// Only a full portal or API session may act for its user beyond its own lifetime.
+fn require_creator(auth: AuthContext) -> ServerResult<AuthContext> {
+    let kind = auth.session.as_ref().map(|session| session.kind);
+    match kind {
+        None | Some(SessionKind::Portal | SessionKind::Api) => Ok(auth),
+        Some(SessionKind::Assistant | SessionKind::Federated | SessionKind::Share) => {
+            Err(ServerError::Forbidden)
+        }
+    }
+}
+
+/// The group, target and permission path of a requested link on this node.
+async fn resolve_target(
+    state: &ServerState,
+    auth: &AuthContext,
+    target: &ShareTargetBody,
+) -> ServerResult<(Ulid, ShareTarget, String)> {
+    let (bucket, target) = match target {
+        ShareTargetBody::Dataset { dataset_id } => {
+            return dataset::resolve_dataset(state, auth, dataset_id).await;
+        }
+        ShareTargetBody::Bucket { bucket } => (
+            bucket,
+            ShareTarget::Bucket {
+                bucket: bucket.clone(),
+            },
+        ),
+        ShareTargetBody::Folder { bucket, prefix } => (
+            bucket,
+            ShareTarget::Folder {
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+            },
+        ),
+        ShareTargetBody::Object { bucket, key } => (
+            bucket,
+            ShareTarget::Object {
+                bucket: bucket.clone(),
+                key: key.clone(),
+            },
+        ),
+    };
+    let info = bucket_info(state, bucket).await?;
+    let (realm, node) = (state.get_realm_id(), state.get_node_id());
+    let path = match &target {
+        ShareTarget::Folder { prefix, .. } | ShareTarget::Object { key: prefix, .. } => {
+            object_permission_path(realm, info.group_id, node, bucket, prefix)
+        }
+        _ => bucket_permission_path(realm, info.group_id, node, bucket),
+    };
+    Ok((info.group_id, target, path))
+}
+
+/// Realm and group policies see the same `share.create` request for every kind of target.
+async fn share_policies(
+    state: &ServerState,
+    auth: &AuthContext,
+    path: &str,
+    request: &CreateShareRequest,
+) -> ServerResult<()> {
+    let mut extras = PolicyRequestExtras::operation("share.create");
+    extras.body = Some(serde_json::json!({
+        "target": request.target,
+        "mode": request.mode,
+        "expires": request.expires_at.is_some(),
+        "password": request.password.is_some(),
+    }));
+    let permission = required_permission(request.mode.into());
+    let policy = policy_request_with(path, &permission, Some(auth), extras);
+    drive(
+        EnforcePolicyOperation::new(state.get_realm_id(), policy.clone()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::from(AuthorizeError::Policy(error)))
+}
+
+fn share_error(error: ShareError) -> ServerError {
+    match error {
+        ShareError::Rule(error) => ServerError::BadRequestReason(error.to_string()),
+        ShareError::Denied => ServerError::Forbidden,
+        ShareError::Unavailable => ServerError::NotFound,
+        error => ServerError::InternalError(error.into()),
+    }
+}
+
+/// The use counters of `links`, in order.
+async fn link_uses(state: &ServerState, links: &[ShareLink]) -> ServerResult<Vec<ShareUses>> {
+    let ids = links.iter().map(|link| link.id).collect();
+    drive(ReadUsesOperation::new(ids), &state.get_ctx())
+        .await
+        .map_err(store_error)
+}
+
+fn store_error(error: impl std::fmt::Display) -> ServerError {
+    ServerError::InternalError(error.to_string().into())
+}
+
+/// Loads one of the caller's links; another user's link answers 404 like an unknown one.
+async fn own_share(state: &ServerState, auth: &AuthContext, id: &str) -> ServerResult<ShareLink> {
+    let id = Ulid::from_string(id).map_err(|_| ServerError::NotFound)?;
+    let read = GetShareOperation::for_owner(id, auth.user_id);
+    match drive(read, &state.get_ctx()).await {
+        Ok(Some(link)) => Ok(link),
+        Ok(None) => Err(ServerError::NotFound),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+fn action_name(action: ShareAction) -> &'static str {
+    match action {
+        ShareAction::Open => "open",
+        ShareAction::WrongPassword => "wrong_password",
+        ShareAction::Download => "download",
+        ShareAction::Upload => "upload",
     }
 }
 
