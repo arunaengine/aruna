@@ -525,10 +525,6 @@ pub fn roles_narrowed(
     })
 }
 
-#[cfg(test)]
-#[path = "document_event_tests.rs"]
-mod tests;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminDocumentEvent {
     pub event_id: Ulid,
@@ -562,3 +558,7 @@ impl AdminDocumentEvent {
             .is_ok_and(|bytes| self.origin_node_id.verify(&bytes, signature).is_ok())
     }
 }
+
+#[cfg(test)]
+#[path = "document_event_tests.rs"]
+mod tests;
