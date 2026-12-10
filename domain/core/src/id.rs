@@ -15,88 +15,11 @@ pub type Signature = iroh::Signature;
 pub const DISPLAY_ID_CHARS: usize = 8;
 pub const HEX_PREFIX_BYTES: usize = 8;
 
-pub fn short_display_id(id: impl fmt::Display) -> String {
-    id.to_string().chars().take(DISPLAY_ID_CHARS).collect()
-}
-
-pub fn hex_prefix(bytes: &[u8]) -> String {
-    hex_prefix_bytes(bytes, HEX_PREFIX_BYTES)
-}
-
-pub fn hex_prefix_bytes(bytes: &[u8], max_bytes: usize) -> String {
-    hex::encode(&bytes[..bytes.len().min(max_bytes)])
-}
-
-/// Compute XOR distance between two 32-byte values.
-#[inline]
-pub fn xor_distance_32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-    let mut result = [0u8; 32];
-    for (i, byte) in result.iter_mut().enumerate() {
-        *byte = a[i] ^ b[i];
-    }
-    result
-}
-
-pub trait NodeIdExt {
-    fn xor_distance(&self, other: &NodeId) -> [u8; 32];
-    fn bucket_index(&self, other: &NodeId) -> usize;
-}
-
-impl NodeIdExt for NodeId {
-    #[inline]
-    fn xor_distance(&self, other: &NodeId) -> [u8; 32] {
-        xor_distance_32(self.as_bytes(), other.as_bytes())
-    }
-
-    #[inline]
-    fn bucket_index(&self, other: &NodeId) -> usize {
-        let distance = self.xor_distance(other);
-        for (byte_idx, &byte) in distance.iter().enumerate() {
-            if byte != 0 {
-                return byte_idx * 8 + byte.leading_zeros() as usize;
-            }
-        }
-        256
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
-pub struct DhtKeyId([u8; 32]);
-
-impl DhtKeyId {
-    #[inline]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    #[inline]
-    pub fn from_data(data: &[u8]) -> Self {
-        Self(*blake3::hash(data).as_bytes())
-    }
-}
-
-impl fmt::Debug for DhtKeyId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DhtKeyId({})", hex_prefix(&self.0))
-    }
-}
-
-impl fmt::Display for DhtKeyId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", hex_prefix(&self.0))
-    }
-}
-
-impl From<[u8; 32]> for DhtKeyId {
-    fn from(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-}
+const PREFIX_REALM: u8 = b'r';
+const PREFIX_NODE: u8 = b'n';
+const PREFIX_GROUP: u8 = b'g';
+const PREFIX_METADATA: u8 = b'm';
+const PREFIX_USERS: u8 = b'u';
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum TopicId {
@@ -106,12 +29,6 @@ pub enum TopicId {
     Metadata(Ulid),
     Users(RealmId),
 }
-
-const PREFIX_REALM: u8 = b'r';
-const PREFIX_NODE: u8 = b'n';
-const PREFIX_GROUP: u8 = b'g';
-const PREFIX_METADATA: u8 = b'm';
-const PREFIX_USERS: u8 = b'u';
 
 impl TopicId {
     #[inline]
@@ -244,6 +161,89 @@ impl fmt::Display for TopicId {
             Self::Users(id) => write!(f, "u:{id}"),
         }
     }
+}
+
+pub trait NodeIdExt {
+    fn xor_distance(&self, other: &NodeId) -> [u8; 32];
+    fn bucket_index(&self, other: &NodeId) -> usize;
+}
+
+impl NodeIdExt for NodeId {
+    #[inline]
+    fn xor_distance(&self, other: &NodeId) -> [u8; 32] {
+        xor_distance_32(self.as_bytes(), other.as_bytes())
+    }
+
+    #[inline]
+    fn bucket_index(&self, other: &NodeId) -> usize {
+        let distance = self.xor_distance(other);
+        for (byte_idx, &byte) in distance.iter().enumerate() {
+            if byte != 0 {
+                return byte_idx * 8 + byte.leading_zeros() as usize;
+            }
+        }
+        256
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+pub struct DhtKeyId([u8; 32]);
+
+impl DhtKeyId {
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    #[inline]
+    pub fn from_data(data: &[u8]) -> Self {
+        Self(*blake3::hash(data).as_bytes())
+    }
+}
+
+impl fmt::Debug for DhtKeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DhtKeyId({})", hex_prefix(&self.0))
+    }
+}
+
+impl fmt::Display for DhtKeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", hex_prefix(&self.0))
+    }
+}
+
+impl From<[u8; 32]> for DhtKeyId {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+pub fn short_display_id(id: impl fmt::Display) -> String {
+    id.to_string().chars().take(DISPLAY_ID_CHARS).collect()
+}
+
+pub fn hex_prefix(bytes: &[u8]) -> String {
+    hex_prefix_bytes(bytes, HEX_PREFIX_BYTES)
+}
+
+pub fn hex_prefix_bytes(bytes: &[u8], max_bytes: usize) -> String {
+    hex::encode(&bytes[..bytes.len().min(max_bytes)])
+}
+
+/// Compute XOR distance between two 32-byte values.
+#[inline]
+pub fn xor_distance_32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut result = [0u8; 32];
+    for (i, byte) in result.iter_mut().enumerate() {
+        *byte = a[i] ^ b[i];
+    }
+    result
 }
 
 #[cfg(test)]
