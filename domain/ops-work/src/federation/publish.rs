@@ -26,14 +26,6 @@ use url::Url;
 const MAX_WITHDRAWALS: u8 = 3;
 const STATE_KEY: &[u8] = b"publication";
 
-/// Local withdrawal count of one disable cycle, named by the disabled descriptor's issue time
-/// and the registry URL, so each cycle gets its own budget.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct PublicationState {
-    pub cycle: Option<(u64, Url)>,
-    pub withdrawals: u8,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Publication {
     Nothing,
@@ -49,15 +41,196 @@ pub enum Publication {
     },
 }
 
-/// Whether `node_id` is the management node with the lowest id.
-pub fn is_reporting(config: &RealmConfigDocument, node_id: NodeId) -> bool {
-    config
-        .nodes
-        .iter()
-        .filter(|node| node.kind == RealmNodeKind::Management)
-        .filter_map(|node| NodeId::from_str(&node.node_id).ok())
-        .min_by_key(|node| *node.as_bytes())
-        == Some(node_id)
+#[derive(Debug, Error, PartialEq)]
+pub enum PublishError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    ConversionError(#[from] ConversionError),
+    #[error("the realm config is missing")]
+    ConfigMissing,
+    #[error("the publication timer was not armed: {0}")]
+    Timer(String),
+}
+
+/// Moves the registry publication up on the reporting node after replicated realm settings
+/// materialize here, also when another management node served the change. True when armed.
+#[derive(Debug, PartialEq)]
+pub struct PublishSoonOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    arming: bool,
+}
+
+impl Operation for PublishSoonOperation {
+    type Output = bool;
+    type Error = PublishError;
+
+    fn first(&mut self) -> Result<Next<bool>, PublishError> {
+        let (space, key) = config_read(self.realm_id);
+        Ok(Next::Call(read_row(space, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, PublishError> {
+        if !self.arming {
+            return self.arm(result);
+        }
+        let IoResult::Event(event) = result else {
+            let got = result.label();
+            return Err(IoError::Unexpected {
+                expected: "a task timer result",
+                got,
+            }
+            .into());
+        };
+        match *event {
+            Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(Next::Done(true)),
+            Event::Task(TaskEvent::Error { message, .. }) => Err(PublishError::Timer(message)),
+            event => Err(IoError::Unexpected {
+                expected: "a task timer result",
+                got: event.label(),
+            }
+            .into()),
+        }
+    }
+}
+
+impl PublishSoonOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            arming: false,
+        }
+    }
+
+    fn arm(&mut self, result: IoResult) -> Result<Next<bool>, PublishError> {
+        let [bytes] = values::<1>(result)?;
+        let config = RealmConfigDocument::from_bytes(&bytes.ok_or(PublishError::ConfigMissing)?)?;
+        if !publishes_soon(&config, self.node_id) {
+            return Ok(Next::Done(false));
+        }
+        self.arming = true;
+        let timer = Effect::Task(TaskEffect::ShortenTimer {
+            key: TaskKey::PublishRegistration,
+            after: PUBLISH_SOON,
+        });
+        Ok(Next::Call(IoCall::Effect(Box::new(timer))))
+    }
+}
+
+/// Decides the publication and records the attempt before any request is sent, so a crash
+/// cannot repeat withdrawals beyond the bound.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PublishOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    /// The decided publication while its state write runs.
+    decided: Option<Publication>,
+}
+
+type PublishTurn = Result<Next<Publication>, PublishError>;
+
+impl Operation for PublishOperation {
+    type Output = Publication;
+    type Error = PublishError;
+
+    fn first(&mut self) -> PublishTurn {
+        let state = (FEDERATION_KEYSPACE, STATE_KEY.into());
+        Ok(Next::Call(IoCall::Read(vec![
+            config_read(self.realm_id),
+            state,
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishTurn {
+        match self.decided.take() {
+            None => {
+                let [config, stored] = values::<2>(result)?;
+                self.on_read(config.as_deref(), stored.as_deref())
+            }
+            Some(publication) => {
+                result.done()?;
+                Ok(Next::Done(publication))
+            }
+        }
+    }
+}
+
+impl PublishOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            decided: None,
+        }
+    }
+
+    fn on_read(&mut self, config: Option<&[u8]>, stored: Option<&[u8]>) -> PublishTurn {
+        let Some(config) = config else {
+            return Ok(Next::Done(Publication::Nothing));
+        };
+        let config = RealmConfigDocument::from_bytes(config)?;
+        let previous: PublicationState = stored
+            .map(postcard::from_bytes)
+            .transpose()
+            .map_err(ConversionError::from)?
+            .unwrap_or_default();
+        let (publication, next) = decide(&config, self.node_id, previous.clone());
+        if next == previous {
+            return Ok(Next::Done(publication));
+        }
+        self.decided = Some(publication);
+        let row = encoded_row(FEDERATION_KEYSPACE, STATE_KEY, &next)?;
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+}
+
+/// Local withdrawal count of one disable cycle, named by the disabled descriptor's issue time
+/// and the registry URL, so each cycle gets its own budget.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PublicationState {
+    pub cycle: Option<(u64, Url)>,
+    pub withdrawals: u8,
+}
+
+/// Whether this node reports and the settings name a registry.
+fn publishes_soon(config: &RealmConfigDocument, node_id: NodeId) -> bool {
+    let registry = config.federation.as_ref();
+    registry.is_some_and(|settings| settings.registry_url.is_some())
+        && is_reporting(config, node_id)
+}
+
+/// Whether a captured publication still matches the current settings: this node still
+/// reports, and the mode, registry URL and descriptor issue time are unchanged.
+pub(crate) fn still_due(
+    config: &RealmConfigDocument,
+    node_id: NodeId,
+    publication: &Publication,
+) -> bool {
+    let Some(settings) = config.federation.as_ref() else {
+        return false;
+    };
+    let (registry_url, issued_at, mode) = match publication {
+        Publication::Nothing => return false,
+        Publication::Register {
+            registry_url,
+            descriptor,
+            ..
+        } => (
+            registry_url,
+            descriptor.payload.issued_at,
+            RegistrationMode::Enabled,
+        ),
+        Publication::Withdraw {
+            registry_url,
+            issued_at,
+        } => (registry_url, *issued_at, RegistrationMode::Disabled),
+    };
+    is_reporting(config, node_id)
+        && settings.registration == mode
+        && settings.registry_url.as_ref() == Some(registry_url)
+        && settings.descriptor.payload.issued_at == issued_at
 }
 
 /// The publication this node owes and the state to keep afterwards.
@@ -105,194 +278,21 @@ fn decide(
     }
 }
 
-/// Whether a captured publication still matches the current settings: this node still
-/// reports, and the mode, registry URL and descriptor issue time are unchanged.
-pub(crate) fn still_due(
-    config: &RealmConfigDocument,
-    node_id: NodeId,
-    publication: &Publication,
-) -> bool {
-    let Some(settings) = config.federation.as_ref() else {
-        return false;
-    };
-    let (registry_url, issued_at, mode) = match publication {
-        Publication::Nothing => return false,
-        Publication::Register {
-            registry_url,
-            descriptor,
-            ..
-        } => (
-            registry_url,
-            descriptor.payload.issued_at,
-            RegistrationMode::Enabled,
-        ),
-        Publication::Withdraw {
-            registry_url,
-            issued_at,
-        } => (registry_url, *issued_at, RegistrationMode::Disabled),
-    };
-    is_reporting(config, node_id)
-        && settings.registration == mode
-        && settings.registry_url.as_ref() == Some(registry_url)
-        && settings.descriptor.payload.issued_at == issued_at
-}
-
-#[derive(Debug, Error, PartialEq)]
-pub enum PublishError {
-    #[error(transparent)]
-    Io(#[from] IoError),
-    #[error(transparent)]
-    ConversionError(#[from] ConversionError),
-    #[error("the realm config is missing")]
-    ConfigMissing,
-    #[error("the publication timer was not armed: {0}")]
-    Timer(String),
+/// Whether `node_id` is the management node with the lowest id.
+pub fn is_reporting(config: &RealmConfigDocument, node_id: NodeId) -> bool {
+    config
+        .nodes
+        .iter()
+        .filter(|node| node.kind == RealmNodeKind::Management)
+        .filter_map(|node| NodeId::from_str(&node.node_id).ok())
+        .min_by_key(|node| *node.as_bytes())
+        == Some(node_id)
 }
 
 /// The realm config row of `realm_id`.
 fn config_read(realm_id: RealmId) -> (&'static str, Key) {
     let config = DocumentTarget::RealmConfig { realm_id };
     (config.storage_keyspace(), config.storage_key())
-}
-
-/// Decides the publication and records the attempt before any request is sent, so a crash
-/// cannot repeat withdrawals beyond the bound.
-#[derive(Debug, PartialEq)]
-pub(crate) struct PublishOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    /// The decided publication while its state write runs.
-    decided: Option<Publication>,
-}
-
-impl PublishOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            decided: None,
-        }
-    }
-
-    fn on_read(&mut self, config: Option<&[u8]>, stored: Option<&[u8]>) -> PublishTurn {
-        let Some(config) = config else {
-            return Ok(Next::Done(Publication::Nothing));
-        };
-        let config = RealmConfigDocument::from_bytes(config)?;
-        let previous: PublicationState = stored
-            .map(postcard::from_bytes)
-            .transpose()
-            .map_err(ConversionError::from)?
-            .unwrap_or_default();
-        let (publication, next) = decide(&config, self.node_id, previous.clone());
-        if next == previous {
-            return Ok(Next::Done(publication));
-        }
-        self.decided = Some(publication);
-        let row = encoded_row(FEDERATION_KEYSPACE, STATE_KEY, &next)?;
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-}
-
-type PublishTurn = Result<Next<Publication>, PublishError>;
-
-impl Operation for PublishOperation {
-    type Output = Publication;
-    type Error = PublishError;
-
-    fn first(&mut self) -> PublishTurn {
-        let state = (FEDERATION_KEYSPACE, STATE_KEY.into());
-        Ok(Next::Call(IoCall::Read(vec![
-            config_read(self.realm_id),
-            state,
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishTurn {
-        match self.decided.take() {
-            None => {
-                let [config, stored] = values::<2>(result)?;
-                self.on_read(config.as_deref(), stored.as_deref())
-            }
-            Some(publication) => {
-                result.done()?;
-                Ok(Next::Done(publication))
-            }
-        }
-    }
-}
-
-/// Whether this node reports and the settings name a registry.
-fn publishes_soon(config: &RealmConfigDocument, node_id: NodeId) -> bool {
-    let registry = config.federation.as_ref();
-    registry.is_some_and(|settings| settings.registry_url.is_some())
-        && is_reporting(config, node_id)
-}
-
-/// Moves the registry publication up on the reporting node after replicated realm settings
-/// materialize here, also when another management node served the change. True when armed.
-#[derive(Debug, PartialEq)]
-pub struct PublishSoonOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    arming: bool,
-}
-
-impl PublishSoonOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            arming: false,
-        }
-    }
-
-    fn arm(&mut self, result: IoResult) -> Result<Next<bool>, PublishError> {
-        let [bytes] = values::<1>(result)?;
-        let config = RealmConfigDocument::from_bytes(&bytes.ok_or(PublishError::ConfigMissing)?)?;
-        if !publishes_soon(&config, self.node_id) {
-            return Ok(Next::Done(false));
-        }
-        self.arming = true;
-        let timer = Effect::Task(TaskEffect::ShortenTimer {
-            key: TaskKey::PublishRegistration,
-            after: PUBLISH_SOON,
-        });
-        Ok(Next::Call(IoCall::Effect(Box::new(timer))))
-    }
-}
-
-impl Operation for PublishSoonOperation {
-    type Output = bool;
-    type Error = PublishError;
-
-    fn first(&mut self) -> Result<Next<bool>, PublishError> {
-        let (space, key) = config_read(self.realm_id);
-        Ok(Next::Call(read_row(space, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, PublishError> {
-        if !self.arming {
-            return self.arm(result);
-        }
-        let IoResult::Event(event) = result else {
-            let got = result.label();
-            return Err(IoError::Unexpected {
-                expected: "a task timer result",
-                got,
-            }
-            .into());
-        };
-        match *event {
-            Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(Next::Done(true)),
-            Event::Task(TaskEvent::Error { message, .. }) => Err(PublishError::Timer(message)),
-            event => Err(IoError::Unexpected {
-                expected: "a task timer result",
-                got: event.label(),
-            }
-            .into()),
-        }
-    }
 }
 
 #[cfg(test)]
