@@ -174,14 +174,6 @@ impl From<IoError> for UpdateUserError {
 /// The updated user, and whether admin events reached the outbox.
 pub type UserWritten = (User, bool);
 
-/// What the update waits for.
-#[derive(Debug, PartialEq)]
-enum Step {
-    Check,
-    Write,
-    Announce,
-}
-
 /// Checks the caller unless it updates itself or the change is a system one, writes the user in
 /// one write transaction, then wakes the outbox drain or announces the user document.
 #[derive(Debug, PartialEq)]
@@ -191,6 +183,65 @@ pub struct UpdateUserOperation {
     guard: Option<aruna_core::plugin_installs::InstallGuard>,
     step: Step,
     user: Option<User>,
+}
+
+/// What the update waits for.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Check,
+    Write,
+    Announce,
+}
+
+impl Operation for UpdateUserOperation {
+    type Output = User;
+    type Error = UpdateUserError;
+
+    fn first(&mut self) -> Result<Next<User>, UpdateUserError> {
+        let target = self.target()?;
+        if self.input.system {
+            return self.write();
+        }
+        if self.input.auth_context.user_id == target {
+            if self.input.auth_context.path_restrictions.is_some() {
+                return Err(UpdateUserError::Unauthorized);
+            }
+            return self.write();
+        }
+        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
+            CheckPermissionsConfig {
+                auth_context: self.input.auth_context.clone(),
+                path: format!("/{}/admin/u/{}", self.input.self_realm_id, target),
+                required_permission: Permission::WRITE,
+            },
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<User>, UpdateUserError> {
+        match self.step {
+            Step::Check => {
+                if !result.child::<bool, AuthorizationError>()?? {
+                    return Err(UpdateUserError::Unauthorized);
+                }
+                self.write()
+            }
+            Step::Write => self.written(result),
+            Step::Announce => {
+                let outcome = crate::realm::announced(result).map_err(|got| {
+                    UpdateUserError::UnexpectedEvent {
+                        state: "AnnounceUser".to_string(),
+                        expected: "Event::SubOperation(SubOperationEvent::DocumentSyncResult)",
+                        got,
+                    }
+                })?;
+                outcome.map_err(UpdateUserError::TopicAnnouncement)?;
+                self.user
+                    .take()
+                    .map(Next::Done)
+                    .ok_or(UpdateUserError::NotFinished)
+            }
+        }
+    }
 }
 
 impl UpdateUserOperation {
@@ -258,67 +309,6 @@ impl UpdateUserOperation {
     }
 }
 
-impl Operation for UpdateUserOperation {
-    type Output = User;
-    type Error = UpdateUserError;
-
-    fn first(&mut self) -> Result<Next<User>, UpdateUserError> {
-        let target = self.target()?;
-        if self.input.system {
-            return self.write();
-        }
-        if self.input.auth_context.user_id == target {
-            if self.input.auth_context.path_restrictions.is_some() {
-                return Err(UpdateUserError::Unauthorized);
-            }
-            return self.write();
-        }
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.input.auth_context.clone(),
-                path: format!("/{}/admin/u/{}", self.input.self_realm_id, target),
-                required_permission: Permission::WRITE,
-            },
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<User>, UpdateUserError> {
-        match self.step {
-            Step::Check => {
-                if !result.child::<bool, AuthorizationError>()?? {
-                    return Err(UpdateUserError::Unauthorized);
-                }
-                self.write()
-            }
-            Step::Write => self.written(result),
-            Step::Announce => {
-                let outcome = crate::realm::announced(result).map_err(|got| {
-                    UpdateUserError::UnexpectedEvent {
-                        state: "AnnounceUser".to_string(),
-                        expected: "Event::SubOperation(SubOperationEvent::DocumentSyncResult)",
-                        got,
-                    }
-                })?;
-                outcome.map_err(UpdateUserError::TopicAnnouncement)?;
-                self.user
-                    .take()
-                    .map(Next::Done)
-                    .ok_or(UpdateUserError::NotFinished)
-            }
-        }
-    }
-}
-
-/// What the user transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-    Fence,
-    Marks,
-}
-
 /// Reads the user, its admin state, sync revision, realm config and claims, writes the change,
 /// takes the bucket fence, and marks key epochs due for a deactivation, in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -336,6 +326,80 @@ pub struct UserWrite {
     marks: DueMarks,
     now_ms: u64,
     ids: IdMint,
+}
+
+/// What the user transaction waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Read,
+    Write,
+    Delete,
+    Fence,
+    Marks,
+}
+
+impl Operation for UserWrite {
+    type Output = UserWritten;
+    type Error = UpdateUserError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.marks.stamp(now_ms);
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<UserWritten>, UpdateUserError> {
+        self.reads()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<UserWritten>, UpdateUserError> {
+        match self.stage {
+            Stage::Read => {
+                let IoResult::Values(values) = result else {
+                    return Err(UpdateUserError::NotFinished);
+                };
+                let mut values = values.into_iter();
+                let mut take = || values.next().flatten();
+                let (user, reducer, revision, config) = (take(), take(), take(), take());
+                let extra: Vec<_> = values.collect();
+                self.emit_write_user(user, reducer, revision, config, &extra)
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.after_writes()
+            }
+            Stage::Fence => {
+                let IoResult::Values(values) = result else {
+                    return Err(UpdateUserError::NotFinished);
+                };
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(UpdateUserError::PlacementFenced);
+                }
+                self.after_fence()
+            }
+            Stage::Marks => match self.marks.next(result, true) {
+                Ok(Some(call)) => Ok(Next::Call(call)),
+                Ok(None) => self.finish(),
+                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
+            },
+        }
+    }
 }
 
 impl UserWrite {
@@ -593,70 +657,6 @@ impl UserWrite {
             .take()
             .map(Next::Done)
             .ok_or(UpdateUserError::NotFinished)
-    }
-}
-
-impl Operation for UserWrite {
-    type Output = UserWritten;
-    type Error = UpdateUserError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<UserWritten>, UpdateUserError> {
-        self.reads()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<UserWritten>, UpdateUserError> {
-        match self.stage {
-            Stage::Read => {
-                let IoResult::Values(values) = result else {
-                    return Err(UpdateUserError::NotFinished);
-                };
-                let mut values = values.into_iter();
-                let mut take = || values.next().flatten();
-                let (user, reducer, revision, config) = (take(), take(), take(), take());
-                let extra: Vec<_> = values.collect();
-                self.emit_write_user(user, reducer, revision, config, &extra)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.after_writes()
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(UpdateUserError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(UpdateUserError::PlacementFenced);
-                }
-                self.after_fence()
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
-        }
     }
 }
 
