@@ -44,51 +44,6 @@ pub mod git_drain;
 pub mod outbox;
 pub mod restore;
 
-#[cfg(debug_assertions)]
-struct OutboxBarrier {
-    marker: std::path::PathBuf,
-}
-
-#[cfg(debug_assertions)]
-impl Drop for OutboxBarrier {
-    fn drop(&mut self) {
-        tracing::info!(event = "test.outbox.joined", "Outbox drain joined");
-        if let Err(error) = std::fs::write(&self.marker, b"joined") {
-            warn!(error = %error, "Failed to record outbox join");
-        }
-    }
-}
-
-/// The logical cores this host offers, as the operating system reports them.
-fn host_cores() -> usize {
-    std::thread::available_parallelism().map_or(UNKNOWN_CORES, |cores| cores.get())
-}
-
-/// Arms the graph prune drain for its next due job at start.
-async fn restore_graph_prune(
-    context: &aruna_runner::driver::DriverContext,
-    task_handle: &aruna_scheduler::TaskHandle,
-) {
-    match aruna_runner::driver::drive(GraphPruneTimerOperation::new(), context).await {
-        Ok(None) => {}
-        Ok(Some(after)) => {
-            let wake =
-                aruna_core::effects::Effect::Task(aruna_core::task::TaskEffect::ResetTimer {
-                    key: TaskKey::DrainPruneQueue,
-                    after,
-                });
-            if let aruna_core::events::Event::Task(aruna_core::task::TaskEvent::Error {
-                message,
-                ..
-            }) = task_handle.send_effect(wake).await
-            {
-                warn!(message = %message, "Failed to restore metadata graph prune timer");
-            }
-        }
-        Err(error) => warn!(error = ?error, "Failed to scan metadata graph prune jobs"),
-    }
-}
-
 const QUEUE_REARM_AFTER: Duration = Duration::from_secs(5);
 /// Rearm ticks between dead-letter sweeps, i.e. one sweep a minute.
 const DEAD_LETTER_TICKS: usize = 12;
@@ -452,22 +407,6 @@ impl OperationsTaskHandler {
     }
 }
 
-/// The durable queue work deferred until after the local serving gate.
-#[derive(Clone)]
-pub struct TaskQueues {
-    context: Arc<DriverContext>,
-    task_handle: TaskHandle,
-    handler: Arc<OperationsTaskHandler>,
-    refresh_holders: bool,
-}
-
-/// A document sync drain that keeps its rotation across invocations like the
-/// timer-driven handler. A fresh drainer starts at the head, which is the same
-/// reset a process restart performs.
-pub struct OutboxDrainer {
-    handler: Arc<OperationsTaskHandler>,
-}
-
 #[async_trait]
 impl InboundTaskHandler for OperationsTaskHandler {
     async fn handle_timer(&self, key: TaskKey) {
@@ -487,6 +426,67 @@ impl InboundTaskHandler for OperationsTaskHandler {
             delete_persisted_timer(&self.context.storage_handle, &key, stamp).await;
         }
         self.timer_work(key).await;
+    }
+}
+
+/// The durable queue work deferred until after the local serving gate.
+#[derive(Clone)]
+pub struct TaskQueues {
+    context: Arc<DriverContext>,
+    task_handle: TaskHandle,
+    handler: Arc<OperationsTaskHandler>,
+    refresh_holders: bool,
+}
+
+/// A document sync drain that keeps its rotation across invocations like the
+/// timer-driven handler. A fresh drainer starts at the head, which is the same
+/// reset a process restart performs.
+pub struct OutboxDrainer {
+    handler: Arc<OperationsTaskHandler>,
+}
+
+#[cfg(debug_assertions)]
+struct OutboxBarrier {
+    marker: std::path::PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for OutboxBarrier {
+    fn drop(&mut self) {
+        tracing::info!(event = "test.outbox.joined", "Outbox drain joined");
+        if let Err(error) = std::fs::write(&self.marker, b"joined") {
+            warn!(error = %error, "Failed to record outbox join");
+        }
+    }
+}
+
+/// The logical cores this host offers, as the operating system reports them.
+fn host_cores() -> usize {
+    std::thread::available_parallelism().map_or(UNKNOWN_CORES, |cores| cores.get())
+}
+
+/// Arms the graph prune drain for its next due job at start.
+async fn restore_graph_prune(
+    context: &aruna_runner::driver::DriverContext,
+    task_handle: &aruna_scheduler::TaskHandle,
+) {
+    match aruna_runner::driver::drive(GraphPruneTimerOperation::new(), context).await {
+        Ok(None) => {}
+        Ok(Some(after)) => {
+            let wake =
+                aruna_core::effects::Effect::Task(aruna_core::task::TaskEffect::ResetTimer {
+                    key: TaskKey::DrainPruneQueue,
+                    after,
+                });
+            if let aruna_core::events::Event::Task(aruna_core::task::TaskEvent::Error {
+                message,
+                ..
+            }) = task_handle.send_effect(wake).await
+            {
+                warn!(message = %message, "Failed to restore metadata graph prune timer");
+            }
+        }
+        Err(error) => warn!(error = ?error, "Failed to scan metadata graph prune jobs"),
     }
 }
 
