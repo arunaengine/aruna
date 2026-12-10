@@ -65,6 +65,13 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+const LIST_USERS_LIMIT: usize = 100;
+const MAX_USERS_LIMIT: usize = 1_000;
+const MAX_SEARCH_USERS: usize = 20;
+const MAX_USER_IDS: usize = 100;
+
+pub const TOKEN_EXPIRY_SECONDS: u64 = 24 * 60 * 60;
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(register_user))
@@ -89,6 +96,17 @@ pub struct GetUserResponse {
     pub name: String,
     pub subject_ids: Vec<String>,
     pub attributes: HashMap<String, String>,
+}
+
+impl From<User> for GetUserResponse {
+    fn from(value: User) -> Self {
+        GetUserResponse {
+            name: value.name,
+            user_id: value.user_id.to_string(),
+            subject_ids: value.subject_ids,
+            attributes: value.attributes,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,373 +253,6 @@ pub struct UpdateUserRequest {
 }
 
 pub type PatchUserRequest = UpdateUserRequest;
-
-const LIST_USERS_LIMIT: usize = 100;
-const MAX_USERS_LIMIT: usize = 1_000;
-const MAX_SEARCH_USERS: usize = 20;
-const MAX_USER_IDS: usize = 100;
-
-impl From<User> for GetUserResponse {
-    fn from(value: User) -> Self {
-        GetUserResponse {
-            name: value.name,
-            user_id: value.user_id.to_string(),
-            subject_ids: value.subject_ids,
-            attributes: value.attributes,
-        }
-    }
-}
-
-fn map_user_role(role_id: Ulid, role: Role) -> UserRoleResponse {
-    UserRoleResponse {
-        role_id: role_id.to_string(),
-        name: role.name,
-        permissions: role
-            .permissions
-            .iter()
-            .map(|(path, permission)| (path.clone(), permission.to_string()))
-            .collect(),
-        assigned_users: role
-            .assigned_users
-            .iter()
-            .map(|user| user.to_string())
-            .collect(),
-    }
-}
-
-fn preferences_from_attributes(attributes: &HashMap<String, String>) -> UserPreferencesResponse {
-    UserPreferencesResponse {
-        preferred_profile_path: attributes.get("ui.preferred_profile_path").cloned(),
-        favourite_metadata_ids: attributes
-            .get("ui.favourite_metadata_ids")
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        theme: attributes.get("ui.theme").cloned(),
-        dashboard_scope: attributes
-            .get("ui.dashboard_scope")
-            .map(|value| value.trim())
-            .filter(|value| matches!(*value, "personal" | "realm"))
-            .map(ToOwned::to_owned),
-    }
-}
-
-pub const TOKEN_EXPIRY_SECONDS: u64 = 24 * 60 * 60;
-
-async fn issue_user_session(
-    state: &Arc<ServerState>,
-    user_id: UserId,
-    expiry: u64,
-    kind: SessionKind,
-    restrictions: Option<Vec<PathRestriction>>,
-    auth_time: Option<u64>,
-) -> ServerResult<String> {
-    let config = CreateSessionConfig {
-        time: now_timestamp(),
-        expiry,
-        user_id,
-        realm_id: state.get_realm_id(),
-        node_capabilities: state.node_capabilities().clone(),
-        kind,
-        label: None,
-        name: None,
-        restrictions,
-        via: None,
-        auth_time,
-        cutoff: None,
-    };
-    let created = drive(
-        MakeRoomOperation::new(state.get_node_id(), config),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| match err {
-        CreateSessionError::LimitReached { .. } => {
-            ServerError::Conflict("active session limit reached".to_string())
-        }
-        error => ServerError::InternalError(error.into()),
-    })?;
-    Ok(created.token.expose().to_string())
-}
-
-async fn ensure_token_subject(state: &Arc<ServerState>, user_id: UserId) -> ServerResult<()> {
-    drive(SubjectCheckOperation::new(user_id), &state.get_ctx())
-        .await
-        .map_err(ServerError::from)
-}
-
-/// Refuses new tokens for a deactivated account; an account this node does not know passes.
-pub async fn ensure_active(state: &ServerState, user_id: UserId) -> ServerResult<()> {
-    match drive(ReadUserOperation::new(user_id), &state.get_ctx()).await {
-        Ok(user) if user.is_deactivated() => Err(ServerError::Forbidden),
-        Ok(_) | Err(ReadUserError::NotFound) => Ok(()),
-        Err(error) => Err(ServerError::InternalError(error.into())),
-    }
-}
-
-async fn read_current_user(state: &ServerState, user_id: UserId) -> ServerResult<User> {
-    drive(ReadUserOperation::new(user_id), &state.get_ctx())
-        .await
-        .map_err(ServerError::from)
-}
-
-async fn read_realm_authorization(
-    state: &ServerState,
-) -> ServerResult<Option<RealmAuthorizationDocument>> {
-    drive(
-        ReadAuthorizationOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)
-}
-
-fn collect_realm_roles(
-    auth_doc: Option<RealmAuthorizationDocument>,
-    user_id: UserId,
-) -> Vec<UserRoleResponse> {
-    auth_doc
-        .into_iter()
-        .flat_map(|document| document.roles)
-        .filter(|(_, role)| role.assigned_users.contains(&user_id))
-        .map(|(role_id, role)| map_user_role(role_id, role))
-        .collect()
-}
-
-fn collect_group_roles(
-    auth_doc: GroupAuthorizationDocument,
-    user_id: UserId,
-) -> Vec<UserRoleResponse> {
-    auth_doc
-        .roles
-        .into_iter()
-        .filter(|(_, role)| role.assigned_users.contains(&user_id))
-        .map(|(role_id, role)| map_user_role(role_id, role))
-        .collect()
-}
-
-async fn collect_group_memberships(
-    state: &ServerState,
-    user_id: UserId,
-) -> ServerResult<Vec<UserGroupResponse>> {
-    let groups = drive(ListGroupOperation::new(), &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let mut memberships = Vec::new();
-    for Group { group_id, .. } in groups {
-        let (group, auth_doc) = drive(
-            GetGroupOperation::new(GetGroupConfig { group_id }),
-            &state.get_ctx(),
-        )
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-        let roles = collect_group_roles(auth_doc, user_id);
-        if roles.is_empty() {
-            continue;
-        }
-        memberships.push(UserGroupResponse {
-            group_id: group.group_id.to_string(),
-            display_name: group.display_name,
-            roles,
-        });
-    }
-    Ok(memberships)
-}
-
-async fn build_user_response(
-    state: &ServerState,
-    auth: AuthContext,
-) -> ServerResult<UserInfoResponse> {
-    if auth.realm_id != state.get_realm_id() || auth.path_restrictions.is_some() {
-        return Err(ServerError::Forbidden);
-    }
-    let user = match auth.session.as_ref() {
-        // An unlinked federated user has no record here; the token's name stands in for it.
-        Some(session) if session.kind == SessionKind::Federated && session.via.is_none() => User {
-            user_id: auth.user_id,
-            name: session
-                .name
-                .clone()
-                .unwrap_or_else(|| auth.user_id.to_string()),
-            subject_ids: Vec::new(),
-            alias_user_ids: Default::default(),
-            attributes: Default::default(),
-        },
-        _ => read_current_user(state, auth.user_id).await?,
-    };
-    let preferences = preferences_from_attributes(&user.attributes);
-    let realm_roles = collect_realm_roles(read_realm_authorization(state).await?, auth.user_id);
-    let groups = collect_group_memberships(state, auth.user_id).await?;
-    let linked_logins = crate::auth::linked_logins(&user).linked_logins;
-    let mut merged_users = Vec::new();
-    for user_id in user.merged_user_ids() {
-        let name = match drive(ReadUserOperation::new(user_id), &state.get_ctx()).await {
-            Ok(merged) => Some(merged.name),
-            Err(ReadUserError::NotFound) => None,
-            Err(error) => return Err(ServerError::from(error)),
-        };
-        merged_users.push(MergedUserResponse {
-            user_id: user_id.to_string(),
-            name,
-        });
-    }
-    let merged_user_ids = merged_users
-        .iter()
-        .map(|merged| merged.user_id.clone())
-        .collect();
-
-    Ok(UserInfoResponse {
-        linked_logins,
-        merged_user_ids,
-        merged_users,
-        user: user.into(),
-        realm: UserRealmResponse {
-            realm_id: state.get_realm_id().to_string(),
-            roles: realm_roles,
-        },
-        groups,
-        preferences,
-    })
-}
-
-fn claim_result(outcome: ClaimInitialOutcome) -> Result<(), ServerError> {
-    match outcome {
-        ClaimInitialOutcome::Claimed => Ok(()),
-        ClaimInitialOutcome::AlreadyClaimed => Err(ServerError::Conflict(
-            "initial realm administrator has already been claimed".into(),
-        )),
-        ClaimInitialOutcome::NotClaimable => Err(ServerError::Conflict(
-            "this node cannot claim the initial realm administrator".into(),
-        )),
-    }
-}
-
-async fn claim_initial_admin(state: &Arc<ServerState>, user_id: UserId) -> Result<(), ServerError> {
-    let auth_context = AuthContext {
-        user_id,
-        realm_id: state.get_realm_id(),
-        path_restrictions: None,
-        session: None,
-    };
-    let outcome = state
-        .claim_initial_admin(&auth_context)
-        .await
-        .map_err(|error| {
-            error!(error = %error, "Failed to claim initial realm admin after user registration");
-            ServerError::InternalError(error.into())
-        })?;
-    claim_result(outcome)
-}
-
-async fn validate_oidc_provider(
-    state: &Arc<ServerState>,
-    token: &str,
-) -> Result<
-    (
-        aruna_core::structs::identity::realm::OidcProviderConfig,
-        OidcIdentity,
-    ),
-    ServerError,
-> {
-    let validator = state
-        .oidc_validator()
-        .map_err(|_| ServerError::Unauthorized)?;
-    let selector = validator
-        .token_selector(token)
-        .map_err(|_| ServerError::Unauthorized)?;
-    let provider = state
-        .get_oidc_provider(&selector)
-        .await
-        .map_err(|_| ServerError::Unauthorized)?;
-    let oidc_identity = validator
-        .validate(&provider, token)
-        .await
-        .map_err(|_| ServerError::Unauthorized)?;
-    Ok((provider, oidc_identity))
-}
-
-async fn validate_oidc_token(
-    state: &Arc<ServerState>,
-    token: &str,
-) -> Result<OidcIdentity, ServerError> {
-    validate_oidc_provider(state, token)
-        .await
-        .map(|(_, identity)| identity)
-}
-
-async fn register_admin(
-    state: &Arc<ServerState>,
-    onboarding_secret: String,
-    oidc_identity: OidcIdentity,
-    user_id: UserId,
-    name: String,
-) -> Result<User, ServerError> {
-    let onboarding_secret =
-        OnboardingSecret::decode(&onboarding_secret).map_err(|_| ServerError::Unauthorized)?;
-    if onboarding_secret.realm_id != state.get_realm_id() {
-        return Err(ServerError::Unauthorized);
-    }
-    let secret_hash = onboarding_secret.secret_hash();
-    let inspected = drive(
-        InspectSecretOperation::new(InspectSecretInput {
-            enrollment_id: onboarding_secret.enrollment_id,
-            secret_hash: secret_hash.clone(),
-            node_id: user_id.to_string(),
-            now: now_timestamp(),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    if inspected.purpose != OnboardingPurpose::InitialAdministrator {
-        return Err(ServerError::Forbidden);
-    }
-    if let Some(outcome) = state.admin_claim_blocked() {
-        claim_result(outcome)?;
-    }
-
-    drive(
-        ConsumeSecretOperation::new(ConsumeSecretInput {
-            enrollment_id: onboarding_secret.enrollment_id,
-            secret_hash,
-            node_id: user_id.to_string(),
-            now: now_timestamp(),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-
-    let user = drive(
-        ResolveOidcOperation::new(ResolveOidcInput {
-            actor: Actor {
-                node_id: state.get_node_id(),
-                user_id,
-                realm_id: state.get_realm_id(),
-            },
-            issuer: oidc_identity.issuer,
-            subject_id: oidc_identity.subject_id,
-            name,
-            user_id,
-            // The claim keeps the verified address but never waits for an account match.
-            email_hash: oidc_identity.verified_email.as_deref().map(email_hash),
-            email: oidc_identity.email,
-            create_new: true,
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| ServerError::InternalError(err.into()))?;
-
-    claim_initial_admin(state, user.user_id).await?;
-    Ok(user)
-}
 
 #[utoipa::path(
     post,
@@ -1590,71 +1241,6 @@ pub async fn update_user(
     Ok((StatusCode::OK, Json(user.into())))
 }
 
-/// What an outstanding enrollment reads as. An unclaimed secret past its expiry
-/// is dead whether or not a later request has pruned it, so it must never be
-/// reported as an enrollment still in flight.
-fn enrollment_status(claimed: bool, expires_at: u64, now: u64) -> &'static str {
-    match (claimed, expires_at <= now) {
-        (true, _) => "claimed",
-        (false, true) => "expired",
-        (false, false) => "pending",
-    }
-}
-
-/// The caller's devices, enrolled and still enrolling. A device's owner lives
-/// in its membership kind, so the realm configuration is the authority here and
-/// an outstanding enrollment secret only shows what has not landed yet.
-async fn owned_devices(
-    state: &Arc<ServerState>,
-    owner: aruna_core::user::id::UserId,
-) -> ServerResult<Vec<UserDeviceResponse>> {
-    let config = drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| match err {
-        GetConfigError::DocumentNotFound => ServerError::NotFound,
-        other => ServerError::InternalError(other.into()),
-    })?;
-    let mut devices = config
-        .nodes
-        .iter()
-        .filter(|node| node.kind.owner() == Some(owner))
-        .map(|node| UserDeviceResponse {
-            id: node.node_id.clone(),
-            node_id: Some(node.node_id.clone()),
-            enrollment_id: None,
-            status: "enrolled".to_string(),
-            expires_at: None,
-        })
-        .collect::<Vec<_>>();
-
-    let secrets = secrets_where(state, |entry| entry.record.mode.owner() == Some(owner)).await?;
-    let now = aruna_clock::unix_timestamp_secs();
-    for entry in secrets {
-        if entry.record.mode.owner() != Some(owner) {
-            continue;
-        }
-        let claimed = entry.state.claimed_node_id().map(str::to_string);
-        if claimed
-            .as_ref()
-            .is_some_and(|node_id| devices.iter().any(|device| &device.id == node_id))
-        {
-            continue;
-        }
-        devices.push(UserDeviceResponse {
-            id: entry.record.enrollment_id.to_string(),
-            node_id: claimed.clone(),
-            enrollment_id: Some(entry.record.enrollment_id.to_string()),
-            status: enrollment_status(claimed.is_some(), entry.record.expires_at, now).to_string(),
-            expires_at: Some(entry.record.expires_at),
-        });
-    }
-
-    Ok(devices)
-}
-
 #[utoipa::path(
     get,
     path = "/access/users/me/devices",
@@ -1808,6 +1394,451 @@ async fn evict_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Refuses new tokens for a deactivated account; an account this node does not know passes.
+pub async fn ensure_active(state: &ServerState, user_id: UserId) -> ServerResult<()> {
+    match drive(ReadUserOperation::new(user_id), &state.get_ctx()).await {
+        Ok(user) if user.is_deactivated() => Err(ServerError::Forbidden),
+        Ok(_) | Err(ReadUserError::NotFound) => Ok(()),
+        Err(error) => Err(ServerError::InternalError(error.into())),
+    }
+}
+
+async fn validate_oidc_provider(
+    state: &Arc<ServerState>,
+    token: &str,
+) -> Result<
+    (
+        aruna_core::structs::identity::realm::OidcProviderConfig,
+        OidcIdentity,
+    ),
+    ServerError,
+> {
+    let validator = state
+        .oidc_validator()
+        .map_err(|_| ServerError::Unauthorized)?;
+    let selector = validator
+        .token_selector(token)
+        .map_err(|_| ServerError::Unauthorized)?;
+    let provider = state
+        .get_oidc_provider(&selector)
+        .await
+        .map_err(|_| ServerError::Unauthorized)?;
+    let oidc_identity = validator
+        .validate(&provider, token)
+        .await
+        .map_err(|_| ServerError::Unauthorized)?;
+    Ok((provider, oidc_identity))
+}
+
+async fn register_admin(
+    state: &Arc<ServerState>,
+    onboarding_secret: String,
+    oidc_identity: OidcIdentity,
+    user_id: UserId,
+    name: String,
+) -> Result<User, ServerError> {
+    let onboarding_secret =
+        OnboardingSecret::decode(&onboarding_secret).map_err(|_| ServerError::Unauthorized)?;
+    if onboarding_secret.realm_id != state.get_realm_id() {
+        return Err(ServerError::Unauthorized);
+    }
+    let secret_hash = onboarding_secret.secret_hash();
+    let inspected = drive(
+        InspectSecretOperation::new(InspectSecretInput {
+            enrollment_id: onboarding_secret.enrollment_id,
+            secret_hash: secret_hash.clone(),
+            node_id: user_id.to_string(),
+            now: now_timestamp(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+    if inspected.purpose != OnboardingPurpose::InitialAdministrator {
+        return Err(ServerError::Forbidden);
+    }
+    if let Some(outcome) = state.admin_claim_blocked() {
+        claim_result(outcome)?;
+    }
+
+    drive(
+        ConsumeSecretOperation::new(ConsumeSecretInput {
+            enrollment_id: onboarding_secret.enrollment_id,
+            secret_hash,
+            node_id: user_id.to_string(),
+            now: now_timestamp(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+
+    let user = drive(
+        ResolveOidcOperation::new(ResolveOidcInput {
+            actor: Actor {
+                node_id: state.get_node_id(),
+                user_id,
+                realm_id: state.get_realm_id(),
+            },
+            issuer: oidc_identity.issuer,
+            subject_id: oidc_identity.subject_id,
+            name,
+            user_id,
+            // The claim keeps the verified address but never waits for an account match.
+            email_hash: oidc_identity.verified_email.as_deref().map(email_hash),
+            email: oidc_identity.email,
+            create_new: true,
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|err| ServerError::InternalError(err.into()))?;
+
+    claim_initial_admin(state, user.user_id).await?;
+    Ok(user)
+}
+
+fn claim_result(outcome: ClaimInitialOutcome) -> Result<(), ServerError> {
+    match outcome {
+        ClaimInitialOutcome::Claimed => Ok(()),
+        ClaimInitialOutcome::AlreadyClaimed => Err(ServerError::Conflict(
+            "initial realm administrator has already been claimed".into(),
+        )),
+        ClaimInitialOutcome::NotClaimable => Err(ServerError::Conflict(
+            "this node cannot claim the initial realm administrator".into(),
+        )),
+    }
+}
+
+async fn claim_initial_admin(state: &Arc<ServerState>, user_id: UserId) -> Result<(), ServerError> {
+    let auth_context = AuthContext {
+        user_id,
+        realm_id: state.get_realm_id(),
+        path_restrictions: None,
+        session: None,
+    };
+    let outcome = state
+        .claim_initial_admin(&auth_context)
+        .await
+        .map_err(|error| {
+            error!(error = %error, "Failed to claim initial realm admin after user registration");
+            ServerError::InternalError(error.into())
+        })?;
+    claim_result(outcome)
+}
+
+async fn ensure_token_subject(state: &Arc<ServerState>, user_id: UserId) -> ServerResult<()> {
+    drive(SubjectCheckOperation::new(user_id), &state.get_ctx())
+        .await
+        .map_err(ServerError::from)
+}
+
+async fn validate_oidc_token(
+    state: &Arc<ServerState>,
+    token: &str,
+) -> Result<OidcIdentity, ServerError> {
+    validate_oidc_provider(state, token)
+        .await
+        .map(|(_, identity)| identity)
+}
+
+async fn issue_user_session(
+    state: &Arc<ServerState>,
+    user_id: UserId,
+    expiry: u64,
+    kind: SessionKind,
+    restrictions: Option<Vec<PathRestriction>>,
+    auth_time: Option<u64>,
+) -> ServerResult<String> {
+    let config = CreateSessionConfig {
+        time: now_timestamp(),
+        expiry,
+        user_id,
+        realm_id: state.get_realm_id(),
+        node_capabilities: state.node_capabilities().clone(),
+        kind,
+        label: None,
+        name: None,
+        restrictions,
+        via: None,
+        auth_time,
+        cutoff: None,
+    };
+    let created = drive(
+        MakeRoomOperation::new(state.get_node_id(), config),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|err| match err {
+        CreateSessionError::LimitReached { .. } => {
+            ServerError::Conflict("active session limit reached".to_string())
+        }
+        error => ServerError::InternalError(error.into()),
+    })?;
+    Ok(created.token.expose().to_string())
+}
+
+async fn build_user_response(
+    state: &ServerState,
+    auth: AuthContext,
+) -> ServerResult<UserInfoResponse> {
+    if auth.realm_id != state.get_realm_id() || auth.path_restrictions.is_some() {
+        return Err(ServerError::Forbidden);
+    }
+    let user = match auth.session.as_ref() {
+        // An unlinked federated user has no record here; the token's name stands in for it.
+        Some(session) if session.kind == SessionKind::Federated && session.via.is_none() => User {
+            user_id: auth.user_id,
+            name: session
+                .name
+                .clone()
+                .unwrap_or_else(|| auth.user_id.to_string()),
+            subject_ids: Vec::new(),
+            alias_user_ids: Default::default(),
+            attributes: Default::default(),
+        },
+        _ => read_current_user(state, auth.user_id).await?,
+    };
+    let preferences = preferences_from_attributes(&user.attributes);
+    let realm_roles = collect_realm_roles(read_realm_authorization(state).await?, auth.user_id);
+    let groups = collect_group_memberships(state, auth.user_id).await?;
+    let linked_logins = crate::auth::linked_logins(&user).linked_logins;
+    let mut merged_users = Vec::new();
+    for user_id in user.merged_user_ids() {
+        let name = match drive(ReadUserOperation::new(user_id), &state.get_ctx()).await {
+            Ok(merged) => Some(merged.name),
+            Err(ReadUserError::NotFound) => None,
+            Err(error) => return Err(ServerError::from(error)),
+        };
+        merged_users.push(MergedUserResponse {
+            user_id: user_id.to_string(),
+            name,
+        });
+    }
+    let merged_user_ids = merged_users
+        .iter()
+        .map(|merged| merged.user_id.clone())
+        .collect();
+
+    Ok(UserInfoResponse {
+        linked_logins,
+        merged_user_ids,
+        merged_users,
+        user: user.into(),
+        realm: UserRealmResponse {
+            realm_id: state.get_realm_id().to_string(),
+            roles: realm_roles,
+        },
+        groups,
+        preferences,
+    })
+}
+
+async fn read_current_user(state: &ServerState, user_id: UserId) -> ServerResult<User> {
+    drive(ReadUserOperation::new(user_id), &state.get_ctx())
+        .await
+        .map_err(ServerError::from)
+}
+
+fn preferences_from_attributes(attributes: &HashMap<String, String>) -> UserPreferencesResponse {
+    UserPreferencesResponse {
+        preferred_profile_path: attributes.get("ui.preferred_profile_path").cloned(),
+        favourite_metadata_ids: attributes
+            .get("ui.favourite_metadata_ids")
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        theme: attributes.get("ui.theme").cloned(),
+        dashboard_scope: attributes
+            .get("ui.dashboard_scope")
+            .map(|value| value.trim())
+            .filter(|value| matches!(*value, "personal" | "realm"))
+            .map(ToOwned::to_owned),
+    }
+}
+
+fn collect_realm_roles(
+    auth_doc: Option<RealmAuthorizationDocument>,
+    user_id: UserId,
+) -> Vec<UserRoleResponse> {
+    auth_doc
+        .into_iter()
+        .flat_map(|document| document.roles)
+        .filter(|(_, role)| role.assigned_users.contains(&user_id))
+        .map(|(role_id, role)| map_user_role(role_id, role))
+        .collect()
+}
+
+fn map_user_role(role_id: Ulid, role: Role) -> UserRoleResponse {
+    UserRoleResponse {
+        role_id: role_id.to_string(),
+        name: role.name,
+        permissions: role
+            .permissions
+            .iter()
+            .map(|(path, permission)| (path.clone(), permission.to_string()))
+            .collect(),
+        assigned_users: role
+            .assigned_users
+            .iter()
+            .map(|user| user.to_string())
+            .collect(),
+    }
+}
+
+async fn read_realm_authorization(
+    state: &ServerState,
+) -> ServerResult<Option<RealmAuthorizationDocument>> {
+    drive(
+        ReadAuthorizationOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)
+}
+
+async fn collect_group_memberships(
+    state: &ServerState,
+    user_id: UserId,
+) -> ServerResult<Vec<UserGroupResponse>> {
+    let groups = drive(ListGroupOperation::new(), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let mut memberships = Vec::new();
+    for Group { group_id, .. } in groups {
+        let (group, auth_doc) = drive(
+            GetGroupOperation::new(GetGroupConfig { group_id }),
+            &state.get_ctx(),
+        )
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+        let roles = collect_group_roles(auth_doc, user_id);
+        if roles.is_empty() {
+            continue;
+        }
+        memberships.push(UserGroupResponse {
+            group_id: group.group_id.to_string(),
+            display_name: group.display_name,
+            roles,
+        });
+    }
+    Ok(memberships)
+}
+
+fn collect_group_roles(
+    auth_doc: GroupAuthorizationDocument,
+    user_id: UserId,
+) -> Vec<UserRoleResponse> {
+    auth_doc
+        .roles
+        .into_iter()
+        .filter(|(_, role)| role.assigned_users.contains(&user_id))
+        .map(|(role_id, role)| map_user_role(role_id, role))
+        .collect()
+}
+
+/// The caller's devices, enrolled and still enrolling. A device's owner lives
+/// in its membership kind, so the realm configuration is the authority here and
+/// an outstanding enrollment secret only shows what has not landed yet.
+async fn owned_devices(
+    state: &Arc<ServerState>,
+    owner: aruna_core::user::id::UserId,
+) -> ServerResult<Vec<UserDeviceResponse>> {
+    let config = drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|err| match err {
+        GetConfigError::DocumentNotFound => ServerError::NotFound,
+        other => ServerError::InternalError(other.into()),
+    })?;
+    let mut devices = config
+        .nodes
+        .iter()
+        .filter(|node| node.kind.owner() == Some(owner))
+        .map(|node| UserDeviceResponse {
+            id: node.node_id.clone(),
+            node_id: Some(node.node_id.clone()),
+            enrollment_id: None,
+            status: "enrolled".to_string(),
+            expires_at: None,
+        })
+        .collect::<Vec<_>>();
+
+    let secrets = secrets_where(state, |entry| entry.record.mode.owner() == Some(owner)).await?;
+    let now = aruna_clock::unix_timestamp_secs();
+    for entry in secrets {
+        if entry.record.mode.owner() != Some(owner) {
+            continue;
+        }
+        let claimed = entry.state.claimed_node_id().map(str::to_string);
+        if claimed
+            .as_ref()
+            .is_some_and(|node_id| devices.iter().any(|device| &device.id == node_id))
+        {
+            continue;
+        }
+        devices.push(UserDeviceResponse {
+            id: entry.record.enrollment_id.to_string(),
+            node_id: claimed.clone(),
+            enrollment_id: Some(entry.record.enrollment_id.to_string()),
+            status: enrollment_status(claimed.is_some(), entry.record.expires_at, now).to_string(),
+            expires_at: Some(entry.record.expires_at),
+        });
+    }
+
+    Ok(devices)
+}
+
+/// The onboarding secrets `keep` selects, read a page at a time.
+async fn secrets_where(
+    state: &Arc<ServerState>,
+    keep: impl Fn(&OnboardingSecretEntry) -> bool,
+) -> ServerResult<Vec<OnboardingSecretEntry>> {
+    let (mut kept, mut after) = (Vec::new(), None);
+    loop {
+        let page = drive(ListSecretsOperation::new(after), &state.get_ctx())
+            .await
+            .map_err(|err| ServerError::InternalError(err.into()))?;
+        kept.extend(page.entries.into_iter().filter(&keep));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(kept),
+        }
+    }
+}
+
+/// What an outstanding enrollment reads as. An unclaimed secret past its expiry
+/// is dead whether or not a later request has pruned it, so it must never be
+/// reported as an enrollment still in flight.
+fn enrollment_status(claimed: bool, expires_at: u64, now: u64) -> &'static str {
+    match (claimed, expires_at <= now) {
+        (true, _) => "claimed",
+        (false, true) => "expired",
+        (false, false) => "pending",
+    }
+}
+
+async fn delete_enrollment(state: &Arc<ServerState>, enrollment_id: Ulid) -> ServerResult<()> {
+    drive(
+        DeleteSecretOperation::new(DeleteSecretInput { enrollment_id }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|err| match err {
+        DeleteSecretError::NotFound => ServerError::NotFound,
+        other => ServerError::InternalError(other.into()),
+    })?;
+    Ok(())
+}
+
 /// Retires the redeemed secret and drops the device from the membership. The
 /// secret goes first: it would otherwise resurface as an in-flight enrollment
 /// once the device is no longer listed as a member.
@@ -1852,37 +1883,6 @@ async fn claimed_enrollment(state: &Arc<ServerState>, node_id: &str) -> ServerRe
         entry.state.claimed_node_id() == Some(node_id)
     });
     Ok((claimed.await?.into_iter().next()).map(|entry| entry.record.enrollment_id))
-}
-
-/// The onboarding secrets `keep` selects, read a page at a time.
-async fn secrets_where(
-    state: &Arc<ServerState>,
-    keep: impl Fn(&OnboardingSecretEntry) -> bool,
-) -> ServerResult<Vec<OnboardingSecretEntry>> {
-    let (mut kept, mut after) = (Vec::new(), None);
-    loop {
-        let page = drive(ListSecretsOperation::new(after), &state.get_ctx())
-            .await
-            .map_err(|err| ServerError::InternalError(err.into()))?;
-        kept.extend(page.entries.into_iter().filter(&keep));
-        match page.next {
-            Some(next) => after = Some(next),
-            None => return Ok(kept),
-        }
-    }
-}
-
-async fn delete_enrollment(state: &Arc<ServerState>, enrollment_id: Ulid) -> ServerResult<()> {
-    drive(
-        DeleteSecretOperation::new(DeleteSecretInput { enrollment_id }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| match err {
-        DeleteSecretError::NotFound => ServerError::NotFound,
-        other => ServerError::InternalError(other.into()),
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
