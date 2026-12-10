@@ -8,77 +8,6 @@ use crate::error::CliError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Deserialize, Serialize)]
-struct RealmInfo {
-    realm_id: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    oidc_providers: Vec<Provider>,
-    #[serde(default)]
-    management_urls: Vec<String>,
-    #[serde(default)]
-    nodes: Vec<RealmNode>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Provider {
-    id: String,
-    issuer: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct RealmNode {
-    node_id: String,
-    kind: Value,
-    #[serde(default)]
-    present: bool,
-    connection_status: Value,
-    display_name: Option<String>,
-    place: Option<String>,
-    info: Option<NodeDocument>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct NodeDocument {
-    urls: NodeUrls,
-}
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-struct NodeUrls {
-    api: Option<String>,
-    s3: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct GroupList {
-    groups: Vec<Group>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Group {
-    group_id: String,
-    display_name: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct MemberList {
-    members: Vec<Member>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Member {
-    user_id: String,
-    name: Option<String>,
-    #[serde(default)]
-    roles: Vec<MemberRole>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct MemberRole {
-    name: String,
-}
-
 pub async fn realm(context: &mut Context<'_>, command: RealmCommand) -> Result<(), CliError> {
     let api = context.api()?;
     let info: RealmInfo = api.get("system/realm", &[]).await?;
@@ -170,6 +99,77 @@ pub async fn groups(
                 .listing(&list.members, &["USER", "NAME", "ROLES"], rows)
         }
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RealmInfo {
+    realm_id: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    oidc_providers: Vec<Provider>,
+    #[serde(default)]
+    management_urls: Vec<String>,
+    #[serde(default)]
+    nodes: Vec<RealmNode>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Provider {
+    id: String,
+    issuer: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RealmNode {
+    node_id: String,
+    kind: Value,
+    #[serde(default)]
+    present: bool,
+    connection_status: Value,
+    display_name: Option<String>,
+    place: Option<String>,
+    info: Option<NodeDocument>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct NodeDocument {
+    urls: NodeUrls,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct NodeUrls {
+    api: Option<String>,
+    s3: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct GroupList {
+    groups: Vec<Group>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Group {
+    group_id: String,
+    display_name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct MemberList {
+    members: Vec<Member>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Member {
+    user_id: String,
+    name: Option<String>,
+    #[serde(default)]
+    roles: Vec<MemberRole>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct MemberRole {
+    name: String,
 }
 
 /// A JSON string as plain text, any other value in its JSON form.
