@@ -353,45 +353,6 @@ impl Operation for UpdateProviderOperation {
     }
 }
 
-#[cfg(test)]
-mod pure_tests {
-    use super::*;
-    use aruna_core::credential_encryption::EncryptedS3Secret;
-    use aruna_core::structs::assistant_provider::{AssistantProviderKind, AssistantProviderStatus};
-    use aruna_core::structs::identity::realm::RealmId;
-
-    #[test]
-    fn rejects_stale_update() {
-        let realm_id = RealmId::from_bytes([3; 32]);
-        let user_id = UserId::local(Ulid::from_bytes([4; 16]), realm_id);
-        let provider_id = Ulid::from_bytes([5; 16]).to_string();
-        let expected = AssistantProvider {
-            provider_id: provider_id.clone(),
-            user_id,
-            kind: AssistantProviderKind::Openai,
-            label: "Original".to_string(),
-            base_url: "https://api.openai.com".to_string(),
-            headers: EncryptedS3Secret::empty(),
-            secret: EncryptedS3Secret::empty(),
-            models: Vec::new(),
-            default_model: None,
-            created_at: 1,
-            status: AssistantProviderStatus::Ready,
-            token_obtained_at: None,
-            login_expires_at: None,
-            login_interval_seconds: None,
-        };
-        let mut replacement = expected.clone();
-        replacement.label = "Replacement".to_string();
-        let mut current = expected.clone();
-        current.models.push("concurrent-model".to_string());
-        let mut operation = UpdateProviderOperation::new(replacement, expected, user_id);
-        operation.first().unwrap();
-        let read = IoResult::Values(vec![Some(current.to_bytes().unwrap().into())]);
-        assert_eq!(operation.next(read), Err(ProviderStoreError::Stale));
-    }
-}
-
 /// What a provider delete waits for.
 #[derive(Debug, PartialEq)]
 enum DeleteStage {
@@ -466,5 +427,44 @@ impl Operation for DeleteProviderOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+    use aruna_core::credential_encryption::EncryptedS3Secret;
+    use aruna_core::structs::assistant_provider::{AssistantProviderKind, AssistantProviderStatus};
+    use aruna_core::structs::identity::realm::RealmId;
+
+    #[test]
+    fn rejects_stale_update() {
+        let realm_id = RealmId::from_bytes([3; 32]);
+        let user_id = UserId::local(Ulid::from_bytes([4; 16]), realm_id);
+        let provider_id = Ulid::from_bytes([5; 16]).to_string();
+        let expected = AssistantProvider {
+            provider_id: provider_id.clone(),
+            user_id,
+            kind: AssistantProviderKind::Openai,
+            label: "Original".to_string(),
+            base_url: "https://api.openai.com".to_string(),
+            headers: EncryptedS3Secret::empty(),
+            secret: EncryptedS3Secret::empty(),
+            models: Vec::new(),
+            default_model: None,
+            created_at: 1,
+            status: AssistantProviderStatus::Ready,
+            token_obtained_at: None,
+            login_expires_at: None,
+            login_interval_seconds: None,
+        };
+        let mut replacement = expected.clone();
+        replacement.label = "Replacement".to_string();
+        let mut current = expected.clone();
+        current.models.push("concurrent-model".to_string());
+        let mut operation = UpdateProviderOperation::new(replacement, expected, user_id);
+        operation.first().unwrap();
+        let read = IoResult::Values(vec![Some(current.to_bytes().unwrap().into())]);
+        assert_eq!(operation.next(read), Err(ProviderStoreError::Stale));
     }
 }
