@@ -275,17 +275,6 @@ async fn reserve_revision_txn(
     Ok(first..=last)
 }
 
-#[cfg(test)]
-pub(super) async fn mutate_storage_entries(
-    storage: &dyn StoragePort,
-    op_id: OpId,
-    stage: StorageStage,
-    key: DhtKeyId,
-    mutation: &StorageMutation,
-) -> Result<(), DhtIoError> {
-    mutate_storage_with(storage, op_id, stage, key, mutation, None, None).await
-}
-
 pub(super) async fn mutate_storage_checked(
     storage: &dyn StoragePort,
     op_id: OpId,
@@ -1117,4 +1106,15 @@ where
     } else {
         future.await
     }
+}
+
+#[cfg(test)]
+pub(super) async fn mutate_storage_entries(
+    storage: &dyn StoragePort,
+    op_id: OpId,
+    stage: StorageStage,
+    key: DhtKeyId,
+    mutation: &StorageMutation,
+) -> Result<(), DhtIoError> {
+    mutate_storage_with(storage, op_id, stage, key, mutation, None, None).await
 }
