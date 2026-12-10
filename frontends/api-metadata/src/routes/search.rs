@@ -333,58 +333,116 @@ pub struct UserHit {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SearchTypes {
-    documents: bool,
-    buckets: bool,
-    groups: bool,
-    users: bool,
-}
+#[utoipa::path(
+    get,
+    path = "/search",
+    tag = "search",
+    summary = "Search documents, buckets, groups and users",
+    description = r#"Searches documents, buckets, groups and users concurrently and returns one sectioned answer.
 
-impl SearchTypes {
-    fn all() -> Self {
-        Self {
-            documents: true,
-            buckets: true,
-            groups: true,
-            users: true,
-        }
-    }
+**Authentication**: realm bearer token. Each section is authorized on its own terms: every node
+filters its own document and bucket hits, a group hit is filtered against READ on the group's data
+so a caller never learns of a group it may not read, and the user directory searches only public profile fields.
 
-    fn count(&self) -> usize {
-        self.documents as usize + self.buckets as usize + self.groups as usize + self.users as usize
-    }
-}
-
-fn parse_search_types(types: Option<&str>) -> ServerResult<SearchTypes> {
-    let Some(types) = types else {
-        return Ok(SearchTypes::all());
-    };
-    let mut selected = SearchTypes {
-        documents: false,
-        buckets: false,
-        groups: false,
-        users: false,
-    };
-    let mut any = false;
-    for value in types.split(',').map(str::trim) {
-        if value.is_empty() {
-            continue;
-        }
-        match value {
-            SEARCH_TYPE_DOCUMENTS => selected.documents = true,
-            SEARCH_TYPE_BUCKETS => selected.buckets = true,
-            SEARCH_TYPE_GROUPS => selected.groups = true,
-            SEARCH_TYPE_USERS => selected.users = true,
-            _ => return Err(ServerError::BadRequest),
-        }
-        any = true;
-    }
-    if any {
-        Ok(selected)
-    } else {
-        Ok(SearchTypes::all())
-    }
+**Behavior**
+- Documents and buckets fan out over at most 32 of the realm's serving nodes under one shared
+  deadline of about 12 seconds; groups are matched locally.
+- A path-restricted caller or a realm policy denial omits the `users` section.
+  A section that was not requested is omitted.
+- An answer can be partial and is still 200: for documents and buckets a non-zero `nodes_failed`
+  means hits may be missing rather than absent.
+- Documents set `truncated` when paging stopped at the server-side depth cap, groups when the
+  per-hit visibility scan hit its round cap with matches still pending.
+- Paging is per section and only for a single-type request: pass the section's `next_cursor` back
+  as `cursor`, and a missing `next_cursor` means that section is exhausted.
+- A bucket cursor continues the same query across nodes.
+- A document cursor is a signed token bound to the exact query and filters, a group cursor is the
+  last returned group id as a ULID, and a user cursor is the last returned user id in its
+  `ulid@realm` form."#,
+    params(
+        ("q" = String, Query, description = "Search query; trimmed, minimum 2 characters, matched as a substring for buckets, groups and users and as a full-text query for documents"),
+        ("types" = Option<String>, Query, description = "Comma-separated subset of documents,buckets,groups,users. Defaults to all four; empty entries are ignored and an unknown type returns 400"),
+        ("limit" = Option<usize>, Query, description = "Per-section page size (default 10, clamped to 1..=100, and additionally capped at 50 for the buckets section)"),
+        ("cursor" = Option<String>, Query, description = "Opaque continuation token from the same section's next_cursor; only accepted when exactly one type is requested"),
+        ("group_id" = Option<String>, Query, description = "Documents-only: restrict metadata hits to a single group id, given as a ULID; a malformed id returns 400"),
+        ("conforms_to" = Option<String>, Query, description = "Documents-only: exact RO-Crate conformsTo specification or Profile IRI, such as the https://w3id.org/ro/crate/1.3 specification or an https://w3id.org/aruna/profile/{id} Profile"),
+        ("mode" = Option<MetadataQueryMode>, Query, description = "Documents-only: local restricts the document search to this node, distributed fans out over the realm; defaults to distributed")
+    ),
+    responses(
+        (
+            status = 200,
+            description = "Sectioned search results; a section is authoritative only when its failure counters are zero",
+            body = SearchResponse,
+            example = json!({
+                "documents": {
+                    "hits": [
+                        {
+                            "document_id": "01JMETADATA0123456789ABCDE",
+                            "group_id": "01JABCDEF0123456789ABCDEFG",
+                            "document_path": "datasets/rna-seq",
+                            "graph_iri": "https://node.example.test/api/v1/metadata/01JMETADATA0123456789ABCDE",
+                            "subject_iri": "https://node.example.test/api/v1/metadata/01JMETADATA0123456789ABCDE#root",
+                            "score": 4.5,
+                            "title": "RNA-seq reference run",
+                            "snippet": "reference run of the RNA-seq pipeline",
+                            "subject_types": ["http://schema.org/Dataset"]
+                        }
+                    ],
+                    "next_cursor": "eyJ3IjoiMDFKTUVUQURBVEEwMTIzNDU2Nzg5QUJDREUifQ",
+                    "nodes_queried": 3,
+                    "nodes_failed": 0,
+                    "truncated": false
+                },
+                "buckets": {
+                    "hits": [
+                        {
+                            "arn": "arn:aruna:cmVhbG0tZXhhbXBsZS0wMTIzNDU2Nzg5YWJjZGVmZ2g:1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978:s3/lab-raw",
+                            "bucket": "lab-raw",
+                            "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
+                            "group_id": "01JABCDEF0123456789ABCDEFG",
+                            "group_name": "Lab A",
+                            "created_at": "2026-04-09T14:23:11.123+00:00"
+                        }
+                    ],
+                    "nodes_queried": 3,
+                    "nodes_failed": 0,
+                    "failed_nodes": []
+                },
+                "groups": {
+                    "hits": [
+                        {
+                            "group_id": "01JABCDEF0123456789ABCDEFG",
+                            "display_name": "Lab A"
+                        }
+                    ],
+                    "truncated": false
+                },
+                "users": {
+                    "hits": [
+                        {
+                            "user_id": "01JUSER0123456789ABCDEFGHI@cmVhbG0tZXhhbXBsZS0wMTIzNDU2Nzg5YWJjZGVmZ2g",
+                            "name": "example-user"
+                        }
+                    ]
+                }
+            })
+        ),
+        (status = 400, description = "Query shorter than 2 characters, unknown type, malformed group id, or a cursor that is malformed, sent with more than one type, or does not match the original query", body = ErrorResponse),
+        (status = 403, description = "Token belongs to another realm", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn unified_search(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
+    Query(params): Query<SearchParams>,
+) -> ServerResult<(StatusCode, Json<SearchResponse>)> {
+    let bearer = bearer_token.map(|carrier| carrier.as_str().to_string());
+    Ok((
+        StatusCode::OK,
+        Json(run_unified(&state, &auth, bearer, params).await?),
+    ))
 }
 
 #[utoipa::path(
@@ -680,214 +738,6 @@ pub async fn object_search(
     Ok((StatusCode::OK, Json(map_search_response(result, mode))))
 }
 
-fn map_search_response(result: ObjectExecution, mode: ObjectMode) -> ObjectResponse {
-    let oldest_observed_at = result
-        .partitions
-        .iter()
-        .map(|partition| partition.observed_at)
-        .min()
-        .map(format_system_time);
-    let mut failed_partitions = result
-        .fanout_stats
-        .failed_partitions
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    if result.fanout_stats.discovery_failed {
-        failed_partitions.push("partition-discovery".to_string());
-    }
-    if result.omitted_partitions > 0 {
-        failed_partitions.push("fanout-cap".to_string());
-    }
-    let truncated = result.next_cursor.is_some();
-    ObjectResponse {
-        hits: result
-            .hits
-            .into_iter()
-            .map(|hit| ObjectHit {
-                kind: ObjectResultKind::Object,
-                mode,
-                issuer_node_id: hit.node_id.to_string(),
-                group_id: hit.group_id.to_string(),
-                bucket: hit.bucket,
-                key: hit.key,
-                content_w3id: hit.content_w3id,
-                checksum: hit.checksum.map(|checksum| ObjectSearchChecksum {
-                    algorithm: checksum.algorithm,
-                    value: checksum.value,
-                }),
-                size: hit.size,
-                updated_at: hit.updated_at.map(format_system_time),
-                metadata: hit.metadata,
-            })
-            .collect(),
-        next_cursor: result.next_cursor,
-        coverage: ObjectCoverage {
-            scope: match mode {
-                ObjectMode::Local => ObjectScope::ThisNode,
-                ObjectMode::DistributedBestEffort | ObjectMode::DistributedStrict => {
-                    ObjectScope::Realm
-                }
-            },
-            mode,
-            index_freshness: ObjectIndexFreshness {
-                source: "live_heads".to_string(),
-                as_of: format_system_time(result.as_of),
-                oldest_observed_at,
-            },
-            nodes_queried: result.fanout_stats.nodes_queried,
-            nodes_failed: result.fanout_stats.nodes_failed,
-            failed_partitions,
-            omitted_partitions: result.omitted_partitions,
-            incomplete_ranges: result.incomplete_ranges,
-            index_progress: (result.index_progress.into_iter())
-                .map(|(node_id, range_id, progress)| RangeIndexProgress {
-                    node_id: node_id.to_string(),
-                    range_id: range_id.to_string(),
-                    ready: progress.ready,
-                    indexed_keys: progress.indexed,
-                    keys: progress.keys,
-                })
-                .collect(),
-            partial_ranges: (result.partial_ranges.into_iter())
-                .map(|(node_id, range_id, indexed_through)| PartialRange {
-                    node_id: node_id.to_string(),
-                    range_id: range_id.to_string(),
-                    indexed_through,
-                })
-                .collect(),
-            complete: result.complete,
-            truncated,
-            partitions: result
-                .partitions
-                .into_iter()
-                .map(|partition| ObjectPartitionCoverage {
-                    node_id: partition.node_id.to_string(),
-                    observed_at: format_system_time(partition.observed_at),
-                    truncated: partition.truncated,
-                })
-                .collect(),
-            changed_keys: result.changed_keys,
-        },
-    }
-}
-
-fn format_system_time(time: std::time::SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339()
-}
-
-#[utoipa::path(
-    get,
-    path = "/search",
-    tag = "search",
-    summary = "Search documents, buckets, groups and users",
-    description = r#"Searches documents, buckets, groups and users concurrently and returns one sectioned answer.
-
-**Authentication**: realm bearer token. Each section is authorized on its own terms: every node
-filters its own document and bucket hits, a group hit is filtered against READ on the group's data
-so a caller never learns of a group it may not read, and the user directory searches only public profile fields.
-
-**Behavior**
-- Documents and buckets fan out over at most 32 of the realm's serving nodes under one shared
-  deadline of about 12 seconds; groups are matched locally.
-- A path-restricted caller or a realm policy denial omits the `users` section.
-  A section that was not requested is omitted.
-- An answer can be partial and is still 200: for documents and buckets a non-zero `nodes_failed`
-  means hits may be missing rather than absent.
-- Documents set `truncated` when paging stopped at the server-side depth cap, groups when the
-  per-hit visibility scan hit its round cap with matches still pending.
-- Paging is per section and only for a single-type request: pass the section's `next_cursor` back
-  as `cursor`, and a missing `next_cursor` means that section is exhausted.
-- A bucket cursor continues the same query across nodes.
-- A document cursor is a signed token bound to the exact query and filters, a group cursor is the
-  last returned group id as a ULID, and a user cursor is the last returned user id in its
-  `ulid@realm` form."#,
-    params(
-        ("q" = String, Query, description = "Search query; trimmed, minimum 2 characters, matched as a substring for buckets, groups and users and as a full-text query for documents"),
-        ("types" = Option<String>, Query, description = "Comma-separated subset of documents,buckets,groups,users. Defaults to all four; empty entries are ignored and an unknown type returns 400"),
-        ("limit" = Option<usize>, Query, description = "Per-section page size (default 10, clamped to 1..=100, and additionally capped at 50 for the buckets section)"),
-        ("cursor" = Option<String>, Query, description = "Opaque continuation token from the same section's next_cursor; only accepted when exactly one type is requested"),
-        ("group_id" = Option<String>, Query, description = "Documents-only: restrict metadata hits to a single group id, given as a ULID; a malformed id returns 400"),
-        ("conforms_to" = Option<String>, Query, description = "Documents-only: exact RO-Crate conformsTo specification or Profile IRI, such as the https://w3id.org/ro/crate/1.3 specification or an https://w3id.org/aruna/profile/{id} Profile"),
-        ("mode" = Option<MetadataQueryMode>, Query, description = "Documents-only: local restricts the document search to this node, distributed fans out over the realm; defaults to distributed")
-    ),
-    responses(
-        (
-            status = 200,
-            description = "Sectioned search results; a section is authoritative only when its failure counters are zero",
-            body = SearchResponse,
-            example = json!({
-                "documents": {
-                    "hits": [
-                        {
-                            "document_id": "01JMETADATA0123456789ABCDE",
-                            "group_id": "01JABCDEF0123456789ABCDEFG",
-                            "document_path": "datasets/rna-seq",
-                            "graph_iri": "https://node.example.test/api/v1/metadata/01JMETADATA0123456789ABCDE",
-                            "subject_iri": "https://node.example.test/api/v1/metadata/01JMETADATA0123456789ABCDE#root",
-                            "score": 4.5,
-                            "title": "RNA-seq reference run",
-                            "snippet": "reference run of the RNA-seq pipeline",
-                            "subject_types": ["http://schema.org/Dataset"]
-                        }
-                    ],
-                    "next_cursor": "eyJ3IjoiMDFKTUVUQURBVEEwMTIzNDU2Nzg5QUJDREUifQ",
-                    "nodes_queried": 3,
-                    "nodes_failed": 0,
-                    "truncated": false
-                },
-                "buckets": {
-                    "hits": [
-                        {
-                            "arn": "arn:aruna:cmVhbG0tZXhhbXBsZS0wMTIzNDU2Nzg5YWJjZGVmZ2g:1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978:s3/lab-raw",
-                            "bucket": "lab-raw",
-                            "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
-                            "group_id": "01JABCDEF0123456789ABCDEFG",
-                            "group_name": "Lab A",
-                            "created_at": "2026-04-09T14:23:11.123+00:00"
-                        }
-                    ],
-                    "nodes_queried": 3,
-                    "nodes_failed": 0,
-                    "failed_nodes": []
-                },
-                "groups": {
-                    "hits": [
-                        {
-                            "group_id": "01JABCDEF0123456789ABCDEFG",
-                            "display_name": "Lab A"
-                        }
-                    ],
-                    "truncated": false
-                },
-                "users": {
-                    "hits": [
-                        {
-                            "user_id": "01JUSER0123456789ABCDEFGHI@cmVhbG0tZXhhbXBsZS0wMTIzNDU2Nzg5YWJjZGVmZ2g",
-                            "name": "example-user"
-                        }
-                    ]
-                }
-            })
-        ),
-        (status = 400, description = "Query shorter than 2 characters, unknown type, malformed group id, or a cursor that is malformed, sent with more than one type, or does not match the original query", body = ErrorResponse),
-        (status = 403, description = "Token belongs to another realm", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn unified_search(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Query(params): Query<SearchParams>,
-) -> ServerResult<(StatusCode, Json<SearchResponse>)> {
-    let bearer = bearer_token.map(|carrier| carrier.as_str().to_string());
-    Ok((
-        StatusCode::OK,
-        Json(run_unified(&state, &auth, bearer, params).await?),
-    ))
-}
-
 pub async fn run_unified(
     state: &ServerState,
     auth: &AuthContext,
@@ -949,6 +799,60 @@ pub async fn run_unified(
         groups: groups?,
         users: users?,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchTypes {
+    documents: bool,
+    buckets: bool,
+    groups: bool,
+    users: bool,
+}
+
+impl SearchTypes {
+    fn all() -> Self {
+        Self {
+            documents: true,
+            buckets: true,
+            groups: true,
+            users: true,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.documents as usize + self.buckets as usize + self.groups as usize + self.users as usize
+    }
+}
+
+fn parse_search_types(types: Option<&str>) -> ServerResult<SearchTypes> {
+    let Some(types) = types else {
+        return Ok(SearchTypes::all());
+    };
+    let mut selected = SearchTypes {
+        documents: false,
+        buckets: false,
+        groups: false,
+        users: false,
+    };
+    let mut any = false;
+    for value in types.split(',').map(str::trim) {
+        if value.is_empty() {
+            continue;
+        }
+        match value {
+            SEARCH_TYPE_DOCUMENTS => selected.documents = true,
+            SEARCH_TYPE_BUCKETS => selected.buckets = true,
+            SEARCH_TYPE_GROUPS => selected.groups = true,
+            SEARCH_TYPE_USERS => selected.users = true,
+            _ => return Err(ServerError::BadRequest),
+        }
+        any = true;
+    }
+    if any {
+        Ok(selected)
+    } else {
+        Ok(SearchTypes::all())
+    }
 }
 
 async fn run_buckets(
@@ -1195,6 +1099,102 @@ async fn run_users(
             .collect(),
         next_cursor: output.next_start_after,
     }))
+}
+
+fn map_search_response(result: ObjectExecution, mode: ObjectMode) -> ObjectResponse {
+    let oldest_observed_at = result
+        .partitions
+        .iter()
+        .map(|partition| partition.observed_at)
+        .min()
+        .map(format_system_time);
+    let mut failed_partitions = result
+        .fanout_stats
+        .failed_partitions
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    if result.fanout_stats.discovery_failed {
+        failed_partitions.push("partition-discovery".to_string());
+    }
+    if result.omitted_partitions > 0 {
+        failed_partitions.push("fanout-cap".to_string());
+    }
+    let truncated = result.next_cursor.is_some();
+    ObjectResponse {
+        hits: result
+            .hits
+            .into_iter()
+            .map(|hit| ObjectHit {
+                kind: ObjectResultKind::Object,
+                mode,
+                issuer_node_id: hit.node_id.to_string(),
+                group_id: hit.group_id.to_string(),
+                bucket: hit.bucket,
+                key: hit.key,
+                content_w3id: hit.content_w3id,
+                checksum: hit.checksum.map(|checksum| ObjectSearchChecksum {
+                    algorithm: checksum.algorithm,
+                    value: checksum.value,
+                }),
+                size: hit.size,
+                updated_at: hit.updated_at.map(format_system_time),
+                metadata: hit.metadata,
+            })
+            .collect(),
+        next_cursor: result.next_cursor,
+        coverage: ObjectCoverage {
+            scope: match mode {
+                ObjectMode::Local => ObjectScope::ThisNode,
+                ObjectMode::DistributedBestEffort | ObjectMode::DistributedStrict => {
+                    ObjectScope::Realm
+                }
+            },
+            mode,
+            index_freshness: ObjectIndexFreshness {
+                source: "live_heads".to_string(),
+                as_of: format_system_time(result.as_of),
+                oldest_observed_at,
+            },
+            nodes_queried: result.fanout_stats.nodes_queried,
+            nodes_failed: result.fanout_stats.nodes_failed,
+            failed_partitions,
+            omitted_partitions: result.omitted_partitions,
+            incomplete_ranges: result.incomplete_ranges,
+            index_progress: (result.index_progress.into_iter())
+                .map(|(node_id, range_id, progress)| RangeIndexProgress {
+                    node_id: node_id.to_string(),
+                    range_id: range_id.to_string(),
+                    ready: progress.ready,
+                    indexed_keys: progress.indexed,
+                    keys: progress.keys,
+                })
+                .collect(),
+            partial_ranges: (result.partial_ranges.into_iter())
+                .map(|(node_id, range_id, indexed_through)| PartialRange {
+                    node_id: node_id.to_string(),
+                    range_id: range_id.to_string(),
+                    indexed_through,
+                })
+                .collect(),
+            complete: result.complete,
+            truncated,
+            partitions: result
+                .partitions
+                .into_iter()
+                .map(|partition| ObjectPartitionCoverage {
+                    node_id: partition.node_id.to_string(),
+                    observed_at: format_system_time(partition.observed_at),
+                    truncated: partition.truncated,
+                })
+                .collect(),
+            changed_keys: result.changed_keys,
+        },
+    }
+}
+
+fn format_system_time(time: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339()
 }
 
 #[cfg(test)]
