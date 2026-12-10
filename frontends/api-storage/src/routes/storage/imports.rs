@@ -149,85 +149,62 @@ pub struct RunImportResponse {
     pub job_id: String,
 }
 
-fn rfc3339(at_ms: u64) -> String {
-    let at = UNIX_EPOCH + Duration::from_millis(at_ms);
-    chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339()
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct RenameFileResponse {
+    /// Path of the file in the backend now.
+    pub from: String,
+    /// Path the file gets under the rule's current pattern.
+    pub to: String,
+    /// The caller may write the file's key, so the rename renames it.
+    pub writable: bool,
 }
 
-fn millis(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
+/// One page of the files a rename renames.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, utoipa::IntoParams)]
+pub struct RenamePageQuery {
+    /// Only keys that contain this text.
+    pub filter: Option<String>,
+    /// Files per page: 1 to 1000, default 100.
+    pub limit: Option<usize>,
+    /// The `next` value of the page before.
+    pub after: Option<String>,
 }
 
-pub(super) async fn admin_of_group(
-    state: &ServerState,
-    auth: AuthContext,
-    group_id: &str,
-) -> ServerResult<(Ulid, AuthContext)> {
-    let group_id = parse_group_id(group_id)?;
-    ensure_group_admin(state, &auth, group_id).await?;
-    Ok((group_id, auth))
+/// What a rename would do, from the rule's own record of its files.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct RenamePlanResponse {
+    /// Bytes of the `count` files.
+    pub bytes: u64,
+    /// Of them, files that pass through the node, and their bytes: all files of a storage other
+    /// than S3; on S3 those without a recorded ETag that are over 1 GiB or have no stored MD5.
+    pub streamed_files: u64,
+    pub streamed_bytes: u64,
+    /// Of them, files whose new name another file of the rule already holds; they fail.
+    pub taken_files: u64,
+    /// Of them, files the caller may read but not write; they keep their name.
+    pub withheld_files: u64,
+    /// The rule's other files, which keep their name, and their bytes.
+    pub unchanged_files: u64,
+    pub unchanged_bytes: u64,
 }
 
-pub(super) async fn existing_rule(
-    state: &ServerState,
-    group_id: Ulid,
-    import_id: &str,
-) -> ServerResult<BackendImport> {
-    let import_id = Ulid::from_str(import_id).map_err(|_| ServerError::BadRequest)?;
-    drive(
-        ReadImportOperation::new(group_id, import_id),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?
-    .ok_or(ServerError::NotFound)
-}
-
-async fn describe(state: &ServerState, rule: BackendImport) -> ServerResult<ImportResponse> {
-    let run = drive(LastRunOperation::new(&rule), &state.get_ctx())
-        .await
-        .map_err(ServerError::from)?;
-    let since = rule.last_started_ms.unwrap_or(millis(rule.created_at));
-    let now = unix_timestamp_millis();
-    let next_run_at = rule
-        .schedule
-        .as_deref()
-        .and_then(|schedule| next_due(schedule, since))
-        .map(|due| rfc3339(due.max(now)));
-    Ok(ImportResponse {
-        import_id: rule.import_id.to_string(),
-        group_id: rule.group_id.to_string(),
-        backend_id: rule.backend_id.to_string(),
-        backend_prefix: rule.backend_prefix,
-        bucket: rule.bucket,
-        key_prefix: rule.key_prefix,
-        write_backend_id: rule.write_backend_id.map(|id| id.to_string()),
-        write_prefix: rule.write_prefix,
-        write_pattern: rule.write_pattern,
-        schedule: rule.schedule,
-        next_run_at,
-        created_at: rfc3339(millis(rule.created_at)),
-        updated_at: rfc3339(millis(rule.updated_at)),
-        last_run: run.map(|run| ImportRunResponse {
-            job_id: run.job_id.to_string(),
-            state: run.state.name().to_string(),
-            started_at: rfc3339(run.started_ms),
-            imported: run.checkpoint.imported,
-            skipped: run.checkpoint.skipped,
-            failed: run.checkpoint.failed,
-            errors: run
-                .checkpoint
-                .errors
-                .into_iter()
-                .map(|failure| ImportFailureResponse {
-                    key: failure.key,
-                    error: failure.error,
-                })
-                .collect(),
-            error: run.error,
-        }),
-    })
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct ImportRenamesResponse {
+    /// Files of the rule that an earlier pattern named and that a rename would give their
+    /// current name, as far as the caller may read their keys.
+    pub count: u64,
+    /// Always `true`: the plan covers every file of the rule.
+    pub complete: bool,
+    /// The rest of the plan.
+    pub plan: RenamePlanResponse,
+    /// One page of them.
+    pub files: Vec<RenameFileResponse>,
+    /// Cursor of the next page; omitted on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// Progress of the last move of the rule's folder on this node; absent before any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<MigrationProgress>,
 }
 
 #[utoipa::path(
@@ -691,64 +668,6 @@ pub async fn run_import(
     Ok((StatusCode::ACCEPTED, Json(RunImportResponse { job_id })))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct RenameFileResponse {
-    /// Path of the file in the backend now.
-    pub from: String,
-    /// Path the file gets under the rule's current pattern.
-    pub to: String,
-    /// The caller may write the file's key, so the rename renames it.
-    pub writable: bool,
-}
-
-/// One page of the files a rename renames.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, utoipa::IntoParams)]
-pub struct RenamePageQuery {
-    /// Only keys that contain this text.
-    pub filter: Option<String>,
-    /// Files per page: 1 to 1000, default 100.
-    pub limit: Option<usize>,
-    /// The `next` value of the page before.
-    pub after: Option<String>,
-}
-
-/// What a rename would do, from the rule's own record of its files.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct RenamePlanResponse {
-    /// Bytes of the `count` files.
-    pub bytes: u64,
-    /// Of them, files that pass through the node, and their bytes: all files of a storage other
-    /// than S3; on S3 those without a recorded ETag that are over 1 GiB or have no stored MD5.
-    pub streamed_files: u64,
-    pub streamed_bytes: u64,
-    /// Of them, files whose new name another file of the rule already holds; they fail.
-    pub taken_files: u64,
-    /// Of them, files the caller may read but not write; they keep their name.
-    pub withheld_files: u64,
-    /// The rule's other files, which keep their name, and their bytes.
-    pub unchanged_files: u64,
-    pub unchanged_bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct ImportRenamesResponse {
-    /// Files of the rule that an earlier pattern named and that a rename would give their
-    /// current name, as far as the caller may read their keys.
-    pub count: u64,
-    /// Always `true`: the plan covers every file of the rule.
-    pub complete: bool,
-    /// The rest of the plan.
-    pub plan: RenamePlanResponse,
-    /// One page of them.
-    pub files: Vec<RenameFileResponse>,
-    /// Cursor of the next page; omitted on the last page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next: Option<String>,
-    /// Progress of the last move of the rule's folder on this node; absent before any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub progress: Option<MigrationProgress>,
-}
-
 #[utoipa::path(
     get,
     path = "/data/groups/{group_id}/storage/imports/{import_id}/rename",
@@ -999,6 +918,87 @@ pub async fn start_renames(
             progress: record.into(),
         }),
     ))
+}
+
+pub(super) async fn admin_of_group(
+    state: &ServerState,
+    auth: AuthContext,
+    group_id: &str,
+) -> ServerResult<(Ulid, AuthContext)> {
+    let group_id = parse_group_id(group_id)?;
+    ensure_group_admin(state, &auth, group_id).await?;
+    Ok((group_id, auth))
+}
+
+async fn describe(state: &ServerState, rule: BackendImport) -> ServerResult<ImportResponse> {
+    let run = drive(LastRunOperation::new(&rule), &state.get_ctx())
+        .await
+        .map_err(ServerError::from)?;
+    let since = rule.last_started_ms.unwrap_or(millis(rule.created_at));
+    let now = unix_timestamp_millis();
+    let next_run_at = rule
+        .schedule
+        .as_deref()
+        .and_then(|schedule| next_due(schedule, since))
+        .map(|due| rfc3339(due.max(now)));
+    Ok(ImportResponse {
+        import_id: rule.import_id.to_string(),
+        group_id: rule.group_id.to_string(),
+        backend_id: rule.backend_id.to_string(),
+        backend_prefix: rule.backend_prefix,
+        bucket: rule.bucket,
+        key_prefix: rule.key_prefix,
+        write_backend_id: rule.write_backend_id.map(|id| id.to_string()),
+        write_prefix: rule.write_prefix,
+        write_pattern: rule.write_pattern,
+        schedule: rule.schedule,
+        next_run_at,
+        created_at: rfc3339(millis(rule.created_at)),
+        updated_at: rfc3339(millis(rule.updated_at)),
+        last_run: run.map(|run| ImportRunResponse {
+            job_id: run.job_id.to_string(),
+            state: run.state.name().to_string(),
+            started_at: rfc3339(run.started_ms),
+            imported: run.checkpoint.imported,
+            skipped: run.checkpoint.skipped,
+            failed: run.checkpoint.failed,
+            errors: run
+                .checkpoint
+                .errors
+                .into_iter()
+                .map(|failure| ImportFailureResponse {
+                    key: failure.key,
+                    error: failure.error,
+                })
+                .collect(),
+            error: run.error,
+        }),
+    })
+}
+
+fn millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+fn rfc3339(at_ms: u64) -> String {
+    let at = UNIX_EPOCH + Duration::from_millis(at_ms);
+    chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339()
+}
+
+pub(super) async fn existing_rule(
+    state: &ServerState,
+    group_id: Ulid,
+    import_id: &str,
+) -> ServerResult<BackendImport> {
+    let import_id = Ulid::from_str(import_id).map_err(|_| ServerError::BadRequest)?;
+    drive(
+        ReadImportOperation::new(group_id, import_id),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?
+    .ok_or(ServerError::NotFound)
 }
 
 #[cfg(test)]
