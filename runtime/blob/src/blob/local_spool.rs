@@ -27,79 +27,6 @@ const MIB: u64 = 1024 * 1024;
 /// Bytes read from a spool file per chunk of its stream.
 const READ_CHUNK: u64 = 256 * 1024;
 
-/// One spool file with the capacity it holds. Fields drop in order, so the file is closed
-/// before its permits return; every file call moves the whole value to a blocking thread
-/// and back, so a dropped stream never releases capacity while that thread still writes.
-struct SpoolFile {
-    file: File,
-    _bytes: OwnedSemaphorePermit,
-    _slot: OwnedSemaphorePermit,
-}
-
-/// Creates `dir` when missing and checks that it takes unnamed files.
-pub(super) fn prepare_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    unnamed_file(dir).map(drop)
-}
-
-/// An unnamed file in `dir`; it is refused unless the system confirms it has no name left.
-fn unnamed_file(dir: &Path) -> std::io::Result<File> {
-    let file = tempfile::tempfile_in(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if file.metadata()?.nlink() != 0 {
-            return Err(std::io::Error::other("the spool file kept a name"));
-        }
-    }
-    Ok(file)
-}
-
-/// Runs `work` on the spool file on a blocking thread and hands the file back.
-async fn on_file<T, F>(spool: SpoolFile, work: F) -> Result<(SpoolFile, T), BlobError>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut File) -> std::io::Result<T> + Send + 'static,
-{
-    let joined = tokio::task::spawn_blocking(move || {
-        let mut spool = spool;
-        work(&mut spool.file).map(|value| (spool, value))
-    })
-    .await;
-    match joined {
-        Ok(Ok(done)) => Ok(done),
-        Ok(Err(error)) => Err(BlobError::WriteError(format!("spool file failed: {error}"))),
-        Err(error) => Err(BlobError::WriteError(format!(
-            "spool file task failed: {error}"
-        ))),
-    }
-}
-
-/// Streams `range` of the spool file; the file and its capacity go when the stream ends.
-fn read_stream(spool: SpoolFile, range: Range<u64>) -> BackendStream<Result<Bytes, StreamError>> {
-    let chunks = stream::try_unfold(
-        (Some(spool), range.start, range.end),
-        |(spool, position, end)| async move {
-            let Some(spool) = spool.filter(|_| position < end) else {
-                return Ok(None);
-            };
-            let length = (end - position).min(READ_CHUNK);
-            let (spool, bytes) = on_file(spool, move |file| {
-                file.seek(SeekFrom::Start(position))?;
-                let mut bytes = vec![0; length as usize];
-                file.read_exact(&mut bytes)?;
-                Ok(bytes)
-            })
-            .await
-            .map_err(|error| BlobError::ReadError(error.reason()))?;
-            let next = position + length;
-            let spool = (next < end).then_some(spool);
-            Ok::<_, BlobError>(Some((Bytes::from(bytes), (spool, next, end))))
-        },
-    );
-    BackendStream::new(chunks)
-}
-
 impl BlobHandler {
     /// Spools exactly `size` bytes of `blob`, then answers their hashes and a stream of
     /// `range`. Capacity is taken before the first write and refused, never awaited.
@@ -210,6 +137,79 @@ impl BlobHandler {
         let (spool, ()) = on_file(spool, |file| file.flush()).await?;
         Ok((spool, hasher))
     }
+}
+
+/// Creates `dir` when missing and checks that it takes unnamed files.
+pub(super) fn prepare_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    unnamed_file(dir).map(drop)
+}
+
+/// One spool file with the capacity it holds. Fields drop in order, so the file is closed
+/// before its permits return; every file call moves the whole value to a blocking thread
+/// and back, so a dropped stream never releases capacity while that thread still writes.
+struct SpoolFile {
+    file: File,
+    _bytes: OwnedSemaphorePermit,
+    _slot: OwnedSemaphorePermit,
+}
+
+/// An unnamed file in `dir`; it is refused unless the system confirms it has no name left.
+fn unnamed_file(dir: &Path) -> std::io::Result<File> {
+    let file = tempfile::tempfile_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 0 {
+            return Err(std::io::Error::other("the spool file kept a name"));
+        }
+    }
+    Ok(file)
+}
+
+/// Runs `work` on the spool file on a blocking thread and hands the file back.
+async fn on_file<T, F>(spool: SpoolFile, work: F) -> Result<(SpoolFile, T), BlobError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut File) -> std::io::Result<T> + Send + 'static,
+{
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut spool = spool;
+        work(&mut spool.file).map(|value| (spool, value))
+    })
+    .await;
+    match joined {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(error)) => Err(BlobError::WriteError(format!("spool file failed: {error}"))),
+        Err(error) => Err(BlobError::WriteError(format!(
+            "spool file task failed: {error}"
+        ))),
+    }
+}
+
+/// Streams `range` of the spool file; the file and its capacity go when the stream ends.
+fn read_stream(spool: SpoolFile, range: Range<u64>) -> BackendStream<Result<Bytes, StreamError>> {
+    let chunks = stream::try_unfold(
+        (Some(spool), range.start, range.end),
+        |(spool, position, end)| async move {
+            let Some(spool) = spool.filter(|_| position < end) else {
+                return Ok(None);
+            };
+            let length = (end - position).min(READ_CHUNK);
+            let (spool, bytes) = on_file(spool, move |file| {
+                file.seek(SeekFrom::Start(position))?;
+                let mut bytes = vec![0; length as usize];
+                file.read_exact(&mut bytes)?;
+                Ok(bytes)
+            })
+            .await
+            .map_err(|error| BlobError::ReadError(error.reason()))?;
+            let next = position + length;
+            let spool = (next < end).then_some(spool);
+            Ok::<_, BlobError>(Some((Bytes::from(bytes), (spool, next, end))))
+        },
+    );
+    BackendStream::new(chunks)
 }
 
 #[cfg(test)]
