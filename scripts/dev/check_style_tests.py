@@ -2,6 +2,7 @@
 """Self-tests for check_style.py. Plain Python; no Rust toolchain or build."""
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
+import json
 import os
 import sys
 import tempfile
@@ -658,6 +659,14 @@ class FolderTest(TreeTest):
 
 
 class FixtureSourceTest(TreeTest):
+    def setUp(self):
+        self.saved = dict(check_style.ORDER_EXCEPTIONS)
+        check_style.ORDER_EXCEPTIONS.clear()
+
+    def tearDown(self):
+        check_style.ORDER_EXCEPTIONS.clear()
+        check_style.ORDER_EXCEPTIONS.update(self.saved)
+
     def sources(self, tree):
         with tempfile.TemporaryDirectory() as tmp:
             for relpath, text in tree:
@@ -998,6 +1007,208 @@ class OrphanTest(unittest.TestCase):
         self.assertEqual(
             self.orphans(tree),
             [("file", "pkg/src/orphan.rs", 0, "unreferenced Rust source file under src/")],
+        )
+
+
+def order_rules(text):
+    masked, _comments, attrs, tokens = check_style.mask_source(text)
+    findings = check_style.order_findings("pkg/src/probe.rs", text, masked, attrs, tokens)
+    return [finding[3].split(":", 1)[0] for finding in findings]
+
+
+def operation(helpers, lines, after=""):
+    """An operation file with `helpers` of `lines` lines between the struct and its trait impl."""
+    body = "\n".join("        let _ = 1;" for _ in range(lines))
+    return (
+        "pub struct Probe;\n"
+        f"impl Probe {{\n    pub fn new() -> Self {{\n        Probe\n    }}\n{helpers.format(body=body)}}}\n"
+        f"impl Operation for Probe {{}}\n{after}"
+    )
+
+
+class OrderTest(unittest.TestCase):
+    def test_declarations_pass(self):
+        self.assertEqual(order_rules("mod a;\nuse b::C;\n\nfn tiny() {}\n"), [])
+
+    def test_declarations_fail(self):
+        self.assertEqual(order_rules("use a::B;\nfn tiny() {}\nuse c::D;\n"), ["declarations_first"])
+        self.assertEqual(order_rules("const LIMIT: u8 = 1;\nmod child;\n"), ["declarations_first"])
+
+    def test_macro_above(self):
+        text = "macro_rules! probe {\n    () => {};\n}\nmod child;\nuse a::B;\nfn tiny() {}\n"
+        self.assertEqual(order_rules(text), [])
+
+    def test_test_use(self):
+        text = "use a::B;\n#[cfg(test)]\nuse c::D;\nmod child;\nfn tiny() {}\n"
+        self.assertEqual(order_rules(text), [])
+
+    def test_tests_pass(self):
+        text = "fn tiny() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {}\n}\n"
+        self.assertEqual(order_rules(text), [])
+
+    def test_tests_fail(self):
+        self.assertEqual(order_rules("#[cfg(test)]\nmod tests {}\nfn tiny() {}\n"), ["tests_last"])
+        self.assertEqual(order_rules("#[test]\nfn runs() {}\nfn tiny() {}\n"), ["tests_last"])
+
+    def test_test_declaration(self):
+        text = "mod a;\n#[cfg(test)]\nmod a_tests;\nmod b;\nfn tiny() {}\n"
+        self.assertEqual(order_rules(text), [])
+
+    def test_test_twin(self):
+        text = "#[cfg(not(test))]\nconst LIMIT: u8 = 9;\n#[cfg(test)]\nconst LIMIT: u8 = 1;\nfn tiny() {}\n"
+        self.assertEqual(order_rules(text), [])
+
+    def test_main_pass(self):
+        text = "use a::B;\nmod child;\nconst LIMIT: u8 = 1;\ntype Port = u16;\nfn main() {}\nstruct Args;\n"
+        self.assertEqual(order_rules(text), [])
+
+    def test_main_fail(self):
+        self.assertEqual(order_rules("use a::B;\nstruct Args;\nfn main() {}\n"), ["main_first"])
+
+    def test_router_pass(self):
+        text = 'pub fn router() {}\n#[utoipa::path(get, path = "/items")]\npub async fn list_items() {}\n'
+        self.assertEqual(order_rules(text), [])
+
+    def test_router_fail(self):
+        text = '#[utoipa::path(get, path = "/items")]\npub async fn list_items() {}\npub fn router() {}\n'
+        self.assertEqual(order_rules(text), ["router_first"])
+
+    def test_overview_pass(self):
+        self.assertEqual(order_rules(operation("    fn check(&self) {{\n{body}\n    }}\n", 60)), [])
+        text = (
+            "pub struct Probe;\nimpl Operation for Probe {}\nimpl Probe {\n"
+            "    pub fn new() -> Self {\n        Probe\n    }\n    fn check(&self) {\n"
+            + "        let _ = 1;\n" * 120
+            + "    }\n}\n"
+        )
+        self.assertEqual(order_rules(text), [])
+
+    def test_overview_fail(self):
+        text = operation("    fn check(&self) {{\n{body}\n    }}\n", 90)
+        self.assertEqual(order_rules(text), ["operation_overview"])
+
+    def test_overview_free(self):
+        text = "pub struct Probe;\nfn check() {\n" + "    let _ = 1;\n" * 90 + "}\nimpl Operation for Probe {}\n"
+        self.assertEqual(order_rules(text), ["operation_overview"])
+
+    def test_overview_constructors(self):
+        named = operation("    fn with_limit(limit: u8) -> u8 {{\n{body}\n        limit\n    }}\n", 90)
+        returned = operation("    fn empty() -> Result<Self, Error> {{\n{body}\n        Ok(Probe)\n    }}\n", 90)
+        receiver = operation("    fn reset(&self) -> Self {{\n{body}\n        Probe\n    }}\n", 90)
+        self.assertEqual(order_rules(named), [])
+        self.assertEqual(order_rules(returned), [])
+        self.assertEqual(order_rules(receiver), ["operation_overview"])
+
+    def test_raw_string(self):
+        text = (
+            'pub struct Probe;\nconst TEXT: &str = r#"impl Operation for Probe {}"#;\n'
+            "impl Probe {\n    fn check(&self) {\n" + "        let _ = 1;\n" * 90 + "    }\n}\n"
+        )
+        self.assertEqual(order_rules(text), [])
+
+    def test_public_pass(self):
+        text = "pub struct Main;\nimpl Operation for Main {}\nstruct Step;\nimpl Operation for Step {}\n"
+        self.assertEqual(order_rules(text), [])
+
+    def test_public_fail(self):
+        text = "struct Step;\nimpl Operation for Step {}\npub struct Main;\nimpl Operation for Main {}\n"
+        self.assertEqual(order_rules(text), ["public_operation_first"])
+        text = text.replace("pub struct", "pub(crate) struct").replace("struct Step", "pub(super) struct Step")
+        self.assertEqual(order_rules(text), ["public_operation_first"])
+
+    def test_impl_split(self):
+        text = (
+            "pub struct Probe;\nimpl Probe {\n    pub fn new() -> Self {\n        Probe\n    }\n}\n"
+            "impl Operation for Probe {}\nimpl Probe {\n    fn check(&self) {}\n}\n"
+        )
+        self.assertEqual(order_rules(text), [])
+
+    def test_impl_fail(self):
+        text = "struct Probe;\nimpl Probe {}\nfn tiny() {}\nimpl Probe {}\n"
+        self.assertEqual(order_rules(text), ["single_inherent_impl"])
+
+    def test_impl_generics(self):
+        apart = "struct Probe<T>(T);\nimpl<T: Clone> Probe<T> {}\nfn tiny() {}\nimpl Probe<u8> {}\n"
+        same = "struct Probe<T>(T);\nimpl<T> Probe<T> {}\nfn tiny() {}\nimpl<T> Probe<T> {}\n"
+        guarded = "struct Probe;\nimpl Probe {}\nfn tiny() {}\n#[cfg(feature = \"x\")]\nimpl Probe {}\n"
+        self.assertEqual(order_rules(apart), [])
+        self.assertEqual(order_rules(same), ["single_inherent_impl"])
+        self.assertEqual(order_rules(guarded), [])
+
+    def test_impl_parts(self):
+        text = "impl<T: Fn() -> u8> fmt::Display for Probe<T> where T: Clone {}\nimpl<'a> Probe<'a> {}\n"
+        masked, _comments, attrs, tokens = check_style.mask_source(text)
+        items = list(check_style.top_items(tokens, masked, attrs))
+        self.assertEqual([(item["trait"], item["target"]) for item in items], [("Display", "Probe"), (None, "Probe")])
+
+
+class PendingTest(TreeTest):
+    failing = "pub fn tiny() {}\nuse a::B;\n"
+
+    def setUp(self):
+        self.saved = dict(check_style.ORDER_EXCEPTIONS)
+        check_style.ORDER_EXCEPTIONS.clear()
+
+    def tearDown(self):
+        check_style.ORDER_EXCEPTIONS.clear()
+        check_style.ORDER_EXCEPTIONS.update(self.saved)
+
+    def order(self, tree, pending=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            for relpath, text in tree:
+                self.write(tmp, relpath, text)
+            if pending is not None:
+                self.write(tmp, check_style.ORDER_PENDING, json.dumps(pending))
+            return sorted(finding for finding in check_style.check_sources(tmp) if finding[0] == "order")
+
+    def test_unlisted_failure(self):
+        findings = self.order([("pkg/src/lib.rs", self.failing)], {})
+        self.assertEqual(
+            findings,
+            [("order", "pkg/src/lib.rs", 2, "declarations_first: 'use' below other items; move it to the top")],
+        )
+
+    def test_listed_failure(self):
+        pending = {"declarations_first": ["pkg/src/lib.rs"]}
+        self.assertEqual(self.order([("pkg/src/lib.rs", self.failing)], pending), [])
+
+    def test_stale_entry(self):
+        pending = {"declarations_first": ["pkg/src/gone.rs", "pkg/src/lib.rs"]}
+        findings = self.order([("pkg/src/lib.rs", "use a::B;\npub fn tiny() {}\n")], pending)
+        note = "remove it from scripts/dev/order_pending.json"
+        self.assertEqual(
+            findings,
+            [
+                ("order", "pkg/src/gone.rs", 0, f"declarations_first: not checked for order; {note}"),
+                ("order", "pkg/src/lib.rs", 0, f"declarations_first: passes now; {note}"),
+            ],
+        )
+
+    def test_list_shape(self):
+        pending = {"unknown_rule": ["pkg/src/lib.rs"], "tests_last": []}
+        self.assertEqual(
+            self.order([("pkg/src/lib.rs", "")], pending),
+            [
+                ("order", check_style.ORDER_PENDING, 0, "tests_last: the list must be non-empty, sorted and unique"),
+                ("order", check_style.ORDER_PENDING, 0, "unknown_rule: unknown rule; remove the key"),
+            ],
+        )
+
+    def test_test_paths(self):
+        tree = [
+            ("pkg/src/probe_tests.rs", self.failing),
+            ("pkg/src/tests_probe.rs", self.failing),
+            ("pkg/src/testing.rs", self.failing),
+            ("pkg/tests/probe.rs", self.failing),
+        ]
+        self.assertEqual(self.order(tree), [])
+
+    def test_exceptions(self):
+        check_style.ORDER_EXCEPTIONS["pkg/src/lib.rs"] = "generated item order"
+        check_style.ORDER_EXCEPTIONS["pkg/src/gone.rs"] = "stale entry"
+        self.assertEqual(
+            self.order([("pkg/src/lib.rs", self.failing)]),
+            [("order", "pkg/src/gone.rs", 0, "ORDER_EXCEPTIONS entry does not exist; remove it")],
         )
 
 
