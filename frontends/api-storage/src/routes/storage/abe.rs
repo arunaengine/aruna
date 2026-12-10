@@ -48,104 +48,6 @@ pub struct VersionQuery {
     pub version_id: String,
 }
 
-fn abe_error(error: AbeError) -> ServerError {
-    let (status, code) = match error {
-        AbeError::WrongKey => (StatusCode::FORBIDDEN, "wrong_object_key"),
-        AbeError::Pending => (StatusCode::CONFLICT, "envelope_pending"),
-        AbeError::Required => (StatusCode::LOCKED, "object_key_required"),
-        AbeError::Parameters => (StatusCode::CONFLICT, "parameter_mismatch"),
-        AbeError::Epoch => (StatusCode::CONFLICT, "stale_epoch"),
-        AbeError::Context => (StatusCode::CONFLICT, "stale_version"),
-        AbeError::Stale => (StatusCode::CONFLICT, "stale_request"),
-        AbeError::Scope => (StatusCode::UNPROCESSABLE_ENTITY, "scope_unsupported"),
-        AbeError::Limit => (StatusCode::PAYLOAD_TOO_LARGE, "encryption_limit"),
-        AbeError::Crypto => (StatusCode::INTERNAL_SERVER_ERROR, "encryption_failed"),
-        AbeError::Missing => return ServerError::NotFound,
-        AbeError::Unavailable => return ServerError::ServiceUnavailable,
-    };
-    ServerError::Refused(status, code, error.to_string())
-}
-/// Runs a key action, rerunning it from the start after a transaction conflict.
-pub async fn drive_key(
-    bucket: String,
-    auth: AuthContext,
-    node: aruna_core::id::NodeId,
-    action: KeyAction,
-    context: &DriverContext,
-) -> Result<KeyResult, KeyError> {
-    let seed = Ulid::generate().to_bytes();
-    let build = || {
-        let now = aruna_clock::unix_timestamp_millis();
-        KeyOperation::new(bucket.clone(), auth.clone(), node, action.clone(), now)
-    };
-    drive_retry(build, context, &seed).await
-}
-pub fn key_error(error: KeyError) -> ServerError {
-    let message = error.to_string();
-    match error {
-        KeyError::Abe(e) => abe_error(e),
-        KeyError::Missing => ServerError::NotFound,
-        KeyError::Denied => ServerError::Forbidden,
-        KeyError::Storage | KeyError::Conflict | KeyError::Unprepared => {
-            ServerError::ServiceUnavailable
-        }
-        KeyError::Busy => ServerError::Refused(StatusCode::CONFLICT, "rekey_running", message),
-        KeyError::Locked => ServerError::Refused(StatusCode::CONFLICT, "bucket_locked", message),
-        KeyError::Bound(_) => {
-            ServerError::Refused(StatusCode::PAYLOAD_TOO_LARGE, "enumeration_limit", message)
-        }
-        KeyError::Unfinished => {
-            ServerError::Refused(StatusCode::CONFLICT, "rekey_pending", message)
-        }
-        KeyError::Session => ServerError::Refused(StatusCode::CONFLICT, "session_policy", message),
-    }
-}
-fn parameter_view(p: &AbeParameters, epoch: u64) -> ServerResult<Value> {
-    Ok(
-        json!({"realm_id":p.realm_id.to_string(), "node_id":p.node_id.to_string(),
-        "bucket_id":p.key.bucket_id.to_string(), "generation":p.key.generation,
-        "fingerprint":STANDARD.encode(p.fingerprint), "parameters":STANDARD.encode(&p.parameters),
-        "epoch":epoch, "context":STANDARD.encode(p.context().map_err(abe_error)?)}),
-    )
-}
-async fn authorize_version(
-    state: &ServerState,
-    auth: &AuthContext,
-    query: &VersionQuery,
-) -> ServerResult<(Ulid, BucketInfo)> {
-    let ctx = state.get_ctx();
-    let info = drive(GetBucketOperation::new(query.bucket.clone()), &ctx)
-        .await
-        .map_err(|_| ServerError::NotFound)?;
-    let path = aruna_core::structs::storage::blob::object_permission_path(
-        auth.realm_id,
-        info.group_id,
-        state.get_node_id(),
-        &query.bucket,
-        &query.key,
-    );
-    crate::auth::ensure_permission(state, auth, path, Permission::READ).await?;
-    let version = Ulid::from_string(&query.version_id).map_err(|_| ServerError::BadRequest)?;
-    Ok((version, info))
-}
-/// `route` for the same pinned version on a holder.
-fn version_path(route: &str, query: &VersionQuery) -> String {
-    let pairs = [
-        ("bucket", query.bucket.as_str()),
-        ("key", &query.key),
-        ("version_id", &query.version_id),
-    ];
-    crate::routes::relay::query_path(route, &pairs)
-}
-async fn read_envelope(
-    state: &ServerState,
-    query: &VersionQuery,
-    version: Ulid,
-) -> ServerResult<(ObjectEnvelope, EnvelopeArchive)> {
-    let operation = EnvelopeOperation::new(query.bucket.clone(), query.key.clone(), version);
-    drive(operation, &state.get_ctx()).await.map_err(abe_error)
-}
-
 #[utoipa::path(get, path = "/data/blobs/envelope", tag = "data/blobs",
     summary = "Read a version envelope",
     description = r#"Returns the envelope of one pinned object version.
@@ -202,6 +104,104 @@ pub async fn envelope(
         envelope: json!({"abe":STANDARD.encode(&envelope.abe),"recovery_enc":STANDARD.encode(envelope.recovery_enc),
             "recovery_ciphertext":STANDARD.encode(&envelope.recovery_ciphertext)}),
     }))
+}
+/// Runs a key action, rerunning it from the start after a transaction conflict.
+pub async fn drive_key(
+    bucket: String,
+    auth: AuthContext,
+    node: aruna_core::id::NodeId,
+    action: KeyAction,
+    context: &DriverContext,
+) -> Result<KeyResult, KeyError> {
+    let seed = Ulid::generate().to_bytes();
+    let build = || {
+        let now = aruna_clock::unix_timestamp_millis();
+        KeyOperation::new(bucket.clone(), auth.clone(), node, action.clone(), now)
+    };
+    drive_retry(build, context, &seed).await
+}
+pub fn key_error(error: KeyError) -> ServerError {
+    let message = error.to_string();
+    match error {
+        KeyError::Abe(e) => abe_error(e),
+        KeyError::Missing => ServerError::NotFound,
+        KeyError::Denied => ServerError::Forbidden,
+        KeyError::Storage | KeyError::Conflict | KeyError::Unprepared => {
+            ServerError::ServiceUnavailable
+        }
+        KeyError::Busy => ServerError::Refused(StatusCode::CONFLICT, "rekey_running", message),
+        KeyError::Locked => ServerError::Refused(StatusCode::CONFLICT, "bucket_locked", message),
+        KeyError::Bound(_) => {
+            ServerError::Refused(StatusCode::PAYLOAD_TOO_LARGE, "enumeration_limit", message)
+        }
+        KeyError::Unfinished => {
+            ServerError::Refused(StatusCode::CONFLICT, "rekey_pending", message)
+        }
+        KeyError::Session => ServerError::Refused(StatusCode::CONFLICT, "session_policy", message),
+    }
+}
+async fn authorize_version(
+    state: &ServerState,
+    auth: &AuthContext,
+    query: &VersionQuery,
+) -> ServerResult<(Ulid, BucketInfo)> {
+    let ctx = state.get_ctx();
+    let info = drive(GetBucketOperation::new(query.bucket.clone()), &ctx)
+        .await
+        .map_err(|_| ServerError::NotFound)?;
+    let path = aruna_core::structs::storage::blob::object_permission_path(
+        auth.realm_id,
+        info.group_id,
+        state.get_node_id(),
+        &query.bucket,
+        &query.key,
+    );
+    crate::auth::ensure_permission(state, auth, path, Permission::READ).await?;
+    let version = Ulid::from_string(&query.version_id).map_err(|_| ServerError::BadRequest)?;
+    Ok((version, info))
+}
+/// `route` for the same pinned version on a holder.
+fn version_path(route: &str, query: &VersionQuery) -> String {
+    let pairs = [
+        ("bucket", query.bucket.as_str()),
+        ("key", &query.key),
+        ("version_id", &query.version_id),
+    ];
+    crate::routes::relay::query_path(route, &pairs)
+}
+async fn read_envelope(
+    state: &ServerState,
+    query: &VersionQuery,
+    version: Ulid,
+) -> ServerResult<(ObjectEnvelope, EnvelopeArchive)> {
+    let operation = EnvelopeOperation::new(query.bucket.clone(), query.key.clone(), version);
+    drive(operation, &state.get_ctx()).await.map_err(abe_error)
+}
+fn parameter_view(p: &AbeParameters, epoch: u64) -> ServerResult<Value> {
+    Ok(
+        json!({"realm_id":p.realm_id.to_string(), "node_id":p.node_id.to_string(),
+        "bucket_id":p.key.bucket_id.to_string(), "generation":p.key.generation,
+        "fingerprint":STANDARD.encode(p.fingerprint), "parameters":STANDARD.encode(&p.parameters),
+        "epoch":epoch, "context":STANDARD.encode(p.context().map_err(abe_error)?)}),
+    )
+}
+
+fn abe_error(error: AbeError) -> ServerError {
+    let (status, code) = match error {
+        AbeError::WrongKey => (StatusCode::FORBIDDEN, "wrong_object_key"),
+        AbeError::Pending => (StatusCode::CONFLICT, "envelope_pending"),
+        AbeError::Required => (StatusCode::LOCKED, "object_key_required"),
+        AbeError::Parameters => (StatusCode::CONFLICT, "parameter_mismatch"),
+        AbeError::Epoch => (StatusCode::CONFLICT, "stale_epoch"),
+        AbeError::Context => (StatusCode::CONFLICT, "stale_version"),
+        AbeError::Stale => (StatusCode::CONFLICT, "stale_request"),
+        AbeError::Scope => (StatusCode::UNPROCESSABLE_ENTITY, "scope_unsupported"),
+        AbeError::Limit => (StatusCode::PAYLOAD_TOO_LARGE, "encryption_limit"),
+        AbeError::Crypto => (StatusCode::INTERNAL_SERVER_ERROR, "encryption_failed"),
+        AbeError::Missing => return ServerError::NotFound,
+        AbeError::Unavailable => return ServerError::ServiceUnavailable,
+    };
+    ServerError::Refused(status, code, error.to_string())
 }
 
 #[cfg(test)]
