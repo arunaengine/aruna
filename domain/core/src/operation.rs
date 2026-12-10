@@ -10,41 +10,6 @@ use crate::backoff::conflict_backoff;
 use crate::calls::{CallRun, IoCall, IoError, IoResult, Next};
 use crate::{effects::Effect, events::Event, types::Effects};
 
-/// A backend scope at most one operation holds at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HoldScope {
-    /// The document reconcile of `net`, which also excludes its shard membership changes and
-    /// topic evictions.
-    DocumentReconcile,
-    /// The plugin run admissions of this node, so no install passes its queue bound.
-    PluginAdmissions,
-    /// The plugin artifact copies of this node, so progress rows never lose a chunk.
-    PluginCopies,
-    /// The changes of one plugin install on this node, so they never overlap here.
-    PluginInstall(ulid::Ulid),
-    /// This node's writes to one metadata document, so its actor's dots stay in order.
-    DocumentWrite(ulid::Ulid),
-    /// Drawing placement handles on this node, so two draws never overlap.
-    PlacementHandles,
-    /// Provisioning placement bindings on this node. A run holding it may draw a handle.
-    PlacementBindings,
-    /// The local repository of one document: projections, snapshots and pushes.
-    GitRepository(ulid::Ulid),
-    /// Publishing local runs on this node, so a repeated request cannot mint a second crate.
-    RunPublish,
-    /// Filling this node's registry cache, so two fills never read the registry at once.
-    RegistryFill,
-    /// Changes to the metadata graphs of one of 32 shards, so a graph's deletion check and its
-    /// change never interleave with a prune of that graph.
-    GraphFence(u8),
-    /// The passes, bindings and cleanups of the device folders in one of 64 shards, so an
-    /// unbind waits for a pass in flight on its folder.
-    FolderPass(u8),
-    /// The applied sync drain of this node, so the timer, inbound and outbox runs never take one
-    /// row, or the order head of one document, at once.
-    AppliedDrain,
-}
-
 /// One use case as decisions without I/O: `first` and `next` return the next call or the
 /// outcome. The runner makes each call, checks that the event answers it, runs the storage calls
 /// in one write transaction when `transaction` holds, commits the outcome and aborts on an error.
@@ -124,6 +89,65 @@ pub trait Operation: Send + std::fmt::Debug + PartialEq {
     }
 }
 
+pub trait SubOperation: Send + std::fmt::Debug {
+    fn start(&mut self) -> Effects;
+    fn step(&mut self, event: Event) -> Effects;
+    fn is_complete(&self) -> bool;
+    fn finalize(self: Box<Self>) -> Event;
+    fn abort(&mut self) -> Effects;
+    /// See [`Operation::stamp`].
+    fn stamp(&mut self, _now_ms: u64) {}
+    /// See [`Operation::seed`].
+    fn seed(&mut self, _entropy: u128) {}
+    /// The backend scope this child holds while it runs.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        None
+    }
+    fn as_any(&self) -> &dyn Any;
+    fn eq_dyn(&self, other: &dyn SubOperation) -> bool;
+}
+
+impl PartialEq for dyn SubOperation {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_dyn(other)
+    }
+}
+
+/// A backend scope at most one operation holds at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HoldScope {
+    /// The document reconcile of `net`, which also excludes its shard membership changes and
+    /// topic evictions.
+    DocumentReconcile,
+    /// The plugin run admissions of this node, so no install passes its queue bound.
+    PluginAdmissions,
+    /// The plugin artifact copies of this node, so progress rows never lose a chunk.
+    PluginCopies,
+    /// The changes of one plugin install on this node, so they never overlap here.
+    PluginInstall(ulid::Ulid),
+    /// This node's writes to one metadata document, so its actor's dots stay in order.
+    DocumentWrite(ulid::Ulid),
+    /// Drawing placement handles on this node, so two draws never overlap.
+    PlacementHandles,
+    /// Provisioning placement bindings on this node. A run holding it may draw a handle.
+    PlacementBindings,
+    /// The local repository of one document: projections, snapshots and pushes.
+    GitRepository(ulid::Ulid),
+    /// Publishing local runs on this node, so a repeated request cannot mint a second crate.
+    RunPublish,
+    /// Filling this node's registry cache, so two fills never read the registry at once.
+    RegistryFill,
+    /// Changes to the metadata graphs of one of 32 shards, so a graph's deletion check and its
+    /// change never interleave with a prune of that graph.
+    GraphFence(u8),
+    /// The passes, bindings and cleanups of the device folders in one of 64 shards, so an
+    /// unbind waits for a pass in flight on its folder.
+    FolderPass(u8),
+    /// The applied sync drain of this node, so the timer, inbound and outbox runs never take one
+    /// row, or the order head of one document, at once.
+    AppliedDrain,
+}
+
 /// How the runner groups an operation's storage calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransactionMode {
@@ -161,28 +185,37 @@ impl<T> AfterConflict<T> {
     }
 }
 
-pub trait SubOperation: Send + std::fmt::Debug {
-    fn start(&mut self) -> Effects;
-    fn step(&mut self, event: Event) -> Effects;
-    fn is_complete(&self) -> bool;
-    fn finalize(self: Box<Self>) -> Event;
-    fn abort(&mut self) -> Effects;
-    /// See [`Operation::stamp`].
-    fn stamp(&mut self, _now_ms: u64) {}
-    /// See [`Operation::seed`].
-    fn seed(&mut self, _entropy: u128) {}
-    /// The backend scope this child holds while it runs.
-    fn hold_scope(&self) -> Option<HoldScope> {
-        None
-    }
-    fn as_any(&self) -> &dyn Any;
-    fn eq_dyn(&self, other: &dyn SubOperation) -> bool;
+/// Boxes an operation as a child whose outcome `map_result` turns into an event.
+pub fn boxed_suboperation<O, F>(operation: O, map_result: F) -> Box<dyn SubOperation>
+where
+    O: Operation + 'static,
+    O::Output: Send + 'static,
+    O::Error: Send + 'static,
+    F: FnOnce(Result<O::Output, O::Error>) -> Event + Send + 'static,
+{
+    Box::new(MappedSubOperation::new(CallRun::new(operation), map_result))
 }
 
-impl PartialEq for dyn SubOperation {
-    fn eq(&self, other: &Self) -> bool {
-        self.eq_dyn(other)
-    }
+/// Boxes a child built by `build` that reruns after a lost conflict as `drive_retry` does: each
+/// rerun is a fresh build whose `on_conflict` decides, after a backoff seeded by `seed`.
+pub fn boxed_retry<O, B, F>(mut build: B, seed: &[u8], map_result: F) -> Box<dyn SubOperation>
+where
+    O: Operation + 'static,
+    O::Output: Send + 'static,
+    O::Error: Send + 'static,
+    B: FnMut() -> O + Send + 'static,
+    F: FnOnce(Result<O::Output, O::Error>) -> Event + Send + 'static,
+{
+    let mut build = move || CallRun::new(build());
+    Box::new(RetrySubOperation {
+        attempt: Some(Attempt::Running(build())),
+        build,
+        lost: 0,
+        seed: seed.to_vec(),
+        now_ms: None,
+        entropy: None,
+        map_result,
+    })
 }
 
 struct MappedSubOperation<O, F>
@@ -304,39 +337,6 @@ where
     }
 }
 
-/// Boxes an operation as a child whose outcome `map_result` turns into an event.
-pub fn boxed_suboperation<O, F>(operation: O, map_result: F) -> Box<dyn SubOperation>
-where
-    O: Operation + 'static,
-    O::Output: Send + 'static,
-    O::Error: Send + 'static,
-    F: FnOnce(Result<O::Output, O::Error>) -> Event + Send + 'static,
-{
-    Box::new(MappedSubOperation::new(CallRun::new(operation), map_result))
-}
-
-/// Boxes a child built by `build` that reruns after a lost conflict as `drive_retry` does: each
-/// rerun is a fresh build whose `on_conflict` decides, after a backoff seeded by `seed`.
-pub fn boxed_retry<O, B, F>(mut build: B, seed: &[u8], map_result: F) -> Box<dyn SubOperation>
-where
-    O: Operation + 'static,
-    O::Output: Send + 'static,
-    O::Error: Send + 'static,
-    B: FnMut() -> O + Send + 'static,
-    F: FnOnce(Result<O::Output, O::Error>) -> Event + Send + 'static,
-{
-    let mut build = move || CallRun::new(build());
-    Box::new(RetrySubOperation {
-        attempt: Some(Attempt::Running(build())),
-        build,
-        lost: 0,
-        seed: seed.to_vec(),
-        now_ms: None,
-        entropy: None,
-        map_result,
-    })
-}
-
 /// A child that reruns per `on_conflict`. `attempt` is `None` only inside a method.
 struct RetrySubOperation<P: Operation, B, F> {
     build: B,
@@ -347,14 +347,6 @@ struct RetrySubOperation<P: Operation, B, F> {
     /// The runner's random value; each fresh build adds its count of lost runs.
     entropy: Option<u128>,
     map_result: F,
-}
-
-#[derive(Debug)]
-enum Attempt<P: Operation> {
-    Running(CallRun<P>),
-    /// A fresh build waits for its backoff.
-    Waiting(CallRun<P>),
-    Ended(Result<P::Output, P::Error>),
 }
 
 impl<P: Operation, B, F> RetrySubOperation<P, B, F>
@@ -523,6 +515,14 @@ where
             .downcast_ref::<Self>()
             .is_some_and(|other| self == other)
     }
+}
+
+#[derive(Debug)]
+enum Attempt<P: Operation> {
+    Running(CallRun<P>),
+    /// A fresh build waits for its backoff.
+    Waiting(CallRun<P>),
+    Ended(Result<P::Output, P::Error>),
 }
 
 #[cfg(test)]
