@@ -54,95 +54,8 @@ const BUCKET_BOUNDS_US: [u64; 22] = [
 ];
 const BUCKET_COUNT: usize = BUCKET_BOUNDS_US.len() + 1;
 
-pub fn duration_ms(duration: Duration) -> u64 {
-    duration.as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-pub fn record_duration_ms(span: &Span, field: &'static str, duration: Duration) {
-    span.record(field, duration_ms(duration));
-}
-
-pub fn record_elapsed_ms(span: &Span, field: &'static str, started: Instant) -> Duration {
-    let duration = started.elapsed();
-    record_duration_ms(span, field, duration);
-    duration
-}
-
-/// Marks `span` as failed with `error` for logs and OpenTelemetry.
-pub fn record_error(span: &Span, error: &str) {
-    span.record("result", "error");
-    span.record("error", tracing::field::display(error));
-    span.record("otel.status_code", "ERROR");
-    span.record("otel.status_description", tracing::field::display(error));
-}
-
-#[derive(Default)]
-struct TraceContextCarrier {
-    traceparent: Option<String>,
-    tracestate: Option<String>,
-}
-
-impl TraceContextCarrier {
-    fn from_trace_context(trace_context: &DistributedTraceContext) -> Self {
-        Self {
-            traceparent: Some(trace_context.traceparent.clone()),
-            tracestate: trace_context.tracestate.clone(),
-        }
-    }
-
-    fn into_trace_context(self) -> Option<DistributedTraceContext> {
-        self.traceparent
-            .map(|traceparent| DistributedTraceContext::new(traceparent, self.tracestate))
-    }
-}
-
-impl Injector for TraceContextCarrier {
-    fn set(&mut self, key: &str, value: String) {
-        if key.eq_ignore_ascii_case("traceparent") {
-            self.traceparent = Some(value);
-        } else if key.eq_ignore_ascii_case("tracestate") {
-            self.tracestate = Some(value);
-        }
-    }
-}
-
-impl Extractor for TraceContextCarrier {
-    fn get(&self, key: &str) -> Option<&str> {
-        if key.eq_ignore_ascii_case("traceparent") {
-            self.traceparent.as_deref()
-        } else if key.eq_ignore_ascii_case("tracestate") {
-            self.tracestate.as_deref()
-        } else {
-            None
-        }
-    }
-
-    fn keys(&self) -> Vec<&str> {
-        let mut keys = Vec::with_capacity(2);
-        if self.traceparent.is_some() {
-            keys.push("traceparent");
-        }
-        if self.tracestate.is_some() {
-            keys.push("tracestate");
-        }
-        keys
-    }
-}
-
-pub fn current_trace_context() -> Option<DistributedTraceContext> {
-    let context = Span::current().context();
-    let mut carrier = TraceContextCarrier::default();
-    global::get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut carrier));
-    carrier.into_trace_context()
-}
-
-pub fn extract_trace_context(trace_context: &DistributedTraceContext) -> Context {
-    let carrier = TraceContextCarrier::from_trace_context(trace_context);
-    global::get_text_map_propagator(|propagator| propagator.extract(&carrier))
-}
-
-fn us_to_ms(us: u64) -> f64 {
-    us as f64 / 1_000.0
+tokio::task_local! {
+    static REQUEST_STAGES: RequestStages;
 }
 
 #[derive(Clone, Debug)]
@@ -258,19 +171,6 @@ impl Default for LatencyAggregatorOptions {
             overflow_key: LATENCY_OVERFLOW_KEY.to_string(),
         }
     }
-}
-
-#[derive(Clone, Debug, Default)]
-struct LatencyEntry {
-    total: LatencyHistogram,
-    wait: LatencyHistogram,
-    service: LatencyHistogram,
-}
-
-#[derive(Debug, Default)]
-struct AggregatorInner {
-    window_started: Option<Instant>,
-    entries: HashMap<String, LatencyEntry>,
 }
 
 /// Records every observation into per-key histograms and emits one
@@ -454,32 +354,6 @@ impl LatencyAggregator {
     }
 }
 
-tokio::task_local! {
-    static REQUEST_STAGES: RequestStages;
-}
-
-const STAGE_DETAIL_LIMIT: usize = 32;
-
-#[derive(Debug)]
-struct StageEntry {
-    name: &'static str,
-    count: u64,
-    total: Duration,
-}
-
-#[derive(Debug)]
-struct StageDetail {
-    name: &'static str,
-    detail: String,
-    elapsed: Duration,
-}
-
-#[derive(Debug, Default)]
-struct StageData {
-    stages: Vec<StageEntry>,
-    details: Vec<StageDetail>,
-}
-
 /// Per-request stage timing context. Cloning shares the same data; the API
 /// middleware installs one per request as a tokio task-local so any code on
 /// the request task can attribute time via [`record_stage`] without plumbing.
@@ -547,6 +421,40 @@ impl RequestStages {
     }
 }
 
+pub fn duration_ms(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+pub fn record_duration_ms(span: &Span, field: &'static str, duration: Duration) {
+    span.record(field, duration_ms(duration));
+}
+
+pub fn record_elapsed_ms(span: &Span, field: &'static str, started: Instant) -> Duration {
+    let duration = started.elapsed();
+    record_duration_ms(span, field, duration);
+    duration
+}
+
+/// Marks `span` as failed with `error` for logs and OpenTelemetry.
+pub fn record_error(span: &Span, error: &str) {
+    span.record("result", "error");
+    span.record("error", tracing::field::display(error));
+    span.record("otel.status_code", "ERROR");
+    span.record("otel.status_description", tracing::field::display(error));
+}
+
+pub fn current_trace_context() -> Option<DistributedTraceContext> {
+    let context = Span::current().context();
+    let mut carrier = TraceContextCarrier::default();
+    global::get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut carrier));
+    carrier.into_trace_context()
+}
+
+pub fn extract_trace_context(trace_context: &DistributedTraceContext) -> Context {
+    let carrier = TraceContextCarrier::from_trace_context(trace_context);
+    global::get_text_map_propagator(|propagator| propagator.extract(&carrier))
+}
+
 /// Adds `elapsed` to the named stage of the current request, if any. Cheap
 /// no-op outside a request scope.
 pub fn record_stage(name: &'static str, elapsed: Duration) {
@@ -557,6 +465,98 @@ pub fn record_stage(name: &'static str, elapsed: Duration) {
 /// string is only built when a request scope is active.
 pub fn record_stage_detail(name: &'static str, detail: impl FnOnce() -> String, elapsed: Duration) {
     let _ = REQUEST_STAGES.try_with(|stages| stages.add_detail(name, detail(), elapsed));
+}
+
+#[derive(Default)]
+struct TraceContextCarrier {
+    traceparent: Option<String>,
+    tracestate: Option<String>,
+}
+
+impl TraceContextCarrier {
+    fn from_trace_context(trace_context: &DistributedTraceContext) -> Self {
+        Self {
+            traceparent: Some(trace_context.traceparent.clone()),
+            tracestate: trace_context.tracestate.clone(),
+        }
+    }
+
+    fn into_trace_context(self) -> Option<DistributedTraceContext> {
+        self.traceparent
+            .map(|traceparent| DistributedTraceContext::new(traceparent, self.tracestate))
+    }
+}
+
+impl Injector for TraceContextCarrier {
+    fn set(&mut self, key: &str, value: String) {
+        if key.eq_ignore_ascii_case("traceparent") {
+            self.traceparent = Some(value);
+        } else if key.eq_ignore_ascii_case("tracestate") {
+            self.tracestate = Some(value);
+        }
+    }
+}
+
+impl Extractor for TraceContextCarrier {
+    fn get(&self, key: &str) -> Option<&str> {
+        if key.eq_ignore_ascii_case("traceparent") {
+            self.traceparent.as_deref()
+        } else if key.eq_ignore_ascii_case("tracestate") {
+            self.tracestate.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        let mut keys = Vec::with_capacity(2);
+        if self.traceparent.is_some() {
+            keys.push("traceparent");
+        }
+        if self.tracestate.is_some() {
+            keys.push("tracestate");
+        }
+        keys
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LatencyEntry {
+    total: LatencyHistogram,
+    wait: LatencyHistogram,
+    service: LatencyHistogram,
+}
+
+#[derive(Debug, Default)]
+struct AggregatorInner {
+    window_started: Option<Instant>,
+    entries: HashMap<String, LatencyEntry>,
+}
+
+const STAGE_DETAIL_LIMIT: usize = 32;
+
+#[derive(Debug)]
+struct StageEntry {
+    name: &'static str,
+    count: u64,
+    total: Duration,
+}
+
+#[derive(Debug)]
+struct StageDetail {
+    name: &'static str,
+    detail: String,
+    elapsed: Duration,
+}
+
+#[derive(Debug, Default)]
+struct StageData {
+    stages: Vec<StageEntry>,
+    details: Vec<StageDetail>,
+}
+
+fn us_to_ms(us: u64) -> f64 {
+    us as f64 / 1_000.0
 }
 
 #[cfg(test)]
