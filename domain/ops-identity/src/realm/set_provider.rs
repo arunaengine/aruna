@@ -33,9 +33,10 @@ use crate::sync::outbox::record::{
 };
 use aruna_core::placement::target_placement_ref;
 
+use std::sync::Arc;
+
 const MAX_ID_LEN: usize = 64;
 
-use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderChange {
     /// Replaces the entry with this id in place, or appends a new one.
