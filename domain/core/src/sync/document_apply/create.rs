@@ -79,13 +79,6 @@ pub struct CreateBatchOutcome {
     pub notes: Vec<CreateNote>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    apply: PendingCreateApply,
-    revision: Vec<Row>,
-    entries: Vec<Row>,
-}
-
 /// Admits the pending creates of a reconcile pass and writes the cursors that waited for them,
 /// with the evidence of everything rejected, in one transaction.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,41 +135,107 @@ impl CreateBatchPlan {
     }
 }
 
-fn note(apply: &PendingCreateApply, message: &str) -> CreateNote {
-    CreateNote {
-        topic: apply.identity.topic,
-        document_id: apply.record.record.document_id,
-        message: message.to_string(),
+impl RowPlan for CreateBatchPlan {
+    type Output = CreateBatchOutcome;
+    type Error = ApplyError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<CreateBatchOutcome>> {
+        let mut outcome = CreateBatchOutcome {
+            notes: self.notes.clone(),
+            ..CreateBatchOutcome::default()
+        };
+        if self.is_empty() {
+            return Ok(Planned::output(outcome));
+        }
+        let mut run = BatchRun::default();
+        let mut rejections = self.rejections.clone();
+        let mut writes = Vec::new();
+        let mut held = BTreeSet::new();
+        let mut waiting = false;
+        // The drain projects the accepted events in this order, so an update follows its create;
+        // without follow-ups nothing is gathered.
+        let mut queued = (self.followups).map(|node| (node, DocumentReconcileResult::default()));
+        let mut identities = Vec::new();
+        for candidate in &self.candidates {
+            let apply = &candidate.apply;
+            // A candidate that needs rows does not stop the others, so one read serves them all.
+            let verdict = match run.check(rows, apply) {
+                Ok(verdict) => verdict,
+                Err(PlanStop::NeedsRows) => {
+                    waiting = true;
+                    continue;
+                }
+                Err(stop) => return Err(stop),
+            };
+            match verdict {
+                Verdict::Accept { with_revision } => {
+                    writes.extend(candidate.entries.iter().cloned());
+                    if with_revision {
+                        writes.extend(candidate.revision.iter().cloned());
+                    }
+                    if let Some((_, queued)) = &mut queued {
+                        queued.targets.push(apply.target.clone());
+                        queued.metadata_create_events.push(apply.record.clone());
+                        identities.push(apply.identity);
+                    }
+                    outcome
+                        .accepted
+                        .push((apply.target.clone(), apply.record.clone()));
+                }
+                Verdict::Skip => {}
+                Verdict::Defer(dependency, message) => {
+                    outcome.notes.push(note(apply, message));
+                    held.insert(apply.identity.topic);
+                    if let Some(dependency) = dependency {
+                        outcome.deferred.push((dependency, apply.identity.topic));
+                    }
+                }
+                Verdict::Reject(reason, message) => {
+                    outcome.notes.push(note(apply, message));
+                    rejections.push(SyncRejection::new(
+                        apply.identity,
+                        apply.event.clone(),
+                        reason,
+                    ));
+                }
+            }
+        }
+        if waiting {
+            return Err(NeedsRows.into());
+        }
+        if let Some((node, queued)) = queued
+            && !identities.is_empty()
+        {
+            let mut documents = Vec::new();
+            for event in &queued.metadata_create_events {
+                let document_id = event.record.document_id;
+                if !documents.contains(&document_id) {
+                    documents.push(document_id);
+                }
+            }
+            writes.extend(order_rows(rows, &documents, followup_id(&identities))?);
+            writes.push(followup_row(&node, &identities, queued)?);
+        }
+        match quarantine_entries(rows, &rejections)? {
+            Some(entries) => writes.extend(entries),
+            // Fail closed: no topic may advance past evidence that does not fit.
+            None => held.extend(rejections.iter().map(SyncRejection::topic_id)),
+        }
+        writes.extend(
+            self.cursor_writes
+                .iter()
+                .filter(|(topic, _)| !held.contains(topic))
+                .map(|(_, write)| write.clone()),
+        );
+        Ok(Planned::changes(outcome, Vec::new(), writes))
     }
 }
 
-fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
-    let revision = match &apply.lifecycle_revision {
-        Some(change) => revision_rows(&apply.target, change)?,
-        None => Vec::new(),
-    };
-    let mut entries = create_projection_entries(&apply.record).map_err(invalid)?;
-    if let Some((_, _, value)) = entries.first_mut() {
-        *value = ByteView::from(apply.bytes.clone());
-    }
-    if let Some(message) = &apply.message {
-        entries.push(commit_message_entry(&apply.record, message).map_err(invalid)?);
-    }
-    if apply.record.is_create() {
-        entries.push(create_acceptance_entry(&apply.record).map_err(invalid)?);
-    }
-    Ok(Candidate {
-        apply,
-        revision,
-        entries,
-    })
-}
-
-fn revision_rows(target: &DocumentTarget, change: &DocumentChange) -> Result<Vec<Row>, ApplyError> {
-    revision_entries(target, change).map_err(|stop| match stop {
-        PlanStop::Failed(error) => error,
-        PlanStop::NeedsRows => ApplyError::Failed("revision rows read storage".to_string()),
-    })
+#[derive(Clone, Debug, PartialEq)]
+struct Candidate {
+    apply: PendingCreateApply,
+    revision: Vec<Row>,
+    entries: Vec<Row>,
 }
 
 /// What the batch does with one candidate.
@@ -277,98 +336,39 @@ impl BatchRun {
     }
 }
 
-impl RowPlan for CreateBatchPlan {
-    type Output = CreateBatchOutcome;
-    type Error = ApplyError;
-
-    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<CreateBatchOutcome>> {
-        let mut outcome = CreateBatchOutcome {
-            notes: self.notes.clone(),
-            ..CreateBatchOutcome::default()
-        };
-        if self.is_empty() {
-            return Ok(Planned::output(outcome));
-        }
-        let mut run = BatchRun::default();
-        let mut rejections = self.rejections.clone();
-        let mut writes = Vec::new();
-        let mut held = BTreeSet::new();
-        let mut waiting = false;
-        // The drain projects the accepted events in this order, so an update follows its create;
-        // without follow-ups nothing is gathered.
-        let mut queued = (self.followups).map(|node| (node, DocumentReconcileResult::default()));
-        let mut identities = Vec::new();
-        for candidate in &self.candidates {
-            let apply = &candidate.apply;
-            // A candidate that needs rows does not stop the others, so one read serves them all.
-            let verdict = match run.check(rows, apply) {
-                Ok(verdict) => verdict,
-                Err(PlanStop::NeedsRows) => {
-                    waiting = true;
-                    continue;
-                }
-                Err(stop) => return Err(stop),
-            };
-            match verdict {
-                Verdict::Accept { with_revision } => {
-                    writes.extend(candidate.entries.iter().cloned());
-                    if with_revision {
-                        writes.extend(candidate.revision.iter().cloned());
-                    }
-                    if let Some((_, queued)) = &mut queued {
-                        queued.targets.push(apply.target.clone());
-                        queued.metadata_create_events.push(apply.record.clone());
-                        identities.push(apply.identity);
-                    }
-                    outcome
-                        .accepted
-                        .push((apply.target.clone(), apply.record.clone()));
-                }
-                Verdict::Skip => {}
-                Verdict::Defer(dependency, message) => {
-                    outcome.notes.push(note(apply, message));
-                    held.insert(apply.identity.topic);
-                    if let Some(dependency) = dependency {
-                        outcome.deferred.push((dependency, apply.identity.topic));
-                    }
-                }
-                Verdict::Reject(reason, message) => {
-                    outcome.notes.push(note(apply, message));
-                    rejections.push(SyncRejection::new(
-                        apply.identity,
-                        apply.event.clone(),
-                        reason,
-                    ));
-                }
-            }
-        }
-        if waiting {
-            return Err(NeedsRows.into());
-        }
-        if let Some((node, queued)) = queued
-            && !identities.is_empty()
-        {
-            let mut documents = Vec::new();
-            for event in &queued.metadata_create_events {
-                let document_id = event.record.document_id;
-                if !documents.contains(&document_id) {
-                    documents.push(document_id);
-                }
-            }
-            writes.extend(order_rows(rows, &documents, followup_id(&identities))?);
-            writes.push(followup_row(&node, &identities, queued)?);
-        }
-        match quarantine_entries(rows, &rejections)? {
-            Some(entries) => writes.extend(entries),
-            // Fail closed: no topic may advance past evidence that does not fit.
-            None => held.extend(rejections.iter().map(SyncRejection::topic_id)),
-        }
-        writes.extend(
-            self.cursor_writes
-                .iter()
-                .filter(|(topic, _)| !held.contains(topic))
-                .map(|(_, write)| write.clone()),
-        );
-        Ok(Planned::changes(outcome, Vec::new(), writes))
+fn note(apply: &PendingCreateApply, message: &str) -> CreateNote {
+    CreateNote {
+        topic: apply.identity.topic,
+        document_id: apply.record.record.document_id,
+        message: message.to_string(),
     }
+}
+
+fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
+    let revision = match &apply.lifecycle_revision {
+        Some(change) => revision_rows(&apply.target, change)?,
+        None => Vec::new(),
+    };
+    let mut entries = create_projection_entries(&apply.record).map_err(invalid)?;
+    if let Some((_, _, value)) = entries.first_mut() {
+        *value = ByteView::from(apply.bytes.clone());
+    }
+    if let Some(message) = &apply.message {
+        entries.push(commit_message_entry(&apply.record, message).map_err(invalid)?);
+    }
+    if apply.record.is_create() {
+        entries.push(create_acceptance_entry(&apply.record).map_err(invalid)?);
+    }
+    Ok(Candidate {
+        apply,
+        revision,
+        entries,
+    })
+}
+
+fn revision_rows(target: &DocumentTarget, change: &DocumentChange) -> Result<Vec<Row>, ApplyError> {
+    revision_entries(target, change).map_err(|stop| match stop {
+        PlanStop::Failed(error) => error,
+        PlanStop::NeedsRows => ApplyError::Failed("revision rows read storage".to_string()),
+    })
 }
