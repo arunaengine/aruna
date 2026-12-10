@@ -74,84 +74,6 @@ pub enum AppendVaultError {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Planned {
-    placement: PlacementRef,
-    holders: Vec<NodeId>,
-    generation: u64,
-}
-
-/// Records built in the transaction, waiting for this node's signature. `heads` are the
-/// other current heads a save keeps.
-#[derive(Debug, Clone, PartialEq)]
-struct Unsigned {
-    planned: Box<Planned>,
-    records: VaultRecords,
-    heads: Vec<VaultRevision>,
-}
-
-fn record_target(config: &AppendVaultConfig) -> DocumentTarget {
-    let AppendVaultConfig {
-        realm_id,
-        user_id,
-        record_id,
-        ..
-    } = *config;
-    match config.change {
-        VaultChange::PublishKey { .. } => DocumentTarget::UserKey {
-            realm_id,
-            user_id,
-            record_id,
-        },
-        VaultChange::Save { .. } | VaultChange::Delete => DocumentTarget::VaultRevision {
-            realm_id,
-            user_id,
-            revision_id: record_id,
-        },
-    }
-}
-
-/// Whether `signed` is `unsigned` with valid origin signatures added.
-fn same_records(unsigned: &VaultRecords, signed: &VaultRecords) -> bool {
-    match (unsigned, signed) {
-        (VaultRecords::Heads(left), VaultRecords::Heads(right)) => {
-            left.len() == right.len()
-                && left.iter().zip(right).all(|(left, right)| {
-                    right.origin_signed()
-                        && *left
-                            == VaultRevision {
-                                signature: None,
-                                ..right.clone()
-                            }
-                })
-        }
-        (VaultRecords::Keys(left), VaultRecords::Keys(right)) => {
-            left.len() == right.len()
-                && left.iter().zip(right).all(|(left, right)| {
-                    right.origin_signed()
-                        && *left
-                            == UserKeyRecord {
-                                signature: None,
-                                ..right.clone()
-                            }
-                })
-        }
-        _ => false,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Config,
-    Fence(Box<Planned>),
-    Rows(Box<Planned>),
-    Sign(Box<Unsigned>),
-    Delete(Vec<(KeySpace, Key, Value)>),
-    Write,
-}
-
-type AppendTurn = Result<Next<VaultAppended>, AppendVaultError>;
-
 impl From<IoError> for AppendVaultError {
     fn from(error: IoError) -> Self {
         match error {
@@ -167,6 +89,8 @@ impl From<IoError> for AppendVaultError {
     }
 }
 
+type AppendTurn = Result<Next<VaultAppended>, AppendVaultError>;
+
 /// Adds one immutable vault or key record for the user on a holder of the user's
 /// vault placement. A non-holder fails with `NotHolder`, so the caller forwards.
 #[derive(Debug, PartialEq)]
@@ -179,6 +103,96 @@ pub struct AppendVaultOperation {
     delete_markers: Vec<VaultRevision>,
     delete_live: bool,
     ids: IdMint,
+}
+
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Config,
+    Fence(Box<Planned>),
+    Rows(Box<Planned>),
+    Sign(Box<Unsigned>),
+    Delete(Vec<(KeySpace, Key, Value)>),
+    Write,
+}
+
+impl Operation for AppendVaultOperation {
+    type Output = VaultAppended;
+    type Error = AppendVaultError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> AppendTurn {
+        if let VaultChange::Save { payload, .. } = &self.config.change
+            && payload.len() > aruna_core::structs::identity::user::vault::MAX_VAULT_BYTES
+        {
+            return Err(VaultRecordError::TooLarge.into());
+        }
+        let target = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
+        Ok(Next::Call(IoCall::Read(vec![(
+            target.storage_keyspace(),
+            target.storage_key(),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> AppendTurn {
+        match std::mem::replace(&mut self.stage, Stage::Config) {
+            Stage::Config => {
+                let [value] = values::<1>(result)?;
+                self.plan(value)
+            }
+            Stage::Fence(planned) => {
+                let [value] = values::<1>(result)?;
+                if !fence::admits(value.as_ref(), planned.generation) {
+                    return Err(AppendVaultError::PlacementFenced);
+                }
+                self.read_rows(planned)
+            }
+            Stage::Rows(planned) => self.take_rows(planned, result),
+            Stage::Sign(unsigned) => match result.event()? {
+                Event::Net(NetEvent::VaultSign(VaultSignEvent::Signed(signed))) => {
+                    self.write_signed(*unsigned, *signed)
+                }
+                Event::Net(NetEvent::VaultSign(VaultSignEvent::Unavailable(reason))) => {
+                    Err(AppendVaultError::Unsigned(reason))
+                }
+                other => Err(AppendVaultError::UnexpectedEvent {
+                    state: "sign".to_string(),
+                    expected: "Event::Net(NetEvent::VaultSign)",
+                    got: other.label(),
+                }),
+            },
+            Stage::Delete(writes) => {
+                result.done()?;
+                self.stage = Stage::Write;
+                Ok(Next::Call(IoCall::Write(writes)))
+            }
+            Stage::Write => {
+                result.done()?;
+                let output = self.output.take().ok_or(AppendVaultError::NotFinished)?;
+                Ok(Next::Then {
+                    output,
+                    calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
+                })
+            }
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            AppendVaultError::NotHolder { .. }
+                | AppendVaultError::Record(_)
+                | AppendVaultError::TooManyKeys
+        )
+    }
 }
 
 impl AppendVaultOperation {
@@ -445,83 +459,69 @@ impl AppendVaultOperation {
     }
 }
 
-impl Operation for AppendVaultOperation {
-    type Output = VaultAppended;
-    type Error = AppendVaultError;
+#[derive(Debug, Clone, PartialEq)]
+struct Planned {
+    placement: PlacementRef,
+    holders: Vec<NodeId>,
+    generation: u64,
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+/// Records built in the transaction, waiting for this node's signature. `heads` are the
+/// other current heads a save keeps.
+#[derive(Debug, Clone, PartialEq)]
+struct Unsigned {
+    planned: Box<Planned>,
+    records: VaultRecords,
+    heads: Vec<VaultRevision>,
+}
+
+fn record_target(config: &AppendVaultConfig) -> DocumentTarget {
+    let AppendVaultConfig {
+        realm_id,
+        user_id,
+        record_id,
+        ..
+    } = *config;
+    match config.change {
+        VaultChange::PublishKey { .. } => DocumentTarget::UserKey {
+            realm_id,
+            user_id,
+            record_id,
+        },
+        VaultChange::Save { .. } | VaultChange::Delete => DocumentTarget::VaultRevision {
+            realm_id,
+            user_id,
+            revision_id: record_id,
+        },
     }
+}
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> AppendTurn {
-        if let VaultChange::Save { payload, .. } = &self.config.change
-            && payload.len() > aruna_core::structs::identity::user::vault::MAX_VAULT_BYTES
-        {
-            return Err(VaultRecordError::TooLarge.into());
-        }
-        let target = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![(
-            target.storage_keyspace(),
-            target.storage_key(),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> AppendTurn {
-        match std::mem::replace(&mut self.stage, Stage::Config) {
-            Stage::Config => {
-                let [value] = values::<1>(result)?;
-                self.plan(value)
-            }
-            Stage::Fence(planned) => {
-                let [value] = values::<1>(result)?;
-                if !fence::admits(value.as_ref(), planned.generation) {
-                    return Err(AppendVaultError::PlacementFenced);
-                }
-                self.read_rows(planned)
-            }
-            Stage::Rows(planned) => self.take_rows(planned, result),
-            Stage::Sign(unsigned) => match result.event()? {
-                Event::Net(NetEvent::VaultSign(VaultSignEvent::Signed(signed))) => {
-                    self.write_signed(*unsigned, *signed)
-                }
-                Event::Net(NetEvent::VaultSign(VaultSignEvent::Unavailable(reason))) => {
-                    Err(AppendVaultError::Unsigned(reason))
-                }
-                other => Err(AppendVaultError::UnexpectedEvent {
-                    state: "sign".to_string(),
-                    expected: "Event::Net(NetEvent::VaultSign)",
-                    got: other.label(),
-                }),
-            },
-            Stage::Delete(writes) => {
-                result.done()?;
-                self.stage = Stage::Write;
-                Ok(Next::Call(IoCall::Write(writes)))
-            }
-            Stage::Write => {
-                result.done()?;
-                let output = self.output.take().ok_or(AppendVaultError::NotFinished)?;
-                Ok(Next::Then {
-                    output,
-                    calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
+/// Whether `signed` is `unsigned` with valid origin signatures added.
+fn same_records(unsigned: &VaultRecords, signed: &VaultRecords) -> bool {
+    match (unsigned, signed) {
+        (VaultRecords::Heads(left), VaultRecords::Heads(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    right.origin_signed()
+                        && *left
+                            == VaultRevision {
+                                signature: None,
+                                ..right.clone()
+                            }
                 })
-            }
         }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            AppendVaultError::NotHolder { .. }
-                | AppendVaultError::Record(_)
-                | AppendVaultError::TooManyKeys
-        )
+        (VaultRecords::Keys(left), VaultRecords::Keys(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    right.origin_signed()
+                        && *left
+                            == UserKeyRecord {
+                                signature: None,
+                                ..right.clone()
+                            }
+                })
+        }
+        _ => false,
     }
 }
 
