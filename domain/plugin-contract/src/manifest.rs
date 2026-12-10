@@ -21,74 +21,6 @@ pub const MAX_ENTRIES: usize = 32;
 pub const MAX_NAME: usize = 64;
 pub const MAX_TITLE: usize = 128;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SettingKind {
-    String,
-    Integer,
-    Boolean,
-    Url,
-    Choice,
-    /// A form field only: a dataset the person picks.
-    Dataset,
-    /// A form field only: an object the person picks.
-    Object,
-}
-
-/// One value the installer fills in. The form is generated from these.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Setting {
-    pub title: String,
-    #[serde(rename = "type")]
-    pub kind: SettingKind,
-    #[serde(default)]
-    pub default: Option<Value>,
-    #[serde(default)]
-    pub choices: Vec<String>,
-}
-
-/// Vault kinds a slot may bind to; the host injects or verifies, the code never reads them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SecretKind {
-    #[default]
-    Bearer,
-    Basic,
-    Header,
-    Hmac,
-}
-
-impl SecretKind {
-    pub fn injects(self) -> bool {
-        !matches!(self, Self::Hmac)
-    }
-
-    pub fn verifies(self) -> bool {
-        !matches!(self, Self::Basic)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SecretSlot {
-    pub title: String,
-    #[serde(default)]
-    pub kind: SecretKind,
-    /// The code may read the value; a slot of a service or webhook is never readable.
-    #[serde(default)]
-    pub readable: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Requests {
-    #[serde(default)]
-    pub required: BTreeSet<Permission>,
-    #[serde(default)]
-    pub optional: BTreeSet<Permission>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -113,44 +45,6 @@ pub struct Manifest {
     pub recipes: BTreeMap<String, Recipe>,
     #[serde(default)]
     pub permissions: Requests,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ManifestError {
-    #[error("manifest is not valid: {0}")]
-    Malformed(String),
-    #[error("manifest exceeds {MAX_MANIFEST} bytes")]
-    TooLarge,
-    #[error("manifest names host interface `{0}`, expected {PLUGIN_ABI}")]
-    UnsupportedAbi(String),
-    #[error("`{0}` is not a valid name")]
-    InvalidName(String),
-    #[error("`{0}` is not a version like 1.2.3")]
-    InvalidVersion(String),
-    #[error("a title must have 1 to {MAX_TITLE} characters")]
-    InvalidTitle,
-    #[error("more than {MAX_ENTRIES} {0}")]
-    TooMany(&'static str),
-    #[error("setting `{0}`: {1}")]
-    InvalidSetting(String, &'static str),
-    #[error("connection `{0}`: {1}")]
-    InvalidConnection(String, &'static str),
-    #[error("trigger `{kind}`: {why}", kind = .0.as_str(), why = .1)]
-    InvalidTrigger(TriggerKind, &'static str),
-    #[error("task `{0}`: {1}")]
-    InvalidTask(String, &'static str),
-    #[error("`{0}` names no secret slot of a fitting kind")]
-    InvalidSlot(String),
-    #[error("trigger `{kind}` needs permission `{needs}`", kind = .0.as_str(), needs = .1)]
-    MissingPermission(TriggerKind, Permission),
-    #[error("permission `{0}` is listed twice or cannot be requested")]
-    InvalidPermission(Permission),
-    #[error("the code handles `{0}`, which the manifest's triggers do not list")]
-    UnknownTrigger(String),
-    #[error("trigger `{0}` has no function in the code")]
-    Unhandled(String),
-    #[error("the code imports `{0}`, which the plugin host does not provide")]
-    UnknownImport(String),
 }
 
 impl Manifest {
@@ -360,51 +254,110 @@ impl Manifest {
     }
 }
 
-fn check_setting(setting: &Setting) -> Result<(), &'static str> {
-    if !valid_title(&setting.title) {
-        return Err("the title must have 1 to 128 characters");
-    }
-    let choice = setting.kind == SettingKind::Choice;
-    if choice == setting.choices.is_empty() || setting.choices.len() > MAX_ENTRIES {
-        return Err("a choice needs 1 to 32 choices, and only a choice has them");
-    }
-    let Some(default) = &setting.default else {
-        return Ok(());
-    };
-    let fits = match setting.kind {
-        SettingKind::String => default.is_string(),
-        SettingKind::Integer => default.is_i64(),
-        SettingKind::Boolean => default.is_boolean(),
-        SettingKind::Url => default.as_str().is_some_and(https_origin),
-        SettingKind::Choice => default
-            .as_str()
-            .is_some_and(|d| setting.choices.iter().any(|c| c == d)),
-        SettingKind::Dataset | SettingKind::Object => default.is_string(),
-    };
-    if !fits {
-        return Err("the default does not fit the type");
-    }
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingKind {
+    String,
+    Integer,
+    Boolean,
+    Url,
+    Choice,
+    /// A form field only: a dataset the person picks.
+    Dataset,
+    /// A form field only: an object the person picks.
+    Object,
 }
 
-/// WASI 0.2 interfaces the host links with nothing granted: no files, environment, arguments
-/// or network. HTTP is not among them; plugins reach outside services through connections.
-fn closed_wasi(import: &str) -> bool {
-    let packages = [
-        "wasi:io",
-        "wasi:clocks",
-        "wasi:random",
-        "wasi:cli",
-        "wasi:filesystem",
-        "wasi:sockets",
-    ];
-    let Some((package, rest)) = import.split_once('/') else {
-        return false;
-    };
-    packages.contains(&package)
-        && rest
-            .split_once('@')
-            .is_some_and(|(_, v)| v.starts_with("0.2."))
+/// One value the installer fills in. The form is generated from these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    pub title: String,
+    #[serde(rename = "type")]
+    pub kind: SettingKind,
+    #[serde(default)]
+    pub default: Option<Value>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+}
+
+/// Vault kinds a slot may bind to; the host injects or verifies, the code never reads them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretKind {
+    #[default]
+    Bearer,
+    Basic,
+    Header,
+    Hmac,
+}
+
+impl SecretKind {
+    pub fn injects(self) -> bool {
+        !matches!(self, Self::Hmac)
+    }
+
+    pub fn verifies(self) -> bool {
+        !matches!(self, Self::Basic)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretSlot {
+    pub title: String,
+    #[serde(default)]
+    pub kind: SecretKind,
+    /// The code may read the value; a slot of a service or webhook is never readable.
+    #[serde(default)]
+    pub readable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requests {
+    #[serde(default)]
+    pub required: BTreeSet<Permission>,
+    #[serde(default)]
+    pub optional: BTreeSet<Permission>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ManifestError {
+    #[error("manifest is not valid: {0}")]
+    Malformed(String),
+    #[error("manifest exceeds {MAX_MANIFEST} bytes")]
+    TooLarge,
+    #[error("manifest names host interface `{0}`, expected {PLUGIN_ABI}")]
+    UnsupportedAbi(String),
+    #[error("`{0}` is not a valid name")]
+    InvalidName(String),
+    #[error("`{0}` is not a version like 1.2.3")]
+    InvalidVersion(String),
+    #[error("a title must have 1 to {MAX_TITLE} characters")]
+    InvalidTitle,
+    #[error("more than {MAX_ENTRIES} {0}")]
+    TooMany(&'static str),
+    #[error("setting `{0}`: {1}")]
+    InvalidSetting(String, &'static str),
+    #[error("connection `{0}`: {1}")]
+    InvalidConnection(String, &'static str),
+    #[error("trigger `{kind}`: {why}", kind = .0.as_str(), why = .1)]
+    InvalidTrigger(TriggerKind, &'static str),
+    #[error("task `{0}`: {1}")]
+    InvalidTask(String, &'static str),
+    #[error("`{0}` names no secret slot of a fitting kind")]
+    InvalidSlot(String),
+    #[error("trigger `{kind}` needs permission `{needs}`", kind = .0.as_str(), needs = .1)]
+    MissingPermission(TriggerKind, Permission),
+    #[error("permission `{0}` is listed twice or cannot be requested")]
+    InvalidPermission(Permission),
+    #[error("the code handles `{0}`, which the manifest's triggers do not list")]
+    UnknownTrigger(String),
+    #[error("trigger `{0}` has no function in the code")]
+    Unhandled(String),
+    #[error("the code imports `{0}`, which the plugin host does not provide")]
+    UnknownImport(String),
 }
 
 /// Whether `value` is an https origin with an optional path, as a url setting must be.
@@ -465,6 +418,53 @@ pub fn reserved_header(name: &str) -> bool {
         "x-aruna-relay-hop",
     ];
     RESERVED.contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn check_setting(setting: &Setting) -> Result<(), &'static str> {
+    if !valid_title(&setting.title) {
+        return Err("the title must have 1 to 128 characters");
+    }
+    let choice = setting.kind == SettingKind::Choice;
+    if choice == setting.choices.is_empty() || setting.choices.len() > MAX_ENTRIES {
+        return Err("a choice needs 1 to 32 choices, and only a choice has them");
+    }
+    let Some(default) = &setting.default else {
+        return Ok(());
+    };
+    let fits = match setting.kind {
+        SettingKind::String => default.is_string(),
+        SettingKind::Integer => default.is_i64(),
+        SettingKind::Boolean => default.is_boolean(),
+        SettingKind::Url => default.as_str().is_some_and(https_origin),
+        SettingKind::Choice => default
+            .as_str()
+            .is_some_and(|d| setting.choices.iter().any(|c| c == d)),
+        SettingKind::Dataset | SettingKind::Object => default.is_string(),
+    };
+    if !fits {
+        return Err("the default does not fit the type");
+    }
+    Ok(())
+}
+
+/// WASI 0.2 interfaces the host links with nothing granted: no files, environment, arguments
+/// or network. HTTP is not among them; plugins reach outside services through connections.
+fn closed_wasi(import: &str) -> bool {
+    let packages = [
+        "wasi:io",
+        "wasi:clocks",
+        "wasi:random",
+        "wasi:cli",
+        "wasi:filesystem",
+        "wasi:sockets",
+    ];
+    let Some((package, rest)) = import.split_once('/') else {
+        return false;
+    };
+    packages.contains(&package)
+        && rest
+            .split_once('@')
+            .is_some_and(|(_, v)| v.starts_with("0.2."))
 }
 
 fn valid_title(title: &str) -> bool {
