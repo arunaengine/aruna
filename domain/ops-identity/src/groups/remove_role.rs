@@ -33,6 +33,9 @@ use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::target_placement_ref;
 use aruna_core::structs::identity::auth::Permission;
 
+/// The group and its authorization document after the removal.
+type RemovedRole = (Group, GroupAuthorizationDocument);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoveGroupConfig {
     pub auth_context: AuthContext,
@@ -40,18 +43,6 @@ pub struct RemoveGroupConfig {
     pub realm_id: RealmId,
     pub group_id: GroupId,
     pub role_id: RoleId,
-}
-
-/// The group and its authorization document after the removal.
-type RemovedRole = (Group, GroupAuthorizationDocument);
-
-/// Checks the caller, then removes the role in a write transaction that reruns after a lost
-/// conflict, since background writes touch the same rows.
-#[derive(Debug, PartialEq)]
-pub struct RemoveGroupOperation {
-    input: RemoveGroupConfig,
-    guard: Option<aruna_core::plugin_installs::InstallGuard>,
-    authorized: bool,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -107,28 +98,13 @@ impl From<IoError> for RemoveGroupError {
     }
 }
 
-impl RemoveGroupOperation {
-    pub fn new(input: RemoveGroupConfig) -> Self {
-        RemoveGroupOperation {
-            input,
-            guard: None,
-            authorized: false,
-        }
-    }
-
-    /// Removes the role only while the install record is still at the guard's revision.
-    pub fn guarded(mut self, guard: aruna_core::plugin_installs::InstallGuard) -> Self {
-        self.guard = Some(guard);
-        self
-    }
-
-    fn change(&self) -> IoCall {
-        let input = self.input.clone();
-        let guard = self.guard;
-        let seed = self.input.role_id.to_bytes();
-        let build = move || RoleRemoval::new(input.clone(), guard);
-        IoCall::retry_with(build, &seed)
-    }
+/// Checks the caller, then removes the role in a write transaction that reruns after a lost
+/// conflict, since background writes touch the same rows.
+#[derive(Debug, PartialEq)]
+pub struct RemoveGroupOperation {
+    input: RemoveGroupConfig,
+    guard: Option<aruna_core::plugin_installs::InstallGuard>,
+    authorized: bool,
 }
 
 impl Operation for RemoveGroupOperation {
@@ -159,15 +135,28 @@ impl Operation for RemoveGroupOperation {
     }
 }
 
-/// What the removal transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Group,
-    Documents,
-    Write,
-    Delete,
-    Fence,
-    Marks,
+impl RemoveGroupOperation {
+    pub fn new(input: RemoveGroupConfig) -> Self {
+        RemoveGroupOperation {
+            input,
+            guard: None,
+            authorized: false,
+        }
+    }
+
+    /// Removes the role only while the install record is still at the guard's revision.
+    pub fn guarded(mut self, guard: aruna_core::plugin_installs::InstallGuard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    fn change(&self) -> IoCall {
+        let input = self.input.clone();
+        let guard = self.guard;
+        let seed = self.input.role_id.to_bytes();
+        let build = move || RoleRemoval::new(input.clone(), guard);
+        IoCall::retry_with(build, &seed)
+    }
 }
 
 /// Reads the group and its documents, writes the removal, takes the bucket fence and marks the
@@ -186,6 +175,82 @@ struct RoleRemoval {
     marks: DueMarks,
     ids: IdMint,
     now_ms: u64,
+}
+
+/// What the removal transaction waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Group,
+    Documents,
+    Write,
+    Delete,
+    Fence,
+    Marks,
+}
+
+impl Operation for RoleRemoval {
+    type Output = RemovedRole;
+    type Error = RemoveGroupError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.marks.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        u32::from(super::CONFLICT_RETRIES)
+    }
+
+    fn first(&mut self) -> Result<Next<RemovedRole>, RemoveGroupError> {
+        let key = self.input.group_id.to_bytes().to_vec();
+        Ok(Next::Call(read_row(GROUP_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RemovedRole>, RemoveGroupError> {
+        match self.stage {
+            Stage::Group => self.read_documents(result),
+            Stage::Documents => {
+                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
+                let group = self.group.take().ok_or(RemoveGroupError::GroupNotFound)?;
+                self.emit_document_write(group, auth_doc, reducer, realm_config)
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                Ok(self.after_writes())
+            }
+            Stage::Fence => {
+                let IoResult::Values(values) = result else {
+                    return Err(RemoveGroupError::NotFinished);
+                };
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(RemoveGroupError::PlacementFenced);
+                }
+                Ok(self.marks())
+            }
+            Stage::Marks => match self.marks.next(result, true) {
+                Ok(Some(call)) => Ok(Next::Call(call)),
+                Ok(None) => self.finish(),
+                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
+            },
+        }
+    }
 }
 
 impl RoleRemoval {
@@ -346,71 +411,6 @@ impl RoleRemoval {
         }
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for RoleRemoval {
-    type Output = RemovedRole;
-    type Error = RemoveGroupError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        u32::from(super::CONFLICT_RETRIES)
-    }
-
-    fn first(&mut self) -> Result<Next<RemovedRole>, RemoveGroupError> {
-        let key = self.input.group_id.to_bytes().to_vec();
-        Ok(Next::Call(read_row(GROUP_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<RemovedRole>, RemoveGroupError> {
-        match self.stage {
-            Stage::Group => self.read_documents(result),
-            Stage::Documents => {
-                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
-                let group = self.group.take().ok_or(RemoveGroupError::GroupNotFound)?;
-                self.emit_document_write(group, auth_doc, reducer, realm_config)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                Ok(self.after_writes())
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(RemoveGroupError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(RemoveGroupError::PlacementFenced);
-                }
-                Ok(self.marks())
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
-        }
     }
 }
 
