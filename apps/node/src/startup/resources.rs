@@ -79,131 +79,6 @@ pub struct NodeResources {
     pub(crate) vfs: VfsSettings,
 }
 
-/// The resources acquired so far. Infallible ownership is created up front;
-/// every fallible acquisition assigns its resource before the next step runs.
-struct Acquired {
-    storage_handle: aruna_storage::storage::handle::StorageHandle,
-    task_handle: TaskHandle,
-    jobs_runtime: Arc<JobsRuntime>,
-    shutdown: Shutdown,
-    metrics: Arc<NodeMetrics>,
-    readiness: Readiness,
-    recovery: RecoveryStatus,
-    net_handle: Option<NetHandle>,
-    graph_handle: Option<GraphHandle>,
-    blob_handle: Option<BlobHandle>,
-    driver_ctx: Option<Arc<DriverContext>>,
-    monitoring: Option<Arc<MonitoringState>>,
-    ops_handle: Option<tokio::task::JoinHandle<()>>,
-    task_queues: Option<TaskQueues>,
-    usage_counters_rebuilt: bool,
-    session_s3: Option<std::net::SocketAddr>,
-    workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
-    query: Option<crate::startup::query::PendingQuery>,
-}
-
-impl Acquired {
-    fn new(
-        storage_handle: aruna_storage::storage::handle::StorageHandle,
-        task_handle: TaskHandle,
-    ) -> Self {
-        let jobs_runtime = JobsRuntime::new_paused();
-        Self {
-            storage_handle,
-            task_handle,
-            jobs_runtime,
-            shutdown: Shutdown::new(),
-            metrics: Arc::new(NodeMetrics::new()),
-            readiness: Readiness::new(),
-            recovery: RecoveryStatus::new(),
-            net_handle: None,
-            graph_handle: None,
-            blob_handle: None,
-            driver_ctx: None,
-            monitoring: None,
-            ops_handle: None,
-            task_queues: None,
-            usage_counters_rebuilt: false,
-            session_s3: None,
-            workflow: None,
-            query: None,
-        }
-    }
-
-    /// Runs the ordered teardown for the acquired subset: admissions, tasks,
-    /// jobs, background, network, metadata, blob, storage. The ops task and
-    /// driver context follow it; only a complete outcome reports a clean release.
-    pub(crate) async fn cleanup(self, grace: Duration) -> ShutdownOutcome {
-        info!("Startup stopped early; releasing the acquired resources");
-        let ops = self.ops_handle;
-        // Startup may stop before the context exists; leases are then handed back over storage.
-        let driver_ctx = self
-            .driver_ctx
-            .unwrap_or_else(|| Arc::new(DriverContext::storage_only(self.storage_handle.clone())));
-        let outcome = NodeShutdown {
-            shutdown: self.shutdown,
-            readiness: self.readiness,
-            rest: None,
-            s3: None,
-            portal: None,
-            session_s3: None,
-            smb: None,
-            nfs: None,
-            https: None,
-            query: None,
-            workflow: self.workflow,
-            monitoring: self.monitoring,
-            task_handle: self.task_handle,
-            jobs_runtime: self.jobs_runtime,
-            driver_ctx: driver_ctx.clone(),
-            net_handle: self.net_handle,
-            graph_handle: self.graph_handle,
-            blob_handle: self.blob_handle,
-            storage_handle: self.storage_handle,
-            ops: None,
-            grace,
-        }
-        .run()
-        .await;
-        if let Some(ops) = ops {
-            ops.abort();
-            let _ = ops.await;
-        }
-        drop(driver_ctx);
-        outcome
-    }
-
-    fn finish(self, config: Config, vfs: VfsSettings) -> NodeResources {
-        NodeResources {
-            config,
-            vfs,
-            driver_ctx: self
-                .driver_ctx
-                .expect("acquisition builds the driver context"),
-            net_handle: self
-                .net_handle
-                .expect("acquisition builds the network handle first"),
-            shutdown: self.shutdown,
-            metrics: self.metrics,
-            readiness: self.readiness,
-            recovery: self.recovery,
-            jobs_runtime: self.jobs_runtime,
-            task_handle: self.task_handle,
-            task_queues: self
-                .task_queues
-                .expect("acquisition builds the task queues"),
-            usage_counters_rebuilt: self.usage_counters_rebuilt,
-            session_s3: self.session_s3,
-            workflow: self.workflow,
-            query: self.query,
-            monitoring: self
-                .monitoring
-                .expect("acquisition builds the monitoring state"),
-            ops_handle: self.ops_handle.expect("acquisition starts the ops server"),
-        }
-    }
-}
-
 /// One acquired stage boundary. A failure reported here is handled exactly
 /// like a failure inside the following acquisition, so startup tests can walk
 /// every partial state.
@@ -251,19 +126,6 @@ impl std::fmt::Display for StartupCleanupIncomplete {
 }
 
 impl std::error::Error for StartupCleanupIncomplete {}
-
-/// Maps the cleanup of an accepted startup stop: only a sequence that released
-/// every owner and persistence step is a clean cancellation; an incomplete one
-/// becomes a typed startup error.
-fn cleanup_stop_outcome(
-    outcome: ShutdownOutcome,
-) -> Result<Option<NodeResources>, Box<dyn std::error::Error>> {
-    if outcome.complete() {
-        Ok(None)
-    } else {
-        Err(Box::new(StartupCleanupIncomplete { outcome }))
-    }
-}
 
 /// A failure while opening the store or resolving the node configuration.
 #[derive(Debug, thiserror::Error)]
@@ -403,6 +265,144 @@ pub(crate) async fn acquire_with_storage(
                 }
             }
         }
+    }
+}
+
+/// The resources acquired so far. Infallible ownership is created up front;
+/// every fallible acquisition assigns its resource before the next step runs.
+struct Acquired {
+    storage_handle: aruna_storage::storage::handle::StorageHandle,
+    task_handle: TaskHandle,
+    jobs_runtime: Arc<JobsRuntime>,
+    shutdown: Shutdown,
+    metrics: Arc<NodeMetrics>,
+    readiness: Readiness,
+    recovery: RecoveryStatus,
+    net_handle: Option<NetHandle>,
+    graph_handle: Option<GraphHandle>,
+    blob_handle: Option<BlobHandle>,
+    driver_ctx: Option<Arc<DriverContext>>,
+    monitoring: Option<Arc<MonitoringState>>,
+    ops_handle: Option<tokio::task::JoinHandle<()>>,
+    task_queues: Option<TaskQueues>,
+    usage_counters_rebuilt: bool,
+    session_s3: Option<std::net::SocketAddr>,
+    workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
+    query: Option<crate::startup::query::PendingQuery>,
+}
+
+impl Acquired {
+    fn new(
+        storage_handle: aruna_storage::storage::handle::StorageHandle,
+        task_handle: TaskHandle,
+    ) -> Self {
+        let jobs_runtime = JobsRuntime::new_paused();
+        Self {
+            storage_handle,
+            task_handle,
+            jobs_runtime,
+            shutdown: Shutdown::new(),
+            metrics: Arc::new(NodeMetrics::new()),
+            readiness: Readiness::new(),
+            recovery: RecoveryStatus::new(),
+            net_handle: None,
+            graph_handle: None,
+            blob_handle: None,
+            driver_ctx: None,
+            monitoring: None,
+            ops_handle: None,
+            task_queues: None,
+            usage_counters_rebuilt: false,
+            session_s3: None,
+            workflow: None,
+            query: None,
+        }
+    }
+
+    /// Runs the ordered teardown for the acquired subset: admissions, tasks,
+    /// jobs, background, network, metadata, blob, storage. The ops task and
+    /// driver context follow it; only a complete outcome reports a clean release.
+    pub(crate) async fn cleanup(self, grace: Duration) -> ShutdownOutcome {
+        info!("Startup stopped early; releasing the acquired resources");
+        let ops = self.ops_handle;
+        // Startup may stop before the context exists; leases are then handed back over storage.
+        let driver_ctx = self
+            .driver_ctx
+            .unwrap_or_else(|| Arc::new(DriverContext::storage_only(self.storage_handle.clone())));
+        let outcome = NodeShutdown {
+            shutdown: self.shutdown,
+            readiness: self.readiness,
+            rest: None,
+            s3: None,
+            portal: None,
+            session_s3: None,
+            smb: None,
+            nfs: None,
+            https: None,
+            query: None,
+            workflow: self.workflow,
+            monitoring: self.monitoring,
+            task_handle: self.task_handle,
+            jobs_runtime: self.jobs_runtime,
+            driver_ctx: driver_ctx.clone(),
+            net_handle: self.net_handle,
+            graph_handle: self.graph_handle,
+            blob_handle: self.blob_handle,
+            storage_handle: self.storage_handle,
+            ops: None,
+            grace,
+        }
+        .run()
+        .await;
+        if let Some(ops) = ops {
+            ops.abort();
+            let _ = ops.await;
+        }
+        drop(driver_ctx);
+        outcome
+    }
+
+    fn finish(self, config: Config, vfs: VfsSettings) -> NodeResources {
+        NodeResources {
+            config,
+            vfs,
+            driver_ctx: self
+                .driver_ctx
+                .expect("acquisition builds the driver context"),
+            net_handle: self
+                .net_handle
+                .expect("acquisition builds the network handle first"),
+            shutdown: self.shutdown,
+            metrics: self.metrics,
+            readiness: self.readiness,
+            recovery: self.recovery,
+            jobs_runtime: self.jobs_runtime,
+            task_handle: self.task_handle,
+            task_queues: self
+                .task_queues
+                .expect("acquisition builds the task queues"),
+            usage_counters_rebuilt: self.usage_counters_rebuilt,
+            session_s3: self.session_s3,
+            workflow: self.workflow,
+            query: self.query,
+            monitoring: self
+                .monitoring
+                .expect("acquisition builds the monitoring state"),
+            ops_handle: self.ops_handle.expect("acquisition starts the ops server"),
+        }
+    }
+}
+
+/// Maps the cleanup of an accepted startup stop: only a sequence that released
+/// every owner and persistence step is a clean cancellation; an incomplete one
+/// becomes a typed startup error.
+fn cleanup_stop_outcome(
+    outcome: ShutdownOutcome,
+) -> Result<Option<NodeResources>, Box<dyn std::error::Error>> {
+    if outcome.complete() {
+        Ok(None)
+    } else {
+        Err(Box::new(StartupCleanupIncomplete { outcome }))
     }
 }
 
