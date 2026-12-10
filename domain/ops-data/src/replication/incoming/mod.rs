@@ -50,6 +50,13 @@ use thiserror::Error;
 use tracing::{debug, warn};
 use ulid::Ulid;
 
+mod admission;
+mod commit;
+mod negotiation;
+mod receiving;
+mod replaced;
+pub mod stream;
+
 /// One operation per inbound stream: every answer advances exactly one state, `next` names its
 /// handler after the phase, and any failure after the reply rejects and deletes unowned bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1219,13 +1226,6 @@ pub fn same_reference(existing: &BlobVersion, incoming: &BlobVersion) -> bool {
     }
     existing == *incoming
 }
-
-mod admission;
-mod commit;
-mod negotiation;
-mod receiving;
-mod replaced;
-pub mod stream;
 
 #[cfg(test)]
 mod pure_tests;
