@@ -46,79 +46,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(run_results))
 }
 
-/// One caller through the edge: the applet as it serves now and who is visiting.
-struct Caller {
-    applet: Applet,
-    visit: Visit,
-    user_id: Option<String>,
-    /// The visitor may see private versions, as a creator or approver does.
-    previewer: bool,
-}
-
-/// The guest session id the edge sealed in its host-bound cookie, stored only as a salted hash.
-fn guest_id(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-aruna-guest")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-}
-
-/// Checks the edge key, what the applet serves and who may use it: a signed-in visitor by the
-/// applet's access, else a guest where the node and the applet allow guests.
-async fn caller(state: &ServerState, headers: &HeaderMap, id: &str) -> ServerResult<Caller> {
-    let settings = edge_auth(state, headers)?.clone();
-    let id = applet_id(id)?;
-    let load = drive(LoadAppletOperation::new(id), &state.get_ctx()).await;
-    let applet = load.map_err(applet_error)?.ok_or(ServerError::NotFound)?;
-    let visitor = visitor(state, headers, id).await;
-    let previewer = previewer(state, &applet, visitor.as_ref()).await;
-    let serving = super::serving(state, &applet).await?;
-    let allowed = match (serving, applet.access, &visitor) {
-        (Serving::Live { .. }, Access::Public, _) => true,
-        (Serving::Live { .. }, Access::GroupMembers, Some(visitor)) => {
-            let check = AppletAccessOperation::new(visitor, id, Need::Read);
-            drive(check, &state.get_ctx()).await.is_ok()
-        }
-        (Serving::Live { .. } | Serving::Preview { .. }, _, _) => previewer,
-        (Serving::Gone, ..) => return Err(ServerError::NotFound),
-        _ => {
-            let reason = "the applet is paused".to_string();
-            return Err(ServerError::ServiceUnavailableReason(reason));
-        }
-    };
-    if !allowed {
-        return Err(ServerError::Forbidden);
-    }
-    let salt = &applet.visitor_salt;
-    let (visit, user_id) = match &visitor {
-        Some(visitor) => {
-            let pseudonym = pseudonym(salt, &visitor.user_id);
-            let visit = Visit {
-                pseudonym,
-                guest: false,
-            };
-            (visit, Some(visitor.user_id.to_string()))
-        }
-        None if settings.guests && applet.guests.is_some() => {
-            let guest = guest_id(headers).ok_or(ServerError::Unauthorized)?;
-            let visit = Visit {
-                pseudonym: guest_pseudonym(salt, &guest),
-                guest: true,
-            };
-            (visit, None)
-        }
-        None => return Err(ServerError::Unauthorized),
-    };
-    Ok(Caller {
-        applet,
-        visit,
-        user_id,
-        previewer,
-    })
-}
-
 #[derive(Clone, Debug, Serialize, ToSchema)]
 #[schema(as = AppletCaps)]
 pub struct CapsBody {
@@ -150,6 +77,96 @@ pub struct SessionBody {
     /// The most bytes one upload may hold.
     pub upload_bytes: Option<u64>,
     pub caps: CapsBody,
+}
+
+#[derive(Clone, Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UploadQuery {
+    /// The file name; only its last path segment is kept.
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+#[schema(as = AppletHandIn, example = json!({
+    "bucket": "uploads", "key": "bakta/4f0c9d1e2b3a495867788990aabbccdd/1764000000000-reads.fasta",
+    "version_id": "01K8W1C0000000000000000000", "size": 1024
+}))]
+pub struct HandInBody {
+    pub bucket: String,
+    /// Name it as an input key of a run.
+    pub key: String,
+    pub version_id: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, ToSchema)]
+#[schema(as = AppletRunInput)]
+pub struct RunInputBody {
+    /// The workflow input this file fills.
+    pub name: String,
+    /// The key of one of the visitor's own uploads.
+    pub key: String,
+    pub version_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, ToSchema)]
+#[schema(as = AppletRunRequest, example = json!({
+    "values": {"genus": "Escherichia"},
+    "inputs": [{"name": "reads", "version_id": "01K8W1C0000000000000000000",
+        "key": "bakta/4f0c9d1e2b3a495867788990aabbccdd/1764000000000-reads.fasta"}]
+}))]
+pub struct RunRequestBody {
+    #[serde(default = "empty_values")]
+    pub values: serde_json::Value,
+    #[serde(default)]
+    pub inputs: Vec<RunInputBody>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+#[schema(as = AppletRun, example = json!({
+    "run_id": "01K8W2A0000000000000000000", "state": "running",
+    "created_at": "2026-11-24T08:00:00+00:00", "finished_at": null, "error": null
+}))]
+pub struct RunBody {
+    pub run_id: String,
+    pub state: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RunsQuery {
+    /// Maximum runs to return (1..=200, default 50).
+    pub limit: Option<usize>,
+    /// Last run id from the previous page.
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+#[schema(as = AppletRunPage, example = json!({
+    "items": [{
+        "run_id": "01K8W2A0000000000000000000", "state": "running",
+        "created_at": "2026-11-24T08:00:00+00:00", "finished_at": null, "error": null
+    }],
+    "next_cursor": null
+}))]
+pub struct RunPageBody {
+    pub items: Vec<RunBody>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+#[schema(as = AppletRunFile)]
+pub struct RunFileBody {
+    pub name: String,
+    pub bucket: Option<String>,
+    pub key: Option<String>,
+    pub version_id: Option<String>,
+    pub size: Option<u64>,
+    /// BLAKE3 digest as hex, when known.
+    pub digest: Option<String>,
 }
 
 #[utoipa::path(
@@ -212,52 +229,6 @@ pub async fn session(
     }))
 }
 
-#[derive(Clone, Debug, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct UploadQuery {
-    /// The file name; only its last path segment is kept.
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Serialize, ToSchema)]
-#[schema(as = AppletHandIn, example = json!({
-    "bucket": "uploads", "key": "bakta/4f0c9d1e2b3a495867788990aabbccdd/1764000000000-reads.fasta",
-    "version_id": "01K8W1C0000000000000000000", "size": 1024
-}))]
-pub struct HandInBody {
-    pub bucket: String,
-    /// Name it as an input key of a run.
-    pub key: String,
-    pub version_id: String,
-    pub size: u64,
-}
-
-async fn hand_in(
-    state: &ServerState,
-    caller: Caller,
-    (name, bytes): (&str, Bytes),
-    submission: Option<Vec<SubmissionFile>>,
-) -> ServerResult<(StatusCode, Json<HandInBody>)> {
-    let node = git_node(state);
-    let mut intake = IntakeOperation::new(&node, &caller.applet, caller.visit, (name, bytes))
-        .with_disabled_features(state.disabled_features());
-    if let Some(files) = submission {
-        intake = intake.with_submission(files);
-    }
-    let stored: StoredObject = drive(intake, &state.get_ctx())
-        .await
-        .map_err(applet_error)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(HandInBody {
-            bucket: stored.bucket,
-            key: stored.key,
-            version_id: stored.version_id.to_string(),
-            size: stored.size,
-        }),
-    ))
-}
-
 #[utoipa::path(
     post,
     path = "/edge/v1/applets/{applet_id}/uploads",
@@ -299,52 +270,6 @@ pub async fn upload(
         return Err(ServerError::BadRequestReason("name a file".to_string()));
     }
     hand_in(&state, caller, (name, body), None).await
-}
-
-fn submission_files(
-    applet: &Applet,
-    form: &serde_json::Value,
-) -> ServerResult<Vec<SubmissionFile>> {
-    let Some(items) = form.get("files").and_then(serde_json::Value::as_array) else {
-        return Ok(Vec::new());
-    };
-    let default_bucket = applet
-        .grants
-        .submissions
-        .as_ref()
-        .map(|folder| folder.bucket.as_str())
-        .unwrap_or_default();
-    let mut files = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let (Some(key), Some(ver)) = (
-            obj.get("key").and_then(serde_json::Value::as_str),
-            obj.get("version_id").and_then(serde_json::Value::as_str),
-        ) else {
-            continue;
-        };
-        let version_id = Ulid::from_string(ver)
-            .map_err(|_| ServerError::BadRequestReason("file version_id is not a ULID".into()))?;
-        let name = obj
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(key)
-            .to_string();
-        let bucket = obj
-            .get("bucket")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(default_bucket)
-            .to_string();
-        files.push(SubmissionFile {
-            name,
-            bucket,
-            key: key.to_string(),
-            version_id,
-        });
-    }
-    Ok(files)
 }
 
 #[utoipa::path(
@@ -389,54 +314,54 @@ pub async fn submit(
     .await
 }
 
-#[derive(Clone, Debug, Deserialize, ToSchema)]
-#[schema(as = AppletRunInput)]
-pub struct RunInputBody {
-    /// The workflow input this file fills.
-    pub name: String,
-    /// The key of one of the visitor's own uploads.
-    pub key: String,
-    pub version_id: String,
-}
+#[utoipa::path(
+    get,
+    path = "/edge/v1/applets/{applet_id}/runs",
+    operation_id = "list_applet_runs",
+    tag = "applets",
+    summary = "List a visitor's runs for an applet",
+    description = r#"Lists runs started for this visitor by the applet or by an automation triggered by their submission.
 
-fn empty_values() -> serde_json::Value {
-    serde_json::json!({})
-}
+**Authentication**: as for `GET /edge/v1/applets/{applet_id}/session`.
 
-#[derive(Clone, Debug, Deserialize, ToSchema)]
-#[schema(as = AppletRunRequest, example = json!({
-    "values": {"genus": "Escherichia"},
-    "inputs": [{"name": "reads", "version_id": "01K8W1C0000000000000000000",
-        "key": "bakta/4f0c9d1e2b3a495867788990aabbccdd/1764000000000-reads.fasta"}]
-}))]
-pub struct RunRequestBody {
-    #[serde(default = "empty_values")]
-    pub values: serde_json::Value,
-    #[serde(default)]
-    pub inputs: Vec<RunInputBody>,
-}
-
-#[derive(Clone, Debug, Serialize, ToSchema)]
-#[schema(as = AppletRun, example = json!({
-    "run_id": "01K8W2A0000000000000000000", "state": "running",
-    "created_at": "2026-11-24T08:00:00+00:00", "finished_at": null, "error": null
-}))]
-pub struct RunBody {
-    pub run_id: String,
-    pub state: String,
-    pub created_at: String,
-    pub finished_at: Option<String>,
-    pub error: Option<String>,
-}
-
-fn run_body(record: &aruna_core::structs::execution::workflow_run::WorkflowRunRecord) -> RunBody {
-    RunBody {
-        run_id: record.run_id.to_string(),
-        state: record.state.as_str().to_string(),
-        created_at: rfc3339(record.created_at_ms),
-        finished_at: record.finished_at_ms.map(rfc3339),
-        error: record.error.clone(),
-    }
+**Behavior**
+- Only runs whose results stay below the visitor's own folder are returned; downstream automation
+  delivery targets outside the visitor's folder are never exposed."#,
+    params(
+        ("applet_id" = String, Path, description = "Applet id; an unparseable id is 404"),
+        RunsQuery
+    ),
+    responses(
+        (status = 200, description = "One page of the visitor's runs, newest first", body = RunPageBody),
+        (status = 400, description = "Invalid cursor", body = ErrorResponse),
+        (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
+        (status = 403, description = "The visitor may not use this applet", body = ErrorResponse),
+        (status = 404, description = "No such applet", body = ErrorResponse),
+        (status = 503, description = "The applet is paused", body = ErrorResponse)
+    )
+)]
+pub async fn list_runs(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<RunsQuery>,
+) -> ServerResult<Json<RunPageBody>> {
+    let caller = caller(&state, &headers, &id).await?;
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|raw| {
+            Ulid::from_string(raw)
+                .map_err(|_| ServerError::BadRequestReason("cursor is not a ULID".into()))
+        })
+        .transpose()?;
+    let limit = query.limit.unwrap_or(50);
+    let list = VisitorRunsOperation::new(&caller.applet, caller.visit, cursor, limit);
+    let page = drive(list, &state.get_ctx()).await.map_err(applet_error)?;
+    Ok(Json(RunPageBody {
+        items: page.runs.iter().map(run_body).collect(),
+        next_cursor: page.next_cursor.map(|run_id| run_id.to_string()),
+    }))
 }
 
 #[utoipa::path(
@@ -493,105 +418,6 @@ pub async fn start_run(
     Ok((StatusCode::ACCEPTED, Json(run_body(&admitted.record))))
 }
 
-/// Workflows must be on for the applet's group, and a guest or any visitor of a public applet
-/// needs every backend of this node to declare a kernel sandbox and public work.
-async fn run_allowed(state: &ServerState, applet: &Applet, guest: bool) -> ServerResult<()> {
-    let workflows = aruna_core::structs::identity::features::Feature::Workflows;
-    crate::features::require(state, workflows, Some(applet.group_id)).await?;
-    if guest || applet.access == Access::Public {
-        let backends = drive(SandboxOperation, &state.get_ctx())
-            .await
-            .map_err(applet_error)?;
-        if !public_ready(&backends) {
-            return Err(ServerError::Forbidden);
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct RunsQuery {
-    /// Maximum runs to return (1..=200, default 50).
-    pub limit: Option<usize>,
-    /// Last run id from the previous page.
-    pub cursor: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, ToSchema)]
-#[schema(as = AppletRunPage, example = json!({
-    "items": [{
-        "run_id": "01K8W2A0000000000000000000", "state": "running",
-        "created_at": "2026-11-24T08:00:00+00:00", "finished_at": null, "error": null
-    }],
-    "next_cursor": null
-}))]
-pub struct RunPageBody {
-    pub items: Vec<RunBody>,
-    pub next_cursor: Option<String>,
-}
-
-#[utoipa::path(
-    get,
-    path = "/edge/v1/applets/{applet_id}/runs",
-    operation_id = "list_applet_runs",
-    tag = "applets",
-    summary = "List a visitor's runs for an applet",
-    description = r#"Lists runs started for this visitor by the applet or by an automation triggered by their submission.
-
-**Authentication**: as for `GET /edge/v1/applets/{applet_id}/session`.
-
-**Behavior**
-- Only runs whose results stay below the visitor's own folder are returned; downstream automation
-  delivery targets outside the visitor's folder are never exposed."#,
-    params(
-        ("applet_id" = String, Path, description = "Applet id; an unparseable id is 404"),
-        RunsQuery
-    ),
-    responses(
-        (status = 200, description = "One page of the visitor's runs, newest first", body = RunPageBody),
-        (status = 400, description = "Invalid cursor", body = ErrorResponse),
-        (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
-        (status = 403, description = "The visitor may not use this applet", body = ErrorResponse),
-        (status = 404, description = "No such applet", body = ErrorResponse),
-        (status = 503, description = "The applet is paused", body = ErrorResponse)
-    )
-)]
-pub async fn list_runs(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<RunsQuery>,
-) -> ServerResult<Json<RunPageBody>> {
-    let caller = caller(&state, &headers, &id).await?;
-    let cursor = query
-        .cursor
-        .as_deref()
-        .map(|raw| {
-            Ulid::from_string(raw)
-                .map_err(|_| ServerError::BadRequestReason("cursor is not a ULID".into()))
-        })
-        .transpose()?;
-    let limit = query.limit.unwrap_or(50);
-    let list = VisitorRunsOperation::new(&caller.applet, caller.visit, cursor, limit);
-    let page = drive(list, &state.get_ctx()).await.map_err(applet_error)?;
-    Ok(Json(RunPageBody {
-        items: page.runs.iter().map(run_body).collect(),
-        next_cursor: page.next_cursor.map(|run_id| run_id.to_string()),
-    }))
-}
-
-/// A run of this applet belonging to this visitor; any other run reads as missing.
-async fn visitor_record(
-    state: &ServerState,
-    caller: &Caller,
-    run: &str,
-) -> ServerResult<aruna_core::structs::execution::workflow_run::WorkflowRunRecord> {
-    let run_id = Ulid::from_string(run).map_err(|_| ServerError::NotFound)?;
-    let read = VisitorRunOperation::new(&caller.applet, caller.visit.clone(), run_id);
-    drive(read, &state.get_ctx()).await.map_err(applet_error)
-}
-
 #[utoipa::path(
     get,
     path = "/edge/v1/applets/{applet_id}/runs/{run_id}",
@@ -622,18 +448,6 @@ pub async fn run_status(
     let caller = caller(&state, &headers, &id).await?;
     let record = visitor_record(&state, &caller, &run).await?;
     Ok(Json(run_body(&record)))
-}
-
-#[derive(Clone, Debug, Serialize, ToSchema)]
-#[schema(as = AppletRunFile)]
-pub struct RunFileBody {
-    pub name: String,
-    pub bucket: Option<String>,
-    pub key: Option<String>,
-    pub version_id: Option<String>,
-    pub size: Option<u64>,
-    /// BLAKE3 digest as hex, when known.
-    pub digest: Option<String>,
 }
 
 #[utoipa::path(
@@ -679,6 +493,192 @@ pub async fn run_results(
         })
         .collect();
     Ok(Json(files))
+}
+
+/// One caller through the edge: the applet as it serves now and who is visiting.
+struct Caller {
+    applet: Applet,
+    visit: Visit,
+    user_id: Option<String>,
+    /// The visitor may see private versions, as a creator or approver does.
+    previewer: bool,
+}
+
+/// Checks the edge key, what the applet serves and who may use it: a signed-in visitor by the
+/// applet's access, else a guest where the node and the applet allow guests.
+async fn caller(state: &ServerState, headers: &HeaderMap, id: &str) -> ServerResult<Caller> {
+    let settings = edge_auth(state, headers)?.clone();
+    let id = applet_id(id)?;
+    let load = drive(LoadAppletOperation::new(id), &state.get_ctx()).await;
+    let applet = load.map_err(applet_error)?.ok_or(ServerError::NotFound)?;
+    let visitor = visitor(state, headers, id).await;
+    let previewer = previewer(state, &applet, visitor.as_ref()).await;
+    let serving = super::serving(state, &applet).await?;
+    let allowed = match (serving, applet.access, &visitor) {
+        (Serving::Live { .. }, Access::Public, _) => true,
+        (Serving::Live { .. }, Access::GroupMembers, Some(visitor)) => {
+            let check = AppletAccessOperation::new(visitor, id, Need::Read);
+            drive(check, &state.get_ctx()).await.is_ok()
+        }
+        (Serving::Live { .. } | Serving::Preview { .. }, _, _) => previewer,
+        (Serving::Gone, ..) => return Err(ServerError::NotFound),
+        _ => {
+            let reason = "the applet is paused".to_string();
+            return Err(ServerError::ServiceUnavailableReason(reason));
+        }
+    };
+    if !allowed {
+        return Err(ServerError::Forbidden);
+    }
+    let salt = &applet.visitor_salt;
+    let (visit, user_id) = match &visitor {
+        Some(visitor) => {
+            let pseudonym = pseudonym(salt, &visitor.user_id);
+            let visit = Visit {
+                pseudonym,
+                guest: false,
+            };
+            (visit, Some(visitor.user_id.to_string()))
+        }
+        None if settings.guests && applet.guests.is_some() => {
+            let guest = guest_id(headers).ok_or(ServerError::Unauthorized)?;
+            let visit = Visit {
+                pseudonym: guest_pseudonym(salt, &guest),
+                guest: true,
+            };
+            (visit, None)
+        }
+        None => return Err(ServerError::Unauthorized),
+    };
+    Ok(Caller {
+        applet,
+        visit,
+        user_id,
+        previewer,
+    })
+}
+
+/// The guest session id the edge sealed in its host-bound cookie, stored only as a salted hash.
+fn guest_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-aruna-guest")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// Workflows must be on for the applet's group, and a guest or any visitor of a public applet
+/// needs every backend of this node to declare a kernel sandbox and public work.
+async fn run_allowed(state: &ServerState, applet: &Applet, guest: bool) -> ServerResult<()> {
+    let workflows = aruna_core::structs::identity::features::Feature::Workflows;
+    crate::features::require(state, workflows, Some(applet.group_id)).await?;
+    if guest || applet.access == Access::Public {
+        let backends = drive(SandboxOperation, &state.get_ctx())
+            .await
+            .map_err(applet_error)?;
+        if !public_ready(&backends) {
+            return Err(ServerError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+async fn hand_in(
+    state: &ServerState,
+    caller: Caller,
+    (name, bytes): (&str, Bytes),
+    submission: Option<Vec<SubmissionFile>>,
+) -> ServerResult<(StatusCode, Json<HandInBody>)> {
+    let node = git_node(state);
+    let mut intake = IntakeOperation::new(&node, &caller.applet, caller.visit, (name, bytes))
+        .with_disabled_features(state.disabled_features());
+    if let Some(files) = submission {
+        intake = intake.with_submission(files);
+    }
+    let stored: StoredObject = drive(intake, &state.get_ctx())
+        .await
+        .map_err(applet_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(HandInBody {
+            bucket: stored.bucket,
+            key: stored.key,
+            version_id: stored.version_id.to_string(),
+            size: stored.size,
+        }),
+    ))
+}
+
+fn submission_files(
+    applet: &Applet,
+    form: &serde_json::Value,
+) -> ServerResult<Vec<SubmissionFile>> {
+    let Some(items) = form.get("files").and_then(serde_json::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let default_bucket = applet
+        .grants
+        .submissions
+        .as_ref()
+        .map(|folder| folder.bucket.as_str())
+        .unwrap_or_default();
+    let mut files = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let (Some(key), Some(ver)) = (
+            obj.get("key").and_then(serde_json::Value::as_str),
+            obj.get("version_id").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let version_id = Ulid::from_string(ver)
+            .map_err(|_| ServerError::BadRequestReason("file version_id is not a ULID".into()))?;
+        let name = obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(key)
+            .to_string();
+        let bucket = obj
+            .get("bucket")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(default_bucket)
+            .to_string();
+        files.push(SubmissionFile {
+            name,
+            bucket,
+            key: key.to_string(),
+            version_id,
+        });
+    }
+    Ok(files)
+}
+
+fn empty_values() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn run_body(record: &aruna_core::structs::execution::workflow_run::WorkflowRunRecord) -> RunBody {
+    RunBody {
+        run_id: record.run_id.to_string(),
+        state: record.state.as_str().to_string(),
+        created_at: rfc3339(record.created_at_ms),
+        finished_at: record.finished_at_ms.map(rfc3339),
+        error: record.error.clone(),
+    }
+}
+
+/// A run of this applet belonging to this visitor; any other run reads as missing.
+async fn visitor_record(
+    state: &ServerState,
+    caller: &Caller,
+    run: &str,
+) -> ServerResult<aruna_core::structs::execution::workflow_run::WorkflowRunRecord> {
+    let run_id = Ulid::from_string(run).map_err(|_| ServerError::NotFound)?;
+    let read = VisitorRunOperation::new(&caller.applet, caller.visit.clone(), run_id);
+    drive(read, &state.get_ctx()).await.map_err(applet_error)
 }
 
 #[cfg(test)]
