@@ -36,91 +36,6 @@ const IMPLICIT_REGION: &str = "us-east-1";
 /// User metadata naming the version whose write an empty reservation holds a path for.
 pub(crate) const RESERVATION: &str = "aruna-reservation";
 
-pub async fn create_s3_client(
-    endpoint: &str,
-    region: Option<String>,
-    access_key_id: &str,
-    secret_key: &str,
-    force_path_style: bool,
-) -> Result<Client, BlobError> {
-    let creds = Credentials::new(access_key_id, secret_key, None, None, "Aruna_v3");
-    // An unpinned region makes the SDK resolve one through the EC2 metadata service.
-    let region = Region::new(region.unwrap_or_else(|| DEFAULT_REGION.to_string()));
-    let client_config = aws_config::defaults(BehaviorVersion::latest())
-        .region(region.clone())
-        .credentials_provider(creds)
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .response_checksum_validation(aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired)
-        .load()
-        .await;
-    let s3_config = aws_sdk_s3::config::Builder::from(&client_config)
-        .region(region)
-        .endpoint_url(endpoint)
-        .force_path_style(force_path_style)
-        .build();
-
-    Ok(Client::from_conf(s3_config))
-}
-
-fn required_key<'a>(config: &'a HashMap<String, String>, key: &str) -> Result<&'a str, BlobError> {
-    config.get(key).map(String::as_str).ok_or_else(|| {
-        BlobError::OperatorCreationFailed(format!("blob backend config is missing {key}"))
-    })
-}
-
-pub async fn make_bucket(bucket: &str, config: &HashMap<String, String>) -> Result<(), BlobError> {
-    let region = config
-        .get("region")
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_REGION.to_string());
-    let s3_client = create_s3_client(
-        required_key(config, "endpoint")?,
-        Some(region.clone()),
-        required_key(config, "access_key_id")?,
-        required_key(config, "secret_access_key")?,
-        config
-            .get("force_path_style")
-            .map(|val| val.parse::<bool>().unwrap_or(true))
-            .unwrap_or(true),
-    )
-    .await?;
-
-    if s3_client
-        .get_bucket_location()
-        .bucket(bucket)
-        .send()
-        .await
-        .is_ok()
-    {
-        return Ok(());
-    }
-
-    let mut request = s3_client.create_bucket().bucket(bucket);
-    if let Some(constraint) = location_constraint(&region) {
-        request = request.create_bucket_configuration(
-            CreateBucketConfiguration::builder()
-                .location_constraint(constraint)
-                .build(),
-        );
-    }
-
-    match request.send().await {
-        Ok(_) => Ok(()),
-        Err(err) => match err.as_service_error() {
-            // A racing creator won: the bucket is ours, or at least reachable.
-            Some(service) if service.is_bucket_already_owned_by_you() => Ok(()),
-            Some(service) if service.is_bucket_already_exists() => s3_client
-                .get_bucket_location()
-                .bucket(bucket)
-                .send()
-                .await
-                .map(|_| ())
-                .map_err(|_| BlobError::MakeBucketError(err.to_string())),
-            _ => Err(BlobError::MakeBucketError(err.to_string())),
-        },
-    }
-}
-
 /// The provider's own multipart calls for one bucket. OpenDAL picks part boundaries itself and
 /// hides the upload id, so in-place multipart uploads and their cleanup use this client.
 #[derive(Clone, Debug)]
@@ -551,6 +466,85 @@ impl NativeMultipart {
     }
 }
 
+pub async fn create_s3_client(
+    endpoint: &str,
+    region: Option<String>,
+    access_key_id: &str,
+    secret_key: &str,
+    force_path_style: bool,
+) -> Result<Client, BlobError> {
+    let creds = Credentials::new(access_key_id, secret_key, None, None, "Aruna_v3");
+    // An unpinned region makes the SDK resolve one through the EC2 metadata service.
+    let region = Region::new(region.unwrap_or_else(|| DEFAULT_REGION.to_string()));
+    let client_config = aws_config::defaults(BehaviorVersion::latest())
+        .region(region.clone())
+        .credentials_provider(creds)
+        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .response_checksum_validation(aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired)
+        .load()
+        .await;
+    let s3_config = aws_sdk_s3::config::Builder::from(&client_config)
+        .region(region)
+        .endpoint_url(endpoint)
+        .force_path_style(force_path_style)
+        .build();
+
+    Ok(Client::from_conf(s3_config))
+}
+
+pub async fn make_bucket(bucket: &str, config: &HashMap<String, String>) -> Result<(), BlobError> {
+    let region = config
+        .get("region")
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_REGION.to_string());
+    let s3_client = create_s3_client(
+        required_key(config, "endpoint")?,
+        Some(region.clone()),
+        required_key(config, "access_key_id")?,
+        required_key(config, "secret_access_key")?,
+        config
+            .get("force_path_style")
+            .map(|val| val.parse::<bool>().unwrap_or(true))
+            .unwrap_or(true),
+    )
+    .await?;
+
+    if s3_client
+        .get_bucket_location()
+        .bucket(bucket)
+        .send()
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+
+    let mut request = s3_client.create_bucket().bucket(bucket);
+    if let Some(constraint) = location_constraint(&region) {
+        request = request.create_bucket_configuration(
+            CreateBucketConfiguration::builder()
+                .location_constraint(constraint)
+                .build(),
+        );
+    }
+
+    match request.send().await {
+        Ok(_) => Ok(()),
+        Err(err) => match err.as_service_error() {
+            // A racing creator won: the bucket is ours, or at least reachable.
+            Some(service) if service.is_bucket_already_owned_by_you() => Ok(()),
+            Some(service) if service.is_bucket_already_exists() => s3_client
+                .get_bucket_location()
+                .bucket(bucket)
+                .send()
+                .await
+                .map(|_| ())
+                .map_err(|_| BlobError::MakeBucketError(err.to_string())),
+            _ => Err(BlobError::MakeBucketError(err.to_string())),
+        },
+    }
+}
+
 /// The ETag a provider gives an object assembled from these parts: the MD5 of their binary MD5s
 /// and the part count. `None` when a part ETag is not a plain MD5, as with SSE-KMS.
 pub fn multipart_etag(etags: &[(u16, String)]) -> Option<String> {
@@ -564,44 +558,6 @@ pub fn multipart_etag(etags: &[(u16, String)]) -> Option<String> {
     }
     let digest = md5::compute(&digests);
     Some(format!("{}-{}", hex::encode(digest.0), etags.len()))
-}
-
-/// A client from an S3 backend's service config; tenant backends pass their guard.
-fn config_client(
-    config: &HashMap<String, String>,
-    guard: Option<&EgressGuard>,
-) -> Result<Client, BlobError> {
-    let endpoint = required_key(config, "endpoint")?;
-    let credentials = Credentials::new(
-        required_key(config, "access_key_id")?,
-        required_key(config, "secret_access_key")?,
-        None,
-        None,
-        "Aruna_v3",
-    );
-    // The same region the backend's opendal operator signs with.
-    let region = s3_region(config, environment_variable).ok_or_else(|| {
-        BlobError::OperatorCreationFailed("the S3 backend names no region".to_string())
-    })?;
-    let path_style = config
-        .get("force_path_style")
-        .is_none_or(|value| value.trim().parse::<bool>().unwrap_or(true));
-    // Built without the shared config loader, so no environment or profile setting applies.
-    let mut builder = aws_sdk_s3::config::Builder::new()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new(region))
-        .credentials_provider(credentials)
-        .endpoint_url(endpoint)
-        .force_path_style(path_style)
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
-    if let Some(guard) = guard {
-        let client = guard
-            .sdk_client(endpoint)
-            .map_err(|error| BlobError::OperatorCreationFailed(error.to_string()))?;
-        builder = builder.http_client(client);
-    }
-    Ok(Client::from_conf(builder.build()))
 }
 
 /// Finds `bucket` on a tenant S3 storage or creates it in the storage's region; `true` when
@@ -643,14 +599,6 @@ pub async fn bucket_exists(
     guard: &EgressGuard,
 ) -> Result<bool, BlobError> {
     head_bucket(&config_client(config, Some(guard))?, bucket).await
-}
-
-async fn head_bucket(client: &Client, bucket: &str) -> Result<bool, BlobError> {
-    match client.head_bucket().bucket(bucket).send().boxed().await {
-        Ok(_) => Ok(true),
-        Err(error) if status(&error) == Some(404) => Ok(false),
-        Err(error) => Err(bucket_error(bucket, "check", &error)),
-    }
 }
 
 /// Deletes `bucket` only while it holds no object; answers whether it is gone. A missing
@@ -697,6 +645,94 @@ pub async fn check_keys(
         None => "The storage could not be reached. Check the endpoint.",
     };
     Err(BlobError::WriteError(message.to_string()))
+}
+
+/// An empty object holding a path for the write of `version`.
+struct Reservation {
+    version: String,
+    /// The object version it is, where the storage keeps versions.
+    object_version: Option<String>,
+}
+
+/// A part body the SDK sends as it arrives, without buffering it.
+struct PartBody {
+    stream: BoxStream<'static, Result<Bytes, StreamError>>,
+    size: u64,
+}
+
+impl http_body::Body for PartBody {
+    type Data = Bytes;
+    type Error = StreamError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, StreamError>>> {
+        self.get_mut()
+            .stream
+            .poll_next_unpin(context)
+            .map(|item| item.map(|chunk| chunk.map(Frame::data)))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.size)
+    }
+}
+
+fn required_key<'a>(config: &'a HashMap<String, String>, key: &str) -> Result<&'a str, BlobError> {
+    config.get(key).map(String::as_str).ok_or_else(|| {
+        BlobError::OperatorCreationFailed(format!("blob backend config is missing {key}"))
+    })
+}
+
+/// A client from an S3 backend's service config; tenant backends pass their guard.
+fn config_client(
+    config: &HashMap<String, String>,
+    guard: Option<&EgressGuard>,
+) -> Result<Client, BlobError> {
+    let endpoint = required_key(config, "endpoint")?;
+    let credentials = Credentials::new(
+        required_key(config, "access_key_id")?,
+        required_key(config, "secret_access_key")?,
+        None,
+        None,
+        "Aruna_v3",
+    );
+    // The same region the backend's opendal operator signs with.
+    let region = s3_region(config, environment_variable).ok_or_else(|| {
+        BlobError::OperatorCreationFailed("the S3 backend names no region".to_string())
+    })?;
+    let path_style = config
+        .get("force_path_style")
+        .is_none_or(|value| value.trim().parse::<bool>().unwrap_or(true));
+    // Built without the shared config loader, so no environment or profile setting applies.
+    let mut builder = aws_sdk_s3::config::Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new(region))
+        .credentials_provider(credentials)
+        .endpoint_url(endpoint)
+        .force_path_style(path_style)
+        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
+    if let Some(guard) = guard {
+        let client = guard
+            .sdk_client(endpoint)
+            .map_err(|error| BlobError::OperatorCreationFailed(error.to_string()))?;
+        builder = builder.http_client(client);
+    }
+    Ok(Client::from_conf(builder.build()))
+}
+
+async fn head_bucket(client: &Client, bucket: &str) -> Result<bool, BlobError> {
+    match client.head_bucket().bucket(bucket).send().boxed().await {
+        Ok(_) => Ok(true),
+        Err(error) if status(&error) == Some(404) => Ok(false),
+        Err(error) => Err(bucket_error(bucket, "check", &error)),
+    }
+}
+
+fn location_constraint(region: &str) -> Option<BucketLocationConstraint> {
+    (region != IMPLICIT_REGION).then(|| BucketLocationConstraint::from(region))
 }
 
 fn status<E>(error: &aws_sdk_s3::error::SdkError<E>) -> Option<u16> {
@@ -753,42 +789,6 @@ where
         _ if error.code() == Some("NotImplemented") => BlobError::CopyUnsupported,
         _ => write_error(call, error),
     }
-}
-
-/// An empty object holding a path for the write of `version`.
-struct Reservation {
-    version: String,
-    /// The object version it is, where the storage keeps versions.
-    object_version: Option<String>,
-}
-
-/// A part body the SDK sends as it arrives, without buffering it.
-struct PartBody {
-    stream: BoxStream<'static, Result<Bytes, StreamError>>,
-    size: u64,
-}
-
-impl http_body::Body for PartBody {
-    type Data = Bytes;
-    type Error = StreamError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, StreamError>>> {
-        self.get_mut()
-            .stream
-            .poll_next_unpin(context)
-            .map(|item| item.map(|chunk| chunk.map(Frame::data)))
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.size)
-    }
-}
-
-fn location_constraint(region: &str) -> Option<BucketLocationConstraint> {
-    (region != IMPLICIT_REGION).then(|| BucketLocationConstraint::from(region))
 }
 
 #[cfg(test)]
