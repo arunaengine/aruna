@@ -80,207 +80,17 @@ impl From<IoError> for PartCopyError {
 
 type CopyTurn<T> = Result<Next<T>, PartCopyError>;
 
-fn read_upload(upload_id: Ulid) -> IoCall {
-    read_row(UPLOAD_KEYSPACE, upload_id.to_bytes().to_vec())
-}
-
-fn upload_record(value: Option<Value>) -> Result<MultipartUpload, PartCopyError> {
-    let value = value.ok_or(UploadPartError::NoSuchUpload)?;
-    Ok(MultipartUpload::from_bytes(value.as_ref()).map_err(UploadPartError::from)?)
-}
-
-/// Refuses an upload of another bucket or key, or one that is no longer open.
-fn check_target(
-    record: &MultipartUpload,
-    (bucket, key): (&str, &str),
-) -> Result<(), PartCopyError> {
-    if record.bucket != bucket || record.key != key {
-        return Err(UploadPartError::UploadTargetMismatch.into());
-    }
-    if record.status != MultipartUploadStatus::Open {
-        return Err(UploadPartError::UploadNotOpen.into());
-    }
-    Ok(())
-}
-
-/// Evaluates this node against every ref the finished part carries. An ungoverned copy resolves
-/// nothing further.
+/// Copies bytes of an existing object into one part of an open upload; `token` admits the source
+/// read while its bucket key is locked.
 #[derive(Debug, PartialEq)]
-struct GatePartOperation {
-    realm_id: RealmId,
-    refs: Vec<PlacementPolicyRef>,
-    group_id: GroupId,
-    now_ms: u64,
-    checking: bool,
-}
-
-impl GatePartOperation {
-    fn new(realm_id: RealmId, refs: Vec<PlacementPolicyRef>, group_id: GroupId) -> Self {
-        Self {
-            realm_id,
-            refs,
-            group_id,
-            now_ms: 0,
-            checking: false,
-        }
-    }
-}
-
-impl Operation for GatePartOperation {
-    type Output = ();
-    type Error = PartCopyError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> CopyTurn<()> {
-        let gate = GateOperation::new(self.realm_id, self.now_ms);
-        Ok(Next::Call(IoCall::child(gate)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CopyTurn<()> {
-        if self.checking {
-            let outcome = result.child::<PolicyGateOutcome, ReadPolicyError>()?;
-            let outcome =
-                outcome.map_err(|error| UploadPartError::from(PolicyGateError::from(error)))?;
-            gate_decision(outcome).map_err(UploadPartError::from)?;
-            return Ok(Next::Done(()));
-        }
-        let destination = result.child::<Option<GateContext>, GateContextError>()??;
-        let gate = write_gate(destination.as_ref(), &self.refs, Some(self.group_id))
-            .map_err(UploadPartError::from)?;
-        let Some(gate) = gate else {
-            return Ok(Next::Done(()));
-        };
-        self.checking = true;
-        Ok(Next::Call(IoCall::child(gate)))
-    }
-}
-
-/// Merges a source's refs into the destination upload record in one transaction.
-#[derive(Debug, PartialEq)]
-struct StorePoliciesOperation {
-    bucket: String,
-    key: String,
-    upload_id: Ulid,
-    policies: Vec<PlacementPolicyRef>,
-    writing: bool,
-}
-
-impl StorePoliciesOperation {
-    fn new((bucket, key): (&str, &str), upload_id: Ulid, policies: &[PlacementPolicyRef]) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            upload_id,
-            policies: policies.to_vec(),
-            writing: false,
-        }
-    }
-}
-
-impl Operation for StorePoliciesOperation {
-    type Output = ();
-    type Error = PartCopyError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> CopyTurn<()> {
-        Ok(Next::Call(read_upload(self.upload_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CopyTurn<()> {
-        if self.writing {
-            result.done()?;
-            return Ok(Next::Done(()));
-        }
-        let mut record = upload_record(result.value()?)?;
-        check_target(&record, (&self.bucket, &self.key))?;
-        if !record.merge_policies(&self.policies)? {
-            return Ok(Next::Done(()));
-        }
-        let value = record.to_bytes().map_err(UploadPartError::from)?;
-        self.writing = true;
-        let key = Key::from(self.upload_id.to_bytes().to_vec());
-        let row = (UPLOAD_KEYSPACE, key, Value::from(value));
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum KeepStep {
-    Upload,
-    Gate,
-    Store,
-}
-
-/// Admits this node for the refs a part copied on another member carries and merges them into
-/// the upload before its bytes land, as a part copied here does.
-#[derive(Debug, PartialEq)]
-pub struct KeepPoliciesOperation {
-    realm_id: RealmId,
-    upload_id: Ulid,
-    bucket: String,
-    key: String,
-    policies: Vec<PlacementPolicyRef>,
-    step: KeepStep,
-}
-
-impl KeepPoliciesOperation {
-    pub fn new(
-        (realm_id, upload_id): (RealmId, Ulid),
-        (bucket, key): (&str, &str),
-        policies: &[PlacementPolicyRef],
-    ) -> Self {
-        Self {
-            realm_id,
-            upload_id,
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            policies: policies.to_vec(),
-            step: KeepStep::Upload,
-        }
-    }
-}
-
-impl Operation for KeepPoliciesOperation {
-    type Output = ();
-    type Error = PartCopyError;
-
-    fn first(&mut self) -> CopyTurn<()> {
-        if self.policies.is_empty() {
-            return Ok(Next::Done(()));
-        }
-        Ok(Next::Call(read_upload(self.upload_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CopyTurn<()> {
-        match self.step {
-            KeepStep::Upload => {
-                let upload = upload_record(result.value()?)?;
-                check_target(&upload, (&self.bucket, &self.key))?;
-                let refs = union_refs(&upload.placement_policies, &self.policies)
-                    .map_err(UploadPartError::from)?;
-                let gate = GatePartOperation::new(self.realm_id, refs, upload.group_id);
-                self.step = KeepStep::Gate;
-                Ok(Next::Call(IoCall::child(gate)))
-            }
-            KeepStep::Gate => {
-                result.child::<(), PartCopyError>()??;
-                let target = (self.bucket.as_str(), self.key.as_str());
-                let store = StorePoliciesOperation::new(target, self.upload_id, &self.policies);
-                self.step = KeepStep::Store;
-                Ok(Next::Call(IoCall::child(store)))
-            }
-            KeepStep::Store => {
-                result.child::<(), PartCopyError>()??;
-                Ok(Next::Done(()))
-            }
-        }
-    }
+pub struct PartCopyOperation {
+    input: PartCopyInput,
+    token: Option<TokenRead>,
+    upload: Option<MultipartUpload>,
+    source: Option<GetObjectResult>,
+    modified: Option<SystemTime>,
+    source_version_id: Option<Ulid>,
+    step: PartCopyStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -293,17 +103,50 @@ enum PartCopyStep {
     Part,
 }
 
-/// Copies bytes of an existing object into one part of an open upload; `token` admits the source
-/// read while its bucket key is locked.
-#[derive(Debug, PartialEq)]
-pub struct PartCopyOperation {
-    input: PartCopyInput,
-    token: Option<TokenRead>,
-    upload: Option<MultipartUpload>,
-    source: Option<GetObjectResult>,
-    modified: Option<SystemTime>,
-    source_version_id: Option<Ulid>,
-    step: PartCopyStep,
+impl Operation for PartCopyOperation {
+    type Output = PartCopyResult;
+    type Error = PartCopyError;
+
+    fn first(&mut self) -> CopyTurn<PartCopyResult> {
+        let input = &self.input;
+        let fence = FenceCheckOperation::new(&input.dest_bucket, &input.dest_key);
+        Ok(Next::Call(IoCall::child(fence)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CopyTurn<PartCopyResult> {
+        match self.step {
+            PartCopyStep::Fence => {
+                (result.child::<(), PurgeFenceError>()?).map_err(UploadPartError::PurgeFence)?;
+                self.step = PartCopyStep::Upload;
+                Ok(Next::Call(read_upload(self.input.upload_id)))
+            }
+            PartCopyStep::Upload => {
+                let upload = upload_record(result.value()?)?;
+                check_target(&upload, (&self.input.dest_bucket, &self.input.dest_key))?;
+                self.upload = Some(upload);
+                self.read_source()
+            }
+            PartCopyStep::Source => {
+                self.source_read(result.child::<GetObjectResult, GetObjectError>()??)
+            }
+            PartCopyStep::Gate => {
+                result.child::<(), PartCopyError>()??;
+                self.store_policies()
+            }
+            PartCopyStep::Store => {
+                result.child::<(), PartCopyError>()??;
+                self.write_part()
+            }
+            PartCopyStep::Part => {
+                let part = result.child::<UploadPartResult, UploadPartError>()??;
+                Ok(Next::Done(PartCopyResult {
+                    part_location: part.location,
+                    source_version_id: self.source_version_id,
+                    source_last_modified: self.modified,
+                }))
+            }
+        }
+    }
 }
 
 impl PartCopyOperation {
@@ -391,50 +234,207 @@ impl PartCopyOperation {
     }
 }
 
-impl Operation for PartCopyOperation {
-    type Output = PartCopyResult;
+/// Admits this node for the refs a part copied on another member carries and merges them into
+/// the upload before its bytes land, as a part copied here does.
+#[derive(Debug, PartialEq)]
+pub struct KeepPoliciesOperation {
+    realm_id: RealmId,
+    upload_id: Ulid,
+    bucket: String,
+    key: String,
+    policies: Vec<PlacementPolicyRef>,
+    step: KeepStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum KeepStep {
+    Upload,
+    Gate,
+    Store,
+}
+
+impl Operation for KeepPoliciesOperation {
+    type Output = ();
     type Error = PartCopyError;
 
-    fn first(&mut self) -> CopyTurn<PartCopyResult> {
-        let input = &self.input;
-        let fence = FenceCheckOperation::new(&input.dest_bucket, &input.dest_key);
-        Ok(Next::Call(IoCall::child(fence)))
+    fn first(&mut self) -> CopyTurn<()> {
+        if self.policies.is_empty() {
+            return Ok(Next::Done(()));
+        }
+        Ok(Next::Call(read_upload(self.upload_id)))
     }
 
-    fn next(&mut self, result: IoResult) -> CopyTurn<PartCopyResult> {
+    fn next(&mut self, result: IoResult) -> CopyTurn<()> {
         match self.step {
-            PartCopyStep::Fence => {
-                (result.child::<(), PurgeFenceError>()?).map_err(UploadPartError::PurgeFence)?;
-                self.step = PartCopyStep::Upload;
-                Ok(Next::Call(read_upload(self.input.upload_id)))
-            }
-            PartCopyStep::Upload => {
+            KeepStep::Upload => {
                 let upload = upload_record(result.value()?)?;
-                check_target(&upload, (&self.input.dest_bucket, &self.input.dest_key))?;
-                self.upload = Some(upload);
-                self.read_source()
+                check_target(&upload, (&self.bucket, &self.key))?;
+                let refs = union_refs(&upload.placement_policies, &self.policies)
+                    .map_err(UploadPartError::from)?;
+                let gate = GatePartOperation::new(self.realm_id, refs, upload.group_id);
+                self.step = KeepStep::Gate;
+                Ok(Next::Call(IoCall::child(gate)))
             }
-            PartCopyStep::Source => {
-                self.source_read(result.child::<GetObjectResult, GetObjectError>()??)
-            }
-            PartCopyStep::Gate => {
+            KeepStep::Gate => {
                 result.child::<(), PartCopyError>()??;
-                self.store_policies()
+                let target = (self.bucket.as_str(), self.key.as_str());
+                let store = StorePoliciesOperation::new(target, self.upload_id, &self.policies);
+                self.step = KeepStep::Store;
+                Ok(Next::Call(IoCall::child(store)))
             }
-            PartCopyStep::Store => {
+            KeepStep::Store => {
                 result.child::<(), PartCopyError>()??;
-                self.write_part()
-            }
-            PartCopyStep::Part => {
-                let part = result.child::<UploadPartResult, UploadPartError>()??;
-                Ok(Next::Done(PartCopyResult {
-                    part_location: part.location,
-                    source_version_id: self.source_version_id,
-                    source_last_modified: self.modified,
-                }))
+                Ok(Next::Done(()))
             }
         }
     }
+}
+
+impl KeepPoliciesOperation {
+    pub fn new(
+        (realm_id, upload_id): (RealmId, Ulid),
+        (bucket, key): (&str, &str),
+        policies: &[PlacementPolicyRef],
+    ) -> Self {
+        Self {
+            realm_id,
+            upload_id,
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            policies: policies.to_vec(),
+            step: KeepStep::Upload,
+        }
+    }
+}
+
+/// Evaluates this node against every ref the finished part carries. An ungoverned copy resolves
+/// nothing further.
+#[derive(Debug, PartialEq)]
+struct GatePartOperation {
+    realm_id: RealmId,
+    refs: Vec<PlacementPolicyRef>,
+    group_id: GroupId,
+    now_ms: u64,
+    checking: bool,
+}
+
+impl Operation for GatePartOperation {
+    type Output = ();
+    type Error = PartCopyError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> CopyTurn<()> {
+        let gate = GateOperation::new(self.realm_id, self.now_ms);
+        Ok(Next::Call(IoCall::child(gate)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CopyTurn<()> {
+        if self.checking {
+            let outcome = result.child::<PolicyGateOutcome, ReadPolicyError>()?;
+            let outcome =
+                outcome.map_err(|error| UploadPartError::from(PolicyGateError::from(error)))?;
+            gate_decision(outcome).map_err(UploadPartError::from)?;
+            return Ok(Next::Done(()));
+        }
+        let destination = result.child::<Option<GateContext>, GateContextError>()??;
+        let gate = write_gate(destination.as_ref(), &self.refs, Some(self.group_id))
+            .map_err(UploadPartError::from)?;
+        let Some(gate) = gate else {
+            return Ok(Next::Done(()));
+        };
+        self.checking = true;
+        Ok(Next::Call(IoCall::child(gate)))
+    }
+}
+
+impl GatePartOperation {
+    fn new(realm_id: RealmId, refs: Vec<PlacementPolicyRef>, group_id: GroupId) -> Self {
+        Self {
+            realm_id,
+            refs,
+            group_id,
+            now_ms: 0,
+            checking: false,
+        }
+    }
+}
+
+/// Merges a source's refs into the destination upload record in one transaction.
+#[derive(Debug, PartialEq)]
+struct StorePoliciesOperation {
+    bucket: String,
+    key: String,
+    upload_id: Ulid,
+    policies: Vec<PlacementPolicyRef>,
+    writing: bool,
+}
+
+impl Operation for StorePoliciesOperation {
+    type Output = ();
+    type Error = PartCopyError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> CopyTurn<()> {
+        Ok(Next::Call(read_upload(self.upload_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CopyTurn<()> {
+        if self.writing {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        let mut record = upload_record(result.value()?)?;
+        check_target(&record, (&self.bucket, &self.key))?;
+        if !record.merge_policies(&self.policies)? {
+            return Ok(Next::Done(()));
+        }
+        let value = record.to_bytes().map_err(UploadPartError::from)?;
+        self.writing = true;
+        let key = Key::from(self.upload_id.to_bytes().to_vec());
+        let row = (UPLOAD_KEYSPACE, key, Value::from(value));
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+}
+
+impl StorePoliciesOperation {
+    fn new((bucket, key): (&str, &str), upload_id: Ulid, policies: &[PlacementPolicyRef]) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            upload_id,
+            policies: policies.to_vec(),
+            writing: false,
+        }
+    }
+}
+
+fn read_upload(upload_id: Ulid) -> IoCall {
+    read_row(UPLOAD_KEYSPACE, upload_id.to_bytes().to_vec())
+}
+
+fn upload_record(value: Option<Value>) -> Result<MultipartUpload, PartCopyError> {
+    let value = value.ok_or(UploadPartError::NoSuchUpload)?;
+    Ok(MultipartUpload::from_bytes(value.as_ref()).map_err(UploadPartError::from)?)
+}
+
+/// Refuses an upload of another bucket or key, or one that is no longer open.
+fn check_target(
+    record: &MultipartUpload,
+    (bucket, key): (&str, &str),
+) -> Result<(), PartCopyError> {
+    if record.bucket != bucket || record.key != key {
+        return Err(UploadPartError::UploadTargetMismatch.into());
+    }
+    if record.status != MultipartUploadStatus::Open {
+        return Err(UploadPartError::UploadNotOpen.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
