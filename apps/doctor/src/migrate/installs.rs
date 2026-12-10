@@ -30,6 +30,64 @@ const INSTALL_LAYOUTS: [Layout; 5] = [
     &[("DocumentOutboxRecord", 9), ("PluginInstall", 18)],
 ];
 
+/// The config re-encoded with its stored installs in the current shape, or `None` when no known
+/// earlier install layout decodes the row.
+pub(super) fn upgraded(value: &[u8]) -> Option<Vec<u8>> {
+    upgraded_alpha214(value)
+        .or_else(|| upgraded_from::<CoveredInstall>(value))
+        .or_else(|| upgraded_from::<StoredInstall>(value))
+}
+
+/// A queued publish read with an install of an earlier release.
+pub(super) fn queued_install(value: &[u8]) -> Option<DocumentOutboxRecord> {
+    (INSTALL_LAYOUTS.iter()).find_map(|layout| session_refs::decode(value, layout).ok())
+}
+
+/// Queued install writes this node originated, in the current shape. This node signs them when
+/// it publishes; a relayed one keeps the origin signature over its old bytes and stops the run.
+pub(super) fn outbox_rows(
+    db: &OptimisticTxDatabase,
+    keyspace: &OptimisticTxKeyspace,
+    name: &str,
+) -> Result<Rewrites, ExplorerError> {
+    let mut scanned = 0;
+    let mut rows = Vec::new();
+    for entry in db.read_tx().iter(keyspace) {
+        let (key, value) = entry.into_inner()?;
+        scanned += 1;
+        if postcard::from_bytes::<DocumentOutboxRecord>(&value).is_ok() {
+            continue;
+        }
+        let Some(record) = queued_install(&value) else {
+            continue;
+        };
+        let DocumentOutboxEvent::AdminOperation {
+            event,
+            origin_signature,
+        } = &record.event
+        else {
+            continue;
+        };
+        if !matches!(event.op, AdminDocumentOperation::ConfigInstallSet { .. }) {
+            continue;
+        }
+        if origin_signature.is_some() {
+            return Err(ExplorerError::Refused(row_note(
+                name,
+                &key,
+                "a relayed plugin install write from an earlier release waits for publishing, \
+                 and its origin signature covers the old encoding. Start the node with the \
+                 earlier release until its sync outbox has published the row, stop it, then run \
+                 the migration again",
+            )));
+        }
+        let bytes =
+            postcard::to_allocvec(&record).map_err(|error| decode_error(name, &key, error))?;
+        rows.push((key.to_vec(), bytes));
+    }
+    Ok(Rewrites { scanned, rows })
+}
+
 /// An install as alpha.184 stored it.
 #[derive(Deserialize)]
 struct StoredInstall {
@@ -138,14 +196,6 @@ impl From<StoredInstall> for PluginInstall {
     }
 }
 
-/// The config re-encoded with its stored installs in the current shape, or `None` when no known
-/// earlier install layout decodes the row.
-pub(super) fn upgraded(value: &[u8]) -> Option<Vec<u8>> {
-    upgraded_alpha214(value)
-        .or_else(|| upgraded_from::<CoveredInstall>(value))
-        .or_else(|| upgraded_from::<StoredInstall>(value))
-}
-
 /// Decodes an alpha.214 config (21-field installs with `secrets`, plus trailing feature policy).
 fn upgraded_alpha214(value: &[u8]) -> Option<Vec<u8>> {
     const LAYOUT: Layout = &[("PluginInstall", 21)];
@@ -180,56 +230,6 @@ fn upgraded_from<T: DeserializeOwned + Into<PluginInstall>>(value: &[u8]) -> Opt
         return postcard::to_allocvec(&config).ok();
     }
     None
-}
-
-/// A queued publish read with an install of an earlier release.
-pub(super) fn queued_install(value: &[u8]) -> Option<DocumentOutboxRecord> {
-    (INSTALL_LAYOUTS.iter()).find_map(|layout| session_refs::decode(value, layout).ok())
-}
-
-/// Queued install writes this node originated, in the current shape. This node signs them when
-/// it publishes; a relayed one keeps the origin signature over its old bytes and stops the run.
-pub(super) fn outbox_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
-    name: &str,
-) -> Result<Rewrites, ExplorerError> {
-    let mut scanned = 0;
-    let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
-        let (key, value) = entry.into_inner()?;
-        scanned += 1;
-        if postcard::from_bytes::<DocumentOutboxRecord>(&value).is_ok() {
-            continue;
-        }
-        let Some(record) = queued_install(&value) else {
-            continue;
-        };
-        let DocumentOutboxEvent::AdminOperation {
-            event,
-            origin_signature,
-        } = &record.event
-        else {
-            continue;
-        };
-        if !matches!(event.op, AdminDocumentOperation::ConfigInstallSet { .. }) {
-            continue;
-        }
-        if origin_signature.is_some() {
-            return Err(ExplorerError::Refused(row_note(
-                name,
-                &key,
-                "a relayed plugin install write from an earlier release waits for publishing, \
-                 and its origin signature covers the old encoding. Start the node with the \
-                 earlier release until its sync outbox has published the row, stop it, then run \
-                 the migration again",
-            )));
-        }
-        let bytes =
-            postcard::to_allocvec(&record).map_err(|error| decode_error(name, &key, error))?;
-        rows.push((key.to_vec(), bytes));
-    }
-    Ok(Rewrites { scanned, rows })
 }
 
 #[cfg(test)]
