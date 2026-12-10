@@ -32,6 +32,35 @@ use crate::startup::query::PendingQuery;
 use aruna_config::settings::VfsSettings;
 use aruna_config::{Config, PortalConfig, StartupMode};
 
+pub(crate) async fn bind(
+    config: &Config,
+    vfs: &VfsSettings,
+    (session_s3, query): (Option<std::net::SocketAddr>, Option<PendingQuery>),
+    driver_ctx: Arc<DriverContext>,
+    jobs_runtime: Arc<JobsRuntime>,
+    metrics: Arc<NodeMetrics>,
+    shutdown: &Shutdown,
+) -> Result<ServerBindings, Box<dyn std::error::Error>> {
+    let mut started = StartedListeners::default();
+    match started
+        .bind_all(
+            (config, vfs),
+            (session_s3, query),
+            driver_ctx,
+            jobs_runtime,
+            metrics,
+            shutdown,
+        )
+        .await
+    {
+        Ok(bindings) => Ok(bindings),
+        Err(error) => {
+            started.abort_all().await;
+            Err(error)
+        }
+    }
+}
+
 pub(crate) struct ServerBindings {
     pub(crate) rest_handle: tokio::task::JoinHandle<Result<(), aruna_api::error::ServerSetupError>>,
     /// S3 and session S3 carry their own connection-completion boundary, so a
@@ -53,6 +82,94 @@ pub(crate) struct ServerBindings {
     pub(crate) is_initial_boot: bool,
     /// Present on a user node only: the owner's local wipe latch.
     pub(crate) device_wipe: Option<Arc<DeviceWipe>>,
+}
+
+/// Pends forever when this node serves no device plane, so the failure select
+/// never fires for it.
+pub(crate) async fn device_wipe_armed(wipe: Option<&Arc<DeviceWipe>>) {
+    match wipe {
+        Some(wipe) => wipe.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when a configured portal listener exits, and never without one, so
+/// a portal is supervised like the other ingress listeners while an unconfigured
+/// portal never fails the node.
+pub(crate) async fn portal_exit(handle: Option<&mut tokio::task::JoinHandle<()>>) -> String {
+    match handle {
+        Some(handle) => match handle.await {
+            Ok(()) => "Portal server stopped unexpectedly".to_string(),
+            Err(error) => format!("Portal server panicked: {error}"),
+        },
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) async fn s3_exit(handle: Option<&mut S3ServerHandle>) -> String {
+    match handle {
+        Some(handle) => handle.exit("S3").await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when a configured SMB listener exits, and never without one.
+pub(crate) async fn smb_exit(handle: Option<&mut SmbServerHandle>) -> String {
+    match handle {
+        Some(handle) => handle.exit("SMB").await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when a configured NFS listener exits, and never without one.
+pub(crate) async fn nfs_exit(handle: Option<&mut NfsServerHandle>) -> String {
+    match handle {
+        Some(handle) => handle.exit("NFS").await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when a native HTTPS task exits, and never without HTTPS.
+pub(crate) async fn https_exit(handle: Option<&mut HttpsHandle>) -> String {
+    match handle {
+        Some(handle) => handle.exit().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when the optional session bridge listener exits, and never without
+/// one, so its exit is reported without stopping the node.
+pub(crate) async fn session_s3_exit(handle: Option<&mut S3ServerHandle>) -> String {
+    match handle {
+        Some(handle) => handle.exit("Session S3").await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Bridges the node's SMB tunnel handle into the REST WebSocket route without coupling `aruna-api`
+/// to `aruna-smb`.
+#[derive(Debug)]
+pub struct NodeSmbTunnel(pub aruna_smb::SmbTunnel<ArunaSmbBackend>);
+
+impl aruna_api::routes::storage::vfs_tunnel::SmbTunnel for NodeSmbTunnel {
+    fn try_serve(
+        &self,
+        stream: tokio::io::DuplexStream,
+        peer: std::net::IpAddr,
+        read_only: bool,
+    ) -> Result<tokio::task::JoinHandle<()>, aruna_api::routes::storage::vfs_tunnel::SmbTunnelError>
+    {
+        self.0
+            .try_serve(stream, peer, read_only)
+            .map_err(|error| match error {
+                aruna_smb::TunnelError::Limit => {
+                    aruna_api::routes::storage::vfs_tunnel::SmbTunnelError::Limit
+                }
+                aruna_smb::TunnelError::Stopped => {
+                    aruna_api::routes::storage::vfs_tunnel::SmbTunnelError::Stopped
+                }
+            })
+    }
 }
 
 /// The listener tasks started so far. `bind` registers each one here before the
@@ -100,167 +217,6 @@ impl StartedListeners {
         if let Some(handle) = self.portal.take() {
             handle.abort();
             let _ = handle.await;
-        }
-    }
-}
-
-/// Everything a wipe erases: the store root, every derived root, and every
-/// filesystem backend. A backend this process cannot erase is named instead, so
-/// the wipe reports an incomplete erasure rather than claiming a complete one.
-fn wipe_plan(config: &Config, vfs: &VfsSettings) -> (Vec<std::path::PathBuf>, Vec<String>) {
-    let (mut roots, unsupported) = backend_wipe(&config.blob_backends);
-    roots.extend([
-        std::path::PathBuf::from(&config.storage_path),
-        std::path::PathBuf::from(&config.metadata_storage_path),
-        config.sync_storage_path.clone(),
-        std::path::PathBuf::from(&config.blob_root),
-    ]);
-    roots.extend(vfs.stage_dir.clone());
-    (aruna_config::outermost_roots(&roots), unsupported)
-}
-
-/// The owner's replica cache budget from `ARUNA_DEVICE_CACHE_BYTES`, or the default.
-fn device_cache_env() -> u64 {
-    let Ok(value) = dotenvy::var("ARUNA_DEVICE_CACHE_BYTES") else {
-        return DEFAULT_CACHE_BYTES;
-    };
-    value.trim().parse().unwrap_or_else(|_| {
-        warn!(value = %value, "ARUNA_DEVICE_CACHE_BYTES is not a byte count; using the default");
-        DEFAULT_CACHE_BYTES
-    })
-}
-
-/// The import roots groups may use. A missing folder only warns, so a late NFS mount does not
-/// stop the node; its `fs` backends fail until the folder is back.
-fn served_roots(
-    backends: &aruna_core::structs::storage::backends::NodeBackendsConfig,
-) -> std::collections::BTreeMap<String, aruna_core::structs::storage::backends::ImportRoot> {
-    let roots = backends.served_roots();
-    for (name, root) in &roots {
-        if !std::path::Path::new(&root.path).is_dir() {
-            warn!(root = %name, path = %root.path, "import root folder is missing");
-        }
-    }
-    roots
-}
-
-/// The filesystem roots a wipe has to visit, and the backends it cannot erase.
-fn backend_wipe(
-    backends: &aruna_core::structs::storage::backends::NodeBackendsConfig,
-) -> (Vec<std::path::PathBuf>, Vec<String>) {
-    let mut roots = Vec::new();
-    let mut unsupported = Vec::new();
-    for entry in &backends.backends {
-        match entry.config.backend_type {
-            aruna_core::structs::storage::blob::Backend::FileSystem => {
-                roots.push(std::path::PathBuf::from(&entry.config.root));
-            }
-            _ => unsupported.push(entry.name.clone()),
-        }
-    }
-    unsupported.sort();
-    unsupported.dedup();
-    (roots, unsupported)
-}
-
-/// Pends forever when this node serves no device plane, so the failure select
-/// never fires for it.
-pub(crate) async fn device_wipe_armed(wipe: Option<&Arc<DeviceWipe>>) {
-    match wipe {
-        Some(wipe) => wipe.wait().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// What a second S3 listener on the session bridge needs, taken before the node
-/// configuration is consumed.
-struct SessionS3 {
-    address: std::net::SocketAddr,
-    realm_id: aruna_core::structs::identity::realm::RealmId,
-    node_id: iroh::PublicKey,
-    key: aruna_core::credential_encryption::CredentialEncryptionKey,
-    rocrate_limits: aruna_core::structs::execution::job::input::RoCrateLimits,
-}
-
-/// Serves the node's S3 plane on the session bridge gateway too. A bind failure
-/// is not fatal (only sessions lose their endpoint); the returned handle is
-/// joined by the caller's ingress owner, which the token only asks to stop.
-async fn bind_session_s3(
-    session: Option<SessionS3>,
-    s3_host: &str,
-    driver_ctx: Arc<DriverContext>,
-    cors: CorsConfig,
-    metrics: Arc<NodeMetrics>,
-    s3_timeouts: S3ServerTimeouts,
-    shutdown: &Shutdown,
-) -> Option<S3ServerHandle> {
-    let session = session?;
-    let address = session.address;
-    let server = match S3Server::new(
-        &address.to_string(),
-        s3_host,
-        driver_ctx,
-        S3Settings {
-            realm_id: session.realm_id,
-            node_id: session.node_id,
-            encryption_key: session.key,
-            rocrate_limits: session.rocrate_limits,
-            cors,
-        },
-        metrics,
-    )
-    .await
-    {
-        Ok(server) => server.with_timeouts(s3_timeouts),
-        Err(error) => {
-            warn!(address = %address, error = %error, "Session S3 endpoint unavailable");
-            return None;
-        }
-    };
-    let listener = match TcpListener::bind(address).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            warn!(address = %address, error = %error, "Session S3 endpoint could not bind");
-            return None;
-        }
-    };
-    match server.run_with_listener(listener, shutdown.token()) {
-        Ok((_, handle)) => {
-            info!(address = %address, "Session S3 endpoint listening");
-            Some(handle)
-        }
-        Err(error) => {
-            warn!(address = %address, error = %error, "Session S3 endpoint failed");
-            None
-        }
-    }
-}
-
-pub(crate) async fn bind(
-    config: &Config,
-    vfs: &VfsSettings,
-    (session_s3, query): (Option<std::net::SocketAddr>, Option<PendingQuery>),
-    driver_ctx: Arc<DriverContext>,
-    jobs_runtime: Arc<JobsRuntime>,
-    metrics: Arc<NodeMetrics>,
-    shutdown: &Shutdown,
-) -> Result<ServerBindings, Box<dyn std::error::Error>> {
-    let mut started = StartedListeners::default();
-    match started
-        .bind_all(
-            (config, vfs),
-            (session_s3, query),
-            driver_ctx,
-            jobs_runtime,
-            metrics,
-            shutdown,
-        )
-        .await
-    {
-        Ok(bindings) => Ok(bindings),
-        Err(error) => {
-            started.abort_all().await;
-            Err(error)
         }
     }
 }
@@ -576,30 +532,14 @@ impl StartedListeners {
     }
 }
 
-/// Bridges the node's SMB tunnel handle into the REST WebSocket route without coupling `aruna-api`
-/// to `aruna-smb`.
-#[derive(Debug)]
-pub struct NodeSmbTunnel(pub aruna_smb::SmbTunnel<ArunaSmbBackend>);
-
-impl aruna_api::routes::storage::vfs_tunnel::SmbTunnel for NodeSmbTunnel {
-    fn try_serve(
-        &self,
-        stream: tokio::io::DuplexStream,
-        peer: std::net::IpAddr,
-        read_only: bool,
-    ) -> Result<tokio::task::JoinHandle<()>, aruna_api::routes::storage::vfs_tunnel::SmbTunnelError>
-    {
-        self.0
-            .try_serve(stream, peer, read_only)
-            .map_err(|error| match error {
-                aruna_smb::TunnelError::Limit => {
-                    aruna_api::routes::storage::vfs_tunnel::SmbTunnelError::Limit
-                }
-                aruna_smb::TunnelError::Stopped => {
-                    aruna_api::routes::storage::vfs_tunnel::SmbTunnelError::Stopped
-                }
-            })
-    }
+/// What a second S3 listener on the session bridge needs, taken before the node
+/// configuration is consumed.
+struct SessionS3 {
+    address: std::net::SocketAddr,
+    realm_id: aruna_core::structs::identity::realm::RealmId,
+    node_id: iroh::PublicKey,
+    key: aruna_core::credential_encryption::CredentialEncryptionKey,
+    rocrate_limits: aruna_core::structs::execution::job::input::RoCrateLimits,
 }
 
 /// Reads the NFS certificate and key and checks them before any listener binds, so a bad
@@ -625,6 +565,166 @@ async fn nfs_tls(vfs: &VfsSettings) -> Result<Option<NfsTlsConfig>, Box<dyn std:
         aruna_nfs::tls::server_config(&tls)?;
     }
     Ok(Some(tls))
+}
+
+/// The owner's replica cache budget from `ARUNA_DEVICE_CACHE_BYTES`, or the default.
+fn device_cache_env() -> u64 {
+    let Ok(value) = dotenvy::var("ARUNA_DEVICE_CACHE_BYTES") else {
+        return DEFAULT_CACHE_BYTES;
+    };
+    value.trim().parse().unwrap_or_else(|_| {
+        warn!(value = %value, "ARUNA_DEVICE_CACHE_BYTES is not a byte count; using the default");
+        DEFAULT_CACHE_BYTES
+    })
+}
+
+/// Everything a wipe erases: the store root, every derived root, and every
+/// filesystem backend. A backend this process cannot erase is named instead, so
+/// the wipe reports an incomplete erasure rather than claiming a complete one.
+fn wipe_plan(config: &Config, vfs: &VfsSettings) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    let (mut roots, unsupported) = backend_wipe(&config.blob_backends);
+    roots.extend([
+        std::path::PathBuf::from(&config.storage_path),
+        std::path::PathBuf::from(&config.metadata_storage_path),
+        config.sync_storage_path.clone(),
+        std::path::PathBuf::from(&config.blob_root),
+    ]);
+    roots.extend(vfs.stage_dir.clone());
+    (aruna_config::outermost_roots(&roots), unsupported)
+}
+
+/// The filesystem roots a wipe has to visit, and the backends it cannot erase.
+fn backend_wipe(
+    backends: &aruna_core::structs::storage::backends::NodeBackendsConfig,
+) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    let mut roots = Vec::new();
+    let mut unsupported = Vec::new();
+    for entry in &backends.backends {
+        match entry.config.backend_type {
+            aruna_core::structs::storage::blob::Backend::FileSystem => {
+                roots.push(std::path::PathBuf::from(&entry.config.root));
+            }
+            _ => unsupported.push(entry.name.clone()),
+        }
+    }
+    unsupported.sort();
+    unsupported.dedup();
+    (roots, unsupported)
+}
+
+/// The import roots groups may use. A missing folder only warns, so a late NFS mount does not
+/// stop the node; its `fs` backends fail until the folder is back.
+fn served_roots(
+    backends: &aruna_core::structs::storage::backends::NodeBackendsConfig,
+) -> std::collections::BTreeMap<String, aruna_core::structs::storage::backends::ImportRoot> {
+    let roots = backends.served_roots();
+    for (name, root) in &roots {
+        if !std::path::Path::new(&root.path).is_dir() {
+            warn!(root = %name, path = %root.path, "import root folder is missing");
+        }
+    }
+    roots
+}
+
+/// Binds the portal SPA listener when a portal is configured. `API_PUBLIC_URL`
+/// is required alongside it, so the served config always carries an absolute
+/// API base.
+async fn bind_portal(
+    routed: Option<aruna_api::https::listener::RoutedListener>,
+    portal: &PortalConfig,
+    api_public_url: Option<&str>,
+    csp: PortalCspConfig,
+    registry_url: Option<String>,
+    state: Arc<ServerState>,
+    shutdown: &Shutdown,
+) -> Result<Option<tokio::task::JoinHandle<()>>, Box<dyn std::error::Error>> {
+    let PortalConfig::Artifact {
+        socket_addr,
+        login,
+        landing,
+        legal,
+        ..
+    } = portal
+    else {
+        return Ok(None);
+    };
+    let Some(api_public_url) = api_public_url else {
+        return Ok(None);
+    };
+
+    let listener = TcpListener::bind(socket_addr).await?;
+    let bound = listener.local_addr()?;
+    let listener = CombinedListener::new(listener, routed);
+    let portal_config = aruna_api::portal::PortalConfig {
+        api_public_url: api_public_url.to_string(),
+        csp,
+        registry_url,
+        login: login.clone(),
+        landing: *landing,
+        legal: legal.clone(),
+    };
+    let token = shutdown.token();
+    let handle = tokio::spawn(async move {
+        if let Err(error) = aruna_api::portal::serve(listener, state, portal_config, token).await {
+            error!(error = %error, "Portal server stopped");
+        }
+    });
+    info!(portal_address = %bound, "Portal server listening");
+    Ok(Some(handle))
+}
+
+/// Serves the node's S3 plane on the session bridge gateway too. A bind failure
+/// is not fatal (only sessions lose their endpoint); the returned handle is
+/// joined by the caller's ingress owner, which the token only asks to stop.
+async fn bind_session_s3(
+    session: Option<SessionS3>,
+    s3_host: &str,
+    driver_ctx: Arc<DriverContext>,
+    cors: CorsConfig,
+    metrics: Arc<NodeMetrics>,
+    s3_timeouts: S3ServerTimeouts,
+    shutdown: &Shutdown,
+) -> Option<S3ServerHandle> {
+    let session = session?;
+    let address = session.address;
+    let server = match S3Server::new(
+        &address.to_string(),
+        s3_host,
+        driver_ctx,
+        S3Settings {
+            realm_id: session.realm_id,
+            node_id: session.node_id,
+            encryption_key: session.key,
+            rocrate_limits: session.rocrate_limits,
+            cors,
+        },
+        metrics,
+    )
+    .await
+    {
+        Ok(server) => server.with_timeouts(s3_timeouts),
+        Err(error) => {
+            warn!(address = %address, error = %error, "Session S3 endpoint unavailable");
+            return None;
+        }
+    };
+    let listener = match TcpListener::bind(address).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            warn!(address = %address, error = %error, "Session S3 endpoint could not bind");
+            return None;
+        }
+    };
+    match server.run_with_listener(listener, shutdown.token()) {
+        Ok((_, handle)) => {
+            info!(address = %address, "Session S3 endpoint listening");
+            Some(handle)
+        }
+        Err(error) => {
+            warn!(address = %address, error = %error, "Session S3 endpoint failed");
+            None
+        }
+    }
 }
 
 /// Forwards every revoked host, binding or access key to the running file servers, so their
@@ -683,106 +783,6 @@ fn forward_revocation(
     }
     if let Some(access_key) = revocation.access_key.as_ref() {
         nfs.publish_revocation(Revocation::AccessKey(access_key.clone()));
-    }
-}
-
-/// Binds the portal SPA listener when a portal is configured. `API_PUBLIC_URL`
-/// is required alongside it, so the served config always carries an absolute
-/// API base.
-async fn bind_portal(
-    routed: Option<aruna_api::https::listener::RoutedListener>,
-    portal: &PortalConfig,
-    api_public_url: Option<&str>,
-    csp: PortalCspConfig,
-    registry_url: Option<String>,
-    state: Arc<ServerState>,
-    shutdown: &Shutdown,
-) -> Result<Option<tokio::task::JoinHandle<()>>, Box<dyn std::error::Error>> {
-    let PortalConfig::Artifact {
-        socket_addr,
-        login,
-        landing,
-        legal,
-        ..
-    } = portal
-    else {
-        return Ok(None);
-    };
-    let Some(api_public_url) = api_public_url else {
-        return Ok(None);
-    };
-
-    let listener = TcpListener::bind(socket_addr).await?;
-    let bound = listener.local_addr()?;
-    let listener = CombinedListener::new(listener, routed);
-    let portal_config = aruna_api::portal::PortalConfig {
-        api_public_url: api_public_url.to_string(),
-        csp,
-        registry_url,
-        login: login.clone(),
-        landing: *landing,
-        legal: legal.clone(),
-    };
-    let token = shutdown.token();
-    let handle = tokio::spawn(async move {
-        if let Err(error) = aruna_api::portal::serve(listener, state, portal_config, token).await {
-            error!(error = %error, "Portal server stopped");
-        }
-    });
-    info!(portal_address = %bound, "Portal server listening");
-    Ok(Some(handle))
-}
-
-/// Resolves when a configured portal listener exits, and never without one, so
-/// a portal is supervised like the other ingress listeners while an unconfigured
-/// portal never fails the node.
-pub(crate) async fn portal_exit(handle: Option<&mut tokio::task::JoinHandle<()>>) -> String {
-    match handle {
-        Some(handle) => match handle.await {
-            Ok(()) => "Portal server stopped unexpectedly".to_string(),
-            Err(error) => format!("Portal server panicked: {error}"),
-        },
-        None => std::future::pending().await,
-    }
-}
-
-pub(crate) async fn s3_exit(handle: Option<&mut S3ServerHandle>) -> String {
-    match handle {
-        Some(handle) => handle.exit("S3").await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Resolves when a configured SMB listener exits, and never without one.
-pub(crate) async fn smb_exit(handle: Option<&mut SmbServerHandle>) -> String {
-    match handle {
-        Some(handle) => handle.exit("SMB").await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Resolves when a configured NFS listener exits, and never without one.
-pub(crate) async fn nfs_exit(handle: Option<&mut NfsServerHandle>) -> String {
-    match handle {
-        Some(handle) => handle.exit("NFS").await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Resolves when a native HTTPS task exits, and never without HTTPS.
-pub(crate) async fn https_exit(handle: Option<&mut HttpsHandle>) -> String {
-    match handle {
-        Some(handle) => handle.exit().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Resolves when the optional session bridge listener exits, and never without
-/// one, so its exit is reported without stopping the node.
-pub(crate) async fn session_s3_exit(handle: Option<&mut S3ServerHandle>) -> String {
-    match handle {
-        Some(handle) => handle.exit("Session S3").await,
-        None => std::future::pending().await,
     }
 }
 
