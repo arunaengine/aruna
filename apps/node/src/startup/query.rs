@@ -14,6 +14,9 @@ use aruna_runner::driver::DriverContext;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "query")]
+pub use bind::bind;
+
 /// The running loopback listener and its own stop.
 pub struct QueryListener {
     pub handle: S3ServerHandle,
@@ -106,6 +109,3 @@ mod bind {
         Ok((Arc::new(supervisor), PendingQuery { listener, keys }))
     }
 }
-
-#[cfg(feature = "query")]
-pub use bind::bind;
