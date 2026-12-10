@@ -93,122 +93,6 @@ impl From<SecretError> for OwnerSecretError {
     }
 }
 
-/// What a reader holds: the realm config clock and node history that decide writers.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WriterView {
-    pub clock: AdminDocumentClock,
-    pub intervals: Vec<NodeInterval>,
-}
-
-impl WriterView {
-    /// The view of a stored realm config reducer state; none yet is the empty view.
-    pub fn read(value: Option<&[u8]>) -> Result<Self, OwnerSecretError> {
-        let Some(value) = value else {
-            return Ok(Self::default());
-        };
-        let state = decode_reducer_state(value).map_err(ConversionError::from)?;
-        Ok(Self {
-            intervals: state.node_intervals(),
-            clock: state.clock,
-        })
-    }
-
-    pub fn counts(&self, document: &SecretDocument) -> bool {
-        writer_eligibility(document, &self.intervals, &self.clock) == Eligibility::Counts
-    }
-}
-
-/// Reads the writer view, then every document of one name, page by page.
-#[derive(Debug, PartialEq)]
-pub struct EntryReader {
-    realm_id: RealmId,
-    prefix: Vec<u8>,
-    pub view: WriterView,
-    pub documents: Vec<SecretDocument>,
-    reading_view: bool,
-}
-
-impl EntryReader {
-    pub fn new(realm_id: RealmId, owner: &SecretOwner, name: &SecretName) -> Self {
-        Self {
-            realm_id,
-            prefix: entry_prefix(owner, name),
-            view: WriterView::default(),
-            documents: Vec::new(),
-            reading_view: true,
-        }
-    }
-
-    pub fn start(&self, txn_id: Option<TxnId>) -> Effect {
-        let target = AdminDocumentTarget::RealmConfig {
-            realm_id: self.realm_id,
-        };
-        Effect::Storage(StorageEffect::Read {
-            key_space: DOCUMENT_STATE_KEYSPACE,
-            key: reducer_state_key(&target),
-            txn_id,
-        })
-    }
-
-    fn page(&self, start: Option<IterStart>, txn_id: Option<TxnId>) -> Effect {
-        Effect::Storage(StorageEffect::Iter {
-            key_space: OWNER_SECRETS_KEYSPACE,
-            prefix: Some(self.prefix.clone().into()),
-            start,
-            limit: PAGE,
-            txn_id,
-        })
-    }
-
-    /// The next read, or `None` once the view and every document are read.
-    pub fn step(
-        &mut self,
-        event: Event,
-        txn_id: Option<TxnId>,
-    ) -> Result<Option<Effect>, OwnerSecretError> {
-        match (self.reading_view, event) {
-            (true, Event::Storage(StorageEvent::ReadResult { value, .. })) => {
-                self.view = WriterView::read(value.as_deref())?;
-                self.reading_view = false;
-                Ok(Some(self.page(None, txn_id)))
-            }
-            (
-                false,
-                Event::Storage(StorageEvent::IterResult {
-                    values,
-                    next_start_after,
-                }),
-            ) => {
-                for (_, value) in values {
-                    self.documents.push(SecretDocument::from_bytes(&value)?);
-                }
-                match next_start_after {
-                    Some(after) => Ok(Some(self.page(Some(IterStart::After(after)), txn_id))),
-                    None => Ok(None),
-                }
-            }
-            (_, Event::Storage(StorageEvent::Error { error })) => Err(error.into()),
-            (_, other) => Err(OwnerSecretError::UnexpectedEvent {
-                state: "EntryReader",
-                got: other.label(),
-            }),
-        }
-    }
-
-    pub fn entry(&self) -> Option<SecretEntry> {
-        current_entry(&self.documents, |document| self.view.counts(document))
-    }
-}
-
-/// The call an owner secret change waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Drawing,
-    Reading,
-    Managers,
-    Write,
-}
-
 /// Creates, replaces, rotates or deletes one user or group secret on this node.
 #[derive(Debug, PartialEq)]
 pub struct OwnerSecretOperation {
@@ -220,6 +104,66 @@ pub struct OwnerSecretOperation {
     ids: IdMint,
     /// The seed of the realm seal, drawn first when the change carries a value.
     seal_seed: Option<[u8; 32]>,
+}
+
+/// The call an owner secret change waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Drawing,
+    Reading,
+    Managers,
+    Write,
+}
+
+impl Operation for OwnerSecretOperation {
+    type Output = Option<SecretEntry>;
+    type Error = OwnerSecretError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, OwnerSecretError> {
+        // A new or rotated value is sealed with a seed drawn from the OS random source.
+        if matches!(
+            self.input.change,
+            SecretChange::Create { .. } | SecretChange::Rotate { .. }
+        ) {
+            self.stage = Stage::Drawing;
+            return Ok(Next::Call(draw_secret(SEAL_DRAW_LEN)));
+        }
+        Ok(Next::Call(IoCall::Effect(Box::new(
+            self.reader.start(None),
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, OwnerSecretError> {
+        match self.stage {
+            Stage::Drawing => {
+                self.seal_seed = Some(seal_seed(drawn_secret(result)?.expose()));
+                self.stage = Stage::Reading;
+                Ok(Next::Call(IoCall::Effect(Box::new(
+                    self.reader.start(None),
+                ))))
+            }
+            Stage::Reading => match self.reader.step(result.event()?, None)? {
+                Some(effect) => Ok(Next::Call(IoCall::Effect(Box::new(effect)))),
+                None => self.read_managers(),
+            },
+            Stage::Managers => self.write(result.value()?.as_deref()),
+            Stage::Write => {
+                result.done()?;
+                Ok(Next::Then {
+                    output: self.result.take().flatten(),
+                    calls: drains(self.notices),
+                })
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl OwnerSecretOperation {
@@ -477,66 +421,6 @@ impl OwnerSecretOperation {
     }
 }
 
-fn expected(change: &SecretChange) -> Option<&str> {
-    match change {
-        SecretChange::Create { .. } => None,
-        SecretChange::Replace { expected, .. }
-        | SecretChange::Rotate { expected, .. }
-        | SecretChange::Delete { expected, .. } => expected.as_deref(),
-    }
-}
-
-impl Operation for OwnerSecretOperation {
-    type Output = Option<SecretEntry>;
-    type Error = OwnerSecretError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, OwnerSecretError> {
-        // A new or rotated value is sealed with a seed drawn from the OS random source.
-        if matches!(
-            self.input.change,
-            SecretChange::Create { .. } | SecretChange::Rotate { .. }
-        ) {
-            self.stage = Stage::Drawing;
-            return Ok(Next::Call(draw_secret(SEAL_DRAW_LEN)));
-        }
-        Ok(Next::Call(IoCall::Effect(Box::new(
-            self.reader.start(None),
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, OwnerSecretError> {
-        match self.stage {
-            Stage::Drawing => {
-                self.seal_seed = Some(seal_seed(drawn_secret(result)?.expose()));
-                self.stage = Stage::Reading;
-                Ok(Next::Call(IoCall::Effect(Box::new(
-                    self.reader.start(None),
-                ))))
-            }
-            Stage::Reading => match self.reader.step(result.event()?, None)? {
-                Some(effect) => Ok(Next::Call(IoCall::Effect(Box::new(effect)))),
-                None => self.read_managers(),
-            },
-            Stage::Managers => self.write(result.value()?.as_deref()),
-            Stage::Write => {
-                result.done()?;
-                Ok(Next::Then {
-                    output: self.result.take().flatten(),
-                    calls: drains(self.notices),
-                })
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
 /// Lists the current entries of one owner by name, or reads one name, from this node's view.
 #[derive(Debug, PartialEq)]
 pub struct OwnerSecretsOperation {
@@ -546,6 +430,43 @@ pub struct OwnerSecretsOperation {
     limit: usize,
     view: Option<WriterView>,
     documents: Vec<SecretDocument>,
+}
+
+impl Operation for OwnerSecretsOperation {
+    /// The entries and whether more names follow.
+    type Output = (Vec<SecretEntry>, bool);
+    type Error = OwnerSecretError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, OwnerSecretError> {
+        let target = AdminDocumentTarget::RealmConfig {
+            realm_id: self.realm_id,
+        };
+        Ok(Next::Call(rows::read_row(
+            DOCUMENT_STATE_KEYSPACE,
+            reducer_state_key(&target),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, OwnerSecretError> {
+        if self.view.is_none() {
+            self.view = Some(WriterView::read(result.value()?.as_deref())?);
+            return Ok(self.page(self.after.clone()));
+        }
+        let (values, next) = result.page()?;
+        for (_, value) in values {
+            self.documents.push(SecretDocument::from_bytes(&value)?);
+        }
+        Ok(match next {
+            Some(after) => {
+                let entries = self.entries(false);
+                match entries.len() > self.limit {
+                    true => self.finish(entries),
+                    false => self.page(Some(after)),
+                }
+            }
+            None => self.finish(self.entries(true)),
+        })
+    }
 }
 
 impl OwnerSecretsOperation {
@@ -619,43 +540,6 @@ impl OwnerSecretsOperation {
     }
 }
 
-impl Operation for OwnerSecretsOperation {
-    /// The entries and whether more names follow.
-    type Output = (Vec<SecretEntry>, bool);
-    type Error = OwnerSecretError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, OwnerSecretError> {
-        let target = AdminDocumentTarget::RealmConfig {
-            realm_id: self.realm_id,
-        };
-        Ok(Next::Call(rows::read_row(
-            DOCUMENT_STATE_KEYSPACE,
-            reducer_state_key(&target),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, OwnerSecretError> {
-        if self.view.is_none() {
-            self.view = Some(WriterView::read(result.value()?.as_deref())?);
-            return Ok(self.page(self.after.clone()));
-        }
-        let (values, next) = result.page()?;
-        for (_, value) in values {
-            self.documents.push(SecretDocument::from_bytes(&value)?);
-        }
-        Ok(match next {
-            Some(after) => {
-                let entries = self.entries(false);
-                match entries.len() > self.limit {
-                    true => self.finish(entries),
-                    false => self.page(Some(after)),
-                }
-            }
-            None => self.finish(self.entries(true)),
-        })
-    }
-}
-
 /// Selects a readable user secret on a management node and writes the `SecretRead` audit row
 /// before anyone opens the value; a failed audit write ends it without a value.
 #[derive(Debug, PartialEq)]
@@ -666,6 +550,36 @@ pub struct ReadbackOperation {
     entry: Option<SecretEntry>,
     ids: IdMint,
     now_ms: u64,
+}
+
+impl Operation for ReadbackOperation {
+    type Output = SecretEntry;
+    type Error = OwnerSecretError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, OwnerSecretError> {
+        Ok(Next::Call(IoCall::Effect(Box::new(
+            self.reader.start(None),
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, OwnerSecretError> {
+        if let Some(entry) = self.entry.take() {
+            result.done()?;
+            return Ok(Next::Done(entry));
+        }
+        match self.reader.step(result.event()?, None)? {
+            Some(effect) => Ok(Next::Call(IoCall::Effect(Box::new(effect)))),
+            None => self.audit(),
+        }
+    }
 }
 
 impl ReadbackOperation {
@@ -703,33 +617,110 @@ impl ReadbackOperation {
     }
 }
 
-impl Operation for ReadbackOperation {
-    type Output = SecretEntry;
-    type Error = OwnerSecretError;
+/// What a reader holds: the realm config clock and node history that decide writers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriterView {
+    pub clock: AdminDocumentClock,
+    pub intervals: Vec<NodeInterval>,
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+impl WriterView {
+    /// The view of a stored realm config reducer state; none yet is the empty view.
+    pub fn read(value: Option<&[u8]>) -> Result<Self, OwnerSecretError> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let state = decode_reducer_state(value).map_err(ConversionError::from)?;
+        Ok(Self {
+            intervals: state.node_intervals(),
+            clock: state.clock,
+        })
     }
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    pub fn counts(&self, document: &SecretDocument) -> bool {
+        writer_eligibility(document, &self.intervals, &self.clock) == Eligibility::Counts
     }
+}
 
-    fn first(&mut self) -> Result<Next<Self::Output>, OwnerSecretError> {
-        Ok(Next::Call(IoCall::Effect(Box::new(
-            self.reader.start(None),
-        ))))
-    }
+/// Reads the writer view, then every document of one name, page by page.
+#[derive(Debug, PartialEq)]
+pub struct EntryReader {
+    realm_id: RealmId,
+    prefix: Vec<u8>,
+    pub view: WriterView,
+    pub documents: Vec<SecretDocument>,
+    reading_view: bool,
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, OwnerSecretError> {
-        if let Some(entry) = self.entry.take() {
-            result.done()?;
-            return Ok(Next::Done(entry));
+impl EntryReader {
+    pub fn new(realm_id: RealmId, owner: &SecretOwner, name: &SecretName) -> Self {
+        Self {
+            realm_id,
+            prefix: entry_prefix(owner, name),
+            view: WriterView::default(),
+            documents: Vec::new(),
+            reading_view: true,
         }
-        match self.reader.step(result.event()?, None)? {
-            Some(effect) => Ok(Next::Call(IoCall::Effect(Box::new(effect)))),
-            None => self.audit(),
+    }
+
+    pub fn start(&self, txn_id: Option<TxnId>) -> Effect {
+        let target = AdminDocumentTarget::RealmConfig {
+            realm_id: self.realm_id,
+        };
+        Effect::Storage(StorageEffect::Read {
+            key_space: DOCUMENT_STATE_KEYSPACE,
+            key: reducer_state_key(&target),
+            txn_id,
+        })
+    }
+
+    fn page(&self, start: Option<IterStart>, txn_id: Option<TxnId>) -> Effect {
+        Effect::Storage(StorageEffect::Iter {
+            key_space: OWNER_SECRETS_KEYSPACE,
+            prefix: Some(self.prefix.clone().into()),
+            start,
+            limit: PAGE,
+            txn_id,
+        })
+    }
+
+    /// The next read, or `None` once the view and every document are read.
+    pub fn step(
+        &mut self,
+        event: Event,
+        txn_id: Option<TxnId>,
+    ) -> Result<Option<Effect>, OwnerSecretError> {
+        match (self.reading_view, event) {
+            (true, Event::Storage(StorageEvent::ReadResult { value, .. })) => {
+                self.view = WriterView::read(value.as_deref())?;
+                self.reading_view = false;
+                Ok(Some(self.page(None, txn_id)))
+            }
+            (
+                false,
+                Event::Storage(StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                }),
+            ) => {
+                for (_, value) in values {
+                    self.documents.push(SecretDocument::from_bytes(&value)?);
+                }
+                match next_start_after {
+                    Some(after) => Ok(Some(self.page(Some(IterStart::After(after)), txn_id))),
+                    None => Ok(None),
+                }
+            }
+            (_, Event::Storage(StorageEvent::Error { error })) => Err(error.into()),
+            (_, other) => Err(OwnerSecretError::UnexpectedEvent {
+                state: "EntryReader",
+                got: other.label(),
+            }),
         }
+    }
+
+    pub fn entry(&self) -> Option<SecretEntry> {
+        current_entry(&self.documents, |document| self.view.counts(document))
     }
 }
 
@@ -770,6 +761,15 @@ pub fn sealed_value(
         value_id: value.stamp.write_id,
         sealed: sealed.sealed.clone(),
     })
+}
+
+fn expected(change: &SecretChange) -> Option<&str> {
+    match change {
+        SecretChange::Create { .. } => None,
+        SecretChange::Replace { expected, .. }
+        | SecretChange::Rotate { expected, .. }
+        | SecretChange::Delete { expected, .. } => expected.as_deref(),
+    }
 }
 
 #[cfg(test)]
