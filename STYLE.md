@@ -146,7 +146,41 @@ Local helpers
 Tests or adjacent test-module declarations
 ```
 
-This is a reading principle, not a rigid template. Do not force the same ordering on subjects that need a different explanation.
+Beyond the facts that Section 12 checks, this is a reading principle, not a rigid template. Do not force the same ordering on subjects that need a different explanation.
+
+### Order items top-down
+
+Every Rust source orders its top-level items like this:
+
+1. File header, inner attributes and module documentation.
+2. Module declarations and imports, before every other item. A new file puts `mod` first. A `#[cfg(test)] use` may stand in this block.
+3. `macro_rules!` definitions where Rust needs them above their first use.
+4. Short constants, statics and type aliases that the public items name.
+5. The main type or entry point with its primary public API.
+6. Other public types, each directly followed by its impls.
+7. Private helper types with their impls, then private functions. A caller stands above the function it calls.
+8. Tests: the inline `#[cfg(test)]` module or its declaration is the last item.
+
+Keep all inherent `impl` blocks of one type together. In an executable only imports, module declarations, macros, constants, statics and type aliases precede `main`.
+
+Rust constraints win over this order. A `macro_rules!` stays above its first use and above the `mod` declaration of a child module that calls it. A reorder never changes the order of fields, variants, match arms, statements or registration entries such as the routes in `router()`. Field and variant order decides stored bytes and derived ordering.
+
+A sans-IO operation uses one inherent `impl` below its `impl Operation`:
+
+```text
+Contract types: input, output and error
+pub struct CreateOperation
+Small private state (under 60 lines), above or directly below the struct
+impl Operation for CreateOperation      the transition overview
+impl CreateOperation                    constructors, then phase helpers in call order
+Private sub-operations, each in the same shape
+Private helpers
+Tests
+```
+
+The operation with the widest visibility comes first. A file of peer operations keeps them in call or domain order, each as a full cluster.
+
+A route module puts `router()` first, then its request and response types, then the handlers in router order, then private types and helpers. A type used by one handler only may stand directly above that handler.
 
 Extract a function or module when it names a real responsibility, makes a contract explicit, or reduces what a reader must understand at once. Do not split by line count, add pass-through wrappers, or hide unchanged complexity behind a new filename.
 
@@ -295,7 +329,25 @@ The checker must cover every category the policy claims to regulate: names, fold
 
 Record the domain identity of a required three-file group in the checker's explicit rule data where needed. After prefixes disappear from child names, validation must not mistake the correctly grouped family for a new violation. Do not exempt all small folders to solve that problem.
 
-Include checker cases for three versus two prefixed files, a valid three-file domain after grouping, singleton test companions, an unrelated shared verb, fields/variants/constants, source assets, long logical comments, and header order, comment type, notice text and description length. Keep exceptions narrow and reviewable.
+Include checker cases for three versus two prefixed files, a valid three-file domain after grouping, singleton test companions, an unrelated shared verb, fields/variants/constants, source assets, long logical comments, header order, comment type, notice text and description length, and each item order rule. Keep exceptions narrow and reviewable.
+
+### Check item order
+
+`scripts/dev/check_style.py` checks the top-level item order of Section 6 in every Rust source except test code: files under a `tests` folder or a `*_tests` folder, and files named `tests.rs`, `testing.rs`, `fixtures.rs`, `*_tests.rs`, `tests_*.rs` or `test_*.rs`. An `order` finding is an error. The rules check facts only and never guess which type matters most.
+
+| Rule | A file fails when |
+| --- | --- |
+| `declarations_first` | A production `use` or `mod x;` stands below an item that is not a `use`, `mod` or `macro_rules!`. |
+| `tests_last` | A test item is followed by a production item. A test `use`, a test `mod x;` among the leading declarations and a test twin of a production item are allowed. |
+| `main_first` | An item other than `use`, `mod x;`, `macro_rules!`, `const`, `static` or `type` precedes `fn main`. |
+| `router_first` | A `#[utoipa::path]` handler precedes `fn router`. |
+| `operation_overview` | Between `struct X` and `impl Operation for X`, the methods of `X` other than constructors, private functions and impls of private types take 80 lines or more. |
+| `public_operation_first` | An operation type of narrower visibility stands above the widest one. |
+| `single_inherent_impl` | Two inherent impls with the same header and attributes are separated by an item that is not an impl of the same type. |
+
+A constructor is a method whose name starts with `new`, `with`, `from`, `for`, `open`, `build` or `default`, or an associated function without a receiver that returns `Self`.
+
+`scripts/dev/order_pending.json` lists, per rule, the files that still fail it. The list only shrinks. A failing file that is not listed is an error, and a listed file that passes is an error until its entry is removed. Remove the entry in the change that fixes the file, and delete a rule key when its list is empty. A file that must keep a different order goes into `ORDER_EXCEPTIONS` with its reason.
 
 Style tooling may inspect source layout and names. Domain tests must not scan source text for filenames, private helpers, or call strings to prove behavior. A passing style gate does not prove correct authorization, persistence, or shutdown.
 
