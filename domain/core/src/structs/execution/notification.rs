@@ -24,6 +24,75 @@ pub const DIRECT_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 pub const TRANSIENT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const TRANSIENT_USER_CAP: usize = 500;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationRecord {
+    pub notification_id: Ulid,
+    pub recipient: UserId,
+    pub class: NotificationClass,
+    pub kind: NotificationKind,
+    pub created_at_ms: u64,
+    pub read_at_ms: Option<u64>,
+    pub watch_authorization: Option<WatchAuthorizationBinding>,
+}
+
+impl NotificationRecord {
+    fn from_legacy(record: LegacyNotificationRecord) -> Self {
+        Self {
+            notification_id: record.0,
+            recipient: record.1,
+            class: record.2,
+            kind: record.3,
+            created_at_ms: record.4,
+            read_at_ms: record.5,
+            watch_authorization: None,
+        }
+    }
+
+    pub fn new(
+        notification_id: Ulid,
+        recipient: UserId,
+        class: NotificationClass,
+        kind: NotificationKind,
+        created_at_ms: u64,
+    ) -> Self {
+        Self {
+            notification_id,
+            recipient,
+            class,
+            kind,
+            created_at_ms,
+            read_at_ms: None,
+            watch_authorization: None,
+        }
+    }
+
+    /// True when this is a bucket deletion that removes `other`: a notice of the same recipient
+    /// about the deleted bucket, made no later than the deletion.
+    pub fn purges(&self, other: &NotificationRecord) -> bool {
+        let NotificationKind::BucketDeleted { .. } = &self.kind else {
+            return false;
+        };
+        self.recipient == other.recipient
+            && other.created_at_ms <= self.created_at_ms
+            && other.kind.bucket().is_some()
+            && other.kind.bucket() == self.kind.bucket()
+    }
+
+    pub fn expires_at_ms(&self) -> u64 {
+        self.created_at_ms.saturating_add(self.class.ttl_ms())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
+        from_exact_bytes(bytes)
+            .or_else(|_| from_exact_bytes(bytes).map(Self::from_legacy))
+            .map_err(Into::into)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotificationClass {
     Direct,
@@ -230,91 +299,6 @@ impl NotificationKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotificationRecord {
-    pub notification_id: Ulid,
-    pub recipient: UserId,
-    pub class: NotificationClass,
-    pub kind: NotificationKind,
-    pub created_at_ms: u64,
-    pub read_at_ms: Option<u64>,
-    pub watch_authorization: Option<WatchAuthorizationBinding>,
-}
-
-type LegacyNotificationRecord = (
-    Ulid,
-    UserId,
-    NotificationClass,
-    NotificationKind,
-    u64,
-    Option<u64>,
-);
-
-fn from_exact_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
-    match postcard::take_from_bytes(bytes)? {
-        (record, []) => Ok(record),
-        _ => Err(postcard::Error::SerdeDeCustom),
-    }
-}
-
-impl NotificationRecord {
-    fn from_legacy(record: LegacyNotificationRecord) -> Self {
-        Self {
-            notification_id: record.0,
-            recipient: record.1,
-            class: record.2,
-            kind: record.3,
-            created_at_ms: record.4,
-            read_at_ms: record.5,
-            watch_authorization: None,
-        }
-    }
-
-    pub fn new(
-        notification_id: Ulid,
-        recipient: UserId,
-        class: NotificationClass,
-        kind: NotificationKind,
-        created_at_ms: u64,
-    ) -> Self {
-        Self {
-            notification_id,
-            recipient,
-            class,
-            kind,
-            created_at_ms,
-            read_at_ms: None,
-            watch_authorization: None,
-        }
-    }
-
-    /// True when this is a bucket deletion that removes `other`: a notice of the same recipient
-    /// about the deleted bucket, made no later than the deletion.
-    pub fn purges(&self, other: &NotificationRecord) -> bool {
-        let NotificationKind::BucketDeleted { .. } = &self.kind else {
-            return false;
-        };
-        self.recipient == other.recipient
-            && other.created_at_ms <= self.created_at_ms
-            && other.kind.bucket().is_some()
-            && other.kind.bucket() == self.kind.bucket()
-    }
-
-    pub fn expires_at_ms(&self) -> u64 {
-        self.created_at_ms.saturating_add(self.class.ttl_ms())
-    }
-
-    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(self)?)
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        from_exact_bytes(bytes)
-            .or_else(|_| from_exact_bytes(bytes).map(Self::from_legacy))
-            .map_err(Into::into)
-    }
-}
-
 /// Typed post-commit event emitted by mutating operations (event plane). Never
 /// persisted raw; consumed by routing (operations crate) only.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,75 +351,6 @@ impl NotificationOutboxRecord {
             })
             .map_err(Into::into)
     }
-}
-
-pub fn invert_timestamp_ms(timestamp_ms: u64) -> u64 {
-    u64::MAX - timestamp_ms
-}
-
-pub fn notification_inbox_key(recipient: UserId, created_at_ms: u64, notification_id: Ulid) -> Key {
-    let mut bytes = Vec::with_capacity(72);
-    bytes.extend_from_slice(&recipient.to_storage_key());
-    bytes.extend_from_slice(&invert_timestamp_ms(created_at_ms).to_be_bytes());
-    bytes.extend_from_slice(&notification_id.to_bytes());
-    ByteView::from(bytes)
-}
-
-/// The deletion cutoff row of one recipient for the bucket a notice names.
-pub fn notification_cutoff_key(recipient: UserId, node_id: NodeId, bucket: &str) -> Key {
-    let mut bytes = recipient.to_storage_key();
-    bytes.extend_from_slice(node_id.as_bytes());
-    bytes.extend_from_slice(bucket.as_bytes());
-    ByteView::from(bytes)
-}
-
-pub fn notification_inbox_prefix(recipient: UserId) -> Key {
-    ByteView::from(recipient.to_storage_key())
-}
-
-pub fn notification_inbox_cursor(created_at_ms: u64, notification_id: Ulid) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(24);
-    bytes.extend_from_slice(&invert_timestamp_ms(created_at_ms).to_be_bytes());
-    bytes.extend_from_slice(&notification_id.to_bytes());
-    bytes
-}
-
-pub fn parse_inbox_key(key: &[u8]) -> Result<(UserId, u64, Ulid), ConversionError> {
-    if key.len() != 72 {
-        return Err(ConversionError::InvalidLength(format!(
-            "expected 72-byte notification inbox key, got {} bytes",
-            key.len()
-        )));
-    }
-    let recipient = UserId::from_storage_key(&key[..48])?;
-    let created_at_ms = invert_timestamp_ms(u64::from_be_bytes(key[48..56].try_into()?));
-    let notification_id = Ulid::from_bytes(key[56..72].try_into()?);
-    Ok((recipient, created_at_ms, notification_id))
-}
-
-pub fn notification_prune_key(record: &NotificationRecord) -> Key {
-    let mut bytes = Vec::with_capacity(72);
-    bytes.extend_from_slice(&record.expires_at_ms().to_be_bytes());
-    bytes.extend_from_slice(&record.recipient.to_storage_key());
-    bytes.extend_from_slice(&record.notification_id.to_bytes());
-    ByteView::from(bytes)
-}
-
-pub fn parse_prune_key(key: &[u8]) -> Result<(u64, UserId, Ulid), ConversionError> {
-    if key.len() != 72 {
-        return Err(ConversionError::InvalidLength(format!(
-            "expected 72-byte notification prune index key, got {} bytes",
-            key.len()
-        )));
-    }
-    let expires_at_ms = u64::from_be_bytes(key[..8].try_into()?);
-    let recipient = UserId::from_storage_key(&key[8..56])?;
-    let notification_id = Ulid::from_bytes(key[56..72].try_into()?);
-    Ok((expires_at_ms, recipient, notification_id))
-}
-
-pub fn notification_outbox_key(outbox_id: Ulid) -> Key {
-    ByteView::from(outbox_id.to_bytes())
 }
 
 /// One request to the notification holder `node`, answered by one frame.
@@ -550,6 +465,75 @@ pub struct InboxWriteOutcome {
     pub held: Vec<NotificationRecord>,
 }
 
+pub fn invert_timestamp_ms(timestamp_ms: u64) -> u64 {
+    u64::MAX - timestamp_ms
+}
+
+pub fn notification_inbox_key(recipient: UserId, created_at_ms: u64, notification_id: Ulid) -> Key {
+    let mut bytes = Vec::with_capacity(72);
+    bytes.extend_from_slice(&recipient.to_storage_key());
+    bytes.extend_from_slice(&invert_timestamp_ms(created_at_ms).to_be_bytes());
+    bytes.extend_from_slice(&notification_id.to_bytes());
+    ByteView::from(bytes)
+}
+
+/// The deletion cutoff row of one recipient for the bucket a notice names.
+pub fn notification_cutoff_key(recipient: UserId, node_id: NodeId, bucket: &str) -> Key {
+    let mut bytes = recipient.to_storage_key();
+    bytes.extend_from_slice(node_id.as_bytes());
+    bytes.extend_from_slice(bucket.as_bytes());
+    ByteView::from(bytes)
+}
+
+pub fn notification_inbox_prefix(recipient: UserId) -> Key {
+    ByteView::from(recipient.to_storage_key())
+}
+
+pub fn notification_inbox_cursor(created_at_ms: u64, notification_id: Ulid) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&invert_timestamp_ms(created_at_ms).to_be_bytes());
+    bytes.extend_from_slice(&notification_id.to_bytes());
+    bytes
+}
+
+pub fn parse_inbox_key(key: &[u8]) -> Result<(UserId, u64, Ulid), ConversionError> {
+    if key.len() != 72 {
+        return Err(ConversionError::InvalidLength(format!(
+            "expected 72-byte notification inbox key, got {} bytes",
+            key.len()
+        )));
+    }
+    let recipient = UserId::from_storage_key(&key[..48])?;
+    let created_at_ms = invert_timestamp_ms(u64::from_be_bytes(key[48..56].try_into()?));
+    let notification_id = Ulid::from_bytes(key[56..72].try_into()?);
+    Ok((recipient, created_at_ms, notification_id))
+}
+
+pub fn notification_prune_key(record: &NotificationRecord) -> Key {
+    let mut bytes = Vec::with_capacity(72);
+    bytes.extend_from_slice(&record.expires_at_ms().to_be_bytes());
+    bytes.extend_from_slice(&record.recipient.to_storage_key());
+    bytes.extend_from_slice(&record.notification_id.to_bytes());
+    ByteView::from(bytes)
+}
+
+pub fn parse_prune_key(key: &[u8]) -> Result<(u64, UserId, Ulid), ConversionError> {
+    if key.len() != 72 {
+        return Err(ConversionError::InvalidLength(format!(
+            "expected 72-byte notification prune index key, got {} bytes",
+            key.len()
+        )));
+    }
+    let expires_at_ms = u64::from_be_bytes(key[..8].try_into()?);
+    let recipient = UserId::from_storage_key(&key[8..56])?;
+    let notification_id = Ulid::from_bytes(key[56..72].try_into()?);
+    Ok((expires_at_ms, recipient, notification_id))
+}
+
+pub fn notification_outbox_key(outbox_id: Ulid) -> Key {
+    ByteView::from(outbox_id.to_bytes())
+}
+
 /// The outbox row of one notification record.
 pub fn new_outbox_record(outbox_id: Ulid, record: NotificationRecord) -> NotificationOutboxRecord {
     NotificationOutboxRecord { outbox_id, record }
@@ -561,6 +545,22 @@ pub fn schedule_drain_effect() -> Effect {
         key: TaskKey::DrainNotificationOutbox,
         after: Duration::ZERO,
     })
+}
+
+type LegacyNotificationRecord = (
+    Ulid,
+    UserId,
+    NotificationClass,
+    NotificationKind,
+    u64,
+    Option<u64>,
+);
+
+fn from_exact_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
+    match postcard::take_from_bytes(bytes)? {
+        (record, []) => Ok(record),
+        _ => Err(postcard::Error::SerdeDeCustom),
+    }
 }
 
 #[cfg(test)]
