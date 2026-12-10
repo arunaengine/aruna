@@ -32,13 +32,6 @@ const META_PREFIX: u8 = b'M';
 const CLOCK_PREFIX: u8 = b'K';
 const TERM_DOMAIN: &[u8] = b"craqle-term/v1\0";
 
-#[cfg(test)]
-thread_local! {
-    /// Runs right before the cursor write, so a test can check that both stores stay locked.
-    static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// Craqle's version 2 applied topic cursor, checked by version, topic and checksum.
 #[derive(Serialize, Deserialize)]
 struct CursorPayload {
@@ -478,6 +471,13 @@ fn branch_view(epoch: u64, genesis: &OpId, clock: &ActorClock) -> BranchView {
             .map(|(actor, sequence)| (hex::encode(actor.as_bytes()), *sequence))
             .collect(),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs right before the cursor write, so a test can check that both stores stay locked.
+    static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
