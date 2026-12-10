@@ -94,66 +94,6 @@ pub struct ChatTurnsQuery {
     pub after: Option<u32>,
 }
 
-pub(super) fn check_chat_id(id: String) -> ServerResult<String> {
-    let valid = !id.is_empty()
-        && id.len() <= MAX_ID_CHARS
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-    if valid {
-        Ok(id)
-    } else {
-        Err(ServerError::BadRequestReason(
-            "chat id must be 1 to 64 characters from A-Z, a-z, 0-9, _ and -".to_string(),
-        ))
-    }
-}
-
-fn check_title(title: &str) -> ServerResult<String> {
-    let title = title.trim();
-    let length = title.chars().count();
-    if length == 0 || length > MAX_TITLE_CHARS {
-        return Err(ServerError::BadRequestReason(
-            "title must be 1 to 80 characters".to_string(),
-        ));
-    }
-    Ok(title.to_string())
-}
-
-fn check_subject(subject: Option<String>) -> ServerResult<Option<String>> {
-    if subject
-        .as_ref()
-        .is_some_and(|subject| subject.chars().count() > MAX_SUBJECT_CHARS)
-    {
-        return Err(ServerError::BadRequestReason(
-            "subject must be at most 200 characters".to_string(),
-        ));
-    }
-    Ok(subject)
-}
-
-fn head_response(head: AssistantChatHead) -> ChatHeadResponse {
-    ChatHeadResponse {
-        id: head.chat_id,
-        title: head.title,
-        subject: head.subject,
-        created_at: unix_rfc3339(head.created_at),
-        updated_at: unix_rfc3339(head.updated_at),
-        first_seq: head.first_seq,
-        next_seq: head.next_seq,
-        bytes: head.bytes,
-        revision: head.revision,
-    }
-}
-
-fn turn_response(turn: AssistantChatTurn) -> ChatTurnResponse {
-    ChatTurnResponse {
-        seq: turn.seq,
-        payload: turn.payload,
-        updated_at: unix_rfc3339(turn.updated_at),
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/access/users/me/assistant/chats",
@@ -282,6 +222,43 @@ pub async fn put_chat(
     .await
     .map_err(ServerError::from)?;
     Ok((StatusCode::OK, Json(head_response(head))))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/access/users/me/assistant/chats/{id}",
+    tag = "access/users",
+    summary = "Delete an assistant chat",
+    description = r#"Deletes one assistant chat of the calling user together with its turns.
+
+**Authentication**: unrestricted realm bearer token of this realm; a path-restricted token is
+refused. Chats are self-scoped, so a caller deletes only their own.
+
+**Behavior**
+- The turns are removed and the head stays as a tombstone, so the id is not reused and a later
+  read or write of it answers 410.
+- Deleting an unknown or already deleted chat answers 204 as well."#,
+    params(("id" = String, Path, description = "Chat id chosen by the portal, 1 to 64 characters from A-Z, a-z, 0-9, _ and -")),
+    responses(
+        (status = 204, description = "The chat is deleted or was never there"),
+        (status = 400, description = "Invalid chat id", body = ErrorResponse),
+        (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn delete_chat(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Path(id): Path<String>,
+) -> ServerResult<StatusCode> {
+    let id = check_chat_id(id)?;
+    drive(
+        DeleteChatOperation::new(auth.user_id, id, unix_timestamp_secs()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -420,41 +397,64 @@ pub async fn put_turn(
     Ok((StatusCode::OK, Json(head_response(head))))
 }
 
-#[utoipa::path(
-    delete,
-    path = "/access/users/me/assistant/chats/{id}",
-    tag = "access/users",
-    summary = "Delete an assistant chat",
-    description = r#"Deletes one assistant chat of the calling user together with its turns.
+fn head_response(head: AssistantChatHead) -> ChatHeadResponse {
+    ChatHeadResponse {
+        id: head.chat_id,
+        title: head.title,
+        subject: head.subject,
+        created_at: unix_rfc3339(head.created_at),
+        updated_at: unix_rfc3339(head.updated_at),
+        first_seq: head.first_seq,
+        next_seq: head.next_seq,
+        bytes: head.bytes,
+        revision: head.revision,
+    }
+}
 
-**Authentication**: unrestricted realm bearer token of this realm; a path-restricted token is
-refused. Chats are self-scoped, so a caller deletes only their own.
+pub(super) fn check_chat_id(id: String) -> ServerResult<String> {
+    let valid = !id.is_empty()
+        && id.len() <= MAX_ID_CHARS
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if valid {
+        Ok(id)
+    } else {
+        Err(ServerError::BadRequestReason(
+            "chat id must be 1 to 64 characters from A-Z, a-z, 0-9, _ and -".to_string(),
+        ))
+    }
+}
 
-**Behavior**
-- The turns are removed and the head stays as a tombstone, so the id is not reused and a later
-  read or write of it answers 410.
-- Deleting an unknown or already deleted chat answers 204 as well."#,
-    params(("id" = String, Path, description = "Chat id chosen by the portal, 1 to 64 characters from A-Z, a-z, 0-9, _ and -")),
-    responses(
-        (status = 204, description = "The chat is deleted or was never there"),
-        (status = 400, description = "Invalid chat id", body = ErrorResponse),
-        (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn delete_chat(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Path(id): Path<String>,
-) -> ServerResult<StatusCode> {
-    let id = check_chat_id(id)?;
-    drive(
-        DeleteChatOperation::new(auth.user_id, id, unix_timestamp_secs()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+fn check_title(title: &str) -> ServerResult<String> {
+    let title = title.trim();
+    let length = title.chars().count();
+    if length == 0 || length > MAX_TITLE_CHARS {
+        return Err(ServerError::BadRequestReason(
+            "title must be 1 to 80 characters".to_string(),
+        ));
+    }
+    Ok(title.to_string())
+}
+
+fn check_subject(subject: Option<String>) -> ServerResult<Option<String>> {
+    if subject
+        .as_ref()
+        .is_some_and(|subject| subject.chars().count() > MAX_SUBJECT_CHARS)
+    {
+        return Err(ServerError::BadRequestReason(
+            "subject must be at most 200 characters".to_string(),
+        ));
+    }
+    Ok(subject)
+}
+
+fn turn_response(turn: AssistantChatTurn) -> ChatTurnResponse {
+    ChatTurnResponse {
+        seq: turn.seq,
+        payload: turn.payload,
+        updated_at: unix_rfc3339(turn.updated_at),
+    }
 }
 
 #[cfg(test)]
