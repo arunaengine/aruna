@@ -43,15 +43,6 @@ pub struct SetPoliciesConfig {
     pub expected_hash: Option<[u8; 32]>,
 }
 
-/// Replaces the realm's deny-only request policy set through the admin document machinery, so it
-/// replicates realm-wide and merges last-writer-wins as one value. The write reruns after a lost
-/// conflict, since a background config write can win its commit.
-#[derive(Debug, PartialEq)]
-pub struct SetPoliciesOperation {
-    config: SetPoliciesConfig,
-    authorized: bool,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SetPoliciesError {
     #[error(transparent)]
@@ -97,20 +88,13 @@ impl From<IoError> for SetPoliciesError {
     }
 }
 
-impl SetPoliciesOperation {
-    pub fn new(config: SetPoliciesConfig) -> Self {
-        Self {
-            config,
-            authorized: false,
-        }
-    }
-
-    fn change(&self) -> IoCall {
-        let config = self.config.clone();
-        let seed = self.config.actor.user_id.to_bytes();
-        let build = move || PoliciesWrite::new(config.clone());
-        IoCall::retry_with(build, &seed)
-    }
+/// Replaces the realm's deny-only request policy set through the admin document machinery, so it
+/// replicates realm-wide and merges last-writer-wins as one value. The write reruns after a lost
+/// conflict, since a background config write can win its commit.
+#[derive(Debug, PartialEq)]
+pub struct SetPoliciesOperation {
+    config: SetPoliciesConfig,
+    authorized: bool,
 }
 
 impl Operation for SetPoliciesOperation {
@@ -145,6 +129,22 @@ impl Operation for SetPoliciesOperation {
     }
 }
 
+impl SetPoliciesOperation {
+    pub fn new(config: SetPoliciesConfig) -> Self {
+        Self {
+            config,
+            authorized: false,
+        }
+    }
+
+    fn change(&self) -> IoCall {
+        let config = self.config.clone();
+        let seed = self.config.actor.user_id.to_bytes();
+        let build = move || PoliciesWrite::new(config.clone());
+        IoCall::retry_with(build, &seed)
+    }
+}
+
 /// What the policy write transaction waits for.
 #[derive(Debug, PartialEq)]
 enum Stage {
@@ -165,6 +165,59 @@ struct PoliciesWrite {
     marks: DueMarks,
     ids: IdMint,
     now_ms: u64,
+}
+
+impl Operation for PoliciesWrite {
+    type Output = RealmConfigDocument;
+    type Error = SetPoliciesError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.marks.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        COMMIT_ATTEMPTS as u32 - 1
+    }
+
+    fn first(&mut self) -> Result<Next<RealmConfigDocument>, SetPoliciesError> {
+        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
+        Ok(Next::Call(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RealmConfigDocument>, SetPoliciesError> {
+        match self.stage {
+            Stage::Read => {
+                let [document, reducer] = aruna_core::rows::values::<2>(result)?;
+                self.emit_write_state(document, reducer)
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.stage = Stage::Marks;
+                Ok(Next::Call(self.marks.first()))
+            }
+            Stage::Marks => match self.marks.next(result, true) {
+                Ok(Some(call)) => Ok(Next::Call(call)),
+                Ok(None) => self.finish(),
+                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
+            },
+        }
+    }
 }
 
 impl PoliciesWrite {
@@ -278,59 +331,6 @@ impl PoliciesWrite {
         let output = self.document.take().ok_or(SetPoliciesError::NotFinished)?;
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for PoliciesWrite {
-    type Output = RealmConfigDocument;
-    type Error = SetPoliciesError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        COMMIT_ATTEMPTS as u32 - 1
-    }
-
-    fn first(&mut self) -> Result<Next<RealmConfigDocument>, SetPoliciesError> {
-        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
-        Ok(Next::Call(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<RealmConfigDocument>, SetPoliciesError> {
-        match self.stage {
-            Stage::Read => {
-                let [document, reducer] = aruna_core::rows::values::<2>(result)?;
-                self.emit_write_state(document, reducer)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.stage = Stage::Marks;
-                Ok(Next::Call(self.marks.first()))
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
-        }
     }
 }
 
