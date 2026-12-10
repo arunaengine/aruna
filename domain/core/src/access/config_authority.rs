@@ -24,145 +24,6 @@ pub enum AdminEventValidation {
     },
 }
 
-/// Who a transition report claims to be, against the named plan's roles.
-enum ReportParticipation {
-    NotReport,
-    Participant,
-    UnknownPlan,
-    Foreign,
-}
-
-/// Resolves the plan a report names (stored config first, reduced state as
-/// the fallback) and checks the reporter holds the role the report claims:
-/// barriers from old holders, proofs from targets, stalls from the union.
-fn report_participation(
-    op: &AdminDocumentOperation,
-    current_config: Option<&RealmConfigDocument>,
-    previous_state: Option<&AdminDocumentState>,
-) -> ReportParticipation {
-    enum Role {
-        Old,
-        Target,
-        Union,
-        Departing,
-    }
-    let (transition_id, bucket, reporter, role) = match op {
-        AdminDocumentOperation::TransitionBarrierReported {
-            transition_id,
-            bucket,
-            reported_by,
-            ..
-        } => (*transition_id, *bucket, *reported_by, Role::Old),
-        AdminDocumentOperation::TransitionProofSubmitted {
-            transition_id,
-            proof,
-            ..
-        } => (*transition_id, proof.bucket, proof.holder, Role::Target),
-        AdminDocumentOperation::TransitionStallReported {
-            transition_id,
-            bucket,
-            reported_by,
-            ..
-        } => (*transition_id, *bucket, *reported_by, Role::Union),
-        AdminDocumentOperation::TransitionDrainReported {
-            transition_id,
-            bucket,
-            reported_by,
-        } => (*transition_id, *bucket, *reported_by, Role::Departing),
-        _ => return ReportParticipation::NotReport,
-    };
-    let from_config = current_config.and_then(|config| {
-        config
-            .placement_transitions
-            .iter()
-            .find(|transition| transition.plan.transition_id == transition_id)
-            .map(|transition| transition.plan.clone())
-    });
-    let plan = match from_config {
-        Some(plan) => plan,
-        None => {
-            let Some(plan) = previous_state
-                .map(|state| state.materialized_transition_plans())
-                .unwrap_or_default()
-                .remove(&transition_id)
-            else {
-                return ReportParticipation::UnknownPlan;
-            };
-            plan
-        }
-    };
-    let Some(bucket_plan) = plan.bucket_plan(bucket) else {
-        return ReportParticipation::Foreign;
-    };
-    let allowed = match role {
-        Role::Old => bucket_plan.old_holders.contains(&reporter),
-        Role::Target => bucket_plan.target_holders.contains(&reporter),
-        Role::Union => {
-            bucket_plan.old_holders.contains(&reporter)
-                || bucket_plan.target_holders.contains(&reporter)
-        }
-        Role::Departing => {
-            bucket_plan.old_holders.contains(&reporter)
-                && !bucket_plan.target_holders.contains(&reporter)
-        }
-    };
-    if allowed {
-        ReportParticipation::Participant
-    } else {
-        ReportParticipation::Foreign
-    }
-}
-
-/// Admits a new merge coordinator only from the current one, so the old coordinator stops before
-/// the new one starts. A realm without one, or whose coordinator left management, may name one.
-fn merge_handoff(
-    config: Option<&RealmConfigDocument>,
-    previous_state: Option<&AdminDocumentState>,
-    event: &AdminDocumentEvent,
-    node_id: &NodeId,
-) -> AdminEventValidation {
-    let Some(config) = config else {
-        return AdminEventValidation::Deferred {
-            dependency: Some(DocumentSyncDependency::RealmConfig(config_realm(event))),
-            reason: "current realm config is unavailable".to_string(),
-        };
-    };
-    let management =
-        |node: &NodeId| matches!(config.node_kind(node), Some(RealmNodeKind::Management));
-    if !management(&event.origin_node_id) || !management(node_id) {
-        return AdminEventValidation::Rejected(
-            "a merge coordinator is named by and among management nodes".to_string(),
-        );
-    }
-    let pinned = previous_state.and_then(AdminDocumentState::materialized_merge_coordinator);
-    let left = |pinned: &NodeId| {
-        previous_state.is_some_and(|state| state.removed_config_nodes().contains(pinned))
-            || config
-                .node_kind(pinned)
-                .is_some_and(|kind| *kind != RealmNodeKind::Management)
-    };
-    match pinned {
-        None => AdminEventValidation::Accepted,
-        Some(pinned) if pinned == event.origin_node_id || left(&pinned) => {
-            AdminEventValidation::Accepted
-        }
-        Some(pinned) if config.node_kind(&pinned).is_none() => AdminEventValidation::Deferred {
-            dependency: Some(DocumentSyncDependency::RealmConfig(config_realm(event))),
-            reason: "the current merge coordinator is not known here yet".to_string(),
-        },
-        Some(_) => AdminEventValidation::Rejected(
-            "only the current merge coordinator hands the role on".to_string(),
-        ),
-    }
-}
-
-fn config_realm(event: &AdminDocumentEvent) -> RealmId {
-    match event.target {
-        AdminDocumentTarget::RealmConfig { realm_id } => realm_id,
-        _ => event.actor.realm_id,
-    }
-}
-
 /// Whether the origin of a realm config event may make it now: transition reports from planned
 /// participants, revocations of known origins, a merge coordinator handoff, band pools and handle
 /// grants in their lineage, and otherwise management nodes or the bootstrap of the first one.
@@ -355,5 +216,144 @@ pub fn validate_config_authority(
             reason: "realm config bootstrap must begin with a management node ensuring itself"
                 .to_string(),
         }
+    }
+}
+
+/// Who a transition report claims to be, against the named plan's roles.
+enum ReportParticipation {
+    NotReport,
+    Participant,
+    UnknownPlan,
+    Foreign,
+}
+
+/// Resolves the plan a report names (stored config first, reduced state as
+/// the fallback) and checks the reporter holds the role the report claims:
+/// barriers from old holders, proofs from targets, stalls from the union.
+fn report_participation(
+    op: &AdminDocumentOperation,
+    current_config: Option<&RealmConfigDocument>,
+    previous_state: Option<&AdminDocumentState>,
+) -> ReportParticipation {
+    enum Role {
+        Old,
+        Target,
+        Union,
+        Departing,
+    }
+    let (transition_id, bucket, reporter, role) = match op {
+        AdminDocumentOperation::TransitionBarrierReported {
+            transition_id,
+            bucket,
+            reported_by,
+            ..
+        } => (*transition_id, *bucket, *reported_by, Role::Old),
+        AdminDocumentOperation::TransitionProofSubmitted {
+            transition_id,
+            proof,
+            ..
+        } => (*transition_id, proof.bucket, proof.holder, Role::Target),
+        AdminDocumentOperation::TransitionStallReported {
+            transition_id,
+            bucket,
+            reported_by,
+            ..
+        } => (*transition_id, *bucket, *reported_by, Role::Union),
+        AdminDocumentOperation::TransitionDrainReported {
+            transition_id,
+            bucket,
+            reported_by,
+        } => (*transition_id, *bucket, *reported_by, Role::Departing),
+        _ => return ReportParticipation::NotReport,
+    };
+    let from_config = current_config.and_then(|config| {
+        config
+            .placement_transitions
+            .iter()
+            .find(|transition| transition.plan.transition_id == transition_id)
+            .map(|transition| transition.plan.clone())
+    });
+    let plan = match from_config {
+        Some(plan) => plan,
+        None => {
+            let Some(plan) = previous_state
+                .map(|state| state.materialized_transition_plans())
+                .unwrap_or_default()
+                .remove(&transition_id)
+            else {
+                return ReportParticipation::UnknownPlan;
+            };
+            plan
+        }
+    };
+    let Some(bucket_plan) = plan.bucket_plan(bucket) else {
+        return ReportParticipation::Foreign;
+    };
+    let allowed = match role {
+        Role::Old => bucket_plan.old_holders.contains(&reporter),
+        Role::Target => bucket_plan.target_holders.contains(&reporter),
+        Role::Union => {
+            bucket_plan.old_holders.contains(&reporter)
+                || bucket_plan.target_holders.contains(&reporter)
+        }
+        Role::Departing => {
+            bucket_plan.old_holders.contains(&reporter)
+                && !bucket_plan.target_holders.contains(&reporter)
+        }
+    };
+    if allowed {
+        ReportParticipation::Participant
+    } else {
+        ReportParticipation::Foreign
+    }
+}
+
+/// Admits a new merge coordinator only from the current one, so the old coordinator stops before
+/// the new one starts. A realm without one, or whose coordinator left management, may name one.
+fn merge_handoff(
+    config: Option<&RealmConfigDocument>,
+    previous_state: Option<&AdminDocumentState>,
+    event: &AdminDocumentEvent,
+    node_id: &NodeId,
+) -> AdminEventValidation {
+    let Some(config) = config else {
+        return AdminEventValidation::Deferred {
+            dependency: Some(DocumentSyncDependency::RealmConfig(config_realm(event))),
+            reason: "current realm config is unavailable".to_string(),
+        };
+    };
+    let management =
+        |node: &NodeId| matches!(config.node_kind(node), Some(RealmNodeKind::Management));
+    if !management(&event.origin_node_id) || !management(node_id) {
+        return AdminEventValidation::Rejected(
+            "a merge coordinator is named by and among management nodes".to_string(),
+        );
+    }
+    let pinned = previous_state.and_then(AdminDocumentState::materialized_merge_coordinator);
+    let left = |pinned: &NodeId| {
+        previous_state.is_some_and(|state| state.removed_config_nodes().contains(pinned))
+            || config
+                .node_kind(pinned)
+                .is_some_and(|kind| *kind != RealmNodeKind::Management)
+    };
+    match pinned {
+        None => AdminEventValidation::Accepted,
+        Some(pinned) if pinned == event.origin_node_id || left(&pinned) => {
+            AdminEventValidation::Accepted
+        }
+        Some(pinned) if config.node_kind(&pinned).is_none() => AdminEventValidation::Deferred {
+            dependency: Some(DocumentSyncDependency::RealmConfig(config_realm(event))),
+            reason: "the current merge coordinator is not known here yet".to_string(),
+        },
+        Some(_) => AdminEventValidation::Rejected(
+            "only the current merge coordinator hands the role on".to_string(),
+        ),
+    }
+}
+
+fn config_realm(event: &AdminDocumentEvent) -> RealmId {
+    match event.target {
+        AdminDocumentTarget::RealmConfig { realm_id } => realm_id,
+        _ => event.actor.realm_id,
     }
 }
