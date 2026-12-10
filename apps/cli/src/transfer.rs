@@ -27,6 +27,9 @@ const SESSION_EXPIRED: &str = "session has expired";
 const REFRESH_BEFORE: chrono::TimeDelta =
     chrono::TimeDelta::seconds(CLIENT_REFRESH_WINDOW.as_secs() as i64);
 
+/// The folder of upload records below the config folder.
+pub(crate) const UPLOAD_RECORDS: &str = "uploads";
+
 /// A short-lived S3 session of one group on one node, and the endpoint it is used at.
 /// Restrictions are set only for a path-restricted token, which can neither refresh nor revoke.
 #[derive(Clone, Debug)]
@@ -46,48 +49,6 @@ pub async fn open_session(
         Err(CliError::Api(error)) if error.status == 403 => Err(refused(group_id)),
         other => other,
     }
-}
-
-fn refused(group_id: &str) -> CliError {
-    CliError::routing(format!(
-        "the node refused an S3 session for group {group_id}: your roles grant no \
-         access to the group's data on this node, or the node does not know the group yet"
-    ))
-}
-
-async fn request_session(
-    api: &Api,
-    group_id: &str,
-    fallback: Option<&str>,
-) -> Result<S3Session, CliError> {
-    let body = serde_json::json!({ "group_id": group_id });
-    let token: SessionTokenResponse = api.send(Method::POST, "access/s3/sessions", &body).await?;
-    resolve_session(api, fallback, token).await
-}
-
-/// The session of `token` at the endpoint its issuer names, else the one `api`'s node
-/// publishes or `fallback`; without an endpoint the session is revoked.
-async fn resolve_session(
-    api: &Api,
-    fallback: Option<&str>,
-    token: SessionTokenResponse,
-) -> Result<S3Session, CliError> {
-    let mut session = S3Session {
-        token,
-        endpoint: String::new(),
-    };
-    let issuer = &session.token.issuer_node;
-    session.endpoint = match issuer.s3_endpoint.clone() {
-        Some(endpoint) => endpoint,
-        None => match node_endpoint(api, fallback, &issuer.node_id).await {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                revoke_session(api, &session).await;
-                return Err(error);
-            }
-        },
-    };
-    Ok(session)
 }
 
 /// The S3 endpoint `api`'s node publishes, else `fallback`.
@@ -123,14 +84,6 @@ pub async fn revoke_session(api: &Api, session: &S3Session) {
             token.access_key_id
         );
     }
-}
-
-fn client_config(endpoint: &str) -> aws_sdk_s3::config::Builder {
-    aws_sdk_s3::config::Builder::new()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new(S3_REGION))
-        .endpoint_url(endpoint)
-        .force_path_style(true)
 }
 
 pub fn s3_client(session: &S3Session) -> aws_sdk_s3::Client {
@@ -265,31 +218,6 @@ impl S3Access {
     }
 }
 
-/// Whether the node refused a refresh because it no longer holds the session or it expired.
-fn session_gone(error: &CliError) -> bool {
-    let CliError::Api(error) = error else {
-        return false;
-    };
-    error.status == 404 || (error.status == 409 && error.body.error == SESSION_EXPIRED)
-}
-
-fn cannot_refresh(expires_at: &str) -> CliError {
-    CliError::usage(format!(
-        "the S3 session expires at {expires_at} and a path-restricted token cannot refresh it; \
-         rerun to continue, or sign in with an unrestricted token for longer transfers"
-    ))
-}
-
-/// Whether an RFC 3339 expiry is less than `margin` away; an unreadable one never expires.
-fn expires_within(
-    expires_at: &str,
-    now: chrono::DateTime<chrono::Utc>,
-    margin: chrono::TimeDelta,
-) -> bool {
-    chrono::DateTime::parse_from_rfc3339(expires_at)
-        .is_ok_and(|expiry| expiry.with_timezone(&chrono::Utc) - now < margin)
-}
-
 /// One byte range of a multipart upload; numbers start at 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -339,27 +267,6 @@ pub fn reusable_parts(
                 .map(|held| held.etag.clone())
         })
         .collect()
-}
-
-/// The BLAKE3 of the whole file and the MD5 of each part, in one pass.
-fn digest_file(path: &Path, parts: &[Part]) -> std::io::Result<(String, Vec<String>)> {
-    let mut file = std::fs::File::open(path)?;
-    let mut whole = blake3::Hasher::new();
-    let mut md5s = Vec::with_capacity(parts.len());
-    let mut buffer = vec![0u8; 1 << 20];
-    for part in parts {
-        let mut context = md5::Context::new();
-        let mut left = part.length;
-        while left > 0 {
-            let want = left.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..want])?;
-            whole.update(&buffer[..want]);
-            context.consume(&buffer[..want]);
-            left -= want as u64;
-        }
-        md5s.push(format!("{:x}", context.finalize()));
-    }
-    Ok((whole.finalize().to_hex().to_string(), md5s))
 }
 
 /// What an upload sent and how much of it an earlier attempt had already stored.
@@ -511,9 +418,6 @@ pub async fn upload(
     })
 }
 
-/// The folder of upload records below the config folder.
-pub(crate) const UPLOAD_RECORDS: &str = "uploads";
-
 /// Records `upload_id` as the provider upload of copying `path` to `bucket` and `key` at
 /// `endpoint` in parts of `part_size` bytes, as an interrupted run leaves it.
 #[cfg(feature = "test-hooks")]
@@ -530,6 +434,164 @@ pub(crate) async fn keep_upload(
     let (mut record, _) = claim_record(record).await?;
     keep_id(&mut record, upload_id)?;
     Ok(())
+}
+
+/// What a download wrote.
+#[derive(Clone, Debug, Serialize)]
+pub struct Downloaded {
+    pub size: u64,
+    pub blake3: String,
+}
+
+/// Downloads into a scratch file of its own, checks size and BLAKE3, then moves it to `dest`.
+pub async fn download(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    dest: &Path,
+    size: Option<u64>,
+    blake3: Option<&str>,
+) -> Result<Downloaded, CliError> {
+    if let Some(parent) = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let answer = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .map_err(s3_error)?;
+    let scratch = scratch_file(dest)?;
+    let mut file = tokio::fs::File::from_std(scratch.as_file().try_clone()?);
+    let mut hasher = blake3::Hasher::new();
+    let mut body = answer.body;
+    let mut written = 0u64;
+    while let Some(chunk) = body
+        .try_next()
+        .await
+        .map_err(|error| CliError::S3(format!("download of {key} broke off: {error}")))?
+    {
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+    }
+    file.flush().await?;
+    drop(file);
+    let actual = hasher.finalize().to_hex().to_string();
+    let wrong_size = size.is_some_and(|size| size != written);
+    let wrong_digest = blake3.is_some_and(|expected| !expected.eq_ignore_ascii_case(&actual));
+    if wrong_size || wrong_digest {
+        return Err(CliError::Checksum {
+            path: format!("{bucket}/{key}"),
+            expected: blake3.unwrap_or("(size only)").to_string(),
+            actual: format!("{actual} ({written} bytes)"),
+        });
+    }
+    scratch.persist(dest).map_err(|error| error.error)?;
+    Ok(Downloaded {
+        size: written,
+        blake3: actual,
+    })
+}
+
+fn refused(group_id: &str) -> CliError {
+    CliError::routing(format!(
+        "the node refused an S3 session for group {group_id}: your roles grant no \
+         access to the group's data on this node, or the node does not know the group yet"
+    ))
+}
+
+async fn request_session(
+    api: &Api,
+    group_id: &str,
+    fallback: Option<&str>,
+) -> Result<S3Session, CliError> {
+    let body = serde_json::json!({ "group_id": group_id });
+    let token: SessionTokenResponse = api.send(Method::POST, "access/s3/sessions", &body).await?;
+    resolve_session(api, fallback, token).await
+}
+
+/// The session of `token` at the endpoint its issuer names, else the one `api`'s node
+/// publishes or `fallback`; without an endpoint the session is revoked.
+async fn resolve_session(
+    api: &Api,
+    fallback: Option<&str>,
+    token: SessionTokenResponse,
+) -> Result<S3Session, CliError> {
+    let mut session = S3Session {
+        token,
+        endpoint: String::new(),
+    };
+    let issuer = &session.token.issuer_node;
+    session.endpoint = match issuer.s3_endpoint.clone() {
+        Some(endpoint) => endpoint,
+        None => match node_endpoint(api, fallback, &issuer.node_id).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                revoke_session(api, &session).await;
+                return Err(error);
+            }
+        },
+    };
+    Ok(session)
+}
+
+fn client_config(endpoint: &str) -> aws_sdk_s3::config::Builder {
+    aws_sdk_s3::config::Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new(S3_REGION))
+        .endpoint_url(endpoint)
+        .force_path_style(true)
+}
+
+/// Whether the node refused a refresh because it no longer holds the session or it expired.
+fn session_gone(error: &CliError) -> bool {
+    let CliError::Api(error) = error else {
+        return false;
+    };
+    error.status == 404 || (error.status == 409 && error.body.error == SESSION_EXPIRED)
+}
+
+fn cannot_refresh(expires_at: &str) -> CliError {
+    CliError::usage(format!(
+        "the S3 session expires at {expires_at} and a path-restricted token cannot refresh it; \
+         rerun to continue, or sign in with an unrestricted token for longer transfers"
+    ))
+}
+
+/// Whether an RFC 3339 expiry is less than `margin` away; an unreadable one never expires.
+fn expires_within(
+    expires_at: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    margin: chrono::TimeDelta,
+) -> bool {
+    chrono::DateTime::parse_from_rfc3339(expires_at)
+        .is_ok_and(|expiry| expiry.with_timezone(&chrono::Utc) - now < margin)
+}
+
+/// The BLAKE3 of the whole file and the MD5 of each part, in one pass.
+fn digest_file(path: &Path, parts: &[Part]) -> std::io::Result<(String, Vec<String>)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut whole = blake3::Hasher::new();
+    let mut md5s = Vec::with_capacity(parts.len());
+    let mut buffer = vec![0u8; 1 << 20];
+    for part in parts {
+        let mut context = md5::Context::new();
+        let mut left = part.length;
+        while left > 0 {
+            let want = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..want])?;
+            whole.update(&buffer[..want]);
+            context.consume(&buffer[..want]);
+            left -= want as u64;
+        }
+        md5s.push(format!("{:x}", context.finalize()));
+    }
+    Ok((whole.finalize().to_hex().to_string(), md5s))
 }
 
 /// The record file of one transfer: its endpoint, bucket, key, content and part layout name it.
@@ -696,13 +758,6 @@ async fn stored_parts(
     }
 }
 
-/// What a download wrote.
-#[derive(Clone, Debug, Serialize)]
-pub struct Downloaded {
-    pub size: u64,
-    pub blake3: String,
-}
-
 /// A new file `.<name>.<random>.aruna-part` beside `dest`, removed on drop unless persisted.
 fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     let folder = match dest.parent() {
@@ -716,61 +771,6 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         .prefix(&prefix)
         .suffix(PARTIAL_SUFFIX)
         .tempfile_in(folder)
-}
-
-/// Downloads into a scratch file of its own, checks size and BLAKE3, then moves it to `dest`.
-pub async fn download(
-    client: &aws_sdk_s3::Client,
-    bucket: &str,
-    key: &str,
-    dest: &Path,
-    size: Option<u64>,
-    blake3: Option<&str>,
-) -> Result<Downloaded, CliError> {
-    if let Some(parent) = dest
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let answer = client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .send()
-        .await
-        .map_err(s3_error)?;
-    let scratch = scratch_file(dest)?;
-    let mut file = tokio::fs::File::from_std(scratch.as_file().try_clone()?);
-    let mut hasher = blake3::Hasher::new();
-    let mut body = answer.body;
-    let mut written = 0u64;
-    while let Some(chunk) = body
-        .try_next()
-        .await
-        .map_err(|error| CliError::S3(format!("download of {key} broke off: {error}")))?
-    {
-        hasher.update(&chunk);
-        file.write_all(&chunk).await?;
-        written += chunk.len() as u64;
-    }
-    file.flush().await?;
-    drop(file);
-    let actual = hasher.finalize().to_hex().to_string();
-    let wrong_size = size.is_some_and(|size| size != written);
-    let wrong_digest = blake3.is_some_and(|expected| !expected.eq_ignore_ascii_case(&actual));
-    if wrong_size || wrong_digest {
-        return Err(CliError::Checksum {
-            path: format!("{bucket}/{key}"),
-            expected: blake3.unwrap_or("(size only)").to_string(),
-            actual: format!("{actual} ({written} bytes)"),
-        });
-    }
-    scratch.persist(dest).map_err(|error| error.error)?;
-    Ok(Downloaded {
-        size: written,
-        blake3: actual,
-    })
 }
 
 #[cfg(test)]
