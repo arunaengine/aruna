@@ -192,56 +192,6 @@ pub enum Operation {
     Illegal,
 }
 
-#[cfg(test)]
-impl Operation {
-    /// The opcode its result carries; OP_ILLEGAL for an unknown number.
-    pub fn code(&self) -> NfsOp4 {
-        match self {
-            Self::Access(_) => NfsOp4::Access,
-            Self::Close(_) => NfsOp4::Close,
-            Self::Commit { .. } => NfsOp4::Commit,
-            Self::Create { .. } => NfsOp4::Create,
-            Self::Delegreturn => NfsOp4::Delegreturn,
-            Self::Getattr(_) => NfsOp4::Getattr,
-            Self::Getfh => NfsOp4::Getfh,
-            Self::Lock(_) => NfsOp4::Lock,
-            Self::Lockt { .. } => NfsOp4::Lockt,
-            Self::Locku { .. } => NfsOp4::Locku,
-            Self::Lookup(_) => NfsOp4::Lookup,
-            Self::Lookupp => NfsOp4::Lookupp,
-            Self::Nverify(_) => NfsOp4::Nverify,
-            Self::Open(_) => NfsOp4::Open,
-            Self::OpenDowngrade { .. } => NfsOp4::OpenDowngrade,
-            Self::Putfh(_) => NfsOp4::Putfh,
-            Self::Putrootfh => NfsOp4::Putrootfh,
-            Self::Read { .. } => NfsOp4::Read,
-            Self::Readdir(_) => NfsOp4::Readdir,
-            Self::Readlink => NfsOp4::Readlink,
-            Self::Remove(_) => NfsOp4::Remove,
-            Self::Rename { .. } => NfsOp4::Rename,
-            Self::Restorefh => NfsOp4::Restorefh,
-            Self::Savefh => NfsOp4::Savefh,
-            Self::Secinfo(_) => NfsOp4::Secinfo,
-            Self::Setattr { .. } => NfsOp4::Setattr,
-            Self::Verify(_) => NfsOp4::Verify,
-            Self::Write { .. } => NfsOp4::Write,
-            Self::BackchannelCtl => NfsOp4::BackchannelCtl,
-            Self::BindConnection { .. } => NfsOp4::BindConnection,
-            Self::ExchangeId(_) => NfsOp4::ExchangeId,
-            Self::CreateSession(_) => NfsOp4::CreateSession,
-            Self::DestroySession(_) => NfsOp4::DestroySession,
-            Self::FreeStateid(_) => NfsOp4::FreeStateid,
-            Self::SecinfoNoName(_) => NfsOp4::SecinfoNoName,
-            Self::Sequence(_) => NfsOp4::Sequence,
-            Self::TestStateid(_) => NfsOp4::TestStateid,
-            Self::DestroyClientid(_) => NfsOp4::DestroyClientid,
-            Self::ReclaimComplete(_) => NfsOp4::ReclaimComplete,
-            Self::Unsupported(code) => *code,
-            Self::Illegal => NfsOp4::Illegal,
-        }
-    }
-}
-
 /// Decodes the arguments of operation `code`. An unknown number is `Illegal`.
 pub fn decode(code: u32, reader: &mut XdrReader) -> Result<Operation, NfsStat4> {
     let Some(operation) = NfsOp4::from_code(code) else {
@@ -572,6 +522,56 @@ fn security_parameters(reader: &mut XdrReader) -> Result<(), NfsStat4> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl Operation {
+    /// The opcode its result carries; OP_ILLEGAL for an unknown number.
+    pub fn code(&self) -> NfsOp4 {
+        match self {
+            Self::Access(_) => NfsOp4::Access,
+            Self::Close(_) => NfsOp4::Close,
+            Self::Commit { .. } => NfsOp4::Commit,
+            Self::Create { .. } => NfsOp4::Create,
+            Self::Delegreturn => NfsOp4::Delegreturn,
+            Self::Getattr(_) => NfsOp4::Getattr,
+            Self::Getfh => NfsOp4::Getfh,
+            Self::Lock(_) => NfsOp4::Lock,
+            Self::Lockt { .. } => NfsOp4::Lockt,
+            Self::Locku { .. } => NfsOp4::Locku,
+            Self::Lookup(_) => NfsOp4::Lookup,
+            Self::Lookupp => NfsOp4::Lookupp,
+            Self::Nverify(_) => NfsOp4::Nverify,
+            Self::Open(_) => NfsOp4::Open,
+            Self::OpenDowngrade { .. } => NfsOp4::OpenDowngrade,
+            Self::Putfh(_) => NfsOp4::Putfh,
+            Self::Putrootfh => NfsOp4::Putrootfh,
+            Self::Read { .. } => NfsOp4::Read,
+            Self::Readdir(_) => NfsOp4::Readdir,
+            Self::Readlink => NfsOp4::Readlink,
+            Self::Remove(_) => NfsOp4::Remove,
+            Self::Rename { .. } => NfsOp4::Rename,
+            Self::Restorefh => NfsOp4::Restorefh,
+            Self::Savefh => NfsOp4::Savefh,
+            Self::Secinfo(_) => NfsOp4::Secinfo,
+            Self::Setattr { .. } => NfsOp4::Setattr,
+            Self::Verify(_) => NfsOp4::Verify,
+            Self::Write { .. } => NfsOp4::Write,
+            Self::BackchannelCtl => NfsOp4::BackchannelCtl,
+            Self::BindConnection { .. } => NfsOp4::BindConnection,
+            Self::ExchangeId(_) => NfsOp4::ExchangeId,
+            Self::CreateSession(_) => NfsOp4::CreateSession,
+            Self::DestroySession(_) => NfsOp4::DestroySession,
+            Self::FreeStateid(_) => NfsOp4::FreeStateid,
+            Self::SecinfoNoName(_) => NfsOp4::SecinfoNoName,
+            Self::Sequence(_) => NfsOp4::Sequence,
+            Self::TestStateid(_) => NfsOp4::TestStateid,
+            Self::DestroyClientid(_) => NfsOp4::DestroyClientid,
+            Self::ReclaimComplete(_) => NfsOp4::ReclaimComplete,
+            Self::Unsupported(code) => *code,
+            Self::Illegal => NfsOp4::Illegal,
+        }
+    }
 }
 
 #[cfg(test)]
