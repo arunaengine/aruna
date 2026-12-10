@@ -40,6 +40,9 @@ use std::sync::Arc;
 use tracing::info;
 use utoipa::ToSchema;
 
+/// Charges at most this often for one call; a conflict is usually another call of the same user.
+const CHARGE_ATTEMPTS: usize = 5;
+
 #[derive(Clone, Deserialize, Serialize, ToSchema)]
 pub struct SetCentralRequest {
     #[schema(example = "openai_compatible")]
@@ -85,149 +88,6 @@ pub struct CentralTestResponse {
     pub ok: bool,
     pub message: String,
     pub models: Vec<ProviderModel>,
-}
-
-async fn load_central(state: &ServerState, user_id: UserId) -> ServerResult<CentralRead> {
-    drive(GetCentralOperation::new(user_id), &state.get_ctx())
-        .await
-        .map_err(ServerError::from)
-}
-
-async fn require_admin(state: &ServerState, auth: AuthContext) -> ServerResult<AuthContext> {
-    if is_realm_admin(state, &auth).await? {
-        Ok(auth)
-    } else {
-        Err(ServerError::Forbidden)
-    }
-}
-
-fn central_view(
-    state: &ServerState,
-    central: &CentralAssistant,
-    usage: Option<AssistantUsage>,
-    admin: bool,
-    now: u64,
-) -> CentralResponse {
-    let summary = provider_summary(&central.provider);
-    let admin = admin.then(|| CentralAdminView {
-        base_url: central.provider.base_url.clone(),
-        holder_node: state.get_node_id().to_string(),
-        changed_by: central.provider.user_id.to_string(),
-        changed_at: unix_rfc3339(central.changed_at),
-        user_header: central.user_header.clone(),
-        session_header: central.session_header.clone(),
-    });
-    CentralResponse {
-        kind: summary.kind,
-        label: summary.label,
-        models: summary.models,
-        default_model: summary.default_model,
-        daily_limit: central.daily_limit,
-        used_today: AssistantUsage::used_on(usage, utc_day(now)),
-        resets_at: unix_rfc3339(now + secs_to_midnight(now)),
-        admin,
-    }
-}
-
-fn header_name(input: Option<String>, default: &str) -> ServerResult<String> {
-    let input = input.unwrap_or_else(|| default.to_string());
-    let name = HeaderName::try_from(input.as_str()).map_err(|_| {
-        ServerError::BadRequestReason("identity header name is invalid".to_string())
-    })?;
-    if forbidden_header(&name) {
-        return Err(ServerError::BadRequestReason(
-            "identity header names must not be authentication or hop-by-hop headers".to_string(),
-        ));
-    }
-    Ok(name.as_str().to_string())
-}
-
-/// Opens the stored key, or the key of the replaced setup when the request carries none.
-fn central_secret(
-    state: &ServerState,
-    api_key: Option<String>,
-    current: Option<&CentralAssistant>,
-) -> ServerResult<AssistantProviderSecret> {
-    if let Some(api_key) = api_key {
-        return Ok(AssistantProviderSecret {
-            api_key: Some(Secret::new(api_key)),
-            ..AssistantProviderSecret::empty()
-        });
-    }
-    match current {
-        Some(current) => current
-            .provider
-            .open_secret(state.credential_encryption_key())
-            .map_err(|_| {
-                ServerError::InternalError("provider secret unavailable".to_string().into())
-            }),
-        None => Ok(AssistantProviderSecret::empty()),
-    }
-}
-
-fn build_central(
-    state: &ServerState,
-    auth: &AuthContext,
-    request: SetCentralRequest,
-    current: Option<&CentralAssistant>,
-) -> ServerResult<CentralAssistant> {
-    let kind = parse_provider_kind(&request.kind)?;
-    if kind == AssistantProviderKind::Chatgpt {
-        return Err(ServerError::BadRequestReason(
-            "a ChatGPT login cannot be the central assistant".to_string(),
-        ));
-    }
-    let models = model_ids(request.models);
-    if let Some(default) = &request.default_model
-        && !models.contains(default)
-    {
-        return Err(ServerError::BadRequestReason(
-            "default_model must be one of the allowed models".to_string(),
-        ));
-    }
-    let now = unix_timestamp_secs();
-    let mut provider = AssistantProvider {
-        provider_id: CENTRAL_PROVIDER_ID.to_string(),
-        user_id: auth.user_id,
-        kind,
-        label: request.label,
-        base_url: provider_base_url(state, kind, request.base_url)?,
-        headers: EncryptedS3Secret::empty(),
-        secret: EncryptedS3Secret::empty(),
-        models,
-        default_model: request.default_model,
-        created_at: now,
-        status: AssistantProviderStatus::Ready,
-        token_obtained_at: None,
-        login_expires_at: None,
-        login_interval_seconds: None,
-    };
-    let secret = central_secret(state, request.api_key, current)?;
-    let key = state.credential_encryption_key();
-    provider
-        .encrypt_secret(key, &secret, rand::random::<[u8; 24]>())
-        .and_then(|_| {
-            provider.encrypt_headers(
-                key,
-                &AssistantHeaders(Default::default()),
-                rand::random::<[u8; 24]>(),
-            )
-        })
-        .map_err(|_| ServerError::InternalError("provider encryption failed".to_string().into()))?;
-    Ok(CentralAssistant {
-        provider,
-        daily_limit: request.daily_limit,
-        user_header: header_name(request.user_header, USER_HEADER)?,
-        session_header: header_name(request.session_header, SESSION_HEADER)?,
-        changed_at: now,
-    })
-}
-
-fn base_host(central: &CentralAssistant) -> String {
-    url::Url::parse(&central.provider.base_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_default()
 }
 
 #[utoipa::path(
@@ -468,6 +328,219 @@ pub(super) async fn central_models(
     Ok(provider_summary(&central.provider).models)
 }
 
+/// Forwards one central call: allow-list, quota charge, then the pseudonymous identity headers.
+pub(super) async fn central_proxy(
+    state: &ServerState,
+    auth: &AuthContext,
+    path: &str,
+    request: Request,
+) -> ServerResult<Response> {
+    let (central, _) = load_central(state, auth.user_id).await?;
+    let central = central.ok_or(ServerError::NotFound)?;
+    let method = request.method().clone();
+    if !allowed_path(central.provider.kind, &method, path) {
+        return Err(ServerError::NotFound);
+    }
+    let pseudonym = state
+        .credential_encryption_key()
+        .user_pseudonym(&auth.user_id);
+    let inbound = request.headers().clone();
+    let mut headers = HeaderMap::new();
+    for name in [header::CONTENT_TYPE, header::ACCEPT] {
+        if let Some(value) = inbound.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    let (name, value) = identity_header(&central.user_header, &pseudonym)?;
+    headers.insert(name, value);
+    let mut body = Vec::new();
+    if method == Method::POST {
+        let session = session_id(&inbound)?;
+        let raw = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
+            .await
+            .map_err(|_| ServerError::PayloadTooLarge("proxy body exceeds 4 MiB".to_string()))?;
+        body = central_body(&central, &raw, &pseudonym, &session)?;
+        let (name, value) = identity_header(&central.session_header, &session)?;
+        headers.insert(name, value);
+        charge_call(
+            state,
+            auth.user_id,
+            central.daily_limit,
+            unix_timestamp_secs(),
+        )
+        .await?;
+    }
+    let response = send_upstream(state, &central.provider, method, path, &headers, body).await?;
+    stream_response(response)
+}
+
+async fn load_central(state: &ServerState, user_id: UserId) -> ServerResult<CentralRead> {
+    drive(GetCentralOperation::new(user_id), &state.get_ctx())
+        .await
+        .map_err(ServerError::from)
+}
+
+fn central_view(
+    state: &ServerState,
+    central: &CentralAssistant,
+    usage: Option<AssistantUsage>,
+    admin: bool,
+    now: u64,
+) -> CentralResponse {
+    let summary = provider_summary(&central.provider);
+    let admin = admin.then(|| CentralAdminView {
+        base_url: central.provider.base_url.clone(),
+        holder_node: state.get_node_id().to_string(),
+        changed_by: central.provider.user_id.to_string(),
+        changed_at: unix_rfc3339(central.changed_at),
+        user_header: central.user_header.clone(),
+        session_header: central.session_header.clone(),
+    });
+    CentralResponse {
+        kind: summary.kind,
+        label: summary.label,
+        models: summary.models,
+        default_model: summary.default_model,
+        daily_limit: central.daily_limit,
+        used_today: AssistantUsage::used_on(usage, utc_day(now)),
+        resets_at: unix_rfc3339(now + secs_to_midnight(now)),
+        admin,
+    }
+}
+
+async fn require_admin(state: &ServerState, auth: AuthContext) -> ServerResult<AuthContext> {
+    if is_realm_admin(state, &auth).await? {
+        Ok(auth)
+    } else {
+        Err(ServerError::Forbidden)
+    }
+}
+
+fn build_central(
+    state: &ServerState,
+    auth: &AuthContext,
+    request: SetCentralRequest,
+    current: Option<&CentralAssistant>,
+) -> ServerResult<CentralAssistant> {
+    let kind = parse_provider_kind(&request.kind)?;
+    if kind == AssistantProviderKind::Chatgpt {
+        return Err(ServerError::BadRequestReason(
+            "a ChatGPT login cannot be the central assistant".to_string(),
+        ));
+    }
+    let models = model_ids(request.models);
+    if let Some(default) = &request.default_model
+        && !models.contains(default)
+    {
+        return Err(ServerError::BadRequestReason(
+            "default_model must be one of the allowed models".to_string(),
+        ));
+    }
+    let now = unix_timestamp_secs();
+    let mut provider = AssistantProvider {
+        provider_id: CENTRAL_PROVIDER_ID.to_string(),
+        user_id: auth.user_id,
+        kind,
+        label: request.label,
+        base_url: provider_base_url(state, kind, request.base_url)?,
+        headers: EncryptedS3Secret::empty(),
+        secret: EncryptedS3Secret::empty(),
+        models,
+        default_model: request.default_model,
+        created_at: now,
+        status: AssistantProviderStatus::Ready,
+        token_obtained_at: None,
+        login_expires_at: None,
+        login_interval_seconds: None,
+    };
+    let secret = central_secret(state, request.api_key, current)?;
+    let key = state.credential_encryption_key();
+    provider
+        .encrypt_secret(key, &secret, rand::random::<[u8; 24]>())
+        .and_then(|_| {
+            provider.encrypt_headers(
+                key,
+                &AssistantHeaders(Default::default()),
+                rand::random::<[u8; 24]>(),
+            )
+        })
+        .map_err(|_| ServerError::InternalError("provider encryption failed".to_string().into()))?;
+    Ok(CentralAssistant {
+        provider,
+        daily_limit: request.daily_limit,
+        user_header: header_name(request.user_header, USER_HEADER)?,
+        session_header: header_name(request.session_header, SESSION_HEADER)?,
+        changed_at: now,
+    })
+}
+
+/// Opens the stored key, or the key of the replaced setup when the request carries none.
+fn central_secret(
+    state: &ServerState,
+    api_key: Option<String>,
+    current: Option<&CentralAssistant>,
+) -> ServerResult<AssistantProviderSecret> {
+    if let Some(api_key) = api_key {
+        return Ok(AssistantProviderSecret {
+            api_key: Some(Secret::new(api_key)),
+            ..AssistantProviderSecret::empty()
+        });
+    }
+    match current {
+        Some(current) => current
+            .provider
+            .open_secret(state.credential_encryption_key())
+            .map_err(|_| {
+                ServerError::InternalError("provider secret unavailable".to_string().into())
+            }),
+        None => Ok(AssistantProviderSecret::empty()),
+    }
+}
+
+fn header_name(input: Option<String>, default: &str) -> ServerResult<String> {
+    let input = input.unwrap_or_else(|| default.to_string());
+    let name = HeaderName::try_from(input.as_str()).map_err(|_| {
+        ServerError::BadRequestReason("identity header name is invalid".to_string())
+    })?;
+    if forbidden_header(&name) {
+        return Err(ServerError::BadRequestReason(
+            "identity header names must not be authentication or hop-by-hop headers".to_string(),
+        ));
+    }
+    Ok(name.as_str().to_string())
+}
+
+fn base_host(central: &CentralAssistant) -> String {
+    url::Url::parse(&central.provider.base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn identity_header(name: &str, value: &str) -> ServerResult<(HeaderName, HeaderValue)> {
+    let name = HeaderName::try_from(name).map_err(|_| {
+        ServerError::InternalError("stored header name is invalid".to_string().into())
+    })?;
+    let value = HeaderValue::try_from(value).map_err(|_| {
+        ServerError::InternalError("identity header value is invalid".to_string().into())
+    })?;
+    Ok((name, value))
+}
+
+fn session_id(headers: &HeaderMap) -> ServerResult<String> {
+    let value = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            ServerError::BadRequestReason(format!("the {SESSION_HEADER} header is required"))
+        })?;
+    super::chats::check_chat_id(value.to_string()).map_err(|_| {
+        ServerError::BadRequestReason(format!(
+            "{SESSION_HEADER} must be 1 to 64 characters from A-Z, a-z, 0-9, _ and -"
+        ))
+    })
+}
+
 /// Standard chat request fields a central call may carry. Anything else, such as Open WebUI
 /// fields that reach chats, folders, files, skills or terminals of the key owner, is dropped.
 const CHAT_FIELDS: &[&str] = &[
@@ -548,76 +621,6 @@ fn central_body(
         .map_err(|_| ServerError::InternalError("proxy JSON encoding failed".to_string().into()))
 }
 
-fn session_id(headers: &HeaderMap) -> ServerResult<String> {
-    let value = headers
-        .get(SESSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| {
-            ServerError::BadRequestReason(format!("the {SESSION_HEADER} header is required"))
-        })?;
-    super::chats::check_chat_id(value.to_string()).map_err(|_| {
-        ServerError::BadRequestReason(format!(
-            "{SESSION_HEADER} must be 1 to 64 characters from A-Z, a-z, 0-9, _ and -"
-        ))
-    })
-}
-
-fn identity_header(name: &str, value: &str) -> ServerResult<(HeaderName, HeaderValue)> {
-    let name = HeaderName::try_from(name).map_err(|_| {
-        ServerError::InternalError("stored header name is invalid".to_string().into())
-    })?;
-    let value = HeaderValue::try_from(value).map_err(|_| {
-        ServerError::InternalError("identity header value is invalid".to_string().into())
-    })?;
-    Ok((name, value))
-}
-
-/// Forwards one central call: allow-list, quota charge, then the pseudonymous identity headers.
-pub(super) async fn central_proxy(
-    state: &ServerState,
-    auth: &AuthContext,
-    path: &str,
-    request: Request,
-) -> ServerResult<Response> {
-    let (central, _) = load_central(state, auth.user_id).await?;
-    let central = central.ok_or(ServerError::NotFound)?;
-    let method = request.method().clone();
-    if !allowed_path(central.provider.kind, &method, path) {
-        return Err(ServerError::NotFound);
-    }
-    let pseudonym = state
-        .credential_encryption_key()
-        .user_pseudonym(&auth.user_id);
-    let inbound = request.headers().clone();
-    let mut headers = HeaderMap::new();
-    for name in [header::CONTENT_TYPE, header::ACCEPT] {
-        if let Some(value) = inbound.get(&name) {
-            headers.insert(name, value.clone());
-        }
-    }
-    let (name, value) = identity_header(&central.user_header, &pseudonym)?;
-    headers.insert(name, value);
-    let mut body = Vec::new();
-    if method == Method::POST {
-        let session = session_id(&inbound)?;
-        let raw = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
-            .await
-            .map_err(|_| ServerError::PayloadTooLarge("proxy body exceeds 4 MiB".to_string()))?;
-        body = central_body(&central, &raw, &pseudonym, &session)?;
-        let (name, value) = identity_header(&central.session_header, &session)?;
-        headers.insert(name, value);
-        charge_call(
-            state,
-            auth.user_id,
-            central.daily_limit,
-            unix_timestamp_secs(),
-        )
-        .await?;
-    }
-    let response = send_upstream(state, &central.provider, method, path, &headers, body).await?;
-    stream_response(response)
-}
-
 async fn charge_call(
     state: &ServerState,
     user_id: UserId,
@@ -631,9 +634,6 @@ async fn charge_call(
     })
     .await
 }
-
-/// Charges at most this often for one call; a conflict is usually another call of the same user.
-const CHARGE_ATTEMPTS: usize = 5;
 
 /// Runs a charge again after a conflict and refuses with a retryable 503 once the attempts end.
 async fn retry_conflicts<F, C>(now: u64, mut charge: F) -> ServerResult<()>
