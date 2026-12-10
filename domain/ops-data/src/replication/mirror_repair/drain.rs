@@ -20,104 +20,6 @@ use super::settle::{RollbackClaim, SettleReconcileOperation};
 use super::{SyncMirrorError, SyncMirrorResult};
 use aruna_core::structs::storage::mirror_repair::{SyncMirrorIntent, SyncMirrorRecord};
 
-#[derive(Debug, PartialEq)]
-enum RepairPhase {
-    Settling,
-    RemovingLocal,
-    Finishing,
-}
-
-/// Carries out one due record; the output tells whether it claimed a rollback that is due now.
-#[derive(Debug, PartialEq)]
-struct RepairRecordOperation {
-    local_node: NodeId,
-    record: SyncMirrorRecord,
-    phase: RepairPhase,
-}
-
-impl RepairRecordOperation {
-    fn new(local_node: NodeId, record: SyncMirrorRecord) -> Self {
-        Self {
-            local_node,
-            record,
-            phase: RepairPhase::Finishing,
-        }
-    }
-
-    fn remove_mirror(&mut self) -> Next<bool> {
-        self.phase = RepairPhase::Finishing;
-        let relationship = self.record.relationship.clone();
-        let remove = RemoveMirrorOperation::new(self.local_node, relationship);
-        Next::Call(IoCall::child(remove))
-    }
-
-    fn settled(&mut self, claim: RollbackClaim) -> Next<bool> {
-        match claim {
-            RollbackClaim::Stale => Next::Done(false),
-            RollbackClaim::Claimed => Next::Done(true),
-            // Detached stubs only serve retained reference reads; never resurrect the target
-            // mirror for them.
-            RollbackClaim::Active(relationship) if relationship.state == SyncState::Detached => {
-                self.remove_mirror()
-            }
-            RollbackClaim::Active(relationship) => {
-                self.phase = RepairPhase::Finishing;
-                let ensure = EnsureMirrorOperation::new(self.local_node, relationship);
-                Next::Call(IoCall::child(ensure))
-            }
-        }
-    }
-}
-
-impl Operation for RepairRecordOperation {
-    type Output = bool;
-    type Error = SyncMirrorError;
-
-    fn first(&mut self) -> Result<Next<bool>, SyncMirrorError> {
-        let relationship = self.record.relationship.clone();
-        let call = match self.record.intent {
-            SyncMirrorIntent::Reconcile => {
-                self.phase = RepairPhase::Settling;
-                IoCall::child(SettleReconcileOperation::new(self.record.clone()))
-            }
-            // The claim found no outgoing record, so no local cleanup may leave a stub.
-            SyncMirrorIntent::Delete if self.record.rollback => IoCall::child(
-                RemoveMirrorOperation::rollback(self.local_node, relationship),
-            ),
-            SyncMirrorIntent::Delete => {
-                self.phase = RepairPhase::RemovingLocal;
-                IoCall::child(RemoveLocalOperation::new(self.local_node, relationship))
-            }
-        };
-        Ok(Next::Call(call))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, SyncMirrorError> {
-        match self.phase {
-            RepairPhase::Settling => {
-                let claim = result.child::<RollbackClaim, SyncMirrorError>()??;
-                Ok(self.settled(claim))
-            }
-            RepairPhase::RemovingLocal => {
-                result.child::<(), SyncMirrorError>()??;
-                Ok(self.remove_mirror())
-            }
-            RepairPhase::Finishing => {
-                result.child::<(), SyncMirrorError>()??;
-                Ok(Next::Done(false))
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum DrainPhase {
-    Scanning,
-    Repairing,
-    Clearing,
-    Rescheduling,
-}
-
 /// One pass over the due repair records. A failed record moves behind its retry delay and keeps
 /// the error; only a failure to change the record itself ends the pass.
 #[derive(Clone, Debug, PartialEq)]
@@ -131,6 +33,63 @@ pub struct DrainRepairsOperation {
     failed: usize,
     claimed: bool,
     phase: DrainPhase,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DrainPhase {
+    Scanning,
+    Repairing,
+    Clearing,
+    Rescheduling,
+}
+
+impl Operation for DrainRepairsOperation {
+    type Output = SyncMirrorResult;
+    type Error = SyncMirrorError;
+
+    fn first(&mut self) -> Result<Next<SyncMirrorResult>, SyncMirrorError> {
+        Ok(Next::Call(IoCall::child(ScanRepairsOperation::new())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<SyncMirrorResult>, SyncMirrorError> {
+        match self.phase {
+            DrainPhase::Scanning => {
+                self.scan = result.child::<RepairScan, SyncMirrorError>()??;
+                Ok(self.advance())
+            }
+            DrainPhase::Repairing => {
+                let record = self.current()?;
+                let change = match result.child::<bool, SyncMirrorError>()? {
+                    Ok(rollback) => {
+                        self.claimed |= rollback;
+                        self.phase = DrainPhase::Clearing;
+                        MirrorRecordOperation::clear_scanned(record)
+                    }
+                    Err(error) => {
+                        self.phase = DrainPhase::Rescheduling;
+                        MirrorRecordOperation::reschedule(record, error.to_string())
+                    }
+                };
+                Ok(Next::Call(IoCall::child(change)))
+            }
+            DrainPhase::Clearing => {
+                result.child::<(), SyncMirrorError>()??;
+                self.succeeded = self.succeeded.saturating_add(1);
+                self.position += 1;
+                Ok(self.advance())
+            }
+            DrainPhase::Rescheduling => {
+                result.child::<(), SyncMirrorError>()??;
+                self.failed = self.failed.saturating_add(1);
+                self.position += 1;
+                Ok(self.advance())
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms.get_or_insert(now_ms);
+    }
 }
 
 impl DrainRepairsOperation {
@@ -183,75 +142,12 @@ impl DrainRepairsOperation {
     }
 }
 
-impl Operation for DrainRepairsOperation {
-    type Output = SyncMirrorResult;
-    type Error = SyncMirrorError;
-
-    fn first(&mut self) -> Result<Next<SyncMirrorResult>, SyncMirrorError> {
-        Ok(Next::Call(IoCall::child(ScanRepairsOperation::new())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<SyncMirrorResult>, SyncMirrorError> {
-        match self.phase {
-            DrainPhase::Scanning => {
-                self.scan = result.child::<RepairScan, SyncMirrorError>()??;
-                Ok(self.advance())
-            }
-            DrainPhase::Repairing => {
-                let record = self.current()?;
-                let change = match result.child::<bool, SyncMirrorError>()? {
-                    Ok(rollback) => {
-                        self.claimed |= rollback;
-                        self.phase = DrainPhase::Clearing;
-                        MirrorRecordOperation::clear_scanned(record)
-                    }
-                    Err(error) => {
-                        self.phase = DrainPhase::Rescheduling;
-                        MirrorRecordOperation::reschedule(record, error.to_string())
-                    }
-                };
-                Ok(Next::Call(IoCall::child(change)))
-            }
-            DrainPhase::Clearing => {
-                result.child::<(), SyncMirrorError>()??;
-                self.succeeded = self.succeeded.saturating_add(1);
-                self.position += 1;
-                Ok(self.advance())
-            }
-            DrainPhase::Rescheduling => {
-                result.child::<(), SyncMirrorError>()??;
-                self.failed = self.failed.saturating_add(1);
-                self.position += 1;
-                Ok(self.advance())
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms.get_or_insert(now_ms);
-    }
-}
-
 /// Re-arms the repair timer from the stored records: at once for due work, otherwise at the
 /// earliest due time. No record leaves the timer alone.
 #[derive(Debug, Default, PartialEq)]
 pub struct RestoreTimerOperation {
     now_ms: Option<u64>,
     arming: bool,
-}
-
-impl RestoreTimerOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn after(&self, scan: &RepairScan) -> Option<Duration> {
-        if !scan.records.is_empty() || scan.has_more_due {
-            return Some(Duration::ZERO);
-        }
-        let now_ms = self.now_ms.unwrap_or_default();
-        scan.next_due_ms.map(|due_at| due_after(due_at, now_ms))
-    }
 }
 
 impl Operation for RestoreTimerOperation {
@@ -285,6 +181,110 @@ impl Operation for RestoreTimerOperation {
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms.get_or_insert(now_ms);
+    }
+}
+
+impl RestoreTimerOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn after(&self, scan: &RepairScan) -> Option<Duration> {
+        if !scan.records.is_empty() || scan.has_more_due {
+            return Some(Duration::ZERO);
+        }
+        let now_ms = self.now_ms.unwrap_or_default();
+        scan.next_due_ms.map(|due_at| due_after(due_at, now_ms))
+    }
+}
+
+/// Carries out one due record; the output tells whether it claimed a rollback that is due now.
+#[derive(Debug, PartialEq)]
+struct RepairRecordOperation {
+    local_node: NodeId,
+    record: SyncMirrorRecord,
+    phase: RepairPhase,
+}
+
+#[derive(Debug, PartialEq)]
+enum RepairPhase {
+    Settling,
+    RemovingLocal,
+    Finishing,
+}
+
+impl Operation for RepairRecordOperation {
+    type Output = bool;
+    type Error = SyncMirrorError;
+
+    fn first(&mut self) -> Result<Next<bool>, SyncMirrorError> {
+        let relationship = self.record.relationship.clone();
+        let call = match self.record.intent {
+            SyncMirrorIntent::Reconcile => {
+                self.phase = RepairPhase::Settling;
+                IoCall::child(SettleReconcileOperation::new(self.record.clone()))
+            }
+            // The claim found no outgoing record, so no local cleanup may leave a stub.
+            SyncMirrorIntent::Delete if self.record.rollback => IoCall::child(
+                RemoveMirrorOperation::rollback(self.local_node, relationship),
+            ),
+            SyncMirrorIntent::Delete => {
+                self.phase = RepairPhase::RemovingLocal;
+                IoCall::child(RemoveLocalOperation::new(self.local_node, relationship))
+            }
+        };
+        Ok(Next::Call(call))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, SyncMirrorError> {
+        match self.phase {
+            RepairPhase::Settling => {
+                let claim = result.child::<RollbackClaim, SyncMirrorError>()??;
+                Ok(self.settled(claim))
+            }
+            RepairPhase::RemovingLocal => {
+                result.child::<(), SyncMirrorError>()??;
+                Ok(self.remove_mirror())
+            }
+            RepairPhase::Finishing => {
+                result.child::<(), SyncMirrorError>()??;
+                Ok(Next::Done(false))
+            }
+        }
+    }
+}
+
+impl RepairRecordOperation {
+    fn new(local_node: NodeId, record: SyncMirrorRecord) -> Self {
+        Self {
+            local_node,
+            record,
+            phase: RepairPhase::Finishing,
+        }
+    }
+
+    fn remove_mirror(&mut self) -> Next<bool> {
+        self.phase = RepairPhase::Finishing;
+        let relationship = self.record.relationship.clone();
+        let remove = RemoveMirrorOperation::new(self.local_node, relationship);
+        Next::Call(IoCall::child(remove))
+    }
+
+    fn settled(&mut self, claim: RollbackClaim) -> Next<bool> {
+        match claim {
+            RollbackClaim::Stale => Next::Done(false),
+            RollbackClaim::Claimed => Next::Done(true),
+            // Detached stubs only serve retained reference reads; never resurrect the target
+            // mirror for them.
+            RollbackClaim::Active(relationship) if relationship.state == SyncState::Detached => {
+                self.remove_mirror()
+            }
+            RollbackClaim::Active(relationship) => {
+                self.phase = RepairPhase::Finishing;
+                let ensure = EnsureMirrorOperation::new(self.local_node, relationship);
+                Next::Call(IoCall::child(ensure))
+            }
+        }
     }
 }
 
