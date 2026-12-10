@@ -53,33 +53,6 @@ pub struct ResolveOidcInput {
 /// Users read per page while looking for an account a new identity may belong to.
 const MATCH_PAGE: usize = 256;
 
-/// Resolves the login in one write transaction: a known subject returns its user, a new one
-/// creates the user with its subject index and outbox rows.
-#[derive(Debug, PartialEq)]
-pub struct ResolveOidcOperation {
-    input: ResolveOidcInput,
-    realm_config: Option<RealmConfigDocument>,
-    /// Bucket the user's rows publish onto, read inside the write transaction.
-    fence: aruna_core::placement::fence::WriteFence,
-    users: PrefixPages,
-    stage: Stage,
-    user: Option<User>,
-    announce: bool,
-    now_ms: u64,
-    ids: IdMint,
-}
-
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Subject,
-    Existing,
-    Scan,
-    Write,
-    Fence,
-}
-
-type ResolveTurn = Result<Next<User>, ResolveOidcError>;
-
 #[derive(Debug, Error, PartialEq)]
 pub enum ResolveOidcError {
     #[error(transparent)]
@@ -113,6 +86,89 @@ impl From<IoError> for ResolveOidcError {
                 got,
             },
             _ => Self::NotFinished,
+        }
+    }
+}
+
+type ResolveTurn = Result<Next<User>, ResolveOidcError>;
+
+/// Resolves the login in one write transaction: a known subject returns its user, a new one
+/// creates the user with its subject index and outbox rows.
+#[derive(Debug, PartialEq)]
+pub struct ResolveOidcOperation {
+    input: ResolveOidcInput,
+    realm_config: Option<RealmConfigDocument>,
+    /// Bucket the user's rows publish onto, read inside the write transaction.
+    fence: aruna_core::placement::fence::WriteFence,
+    users: PrefixPages,
+    stage: Stage,
+    user: Option<User>,
+    announce: bool,
+    now_ms: u64,
+    ids: IdMint,
+}
+
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Subject,
+    Existing,
+    Scan,
+    Write,
+    Fence,
+}
+
+impl Operation for ResolveOidcOperation {
+    type Output = User;
+    type Error = ResolveOidcError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> ResolveTurn {
+        let subject_key = ByteView::from(self.subject_key()?.into_bytes());
+        Ok(Next::Call(IoCall::Read(vec![
+            (SUBJECT_INDEX_KEYSPACE, subject_key),
+            (
+                REALM_CONFIG_KEYSPACE,
+                ByteView::from(*self.input.actor.realm_id.as_bytes()),
+            ),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ResolveTurn {
+        match self.stage {
+            Stage::Subject => self.accept_subject(result),
+            Stage::Scan => self.accept_users(result),
+            Stage::Existing => {
+                let [value] = values::<1>(result)?;
+                let value = value.ok_or_else(|| {
+                    ConversionError::FromStrError("missing user value".to_string())
+                })?;
+                self.user = Some(User::from_bytes(&value)?);
+                self.fence_or_finish()
+            }
+            Stage::Write => {
+                result.done()?;
+                self.fence_or_finish()
+            }
+            Stage::Fence => {
+                let values = result.values()?;
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(ResolveOidcError::PlacementFenced);
+                }
+                self.finish()
+            }
         }
     }
 }
@@ -273,62 +329,6 @@ impl ResolveOidcOperation {
             output: user,
             calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
         })
-    }
-}
-
-impl Operation for ResolveOidcOperation {
-    type Output = User;
-    type Error = ResolveOidcError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> ResolveTurn {
-        let subject_key = ByteView::from(self.subject_key()?.into_bytes());
-        Ok(Next::Call(IoCall::Read(vec![
-            (SUBJECT_INDEX_KEYSPACE, subject_key),
-            (
-                REALM_CONFIG_KEYSPACE,
-                ByteView::from(*self.input.actor.realm_id.as_bytes()),
-            ),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ResolveTurn {
-        match self.stage {
-            Stage::Subject => self.accept_subject(result),
-            Stage::Scan => self.accept_users(result),
-            Stage::Existing => {
-                let [value] = values::<1>(result)?;
-                let value = value.ok_or_else(|| {
-                    ConversionError::FromStrError("missing user value".to_string())
-                })?;
-                self.user = Some(User::from_bytes(&value)?);
-                self.fence_or_finish()
-            }
-            Stage::Write => {
-                result.done()?;
-                self.fence_or_finish()
-            }
-            Stage::Fence => {
-                let values = result.values()?;
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(ResolveOidcError::PlacementFenced);
-                }
-                self.finish()
-            }
-        }
     }
 }
 
