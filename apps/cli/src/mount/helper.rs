@@ -101,35 +101,6 @@ pub fn default_folder(bucket: &str) -> PathBuf {
         .join(safe)
 }
 
-fn sanitize_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
-            other => other,
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "bucket".to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn encode_component(raw: &str) -> String {
-    utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string()
-}
-
-fn share_subpath(prefix: &str) -> String {
-    prefix
-        .trim_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(encode_component)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// Public display URL without secrets, safe to print in logs and instructions.
 pub fn display_url(port: u16, bucket: &str, prefix: &str) -> String {
     let bucket = encode_component(bucket);
@@ -223,30 +194,6 @@ pub fn write_credentials_file(
     )?;
     file.flush()?;
     Ok(CredentialsFile { file })
-}
-
-fn credentials_dir() -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let candidate = PathBuf::from(runtime);
-        let text = candidate.to_string_lossy();
-        if candidate.is_dir() && !text.contains([',', '\n', '\r', '\0']) {
-            return candidate;
-        }
-    }
-    std::env::temp_dir()
-}
-
-fn shell_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', "'\\''"))
-}
-
-fn cifs_share(bucket: &str, prefix: &str) -> String {
-    let clean = prefix.trim_matches('/');
-    if clean.is_empty() {
-        format!("//127.0.0.1/{bucket}")
-    } else {
-        format!("//127.0.0.1/{bucket}/{clean}")
-    }
 }
 
 /// Redacted manual mount instructions shown for `--no-mount` or when auto-mount is unavailable.
@@ -393,6 +340,122 @@ pub async fn unmount_share(active: &ActiveMount) -> Result<(), CliError> {
             }
             unmount_windows(target).await
         }
+    }
+}
+
+/// Returns active Linux kernel CIFS mountpoints attached to this loopback SMB tunnel `spec`.
+pub fn manual_cifs_mounts(spec: &MountSpec) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut resolved = spec.clone();
+        if let Some(ref mountpoint) = spec.mountpoint
+            && let Ok(canonical) = std::fs::canonicalize(mountpoint)
+        {
+            resolved.mountpoint = Some(canonical);
+        }
+        std::fs::read_to_string("/proc/mounts")
+            .map(|table| parse_cifs_mounts(&table, &resolved))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = spec;
+        Vec::new()
+    }
+}
+
+/// Parses `/proc/mounts` lines for active loopback CIFS mounts matching `spec` (falling back to
+/// share and optional mountpoint when Linux omits `port=`).
+pub fn parse_cifs_mounts(table: &str, spec: &MountSpec) -> Vec<String> {
+    let mut mounts = Vec::new();
+    for line in table.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(target), Some(fstype), Some(opts)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if fstype != "cifs" {
+            continue;
+        }
+        let loopback = source.starts_with("//127.0.0.1/")
+            || source.starts_with(r"\\127.0.0.1\")
+            || opts.split(',').any(|opt| opt == "addr=127.0.0.1");
+        if !loopback {
+            continue;
+        }
+        let decoded_target = unescape_proc(target);
+        let explicit_port = opts.split(',').find_map(|opt| {
+            opt.strip_prefix("port=")
+                .and_then(|v| v.parse::<u16>().ok())
+        });
+        let matched = match explicit_port {
+            Some(port) => port == spec.port,
+            None => {
+                matches_share(source, &spec.bucket, &spec.prefix)
+                    && spec
+                        .mountpoint
+                        .as_deref()
+                        .is_none_or(|expected| Path::new(&decoded_target) == expected)
+            }
+        };
+        if matched {
+            mounts.push(decoded_target);
+        }
+    }
+    mounts
+}
+
+fn sanitize_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            other => other,
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "bucket".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn encode_component(raw: &str) -> String {
+    utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string()
+}
+
+fn share_subpath(prefix: &str) -> String {
+    prefix
+        .trim_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(encode_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn credentials_dir() -> PathBuf {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let candidate = PathBuf::from(runtime);
+        let text = candidate.to_string_lossy();
+        if candidate.is_dir() && !text.contains([',', '\n', '\r', '\0']) {
+            return candidate;
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn cifs_share(bucket: &str, prefix: &str) -> String {
+    let clean = prefix.trim_matches('/');
+    if clean.is_empty() {
+        format!("//127.0.0.1/{bucket}")
+    } else {
+        format!("//127.0.0.1/{bucket}/{clean}")
     }
 }
 
@@ -543,6 +606,32 @@ async fn unmount_windows(target: &str) -> Result<(), CliError> {
         output.status,
         detail.trim()
     ))))
+}
+
+/// Decodes the octal escapes Linux uses in `/proc/mounts` fields.
+fn unescape_proc(raw: &str) -> String {
+    raw.replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", r"\")
+}
+
+/// Checks whether a `/proc/mounts` CIFS source matches the requested loopback share.
+fn matches_share(source: &str, bucket: &str, prefix: &str) -> bool {
+    let normalized = unescape_proc(source).replace('\\', "/");
+    let Some((_, rest)) = normalized
+        .strip_prefix("//")
+        .and_then(|after| after.split_once('/'))
+    else {
+        return false;
+    };
+    let clean_rest = rest.trim_end_matches('/');
+    let clean_prefix = prefix.trim_matches('/');
+    if clean_prefix.is_empty() {
+        clean_rest == bucket
+    } else {
+        clean_rest == format!("{bucket}/{clean_prefix}")
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -821,95 +910,6 @@ mod windows_net {
             code.0
         ))))
     }
-}
-
-/// Returns active Linux kernel CIFS mountpoints attached to this loopback SMB tunnel `spec`.
-pub fn manual_cifs_mounts(spec: &MountSpec) -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut resolved = spec.clone();
-        if let Some(ref mountpoint) = spec.mountpoint
-            && let Ok(canonical) = std::fs::canonicalize(mountpoint)
-        {
-            resolved.mountpoint = Some(canonical);
-        }
-        std::fs::read_to_string("/proc/mounts")
-            .map(|table| parse_cifs_mounts(&table, &resolved))
-            .unwrap_or_default()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = spec;
-        Vec::new()
-    }
-}
-
-/// Decodes the octal escapes Linux uses in `/proc/mounts` fields.
-fn unescape_proc(raw: &str) -> String {
-    raw.replace(r"\040", " ")
-        .replace(r"\011", "\t")
-        .replace(r"\012", "\n")
-        .replace(r"\134", r"\")
-}
-
-/// Checks whether a `/proc/mounts` CIFS source matches the requested loopback share.
-fn matches_share(source: &str, bucket: &str, prefix: &str) -> bool {
-    let normalized = unescape_proc(source).replace('\\', "/");
-    let Some((_, rest)) = normalized
-        .strip_prefix("//")
-        .and_then(|after| after.split_once('/'))
-    else {
-        return false;
-    };
-    let clean_rest = rest.trim_end_matches('/');
-    let clean_prefix = prefix.trim_matches('/');
-    if clean_prefix.is_empty() {
-        clean_rest == bucket
-    } else {
-        clean_rest == format!("{bucket}/{clean_prefix}")
-    }
-}
-
-/// Parses `/proc/mounts` lines for active loopback CIFS mounts matching `spec` (falling back to
-/// share and optional mountpoint when Linux omits `port=`).
-pub fn parse_cifs_mounts(table: &str, spec: &MountSpec) -> Vec<String> {
-    let mut mounts = Vec::new();
-    for line in table.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(source), Some(target), Some(fstype), Some(opts)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if fstype != "cifs" {
-            continue;
-        }
-        let loopback = source.starts_with("//127.0.0.1/")
-            || source.starts_with(r"\\127.0.0.1\")
-            || opts.split(',').any(|opt| opt == "addr=127.0.0.1");
-        if !loopback {
-            continue;
-        }
-        let decoded_target = unescape_proc(target);
-        let explicit_port = opts.split(',').find_map(|opt| {
-            opt.strip_prefix("port=")
-                .and_then(|v| v.parse::<u16>().ok())
-        });
-        let matched = match explicit_port {
-            Some(port) => port == spec.port,
-            None => {
-                matches_share(source, &spec.bucket, &spec.prefix)
-                    && spec
-                        .mountpoint
-                        .as_deref()
-                        .is_none_or(|expected| Path::new(&decoded_target) == expected)
-            }
-        };
-        if matched {
-            mounts.push(decoded_target);
-        }
-    }
-    mounts
 }
 
 #[cfg(test)]
