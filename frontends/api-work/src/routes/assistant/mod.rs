@@ -92,10 +92,6 @@ pub struct ModelInput {
     pub display_name: Option<String>,
 }
 
-fn model_ids(models: Vec<ModelInput>) -> Vec<String> {
-    models.into_iter().map(|model| model.id).collect()
-}
-
 #[derive(Clone, Deserialize, Serialize, ToSchema)]
 pub struct PatchProviderRequest {
     pub label: Option<String>,
@@ -134,33 +130,6 @@ pub struct ProviderModel {
     pub reasoning_efforts: Vec<String>,
 }
 
-/// Reasoning levels a model family accepts; empty leaves the client its own
-/// fallback. Codex gpt-5.6 flagships add max and ultra, older gpt-5.x stop at
-/// xhigh, generic OpenAI models take three, Anthropic maps to off/low/medium/high.
-pub(super) fn reasoning_efforts(kind: AssistantProviderKind, id: &str) -> Vec<String> {
-    let levels: &[&str] = match kind {
-        AssistantProviderKind::Chatgpt if id.starts_with("gpt-5.6") => {
-            &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-        }
-        AssistantProviderKind::Chatgpt if id.starts_with("gpt-5") => {
-            &["minimal", "low", "medium", "high", "xhigh"]
-        }
-        AssistantProviderKind::Chatgpt => &[],
-        // Haiku models have no extended thinking.
-        AssistantProviderKind::Anthropic if id.contains("claude") && !id.contains("haiku") => {
-            &["off", "low", "medium", "high"]
-        }
-        AssistantProviderKind::Anthropic => &[],
-        _ if is_openai_reasoning(id) => &["low", "medium", "high"],
-        _ => &[],
-    };
-    levels.iter().map(|level| level.to_string()).collect()
-}
-
-fn is_openai_reasoning(id: &str) -> bool {
-    id.starts_with("o3") || id.starts_with("o4") || id.starts_with("gpt-5")
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct ProviderModelsResponse {
     pub models: Vec<ProviderModel>,
@@ -170,196 +139,6 @@ pub struct ProviderModelsResponse {
 pub struct ProviderTestResponse {
     pub ok: bool,
     pub message: String,
-}
-
-pub(super) fn ensure_enabled(state: &ServerState) -> ServerResult<()> {
-    if state.assistant_proxy() {
-        Ok(())
-    } else {
-        Err(ServerError::FeatureDisabled("assistant_proxy_disabled"))
-    }
-}
-
-fn parse_provider_kind(kind: &str) -> ServerResult<AssistantProviderKind> {
-    match kind {
-        "anthropic" => Ok(AssistantProviderKind::Anthropic),
-        "openai" => Ok(AssistantProviderKind::Openai),
-        "openrouter" => Ok(AssistantProviderKind::Openrouter),
-        "openai_compatible" => Ok(AssistantProviderKind::OpenaiCompatible),
-        "chatgpt" => Ok(AssistantProviderKind::Chatgpt),
-        _ => Err(ServerError::BadRequestReason(
-            "unknown assistant provider kind".to_string(),
-        )),
-    }
-}
-
-pub(super) fn validate_base_url(state: &ServerState, input: &str) -> ServerResult<String> {
-    validate_url_mode(input, state.is_user_node())
-}
-
-fn validate_url_mode(input: &str, user_node: bool) -> ServerResult<String> {
-    let url = Url::parse(input)
-        .map_err(|_| ServerError::BadRequestReason("base_url is invalid".to_string()))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ServerError::BadRequestReason(
-            "base_url must be an HTTP origin without credentials, query, or fragment".to_string(),
-        ));
-    }
-    if !user_node {
-        if url.scheme() != "https" {
-            return Err(ServerError::BadRequestReason(
-                "server nodes require an https public base_url".to_string(),
-            ));
-        }
-        match url.host() {
-            Some(Host::Domain(host)) => {
-                let host = host.to_ascii_lowercase();
-                if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
-                    return Err(ServerError::BadRequestReason(
-                        "server nodes require a public base_url host".to_string(),
-                    ));
-                }
-            }
-            Some(Host::Ipv4(address)) if egress::public_address(address.into()) => {}
-            Some(Host::Ipv6(address)) if egress::public_address(address.into()) => {}
-            _ => {
-                return Err(ServerError::BadRequestReason(
-                    "server nodes require a public base_url host".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(input.trim_end_matches('/').to_string())
-}
-
-fn forbidden_header(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "authorization"
-            | "x-api-key"
-            | "anthropic-version"
-            | "chatgpt-account-id"
-            | "session_id"
-            | "cookie"
-            | "host"
-            | "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-    )
-}
-
-fn headers_from_input(input: BTreeMap<String, String>) -> ServerResult<AssistantHeaders> {
-    if input.len() > 64 {
-        return Err(ServerError::BadRequestReason(
-            "at most 64 custom headers are allowed".to_string(),
-        ));
-    }
-    let mut headers = BTreeMap::new();
-    for (name, value) in input {
-        let parsed_name = HeaderName::try_from(name.as_str()).map_err(|_| {
-            ServerError::BadRequestReason("custom header name is invalid".to_string())
-        })?;
-        HeaderValue::try_from(value.as_str()).map_err(|_| {
-            ServerError::BadRequestReason("custom header value is invalid".to_string())
-        })?;
-        if forbidden_header(&parsed_name) {
-            return Err(ServerError::BadRequestReason(
-                "custom authentication and hop-by-hop headers are not allowed".to_string(),
-            ));
-        }
-        headers.insert(parsed_name.as_str().to_string(), Secret::new(value));
-    }
-    Ok(AssistantHeaders(headers))
-}
-
-async fn parse_json<T: DeserializeOwned>(request: Request) -> ServerResult<T> {
-    let body = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
-        .await
-        .map_err(|_| ServerError::PayloadTooLarge("request body exceeds 4 MiB".to_string()))?;
-    serde_json::from_slice(&body)
-        .map_err(|_| ServerError::BadRequestReason("request body is invalid".to_string()))
-}
-
-pub(super) fn provider_summary(provider: &AssistantProvider) -> ProviderSummary {
-    ProviderSummary {
-        provider_id: provider.provider_id.clone(),
-        kind: provider.kind.to_string(),
-        label: provider.label.clone(),
-        base_url: provider.base_url.clone(),
-        models: provider
-            .models
-            .iter()
-            .map(|id| ProviderModel {
-                reasoning_efforts: reasoning_efforts(provider.kind, id),
-                id: id.clone(),
-                display_name: None,
-                static_model: provider.kind == AssistantProviderKind::Chatgpt,
-            })
-            .collect(),
-        default_model: provider.default_model.clone(),
-        created_at: crate::routes::access::sessions::unix_rfc3339(provider.created_at),
-        status: provider.status.to_string(),
-    }
-}
-
-pub(super) async fn load_provider(
-    state: &ServerState,
-    user_id: aruna_core::user::id::UserId,
-    provider_id: String,
-) -> ServerResult<AssistantProvider> {
-    drive(
-        GetProviderOperation::new(provider_id, user_id),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?
-    .ok_or(ServerError::NotFound)
-}
-
-pub(super) async fn save_provider(
-    state: &ServerState,
-    user_id: aruna_core::user::id::UserId,
-    expected: AssistantProvider,
-    provider: AssistantProvider,
-) -> ServerResult<AssistantProvider> {
-    drive(
-        UpdateProviderOperation::new(provider, expected, user_id),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)
-}
-
-fn provider_base_url(
-    state: &ServerState,
-    kind: AssistantProviderKind,
-    requested: Option<String>,
-) -> ServerResult<String> {
-    let base_url = match (kind, requested) {
-        (AssistantProviderKind::OpenaiCompatible, None) => {
-            return Err(ServerError::BadRequestReason(
-                "openai_compatible requires base_url".to_string(),
-            ));
-        }
-        (_, Some(base_url)) => base_url,
-        (_, None) => kind
-            .default_base_url()
-            .ok_or_else(|| ServerError::BadRequestReason("base_url is required".to_string()))?
-            .to_string(),
-    };
-    validate_base_url(state, &base_url)
 }
 
 #[utoipa::path(
@@ -769,6 +548,227 @@ pub async fn test_provider(
         },
     };
     Ok((StatusCode::OK, Json(response)))
+}
+
+pub(super) fn ensure_enabled(state: &ServerState) -> ServerResult<()> {
+    if state.assistant_proxy() {
+        Ok(())
+    } else {
+        Err(ServerError::FeatureDisabled("assistant_proxy_disabled"))
+    }
+}
+
+pub(super) fn provider_summary(provider: &AssistantProvider) -> ProviderSummary {
+    ProviderSummary {
+        provider_id: provider.provider_id.clone(),
+        kind: provider.kind.to_string(),
+        label: provider.label.clone(),
+        base_url: provider.base_url.clone(),
+        models: provider
+            .models
+            .iter()
+            .map(|id| ProviderModel {
+                reasoning_efforts: reasoning_efforts(provider.kind, id),
+                id: id.clone(),
+                display_name: None,
+                static_model: provider.kind == AssistantProviderKind::Chatgpt,
+            })
+            .collect(),
+        default_model: provider.default_model.clone(),
+        created_at: crate::routes::access::sessions::unix_rfc3339(provider.created_at),
+        status: provider.status.to_string(),
+    }
+}
+
+/// Reasoning levels a model family accepts; empty leaves the client its own
+/// fallback. Codex gpt-5.6 flagships add max and ultra, older gpt-5.x stop at
+/// xhigh, generic OpenAI models take three, Anthropic maps to off/low/medium/high.
+pub(super) fn reasoning_efforts(kind: AssistantProviderKind, id: &str) -> Vec<String> {
+    let levels: &[&str] = match kind {
+        AssistantProviderKind::Chatgpt if id.starts_with("gpt-5.6") => {
+            &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        }
+        AssistantProviderKind::Chatgpt if id.starts_with("gpt-5") => {
+            &["minimal", "low", "medium", "high", "xhigh"]
+        }
+        AssistantProviderKind::Chatgpt => &[],
+        // Haiku models have no extended thinking.
+        AssistantProviderKind::Anthropic if id.contains("claude") && !id.contains("haiku") => {
+            &["off", "low", "medium", "high"]
+        }
+        AssistantProviderKind::Anthropic => &[],
+        _ if is_openai_reasoning(id) => &["low", "medium", "high"],
+        _ => &[],
+    };
+    levels.iter().map(|level| level.to_string()).collect()
+}
+
+fn is_openai_reasoning(id: &str) -> bool {
+    id.starts_with("o3") || id.starts_with("o4") || id.starts_with("gpt-5")
+}
+
+async fn parse_json<T: DeserializeOwned>(request: Request) -> ServerResult<T> {
+    let body = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
+        .await
+        .map_err(|_| ServerError::PayloadTooLarge("request body exceeds 4 MiB".to_string()))?;
+    serde_json::from_slice(&body)
+        .map_err(|_| ServerError::BadRequestReason("request body is invalid".to_string()))
+}
+
+fn parse_provider_kind(kind: &str) -> ServerResult<AssistantProviderKind> {
+    match kind {
+        "anthropic" => Ok(AssistantProviderKind::Anthropic),
+        "openai" => Ok(AssistantProviderKind::Openai),
+        "openrouter" => Ok(AssistantProviderKind::Openrouter),
+        "openai_compatible" => Ok(AssistantProviderKind::OpenaiCompatible),
+        "chatgpt" => Ok(AssistantProviderKind::Chatgpt),
+        _ => Err(ServerError::BadRequestReason(
+            "unknown assistant provider kind".to_string(),
+        )),
+    }
+}
+
+fn provider_base_url(
+    state: &ServerState,
+    kind: AssistantProviderKind,
+    requested: Option<String>,
+) -> ServerResult<String> {
+    let base_url = match (kind, requested) {
+        (AssistantProviderKind::OpenaiCompatible, None) => {
+            return Err(ServerError::BadRequestReason(
+                "openai_compatible requires base_url".to_string(),
+            ));
+        }
+        (_, Some(base_url)) => base_url,
+        (_, None) => kind
+            .default_base_url()
+            .ok_or_else(|| ServerError::BadRequestReason("base_url is required".to_string()))?
+            .to_string(),
+    };
+    validate_base_url(state, &base_url)
+}
+
+pub(super) fn validate_base_url(state: &ServerState, input: &str) -> ServerResult<String> {
+    validate_url_mode(input, state.is_user_node())
+}
+
+fn validate_url_mode(input: &str, user_node: bool) -> ServerResult<String> {
+    let url = Url::parse(input)
+        .map_err(|_| ServerError::BadRequestReason("base_url is invalid".to_string()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ServerError::BadRequestReason(
+            "base_url must be an HTTP origin without credentials, query, or fragment".to_string(),
+        ));
+    }
+    if !user_node {
+        if url.scheme() != "https" {
+            return Err(ServerError::BadRequestReason(
+                "server nodes require an https public base_url".to_string(),
+            ));
+        }
+        match url.host() {
+            Some(Host::Domain(host)) => {
+                let host = host.to_ascii_lowercase();
+                if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+                    return Err(ServerError::BadRequestReason(
+                        "server nodes require a public base_url host".to_string(),
+                    ));
+                }
+            }
+            Some(Host::Ipv4(address)) if egress::public_address(address.into()) => {}
+            Some(Host::Ipv6(address)) if egress::public_address(address.into()) => {}
+            _ => {
+                return Err(ServerError::BadRequestReason(
+                    "server nodes require a public base_url host".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(input.trim_end_matches('/').to_string())
+}
+
+fn model_ids(models: Vec<ModelInput>) -> Vec<String> {
+    models.into_iter().map(|model| model.id).collect()
+}
+
+fn headers_from_input(input: BTreeMap<String, String>) -> ServerResult<AssistantHeaders> {
+    if input.len() > 64 {
+        return Err(ServerError::BadRequestReason(
+            "at most 64 custom headers are allowed".to_string(),
+        ));
+    }
+    let mut headers = BTreeMap::new();
+    for (name, value) in input {
+        let parsed_name = HeaderName::try_from(name.as_str()).map_err(|_| {
+            ServerError::BadRequestReason("custom header name is invalid".to_string())
+        })?;
+        HeaderValue::try_from(value.as_str()).map_err(|_| {
+            ServerError::BadRequestReason("custom header value is invalid".to_string())
+        })?;
+        if forbidden_header(&parsed_name) {
+            return Err(ServerError::BadRequestReason(
+                "custom authentication and hop-by-hop headers are not allowed".to_string(),
+            ));
+        }
+        headers.insert(parsed_name.as_str().to_string(), Secret::new(value));
+    }
+    Ok(AssistantHeaders(headers))
+}
+
+fn forbidden_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "authorization"
+            | "x-api-key"
+            | "anthropic-version"
+            | "chatgpt-account-id"
+            | "session_id"
+            | "cookie"
+            | "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    )
+}
+
+pub(super) async fn load_provider(
+    state: &ServerState,
+    user_id: aruna_core::user::id::UserId,
+    provider_id: String,
+) -> ServerResult<AssistantProvider> {
+    drive(
+        GetProviderOperation::new(provider_id, user_id),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?
+    .ok_or(ServerError::NotFound)
+}
+
+pub(super) async fn save_provider(
+    state: &ServerState,
+    user_id: aruna_core::user::id::UserId,
+    expected: AssistantProvider,
+    provider: AssistantProvider,
+) -> ServerResult<AssistantProvider> {
+    drive(
+        UpdateProviderOperation::new(provider, expected, user_id),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)
 }
 
 #[cfg(test)]
