@@ -39,25 +39,6 @@ pub struct ConfigSnapshot {
     state: Option<AdminDocumentState>,
 }
 
-fn config_snapshot(
-    rows: &mut PlanRows,
-    cache: &mut Option<Arc<ConfigSnapshot>>,
-    realm_id: RealmId,
-) -> Step<Arc<ConfigSnapshot>> {
-    if let Some(snapshot) = cache.as_ref().filter(|cached| cached.realm_id == realm_id) {
-        return Ok(snapshot.clone());
-    }
-    let config = realm_config(rows, realm_id)?;
-    let state = reducer_state(rows, &AdminDocumentTarget::RealmConfig { realm_id })?;
-    let snapshot = Arc::new(ConfigSnapshot {
-        realm_id,
-        config,
-        state,
-    });
-    *cache = Some(snapshot.clone());
-    Ok(snapshot)
-}
-
 /// Decides one replicated admin event; the snapshot serves the next event of the batch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidateAdminPlan {
@@ -526,74 +507,6 @@ pub fn validate_group_authority(
     })
 }
 
-/// Shared admission prerequisites for every replicated admin event: the topic
-/// binding, origin signature, relay permission, actor pairing, and observed
-/// clock. `Accepted` means the event may reach its family decision.
-fn validate_admin_envelope(
-    rows: &mut PlanRows,
-    plan: &ValidateAdminPlan,
-) -> Step<AdminEventValidation> {
-    let ValidateAdminPlan {
-        target,
-        event,
-        placement,
-        signature: origin_signature,
-        ..
-    } = plan;
-    let (topic_id, authenticated_actor_id) = (plan.topic_id, plan.actor_id);
-    let realm_id = plan.realm_id;
-    let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
-
-    if target.sync_topic_id(realm_id, placement) != topic_id {
-        return reject("document sync target does not belong to the reconciled topic");
-    }
-    if event.origin_node_id != event.actor.node_id {
-        return reject("event origin node does not match its actor node");
-    }
-    if !event.origin_signed(placement, origin_signature) {
-        return reject("admin event is not signed by its origin node");
-    }
-    // A relay hop must itself be a realm node allowed administrative traffic;
-    // before config materializes only the origin may publish.
-    let self_published = published_by(topic_id, authenticated_actor_id, &event.origin_node_id);
-    if !self_published && !relay_allowed(rows, topic_id, authenticated_actor_id, realm_id)? {
-        return reject("relayed admin event publisher is not a realm relay node");
-    }
-    if event.actor.user_id.realm_id != event.actor.realm_id
-        && !foreign_actor_allowed(event, realm_id)
-    {
-        return reject("actor user and actor realm do not match");
-    }
-    if event.event_id.is_nil() || event.origin_seq == 0 {
-        return reject("event id and origin sequence must be non-zero");
-    }
-    if event
-        .observed
-        .sequence_for(&event.origin_node_id)
-        .checked_add(1)
-        != Some(event.origin_seq)
-    {
-        return reject("event origin sequence does not follow its observed clock");
-    }
-    Ok(AdminEventValidation::Accepted)
-}
-
-/// Whether the reducer accepts the event; a rejected reduction is malformed
-/// input, never a family authority decision.
-fn accept_reducer_event(
-    previous_state: Option<AdminDocumentState>,
-    event: &AdminDocumentEvent,
-) -> Step<AdminEventValidation> {
-    let mut reducer_state =
-        previous_state.unwrap_or_else(|| AdminDocumentState::new(event.target.clone()));
-    match reducer_state.apply(event) {
-        Ok(_) => Ok(AdminEventValidation::Accepted),
-        Err(error) => Ok(AdminEventValidation::Rejected(format!(
-            "admin operation is malformed: {error}"
-        ))),
-    }
-}
-
 /// Validates one replicated administrative event. Authority comes from the
 /// origin's signature, never the transport publisher: a relay may carry an
 /// origin's event but cannot forge, re-target, or re-actor it.
@@ -673,4 +586,91 @@ pub fn validate_admin_event(
     }
 
     accept_reducer_event(previous_state, event)
+}
+
+/// Shared admission prerequisites for every replicated admin event: the topic
+/// binding, origin signature, relay permission, actor pairing, and observed
+/// clock. `Accepted` means the event may reach its family decision.
+fn validate_admin_envelope(
+    rows: &mut PlanRows,
+    plan: &ValidateAdminPlan,
+) -> Step<AdminEventValidation> {
+    let ValidateAdminPlan {
+        target,
+        event,
+        placement,
+        signature: origin_signature,
+        ..
+    } = plan;
+    let (topic_id, authenticated_actor_id) = (plan.topic_id, plan.actor_id);
+    let realm_id = plan.realm_id;
+    let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
+
+    if target.sync_topic_id(realm_id, placement) != topic_id {
+        return reject("document sync target does not belong to the reconciled topic");
+    }
+    if event.origin_node_id != event.actor.node_id {
+        return reject("event origin node does not match its actor node");
+    }
+    if !event.origin_signed(placement, origin_signature) {
+        return reject("admin event is not signed by its origin node");
+    }
+    // A relay hop must itself be a realm node allowed administrative traffic;
+    // before config materializes only the origin may publish.
+    let self_published = published_by(topic_id, authenticated_actor_id, &event.origin_node_id);
+    if !self_published && !relay_allowed(rows, topic_id, authenticated_actor_id, realm_id)? {
+        return reject("relayed admin event publisher is not a realm relay node");
+    }
+    if event.actor.user_id.realm_id != event.actor.realm_id
+        && !foreign_actor_allowed(event, realm_id)
+    {
+        return reject("actor user and actor realm do not match");
+    }
+    if event.event_id.is_nil() || event.origin_seq == 0 {
+        return reject("event id and origin sequence must be non-zero");
+    }
+    if event
+        .observed
+        .sequence_for(&event.origin_node_id)
+        .checked_add(1)
+        != Some(event.origin_seq)
+    {
+        return reject("event origin sequence does not follow its observed clock");
+    }
+    Ok(AdminEventValidation::Accepted)
+}
+
+fn config_snapshot(
+    rows: &mut PlanRows,
+    cache: &mut Option<Arc<ConfigSnapshot>>,
+    realm_id: RealmId,
+) -> Step<Arc<ConfigSnapshot>> {
+    if let Some(snapshot) = cache.as_ref().filter(|cached| cached.realm_id == realm_id) {
+        return Ok(snapshot.clone());
+    }
+    let config = realm_config(rows, realm_id)?;
+    let state = reducer_state(rows, &AdminDocumentTarget::RealmConfig { realm_id })?;
+    let snapshot = Arc::new(ConfigSnapshot {
+        realm_id,
+        config,
+        state,
+    });
+    *cache = Some(snapshot.clone());
+    Ok(snapshot)
+}
+
+/// Whether the reducer accepts the event; a rejected reduction is malformed
+/// input, never a family authority decision.
+fn accept_reducer_event(
+    previous_state: Option<AdminDocumentState>,
+    event: &AdminDocumentEvent,
+) -> Step<AdminEventValidation> {
+    let mut reducer_state =
+        previous_state.unwrap_or_else(|| AdminDocumentState::new(event.target.clone()));
+    match reducer_state.apply(event) {
+        Ok(_) => Ok(AdminEventValidation::Accepted),
+        Err(error) => Ok(AdminEventValidation::Rejected(format!(
+            "admin operation is malformed: {error}"
+        ))),
+    }
 }
