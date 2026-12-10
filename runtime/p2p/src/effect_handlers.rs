@@ -59,24 +59,6 @@ pub struct NetEffectContext {
     pub(crate) refresh_probe: Option<Arc<RefreshProbe>>,
 }
 
-#[cfg(test)]
-pub(crate) struct RefreshProbe {
-    started: Notify,
-    release: Notify,
-    starts: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(test)]
-impl RefreshProbe {
-    fn new() -> Self {
-        Self {
-            started: Notify::new(),
-            release: Notify::new(),
-            starts: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct PresenceSnapshot {
     values: Vec<DhtEntry>,
@@ -807,6 +789,24 @@ fn stream_effect_kind(effect: &StreamEffect) -> &'static str {
     match effect {
         StreamEffect::Open { .. } => "open",
         StreamEffect::Close { .. } => "close",
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct RefreshProbe {
+    started: Notify,
+    release: Notify,
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl RefreshProbe {
+    fn new() -> Self {
+        Self {
+            started: Notify::new(),
+            release: Notify::new(),
+            starts: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 }
 
