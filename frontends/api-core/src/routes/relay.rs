@@ -113,71 +113,6 @@ pub fn stale_miss(range_id: Ulid) -> ServerError {
     )
 }
 
-fn bearer_secret(bearer: Option<&ValidatedBearer>) -> Option<SharedSecret> {
-    bearer.map(|bearer| SharedSecret::new(SecretBytes::new(bearer.as_str().as_bytes().to_vec())))
-}
-
-/// The headers of `sent` that can travel as text.
-fn sent_pairs(sent: &HeaderMap) -> Vec<(String, String)> {
-    (sent.iter())
-        .filter_map(|(name, value)| {
-            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
-        })
-        .collect()
-}
-
-/// A read's failure as this node's answer.
-fn read_failure(failure: MemberFailure) -> ServerError {
-    match failure.refusal {
-        MemberRefusal::Refused {
-            node_id,
-            status,
-            message,
-            ..
-        } => {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            refused(node_id, status, message)
-        }
-        MemberRefusal::NoHolder { set_id, range_id } => ServerError::ServiceUnavailableReason(
-            format!("no holder of range {range_id} of distributed bucket {set_id} answered"),
-        ),
-        MemberRefusal::Route(error) => ServerError::from(error),
-        other => ServerError::InternalError(format!("{other:?}").into()),
-    }
-}
-
-/// Runs a read another member may answer; `None` when this node answers it.
-async fn read_member(
-    state: &ServerState,
-    read: MemberReadOperation,
-) -> ServerResult<Option<MemberBody>> {
-    match drive(read, state.get_ctx().as_ref()).await {
-        Ok(MemberRead::Local(_)) => Ok(None),
-        Ok(MemberRead::Remote { body, .. }) => Ok(Some(body)),
-        Err(failure) => Err(read_failure(failure)),
-    }
-}
-
-fn rest_read(
-    state: &ServerState,
-    read: &RestRead<'_>,
-    sent: &HeaderMap,
-    stream: bool,
-) -> Option<MemberReadOperation> {
-    let binding = read.info.distribution.clone()?;
-    if read.headers.contains_key(RELAY_HOP_HEADER) {
-        return None;
-    }
-    let ask = RestAsk {
-        local: state.get_node_id(),
-        path: read.path.to_string(),
-        bearer: bearer_secret(read.bearer),
-        headers: sent_pairs(sent),
-        stream,
-    };
-    Some(MemberReadOperation::rest(binding, read.key, ask))
-}
-
 /// The answer of the member that keeps `read`'s key, or `None` when this node answers it. A
 /// relayed read stays here.
 pub async fn holder_json<T: DeserializeOwned>(
@@ -201,16 +136,6 @@ pub async fn missed_json<T: DeserializeOwned>(
         return Ok(None);
     };
     decoded_read(state, operation.after_miss(false)).await
-}
-
-async fn decoded_read<T: DeserializeOwned>(
-    state: &ServerState,
-    operation: MemberReadOperation,
-) -> ServerResult<Option<T>> {
-    match read_member(state, operation).await? {
-        Some(body) => Ok(Some(decoded(state, body).await?.1)),
-        None => Ok(None),
-    }
 }
 
 /// Streams the answer of the member that keeps `read`'s key with `sent` headers, keeping its
@@ -239,86 +164,9 @@ pub async fn missed_stream(
     streamed_read(state, operation.after_miss(false)).await
 }
 
-async fn streamed_read(
-    state: &ServerState,
-    operation: MemberReadOperation,
-) -> ServerResult<Option<Response>> {
-    let Some(answer) = read_member(state, operation).await? else {
-        return Ok(None);
-    };
-    let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut response = Response::builder().status(status);
-    for name in [
-        header::CONTENT_TYPE,
-        header::CONTENT_LENGTH,
-        header::CONTENT_RANGE,
-        header::ACCEPT_RANGES,
-    ] {
-        if let Some(value) = answer.header(name.as_str()) {
-            response = response.header(name, value);
-        }
-    }
-    response
-        .body(Body::from_stream(answer.stream.0))
-        .map(Some)
-        .map_err(|error| ServerError::InternalError(error.into()))
-}
-
-/// `reach` says since when this node has not heard from the coordinator.
-fn unreachable(forward: &RestForward, reach: &str) -> ServerError {
-    ServerError::ServiceUnavailableReason(format!(
-        "range {} of distributed bucket {} is coordinated by node {}, which is {reach}; \
-         the bucket is degraded and writes to this range fail until the coordinator returns",
-        forward.range_id, forward.set_id, forward.node_id
-    ))
-}
-
-/// The coordinator's refusal as this node's answer.
-fn coordinator_error(forward: &RestForward, status: StatusCode, body: &str) -> ServerError {
-    let message = serde_json::from_str::<ErrorResponse>(body)
-        .map(|error| error.error)
-        .unwrap_or_default();
-    refused(forward.node_id, status, message)
-}
-
-fn refused(node_id: NodeId, status: StatusCode, message: String) -> ServerError {
-    match status {
-        StatusCode::BAD_REQUEST => ServerError::BadRequestMessage(message),
-        StatusCode::UNAUTHORIZED => ServerError::Unauthorized,
-        StatusCode::FORBIDDEN => ServerError::Forbidden,
-        StatusCode::NOT_FOUND => ServerError::NotFound,
-        StatusCode::CONFLICT => ServerError::Conflict(message),
-        StatusCode::SERVICE_UNAVAILABLE => ServerError::ServiceUnavailableReason(message),
-        _ => ServerError::BadGatewayReason(format!(
-            "coordinator node {node_id} answered {status}: {message}"
-        )),
-    }
-}
-
 /// The url of `path` on a node's published api base, which may already carry the nest.
 pub fn relay_url(base: &str, path: &str) -> String {
     rest_url(base, path)
-}
-
-async fn call_node(state: &ServerState, call: RestCall) -> ServerResult<RestAnswer> {
-    (drive(RestCallOperation::new(call), state.get_ctx().as_ref()).await)
-        .map_err(|error| ServerError::InternalError(error.into()))
-}
-
-/// A node's successful answer decoded, with its status.
-async fn decoded<T: DeserializeOwned>(
-    state: &ServerState,
-    body: MemberBody,
-) -> ServerResult<(StatusCode, T)> {
-    let status = StatusCode::from_u16(body.status).unwrap_or(StatusCode::OK);
-    let text = drive(MemberTextOperation::of_body(body), state.get_ctx().as_ref()).await;
-    let text = text.map_err(|refusal| {
-        ServerError::BadGatewayReason(format!("a node answered incompletely: {refusal:?}"))
-    })?;
-    let answer = serde_json::from_str(&text).map_err(|error| {
-        ServerError::BadGatewayReason(format!("the coordinator answer does not decode: {error}"))
-    })?;
-    Ok((status, answer))
 }
 
 /// Sends the same JSON request to `path` on the coordinator and decodes its answer.
@@ -362,11 +210,6 @@ pub async fn relay_json_with<T: DeserializeOwned>(
             &node_reach(&state.get_ctx().heard(), forward.node_id).hint(),
         )),
     }
-}
-
-fn refusal_of(forward: &RestForward, status: u16, body: &str) -> ServerError {
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    coordinator_error(forward, status, body)
 }
 
 /// Sends a GET of `path` with `sent` headers to the forward's node with the caller's bearer
@@ -445,6 +288,163 @@ pub fn node_directed(state: &ServerState, headers: &HeaderMap) -> ServerResult<b
     }
     Err(ServerError::Conflict(
         "the read was directed at another node".to_string(),
+    ))
+}
+
+fn rest_read(
+    state: &ServerState,
+    read: &RestRead<'_>,
+    sent: &HeaderMap,
+    stream: bool,
+) -> Option<MemberReadOperation> {
+    let binding = read.info.distribution.clone()?;
+    if read.headers.contains_key(RELAY_HOP_HEADER) {
+        return None;
+    }
+    let ask = RestAsk {
+        local: state.get_node_id(),
+        path: read.path.to_string(),
+        bearer: bearer_secret(read.bearer),
+        headers: sent_pairs(sent),
+        stream,
+    };
+    Some(MemberReadOperation::rest(binding, read.key, ask))
+}
+
+fn bearer_secret(bearer: Option<&ValidatedBearer>) -> Option<SharedSecret> {
+    bearer.map(|bearer| SharedSecret::new(SecretBytes::new(bearer.as_str().as_bytes().to_vec())))
+}
+
+/// The headers of `sent` that can travel as text.
+fn sent_pairs(sent: &HeaderMap) -> Vec<(String, String)> {
+    (sent.iter())
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+        })
+        .collect()
+}
+
+async fn decoded_read<T: DeserializeOwned>(
+    state: &ServerState,
+    operation: MemberReadOperation,
+) -> ServerResult<Option<T>> {
+    match read_member(state, operation).await? {
+        Some(body) => Ok(Some(decoded(state, body).await?.1)),
+        None => Ok(None),
+    }
+}
+
+/// Runs a read another member may answer; `None` when this node answers it.
+async fn read_member(
+    state: &ServerState,
+    read: MemberReadOperation,
+) -> ServerResult<Option<MemberBody>> {
+    match drive(read, state.get_ctx().as_ref()).await {
+        Ok(MemberRead::Local(_)) => Ok(None),
+        Ok(MemberRead::Remote { body, .. }) => Ok(Some(body)),
+        Err(failure) => Err(read_failure(failure)),
+    }
+}
+
+/// A read's failure as this node's answer.
+fn read_failure(failure: MemberFailure) -> ServerError {
+    match failure.refusal {
+        MemberRefusal::Refused {
+            node_id,
+            status,
+            message,
+            ..
+        } => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            refused(node_id, status, message)
+        }
+        MemberRefusal::NoHolder { set_id, range_id } => ServerError::ServiceUnavailableReason(
+            format!("no holder of range {range_id} of distributed bucket {set_id} answered"),
+        ),
+        MemberRefusal::Route(error) => ServerError::from(error),
+        other => ServerError::InternalError(format!("{other:?}").into()),
+    }
+}
+
+fn refused(node_id: NodeId, status: StatusCode, message: String) -> ServerError {
+    match status {
+        StatusCode::BAD_REQUEST => ServerError::BadRequestMessage(message),
+        StatusCode::UNAUTHORIZED => ServerError::Unauthorized,
+        StatusCode::FORBIDDEN => ServerError::Forbidden,
+        StatusCode::NOT_FOUND => ServerError::NotFound,
+        StatusCode::CONFLICT => ServerError::Conflict(message),
+        StatusCode::SERVICE_UNAVAILABLE => ServerError::ServiceUnavailableReason(message),
+        _ => ServerError::BadGatewayReason(format!(
+            "coordinator node {node_id} answered {status}: {message}"
+        )),
+    }
+}
+
+/// A node's successful answer decoded, with its status.
+async fn decoded<T: DeserializeOwned>(
+    state: &ServerState,
+    body: MemberBody,
+) -> ServerResult<(StatusCode, T)> {
+    let status = StatusCode::from_u16(body.status).unwrap_or(StatusCode::OK);
+    let text = drive(MemberTextOperation::of_body(body), state.get_ctx().as_ref()).await;
+    let text = text.map_err(|refusal| {
+        ServerError::BadGatewayReason(format!("a node answered incompletely: {refusal:?}"))
+    })?;
+    let answer = serde_json::from_str(&text).map_err(|error| {
+        ServerError::BadGatewayReason(format!("the coordinator answer does not decode: {error}"))
+    })?;
+    Ok((status, answer))
+}
+
+async fn streamed_read(
+    state: &ServerState,
+    operation: MemberReadOperation,
+) -> ServerResult<Option<Response>> {
+    let Some(answer) = read_member(state, operation).await? else {
+        return Ok(None);
+    };
+    let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut response = Response::builder().status(status);
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+    ] {
+        if let Some(value) = answer.header(name.as_str()) {
+            response = response.header(name, value);
+        }
+    }
+    response
+        .body(Body::from_stream(answer.stream.0))
+        .map(Some)
+        .map_err(|error| ServerError::InternalError(error.into()))
+}
+
+async fn call_node(state: &ServerState, call: RestCall) -> ServerResult<RestAnswer> {
+    (drive(RestCallOperation::new(call), state.get_ctx().as_ref()).await)
+        .map_err(|error| ServerError::InternalError(error.into()))
+}
+
+fn refusal_of(forward: &RestForward, status: u16, body: &str) -> ServerError {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    coordinator_error(forward, status, body)
+}
+
+/// The coordinator's refusal as this node's answer.
+fn coordinator_error(forward: &RestForward, status: StatusCode, body: &str) -> ServerError {
+    let message = serde_json::from_str::<ErrorResponse>(body)
+        .map(|error| error.error)
+        .unwrap_or_default();
+    refused(forward.node_id, status, message)
+}
+
+/// `reach` says since when this node has not heard from the coordinator.
+fn unreachable(forward: &RestForward, reach: &str) -> ServerError {
+    ServerError::ServiceUnavailableReason(format!(
+        "range {} of distributed bucket {} is coordinated by node {}, which is {reach}; \
+         the bucket is degraded and writes to this range fail until the coordinator returns",
+        forward.range_id, forward.set_id, forward.node_id
     ))
 }
 
