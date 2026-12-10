@@ -46,201 +46,6 @@ use tracing::{error, warn};
 const TIMER_RESUME_FIRST: Duration = Duration::from_secs(1);
 const TIMER_RESUME_MOST: Duration = Duration::from_secs(60);
 
-/// Resumes an incomplete timer restoration from where it stopped until every persisted timer is
-/// armed, so a durable retry on a later page does not stay dormant for the process lifetime.
-fn spawn_timer_resume(
-    context: &Arc<DriverContext>,
-    task_handle: &TaskHandle,
-    shutdown: &Shutdown,
-    mut resume_after: Option<byteview::ByteView>,
-) {
-    let (context, task_handle) = (Arc::downgrade(context), task_handle.clone());
-    let cancelled = shutdown.token();
-    shutdown.spawn(async move {
-        let mut wait = TIMER_RESUME_FIRST;
-        loop {
-            tokio::select! {
-                _ = cancelled.cancelled() => return,
-                _ = tokio::time::sleep(wait) => {}
-            }
-            let Some(context) = context.upgrade() else {
-                return;
-            };
-            let storage = &context.storage_handle;
-            match restore_task_timers(storage, &task_handle, resume_after.take()).await {
-                Ok(()) => return,
-                Err(stopped) => {
-                    error!(error = %stopped.error, "Persisted task timers are still not restored");
-                    resume_after = stopped.resume_after;
-                    wait = wait.saturating_mul(2).min(TIMER_RESUME_MOST);
-                }
-            }
-        }
-    });
-}
-
-fn spawn_queue_rearm(context: &Arc<DriverContext>, task_handle: &TaskHandle, shutdown: &Shutdown) {
-    if tokio::runtime::Handle::try_current().is_err() {
-        return;
-    }
-    shutdown.spawn(durable_rearm_loop(
-        Arc::downgrade(context),
-        task_handle.clone(),
-        shutdown.token(),
-    ));
-}
-
-async fn durable_rearm_loop(
-    context: Weak<DriverContext>,
-    task_handle: TaskHandle,
-    cancelled: CancellationToken,
-) {
-    let mut ticks = 0usize;
-    loop {
-        tokio::select! {
-            _ = cancelled.cancelled() => return,
-            _ = tokio::time::sleep(QUEUE_REARM_AFTER) => {}
-        }
-        let Some(context) = context.upgrade() else {
-            return;
-        };
-        ticks = ticks.saturating_add(1);
-        drive(RestoreDrainOperation::default(), &context).await.ok();
-        let refresh = aruna_ops_data::s3::object::metadata_drain::RestoreRefreshTimer::new();
-        if let Err(error) = drive(refresh, &context).await {
-            warn!(?error, "Failed to scan reference metadata refresh jobs");
-        }
-        let restore = aruna_ops_data::connectors::reference_prune::RestorePruneOperation::new();
-        if let Err(error) = drive(restore, &context).await {
-            warn!(%error, "Failed to restore connector reference pruning");
-        }
-        restore_outbox_timer(&context).await;
-        restore_publish_timer(&context, &task_handle).await;
-        restore_sync_timers(&context, &task_handle).await;
-        // Usage dirty markers are armed at startup and on every mutation; keep a slow backstop
-        // instead of scanning `NODE_STATS_KEYSPACE` every 5 seconds.
-        if ticks.is_multiple_of(USAGE_REARM_TICKS) {
-            restore_usage_timer(&context.storage_handle, &task_handle).await;
-        }
-        restore_watch_interest(&context, &task_handle).await;
-        restore_info_timer(&task_handle, aruna_core::heartbeat::INFO_PUBLISH_INTERVAL).await;
-        restore_notification_outbox(&context, &task_handle, None).await;
-        if let Err(error) = drive(ProjectionTimerOperation::new(), &context).await {
-            warn!(%error, "Failed to scan metadata pending projection markers");
-        }
-        // Dead letters retry on a minute-scale backoff, so sweeping every rearm
-        // tick would scan the keyspace far more often than it can yield work.
-        if ticks.is_multiple_of(DEAD_LETTER_TICKS) {
-            sweep_dead_letters(&context).await;
-        }
-        restore_materialization_timer(&context, &task_handle).await;
-        restore_graph_prune(&context, &task_handle).await;
-        restore_notification_prune(&context, &task_handle).await;
-        arm_drain_timer(&context).await;
-        arm_prune_timer(&context).await;
-        restore_mirror_timer(&context).await;
-        if let Err(error) = drive(
-            aruna_ops_work::jobs::repository::link_queue::LinkTimerOperation::new(),
-            &context,
-        )
-        .await
-        {
-            warn!(%error, "Failed to arm the repository link queue");
-        }
-    }
-}
-
-/// Arms the notification drain when outbox rows wait: within `shorten`, or else at the retry
-/// delay unless a drain runs already.
-async fn restore_notification_outbox(
-    context: &DriverContext,
-    task_handle: &TaskHandle,
-    shorten: Option<Duration>,
-) {
-    let context = DriverContext {
-        task_handle: Some(task_handle.clone()),
-        ..context.clone()
-    };
-    let restore = match shorten {
-        Some(after) => RestoreOutboxOperation::shorten(after),
-        None => RestoreOutboxOperation::probe(),
-    };
-    match drive(restore, &context).await {
-        Ok(true) if shorten.is_none() => {
-            let key = TaskKey::DrainNotificationOutbox;
-            let event = task_handle
-                .schedule_idle_timer(key, DELIVERY_RETRY_AFTER)
-                .await;
-            if let TaskEvent::Error { message, .. } = event {
-                warn!(message = %message, "Failed to restore notification outbox timer");
-            }
-        }
-        Ok(_) => {}
-        Err(error) => warn!(%error, "Failed to restore notification outbox timer"),
-    }
-}
-
-/// The watch interest table of the stored digests; empty when they cannot be read.
-async fn interest_table(
-    context: &DriverContext,
-) -> aruna_core::structs::execution::notification_watch::WatchInterestTable {
-    drive(RebuildTableOperation::default(), context)
-        .await
-        .unwrap_or_else(|error| {
-            warn!(%error, "Failed to scan watch interest digests");
-            Default::default()
-        })
-}
-
-/// Requests the watch interest publish when a dirty marker is left over.
-async fn restore_watch_interest(context: &DriverContext, task_handle: &TaskHandle) {
-    let context = DriverContext {
-        task_handle: Some(task_handle.clone()),
-        ..context.clone()
-    };
-    if let Err(error) = drive(InterestOperation::restore(), &context).await {
-        warn!(%error, "Failed to restore watch interest publish timer");
-    }
-}
-
-/// Arms the notification prune timer on the task handle the queues run on.
-async fn restore_notification_prune(context: &DriverContext, task_handle: &TaskHandle) {
-    let context = DriverContext {
-        task_handle: Some(task_handle.clone()),
-        ..context.clone()
-    };
-    let restore = RestorePruneOperation::new(unix_timestamp_millis());
-    if let Err(error) = drive(restore, &context).await {
-        warn!(%error, "Failed to restore notification prune timer");
-    }
-}
-
-// Parked materialization jobs come back on their own backoff, so a node that hit
-// the failure cap during a storm converges again without an operator or restart.
-async fn sweep_dead_letters(context: &DriverContext) {
-    if let Err(error) = drive(RequeueParkedOperation::new(), &context.bulk()).await {
-        warn!(error = ?error, "Failed to requeue metadata materialization dead letters");
-    }
-}
-
-async fn restore_materialization_timer(context: &DriverContext, task_handle: &TaskHandle) {
-    match drive(NextTimerOperation::new(), &context.bulk()).await {
-        Ok(None) => {}
-        Ok(Some(after)) => {
-            let effect = Effect::Task(TaskEffect::ResetTimer {
-                key: TaskKey::DrainMaterializationQueue,
-                after,
-            });
-            if let Event::Task(TaskEvent::Error { message, .. }) =
-                task_handle.send_effect(effect).await
-            {
-                warn!(message = %message, "Failed to restore metadata materialization timer");
-            }
-        }
-        Err(error) => warn!(error = ?error, "Failed to scan metadata materialization jobs"),
-    }
-}
-
 /// Installs the inbound task handler without touching durable queues. Handler
 /// installation stays in the serving gate; the expensive durable-queue
 /// restoration behind it is [`TaskQueues::restore_and_start`].
@@ -293,27 +98,6 @@ pub async fn start_task_queues(
         .await
         .restore_and_start(shutdown)
         .await;
-}
-
-async fn install_task_handler(
-    context: Arc<DriverContext>,
-    task_handle: TaskHandle,
-    handler: OperationsTaskHandler,
-    refresh_holders: bool,
-) -> TaskQueues {
-    let handler = Arc::new(handler);
-    task_handle.set_inbound_handler(handler.clone()).await;
-    // Prime the origin-side watch interest cache from any digests already in
-    // local storage so matching works before the first reconcile.
-    if let Some(net_handle) = context.net_handle.as_ref() {
-        net_handle.replace_watch_interest(interest_table(&context).await);
-    }
-    TaskQueues {
-        context,
-        task_handle,
-        handler,
-        refresh_holders,
-    }
 }
 
 impl TaskQueues {
@@ -535,6 +319,222 @@ pub async fn drain_notification_outbox(context: Arc<DriverContext>) {
     OperationsTaskHandler::new(context, JobsRuntime::new())
         .run_trigger(TaskKey::DrainNotificationOutbox)
         .await;
+}
+
+async fn install_task_handler(
+    context: Arc<DriverContext>,
+    task_handle: TaskHandle,
+    handler: OperationsTaskHandler,
+    refresh_holders: bool,
+) -> TaskQueues {
+    let handler = Arc::new(handler);
+    task_handle.set_inbound_handler(handler.clone()).await;
+    // Prime the origin-side watch interest cache from any digests already in
+    // local storage so matching works before the first reconcile.
+    if let Some(net_handle) = context.net_handle.as_ref() {
+        net_handle.replace_watch_interest(interest_table(&context).await);
+    }
+    TaskQueues {
+        context,
+        task_handle,
+        handler,
+        refresh_holders,
+    }
+}
+
+/// Resumes an incomplete timer restoration from where it stopped until every persisted timer is
+/// armed, so a durable retry on a later page does not stay dormant for the process lifetime.
+fn spawn_timer_resume(
+    context: &Arc<DriverContext>,
+    task_handle: &TaskHandle,
+    shutdown: &Shutdown,
+    mut resume_after: Option<byteview::ByteView>,
+) {
+    let (context, task_handle) = (Arc::downgrade(context), task_handle.clone());
+    let cancelled = shutdown.token();
+    shutdown.spawn(async move {
+        let mut wait = TIMER_RESUME_FIRST;
+        loop {
+            tokio::select! {
+                _ = cancelled.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let Some(context) = context.upgrade() else {
+                return;
+            };
+            let storage = &context.storage_handle;
+            match restore_task_timers(storage, &task_handle, resume_after.take()).await {
+                Ok(()) => return,
+                Err(stopped) => {
+                    error!(error = %stopped.error, "Persisted task timers are still not restored");
+                    resume_after = stopped.resume_after;
+                    wait = wait.saturating_mul(2).min(TIMER_RESUME_MOST);
+                }
+            }
+        }
+    });
+}
+
+fn spawn_queue_rearm(context: &Arc<DriverContext>, task_handle: &TaskHandle, shutdown: &Shutdown) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    shutdown.spawn(durable_rearm_loop(
+        Arc::downgrade(context),
+        task_handle.clone(),
+        shutdown.token(),
+    ));
+}
+
+async fn durable_rearm_loop(
+    context: Weak<DriverContext>,
+    task_handle: TaskHandle,
+    cancelled: CancellationToken,
+) {
+    let mut ticks = 0usize;
+    loop {
+        tokio::select! {
+            _ = cancelled.cancelled() => return,
+            _ = tokio::time::sleep(QUEUE_REARM_AFTER) => {}
+        }
+        let Some(context) = context.upgrade() else {
+            return;
+        };
+        ticks = ticks.saturating_add(1);
+        drive(RestoreDrainOperation::default(), &context).await.ok();
+        let refresh = aruna_ops_data::s3::object::metadata_drain::RestoreRefreshTimer::new();
+        if let Err(error) = drive(refresh, &context).await {
+            warn!(?error, "Failed to scan reference metadata refresh jobs");
+        }
+        let restore = aruna_ops_data::connectors::reference_prune::RestorePruneOperation::new();
+        if let Err(error) = drive(restore, &context).await {
+            warn!(%error, "Failed to restore connector reference pruning");
+        }
+        restore_outbox_timer(&context).await;
+        restore_publish_timer(&context, &task_handle).await;
+        restore_sync_timers(&context, &task_handle).await;
+        // Usage dirty markers are armed at startup and on every mutation; keep a slow backstop
+        // instead of scanning `NODE_STATS_KEYSPACE` every 5 seconds.
+        if ticks.is_multiple_of(USAGE_REARM_TICKS) {
+            restore_usage_timer(&context.storage_handle, &task_handle).await;
+        }
+        restore_watch_interest(&context, &task_handle).await;
+        restore_info_timer(&task_handle, aruna_core::heartbeat::INFO_PUBLISH_INTERVAL).await;
+        restore_notification_outbox(&context, &task_handle, None).await;
+        if let Err(error) = drive(ProjectionTimerOperation::new(), &context).await {
+            warn!(%error, "Failed to scan metadata pending projection markers");
+        }
+        // Dead letters retry on a minute-scale backoff, so sweeping every rearm
+        // tick would scan the keyspace far more often than it can yield work.
+        if ticks.is_multiple_of(DEAD_LETTER_TICKS) {
+            sweep_dead_letters(&context).await;
+        }
+        restore_materialization_timer(&context, &task_handle).await;
+        restore_graph_prune(&context, &task_handle).await;
+        restore_notification_prune(&context, &task_handle).await;
+        arm_drain_timer(&context).await;
+        arm_prune_timer(&context).await;
+        restore_mirror_timer(&context).await;
+        if let Err(error) = drive(
+            aruna_ops_work::jobs::repository::link_queue::LinkTimerOperation::new(),
+            &context,
+        )
+        .await
+        {
+            warn!(%error, "Failed to arm the repository link queue");
+        }
+    }
+}
+
+/// Arms the notification drain when outbox rows wait: within `shorten`, or else at the retry
+/// delay unless a drain runs already.
+async fn restore_notification_outbox(
+    context: &DriverContext,
+    task_handle: &TaskHandle,
+    shorten: Option<Duration>,
+) {
+    let context = DriverContext {
+        task_handle: Some(task_handle.clone()),
+        ..context.clone()
+    };
+    let restore = match shorten {
+        Some(after) => RestoreOutboxOperation::shorten(after),
+        None => RestoreOutboxOperation::probe(),
+    };
+    match drive(restore, &context).await {
+        Ok(true) if shorten.is_none() => {
+            let key = TaskKey::DrainNotificationOutbox;
+            let event = task_handle
+                .schedule_idle_timer(key, DELIVERY_RETRY_AFTER)
+                .await;
+            if let TaskEvent::Error { message, .. } = event {
+                warn!(message = %message, "Failed to restore notification outbox timer");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "Failed to restore notification outbox timer"),
+    }
+}
+
+/// The watch interest table of the stored digests; empty when they cannot be read.
+async fn interest_table(
+    context: &DriverContext,
+) -> aruna_core::structs::execution::notification_watch::WatchInterestTable {
+    drive(RebuildTableOperation::default(), context)
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%error, "Failed to scan watch interest digests");
+            Default::default()
+        })
+}
+
+/// Requests the watch interest publish when a dirty marker is left over.
+async fn restore_watch_interest(context: &DriverContext, task_handle: &TaskHandle) {
+    let context = DriverContext {
+        task_handle: Some(task_handle.clone()),
+        ..context.clone()
+    };
+    if let Err(error) = drive(InterestOperation::restore(), &context).await {
+        warn!(%error, "Failed to restore watch interest publish timer");
+    }
+}
+
+/// Arms the notification prune timer on the task handle the queues run on.
+async fn restore_notification_prune(context: &DriverContext, task_handle: &TaskHandle) {
+    let context = DriverContext {
+        task_handle: Some(task_handle.clone()),
+        ..context.clone()
+    };
+    let restore = RestorePruneOperation::new(unix_timestamp_millis());
+    if let Err(error) = drive(restore, &context).await {
+        warn!(%error, "Failed to restore notification prune timer");
+    }
+}
+
+// Parked materialization jobs come back on their own backoff, so a node that hit
+// the failure cap during a storm converges again without an operator or restart.
+async fn sweep_dead_letters(context: &DriverContext) {
+    if let Err(error) = drive(RequeueParkedOperation::new(), &context.bulk()).await {
+        warn!(error = ?error, "Failed to requeue metadata materialization dead letters");
+    }
+}
+
+async fn restore_materialization_timer(context: &DriverContext, task_handle: &TaskHandle) {
+    match drive(NextTimerOperation::new(), &context.bulk()).await {
+        Ok(None) => {}
+        Ok(Some(after)) => {
+            let effect = Effect::Task(TaskEffect::ResetTimer {
+                key: TaskKey::DrainMaterializationQueue,
+                after,
+            });
+            if let Event::Task(TaskEvent::Error { message, .. }) =
+                task_handle.send_effect(effect).await
+            {
+                warn!(message = %message, "Failed to restore metadata materialization timer");
+            }
+        }
+        Err(error) => warn!(error = ?error, "Failed to scan metadata materialization jobs"),
+    }
 }
 
 /// Re-arms the sync mirror repair timer; a failure waits for the next rearm tick.
