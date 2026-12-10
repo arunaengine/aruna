@@ -21,16 +21,6 @@ use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Step {
-    Settings,
-    Rows,
-    Page,
-    Access,
-    Run,
-    Save,
-}
-
 type ReissueTurn = Result<Next<bool>, KeyError>;
 
 /// Reopens member and token key requests at the current epoch for one page of grant or request
@@ -51,6 +41,52 @@ pub struct ReissueOperation {
     tokens: Vec<(String, [u8; 32])>,
     runs: Vec<KeyOperation>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Settings,
+    Rows,
+    Page,
+    Access,
+    Run,
+    Save,
+}
+
+impl Operation for ReissueOperation {
+    type Output = bool;
+    type Error = KeyError;
+
+    fn first(&mut self) -> ReissueTurn {
+        Ok(Next::Call(IoCall::Read(vec![(
+            BUCKET_ENCRYPTION_KEYSPACE,
+            self.bucket.as_bytes().to_vec().into(),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReissueTurn {
+        match self.step {
+            Step::Settings => {
+                let [value] = values::<1>(result)?;
+                self.settings_read(value)
+            }
+            Step::Rows => {
+                let [epoch, seen] = values::<2>(result)?;
+                self.rows_read(epoch, seen)
+            }
+            Step::Page => {
+                let (rows, _) = result.page()?;
+                self.page_read(rows)
+            }
+            Step::Access => Ok(self.access_read(result.values()?)),
+            Step::Run => {
+                let ran = result.child::<KeyResult, KeyError>()?;
+                self.ran(ran)
+            }
+            Step::Save => result.child::<bool, KeyError>()?.map(Next::Done),
+        }
+    }
+}
+
 impl ReissueOperation {
     pub fn new(bucket: String, auth: AuthContext, node: NodeId, now: u64, page: usize) -> Self {
         Self {
@@ -287,40 +323,6 @@ impl KeyOperation {
         let page =
             ReissueOperation::new(bucket, self.auth.clone(), self.node, self.now, MAX_REQUESTS);
         Some(IoCall::child(page))
-    }
-}
-impl Operation for ReissueOperation {
-    type Output = bool;
-    type Error = KeyError;
-
-    fn first(&mut self) -> ReissueTurn {
-        Ok(Next::Call(IoCall::Read(vec![(
-            BUCKET_ENCRYPTION_KEYSPACE,
-            self.bucket.as_bytes().to_vec().into(),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReissueTurn {
-        match self.step {
-            Step::Settings => {
-                let [value] = values::<1>(result)?;
-                self.settings_read(value)
-            }
-            Step::Rows => {
-                let [epoch, seen] = values::<2>(result)?;
-                self.rows_read(epoch, seen)
-            }
-            Step::Page => {
-                let (rows, _) = result.page()?;
-                self.page_read(rows)
-            }
-            Step::Access => Ok(self.access_read(result.values()?)),
-            Step::Run => {
-                let ran = result.child::<KeyResult, KeyError>()?;
-                self.ran(ran)
-            }
-            Step::Save => result.child::<bool, KeyError>()?.map(Next::Done),
-        }
     }
 }
 
