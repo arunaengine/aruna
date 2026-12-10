@@ -107,23 +107,6 @@ pub struct GroupJoinOperation {
     authorized: bool,
 }
 
-impl GroupJoinOperation {
-    pub fn new(input: GroupJoinInput) -> Self {
-        Self {
-            input,
-            authorized: false,
-        }
-    }
-
-    fn change(&mut self) -> Next<JoinRequestState> {
-        self.authorized = true;
-        let input = self.input.clone();
-        let seed = self.input.actor.user_id.to_bytes();
-        let build = move || JoinWrite::new(input.clone());
-        Next::Call(IoCall::retry_with(build, &seed))
-    }
-}
-
 impl Operation for GroupJoinOperation {
     type Output = JoinRequestState;
     type Error = GroupJoinError;
@@ -164,14 +147,21 @@ impl Operation for GroupJoinOperation {
     }
 }
 
-/// What the join transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-    Fence,
-    Marks,
+impl GroupJoinOperation {
+    pub fn new(input: GroupJoinInput) -> Self {
+        Self {
+            input,
+            authorized: false,
+        }
+    }
+
+    fn change(&mut self) -> Next<JoinRequestState> {
+        self.authorized = true;
+        let input = self.input.clone();
+        let seed = self.input.actor.user_id.to_bytes();
+        let build = move || JoinWrite::new(input.clone());
+        Next::Call(IoCall::retry_with(build, &seed))
+    }
 }
 
 /// Reads the group's documents and applies the join step in one write transaction, with the
@@ -187,6 +177,85 @@ struct JoinWrite {
     result: Option<JoinRequestState>,
     marks: DueMarks,
     ids: IdMint,
+}
+
+/// What the join transaction waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Read,
+    Write,
+    Delete,
+    Fence,
+    Marks,
+}
+
+impl Operation for JoinWrite {
+    type Output = JoinRequestState;
+    type Error = GroupJoinError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        u32::from(super::CONFLICT_RETRIES)
+    }
+
+    fn first(&mut self) -> Result<Next<JoinRequestState>, GroupJoinError> {
+        let group_key: Key = self.input.group_id.to_bytes().to_vec().into();
+        let target = AdminDocumentTarget::Group {
+            group_id: self.input.group_id,
+        };
+        Ok(Next::Call(IoCall::Read(vec![
+            (GROUP_KEYSPACE, group_key.clone()),
+            (AUTH_KEYSPACE, group_key),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
+            (
+                REALM_CONFIG_KEYSPACE,
+                self.input.actor.realm_id.as_bytes().to_vec().into(),
+            ),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<JoinRequestState>, GroupJoinError> {
+        match self.stage {
+            Stage::Read => match result {
+                IoResult::Values(values) => self.mutate(values),
+                _ => Err(GroupJoinError::UnexpectedEvent),
+            },
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.after_writes()
+            }
+            Stage::Fence => {
+                let IoResult::Values(values) = result else {
+                    return Err(GroupJoinError::UnexpectedEvent);
+                };
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(GroupJoinError::PlacementFenced);
+                }
+                self.after_fence()
+            }
+            Stage::Marks => match self.marks.next(result, true) {
+                Ok(Some(call)) => Ok(Next::Call(call)),
+                Ok(None) => self.finish(),
+                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
+            },
+        }
+    }
 }
 
 impl JoinWrite {
@@ -469,75 +538,6 @@ fn normalized(value: &Option<String>) -> Option<String> {
         .as_ref()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-}
-
-impl Operation for JoinWrite {
-    type Output = JoinRequestState;
-    type Error = GroupJoinError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        u32::from(super::CONFLICT_RETRIES)
-    }
-
-    fn first(&mut self) -> Result<Next<JoinRequestState>, GroupJoinError> {
-        let group_key: Key = self.input.group_id.to_bytes().to_vec().into();
-        let target = AdminDocumentTarget::Group {
-            group_id: self.input.group_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![
-            (GROUP_KEYSPACE, group_key.clone()),
-            (AUTH_KEYSPACE, group_key),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-            (
-                REALM_CONFIG_KEYSPACE,
-                self.input.actor.realm_id.as_bytes().to_vec().into(),
-            ),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<JoinRequestState>, GroupJoinError> {
-        match self.stage {
-            Stage::Read => match result {
-                IoResult::Values(values) => self.mutate(values),
-                _ => Err(GroupJoinError::UnexpectedEvent),
-            },
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.after_writes()
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(GroupJoinError::UnexpectedEvent);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(GroupJoinError::PlacementFenced);
-                }
-                self.after_fence()
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
-        }
-    }
 }
 
 #[cfg(test)]
