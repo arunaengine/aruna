@@ -24,142 +24,6 @@ pub const CACHED_LIMIT: u32 = 64 * 1024;
 pub const CONFIRMED_FLAG: u32 = 0x8000_0000;
 pub const NON_PNFS_FLAG: u32 = 0x0001_0000;
 
-/// `channel_attrs4` without the RDMA list, which this TCP server never uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChannelAttributes {
-    pub header_pad: u32,
-    pub max_request: u32,
-    pub max_response: u32,
-    pub max_cached: u32,
-    pub max_operations: u32,
-    pub max_requests: u32,
-}
-
-impl ChannelAttributes {
-    /// Clamps a client proposal to what this server can hold.
-    pub fn negotiate(proposed: &Self, max_request: u32, max_response: u32) -> Self {
-        Self {
-            header_pad: 0,
-            max_request: proposed.max_request.clamp(1024, max_request),
-            max_response: proposed.max_response.clamp(1024, max_response),
-            max_cached: proposed.max_cached.min(CACHED_LIMIT),
-            max_operations: proposed.max_operations.clamp(2, OPERATION_LIMIT),
-            max_requests: proposed.max_requests.clamp(1, SLOT_LIMIT),
-        }
-    }
-}
-
-/// The size and length of one compound, checked against the session limits before it runs.
-#[derive(Clone, Copy, Debug)]
-pub struct RequestShape {
-    pub size: usize,
-    pub operations: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct Client {
-    pub client_id: u64,
-    pub host_id: Ulid,
-    pub owner: Bytes,
-    pub verifier: [u8; 8],
-    pub principal: RpcPrincipal,
-    pub confirmed: bool,
-    /// The CREATE_SESSION sequence id the next new session must carry.
-    pub sequence: u32,
-    pub created: Option<CreatedSession>,
-    pub reclaim_complete: bool,
-    pub renewed: Instant,
-}
-
-/// A CREATE_SESSION result, kept for its replay.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CreatedSession {
-    pub session_id: [u8; 16],
-    pub sequence: u32,
-    pub flags: u32,
-    pub fore: ChannelAttributes,
-    pub back: ChannelAttributes,
-}
-
-#[derive(Clone, Debug)]
-pub enum SlotReply {
-    Empty,
-    Cached {
-        digest: [u8; 32],
-        bytes: Bytes,
-        grant: Box<ReplayGrant>,
-    },
-    /// The reply was not kept; a retry gets RETRY_UNCACHED_REP after its SEQUENCE.
-    Uncached {
-        digest: [u8; 32],
-    },
-}
-
-#[derive(Clone, Debug)]
-pub struct Slot {
-    pub sequence: u32,
-    pub busy: bool,
-    pub reply: SlotReply,
-}
-
-#[derive(Clone, Debug)]
-pub struct Session {
-    pub client_id: u64,
-    pub host_id: Ulid,
-    pub fore: ChannelAttributes,
-    pub slots: Vec<Slot>,
-    pub connections: HashSet<u64>,
-}
-
-/// What SEQUENCE decided for one slot.
-#[derive(Clone, Debug)]
-pub enum SlotDecision {
-    /// A new request: run it; the slot is busy until `finish`.
-    Execute {
-        client_id: u64,
-        fore: ChannelAttributes,
-        highest: u32,
-    },
-    /// A retry of a cached reply; its grant must be rechecked before release.
-    Replay {
-        bytes: Bytes,
-        grant: Box<ReplayGrant>,
-    },
-    /// A retry of a reply that was not kept: SEQUENCE succeeds and the next operation gets
-    /// RETRY_UNCACHED_REP (RFC 8881 section 2.10.6.1.3).
-    Uncached {
-        client_id: u64,
-        highest: u32,
-    },
-    Fail(NfsStat4),
-}
-
-#[derive(Clone, Debug)]
-pub struct ExchangeResult {
-    pub client_id: u64,
-    pub sequence: u32,
-    pub confirmed: bool,
-}
-
-/// One SEQUENCE request as the table sees it.
-#[derive(Clone, Copy, Debug)]
-pub struct SlotRequest {
-    pub session: [u8; 16],
-    pub slot: u32,
-    pub sequence: u32,
-    pub highest: u32,
-    pub digest: [u8; 32],
-    pub shape: RequestShape,
-}
-
-/// Who sends a session operation: the enrolled host, its connection and its RPC principal.
-#[derive(Clone, Copy, Debug)]
-pub struct Sender<'a> {
-    pub host_id: Ulid,
-    pub connection: u64,
-    pub principal: &'a RpcPrincipal,
-}
-
 pub struct SessionTable {
     boot: u32,
     next_client: u32,
@@ -516,6 +380,142 @@ impl SessionTable {
         }
         clients
     }
+}
+
+/// `channel_attrs4` without the RDMA list, which this TCP server never uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelAttributes {
+    pub header_pad: u32,
+    pub max_request: u32,
+    pub max_response: u32,
+    pub max_cached: u32,
+    pub max_operations: u32,
+    pub max_requests: u32,
+}
+
+impl ChannelAttributes {
+    /// Clamps a client proposal to what this server can hold.
+    pub fn negotiate(proposed: &Self, max_request: u32, max_response: u32) -> Self {
+        Self {
+            header_pad: 0,
+            max_request: proposed.max_request.clamp(1024, max_request),
+            max_response: proposed.max_response.clamp(1024, max_response),
+            max_cached: proposed.max_cached.min(CACHED_LIMIT),
+            max_operations: proposed.max_operations.clamp(2, OPERATION_LIMIT),
+            max_requests: proposed.max_requests.clamp(1, SLOT_LIMIT),
+        }
+    }
+}
+
+/// The size and length of one compound, checked against the session limits before it runs.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestShape {
+    pub size: usize,
+    pub operations: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub client_id: u64,
+    pub host_id: Ulid,
+    pub owner: Bytes,
+    pub verifier: [u8; 8],
+    pub principal: RpcPrincipal,
+    pub confirmed: bool,
+    /// The CREATE_SESSION sequence id the next new session must carry.
+    pub sequence: u32,
+    pub created: Option<CreatedSession>,
+    pub reclaim_complete: bool,
+    pub renewed: Instant,
+}
+
+/// A CREATE_SESSION result, kept for its replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedSession {
+    pub session_id: [u8; 16],
+    pub sequence: u32,
+    pub flags: u32,
+    pub fore: ChannelAttributes,
+    pub back: ChannelAttributes,
+}
+
+#[derive(Clone, Debug)]
+pub enum SlotReply {
+    Empty,
+    Cached {
+        digest: [u8; 32],
+        bytes: Bytes,
+        grant: Box<ReplayGrant>,
+    },
+    /// The reply was not kept; a retry gets RETRY_UNCACHED_REP after its SEQUENCE.
+    Uncached {
+        digest: [u8; 32],
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Slot {
+    pub sequence: u32,
+    pub busy: bool,
+    pub reply: SlotReply,
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub client_id: u64,
+    pub host_id: Ulid,
+    pub fore: ChannelAttributes,
+    pub slots: Vec<Slot>,
+    pub connections: HashSet<u64>,
+}
+
+/// What SEQUENCE decided for one slot.
+#[derive(Clone, Debug)]
+pub enum SlotDecision {
+    /// A new request: run it; the slot is busy until `finish`.
+    Execute {
+        client_id: u64,
+        fore: ChannelAttributes,
+        highest: u32,
+    },
+    /// A retry of a cached reply; its grant must be rechecked before release.
+    Replay {
+        bytes: Bytes,
+        grant: Box<ReplayGrant>,
+    },
+    /// A retry of a reply that was not kept: SEQUENCE succeeds and the next operation gets
+    /// RETRY_UNCACHED_REP (RFC 8881 section 2.10.6.1.3).
+    Uncached {
+        client_id: u64,
+        highest: u32,
+    },
+    Fail(NfsStat4),
+}
+
+#[derive(Clone, Debug)]
+pub struct ExchangeResult {
+    pub client_id: u64,
+    pub sequence: u32,
+    pub confirmed: bool,
+}
+
+/// One SEQUENCE request as the table sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct SlotRequest {
+    pub session: [u8; 16],
+    pub slot: u32,
+    pub sequence: u32,
+    pub highest: u32,
+    pub digest: [u8; 32],
+    pub shape: RequestShape,
+}
+
+/// Who sends a session operation: the enrolled host, its connection and its RPC principal.
+#[derive(Clone, Copy, Debug)]
+pub struct Sender<'a> {
+    pub host_id: Ulid,
+    pub connection: u64,
+    pub principal: &'a RpcPrincipal,
 }
 
 /// The CREATE_SESSION inputs after decoding.
