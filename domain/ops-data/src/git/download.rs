@@ -36,242 +36,6 @@ use aruna_core::replication_protocol::{BaoReadRequest, BaoReadTarget};
 
 type Document = MetadataRegistryRecord;
 
-/// What the pending call of reading a pack answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PackStep {
-    Stored,
-    Copy,
-    Open,
-    Collect,
-    Publish,
-}
-
-/// The bytes of a pack `owner` names first. A pack this node still keeps only as an object
-/// from before packs moved into Fjall is moved there once and replicated.
-pub(super) fn pack_bytes(
-    node: Option<NodeId>,
-    document: &Document,
-    pack: &GitPack,
-    owner: &GitRecord,
-) -> PackBytesOperation {
-    PackBytesOperation {
-        node,
-        document: document.clone(),
-        pack: pack.clone(),
-        owner: owner.clone(),
-        step: PackStep::Stored,
-        bytes: None,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct PackBytesOperation {
-    node: Option<NodeId>,
-    document: Document,
-    pack: GitPack,
-    owner: GitRecord,
-    step: PackStep,
-    bytes: Option<Bytes>,
-}
-
-impl Operation for PackBytesOperation {
-    type Output = Bytes;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<Bytes>, GitError> {
-        let digest = self.pack.digest().ok_or(GitError::Invalid)?;
-        let key = git_pack_key(self.document.document_id, &digest).to_vec();
-        let load = records::load::<GitPackRecord>(GIT_PACK_KEYSPACE, key);
-        Ok(Next::Call(IoCall::child(load)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Bytes>, GitError> {
-        match self.step {
-            PackStep::Stored => {
-                if let Some(stored) = result.child::<Option<GitPackRecord>, GitError>()?? {
-                    return Ok(Next::Done(stored.bytes));
-                }
-                self.step = PackStep::Copy;
-                let copy = objects::copy(&self.document, &self.pack.sha256);
-                Ok(Next::Call(IoCall::child(copy)))
-            }
-            PackStep::Copy => {
-                let object = result.child::<Option<StoredObject>, GitError>()??;
-                let object = object.ok_or(GitError::Unavailable)?;
-                let auth = super::project::author(self.owner.user_id);
-                self.step = PackStep::Open;
-                let read = open(self.node, &auth, &self.document, &object, &[]);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            PackStep::Open => {
-                let blob = result.child::<Blob, GitError>()??;
-                self.step = PackStep::Collect;
-                Ok(Next::Call(collect_call(blob, self.pack.size)))
-            }
-            PackStep::Collect => {
-                let bytes = collected(result)?;
-                // A longer stream was cut at the size, so it fails this check too.
-                if objects::describe_pack(&bytes).ok().as_ref() != Some(&self.pack) {
-                    return Err(GitError::Invalid);
-                }
-                let record = publish::pack_record(&self.owner, bytes.clone());
-                self.bytes = Some(bytes);
-                self.step = PackStep::Publish;
-                let stored = publish::publish_pack(self.node, &self.document, record);
-                Ok(Next::Call(IoCall::child(stored)))
-            }
-            PackStep::Publish => {
-                result.child::<(), GitError>()??;
-                Ok(Next::Done(self.bytes.take().ok_or(IoError::Unfinished)?))
-            }
-        }
-    }
-}
-
-/// Opens exact bytes: this node's copy, the recording node's version, or any holder's copy.
-pub(super) fn open(
-    node: Option<NodeId>,
-    auth: &AuthContext,
-    document: &Document,
-    object: &StoredObject,
-    holders: &[NodeId],
-) -> OpenBlobOperation {
-    OpenBlobOperation {
-        node,
-        auth: auth.clone(),
-        document: document.clone(),
-        object: object.clone(),
-        holders: holders.to_vec(),
-        sources: VecDeque::new(),
-        local: false,
-        copied: false,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct OpenBlobOperation {
-    node: Option<NodeId>,
-    auth: AuthContext,
-    document: Document,
-    object: StoredObject,
-    holders: Vec<NodeId>,
-    sources: VecDeque<(NodeId, BaoReadTarget)>,
-    local: bool,
-    copied: bool,
-}
-
-type OpenTurn = Result<Next<Blob>, GitError>;
-
-impl OpenBlobOperation {
-    fn read_local(&mut self, own: &StoredObject, node: NodeId) -> OpenTurn {
-        let input = GetObjectInput {
-            bucket: own.bucket.clone(),
-            key: own.key.clone(),
-            version_id: Some(own.version_id),
-            range: None,
-            group_id: own.group_id.ok_or(GitError::Unavailable)?,
-            user_identity: self.auth.user_id,
-            realm_id: self.auth.realm_id,
-            node_id: node,
-        };
-        self.local = true;
-        let restrictions = self.auth.path_restrictions.clone();
-        let read = GetRoutedOperation::new(input, restrictions, None);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next_source(&mut self) -> OpenTurn {
-        let (source, target) = self.sources.pop_front().ok_or(GitError::Unavailable)?;
-        let request = BaoReadRequest {
-            auth_context: self.auth.clone(),
-            realm_id: self.auth.realm_id,
-            target,
-            expected_blake3: Some(self.object.blake3),
-            metadata_only: false,
-            destination: None,
-            known_refs: Vec::new(),
-            range: None,
-            disallow_encrypted: false,
-        };
-        let read = ManagedReadOperation::new(source, request);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-}
-
-impl Operation for OpenBlobOperation {
-    type Output = Blob;
-    type Error = GitError;
-
-    fn first(&mut self) -> OpenTurn {
-        self.node.ok_or(GitError::Unavailable)?;
-        let copy = objects::copy(&self.document, &self.object.sha256);
-        Ok(Next::Call(IoCall::child(copy)))
-    }
-
-    fn next(&mut self, result: IoResult) -> OpenTurn {
-        let node = self.node.ok_or(GitError::Unavailable)?;
-        if !self.copied {
-            self.copied = true;
-            let own = result.child::<Option<StoredObject>, GitError>()??;
-            let here = (self.object.node_id == node).then(|| self.object.clone());
-            if let Some(own) = own.or(here) {
-                return self.read_local(&own, node);
-            }
-            let object = &self.object;
-            let exact = BaoReadTarget::ExactVersion(VersionedObjectArn {
-                realm_id: self.auth.realm_id,
-                node_id: object.node_id,
-                bucket: object.bucket.clone(),
-                key: object.key.clone(),
-                version: object.version_id,
-            });
-            let others = (self.holders.iter())
-                .filter(|holder| **holder != node && **holder != object.node_id)
-                .map(|holder| (*holder, BaoReadTarget::Blake3(object.blake3)));
-            self.sources = std::iter::once((object.node_id, exact))
-                .chain(others)
-                .collect();
-            return self.next_source();
-        }
-        if self.local {
-            let read = result.child::<GetObjectResult, GetObjectError>()?;
-            return Ok(Next::Done(read.map_err(|_| GitError::Unavailable)?.blob));
-        }
-        match result.child::<BaoReadOutput, BaoReadError>()? {
-            Ok(BaoReadOutput::Stream { blob, size, .. }) if size == self.object.size => {
-                Ok(Next::Done(blob))
-            }
-            _ => self.next_source(),
-        }
-    }
-}
-
-/// Resolves a distributed version within the resolver's budget.
-pub(super) fn version_call(ids: NodeRealm, version_id: Ulid) -> IoCall {
-    let resolve = child_member(resolve_bounded(ids, version_id));
-    group_call(vec![resolve], 1, Some(RESOLVE_BUDGET))
-}
-
-/// What a [`version_call`] found; a run that did not finish finds nothing.
-pub(super) fn version_answer(result: IoResult) -> Result<Option<ResolvedVersion>, GitError> {
-    let answer = (group_results(result)?.pop())
-        .and_then(member_outcome::<GlobalResolution, IoError>)
-        .unwrap_or(Err(IoError::Unfinished));
-    Ok(version_found(answer))
-}
-
-/// What the pending call of a download answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DownloadStep {
-    Repository,
-    Locate,
-    Permit,
-    Copy,
-    Holders,
-    SetHolders,
-    Open,
-}
-
 /// Streams LFS content after authorizing the original object. Content held elsewhere is
 /// relayed from its node and not stored here.
 pub fn download(ids: NodeRealm, auth: &AuthContext, id: Ulid, oid: &str) -> DownloadOperation {
@@ -303,31 +67,16 @@ pub struct DownloadOperation {
 
 type DownloadTurn = Result<Next<(Blob, u64)>, GitError>;
 
-impl DownloadOperation {
-    fn node(&self) -> Option<NodeId> {
-        self.ids.map(|(node_id, _)| node_id)
-    }
-
-    fn document(&self) -> Result<&Document, IoError> {
-        self.document.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn original(&self) -> Result<&StoredObject, IoError> {
-        self.original.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn open_object(&mut self, object: &StoredObject, holders: &[NodeId]) -> DownloadTurn {
-        self.size = object.size;
-        self.step = DownloadStep::Open;
-        let read = open(self.node(), &self.auth, self.document()?, object, holders);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn open_original(&mut self) -> DownloadTurn {
-        let original = self.original()?.clone();
-        let holders = std::mem::take(&mut self.holders);
-        self.open_object(&original, &holders)
-    }
+/// What the pending call of a download answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DownloadStep {
+    Repository,
+    Locate,
+    Permit,
+    Copy,
+    Holders,
+    SetHolders,
+    Open,
 }
 
 impl Operation for DownloadOperation {
@@ -400,6 +149,257 @@ impl Operation for DownloadOperation {
             }
         }
     }
+}
+
+impl DownloadOperation {
+    fn node(&self) -> Option<NodeId> {
+        self.ids.map(|(node_id, _)| node_id)
+    }
+
+    fn document(&self) -> Result<&Document, IoError> {
+        self.document.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn original(&self) -> Result<&StoredObject, IoError> {
+        self.original.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn open_object(&mut self, object: &StoredObject, holders: &[NodeId]) -> DownloadTurn {
+        self.size = object.size;
+        self.step = DownloadStep::Open;
+        let read = open(self.node(), &self.auth, self.document()?, object, holders);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn open_original(&mut self) -> DownloadTurn {
+        let original = self.original()?.clone();
+        let holders = std::mem::take(&mut self.holders);
+        self.open_object(&original, &holders)
+    }
+}
+
+/// Opens exact bytes: this node's copy, the recording node's version, or any holder's copy.
+pub(super) fn open(
+    node: Option<NodeId>,
+    auth: &AuthContext,
+    document: &Document,
+    object: &StoredObject,
+    holders: &[NodeId],
+) -> OpenBlobOperation {
+    OpenBlobOperation {
+        node,
+        auth: auth.clone(),
+        document: document.clone(),
+        object: object.clone(),
+        holders: holders.to_vec(),
+        sources: VecDeque::new(),
+        local: false,
+        copied: false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct OpenBlobOperation {
+    node: Option<NodeId>,
+    auth: AuthContext,
+    document: Document,
+    object: StoredObject,
+    holders: Vec<NodeId>,
+    sources: VecDeque<(NodeId, BaoReadTarget)>,
+    local: bool,
+    copied: bool,
+}
+
+type OpenTurn = Result<Next<Blob>, GitError>;
+
+impl Operation for OpenBlobOperation {
+    type Output = Blob;
+    type Error = GitError;
+
+    fn first(&mut self) -> OpenTurn {
+        self.node.ok_or(GitError::Unavailable)?;
+        let copy = objects::copy(&self.document, &self.object.sha256);
+        Ok(Next::Call(IoCall::child(copy)))
+    }
+
+    fn next(&mut self, result: IoResult) -> OpenTurn {
+        let node = self.node.ok_or(GitError::Unavailable)?;
+        if !self.copied {
+            self.copied = true;
+            let own = result.child::<Option<StoredObject>, GitError>()??;
+            let here = (self.object.node_id == node).then(|| self.object.clone());
+            if let Some(own) = own.or(here) {
+                return self.read_local(&own, node);
+            }
+            let object = &self.object;
+            let exact = BaoReadTarget::ExactVersion(VersionedObjectArn {
+                realm_id: self.auth.realm_id,
+                node_id: object.node_id,
+                bucket: object.bucket.clone(),
+                key: object.key.clone(),
+                version: object.version_id,
+            });
+            let others = (self.holders.iter())
+                .filter(|holder| **holder != node && **holder != object.node_id)
+                .map(|holder| (*holder, BaoReadTarget::Blake3(object.blake3)));
+            self.sources = std::iter::once((object.node_id, exact))
+                .chain(others)
+                .collect();
+            return self.next_source();
+        }
+        if self.local {
+            let read = result.child::<GetObjectResult, GetObjectError>()?;
+            return Ok(Next::Done(read.map_err(|_| GitError::Unavailable)?.blob));
+        }
+        match result.child::<BaoReadOutput, BaoReadError>()? {
+            Ok(BaoReadOutput::Stream { blob, size, .. }) if size == self.object.size => {
+                Ok(Next::Done(blob))
+            }
+            _ => self.next_source(),
+        }
+    }
+}
+
+impl OpenBlobOperation {
+    fn read_local(&mut self, own: &StoredObject, node: NodeId) -> OpenTurn {
+        let input = GetObjectInput {
+            bucket: own.bucket.clone(),
+            key: own.key.clone(),
+            version_id: Some(own.version_id),
+            range: None,
+            group_id: own.group_id.ok_or(GitError::Unavailable)?,
+            user_identity: self.auth.user_id,
+            realm_id: self.auth.realm_id,
+            node_id: node,
+        };
+        self.local = true;
+        let restrictions = self.auth.path_restrictions.clone();
+        let read = GetRoutedOperation::new(input, restrictions, None);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next_source(&mut self) -> OpenTurn {
+        let (source, target) = self.sources.pop_front().ok_or(GitError::Unavailable)?;
+        let request = BaoReadRequest {
+            auth_context: self.auth.clone(),
+            realm_id: self.auth.realm_id,
+            target,
+            expected_blake3: Some(self.object.blake3),
+            metadata_only: false,
+            destination: None,
+            known_refs: Vec::new(),
+            range: None,
+            disallow_encrypted: false,
+        };
+        let read = ManagedReadOperation::new(source, request);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+}
+
+/// The bytes of a pack `owner` names first. A pack this node still keeps only as an object
+/// from before packs moved into Fjall is moved there once and replicated.
+pub(super) fn pack_bytes(
+    node: Option<NodeId>,
+    document: &Document,
+    pack: &GitPack,
+    owner: &GitRecord,
+) -> PackBytesOperation {
+    PackBytesOperation {
+        node,
+        document: document.clone(),
+        pack: pack.clone(),
+        owner: owner.clone(),
+        step: PackStep::Stored,
+        bytes: None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct PackBytesOperation {
+    node: Option<NodeId>,
+    document: Document,
+    pack: GitPack,
+    owner: GitRecord,
+    step: PackStep,
+    bytes: Option<Bytes>,
+}
+
+/// What the pending call of reading a pack answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PackStep {
+    Stored,
+    Copy,
+    Open,
+    Collect,
+    Publish,
+}
+
+impl Operation for PackBytesOperation {
+    type Output = Bytes;
+    type Error = GitError;
+
+    fn first(&mut self) -> Result<Next<Bytes>, GitError> {
+        let digest = self.pack.digest().ok_or(GitError::Invalid)?;
+        let key = git_pack_key(self.document.document_id, &digest).to_vec();
+        let load = records::load::<GitPackRecord>(GIT_PACK_KEYSPACE, key);
+        Ok(Next::Call(IoCall::child(load)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Bytes>, GitError> {
+        match self.step {
+            PackStep::Stored => {
+                if let Some(stored) = result.child::<Option<GitPackRecord>, GitError>()?? {
+                    return Ok(Next::Done(stored.bytes));
+                }
+                self.step = PackStep::Copy;
+                let copy = objects::copy(&self.document, &self.pack.sha256);
+                Ok(Next::Call(IoCall::child(copy)))
+            }
+            PackStep::Copy => {
+                let object = result.child::<Option<StoredObject>, GitError>()??;
+                let object = object.ok_or(GitError::Unavailable)?;
+                let auth = super::project::author(self.owner.user_id);
+                self.step = PackStep::Open;
+                let read = open(self.node, &auth, &self.document, &object, &[]);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            PackStep::Open => {
+                let blob = result.child::<Blob, GitError>()??;
+                self.step = PackStep::Collect;
+                Ok(Next::Call(collect_call(blob, self.pack.size)))
+            }
+            PackStep::Collect => {
+                let bytes = collected(result)?;
+                // A longer stream was cut at the size, so it fails this check too.
+                if objects::describe_pack(&bytes).ok().as_ref() != Some(&self.pack) {
+                    return Err(GitError::Invalid);
+                }
+                let record = publish::pack_record(&self.owner, bytes.clone());
+                self.bytes = Some(bytes);
+                self.step = PackStep::Publish;
+                let stored = publish::publish_pack(self.node, &self.document, record);
+                Ok(Next::Call(IoCall::child(stored)))
+            }
+            PackStep::Publish => {
+                result.child::<(), GitError>()??;
+                Ok(Next::Done(self.bytes.take().ok_or(IoError::Unfinished)?))
+            }
+        }
+    }
+}
+
+/// Resolves a distributed version within the resolver's budget.
+pub(super) fn version_call(ids: NodeRealm, version_id: Ulid) -> IoCall {
+    let resolve = child_member(resolve_bounded(ids, version_id));
+    group_call(vec![resolve], 1, Some(RESOLVE_BUDGET))
+}
+
+/// What a [`version_call`] found; a run that did not finish finds nothing.
+pub(super) fn version_answer(result: IoResult) -> Result<Option<ResolvedVersion>, GitError> {
+    let answer = (group_results(result)?.pop())
+        .and_then(member_outcome::<GlobalResolution, IoError>)
+        .unwrap_or(Err(IoError::Unfinished));
+    Ok(version_found(answer))
 }
 
 #[cfg(test)]
