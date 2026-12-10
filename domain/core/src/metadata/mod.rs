@@ -51,9 +51,6 @@ pub fn is_rocrate_specification(iri: &str) -> bool {
             || iri.starts_with("https://w3id.org/workflowhub/workflow-ro-crate/"))
 }
 
-#[cfg(test)]
-mod specification_tests;
-
 /// Credential a forwarded metadata or job-control request carries to the holder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthToken {
@@ -1950,6 +1947,9 @@ pub struct ProfileValidationStatus {
     /// merge can leave the displayed revision behind the newest event.
     pub dataset_digest: Option<[u8; 32]>,
 }
+
+#[cfg(test)]
+mod specification_tests;
 
 #[cfg(test)]
 mod tests;
