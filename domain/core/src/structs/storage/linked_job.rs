@@ -11,6 +11,55 @@ use crate::types::GroupId;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+/// The one job of a bucket, keyed by bucket name; a finished or aborted job stays until the
+/// next one replaces it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedJob {
+    pub id: Ulid,
+    pub task: LinkedTask,
+    pub group_id: GroupId,
+    /// The caller the job runs as; each key is checked against it when the job reaches it.
+    pub auth: AuthContext,
+    pub node_id: NodeId,
+    pub grant: TokenGrant,
+    pub state: LinkedState,
+    /// Last bucket key handled; the next page starts after it.
+    pub cursor: Option<String>,
+    /// Keys the task selected when it started, or a lower bound when `counted` is false.
+    pub total: u64,
+    pub counted: bool,
+    /// Keys changed, keys left as they are with a reason, and keys that failed.
+    pub done: u64,
+    pub skipped: u64,
+    pub failed: u64,
+    /// Why the job waits before its next page, such as a running import.
+    pub waiting: Option<String>,
+    pub started_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+}
+
+impl LinkedJob {
+    /// Whether the job still holds its bucket: running or paused.
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, LinkedState::Running | LinkedState::Paused)
+    }
+
+    /// Keys the job has not reached yet.
+    pub fn remaining(&self) -> u64 {
+        let reached = self.done + self.skipped + self.failed;
+        self.total.saturating_sub(reached)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
 /// What a remap selects and where each selected key goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemapPlan {
@@ -103,55 +152,6 @@ pub enum LinkedState {
     /// Stopped for good by its caller; what it finished stays.
     Aborted,
     Finished,
-}
-
-/// The one job of a bucket, keyed by bucket name; a finished or aborted job stays until the
-/// next one replaces it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkedJob {
-    pub id: Ulid,
-    pub task: LinkedTask,
-    pub group_id: GroupId,
-    /// The caller the job runs as; each key is checked against it when the job reaches it.
-    pub auth: AuthContext,
-    pub node_id: NodeId,
-    pub grant: TokenGrant,
-    pub state: LinkedState,
-    /// Last bucket key handled; the next page starts after it.
-    pub cursor: Option<String>,
-    /// Keys the task selected when it started, or a lower bound when `counted` is false.
-    pub total: u64,
-    pub counted: bool,
-    /// Keys changed, keys left as they are with a reason, and keys that failed.
-    pub done: u64,
-    pub skipped: u64,
-    pub failed: u64,
-    /// Why the job waits before its next page, such as a running import.
-    pub waiting: Option<String>,
-    pub started_at_ms: u64,
-    pub updated_at_ms: u64,
-    pub finished_at_ms: Option<u64>,
-}
-
-impl LinkedJob {
-    /// Whether the job still holds its bucket: running or paused.
-    pub fn is_active(&self) -> bool {
-        matches!(self.state, LinkedState::Running | LinkedState::Paused)
-    }
-
-    /// Keys the job has not reached yet.
-    pub fn remaining(&self) -> u64 {
-        let reached = self.done + self.skipped + self.failed;
-        self.total.saturating_sub(reached)
-    }
-
-    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(self)?)
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        Ok(postcard::from_bytes(bytes)?)
-    }
 }
 
 #[cfg(test)]
