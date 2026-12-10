@@ -98,6 +98,97 @@ pub struct TableBucketPage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct TableInspectParams {
+    /// Sample rows to return, 50 by default.
+    pub rows: Option<u64>,
+    /// The snapshot to read; the current one, or the release's, when absent.
+    pub snapshot_id: Option<i64>,
+    /// A release label, read exactly as it was published.
+    pub release: Option<String>,
+}
+
+/// The schema and first rows of one table snapshot.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TableInspectReport {
+    pub metadata_location: String,
+    pub snapshot_id: Option<i64>,
+    #[serde(flatten)]
+    pub sample: SqlRows,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TableReleaseRequest {
+    /// The release label: letters, digits, `.`, `_` and `-`.
+    pub label: String,
+    /// Where the release came from, such as its DOI.
+    #[serde(default)]
+    pub upstream: Vec<BucketIdentifierBody>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TableReleaseResponse {
+    /// The server-chosen crate key, `_releases/<namespace>/<table>/<label>.rocrate.json`.
+    pub key: String,
+    pub version_id: String,
+    pub files: usize,
+    pub replayed: bool,
+    pub metadata_location: String,
+    pub snapshot_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TableCollectRequest {
+    /// Hours a replaced or unreferenced file stays readable; 72 by default, at least 1.
+    pub grace_hours: Option<u64>,
+    /// Expires the snapshots committed more than this many hours ago, but the current one and
+    /// those a branch or tag names.
+    pub expire_after_hours: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TableCollectReport {
+    pub expired_snapshots: usize,
+    /// Versions permanently deleted, their bytes and quota freed.
+    pub purged: usize,
+    /// Versions a release pins, which stay.
+    pub pinned: usize,
+    /// Versions still reachable, inside the grace or kept as the pointer head.
+    pub retained: usize,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TableIngestRequest {
+    /// The bucket the source is read from.
+    pub source_bucket: String,
+    /// One key, every object of one format below a prefix, or an Iceberg table.
+    pub source: TableSource,
+    /// Columns the rows are sorted by, so row group statistics prune lookups.
+    #[serde(default)]
+    pub sort_by: Vec<String>,
+    /// Columns that get Bloom filters for exact-key lookups.
+    #[serde(default)]
+    pub lookup: Vec<String>,
+    /// About this many bytes per written file; 128 MiB by default.
+    pub target_bytes: Option<u64>,
+    /// An ordinary bucket of the table's group on this node where the files wait for the commit.
+    pub workspace: String,
+    #[serde(default)]
+    pub resources: JobResources,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TableCompactRequest {
+    /// About this many bytes per written file; 128 MiB by default.
+    pub target_bytes: Option<u64>,
+    /// An ordinary bucket of the table's group on this node where the files wait for the commit.
+    pub workspace: String,
+    #[serde(default)]
+    pub resources: JobResources,
+}
+
 #[utoipa::path(
     post,
     path = "/data/groups/{group_id}/table-buckets",
@@ -217,25 +308,6 @@ pub async fn list_table_buckets(
     }))
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
-pub struct TableInspectParams {
-    /// Sample rows to return, 50 by default.
-    pub rows: Option<u64>,
-    /// The snapshot to read; the current one, or the release's, when absent.
-    pub snapshot_id: Option<i64>,
-    /// A release label, read exactly as it was published.
-    pub release: Option<String>,
-}
-
-/// The schema and first rows of one table snapshot.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct TableInspectReport {
-    pub metadata_location: String,
-    pub snapshot_id: Option<i64>,
-    #[serde(flatten)]
-    pub sample: SqlRows,
-}
-
 #[utoipa::path(
     get,
     path = "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
@@ -315,26 +387,6 @@ pub async fn inspect_table(
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct TableReleaseRequest {
-    /// The release label: letters, digits, `.`, `_` and `-`.
-    pub label: String,
-    /// Where the release came from, such as its DOI.
-    #[serde(default)]
-    pub upstream: Vec<BucketIdentifierBody>,
-}
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct TableReleaseResponse {
-    /// The server-chosen crate key, `_releases/<namespace>/<table>/<label>.rocrate.json`.
-    pub key: String,
-    pub version_id: String,
-    pub files: usize,
-    pub replayed: bool,
-    pub metadata_location: String,
-    pub snapshot_id: Option<i64>,
-}
-
 #[utoipa::path(
     post,
     path = "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
@@ -411,26 +463,6 @@ pub async fn release_table(
     }))
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct TableCollectRequest {
-    /// Hours a replaced or unreferenced file stays readable; 72 by default, at least 1.
-    pub grace_hours: Option<u64>,
-    /// Expires the snapshots committed more than this many hours ago, but the current one and
-    /// those a branch or tag names.
-    pub expire_after_hours: Option<u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct TableCollectReport {
-    pub expired_snapshots: usize,
-    /// Versions permanently deleted, their bytes and quota freed.
-    pub purged: usize,
-    /// Versions a release pins, which stay.
-    pub pinned: usize,
-    /// Versions still reachable, inside the grace or kept as the pointer head.
-    pub retained: usize,
-}
-
 #[utoipa::path(
     post,
     path = "/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
@@ -491,97 +523,6 @@ pub async fn collect_table(
         pinned: report.report.pinned,
         retained: report.report.retained,
     }))
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TableIngestRequest {
-    /// The bucket the source is read from.
-    pub source_bucket: String,
-    /// One key, every object of one format below a prefix, or an Iceberg table.
-    pub source: TableSource,
-    /// Columns the rows are sorted by, so row group statistics prune lookups.
-    #[serde(default)]
-    pub sort_by: Vec<String>,
-    /// Columns that get Bloom filters for exact-key lookups.
-    #[serde(default)]
-    pub lookup: Vec<String>,
-    /// About this many bytes per written file; 128 MiB by default.
-    pub target_bytes: Option<u64>,
-    /// An ordinary bucket of the table's group on this node where the files wait for the commit.
-    pub workspace: String,
-    #[serde(default)]
-    pub resources: JobResources,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TableCompactRequest {
-    /// About this many bytes per written file; 128 MiB by default.
-    pub target_bytes: Option<u64>,
-    /// An ordinary bucket of the table's group on this node where the files wait for the commit.
-    pub workspace: String,
-    #[serde(default)]
-    pub resources: JobResources,
-}
-
-/// Admits a table job of `kind` on `target`, planned from `plan`, pinned to this node.
-async fn table_job(
-    state: &ServerState,
-    (auth, bearer): (&AuthContext, Option<ValidatedBearer>),
-    (bucket, namespace, table): (&str, &str, &str),
-    (kind, workspace, resources): (TableJobKind, String, JobResources),
-    plan: impl FnOnce(IcebergInput) -> ServerResult<(JobPlan, Vec<PlanReads>)>,
-) -> ServerResult<QueryJobAccepted> {
-    let target = job_target(state, auth, (bucket, namespace, table)).await?;
-    group_write(state, auth, target.info.group_id).await?;
-    output_bucket(state, auth, target.info.group_id, &workspace).await?;
-    executor_here(state)?;
-    let input = IcebergInput {
-        bucket: bucket.to_string(),
-        metadata_location: target.pointer.metadata_location.clone(),
-        snapshot_id: None,
-    };
-    let (plan, extra) = plan(input)?;
-    let mut reads = vec![PlanReads {
-        info: target.info.clone(),
-        incarnation: target.incarnation,
-        bucket: bucket.to_string(),
-        reach: vec![ReadReach::Folder(target.root.clone())],
-    }];
-    reads.extend(extra);
-    let task = QueryTask::PlanJob {
-        node_id: state.get_node_id(),
-        plan,
-    };
-    let planned = run_planning(state, (auth, bearer.as_ref()), reads, task).await?;
-    let prefix = job_prefix();
-    let job = TableJob {
-        kind,
-        bucket: bucket.to_string(),
-        incarnation: target.incarnation,
-        namespace: namespace.to_string(),
-        table: table.to_string(),
-        table_uuid: target.pointer.table_uuid.clone(),
-        base_snapshot_id: None,
-        replaced: Vec::new(),
-        workspace: workspace.clone(),
-        prefix: prefix.clone(),
-        auth: auth.clone(),
-        grant: caller_token(bearer.as_ref())?,
-    };
-    let draft = Draft {
-        group_id: target.info.group_id,
-        name: format!("{kind:?} into {namespace}.{table}").to_lowercase(),
-        output: JobOutput {
-            bucket: workspace,
-            prefix,
-        },
-        table: Some(job),
-        target_node_id: Some(state.get_node_id()),
-        resources,
-    };
-    submit(state, (auth, bearer), draft, planned).await
 }
 
 #[utoipa::path(
@@ -724,4 +665,63 @@ pub async fn compact_table(
     let job = (TableJobKind::Compact, request.workspace, request.resources);
     let accepted = table_job(&state, (&auth, bearer), names, job, plan).await?;
     Ok((StatusCode::ACCEPTED, Json(accepted)))
+}
+
+/// Admits a table job of `kind` on `target`, planned from `plan`, pinned to this node.
+async fn table_job(
+    state: &ServerState,
+    (auth, bearer): (&AuthContext, Option<ValidatedBearer>),
+    (bucket, namespace, table): (&str, &str, &str),
+    (kind, workspace, resources): (TableJobKind, String, JobResources),
+    plan: impl FnOnce(IcebergInput) -> ServerResult<(JobPlan, Vec<PlanReads>)>,
+) -> ServerResult<QueryJobAccepted> {
+    let target = job_target(state, auth, (bucket, namespace, table)).await?;
+    group_write(state, auth, target.info.group_id).await?;
+    output_bucket(state, auth, target.info.group_id, &workspace).await?;
+    executor_here(state)?;
+    let input = IcebergInput {
+        bucket: bucket.to_string(),
+        metadata_location: target.pointer.metadata_location.clone(),
+        snapshot_id: None,
+    };
+    let (plan, extra) = plan(input)?;
+    let mut reads = vec![PlanReads {
+        info: target.info.clone(),
+        incarnation: target.incarnation,
+        bucket: bucket.to_string(),
+        reach: vec![ReadReach::Folder(target.root.clone())],
+    }];
+    reads.extend(extra);
+    let task = QueryTask::PlanJob {
+        node_id: state.get_node_id(),
+        plan,
+    };
+    let planned = run_planning(state, (auth, bearer.as_ref()), reads, task).await?;
+    let prefix = job_prefix();
+    let job = TableJob {
+        kind,
+        bucket: bucket.to_string(),
+        incarnation: target.incarnation,
+        namespace: namespace.to_string(),
+        table: table.to_string(),
+        table_uuid: target.pointer.table_uuid.clone(),
+        base_snapshot_id: None,
+        replaced: Vec::new(),
+        workspace: workspace.clone(),
+        prefix: prefix.clone(),
+        auth: auth.clone(),
+        grant: caller_token(bearer.as_ref())?,
+    };
+    let draft = Draft {
+        group_id: target.info.group_id,
+        name: format!("{kind:?} into {namespace}.{table}").to_lowercase(),
+        output: JobOutput {
+            bucket: workspace,
+            prefix,
+        },
+        table: Some(job),
+        target_node_id: Some(state.get_node_id()),
+        resources,
+    };
+    submit(state, (auth, bearer), draft, planned).await
 }
