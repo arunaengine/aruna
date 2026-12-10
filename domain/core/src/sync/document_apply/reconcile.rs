@@ -53,64 +53,22 @@ impl ReconcileWork {
     }
 }
 
-/// Starts a pass: dependencies that became available release their topics once per pass, so a
-/// restart does not wait for a new event to seed its queue again.
-#[derive(Clone, Debug, PartialEq)]
-struct PendingWorkPlan {
-    topics: Vec<irokle::TopicId>,
-}
-
-impl RowPlan for PendingWorkPlan {
-    type Output = ReconcileWork;
-    type Error = ApplyError;
-
-    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<ReconcileWork>> {
-        let deferred: DeferredTopics = rows
-            .read(APPLIED_OPS_KEYSPACE, deferred_topics_key())?
-            .map(|bytes| postcard::from_bytes(&bytes))
-            .transpose()
-            .map_err(invalid)?
-            .unwrap_or_default();
-        let mut work = ReconcileWork {
-            deferred,
-            ..ReconcileWork::default()
-        };
-        for topic_id in &self.topics {
-            work.push(*topic_id);
-        }
-        let mut satisfied = Vec::new();
-        let mut waiting = false;
-        for dependency in work.deferred.keys().copied() {
-            match dependency_available(rows, dependency) {
-                Ok(true) => satisfied.push(dependency),
-                Ok(false) => {}
-                Err(PlanStop::NeedsRows) => waiting = true,
-                Err(stop) => return Err(stop),
-            }
-        }
-        if waiting {
-            return Err(NeedsRows.into());
-        }
-        for dependency in satisfied {
-            for topic_id in work.deferred.remove(&dependency).unwrap_or_default() {
-                work.push(topic_id);
-            }
-        }
-        Ok(Planned::output(work))
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::None
-    }
-}
-
-/// Where the current topic's batch moves its cursor.
+/// One reconcile pass over the requested topics. It holds the reconcile scope, so cursor repair,
+/// admin settlement and the deferred-topic registry see a consistent view.
 #[derive(Debug, PartialEq)]
-struct BatchCursor {
-    topic_id: irokle::TopicId,
-    key: Key,
-    value: Value,
-    start: Value,
+pub struct ReconcileTopicsOperation {
+    realm_id: RealmId,
+    topics: Vec<irokle::TopicId>,
+    reload_peers: bool,
+    work: ReconcileWork,
+    result: DocumentReconcileResult,
+    pending_creates: Vec<PendingCreateApply>,
+    cursor_writes: Vec<(irokle::TopicId, Row)>,
+    rejections: Vec<SyncRejection>,
+    saved_deferred: Vec<u8>,
+    /// The node whose drain runs the follow-ups of what the pass applies, when it queues them.
+    followups: Option<FollowUpNode>,
+    stage: Stage,
 }
 
 #[derive(Debug, PartialEq)]
@@ -131,22 +89,112 @@ enum Stage {
     ReloadingPeers,
 }
 
-/// One reconcile pass over the requested topics. It holds the reconcile scope, so cursor repair,
-/// admin settlement and the deferred-topic registry see a consistent view.
-#[derive(Debug, PartialEq)]
-pub struct ReconcileTopicsOperation {
-    realm_id: RealmId,
-    topics: Vec<irokle::TopicId>,
-    reload_peers: bool,
-    work: ReconcileWork,
-    result: DocumentReconcileResult,
-    pending_creates: Vec<PendingCreateApply>,
-    cursor_writes: Vec<(irokle::TopicId, Row)>,
-    rejections: Vec<SyncRejection>,
-    saved_deferred: Vec<u8>,
-    /// The node whose drain runs the follow-ups of what the pass applies, when it queues them.
-    followups: Option<FollowUpNode>,
-    stage: Stage,
+impl Operation for ReconcileTopicsOperation {
+    type Output = DocumentReconcileResult;
+    type Error = ApplyError;
+
+    fn first(&mut self) -> PassNext {
+        let plan = PendingWorkPlan {
+            topics: std::mem::take(&mut self.topics),
+        };
+        self.call(Stage::Planning, plan_call(plan))
+    }
+
+    fn next(&mut self, result: IoResult) -> PassNext {
+        match std::mem::replace(&mut self.stage, Stage::Planning) {
+            Stage::Planning => {
+                self.work = result.child::<ReconcileWork, ApplyError>()??;
+                self.next_topic()
+            }
+            Stage::ReadingCursor(topic) => {
+                let stored_cursor = result.value()?;
+                self.net_call(
+                    Stage::LoadingBatch(topic),
+                    DocumentEffect::ReconcileBatch {
+                        topic,
+                        stored_cursor,
+                    },
+                )
+            }
+            Stage::LoadingBatch(topic) => {
+                match net_answer(result, "DocumentNetEvent::ReconcileBatch")? {
+                    DocumentNetEvent::ReconcileBatch(batch) => {
+                        self.on_batch(topic, batch.map(|batch| *batch))
+                    }
+                    other => Err(ApplyError::Failed(format!(
+                        "unexpected reconcile batch answer: {other:?}"
+                    ))),
+                }
+            }
+            Stage::Applying(cursor) => {
+                let outcome = result.child::<BatchOutcome, ApplyError>()??;
+                if outcome.overflowed {
+                    let read = read_row(APPLIED_OPS_KEYSPACE, overflow_key(cursor.topic_id));
+                    return self.call(Stage::CheckingOverflow(cursor, Box::new(outcome)), read);
+                }
+                self.settle(cursor, outcome)
+            }
+            Stage::CheckingOverflow(cursor, outcome) => {
+                // An earlier checkpoint is kept.
+                if result.value()?.is_some() {
+                    return self.settle(cursor, *outcome);
+                }
+                let row = (
+                    APPLIED_OPS_KEYSPACE,
+                    overflow_key(cursor.topic_id),
+                    cursor.start.clone(),
+                );
+                self.call(
+                    Stage::RecordingOverflow(cursor, outcome),
+                    IoCall::Write(vec![row]),
+                )
+            }
+            Stage::RecordingOverflow(cursor, outcome) => {
+                result.done()?;
+                self.settle(cursor, *outcome)
+            }
+            Stage::WritingCursor(topic, satisfied) => {
+                result.done()?;
+                self.topic_done(topic, satisfied)
+            }
+            Stage::WritingEvidence(topic, satisfied) => {
+                // Fail closed: without room for the evidence the events redeliver.
+                if !result.child::<bool, ApplyError>()?? {
+                    return self.next_topic();
+                }
+                self.topic_done(topic, satisfied)
+            }
+            Stage::SavingDeferred => {
+                result.done()?;
+                self.apply_creates()
+            }
+            Stage::ApplyingCreates => {
+                let outcome = result.child::<CreateBatchOutcome, ApplyError>()??;
+                self.on_creates(outcome)
+            }
+            Stage::SavingUpdated => {
+                result.done()?;
+                self.retry_parked()
+            }
+            Stage::RetryingParked => {
+                result.child::<(), ApplyError>()??;
+                let replay = ReplayOverflowOperation::new(self.realm_id);
+                self.call(Stage::ReplayingOverflow, IoCall::child(replay))
+            }
+            Stage::ReplayingOverflow => {
+                result.child::<(), ApplyError>()??;
+                self.finish()
+            }
+            Stage::ReloadingPeers => {
+                net_answer(result, "DocumentNetEvent::RealmPeersReloaded")?;
+                Ok(Next::Done(std::mem::take(&mut self.result)))
+            }
+        }
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DocumentReconcile)
+    }
 }
 
 type PassNext = Result<Next<DocumentReconcileResult>, ApplyError>;
@@ -362,6 +410,66 @@ impl ReconcileTopicsOperation {
     }
 }
 
+/// Starts a pass: dependencies that became available release their topics once per pass, so a
+/// restart does not wait for a new event to seed its queue again.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingWorkPlan {
+    topics: Vec<irokle::TopicId>,
+}
+
+impl RowPlan for PendingWorkPlan {
+    type Output = ReconcileWork;
+    type Error = ApplyError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Step<Planned<ReconcileWork>> {
+        let deferred: DeferredTopics = rows
+            .read(APPLIED_OPS_KEYSPACE, deferred_topics_key())?
+            .map(|bytes| postcard::from_bytes(&bytes))
+            .transpose()
+            .map_err(invalid)?
+            .unwrap_or_default();
+        let mut work = ReconcileWork {
+            deferred,
+            ..ReconcileWork::default()
+        };
+        for topic_id in &self.topics {
+            work.push(*topic_id);
+        }
+        let mut satisfied = Vec::new();
+        let mut waiting = false;
+        for dependency in work.deferred.keys().copied() {
+            match dependency_available(rows, dependency) {
+                Ok(true) => satisfied.push(dependency),
+                Ok(false) => {}
+                Err(PlanStop::NeedsRows) => waiting = true,
+                Err(stop) => return Err(stop),
+            }
+        }
+        if waiting {
+            return Err(NeedsRows.into());
+        }
+        for dependency in satisfied {
+            for topic_id in work.deferred.remove(&dependency).unwrap_or_default() {
+                work.push(topic_id);
+            }
+        }
+        Ok(Planned::output(work))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::None
+    }
+}
+
+/// Where the current topic's batch moves its cursor.
+#[derive(Debug, PartialEq)]
+struct BatchCursor {
+    topic_id: irokle::TopicId,
+    key: Key,
+    value: Value,
+    start: Value,
+}
+
 pub(super) fn net_answer(
     result: IoResult,
     expected: &'static str,
@@ -377,114 +485,6 @@ pub(super) fn net_answer(
             got: other.label(),
         }
         .into()),
-    }
-}
-
-impl Operation for ReconcileTopicsOperation {
-    type Output = DocumentReconcileResult;
-    type Error = ApplyError;
-
-    fn first(&mut self) -> PassNext {
-        let plan = PendingWorkPlan {
-            topics: std::mem::take(&mut self.topics),
-        };
-        self.call(Stage::Planning, plan_call(plan))
-    }
-
-    fn next(&mut self, result: IoResult) -> PassNext {
-        match std::mem::replace(&mut self.stage, Stage::Planning) {
-            Stage::Planning => {
-                self.work = result.child::<ReconcileWork, ApplyError>()??;
-                self.next_topic()
-            }
-            Stage::ReadingCursor(topic) => {
-                let stored_cursor = result.value()?;
-                self.net_call(
-                    Stage::LoadingBatch(topic),
-                    DocumentEffect::ReconcileBatch {
-                        topic,
-                        stored_cursor,
-                    },
-                )
-            }
-            Stage::LoadingBatch(topic) => {
-                match net_answer(result, "DocumentNetEvent::ReconcileBatch")? {
-                    DocumentNetEvent::ReconcileBatch(batch) => {
-                        self.on_batch(topic, batch.map(|batch| *batch))
-                    }
-                    other => Err(ApplyError::Failed(format!(
-                        "unexpected reconcile batch answer: {other:?}"
-                    ))),
-                }
-            }
-            Stage::Applying(cursor) => {
-                let outcome = result.child::<BatchOutcome, ApplyError>()??;
-                if outcome.overflowed {
-                    let read = read_row(APPLIED_OPS_KEYSPACE, overflow_key(cursor.topic_id));
-                    return self.call(Stage::CheckingOverflow(cursor, Box::new(outcome)), read);
-                }
-                self.settle(cursor, outcome)
-            }
-            Stage::CheckingOverflow(cursor, outcome) => {
-                // An earlier checkpoint is kept.
-                if result.value()?.is_some() {
-                    return self.settle(cursor, *outcome);
-                }
-                let row = (
-                    APPLIED_OPS_KEYSPACE,
-                    overflow_key(cursor.topic_id),
-                    cursor.start.clone(),
-                );
-                self.call(
-                    Stage::RecordingOverflow(cursor, outcome),
-                    IoCall::Write(vec![row]),
-                )
-            }
-            Stage::RecordingOverflow(cursor, outcome) => {
-                result.done()?;
-                self.settle(cursor, *outcome)
-            }
-            Stage::WritingCursor(topic, satisfied) => {
-                result.done()?;
-                self.topic_done(topic, satisfied)
-            }
-            Stage::WritingEvidence(topic, satisfied) => {
-                // Fail closed: without room for the evidence the events redeliver.
-                if !result.child::<bool, ApplyError>()?? {
-                    return self.next_topic();
-                }
-                self.topic_done(topic, satisfied)
-            }
-            Stage::SavingDeferred => {
-                result.done()?;
-                self.apply_creates()
-            }
-            Stage::ApplyingCreates => {
-                let outcome = result.child::<CreateBatchOutcome, ApplyError>()??;
-                self.on_creates(outcome)
-            }
-            Stage::SavingUpdated => {
-                result.done()?;
-                self.retry_parked()
-            }
-            Stage::RetryingParked => {
-                result.child::<(), ApplyError>()??;
-                let replay = ReplayOverflowOperation::new(self.realm_id);
-                self.call(Stage::ReplayingOverflow, IoCall::child(replay))
-            }
-            Stage::ReplayingOverflow => {
-                result.child::<(), ApplyError>()??;
-                self.finish()
-            }
-            Stage::ReloadingPeers => {
-                net_answer(result, "DocumentNetEvent::RealmPeersReloaded")?;
-                Ok(Next::Done(std::mem::take(&mut self.result)))
-            }
-        }
-    }
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::DocumentReconcile)
     }
 }
 
