@@ -206,59 +206,6 @@ pub struct AuditResponse {
     pub next_cursor: Option<String>,
 }
 
-fn parse_ulid(value: &str, field: &str) -> ServerResult<Ulid> {
-    Ulid::from_string(value).map_err(|_| ServerError::BadRequestReason(format!("invalid {field}")))
-}
-
-fn parse_user(value: &str) -> ServerResult<UserId> {
-    UserId::from_string(value).map_err(|_| ServerError::BadRequestReason("invalid user".into()))
-}
-
-fn wire_name(value: impl Serialize) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_default()
-}
-
-fn forbidden_holder() -> ServerError {
-    refused(
-        StatusCode::FORBIDDEN,
-        "not_holder",
-        "the caller holds no key of this bucket",
-    )
-}
-
-/// A bucket's snapshot after the caller proved holder or group-admin authority.
-async fn holder_snapshot(
-    state: &ServerState,
-    auth: &AuthContext,
-    bucket: &str,
-) -> ServerResult<KeySnapshot> {
-    let group_id = bucket_info(state, bucket).await?.group_id;
-    let snapshot = read_snapshot(state, bucket, group_id).await?;
-    if !is_holder(&snapshot, auth.user_id) {
-        return Err(forbidden_holder());
-    }
-    Ok(snapshot)
-}
-
-/// The secret is taken out of the request body at once and never logged or returned.
-fn unlock_key(body: Bytes) -> ServerResult<SharedSecret> {
-    if body.len() != KEY_BYTES {
-        return Err(refused(
-            StatusCode::BAD_REQUEST,
-            "wrong_key",
-            "the body must be exactly 32 key bytes",
-        ));
-    }
-    Ok(SharedSecret::new(SecretBytes::new(body.to_vec())))
-}
-
-fn status_view(status: &UnlockStatus) -> UnlockView {
-    unlock_view(Some(status), unix_timestamp_millis())
-}
-
 #[utoipa::path(
     post,
     path = "/data/buckets/{bucket}/storage/encryption/unlock",
@@ -334,43 +281,6 @@ pub async fn unlock_bucket(
         tracing::warn!(event = "abe.epoch_raise.failed", error = %error);
     }
     Ok(Json(status_view(&status)))
-}
-
-/// Seals copies for holders that still lack one; a failure leaves them pending for later.
-async fn seal_missing(state: &ServerState, bucket: &str, group_id: GroupId, key: BucketKeyRef) {
-    let snapshot = match read_snapshot(state, bucket, group_id).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            tracing::warn!(%bucket, %error, "could not read holders to seal missing copies");
-            return;
-        }
-    };
-    let users = snapshot
-        .info
-        .as_ref()
-        .map(|info| info.created_by)
-        .into_iter()
-        .chain(snapshot.admins.iter().copied())
-        .chain(snapshot.grants.iter().map(|grant| grant.user_id))
-        .collect::<Vec<_>>();
-    // A failed lookup counts as unavailable, as a missing answer does.
-    let lookups = drive(
-        LookupKeysOperation::new(state.get_realm_id(), state.get_node_id(), users),
-        &state.get_ctx(),
-    )
-    .await
-    .unwrap_or_default();
-    let input = SealMissingInput {
-        bucket: bucket.to_string(),
-        group_id,
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        key,
-        lookups,
-    };
-    if let Err(error) = drive(SealMissingOperation::new(input), &state.get_ctx()).await {
-        tracing::warn!(%bucket, ?error, "missing holder copies stay pending");
-    }
 }
 
 #[utoipa::path(
@@ -881,6 +791,96 @@ where
         );
     }
     Ok(status)
+}
+
+/// The secret is taken out of the request body at once and never logged or returned.
+fn unlock_key(body: Bytes) -> ServerResult<SharedSecret> {
+    if body.len() != KEY_BYTES {
+        return Err(refused(
+            StatusCode::BAD_REQUEST,
+            "wrong_key",
+            "the body must be exactly 32 key bytes",
+        ));
+    }
+    Ok(SharedSecret::new(SecretBytes::new(body.to_vec())))
+}
+
+fn parse_ulid(value: &str, field: &str) -> ServerResult<Ulid> {
+    Ulid::from_string(value).map_err(|_| ServerError::BadRequestReason(format!("invalid {field}")))
+}
+
+/// A bucket's snapshot after the caller proved holder or group-admin authority.
+async fn holder_snapshot(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket: &str,
+) -> ServerResult<KeySnapshot> {
+    let group_id = bucket_info(state, bucket).await?.group_id;
+    let snapshot = read_snapshot(state, bucket, group_id).await?;
+    if !is_holder(&snapshot, auth.user_id) {
+        return Err(forbidden_holder());
+    }
+    Ok(snapshot)
+}
+
+fn forbidden_holder() -> ServerError {
+    refused(
+        StatusCode::FORBIDDEN,
+        "not_holder",
+        "the caller holds no key of this bucket",
+    )
+}
+
+/// Seals copies for holders that still lack one; a failure leaves them pending for later.
+async fn seal_missing(state: &ServerState, bucket: &str, group_id: GroupId, key: BucketKeyRef) {
+    let snapshot = match read_snapshot(state, bucket, group_id).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(%bucket, %error, "could not read holders to seal missing copies");
+            return;
+        }
+    };
+    let users = snapshot
+        .info
+        .as_ref()
+        .map(|info| info.created_by)
+        .into_iter()
+        .chain(snapshot.admins.iter().copied())
+        .chain(snapshot.grants.iter().map(|grant| grant.user_id))
+        .collect::<Vec<_>>();
+    // A failed lookup counts as unavailable, as a missing answer does.
+    let lookups = drive(
+        LookupKeysOperation::new(state.get_realm_id(), state.get_node_id(), users),
+        &state.get_ctx(),
+    )
+    .await
+    .unwrap_or_default();
+    let input = SealMissingInput {
+        bucket: bucket.to_string(),
+        group_id,
+        realm_id: state.get_realm_id(),
+        node_id: state.get_node_id(),
+        key,
+        lookups,
+    };
+    if let Err(error) = drive(SealMissingOperation::new(input), &state.get_ctx()).await {
+        tracing::warn!(%bucket, ?error, "missing holder copies stay pending");
+    }
+}
+
+fn status_view(status: &UnlockStatus) -> UnlockView {
+    unlock_view(Some(status), unix_timestamp_millis())
+}
+
+fn parse_user(value: &str) -> ServerResult<UserId> {
+    UserId::from_string(value).map_err(|_| ServerError::BadRequestReason("invalid user".into()))
+}
+
+fn wire_name(value: impl Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
