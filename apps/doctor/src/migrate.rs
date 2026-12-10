@@ -289,14 +289,6 @@ pub async fn migrate(database_path: String, sync_path: Option<String>) -> Result
     Ok(())
 }
 
-#[cfg(test)]
-fn migrate_output(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
-    migrate_stores(
-        database_path,
-        &Path::new(database_path).join("document-sync"),
-    )
-}
-
 /// Migrates the node database at `database_path` and its document sync store at `sync_path`.
 fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput, ExplorerError> {
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
@@ -1363,6 +1355,14 @@ impl From<LegacyConflict> for ConflictRecord {
             relayed_by: legacy.relayed_by,
         }
     }
+}
+
+#[cfg(test)]
+fn migrate_output(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
+    migrate_stores(
+        database_path,
+        &Path::new(database_path).join("document-sync"),
+    )
 }
 
 #[cfg(test)]
