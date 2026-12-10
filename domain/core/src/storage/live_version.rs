@@ -21,17 +21,7 @@ use crate::structs::storage::replication_queue::{
 use crate::task::TaskEvent;
 use crate::types::{Key, Value};
 
-/// Whether the drain timer was set; the queued work is durable either way.
-pub fn drain_scheduled(result: IoResult) -> bool {
-    match result.event() {
-        Ok(Event::Task(TaskEvent::TimerScheduled { .. })) => true,
-        Ok(Event::Task(TaskEvent::Error { .. })) => false,
-        other => {
-            warn!(event = ?other, "Queued replication work persisted but drain scheduling returned an unexpected event");
-            false
-        }
-    }
-}
+type Turn = Result<Next<bool>, IoError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveVersionInput {
@@ -43,51 +33,6 @@ pub struct LiveVersionInput {
     pub delete_marker: bool,
 }
 
-/// Stores a live obligation in one transaction, unless a readable one is already there.
-#[derive(Debug, PartialEq)]
-struct ObligationWrite {
-    key: Key,
-    value: Value,
-    writing: bool,
-}
-
-impl Operation for ObligationWrite {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let read = read_row(REPLICATION_OBLIGATION_KEYSPACE, self.key.clone());
-        Ok(Next::Call(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if self.writing {
-            result.done()?;
-            return Ok(Next::Done(()));
-        }
-        let stored = result.value()?;
-        if stored.is_some_and(|value| LiveObligationRecord::from_bytes(&value).is_ok()) {
-            return Ok(Next::Done(()));
-        }
-        self.writing = true;
-        Ok(Next::Call(IoCall::Write(vec![(
-            REPLICATION_OBLIGATION_KEYSPACE,
-            self.key.clone(),
-            self.value.clone(),
-        )])))
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum LiveVersionState {
-    WriteObligation,
-    ScheduleDrain,
-}
-
 /// Queues one committed version or delete marker for continuous replication. Answers whether
 /// the drain timer was set, and warns here when it was not, so every caller reports it.
 #[derive(Debug, PartialEq)]
@@ -97,47 +42,10 @@ pub struct LiveVersionOperation {
     state: LiveVersionState,
 }
 
-type Turn = Result<Next<bool>, IoError>;
-
-impl LiveVersionOperation {
-    pub fn new(input: LiveVersionInput) -> Self {
-        Self {
-            input,
-            reference_advance: None,
-            state: LiveVersionState::WriteObligation,
-        }
-    }
-
-    pub fn with_reference_advance(mut self, advance: ReferenceAdvance) -> Self {
-        self.reference_advance = Some(advance);
-        self
-    }
-
-    fn seed_record(&self) -> LiveObligationRecord {
-        let mut record = LiveObligationRecord::new(
-            self.input.local_node_id,
-            self.input.auth_context.clone(),
-            self.input.bucket.clone(),
-            self.input.key.clone(),
-            self.input.version_id,
-            self.input.delete_marker,
-        );
-        if let Some(advance) = self.reference_advance {
-            record = record.with_reference_advance(advance);
-        }
-        record.continuation = Some(LiveReplicationContinuation::default());
-        record
-    }
-
-    /// A lost conflict means another writer stored the obligation, so the drain still runs.
-    fn obligation_written(&mut self, written: Result<(), IoError>) -> Turn {
-        match written {
-            Err(error) if !Self::is_conflict(&error) => return Err(error),
-            _ => {}
-        }
-        self.state = LiveVersionState::ScheduleDrain;
-        Ok(Next::Call(schedule_blob_drain().into()))
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LiveVersionState {
+    WriteObligation,
+    ScheduleDrain,
 }
 
 impl Operation for LiveVersionOperation {
@@ -181,6 +89,98 @@ impl Operation for LiveVersionOperation {
             error,
             IoError::Conflict | IoError::Storage(StorageError::TransactionConflict)
         )
+    }
+}
+
+impl LiveVersionOperation {
+    pub fn new(input: LiveVersionInput) -> Self {
+        Self {
+            input,
+            reference_advance: None,
+            state: LiveVersionState::WriteObligation,
+        }
+    }
+
+    pub fn with_reference_advance(mut self, advance: ReferenceAdvance) -> Self {
+        self.reference_advance = Some(advance);
+        self
+    }
+
+    fn seed_record(&self) -> LiveObligationRecord {
+        let mut record = LiveObligationRecord::new(
+            self.input.local_node_id,
+            self.input.auth_context.clone(),
+            self.input.bucket.clone(),
+            self.input.key.clone(),
+            self.input.version_id,
+            self.input.delete_marker,
+        );
+        if let Some(advance) = self.reference_advance {
+            record = record.with_reference_advance(advance);
+        }
+        record.continuation = Some(LiveReplicationContinuation::default());
+        record
+    }
+
+    /// A lost conflict means another writer stored the obligation, so the drain still runs.
+    fn obligation_written(&mut self, written: Result<(), IoError>) -> Turn {
+        match written {
+            Err(error) if !Self::is_conflict(&error) => return Err(error),
+            _ => {}
+        }
+        self.state = LiveVersionState::ScheduleDrain;
+        Ok(Next::Call(schedule_blob_drain().into()))
+    }
+}
+
+/// Stores a live obligation in one transaction, unless a readable one is already there.
+#[derive(Debug, PartialEq)]
+struct ObligationWrite {
+    key: Key,
+    value: Value,
+    writing: bool,
+}
+
+impl Operation for ObligationWrite {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        let read = read_row(REPLICATION_OBLIGATION_KEYSPACE, self.key.clone());
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        if self.writing {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        let stored = result.value()?;
+        if stored.is_some_and(|value| LiveObligationRecord::from_bytes(&value).is_ok()) {
+            return Ok(Next::Done(()));
+        }
+        self.writing = true;
+        Ok(Next::Call(IoCall::Write(vec![(
+            REPLICATION_OBLIGATION_KEYSPACE,
+            self.key.clone(),
+            self.value.clone(),
+        )])))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+/// Whether the drain timer was set; the queued work is durable either way.
+pub fn drain_scheduled(result: IoResult) -> bool {
+    match result.event() {
+        Ok(Event::Task(TaskEvent::TimerScheduled { .. })) => true,
+        Ok(Event::Task(TaskEvent::Error { .. })) => false,
+        other => {
+            warn!(event = ?other, "Queued replication work persisted but drain scheduling returned an unexpected event");
+            false
+        }
     }
 }
 
