@@ -30,6 +30,9 @@ use crate::sync::outbox::record::{
 };
 use aruna_core::placement::target_placement_ref;
 
+/// The created realm config and authorization document.
+pub type CreatedRealm = (RealmConfigDocument, RealmAuthorizationDocument);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateRealmConfig {
     pub actor: Actor,
@@ -44,8 +47,50 @@ pub struct CreateRealmConfig {
     pub node_labels: std::collections::BTreeMap<String, String>,
 }
 
-/// The created realm config and authorization document.
-pub type CreatedRealm = (RealmConfigDocument, RealmAuthorizationDocument);
+#[derive(Debug, Error, PartialEq)]
+pub enum CreateRealmError {
+    #[error(transparent)]
+    StorageError(#[from] StorageError),
+    #[error(transparent)]
+    ConversionError(#[from] ConversionError),
+    #[error(transparent)]
+    AdminDocumentError(#[from] AdminDocumentError),
+    #[error("authorization document not found")]
+    DocNotFound,
+    #[error("realm config document not found")]
+    ConfigDocMissing,
+    #[error("realm_admin role not found")]
+    AdminRoleMissing,
+    #[error("placement location must be at most 64 characters")]
+    LongNodeLocation,
+    #[error(transparent)]
+    InvalidHandle(#[from] FieldError),
+    #[error("realm config seed produced no default placement strategy")]
+    DefaultStrategyMissing,
+    #[error("creating realm did not finish")]
+    NotFinished,
+    #[error("Unexpected event in state {state:?}: expected {expected}, got {got}")]
+    UnexpectedEvent {
+        state: String,
+        expected: &'static str,
+        got: &'static str,
+    },
+}
+
+impl From<IoError> for CreateRealmError {
+    fn from(error: IoError) -> Self {
+        match error {
+            IoError::Conflict => Self::StorageError(StorageError::TransactionConflict),
+            IoError::Storage(error) => Self::StorageError(error),
+            IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
+                state: "CreateRealm".to_string(),
+                expected,
+                got,
+            },
+            _ => Self::NotFinished,
+        }
+    }
+}
 
 /// Writes the realm's authorization document, its config with the founding node and the seeded
 /// admin events in one write transaction.
@@ -56,6 +101,42 @@ pub struct CreateRealmOperation {
     config_doc: Option<RealmConfigDocument>,
     now_ms: u64,
     ids: IdMint,
+}
+
+impl Operation for CreateRealmOperation {
+    type Output = CreatedRealm;
+    type Error = CreateRealmError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<CreatedRealm>, CreateRealmError> {
+        let mut writes = vec![self.auth_write()?];
+        writes.extend(self.config_writes()?);
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    /// A failed drain timer leaves the durable outbox retryable.
+    fn next(&mut self, result: IoResult) -> Result<Next<CreatedRealm>, CreateRealmError> {
+        result.done()?;
+        let (Some(config), Some(auth)) = (self.config_doc.clone(), self.auth_doc.clone()) else {
+            return Err(CreateRealmError::ConfigDocMissing);
+        };
+        let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
+        Ok(Next::Then {
+            output: (config, auth),
+            calls,
+        })
+    }
 }
 
 impl CreateRealmOperation {
@@ -296,87 +377,6 @@ impl CreateRealmOperation {
         }
 
         Ok(writes)
-    }
-}
-
-#[derive(Debug, Error, PartialEq)]
-pub enum CreateRealmError {
-    #[error(transparent)]
-    StorageError(#[from] StorageError),
-    #[error(transparent)]
-    ConversionError(#[from] ConversionError),
-    #[error(transparent)]
-    AdminDocumentError(#[from] AdminDocumentError),
-    #[error("authorization document not found")]
-    DocNotFound,
-    #[error("realm config document not found")]
-    ConfigDocMissing,
-    #[error("realm_admin role not found")]
-    AdminRoleMissing,
-    #[error("placement location must be at most 64 characters")]
-    LongNodeLocation,
-    #[error(transparent)]
-    InvalidHandle(#[from] FieldError),
-    #[error("realm config seed produced no default placement strategy")]
-    DefaultStrategyMissing,
-    #[error("creating realm did not finish")]
-    NotFinished,
-    #[error("Unexpected event in state {state:?}: expected {expected}, got {got}")]
-    UnexpectedEvent {
-        state: String,
-        expected: &'static str,
-        got: &'static str,
-    },
-}
-
-impl From<IoError> for CreateRealmError {
-    fn from(error: IoError) -> Self {
-        match error {
-            IoError::Conflict => Self::StorageError(StorageError::TransactionConflict),
-            IoError::Storage(error) => Self::StorageError(error),
-            IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
-                state: "CreateRealm".to_string(),
-                expected,
-                got,
-            },
-            _ => Self::NotFinished,
-        }
-    }
-}
-
-impl Operation for CreateRealmOperation {
-    type Output = CreatedRealm;
-    type Error = CreateRealmError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<CreatedRealm>, CreateRealmError> {
-        let mut writes = vec![self.auth_write()?];
-        writes.extend(self.config_writes()?);
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    /// A failed drain timer leaves the durable outbox retryable.
-    fn next(&mut self, result: IoResult) -> Result<Next<CreatedRealm>, CreateRealmError> {
-        result.done()?;
-        let (Some(config), Some(auth)) = (self.config_doc.clone(), self.auth_doc.clone()) else {
-            return Err(CreateRealmError::ConfigDocMissing);
-        };
-        let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
-        Ok(Next::Then {
-            output: (config, auth),
-            calls,
-        })
     }
 }
 
