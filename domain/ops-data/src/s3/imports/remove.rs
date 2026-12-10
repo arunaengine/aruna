@@ -36,238 +36,11 @@ pub const ONLY_STORAGE: &str =
 pub const LINKED_FILES: &str =
     "the bucket still holds files; delete or empty the bucket to end the link";
 
-fn mark_key(import_id: Ulid) -> Key {
-    import_id.to_bytes().to_vec().into()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DropStep {
-    Rule,
-    Storage,
-    Files,
-    Delete,
-    Mark,
-}
+type RemoveTurn = Result<Next<()>, ImportRuleError>;
 
 type DropTurn = Result<Next<String>, ImportRuleError>;
 
-/// Deletes the rule and stores its removal mark in one transaction. Outputs the rule's bucket.
-#[derive(Debug, PartialEq)]
-struct DropRule {
-    group_id: GroupId,
-    import_id: Ulid,
-    step: DropStep,
-    bucket: String,
-}
-
-impl DropRule {
-    fn new(group_id: GroupId, import_id: Ulid) -> Self {
-        Self {
-            group_id,
-            import_id,
-            step: DropStep::Rule,
-            bucket: String::new(),
-        }
-    }
-
-    fn call(&mut self, step: DropStep, call: IoCall) -> DropTurn {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn rule_read(&mut self, [rule, fence]: [Option<Value>; 2]) -> DropTurn {
-        check_group_write(fence.as_deref())?;
-        let rule = rule.ok_or(ImportRuleError::NotFound)?;
-        let rule = BackendImport::from_bytes(&rule)?;
-        self.bucket = rule.bucket.clone();
-        if rule.mapped_bucket().is_none() {
-            return self.check_files();
-        }
-        // A 1:1 link may be the only storage its bucket has.
-        let reads = vec![
-            (STORAGE_BACKEND_KEYSPACE, backend_key(rule.backend_id)),
-            (S3_BUCKET_KEYSPACE, rule.bucket.as_bytes().to_vec().into()),
-        ];
-        self.call(DropStep::Storage, IoCall::Read(reads))
-    }
-
-    fn storage_read(&mut self, [storage, bucket]: [Option<Value>; 2]) -> DropTurn {
-        let storage = storage
-            .as_deref()
-            .map(GroupStorage::from_bytes)
-            .transpose()?;
-        let shared =
-            storage.is_none_or(|storage| !storage.splits() || storage.default_bucket().is_some());
-        if bucket.is_some() && !shared {
-            return Err(ImportRuleError::Conflict(ONLY_STORAGE.to_string()));
-        }
-        self.check_files()
-    }
-
-    /// A link ends with its bucket: one version row is enough to refuse.
-    fn check_files(&mut self) -> DropTurn {
-        let page = IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE,
-            prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
-            after: None,
-            limit: 1,
-        };
-        self.call(DropStep::Files, page)
-    }
-
-    fn files_read(&mut self, rows: Vec<(Key, Value)>) -> DropTurn {
-        if !rows.is_empty() {
-            return Err(ImportRuleError::Conflict(LINKED_FILES.to_string()));
-        }
-        let key = import_key(self.group_id, self.import_id);
-        // The discovery rules go with the rule.
-        let deletes = [BACKEND_IMPORT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE]
-            .map(|key_space| (key_space, key.clone()))
-            .to_vec();
-        self.call(DropStep::Delete, IoCall::Delete(deletes))
-    }
-
-    fn write_mark(&mut self) -> DropTurn {
-        let mark = RemovalMark {
-            bucket: self.bucket.clone(),
-            cleanup: None,
-        };
-        let row = (
-            IMPORT_REMOVAL_KEYSPACE,
-            mark_key(self.import_id),
-            mark.to_bytes()?.into(),
-        );
-        self.call(DropStep::Mark, IoCall::Write(vec![row]))
-    }
-}
-
-impl Operation for DropRule {
-    type Output = String;
-    type Error = ImportRuleError;
-
-    fn first(&mut self) -> DropTurn {
-        let key = import_key(self.group_id, self.import_id);
-        let reads = vec![
-            (BACKEND_IMPORT_KEYSPACE, key),
-            group_fence_key(self.group_id),
-        ];
-        self.call(DropStep::Rule, IoCall::Read(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> DropTurn {
-        match self.step {
-            DropStep::Rule => self.rule_read(values::<2>(result)?),
-            DropStep::Storage => self.storage_read(values::<2>(result)?),
-            DropStep::Files => self.files_read(result.page()?.0),
-            DropStep::Delete => {
-                result.done()?;
-                self.write_mark()
-            }
-            DropStep::Mark => {
-                result.done()?;
-                Ok(Next::Done(std::mem::take(&mut self.bucket)))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SettleStep {
-    Record,
-    Write,
-    Unmark,
-}
-
 type SettleTurn = Result<Next<()>, ImportRuleError>;
-
-/// Settles the storage record after its provider bucket was handled and drops the mark, in one
-/// transaction. A deleted bucket leaves the record; one that still holds objects is `created`
-/// again.
-#[derive(Debug, PartialEq)]
-struct SettleProvider {
-    import_id: Ulid,
-    cleanup: ProviderCleanup,
-    deleted: bool,
-    step: SettleStep,
-}
-
-impl SettleProvider {
-    fn call(&mut self, step: SettleStep, call: IoCall) -> SettleTurn {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn delete_mark(&mut self) -> SettleTurn {
-        let mark = (IMPORT_REMOVAL_KEYSPACE, mark_key(self.import_id));
-        self.call(SettleStep::Unmark, IoCall::Delete(vec![mark]))
-    }
-
-    fn record_read(&mut self, value: Option<Value>) -> SettleTurn {
-        let record = value
-            .map(|value| GroupStorage::from_bytes(&value))
-            .transpose()?;
-        let bucket = &self.cleanup.bucket;
-        let Some(mut record) =
-            record.filter(|record| record.bucket_state(bucket) == Some(BUCKET_DELETING))
-        else {
-            return self.delete_mark();
-        };
-        let state = format!("{BUCKET_STATE}{bucket}");
-        match self.deleted {
-            true => record.public_config.remove(&state),
-            false => record.public_config.insert(state, "created".to_string()),
-        };
-        let writes = record_writes(&record)?;
-        self.call(SettleStep::Write, IoCall::Write(writes))
-    }
-}
-
-impl Operation for SettleProvider {
-    type Output = ();
-    type Error = ImportRuleError;
-
-    fn first(&mut self) -> SettleTurn {
-        let key = backend_key(self.cleanup.backend_id);
-        self.call(SettleStep::Record, read_row(STORAGE_BACKEND_KEYSPACE, key))
-    }
-
-    fn next(&mut self, result: IoResult) -> SettleTurn {
-        match self.step {
-            SettleStep::Record => self.record_read(result.value()?),
-            SettleStep::Write => {
-                result.done()?;
-                self.delete_mark()
-            }
-            SettleStep::Unmark => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RemoveState {
-    DropRule,
-    ReadMark,
-    Scan,
-    Purge,
-    QueueMoves,
-    QueueClaims,
-    Unmark,
-    DropProvider,
-    Settle,
-}
-
-type RemoveTurn = Result<Next<()>, ImportRuleError>;
 
 /// The rule goes in one transaction with a removal mark; its object rows follow in pages and
 /// the mark goes last, so an interrupted removal resumes from the mark. Imported versions
@@ -287,6 +60,71 @@ pub struct RemoveImportOperation {
     /// The intent rows that go once their settlements are queued.
     pending: Vec<(&'static str, Key)>,
     claims_queued: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemoveState {
+    DropRule,
+    ReadMark,
+    Scan,
+    Purge,
+    QueueMoves,
+    QueueClaims,
+    Unmark,
+    DropProvider,
+    Settle,
+}
+
+impl Operation for RemoveImportOperation {
+    type Output = ();
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> RemoveTurn {
+        match self.group_id {
+            Some(group_id) => {
+                let drop = DropRule::new(group_id, self.import_id);
+                self.call(RemoveState::DropRule, IoCall::child(drop))
+            }
+            None => {
+                let mark = read_row(IMPORT_REMOVAL_KEYSPACE, mark_key(self.import_id));
+                self.call(RemoveState::ReadMark, mark)
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> RemoveTurn {
+        match self.state {
+            RemoveState::DropRule => {
+                self.bucket = Some(result.child::<String, ImportRuleError>()??);
+                self.scan()
+            }
+            RemoveState::ReadMark => self.mark_read(result.value()?),
+            RemoveState::Scan => self.purge(result.page()?.0),
+            RemoveState::Purge => {
+                result.done()?;
+                self.scan()
+            }
+            RemoveState::QueueMoves => {
+                result.done()?;
+                let deletes = std::mem::take(&mut self.pending);
+                self.purge_rows(deletes)
+            }
+            RemoveState::QueueClaims => {
+                result.done()?;
+                self.claims_queued = true;
+                self.rows_gone()
+            }
+            RemoveState::DropProvider => self.provider_dropped(result.event()?),
+            RemoveState::Settle => {
+                result.child::<(), ImportRuleError>()??;
+                Ok(Next::Done(()))
+            }
+            RemoveState::Unmark => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
 }
 
 impl RemoveImportOperation {
@@ -441,56 +279,218 @@ impl RemoveImportOperation {
     }
 }
 
-impl Operation for RemoveImportOperation {
+/// Deletes the rule and stores its removal mark in one transaction. Outputs the rule's bucket.
+#[derive(Debug, PartialEq)]
+struct DropRule {
+    group_id: GroupId,
+    import_id: Ulid,
+    step: DropStep,
+    bucket: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DropStep {
+    Rule,
+    Storage,
+    Files,
+    Delete,
+    Mark,
+}
+
+impl Operation for DropRule {
+    type Output = String;
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> DropTurn {
+        let key = import_key(self.group_id, self.import_id);
+        let reads = vec![
+            (BACKEND_IMPORT_KEYSPACE, key),
+            group_fence_key(self.group_id),
+        ];
+        self.call(DropStep::Rule, IoCall::Read(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> DropTurn {
+        match self.step {
+            DropStep::Rule => self.rule_read(values::<2>(result)?),
+            DropStep::Storage => self.storage_read(values::<2>(result)?),
+            DropStep::Files => self.files_read(result.page()?.0),
+            DropStep::Delete => {
+                result.done()?;
+                self.write_mark()
+            }
+            DropStep::Mark => {
+                result.done()?;
+                Ok(Next::Done(std::mem::take(&mut self.bucket)))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl DropRule {
+    fn new(group_id: GroupId, import_id: Ulid) -> Self {
+        Self {
+            group_id,
+            import_id,
+            step: DropStep::Rule,
+            bucket: String::new(),
+        }
+    }
+
+    fn call(&mut self, step: DropStep, call: IoCall) -> DropTurn {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn rule_read(&mut self, [rule, fence]: [Option<Value>; 2]) -> DropTurn {
+        check_group_write(fence.as_deref())?;
+        let rule = rule.ok_or(ImportRuleError::NotFound)?;
+        let rule = BackendImport::from_bytes(&rule)?;
+        self.bucket = rule.bucket.clone();
+        if rule.mapped_bucket().is_none() {
+            return self.check_files();
+        }
+        // A 1:1 link may be the only storage its bucket has.
+        let reads = vec![
+            (STORAGE_BACKEND_KEYSPACE, backend_key(rule.backend_id)),
+            (S3_BUCKET_KEYSPACE, rule.bucket.as_bytes().to_vec().into()),
+        ];
+        self.call(DropStep::Storage, IoCall::Read(reads))
+    }
+
+    fn storage_read(&mut self, [storage, bucket]: [Option<Value>; 2]) -> DropTurn {
+        let storage = storage
+            .as_deref()
+            .map(GroupStorage::from_bytes)
+            .transpose()?;
+        let shared =
+            storage.is_none_or(|storage| !storage.splits() || storage.default_bucket().is_some());
+        if bucket.is_some() && !shared {
+            return Err(ImportRuleError::Conflict(ONLY_STORAGE.to_string()));
+        }
+        self.check_files()
+    }
+
+    /// A link ends with its bucket: one version row is enough to refuse.
+    fn check_files(&mut self) -> DropTurn {
+        let page = IoCall::Page {
+            space: BLOB_VERSIONS_KEYSPACE,
+            prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
+            after: None,
+            limit: 1,
+        };
+        self.call(DropStep::Files, page)
+    }
+
+    fn files_read(&mut self, rows: Vec<(Key, Value)>) -> DropTurn {
+        if !rows.is_empty() {
+            return Err(ImportRuleError::Conflict(LINKED_FILES.to_string()));
+        }
+        let key = import_key(self.group_id, self.import_id);
+        // The discovery rules go with the rule.
+        let deletes = [BACKEND_IMPORT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE]
+            .map(|key_space| (key_space, key.clone()))
+            .to_vec();
+        self.call(DropStep::Delete, IoCall::Delete(deletes))
+    }
+
+    fn write_mark(&mut self) -> DropTurn {
+        let mark = RemovalMark {
+            bucket: self.bucket.clone(),
+            cleanup: None,
+        };
+        let row = (
+            IMPORT_REMOVAL_KEYSPACE,
+            mark_key(self.import_id),
+            mark.to_bytes()?.into(),
+        );
+        self.call(DropStep::Mark, IoCall::Write(vec![row]))
+    }
+}
+
+/// Settles the storage record after its provider bucket was handled and drops the mark, in one
+/// transaction. A deleted bucket leaves the record; one that still holds objects is `created`
+/// again.
+#[derive(Debug, PartialEq)]
+struct SettleProvider {
+    import_id: Ulid,
+    cleanup: ProviderCleanup,
+    deleted: bool,
+    step: SettleStep,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SettleStep {
+    Record,
+    Write,
+    Unmark,
+}
+
+impl Operation for SettleProvider {
     type Output = ();
     type Error = ImportRuleError;
 
-    fn first(&mut self) -> RemoveTurn {
-        match self.group_id {
-            Some(group_id) => {
-                let drop = DropRule::new(group_id, self.import_id);
-                self.call(RemoveState::DropRule, IoCall::child(drop))
+    fn first(&mut self) -> SettleTurn {
+        let key = backend_key(self.cleanup.backend_id);
+        self.call(SettleStep::Record, read_row(STORAGE_BACKEND_KEYSPACE, key))
+    }
+
+    fn next(&mut self, result: IoResult) -> SettleTurn {
+        match self.step {
+            SettleStep::Record => self.record_read(result.value()?),
+            SettleStep::Write => {
+                result.done()?;
+                self.delete_mark()
             }
-            None => {
-                let mark = read_row(IMPORT_REMOVAL_KEYSPACE, mark_key(self.import_id));
-                self.call(RemoveState::ReadMark, mark)
+            SettleStep::Unmark => {
+                result.done()?;
+                Ok(Next::Done(()))
             }
         }
     }
 
-    fn next(&mut self, result: IoResult) -> RemoveTurn {
-        match self.state {
-            RemoveState::DropRule => {
-                self.bucket = Some(result.child::<String, ImportRuleError>()??);
-                self.scan()
-            }
-            RemoveState::ReadMark => self.mark_read(result.value()?),
-            RemoveState::Scan => self.purge(result.page()?.0),
-            RemoveState::Purge => {
-                result.done()?;
-                self.scan()
-            }
-            RemoveState::QueueMoves => {
-                result.done()?;
-                let deletes = std::mem::take(&mut self.pending);
-                self.purge_rows(deletes)
-            }
-            RemoveState::QueueClaims => {
-                result.done()?;
-                self.claims_queued = true;
-                self.rows_gone()
-            }
-            RemoveState::DropProvider => self.provider_dropped(result.event()?),
-            RemoveState::Settle => {
-                result.child::<(), ImportRuleError>()??;
-                Ok(Next::Done(()))
-            }
-            RemoveState::Unmark => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
+}
+
+impl SettleProvider {
+    fn call(&mut self, step: SettleStep, call: IoCall) -> SettleTurn {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn delete_mark(&mut self) -> SettleTurn {
+        let mark = (IMPORT_REMOVAL_KEYSPACE, mark_key(self.import_id));
+        self.call(SettleStep::Unmark, IoCall::Delete(vec![mark]))
+    }
+
+    fn record_read(&mut self, value: Option<Value>) -> SettleTurn {
+        let record = value
+            .map(|value| GroupStorage::from_bytes(&value))
+            .transpose()?;
+        let bucket = &self.cleanup.bucket;
+        let Some(mut record) =
+            record.filter(|record| record.bucket_state(bucket) == Some(BUCKET_DELETING))
+        else {
+            return self.delete_mark();
+        };
+        let state = format!("{BUCKET_STATE}{bucket}");
+        match self.deleted {
+            true => record.public_config.remove(&state),
+            false => record.public_config.insert(state, "created".to_string()),
+        };
+        let writes = record_writes(&record)?;
+        self.call(SettleStep::Write, IoCall::Write(writes))
+    }
+}
+
+fn mark_key(import_id: Ulid) -> Key {
+    import_id.to_bytes().to_vec().into()
 }
 
 #[cfg(test)]
