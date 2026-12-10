@@ -30,6 +30,8 @@ use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError,
 use thiserror::Error;
 use ulid::Ulid;
 
+use aruna_core::structs::storage::blob::BackendLocation;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterializeSnapshotInput {
     pub group_id: GroupId,
@@ -58,8 +60,6 @@ pub struct MaterializeSnapshotResult {
     pub location: BackendLocation,
     pub version_id: Ulid,
 }
-
-use aruna_core::structs::storage::blob::BackendLocation;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum MaterializeSnapshotError {
