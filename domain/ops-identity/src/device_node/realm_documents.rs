@@ -59,130 +59,6 @@ const REMOVAL_REFUSALS: u32 = 2;
 /// [`MAX_DEVICE_GROUPS`] so a group installed outside a fetch is still seen.
 const GROUP_SCAN_LIMIT: usize = MAX_DEVICE_GROUPS + 8;
 
-/// What the device accepted last, and how often the realm has disagreed with it
-/// since. Device-local: it is the memory that keeps a copy from going backwards.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct RealmMarker {
-    clock: AdminDocumentClock,
-    behind: u32,
-}
-
-/// One fetch attempt: who this device is, whom it may ask, and what it holds.
-#[derive(Clone, Debug, PartialEq)]
-struct FetchPlan {
-    realm_id: RealmId,
-    node_id: NodeId,
-    owner: UserId,
-    auth: AuthContext,
-    peers: Vec<NodeId>,
-    marker: RealmMarker,
-}
-
-impl FetchPlan {
-    fn new((node_id, realm_id): (NodeId, RealmId), owner: UserId, peers: Vec<NodeId>) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            owner,
-            auth: AuthContext {
-                user_id: owner,
-                realm_id,
-                path_restrictions: None,
-                session: None,
-            },
-            peers,
-            marker: RealmMarker::default(),
-        }
-    }
-}
-
-/// One answer worth keeping, with the configuration it carries decoded once.
-#[derive(Clone, Debug, PartialEq)]
-struct Accepted {
-    documents: RealmDocuments,
-    config: RealmConfigDocument,
-    /// The answer's clock, counting only origins its own configuration names.
-    clock: AdminDocumentClock,
-}
-
-/// The best of what the peers answered: one copy that covers the marker, or a
-/// copy two peers agreed on below it.
-#[derive(Debug, Default, PartialEq)]
-struct Selection {
-    current: Option<Accepted>,
-    behind: Option<Accepted>,
-    candidates: Vec<Accepted>,
-    /// Peers that closed the connection because their realm no longer admits this device.
-    membership_refusals: usize,
-}
-
-impl Selection {
-    /// Offers one answer, and says whether the search may stop: it may as soon
-    /// as a copy covers the marker.
-    fn offer(&mut self, accepted: Accepted, installed: &AdminDocumentClock) -> bool {
-        let origins = realm_origins(&accepted.config);
-        if covers(&accepted.clock, installed, &origins) {
-            self.current = Some(accepted);
-            return true;
-        }
-        let agreed = self.candidates.iter().any(|candidate| {
-            candidate.clock == accepted.clock && candidate.documents == accepted.documents
-        });
-        if agreed {
-            let further = self
-                .behind
-                .as_ref()
-                .is_none_or(|best| covers(&accepted.clock, &best.clock, &origins));
-            if further {
-                self.behind = Some(accepted);
-            }
-        } else {
-            self.candidates.push(accepted);
-        }
-        false
-    }
-}
-
-/// Whether a request error is a peer closing the connection because its realm does not admit
-/// this device: a new connection is refused at admission, an open one on a membership change.
-fn membership_refused(error: &str) -> bool {
-    [ADMISSION_CLOSE, MEMBERSHIP_CLOSE]
-        .iter()
-        .any(|reason| error.contains(&format!("closed by peer: {reason}")))
-}
-
-/// Whether an attempt that found only copies below the marker may re-base it,
-/// and what the attempt count becomes.
-fn rebase_after(behind: u32) -> (bool, u32) {
-    let attempts = behind.saturating_add(1);
-    match attempts >= REBASE_ATTEMPTS {
-        true => (true, 0),
-        false => (false, attempts),
-    }
-}
-
-fn outside_read(key_space: KeySpace, key: Vec<u8>) -> IoCall {
-    outside_call(read_row(key_space, key))
-}
-
-/// The row an outside read found; an absent, unreadable row is none.
-fn outside_row(result: IoResult) -> Option<Value> {
-    outside_answer(result)
-        .and_then(|read| read.value())
-        .ok()
-        .flatten()
-}
-
-fn realm_key(realm_id: RealmId) -> Vec<u8> {
-    realm_id.as_bytes().to_vec()
-}
-
-/// The refusal count a stored row holds.
-fn refusal_count(row: Option<Value>) -> u32 {
-    row.and_then(|bytes| <[u8; 4]>::try_from(bytes.as_ref()).ok())
-        .map_or(0, u32::from_be_bytes)
-}
-
 /// Whether the realm has removed this device, as repeated membership refusals show.
 #[derive(Debug, PartialEq)]
 pub struct RealmRemovedOperation {
@@ -267,6 +143,25 @@ impl Operation for NoteMembershipOperation {
     }
 }
 
+type Fetching = Result<Next<bool>, IoError>;
+
+/// Fetches the realm-wide documents and installs them on this device. The budget bounds only
+/// the questions: a silent realm costs that much once and the stored copy keeps serving, and
+/// half an install would leave documents of two ages.
+#[derive(Debug, PartialEq)]
+pub struct FetchDocumentsOperation {
+    ids: NodeRealm,
+    source: FetchSource,
+    budget: Duration,
+    step: FetchStep,
+    plan: Option<FetchPlan>,
+    peers: VecDeque<NodeId>,
+    asked: Option<NodeId>,
+    selection: Selection,
+    installed: bool,
+    entropy: u128,
+}
+
 /// Where a fetch finds the owner and the peers it asks.
 #[derive(Clone, Debug, PartialEq)]
 enum FetchSource {
@@ -287,25 +182,6 @@ enum FetchStep {
     Membership,
 }
 
-/// Fetches the realm-wide documents and installs them on this device. The budget bounds only
-/// the questions: a silent realm costs that much once and the stored copy keeps serving, and
-/// half an install would leave documents of two ages.
-#[derive(Debug, PartialEq)]
-pub struct FetchDocumentsOperation {
-    ids: NodeRealm,
-    source: FetchSource,
-    budget: Duration,
-    step: FetchStep,
-    plan: Option<FetchPlan>,
-    peers: VecDeque<NodeId>,
-    asked: Option<NodeId>,
-    selection: Selection,
-    installed: bool,
-    entropy: u128,
-}
-
-type Fetching = Result<Next<bool>, IoError>;
-
 /// The fetch of a device that holds its realm configuration.
 pub fn fetch_realm_documents(
     ids: Option<(NodeId, RealmId)>,
@@ -325,6 +201,55 @@ pub fn fetch_from_peers(
 ) -> FetchDocumentsOperation {
     let source = FetchSource::Peers { owner, peers };
     FetchDocumentsOperation::new(ids, source, budget)
+}
+
+impl Operation for FetchDocumentsOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.entropy = entropy;
+    }
+
+    fn first(&mut self) -> Fetching {
+        let Some((_, realm_id)) = self.ids else {
+            return Ok(Next::Done(false));
+        };
+        match self.source.clone() {
+            FetchSource::Stored => Ok(Next::Call(realm_config(realm_id))),
+            FetchSource::Peers { owner, peers } => self.start(owner, peers),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Fetching {
+        match self.step {
+            FetchStep::Config => self.configured(config_of(result)?),
+            FetchStep::Marker => {
+                let marker = marker_of(outside_row(result));
+                let plan = self.plan.as_mut().ok_or(IoError::Unfinished)?;
+                plan.marker = marker;
+                self.peers = plan.peers.clone().into();
+                self.ask_next()
+            }
+            FetchStep::Peer => self.answered(result),
+            FetchStep::Install => {
+                let installed = result.child::<bool, IoError>()??;
+                let refused = self.was_refused();
+                self.finish(installed, refused)
+            }
+            FetchStep::MarkBehind => {
+                result.done().ok();
+                let refused = self.was_refused();
+                self.finish(false, refused)
+            }
+            FetchStep::Membership => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(%error, "Failed to record the realm membership state");
+                }
+                Ok(Next::Done(self.installed))
+            }
+        }
+    }
 }
 
 impl FetchDocumentsOperation {
@@ -488,162 +413,21 @@ impl FetchDocumentsOperation {
     }
 }
 
-fn marker_write(realm_id: RealmId, marker: &RealmMarker) -> Result<IoCall, IoError> {
-    let bytes = postcard::to_allocvec(marker).map_err(|error| IoError::Codec(error.to_string()))?;
-    Ok(IoCall::Write(vec![marker_row(realm_id, bytes)]))
-}
+type Installing = Result<Next<bool>, IoError>;
 
-fn marker_row(realm_id: RealmId, bytes: Vec<u8>) -> (KeySpace, Key, Value) {
-    (
-        REALM_MARKER_KEYSPACE,
-        Key::from(realm_key(realm_id)),
-        Value::from(bytes),
-    )
-}
-
-/// The marker a stored row holds. An absent one reads as nothing seen, which accepts the first
-/// copy and refuses nothing.
-fn marker_of(row: Option<Value>) -> RealmMarker {
-    row.and_then(|bytes| postcard::from_bytes(&bytes).ok())
-        .unwrap_or_default()
-}
-
-impl Operation for FetchDocumentsOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.entropy = entropy;
-    }
-
-    fn first(&mut self) -> Fetching {
-        let Some((_, realm_id)) = self.ids else {
-            return Ok(Next::Done(false));
-        };
-        match self.source.clone() {
-            FetchSource::Stored => Ok(Next::Call(realm_config(realm_id))),
-            FetchSource::Peers { owner, peers } => self.start(owner, peers),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Fetching {
-        match self.step {
-            FetchStep::Config => self.configured(config_of(result)?),
-            FetchStep::Marker => {
-                let marker = marker_of(outside_row(result));
-                let plan = self.plan.as_mut().ok_or(IoError::Unfinished)?;
-                plan.marker = marker;
-                self.peers = plan.peers.clone().into();
-                self.ask_next()
-            }
-            FetchStep::Peer => self.answered(result),
-            FetchStep::Install => {
-                let installed = result.child::<bool, IoError>()??;
-                let refused = self.was_refused();
-                self.finish(installed, refused)
-            }
-            FetchStep::MarkBehind => {
-                result.done().ok();
-                let refused = self.was_refused();
-                self.finish(false, refused)
-            }
-            FetchStep::Membership => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(%error, "Failed to record the realm membership state");
-                }
-                Ok(Next::Done(self.installed))
-            }
-        }
-    }
-}
-
-/// Decodes one answer and keeps it only if it is this realm's configuration.
-/// The clock it carries is trimmed to the nodes that configuration names, so a
-/// peer cannot inflate the marker with origins the realm does not have.
-fn accept(mut documents: RealmDocuments, realm_id: RealmId) -> Option<Accepted> {
-    let config = RealmConfigDocument::from_bytes(&documents.realm_config).ok()?;
-    if config.realm_id != realm_id {
-        return None;
-    }
-    documents.groups.truncate(MAX_DEVICE_GROUPS);
-    let clock = trim_clock(&documents.clock, &realm_origins(&config));
-    Some(Accepted {
-        documents,
-        config,
-        clock,
-    })
-}
-
-/// Whether `offered` has seen everything `installed` has, counting the realm's
-/// own nodes alone. An origin the realm does not name is one a peer invented,
-/// and it never keeps a legitimate copy out.
-fn covers(
-    offered: &AdminDocumentClock,
-    installed: &AdminDocumentClock,
-    origins: &BTreeSet<NodeId>,
-) -> bool {
-    installed
-        .origins
-        .iter()
-        .filter(|(origin, _)| origins.contains(*origin))
-        .all(|(origin, seq)| offered.sequence_for(origin) >= *seq)
-}
-
-/// The same clock without the origins the realm does not name.
-fn trim_clock(clock: &AdminDocumentClock, origins: &BTreeSet<NodeId>) -> AdminDocumentClock {
-    AdminDocumentClock {
-        origins: clock
-            .origins
-            .iter()
-            .filter(|(origin, _)| origins.contains(*origin))
-            .map(|(origin, seq)| (*origin, *seq))
-            .collect(),
-    }
-}
-
-/// The nodes that may author the realm's documents, as one configuration names
-/// them.
-fn realm_origins(config: &RealmConfigDocument) -> BTreeSet<NodeId> {
-    config
-        .nodes
-        .iter()
-        .filter(|node| node.kind.is_sync_eligible())
-        .filter_map(|node| NodeId::from_str(&node.node_id).ok())
-        .collect()
-}
-
-/// The realm's own nodes, in configuration order. A device asks infrastructure
-/// only: another device holds nothing it could serve.
-fn realm_peers(config: &RealmConfigDocument, node_id: NodeId) -> Vec<NodeId> {
-    config
-        .nodes
-        .iter()
-        .filter(|node| node.kind.is_sync_eligible())
-        .filter_map(|node| NodeId::from_str(&node.node_id).ok())
-        .filter(|peer| *peer != node_id)
-        .collect()
-}
-
-/// One document's place in storage.
-fn document_read(target: &DocumentTarget) -> (KeySpace, Key) {
-    (target.storage_keyspace(), target.storage_key())
-}
-
-fn document_row(target: &DocumentTarget, bytes: Vec<u8>) -> (KeySpace, Key, Value) {
-    (
-        target.storage_keyspace(),
-        target.storage_key(),
-        Value::from(bytes),
-    )
-}
-
-fn decoded_or_default<T: DeserializeOwned + Default>(row: Option<&Value>) -> T {
-    row.and_then(|bytes| postcard::from_bytes(bytes).ok())
-        .unwrap_or_default()
-}
-
-fn realm_row(key_space: KeySpace, realm_id: RealmId) -> (KeySpace, Key) {
-    (key_space, Key::from(realm_key(realm_id)))
+/// Writes the fetched copies where every local read already looks for them, in one batch with
+/// the marker they were accepted at: a half-installed copy would leave the device judging itself
+/// by two ages of the realm at once.
+#[derive(Debug, PartialEq)]
+struct InstallDocumentsOperation {
+    plan: FetchPlan,
+    accepted: Accepted,
+    behind: u32,
+    step: InstallStep,
+    stored: StoredCopies,
+    groups: Vec<DeviceGroupDocuments>,
+    config: Option<RealmConfigDocument>,
+    now_ms: u64,
 }
 
 /// What the pending call of an install answers.
@@ -667,22 +451,70 @@ struct StoredCopies {
     displays: NodeDisplays,
 }
 
-/// Writes the fetched copies where every local read already looks for them, in one batch with
-/// the marker they were accepted at: a half-installed copy would leave the device judging itself
-/// by two ages of the realm at once.
-#[derive(Debug, PartialEq)]
-struct InstallDocumentsOperation {
-    plan: FetchPlan,
-    accepted: Accepted,
-    behind: u32,
-    step: InstallStep,
-    stored: StoredCopies,
-    groups: Vec<DeviceGroupDocuments>,
-    config: Option<RealmConfigDocument>,
-    now_ms: u64,
-}
+impl Operation for InstallDocumentsOperation {
+    type Output = bool;
+    type Error = IoError;
 
-type Installing = Result<Next<bool>, IoError>;
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Installing {
+        Ok(Next::Call(self.stored_read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Installing {
+        match self.step {
+            InstallStep::Stored => {
+                self.keep_stored(result);
+                self.step = InstallStep::Groups;
+                Ok(Next::Call(IoCall::child(installed_group_docs())))
+            }
+            InstallStep::Groups => {
+                self.groups = result.child::<Vec<DeviceGroupDocuments>, IoError>()??;
+                self.step = InstallStep::NodeInfos;
+                let infos = self.accepted.documents.node_infos.clone();
+                Ok(Next::Call(IoCall::child(InstallInfoOperation::new(infos))))
+            }
+            InstallStep::NodeInfos => match result.child::<(), NodeInfoError>()? {
+                Ok(()) => self.compare(),
+                Err(error) => {
+                    warn!(%error, "Failed to install the fetched node info documents");
+                    Ok(Next::Done(false))
+                }
+            },
+            InstallStep::Marker => Ok(Next::Done(written(result)?)),
+            InstallStep::Documents => {
+                if !written(result)? {
+                    return Ok(Next::Done(false));
+                }
+                // The peer set and the node kinds this device enforces follow the copy it
+                // just installed, exactly as they follow a synced one on a realm node.
+                let config = self.config.take().ok_or(IoError::Unfinished)?;
+                let effect = NetEffect::RefreshDocumentPeers(Box::new(config));
+                self.step = InstallStep::Peers;
+                Ok(Next::Call(IoCall::from(Effect::Net(effect))))
+            }
+            InstallStep::Peers => {
+                match result.event()? {
+                    Event::Net(NetEvent::DocumentPeers(Err(error))) => {
+                        warn!(%error, "Failed to apply the fetched realm configuration");
+                    }
+                    Event::Net(NetEvent::DocumentPeers(Ok(()))) => {}
+                    other => {
+                        return Err(IoError::Unexpected {
+                            expected: "Event::Net(NetEvent::DocumentPeers)",
+                            got: other.label(),
+                        });
+                    }
+                }
+                let owner = self.plan.owner;
+                debug!(%owner, "Installed the realm documents on this device");
+                Ok(Next::Done(true))
+            }
+        }
+    }
+}
 
 impl InstallDocumentsOperation {
     fn new(plan: FetchPlan, accepted: Accepted, behind: u32) -> Self {
@@ -853,101 +685,6 @@ impl InstallDocumentsOperation {
     }
 }
 
-impl Operation for InstallDocumentsOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Installing {
-        Ok(Next::Call(self.stored_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Installing {
-        match self.step {
-            InstallStep::Stored => {
-                self.keep_stored(result);
-                self.step = InstallStep::Groups;
-                Ok(Next::Call(IoCall::child(installed_group_docs())))
-            }
-            InstallStep::Groups => {
-                self.groups = result.child::<Vec<DeviceGroupDocuments>, IoError>()??;
-                self.step = InstallStep::NodeInfos;
-                let infos = self.accepted.documents.node_infos.clone();
-                Ok(Next::Call(IoCall::child(InstallInfoOperation::new(infos))))
-            }
-            InstallStep::NodeInfos => match result.child::<(), NodeInfoError>()? {
-                Ok(()) => self.compare(),
-                Err(error) => {
-                    warn!(%error, "Failed to install the fetched node info documents");
-                    Ok(Next::Done(false))
-                }
-            },
-            InstallStep::Marker => Ok(Next::Done(written(result)?)),
-            InstallStep::Documents => {
-                if !written(result)? {
-                    return Ok(Next::Done(false));
-                }
-                // The peer set and the node kinds this device enforces follow the copy it
-                // just installed, exactly as they follow a synced one on a realm node.
-                let config = self.config.take().ok_or(IoError::Unfinished)?;
-                let effect = NetEffect::RefreshDocumentPeers(Box::new(config));
-                self.step = InstallStep::Peers;
-                Ok(Next::Call(IoCall::from(Effect::Net(effect))))
-            }
-            InstallStep::Peers => {
-                match result.event()? {
-                    Event::Net(NetEvent::DocumentPeers(Err(error))) => {
-                        warn!(%error, "Failed to apply the fetched realm configuration");
-                    }
-                    Event::Net(NetEvent::DocumentPeers(Ok(()))) => {}
-                    other => {
-                        return Err(IoError::Unexpected {
-                            expected: "Event::Net(NetEvent::DocumentPeers)",
-                            got: other.label(),
-                        });
-                    }
-                }
-                let owner = self.plan.owner;
-                debug!(%owner, "Installed the realm documents on this device");
-                Ok(Next::Done(true))
-            }
-        }
-    }
-}
-
-/// Whether a child write of documents went through.
-fn written(result: IoResult) -> Result<bool, IoError> {
-    Ok(match result.child::<(), DocumentWriteError>()? {
-        Ok(()) => true,
-        Err(error) => {
-            warn!(%error, "Failed to install the fetched realm documents");
-            false
-        }
-    })
-}
-
-/// Carries the device's own revocations into the copy it is about to install.
-/// A revoked token stays revoked here whatever the answer forgot, and the floor
-/// only ever rises.
-fn keep_revocations(fetched: &mut RealmConfigDocument, installed: &RealmConfigDocument, now: u64) {
-    fetched.revocation_floor = fetched.revocation_floor.max(installed.revocation_floor);
-    for entry in &installed.revoked_tokens {
-        if !revocation_live(entry.expires_at, now) {
-            continue;
-        }
-        if !fetched
-            .revoked_tokens
-            .iter()
-            .any(|kept| kept.token_hash == entry.token_hash)
-        {
-            fetched.revoked_tokens.push(entry.clone());
-        }
-    }
-}
-
 /// The group documents this device holds, in the group-id order both the scan and a serving
 /// node's listing produce, so a fetched set compares directly. A group whose two rows disagree
 /// is treated as absent and reinstalled.
@@ -1013,28 +750,6 @@ impl Operation for InstalledGroupsOperation {
     }
 }
 
-/// The two rows one group occupies, encoded as a realm node encodes them.
-fn group_doc_writes(
-    documents: &DeviceGroupDocuments,
-    actor: &Actor,
-) -> Option<[(&'static str, Key, Value); 2]> {
-    let group_id = documents.group.group_id;
-    let group = DocumentTarget::Group { group_id };
-    let authorization = DocumentTarget::GroupAuthorization { group_id };
-    Some([
-        (
-            group.storage_keyspace(),
-            group.storage_key(),
-            Value::from(documents.group.to_bytes(actor).ok()?),
-        ),
-        (
-            authorization.storage_keyspace(),
-            authorization.storage_key(),
-            Value::from(documents.authorization.to_bytes(actor).ok()?),
-        ),
-    ])
-}
-
 /// Why fetched documents were not written.
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 #[error("{0}")]
@@ -1053,25 +768,6 @@ struct WriteDocumentsOperation {
     writes: Vec<(KeySpace, Key, Value)>,
     groups: Vec<(KeySpace, Key)>,
     writing: bool,
-}
-
-impl WriteDocumentsOperation {
-    fn new(writes: Vec<(KeySpace, Key, Value)>) -> Self {
-        let groups = (writes.iter())
-            .filter(|(space, _, _)| *space == GROUP_KEYSPACE)
-            .map(|(_, key, _)| (GROUP_DELETE_KEYSPACE, key.clone()))
-            .collect();
-        Self {
-            writes,
-            groups,
-            writing: false,
-        }
-    }
-
-    fn write(&mut self) -> Result<Next<()>, DocumentWriteError> {
-        self.writing = true;
-        Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
-    }
 }
 
 impl Operation for WriteDocumentsOperation {
@@ -1109,6 +805,25 @@ impl Operation for WriteDocumentsOperation {
             !matches!(*space, GROUP_KEYSPACE | AUTH_KEYSPACE) || !closed.contains(key)
         });
         self.write()
+    }
+}
+
+impl WriteDocumentsOperation {
+    fn new(writes: Vec<(KeySpace, Key, Value)>) -> Self {
+        let groups = (writes.iter())
+            .filter(|(space, _, _)| *space == GROUP_KEYSPACE)
+            .map(|(_, key, _)| (GROUP_DELETE_KEYSPACE, key.clone()))
+            .collect();
+        Self {
+            writes,
+            groups,
+            writing: false,
+        }
+    }
+
+    fn write(&mut self) -> Result<Next<()>, DocumentWriteError> {
+        self.writing = true;
+        Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
     }
 }
 
@@ -1210,6 +925,291 @@ impl Operation for InstalledDisplaysOperation {
             places: decoded_or_default(row(1).as_ref()),
         }))
     }
+}
+
+/// What the device accepted last, and how often the realm has disagreed with it
+/// since. Device-local: it is the memory that keeps a copy from going backwards.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RealmMarker {
+    clock: AdminDocumentClock,
+    behind: u32,
+}
+
+/// One fetch attempt: who this device is, whom it may ask, and what it holds.
+#[derive(Clone, Debug, PartialEq)]
+struct FetchPlan {
+    realm_id: RealmId,
+    node_id: NodeId,
+    owner: UserId,
+    auth: AuthContext,
+    peers: Vec<NodeId>,
+    marker: RealmMarker,
+}
+
+impl FetchPlan {
+    fn new((node_id, realm_id): (NodeId, RealmId), owner: UserId, peers: Vec<NodeId>) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            owner,
+            auth: AuthContext {
+                user_id: owner,
+                realm_id,
+                path_restrictions: None,
+                session: None,
+            },
+            peers,
+            marker: RealmMarker::default(),
+        }
+    }
+}
+
+/// One answer worth keeping, with the configuration it carries decoded once.
+#[derive(Clone, Debug, PartialEq)]
+struct Accepted {
+    documents: RealmDocuments,
+    config: RealmConfigDocument,
+    /// The answer's clock, counting only origins its own configuration names.
+    clock: AdminDocumentClock,
+}
+
+/// The best of what the peers answered: one copy that covers the marker, or a
+/// copy two peers agreed on below it.
+#[derive(Debug, Default, PartialEq)]
+struct Selection {
+    current: Option<Accepted>,
+    behind: Option<Accepted>,
+    candidates: Vec<Accepted>,
+    /// Peers that closed the connection because their realm no longer admits this device.
+    membership_refusals: usize,
+}
+
+impl Selection {
+    /// Offers one answer, and says whether the search may stop: it may as soon
+    /// as a copy covers the marker.
+    fn offer(&mut self, accepted: Accepted, installed: &AdminDocumentClock) -> bool {
+        let origins = realm_origins(&accepted.config);
+        if covers(&accepted.clock, installed, &origins) {
+            self.current = Some(accepted);
+            return true;
+        }
+        let agreed = self.candidates.iter().any(|candidate| {
+            candidate.clock == accepted.clock && candidate.documents == accepted.documents
+        });
+        if agreed {
+            let further = self
+                .behind
+                .as_ref()
+                .is_none_or(|best| covers(&accepted.clock, &best.clock, &origins));
+            if further {
+                self.behind = Some(accepted);
+            }
+        } else {
+            self.candidates.push(accepted);
+        }
+        false
+    }
+}
+
+/// Whether a request error is a peer closing the connection because its realm does not admit
+/// this device: a new connection is refused at admission, an open one on a membership change.
+fn membership_refused(error: &str) -> bool {
+    [ADMISSION_CLOSE, MEMBERSHIP_CLOSE]
+        .iter()
+        .any(|reason| error.contains(&format!("closed by peer: {reason}")))
+}
+
+/// Whether an attempt that found only copies below the marker may re-base it,
+/// and what the attempt count becomes.
+fn rebase_after(behind: u32) -> (bool, u32) {
+    let attempts = behind.saturating_add(1);
+    match attempts >= REBASE_ATTEMPTS {
+        true => (true, 0),
+        false => (false, attempts),
+    }
+}
+
+fn outside_read(key_space: KeySpace, key: Vec<u8>) -> IoCall {
+    outside_call(read_row(key_space, key))
+}
+
+/// The row an outside read found; an absent, unreadable row is none.
+fn outside_row(result: IoResult) -> Option<Value> {
+    outside_answer(result)
+        .and_then(|read| read.value())
+        .ok()
+        .flatten()
+}
+
+fn realm_key(realm_id: RealmId) -> Vec<u8> {
+    realm_id.as_bytes().to_vec()
+}
+
+/// The refusal count a stored row holds.
+fn refusal_count(row: Option<Value>) -> u32 {
+    row.and_then(|bytes| <[u8; 4]>::try_from(bytes.as_ref()).ok())
+        .map_or(0, u32::from_be_bytes)
+}
+
+fn marker_write(realm_id: RealmId, marker: &RealmMarker) -> Result<IoCall, IoError> {
+    let bytes = postcard::to_allocvec(marker).map_err(|error| IoError::Codec(error.to_string()))?;
+    Ok(IoCall::Write(vec![marker_row(realm_id, bytes)]))
+}
+
+fn marker_row(realm_id: RealmId, bytes: Vec<u8>) -> (KeySpace, Key, Value) {
+    (
+        REALM_MARKER_KEYSPACE,
+        Key::from(realm_key(realm_id)),
+        Value::from(bytes),
+    )
+}
+
+/// The marker a stored row holds. An absent one reads as nothing seen, which accepts the first
+/// copy and refuses nothing.
+fn marker_of(row: Option<Value>) -> RealmMarker {
+    row.and_then(|bytes| postcard::from_bytes(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Decodes one answer and keeps it only if it is this realm's configuration.
+/// The clock it carries is trimmed to the nodes that configuration names, so a
+/// peer cannot inflate the marker with origins the realm does not have.
+fn accept(mut documents: RealmDocuments, realm_id: RealmId) -> Option<Accepted> {
+    let config = RealmConfigDocument::from_bytes(&documents.realm_config).ok()?;
+    if config.realm_id != realm_id {
+        return None;
+    }
+    documents.groups.truncate(MAX_DEVICE_GROUPS);
+    let clock = trim_clock(&documents.clock, &realm_origins(&config));
+    Some(Accepted {
+        documents,
+        config,
+        clock,
+    })
+}
+
+/// Whether `offered` has seen everything `installed` has, counting the realm's
+/// own nodes alone. An origin the realm does not name is one a peer invented,
+/// and it never keeps a legitimate copy out.
+fn covers(
+    offered: &AdminDocumentClock,
+    installed: &AdminDocumentClock,
+    origins: &BTreeSet<NodeId>,
+) -> bool {
+    installed
+        .origins
+        .iter()
+        .filter(|(origin, _)| origins.contains(*origin))
+        .all(|(origin, seq)| offered.sequence_for(origin) >= *seq)
+}
+
+/// The same clock without the origins the realm does not name.
+fn trim_clock(clock: &AdminDocumentClock, origins: &BTreeSet<NodeId>) -> AdminDocumentClock {
+    AdminDocumentClock {
+        origins: clock
+            .origins
+            .iter()
+            .filter(|(origin, _)| origins.contains(*origin))
+            .map(|(origin, seq)| (*origin, *seq))
+            .collect(),
+    }
+}
+
+/// The nodes that may author the realm's documents, as one configuration names
+/// them.
+fn realm_origins(config: &RealmConfigDocument) -> BTreeSet<NodeId> {
+    config
+        .nodes
+        .iter()
+        .filter(|node| node.kind.is_sync_eligible())
+        .filter_map(|node| NodeId::from_str(&node.node_id).ok())
+        .collect()
+}
+
+/// The realm's own nodes, in configuration order. A device asks infrastructure
+/// only: another device holds nothing it could serve.
+fn realm_peers(config: &RealmConfigDocument, node_id: NodeId) -> Vec<NodeId> {
+    config
+        .nodes
+        .iter()
+        .filter(|node| node.kind.is_sync_eligible())
+        .filter_map(|node| NodeId::from_str(&node.node_id).ok())
+        .filter(|peer| *peer != node_id)
+        .collect()
+}
+
+/// One document's place in storage.
+fn document_read(target: &DocumentTarget) -> (KeySpace, Key) {
+    (target.storage_keyspace(), target.storage_key())
+}
+
+fn document_row(target: &DocumentTarget, bytes: Vec<u8>) -> (KeySpace, Key, Value) {
+    (
+        target.storage_keyspace(),
+        target.storage_key(),
+        Value::from(bytes),
+    )
+}
+
+fn decoded_or_default<T: DeserializeOwned + Default>(row: Option<&Value>) -> T {
+    row.and_then(|bytes| postcard::from_bytes(bytes).ok())
+        .unwrap_or_default()
+}
+
+fn realm_row(key_space: KeySpace, realm_id: RealmId) -> (KeySpace, Key) {
+    (key_space, Key::from(realm_key(realm_id)))
+}
+
+/// Whether a child write of documents went through.
+fn written(result: IoResult) -> Result<bool, IoError> {
+    Ok(match result.child::<(), DocumentWriteError>()? {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(%error, "Failed to install the fetched realm documents");
+            false
+        }
+    })
+}
+
+/// Carries the device's own revocations into the copy it is about to install.
+/// A revoked token stays revoked here whatever the answer forgot, and the floor
+/// only ever rises.
+fn keep_revocations(fetched: &mut RealmConfigDocument, installed: &RealmConfigDocument, now: u64) {
+    fetched.revocation_floor = fetched.revocation_floor.max(installed.revocation_floor);
+    for entry in &installed.revoked_tokens {
+        if !revocation_live(entry.expires_at, now) {
+            continue;
+        }
+        if !fetched
+            .revoked_tokens
+            .iter()
+            .any(|kept| kept.token_hash == entry.token_hash)
+        {
+            fetched.revoked_tokens.push(entry.clone());
+        }
+    }
+}
+
+/// The two rows one group occupies, encoded as a realm node encodes them.
+fn group_doc_writes(
+    documents: &DeviceGroupDocuments,
+    actor: &Actor,
+) -> Option<[(&'static str, Key, Value); 2]> {
+    let group_id = documents.group.group_id;
+    let group = DocumentTarget::Group { group_id };
+    let authorization = DocumentTarget::GroupAuthorization { group_id };
+    Some([
+        (
+            group.storage_keyspace(),
+            group.storage_key(),
+            Value::from(documents.group.to_bytes(actor).ok()?),
+        ),
+        (
+            authorization.storage_keyspace(),
+            authorization.storage_key(),
+            Value::from(documents.authorization.to_bytes(actor).ok()?),
+        ),
+    ])
 }
 
 #[cfg(test)]
