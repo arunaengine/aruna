@@ -1,7 +1,4 @@
 {
-  "main_first": [
-    "apps/node/examples/measure.rs"
-  ],
   "operation_overview": [
     "domain/core/src/sync/document_apply/batch.rs",
     "domain/core/src/sync/document_apply/overflow.rs",
@@ -440,8 +437,6 @@
   ],
   "single_inherent_impl": [
     "apps/node/src/plugin_host/broker.rs",
-    "apps/node/src/startup/listeners.rs",
-    "apps/registry/src/resolver.rs",
     "domain/core/src/events.rs",
     "domain/core/src/realm/federation.rs",
     "domain/core/src/reducer/targets.rs",
@@ -458,10 +453,8 @@
     "frontends/api-s3/src/s3/service/link.rs",
     "frontends/api-s3/src/s3/service/listing.rs",
     "frontends/nfs/src/aruna.rs",
-    "runtime/blob/src/blob/pithos/mod.rs",
     "runtime/compute/src/executor/apptainer/slurm.rs",
     "runtime/compute/src/executor/config.rs",
-    "runtime/p2p/src/document_sync/mod.rs",
     "runtime/wasm-host/src/imports.rs"
   ]
 }
