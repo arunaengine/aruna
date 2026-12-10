@@ -21,68 +21,6 @@ use super::executor::RangeTurns;
 use super::{EXTERNAL_CONCURRENCY_CAP, JOB_CONCURRENCY_CAP};
 use aruna_core::jobs::ProgressReporter;
 
-struct RunningJob {
-    /// Per-execution identity: a re-spawned job at the same id gets a fresh nonce so a
-    /// zombie's `finish` cannot evict the newer execution that replaced it.
-    nonce: u64,
-    class: JobExecutionClass,
-    view: RunningJobView,
-    /// The live counter of an in-process job; external attempts report elsewhere.
-    progress: Option<ProgressReporter>,
-    cancel: CancellationToken,
-    completion: watch::Sender<bool>,
-    claim_token: ulid::Ulid,
-}
-
-#[derive(Default)]
-struct RuntimeState {
-    running: HashMap<JobId, RunningJob>,
-    /// A claim that raced the drain stop is released by a detached task; `shutdown` must
-    /// be able to await it, or the process can exit before the lease is handed back.
-    pending_releases: Vec<JoinHandle<()>>,
-    draining: bool,
-}
-
-/// What a shutdown did with the jobs that were in flight.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct JobShutdownReport {
-    /// Wound down inside the grace period and wrote their own state.
-    pub finished: usize,
-    /// Still running at grace expiry: lease handed back, no attempt spent.
-    pub released: usize,
-    /// Claim was no longer ours, so the lease was left alone.
-    pub skipped: usize,
-}
-
-/// The slot of one admitted run.
-pub struct RunSlot {
-    pub nonce: u64,
-    pub claim_token: ulid::Ulid,
-    pub cancel: CancellationToken,
-    pub progress: Option<ProgressReporter>,
-}
-
-/// What the registry did with a claimed job.
-pub enum Admission {
-    Run(RunSlot),
-    /// A shutdown began, so the claim is being released.
-    Draining,
-    NoClaim,
-}
-
-/// What the registry did with an adopted external attempt.
-pub enum RecoveredAdmission {
-    Run {
-        nonce: u64,
-        cancel: CancellationToken,
-    },
-    /// This very claim already runs here.
-    AlreadyRunning,
-    /// Draining or at the class cap: the caller hands the attempt off.
-    Refused,
-    NoClaim,
-}
-
 /// One running job a shutdown waits for.
 pub type RunWaiter = (JobId, JobExecutionClass, ulid::Ulid, watch::Receiver<bool>);
 
@@ -101,16 +39,6 @@ pub struct JobsRuntime {
     range_turns: RangeTurns,
     /// The features this node's operator turned off, set once at startup.
     disabled: OnceLock<BTreeSet<Feature>>,
-}
-
-impl std::fmt::Debug for JobsRuntime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JobsRuntime")
-            .field("internal_cap", &self.internal_cap)
-            .field("external_cap", &self.external_cap)
-            .field("running", &self.running_count())
-            .finish_non_exhaustive()
-    }
 }
 
 impl JobsRuntime {
@@ -421,6 +349,78 @@ impl JobsRuntime {
     pub fn take_releases(&self) -> Vec<JoinHandle<()>> {
         std::mem::take(&mut self.state().pending_releases)
     }
+}
+
+impl std::fmt::Debug for JobsRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobsRuntime")
+            .field("internal_cap", &self.internal_cap)
+            .field("external_cap", &self.external_cap)
+            .field("running", &self.running_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a shutdown did with the jobs that were in flight.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct JobShutdownReport {
+    /// Wound down inside the grace period and wrote their own state.
+    pub finished: usize,
+    /// Still running at grace expiry: lease handed back, no attempt spent.
+    pub released: usize,
+    /// Claim was no longer ours, so the lease was left alone.
+    pub skipped: usize,
+}
+
+/// The slot of one admitted run.
+pub struct RunSlot {
+    pub nonce: u64,
+    pub claim_token: ulid::Ulid,
+    pub cancel: CancellationToken,
+    pub progress: Option<ProgressReporter>,
+}
+
+/// What the registry did with a claimed job.
+pub enum Admission {
+    Run(RunSlot),
+    /// A shutdown began, so the claim is being released.
+    Draining,
+    NoClaim,
+}
+
+/// What the registry did with an adopted external attempt.
+pub enum RecoveredAdmission {
+    Run {
+        nonce: u64,
+        cancel: CancellationToken,
+    },
+    /// This very claim already runs here.
+    AlreadyRunning,
+    /// Draining or at the class cap: the caller hands the attempt off.
+    Refused,
+    NoClaim,
+}
+
+struct RunningJob {
+    /// Per-execution identity: a re-spawned job at the same id gets a fresh nonce so a
+    /// zombie's `finish` cannot evict the newer execution that replaced it.
+    nonce: u64,
+    class: JobExecutionClass,
+    view: RunningJobView,
+    /// The live counter of an in-process job; external attempts report elsewhere.
+    progress: Option<ProgressReporter>,
+    cancel: CancellationToken,
+    completion: watch::Sender<bool>,
+    claim_token: ulid::Ulid,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    running: HashMap<JobId, RunningJob>,
+    /// A claim that raced the drain stop is released by a detached task; `shutdown` must
+    /// be able to await it, or the process can exit before the lease is handed back.
+    pending_releases: Vec<JoinHandle<()>>,
+    draining: bool,
 }
 
 #[cfg(test)]
