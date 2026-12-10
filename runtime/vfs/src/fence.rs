@@ -19,13 +19,6 @@ pub(crate) struct Fences {
     ids: HashMap<Ulid, BucketScope>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FenceState {
-    Held(Ulid),
-    /// An unknown commit outcome keeps the bucket closed for good.
-    Kept,
-}
-
 impl Fences {
     pub(crate) fn closed(&self, scope: &BucketScope) -> bool {
         self.closed.contains_key(scope)
@@ -37,60 +30,6 @@ impl Fences {
         }
         self.ids.remove(&fence_id);
     }
-}
-
-/// Opens the fence again unless the caller received it.
-struct PendingFence {
-    shared: Arc<Shared>,
-    scope: BucketScope,
-    fence_id: Ulid,
-    armed: bool,
-}
-
-impl Drop for PendingFence {
-    fn drop(&mut self) {
-        if self.armed {
-            self.shared
-                .state
-                .lock()
-                .fences
-                .open(&self.scope, self.fence_id);
-        }
-    }
-}
-
-/// Why plaintext work of `scope` still exists in memory, if it does.
-fn busy_reason(state: &State, scope: &BucketScope) -> Option<&'static str> {
-    let unpublished = (state.buckets.get(scope)).is_some_and(|bucket| {
-        bucket
-            .instances
-            .values()
-            .any(|instance| instance.unpublished())
-    });
-    if unpublished {
-        return Some("a staged or unpublished file remains");
-    }
-    if state
-        .checkpoints
-        .values()
-        .any(|checkpoint| checkpoint.scope == *scope)
-    {
-        return Some("a checkpoint remains");
-    }
-    if state.permits.busy(scope) {
-        return Some("a mutation attempt is unfinished");
-    }
-    if state.permits.has_guards(scope) {
-        return Some("a file guard is held");
-    }
-    if state
-        .in_flight_writes
-        .get(scope)
-        .is_some_and(|count| *count > 0)
-    {
-        return Some("a stage write is in flight");
-    }
-    None
 }
 
 /// Counts one stage write of a bucket from its fence check until it settles, so a vault fence
@@ -205,6 +144,67 @@ impl VfsHandle {
         }
         Ok(VfsEvent::Done)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceState {
+    Held(Ulid),
+    /// An unknown commit outcome keeps the bucket closed for good.
+    Kept,
+}
+
+/// Opens the fence again unless the caller received it.
+struct PendingFence {
+    shared: Arc<Shared>,
+    scope: BucketScope,
+    fence_id: Ulid,
+    armed: bool,
+}
+
+impl Drop for PendingFence {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared
+                .state
+                .lock()
+                .fences
+                .open(&self.scope, self.fence_id);
+        }
+    }
+}
+
+/// Why plaintext work of `scope` still exists in memory, if it does.
+fn busy_reason(state: &State, scope: &BucketScope) -> Option<&'static str> {
+    let unpublished = (state.buckets.get(scope)).is_some_and(|bucket| {
+        bucket
+            .instances
+            .values()
+            .any(|instance| instance.unpublished())
+    });
+    if unpublished {
+        return Some("a staged or unpublished file remains");
+    }
+    if state
+        .checkpoints
+        .values()
+        .any(|checkpoint| checkpoint.scope == *scope)
+    {
+        return Some("a checkpoint remains");
+    }
+    if state.permits.busy(scope) {
+        return Some("a mutation attempt is unfinished");
+    }
+    if state.permits.has_guards(scope) {
+        return Some("a file guard is held");
+    }
+    if state
+        .in_flight_writes
+        .get(scope)
+        .is_some_and(|count| *count > 0)
+    {
+        return Some("a stage write is in flight");
+    }
+    None
 }
 
 #[cfg(test)]
