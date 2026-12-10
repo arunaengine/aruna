@@ -65,14 +65,6 @@ pub struct PolicyBody {
     pub enabled: bool,
 }
 
-fn default_enabled() -> bool {
-    true
-}
-
-fn default_kind() -> String {
-    "deny".to_string()
-}
-
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SetPoliciesRequest {
     pub policies: Vec<PolicyBody>,
@@ -207,150 +199,6 @@ pub enum PolicyResultDoc {
     Denied,
     SkippedDisabled,
     Error,
-}
-
-fn kind_label(kind: PolicyKind) -> String {
-    match kind {
-        PolicyKind::Deny => "deny".to_string(),
-        PolicyKind::Require => "require".to_string(),
-    }
-}
-
-fn parse_kind(kind: &str) -> ServerResult<PolicyKind> {
-    match kind {
-        "deny" => Ok(PolicyKind::Deny),
-        "require" => Ok(PolicyKind::Require),
-        _ => Err(ServerError::BadRequestMessage(format!(
-            "unknown policy kind `{kind}`"
-        ))),
-    }
-}
-
-fn to_request_policy(body: &PolicyBody) -> ServerResult<RequestPolicy> {
-    let policy_id = body
-        .policy_id
-        .as_deref()
-        .map(Ulid::from_str)
-        .transpose()
-        .map_err(|_| ServerError::BadRequest)?
-        .unwrap_or_else(Ulid::generate);
-    Ok(RequestPolicy {
-        policy_id,
-        name: body.name.clone(),
-        kind: parse_kind(&body.kind)?,
-        when: body.when.clone().filter(|guard| !guard.is_empty()),
-        expression: body.expression.clone(),
-        enabled: body.enabled,
-    })
-}
-
-fn map_policy(policy: &RequestPolicy) -> PolicyBody {
-    PolicyBody {
-        policy_id: Some(policy.policy_id.to_string()),
-        name: policy.name.clone(),
-        kind: kind_label(policy.kind),
-        when: policy.when.clone(),
-        expression: policy.expression.clone(),
-        enabled: policy.enabled,
-    }
-}
-
-fn set_hash_hex(policies: &[RequestPolicy]) -> String {
-    hex::encode(policy_set_hash(policies))
-}
-
-/// Decodes a client-supplied `expected_hash` into the 32-byte digest the set
-/// operations compare inside their write transaction.
-fn parse_expected_hash(hash: &str) -> ServerResult<[u8; 32]> {
-    hex::decode(hash)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(ServerError::BadRequest)
-}
-
-fn policies_response(policies: &[RequestPolicy]) -> PoliciesResponse {
-    PoliciesResponse {
-        policies: policies.iter().map(map_policy).collect(),
-        set_hash: set_hash_hex(policies),
-    }
-}
-
-async fn realm_policies(
-    state: &ServerState,
-    auth: &AuthContext,
-) -> ServerResult<Vec<RequestPolicy>> {
-    require_config_read(state, auth).await?;
-    match drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(config) => Ok(config.request_policies),
-        Err(aruna_ops_identity::document_repository::GetConfigError::DocumentNotFound) => {
-            Ok(Vec::new())
-        }
-        Err(error) => Err(ServerError::InternalError(error.into())),
-    }
-}
-
-async fn group_policies(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-) -> ServerResult<Vec<RequestPolicy>> {
-    require_group_read(state, auth, group_id).await?;
-    match drive(
-        GetGroupOperation::new(GetGroupConfig { group_id }),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok((_, auth_doc)) => Ok(auth_doc.policies),
-        Err(
-            aruna_ops_identity::document_repository::GetGroupError::GroupNotFound
-            | aruna_ops_identity::document_repository::GetGroupError::DocNotFound,
-        ) => Ok(Vec::new()),
-        Err(error) => Err(ServerError::InternalError(error.into())),
-    }
-}
-
-async fn require_group_admin(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-) -> ServerResult<()> {
-    ensure_permission(
-        state,
-        auth,
-        format!("/{}/g/{}/admin/config", state.get_realm_id(), group_id),
-        Permission::WRITE,
-    )
-    .await
-}
-
-async fn require_config_read(state: &ServerState, auth: &AuthContext) -> ServerResult<()> {
-    ensure_permission(
-        state,
-        auth,
-        format!("/{}/admin/config", state.get_realm_id()),
-        Permission::READ,
-    )
-    .await
-}
-
-async fn require_group_read(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-) -> ServerResult<()> {
-    ensure_permission(
-        state,
-        auth,
-        format!("/{}/g/{}/admin/config", state.get_realm_id(), group_id),
-        Permission::READ,
-    )
-    .await
 }
 
 #[utoipa::path(
@@ -963,6 +811,158 @@ pub async fn dry_run_policy(
     }
     response.trace = trace;
     Ok((StatusCode::OK, Json(response)))
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_kind() -> String {
+    "deny".to_string()
+}
+
+async fn realm_policies(
+    state: &ServerState,
+    auth: &AuthContext,
+) -> ServerResult<Vec<RequestPolicy>> {
+    require_config_read(state, auth).await?;
+    match drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok(config) => Ok(config.request_policies),
+        Err(aruna_ops_identity::document_repository::GetConfigError::DocumentNotFound) => {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(ServerError::InternalError(error.into())),
+    }
+}
+
+async fn require_config_read(state: &ServerState, auth: &AuthContext) -> ServerResult<()> {
+    ensure_permission(
+        state,
+        auth,
+        format!("/{}/admin/config", state.get_realm_id()),
+        Permission::READ,
+    )
+    .await
+}
+
+fn policies_response(policies: &[RequestPolicy]) -> PoliciesResponse {
+    PoliciesResponse {
+        policies: policies.iter().map(map_policy).collect(),
+        set_hash: set_hash_hex(policies),
+    }
+}
+
+fn map_policy(policy: &RequestPolicy) -> PolicyBody {
+    PolicyBody {
+        policy_id: Some(policy.policy_id.to_string()),
+        name: policy.name.clone(),
+        kind: kind_label(policy.kind),
+        when: policy.when.clone(),
+        expression: policy.expression.clone(),
+        enabled: policy.enabled,
+    }
+}
+
+fn kind_label(kind: PolicyKind) -> String {
+    match kind {
+        PolicyKind::Deny => "deny".to_string(),
+        PolicyKind::Require => "require".to_string(),
+    }
+}
+
+fn set_hash_hex(policies: &[RequestPolicy]) -> String {
+    hex::encode(policy_set_hash(policies))
+}
+
+fn to_request_policy(body: &PolicyBody) -> ServerResult<RequestPolicy> {
+    let policy_id = body
+        .policy_id
+        .as_deref()
+        .map(Ulid::from_str)
+        .transpose()
+        .map_err(|_| ServerError::BadRequest)?
+        .unwrap_or_else(Ulid::generate);
+    Ok(RequestPolicy {
+        policy_id,
+        name: body.name.clone(),
+        kind: parse_kind(&body.kind)?,
+        when: body.when.clone().filter(|guard| !guard.is_empty()),
+        expression: body.expression.clone(),
+        enabled: body.enabled,
+    })
+}
+
+fn parse_kind(kind: &str) -> ServerResult<PolicyKind> {
+    match kind {
+        "deny" => Ok(PolicyKind::Deny),
+        "require" => Ok(PolicyKind::Require),
+        _ => Err(ServerError::BadRequestMessage(format!(
+            "unknown policy kind `{kind}`"
+        ))),
+    }
+}
+
+/// Decodes a client-supplied `expected_hash` into the 32-byte digest the set
+/// operations compare inside their write transaction.
+fn parse_expected_hash(hash: &str) -> ServerResult<[u8; 32]> {
+    hex::decode(hash)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(ServerError::BadRequest)
+}
+
+async fn group_policies(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+) -> ServerResult<Vec<RequestPolicy>> {
+    require_group_read(state, auth, group_id).await?;
+    match drive(
+        GetGroupOperation::new(GetGroupConfig { group_id }),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok((_, auth_doc)) => Ok(auth_doc.policies),
+        Err(
+            aruna_ops_identity::document_repository::GetGroupError::GroupNotFound
+            | aruna_ops_identity::document_repository::GetGroupError::DocNotFound,
+        ) => Ok(Vec::new()),
+        Err(error) => Err(ServerError::InternalError(error.into())),
+    }
+}
+
+async fn require_group_read(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+) -> ServerResult<()> {
+    ensure_permission(
+        state,
+        auth,
+        format!("/{}/g/{}/admin/config", state.get_realm_id(), group_id),
+        Permission::READ,
+    )
+    .await
+}
+
+async fn require_group_admin(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+) -> ServerResult<()> {
+    ensure_permission(
+        state,
+        auth,
+        format!("/{}/g/{}/admin/config", state.get_realm_id(), group_id),
+        Permission::WRITE,
+    )
+    .await
 }
 
 /// Resolves and compiles, once each, the ordered scopes a dry run evaluates: ad hoc

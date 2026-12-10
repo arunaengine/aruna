@@ -106,74 +106,6 @@ impl From<SourceEditResult> for SourceEditResponse {
     }
 }
 
-/// The bucket's group after bucket WRITE; a distributed bucket refuses, as only its
-/// coordinators change its rows.
-async fn authorize(
-    state: &ServerState,
-    auth: AuthContext,
-    bucket: &str,
-) -> ServerResult<(AuthContext, BucketInfo)> {
-    let info = match drive(
-        GetBucketOperation::new(bucket.to_string()),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(info) => info,
-        Err(GetBucketError::NotFound) => return Err(ServerError::NotFound),
-        Err(other) => return Err(ServerError::InternalError(other.into())),
-    };
-    let path = bucket_permission_path(
-        state.get_realm_id(),
-        info.group_id,
-        state.get_node_id(),
-        bucket,
-    );
-    ensure_permission(state, &auth, path, Permission::WRITE).await?;
-    if info.distribution.is_some() {
-        let reason = "sources of a distributed bucket cannot be edited in place";
-        return Err(ServerError::Conflict(reason.to_string()));
-    }
-    Ok((auth, info))
-}
-
-fn ulid(value: &str) -> ServerResult<Ulid> {
-    Ulid::from_string(value)
-        .map_err(|_| ServerError::BadRequestMessage(format!("`{value}` is no connector id")))
-}
-
-async fn edit(
-    state: &ServerState,
-    (bucket, info): (String, BucketInfo),
-    (key, prefix, after): (Option<String>, String, Option<String>),
-    change: SourceChange,
-) -> ServerResult<Json<SourceEditResponse>> {
-    let after = (after.as_deref())
-        .map(hex::decode)
-        .transpose()
-        .map_err(|_| ServerError::BadRequestMessage("`after` is no `next` value".to_string()))?;
-    let input = SourceEditInput {
-        node_id: state.get_node_id(),
-        bucket,
-        expected_bucket: info.identity(),
-        exact: key.is_some(),
-        prefix: key.unwrap_or(prefix),
-        change,
-        after,
-        page: PAGE,
-    };
-    match drive(SourceEditOperation::new(input), &state.get_ctx()).await {
-        Ok(result) => Ok(Json(result.into())),
-        Err(SourceEditError::Storage(StorageError::TransactionConflict)) => Err(
-            ServerError::Conflict("the bucket changed during the edit; try again".to_string()),
-        ),
-        Err(error @ (SourceEditError::BucketChanged | SourceEditError::ConnectorChanged)) => {
-            Err(ServerError::Conflict(error.to_string()))
-        }
-        Err(error) => Err(ServerError::InternalError(error.into())),
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/data/buckets/{bucket}/sources/add",
@@ -324,4 +256,72 @@ pub async fn remove_sources(
     };
     let keys = (request.key, request.prefix, request.after);
     edit(&state, (bucket, info), keys, change).await
+}
+
+async fn edit(
+    state: &ServerState,
+    (bucket, info): (String, BucketInfo),
+    (key, prefix, after): (Option<String>, String, Option<String>),
+    change: SourceChange,
+) -> ServerResult<Json<SourceEditResponse>> {
+    let after = (after.as_deref())
+        .map(hex::decode)
+        .transpose()
+        .map_err(|_| ServerError::BadRequestMessage("`after` is no `next` value".to_string()))?;
+    let input = SourceEditInput {
+        node_id: state.get_node_id(),
+        bucket,
+        expected_bucket: info.identity(),
+        exact: key.is_some(),
+        prefix: key.unwrap_or(prefix),
+        change,
+        after,
+        page: PAGE,
+    };
+    match drive(SourceEditOperation::new(input), &state.get_ctx()).await {
+        Ok(result) => Ok(Json(result.into())),
+        Err(SourceEditError::Storage(StorageError::TransactionConflict)) => Err(
+            ServerError::Conflict("the bucket changed during the edit; try again".to_string()),
+        ),
+        Err(error @ (SourceEditError::BucketChanged | SourceEditError::ConnectorChanged)) => {
+            Err(ServerError::Conflict(error.to_string()))
+        }
+        Err(error) => Err(ServerError::InternalError(error.into())),
+    }
+}
+
+/// The bucket's group after bucket WRITE; a distributed bucket refuses, as only its
+/// coordinators change its rows.
+async fn authorize(
+    state: &ServerState,
+    auth: AuthContext,
+    bucket: &str,
+) -> ServerResult<(AuthContext, BucketInfo)> {
+    let info = match drive(
+        GetBucketOperation::new(bucket.to_string()),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(GetBucketError::NotFound) => return Err(ServerError::NotFound),
+        Err(other) => return Err(ServerError::InternalError(other.into())),
+    };
+    let path = bucket_permission_path(
+        state.get_realm_id(),
+        info.group_id,
+        state.get_node_id(),
+        bucket,
+    );
+    ensure_permission(state, &auth, path, Permission::WRITE).await?;
+    if info.distribution.is_some() {
+        let reason = "sources of a distributed bucket cannot be edited in place";
+        return Err(ServerError::Conflict(reason.to_string()));
+    }
+    Ok((auth, info))
+}
+
+fn ulid(value: &str) -> ServerResult<Ulid> {
+    Ulid::from_string(value)
+        .map_err(|_| ServerError::BadRequestMessage(format!("`{value}` is no connector id")))
 }

@@ -52,83 +52,6 @@ pub enum ClientToken {
     Raw(Vec<u8>),
 }
 
-/// One decoded TLV: its tag, its contents, its full encoding and the bytes after it.
-struct Element<'a> {
-    tag: u8,
-    value: &'a [u8],
-    whole: &'a [u8],
-    rest: &'a [u8],
-}
-
-fn read_element(input: &[u8]) -> Result<Element<'_>, SpnegoError> {
-    let tag = *input
-        .first()
-        .ok_or(SpnegoError::Malformed("empty element"))?;
-    if tag & 0x1f == 0x1f {
-        return Err(SpnegoError::Malformed("high tag number"));
-    }
-    let first = *input
-        .get(1)
-        .ok_or(SpnegoError::Malformed("missing length"))?;
-    let (length, header) = if first < 0x80 {
-        (first as usize, 2usize)
-    } else {
-        let count = (first & 0x7f) as usize;
-        if count == 0 {
-            return Err(SpnegoError::Malformed("indefinite length"));
-        }
-        if count > 4 {
-            return Err(SpnegoError::Malformed("length too long"));
-        }
-        let bytes = input
-            .get(2..2 + count)
-            .ok_or(SpnegoError::Malformed("truncated length"))?;
-        let length = bytes
-            .iter()
-            .fold(0usize, |total, byte| (total << 8) | *byte as usize);
-        (length, 2 + count)
-    };
-    let end = header
-        .checked_add(length)
-        .ok_or(SpnegoError::Malformed("length overflow"))?;
-    let value = input
-        .get(header..end)
-        .ok_or(SpnegoError::Malformed("truncated value"))?;
-    Ok(Element {
-        tag,
-        value,
-        whole: &input[..end],
-        rest: &input[end..],
-    })
-}
-
-fn expect(input: &[u8], tag: u8) -> Result<Element<'_>, SpnegoError> {
-    let element = read_element(input)?;
-    if element.tag != tag {
-        return Err(SpnegoError::Malformed("unexpected tag"));
-    }
-    Ok(element)
-}
-
-fn encode_length(length: usize, out: &mut Vec<u8>) {
-    if length < 0x80 {
-        out.push(length as u8);
-        return;
-    }
-    let bytes = (length as u32).to_be_bytes();
-    let skip = bytes.iter().take_while(|byte| **byte == 0).count();
-    out.push(0x80 | (4 - skip) as u8);
-    out.extend_from_slice(&bytes[skip..]);
-}
-
-fn encode(tag: u8, value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len() + 6);
-    out.push(tag);
-    encode_length(value.len(), &mut out);
-    out.extend_from_slice(value);
-    out
-}
-
 /// Decodes the security buffer of a client SESSION_SETUP request.
 pub fn parse_client(bytes: &[u8]) -> Result<ClientToken, SpnegoError> {
     if bytes.starts_with(RAW_PREFIX) {
@@ -151,6 +74,53 @@ pub fn parse_client(bytes: &[u8]) -> Result<ClientToken, SpnegoError> {
         0xa1 => parse_response(outer.value).map(ClientToken::Response),
         _ => Err(SpnegoError::Malformed("unknown negotiation token")),
     }
+}
+
+/// The DER MechTypeList that names only NTLMSSP.
+pub fn ntlm_list() -> Vec<u8> {
+    encode(TAG_SEQUENCE, &encode(TAG_OID, NTLMSSP_OID))
+}
+
+/// The NegTokenInit2 hint the server places in its NEGOTIATE response.
+pub fn server_hint() -> Vec<u8> {
+    let hints = encode(TAG_SEQUENCE, &encode(0xa0, &encode(TAG_GENERAL, HINT_NAME)));
+    let mut fields = encode(0xa0, &ntlm_list());
+    fields.extend_from_slice(&encode(0xa3, &hints));
+    let init = encode(0xa0, &encode(TAG_SEQUENCE, &fields));
+    let mut inner = encode(TAG_OID, SPNEGO_OID);
+    inner.extend_from_slice(&init);
+    encode(TAG_APPLICATION, &inner)
+}
+
+/// Encodes a NegTokenResp; `mechanism` adds the NTLMSSP supportedMech field.
+pub fn encode_response(
+    state: Option<u8>,
+    mechanism: bool,
+    token: Option<&[u8]>,
+    list_mic: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut fields = Vec::new();
+    if let Some(state) = state {
+        fields.extend_from_slice(&encode(0xa0, &encode(TAG_ENUMERATED, &[state])));
+    }
+    if mechanism {
+        fields.extend_from_slice(&encode(0xa1, &encode(TAG_OID, NTLMSSP_OID)));
+    }
+    if let Some(token) = token {
+        fields.extend_from_slice(&encode(0xa2, &encode(TAG_OCTETS, token)));
+    }
+    if let Some(list_mic) = list_mic {
+        fields.extend_from_slice(&encode(0xa3, &encode(TAG_OCTETS, list_mic)));
+    }
+    encode(0xa1, &encode(TAG_SEQUENCE, &fields))
+}
+
+/// One decoded TLV: its tag, its contents, its full encoding and the bytes after it.
+struct Element<'a> {
+    tag: u8,
+    value: &'a [u8],
+    whole: &'a [u8],
+    rest: &'a [u8],
 }
 
 fn parse_init(content: &[u8]) -> Result<InitToken, SpnegoError> {
@@ -222,43 +192,73 @@ fn parse_response(content: &[u8]) -> Result<ResponseToken, SpnegoError> {
     Ok(token)
 }
 
-/// The DER MechTypeList that names only NTLMSSP.
-pub fn ntlm_list() -> Vec<u8> {
-    encode(TAG_SEQUENCE, &encode(TAG_OID, NTLMSSP_OID))
+fn expect(input: &[u8], tag: u8) -> Result<Element<'_>, SpnegoError> {
+    let element = read_element(input)?;
+    if element.tag != tag {
+        return Err(SpnegoError::Malformed("unexpected tag"));
+    }
+    Ok(element)
 }
 
-/// The NegTokenInit2 hint the server places in its NEGOTIATE response.
-pub fn server_hint() -> Vec<u8> {
-    let hints = encode(TAG_SEQUENCE, &encode(0xa0, &encode(TAG_GENERAL, HINT_NAME)));
-    let mut fields = encode(0xa0, &ntlm_list());
-    fields.extend_from_slice(&encode(0xa3, &hints));
-    let init = encode(0xa0, &encode(TAG_SEQUENCE, &fields));
-    let mut inner = encode(TAG_OID, SPNEGO_OID);
-    inner.extend_from_slice(&init);
-    encode(TAG_APPLICATION, &inner)
+fn read_element(input: &[u8]) -> Result<Element<'_>, SpnegoError> {
+    let tag = *input
+        .first()
+        .ok_or(SpnegoError::Malformed("empty element"))?;
+    if tag & 0x1f == 0x1f {
+        return Err(SpnegoError::Malformed("high tag number"));
+    }
+    let first = *input
+        .get(1)
+        .ok_or(SpnegoError::Malformed("missing length"))?;
+    let (length, header) = if first < 0x80 {
+        (first as usize, 2usize)
+    } else {
+        let count = (first & 0x7f) as usize;
+        if count == 0 {
+            return Err(SpnegoError::Malformed("indefinite length"));
+        }
+        if count > 4 {
+            return Err(SpnegoError::Malformed("length too long"));
+        }
+        let bytes = input
+            .get(2..2 + count)
+            .ok_or(SpnegoError::Malformed("truncated length"))?;
+        let length = bytes
+            .iter()
+            .fold(0usize, |total, byte| (total << 8) | *byte as usize);
+        (length, 2 + count)
+    };
+    let end = header
+        .checked_add(length)
+        .ok_or(SpnegoError::Malformed("length overflow"))?;
+    let value = input
+        .get(header..end)
+        .ok_or(SpnegoError::Malformed("truncated value"))?;
+    Ok(Element {
+        tag,
+        value,
+        whole: &input[..end],
+        rest: &input[end..],
+    })
 }
 
-/// Encodes a NegTokenResp; `mechanism` adds the NTLMSSP supportedMech field.
-pub fn encode_response(
-    state: Option<u8>,
-    mechanism: bool,
-    token: Option<&[u8]>,
-    list_mic: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut fields = Vec::new();
-    if let Some(state) = state {
-        fields.extend_from_slice(&encode(0xa0, &encode(TAG_ENUMERATED, &[state])));
+fn encode(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + 6);
+    out.push(tag);
+    encode_length(value.len(), &mut out);
+    out.extend_from_slice(value);
+    out
+}
+
+fn encode_length(length: usize, out: &mut Vec<u8>) {
+    if length < 0x80 {
+        out.push(length as u8);
+        return;
     }
-    if mechanism {
-        fields.extend_from_slice(&encode(0xa1, &encode(TAG_OID, NTLMSSP_OID)));
-    }
-    if let Some(token) = token {
-        fields.extend_from_slice(&encode(0xa2, &encode(TAG_OCTETS, token)));
-    }
-    if let Some(list_mic) = list_mic {
-        fields.extend_from_slice(&encode(0xa3, &encode(TAG_OCTETS, list_mic)));
-    }
-    encode(0xa1, &encode(TAG_SEQUENCE, &fields))
+    let bytes = (length as u32).to_be_bytes();
+    let skip = bytes.iter().take_while(|byte| **byte == 0).count();
+    out.push(0x80 | (4 - skip) as u8);
+    out.extend_from_slice(&bytes[skip..]);
 }
 
 /// Encodes a client NegTokenInit wrapped in the GSS-API header, as clients send it.

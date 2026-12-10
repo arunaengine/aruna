@@ -128,20 +128,6 @@ pub struct DrsAuthorizationsResponse {
     bearer_auth_issuers: Vec<String>,
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn authorizations_response() -> Response {
-    drs_json_response(
-        StatusCode::OK,
-        DrsAuthorizationsResponse {
-            drs_object_id: "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                .to_string(),
-            supported_types: vec!["BearerAuth".to_string()],
-            passport_auth_issuers: vec![],
-            bearer_auth_issuers: vec!["https://login.example.test/realms/aruna".to_string()],
-        },
-    )
-}
-
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DrsObjectResponse {
     id: String,
@@ -227,54 +213,11 @@ pub struct DrsErrorPayload {
     msg: String,
 }
 
-enum RequestedObjectId {
-    CanonicalW3id([u8; 32]),
-    ContentHashArn {
-        realm_id: aruna_core::structs::identity::realm::RealmId,
-        node_id: aruna_core::id::NodeId,
-        hash: [u8; 32],
-    },
-    VersionedObject(VersionedObjectArn),
-    /// A distributed bucket's version by its global id.
-    GlobalVersion {
-        realm_id: aruna_core::structs::identity::realm::RealmId,
-        version_id: Ulid,
-    },
-}
-
-struct ResolvedObject {
-    bucket: String,
-    key: String,
-    group_id: Ulid,
-    version_id: Ulid,
-    canonical_w3id: String,
-    requested_id: String,
-    size: u64,
-    /// Ordered, so the same object always reports its checksums in one order.
-    hashes: BTreeMap<String, Vec<u8>>,
-    source_metadata: Option<SourceMetadata>,
-    /// Present only when the bytes live here; a routed resolve reports metadata.
-    location: Option<BackendLocation>,
-    /// The owning node's published base URL when the bytes live there.
-    origin: Option<String>,
-    /// The members that keep the bytes of a distributed object; empty for ordinary objects.
-    holders: Vec<aruna_core::id::NodeId>,
-    /// The base URL of the holder chosen to serve; its access URL is pinned there.
-    pinned: Option<String>,
-    /// The node that answered for bytes that live elsewhere.
-    answered_by: Option<aruna_core::id::NodeId>,
-}
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "boxing the found object would allocate on every resolve"
-)]
-enum ResolveOutcome {
-    Found(ResolvedObject),
-    Denied,
-    NotFound,
-    /// The owning node could not answer; absence was never established.
-    Unavailable,
+#[derive(Debug, Deserialize)]
+pub struct ResolveQuery {
+    #[serde(default)]
+    here: bool,
+    ticket: Option<String>,
 }
 
 #[utoipa::path(
@@ -342,6 +285,234 @@ pub async fn get_service_info(
             documentation_url: Some("https://docs.aruna-engine.org".to_string()),
         }),
     )
+}
+
+#[utoipa::path(
+    post,
+    path = "/ga4gh/drs/v1/objects",
+    tag = "drs",
+    summary = "Resolve several DRS objects in one request",
+    description = r#"Resolves a list of DRS identifiers in one request, one entry per identifier.
+
+**Authentication**: optional, and it changes the result exactly as in the single-object lookup: an
+anonymous caller resolves only publicly readable objects.
+
+**Behavior**
+- Each identifier is resolved and authorized exactly as the single-object lookup does, so a batch is
+  a convenience and not a transaction.
+- Identifiers owned by other nodes are probed concurrently against one budget for the whole request,
+  so a batch costs no more wall time than a single lookup.
+- The request itself succeeds with 200 whenever the body parses and stays inside the cap; entries
+  come back in request order, one per identifier, including duplicates.
+
+**Limits**
+- At most 100 identifiers may be named, and a longer list is rejected before anything is resolved.
+
+**Errors**: a per-identifier failure is reported inside its own entry as `{status_code, msg}`.
+- An owner that did not answer inside the budget, or published no API URL, is 503, never an
+  absence.
+- An unreadable object is 403 for a token-bearing caller and 404 for an anonymous one.
+- An object that could not be serialized is 500."#,
+    request_body(
+        content = DrsBulkBody,
+        description = "The DRS identifiers to resolve, in any of the forms the single-object lookup accepts",
+        example = json!({
+            "object_ids": [
+                "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "arn:aruna:9xC3nQ2vRk5tYbW0aZ7pLmJ4hS6dF8gT1uV3wX5yZ2c:1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978:s3/reads/run-42/sample.fastq.gz@01JABCDEF0123456789ABCDEFG"
+            ]
+        })
+    ),
+    responses(
+        (status = 200, description = "One entry per requested identifier, in request order, each holding either the resolved object or a per-identifier error", body = DrsBulk, example = json!({
+            "objects": [
+                {
+                    "object_id": "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                    "result": {
+                        "id": "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                        "self_uri": "https://node.example.test/api/v1/ga4gh/drs/v1/objects/https%3A%2F%2Fw3id.org%2Faruna%2Fdata%2F000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                        "name": "content-000102030405",
+                        "description": null,
+                        "size": 10485760,
+                        "checksums": [
+                            {
+                                "type": "blake3",
+                                "checksum": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                            }
+                        ],
+                        "mime_type": "application/octet-stream",
+                        "aliases": [],
+                        "access_methods": [
+                            {
+                                "access_id": "https",
+                                "type": "https",
+                                "region": null,
+                                "access_url": {
+                                    "url": "https://node.example.test/api/v1/ga4gh/drs/v1/download?object_id=https%3A%2F%2Fw3id.org%2Faruna%2Fdata%2F000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                                    "headers": {}
+                                }
+                            }
+                        ],
+                        "contents": null
+                    }
+                },
+                {
+                    "object_id": "arn:aruna:9xC3nQ2vRk5tYbW0aZ7pLmJ4hS6dF8gT1uV3wX5yZ2c:1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978:s3/reads/run-42/sample.fastq.gz@01JABCDEF0123456789ABCDEFG",
+                    "result": {
+                        "status_code": 404,
+                        "msg": "DRS object not found"
+                    }
+                }
+            ]
+        })),
+        (status = 400, description = "More than 100 identifiers were named; a body that is not valid JSON for a list of identifiers is rejected by the extractor as plain text instead of this payload", body = DrsErrorPayload)
+    ),
+    security((), ("bearer_auth" = []))
+)]
+pub async fn post_objects(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    direct: Option<Extension<DirectOrigin>>,
+    headers: HeaderMap,
+    Json(body): Json<DrsBulkBody>,
+) -> Response {
+    if body.object_ids.len() > MAX_OBJECT_IDS {
+        return DrsError::bad_request(format!(
+            "a bulk request names at most {MAX_OBJECT_IDS} identifiers"
+        ))
+        .into_response();
+    }
+    let base_url = external_base_url(
+        state.trusted_proxies(),
+        peer.ip(),
+        &headers,
+        direct.as_deref(),
+    );
+    let anonymous = auth.is_none();
+    let auth = match drs_auth(state.as_ref(), auth) {
+        Ok(auth) => auth,
+        Err(error) => return error.into_response(),
+    };
+
+    // One budget for the whole batch, spent by bounded concurrent probes, so a
+    // foreign identifier cannot multiply into a request-timeout with no answers.
+    let deadline = Instant::now() + DRS_ROUTED_TIMEOUT;
+    let node = state.as_ref();
+    let auth = &auth;
+    let base_url = &base_url;
+    let objects: Vec<DrsBulkItem> = futures_util::stream::iter(body.object_ids)
+        .map(|object_id| async move {
+            let result = match resolve_object(node, auth, &object_id, deadline).await {
+                Ok(ResolveOutcome::Found(mut resolved)) => {
+                    pin_holder(node, &mut resolved).await;
+                    serde_json::to_value(build_object_response(base_url, &resolved)).unwrap_or_else(
+                        |_| json!({ "status_code": 500, "msg": "serialization failed" }),
+                    )
+                }
+                Ok(ResolveOutcome::Denied) => {
+                    let error = drs_denied_error(anonymous);
+                    json!({ "status_code": error.status.as_u16(), "msg": error.message })
+                }
+                Ok(ResolveOutcome::NotFound) => {
+                    json!({ "status_code": 404, "msg": "DRS object not found" })
+                }
+                Ok(ResolveOutcome::Unavailable) => {
+                    let error = DrsError::unavailable();
+                    json!({ "status_code": error.status.as_u16(), "msg": error.message })
+                }
+                Err(error) => {
+                    json!({ "status_code": error.status.as_u16(), "msg": error.message })
+                }
+            };
+            DrsBulkItem { object_id, result }
+        })
+        .buffered(BULK_PROBE_CONCURRENCY)
+        .collect()
+        .await;
+    drs_json_response(StatusCode::OK, DrsBulk { objects })
+}
+
+#[utoipa::path(
+    get,
+    path = "/ga4gh/drs/v1/download",
+    tag = "drs",
+    summary = "Download the bytes of a DRS object",
+    description = r#"Streams the bytes of a DRS object, or redirects to the node that serves them.
+
+**Authentication**: optional, and it changes the result exactly as in the object lookup: an
+anonymous caller downloads only publicly readable objects. A `ticket` from the node that
+redirected here stands in for the caller's bearer token.
+
+**Behavior**
+- Every original download chooses who serves: for a distributed object two random holders with
+  a fresh heartbeat, the one with more free download slots wins, and this node counts when it
+  keeps the bytes; an ordinary object of another node is served by that node.
+- When another node serves, the answer is a temporary redirect (307, `Cache-Control: no-store`)
+  to its pinned download URL (`here=true`). For an authenticated caller the URL carries a
+  single-use download ticket valid for a few seconds, because browsers drop `Authorization`
+  on cross-origin redirects; the target checks the ticket, revocation and the caller's
+  permission on its own path. A caller whose token cannot be named in a ticket (an external
+  OIDC token) is served here when this node keeps the bytes; otherwise the answer is 503 with the
+  pinned URL of the serving node, to request there with the same token.
+- A pinned URL serves here and never chooses again; a holder that cannot serve answers 503 and
+  the client retries the original URL.
+- The 200 carries the raw bytes and a `Content-Length` taken from the stored object; no content type
+  is asserted and range requests are not supported.
+- Each transfer takes one node-wide download slot and one per-caller slot, keyed by user for an
+  authenticated caller and by client address for an anonymous one; a slot that cannot be taken
+  refuses the download rather than queueing it. Heartbeats report the slot use.
+
+**Limits**
+- A transfer that stalls for 20 seconds, or that is still running after 30 minutes, is cut mid-body:
+  the 200 has already been sent, so a client must treat a body shorter than `Content-Length` as a
+  failed download and retry."#,
+    params(
+        ("object_id" = String, Query, description = "Aruna data W3ID (content hash, versioned `s3` ARN or global id), short global id `/{realm-id}/{version-id}`, content-hash `ch` ARN, or versioned `s3` ARN locator, URL-encoded because these identifiers contain `:` and `/`"),
+        ("here" = Option<bool>, Query, description = "Pinned URL: serve on this node and never redirect"),
+        ("ticket" = Option<String>, Query, description = "Download ticket of the redirecting node; single use, never logged")
+    ),
+    responses(
+        (status = 200, description = "Object bytes, streamed inline with a `Content-Length` header and no content type"),
+        (status = 307, description = "Another node serves the bytes; `Location` is its pinned download URL, with a download ticket for an authenticated caller, and the answer is never cached"),
+        (status = 400, description = "The identifier is not one of the accepted forms, or its content hash, key encoding or version is malformed", body = DrsErrorPayload),
+        (status = 403, description = "An authenticated caller lacks READ, or the download ticket is refused; an anonymous caller gets 404 instead, so existence stays hidden", body = DrsErrorPayload),
+        (status = 404, description = "No such object, an anonymous caller may not read it, or the recorded reference observation is no longer served by its source", body = DrsErrorPayload),
+        (status = 409, description = "Reference binding reached its automatic advance limit, or more than one distributed bucket holds the version id", body = DrsErrorPayload),
+        (status = 412, description = "The recorded reference source no longer matches its checksum", body = DrsErrorPayload),
+        (
+            status = 429,
+            description = "The caller's per-user or per-IP download slots are exhausted; retry",
+            body = DrsErrorPayload,
+            examples(
+                ("DRS download slot limit" = (
+                    summary = "Caller's concurrent download slots are exhausted",
+                    value = json!({"status_code": 429, "msg": "too many concurrent downloads"})
+                )),
+                ("Transport rate limit" = (
+                    summary = "Transport request rate limit exceeded",
+                    value = json!({"error": "too many requests", "code": "rate_limited"})
+                ))
+            )
+        ),
+        (status = 503, description = "Reference source is changing, no holder could answer within the probe budget, this pinned holder cannot serve, the node's download capacity is exhausted, or a token no ticket can carry must be sent to the named holder; retry", body = DrsErrorPayload)
+    ),
+    security((), ("bearer_auth" = []))
+)]
+pub async fn download_object(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer): Extension<Option<crate::auth::ValidatedBearer>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
+) -> Response {
+    let caller = Caller {
+        auth,
+        bearer,
+        address: client_ip(state.trusted_proxies(), peer.ip(), &headers),
+    };
+    serve_download(&state, caller, &query.object_id, query.here, query.ticket).await
 }
 
 #[utoipa::path(
@@ -525,269 +696,6 @@ pub async fn get_object(
 }
 
 #[utoipa::path(
-    post,
-    path = "/ga4gh/drs/v1/objects",
-    tag = "drs",
-    summary = "Resolve several DRS objects in one request",
-    description = r#"Resolves a list of DRS identifiers in one request, one entry per identifier.
-
-**Authentication**: optional, and it changes the result exactly as in the single-object lookup: an
-anonymous caller resolves only publicly readable objects.
-
-**Behavior**
-- Each identifier is resolved and authorized exactly as the single-object lookup does, so a batch is
-  a convenience and not a transaction.
-- Identifiers owned by other nodes are probed concurrently against one budget for the whole request,
-  so a batch costs no more wall time than a single lookup.
-- The request itself succeeds with 200 whenever the body parses and stays inside the cap; entries
-  come back in request order, one per identifier, including duplicates.
-
-**Limits**
-- At most 100 identifiers may be named, and a longer list is rejected before anything is resolved.
-
-**Errors**: a per-identifier failure is reported inside its own entry as `{status_code, msg}`.
-- An owner that did not answer inside the budget, or published no API URL, is 503, never an
-  absence.
-- An unreadable object is 403 for a token-bearing caller and 404 for an anonymous one.
-- An object that could not be serialized is 500."#,
-    request_body(
-        content = DrsBulkBody,
-        description = "The DRS identifiers to resolve, in any of the forms the single-object lookup accepts",
-        example = json!({
-            "object_ids": [
-                "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-                "arn:aruna:9xC3nQ2vRk5tYbW0aZ7pLmJ4hS6dF8gT1uV3wX5yZ2c:1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978:s3/reads/run-42/sample.fastq.gz@01JABCDEF0123456789ABCDEFG"
-            ]
-        })
-    ),
-    responses(
-        (status = 200, description = "One entry per requested identifier, in request order, each holding either the resolved object or a per-identifier error", body = DrsBulk, example = json!({
-            "objects": [
-                {
-                    "object_id": "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-                    "result": {
-                        "id": "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-                        "self_uri": "https://node.example.test/api/v1/ga4gh/drs/v1/objects/https%3A%2F%2Fw3id.org%2Faruna%2Fdata%2F000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-                        "name": "content-000102030405",
-                        "description": null,
-                        "size": 10485760,
-                        "checksums": [
-                            {
-                                "type": "blake3",
-                                "checksum": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                            }
-                        ],
-                        "mime_type": "application/octet-stream",
-                        "aliases": [],
-                        "access_methods": [
-                            {
-                                "access_id": "https",
-                                "type": "https",
-                                "region": null,
-                                "access_url": {
-                                    "url": "https://node.example.test/api/v1/ga4gh/drs/v1/download?object_id=https%3A%2F%2Fw3id.org%2Faruna%2Fdata%2F000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-                                    "headers": {}
-                                }
-                            }
-                        ],
-                        "contents": null
-                    }
-                },
-                {
-                    "object_id": "arn:aruna:9xC3nQ2vRk5tYbW0aZ7pLmJ4hS6dF8gT1uV3wX5yZ2c:1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978:s3/reads/run-42/sample.fastq.gz@01JABCDEF0123456789ABCDEFG",
-                    "result": {
-                        "status_code": 404,
-                        "msg": "DRS object not found"
-                    }
-                }
-            ]
-        })),
-        (status = 400, description = "More than 100 identifiers were named; a body that is not valid JSON for a list of identifiers is rejected by the extractor as plain text instead of this payload", body = DrsErrorPayload)
-    ),
-    security((), ("bearer_auth" = []))
-)]
-pub async fn post_objects(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    direct: Option<Extension<DirectOrigin>>,
-    headers: HeaderMap,
-    Json(body): Json<DrsBulkBody>,
-) -> Response {
-    if body.object_ids.len() > MAX_OBJECT_IDS {
-        return DrsError::bad_request(format!(
-            "a bulk request names at most {MAX_OBJECT_IDS} identifiers"
-        ))
-        .into_response();
-    }
-    let base_url = external_base_url(
-        state.trusted_proxies(),
-        peer.ip(),
-        &headers,
-        direct.as_deref(),
-    );
-    let anonymous = auth.is_none();
-    let auth = match drs_auth(state.as_ref(), auth) {
-        Ok(auth) => auth,
-        Err(error) => return error.into_response(),
-    };
-
-    // One budget for the whole batch, spent by bounded concurrent probes, so a
-    // foreign identifier cannot multiply into a request-timeout with no answers.
-    let deadline = Instant::now() + DRS_ROUTED_TIMEOUT;
-    let node = state.as_ref();
-    let auth = &auth;
-    let base_url = &base_url;
-    let objects: Vec<DrsBulkItem> = futures_util::stream::iter(body.object_ids)
-        .map(|object_id| async move {
-            let result = match resolve_object(node, auth, &object_id, deadline).await {
-                Ok(ResolveOutcome::Found(mut resolved)) => {
-                    pin_holder(node, &mut resolved).await;
-                    serde_json::to_value(build_object_response(base_url, &resolved)).unwrap_or_else(
-                        |_| json!({ "status_code": 500, "msg": "serialization failed" }),
-                    )
-                }
-                Ok(ResolveOutcome::Denied) => {
-                    let error = drs_denied_error(anonymous);
-                    json!({ "status_code": error.status.as_u16(), "msg": error.message })
-                }
-                Ok(ResolveOutcome::NotFound) => {
-                    json!({ "status_code": 404, "msg": "DRS object not found" })
-                }
-                Ok(ResolveOutcome::Unavailable) => {
-                    let error = DrsError::unavailable();
-                    json!({ "status_code": error.status.as_u16(), "msg": error.message })
-                }
-                Err(error) => {
-                    json!({ "status_code": error.status.as_u16(), "msg": error.message })
-                }
-            };
-            DrsBulkItem { object_id, result }
-        })
-        .buffered(BULK_PROBE_CONCURRENCY)
-        .collect()
-        .await;
-    drs_json_response(StatusCode::OK, DrsBulk { objects })
-}
-
-/// Maps a source read failure onto its DRS status: an observation the source no
-/// longer serves is a 404, transient drift a 503, and an exhausted binding a 409
-/// because only an explicit rebind heals it.
-fn download_error(error: GetObjectError) -> Response {
-    match error {
-        GetObjectError::NoSuchKey
-        | GetObjectError::NoSuchVersion
-        | GetObjectError::DeleteMarker => drs_error(StatusCode::NOT_FOUND, "DRS object not found"),
-        GetObjectError::HistoricalReferenceUnavailable => drs_error(
-            StatusCode::NOT_FOUND,
-            "the recorded reference observation is no longer served by the source",
-        ),
-        GetObjectError::ReferenceSourceChanged => drs_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the reference source is changing; retry this download",
-        ),
-        GetObjectError::ReferenceChecksumMismatch => drs_error(
-            StatusCode::PRECONDITION_FAILED,
-            "the reference source no longer matches its recorded checksum",
-        ),
-        GetObjectError::ReferenceAdvanceExhausted => drs_error(
-            StatusCode::CONFLICT,
-            "the reference binding reached its automatic advance limit; rebind it with an explicit write",
-        ),
-        error => DrsError::internal(error.to_string()).into_response(),
-    }
-}
-
-#[utoipa::path(
-    get,
-    path = "/ga4gh/drs/v1/download",
-    tag = "drs",
-    summary = "Download the bytes of a DRS object",
-    description = r#"Streams the bytes of a DRS object, or redirects to the node that serves them.
-
-**Authentication**: optional, and it changes the result exactly as in the object lookup: an
-anonymous caller downloads only publicly readable objects. A `ticket` from the node that
-redirected here stands in for the caller's bearer token.
-
-**Behavior**
-- Every original download chooses who serves: for a distributed object two random holders with
-  a fresh heartbeat, the one with more free download slots wins, and this node counts when it
-  keeps the bytes; an ordinary object of another node is served by that node.
-- When another node serves, the answer is a temporary redirect (307, `Cache-Control: no-store`)
-  to its pinned download URL (`here=true`). For an authenticated caller the URL carries a
-  single-use download ticket valid for a few seconds, because browsers drop `Authorization`
-  on cross-origin redirects; the target checks the ticket, revocation and the caller's
-  permission on its own path. A caller whose token cannot be named in a ticket (an external
-  OIDC token) is served here when this node keeps the bytes; otherwise the answer is 503 with the
-  pinned URL of the serving node, to request there with the same token.
-- A pinned URL serves here and never chooses again; a holder that cannot serve answers 503 and
-  the client retries the original URL.
-- The 200 carries the raw bytes and a `Content-Length` taken from the stored object; no content type
-  is asserted and range requests are not supported.
-- Each transfer takes one node-wide download slot and one per-caller slot, keyed by user for an
-  authenticated caller and by client address for an anonymous one; a slot that cannot be taken
-  refuses the download rather than queueing it. Heartbeats report the slot use.
-
-**Limits**
-- A transfer that stalls for 20 seconds, or that is still running after 30 minutes, is cut mid-body:
-  the 200 has already been sent, so a client must treat a body shorter than `Content-Length` as a
-  failed download and retry."#,
-    params(
-        ("object_id" = String, Query, description = "Aruna data W3ID (content hash, versioned `s3` ARN or global id), short global id `/{realm-id}/{version-id}`, content-hash `ch` ARN, or versioned `s3` ARN locator, URL-encoded because these identifiers contain `:` and `/`"),
-        ("here" = Option<bool>, Query, description = "Pinned URL: serve on this node and never redirect"),
-        ("ticket" = Option<String>, Query, description = "Download ticket of the redirecting node; single use, never logged")
-    ),
-    responses(
-        (status = 200, description = "Object bytes, streamed inline with a `Content-Length` header and no content type"),
-        (status = 307, description = "Another node serves the bytes; `Location` is its pinned download URL, with a download ticket for an authenticated caller, and the answer is never cached"),
-        (status = 400, description = "The identifier is not one of the accepted forms, or its content hash, key encoding or version is malformed", body = DrsErrorPayload),
-        (status = 403, description = "An authenticated caller lacks READ, or the download ticket is refused; an anonymous caller gets 404 instead, so existence stays hidden", body = DrsErrorPayload),
-        (status = 404, description = "No such object, an anonymous caller may not read it, or the recorded reference observation is no longer served by its source", body = DrsErrorPayload),
-        (status = 409, description = "Reference binding reached its automatic advance limit, or more than one distributed bucket holds the version id", body = DrsErrorPayload),
-        (status = 412, description = "The recorded reference source no longer matches its checksum", body = DrsErrorPayload),
-        (
-            status = 429,
-            description = "The caller's per-user or per-IP download slots are exhausted; retry",
-            body = DrsErrorPayload,
-            examples(
-                ("DRS download slot limit" = (
-                    summary = "Caller's concurrent download slots are exhausted",
-                    value = json!({"status_code": 429, "msg": "too many concurrent downloads"})
-                )),
-                ("Transport rate limit" = (
-                    summary = "Transport request rate limit exceeded",
-                    value = json!({"error": "too many requests", "code": "rate_limited"})
-                ))
-            )
-        ),
-        (status = 503, description = "Reference source is changing, no holder could answer within the probe budget, this pinned holder cannot serve, the node's download capacity is exhausted, or a token no ticket can carry must be sent to the named holder; retry", body = DrsErrorPayload)
-    ),
-    security((), ("bearer_auth" = []))
-)]
-pub async fn download_object(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Extension(bearer): Extension<Option<crate::auth::ValidatedBearer>>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
-    Query(query): Query<DownloadQuery>,
-) -> Response {
-    let caller = Caller {
-        auth,
-        bearer,
-        address: client_ip(state.trusted_proxies(), peer.ip(), &headers),
-    };
-    serve_download(&state, caller, &query.object_id, query.here, query.ticket).await
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ResolveQuery {
-    #[serde(default)]
-    here: bool,
-    ticket: Option<String>,
-}
-
-#[utoipa::path(
     get,
     path = "/resolve/{id}",
     tag = "drs",
@@ -854,10 +762,68 @@ pub async fn resolve_data(
     serve_download(&state, caller, &object_id, query.here, query.ticket).await
 }
 
-/// The still percent-encoded identifier after `/resolve/` of a request path.
-fn raw_id(uri: &http::Uri) -> Option<String> {
-    let (_, id) = uri.path().split_once("/resolve/")?;
-    Some(id.to_string())
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn authorizations_response() -> Response {
+    drs_json_response(
+        StatusCode::OK,
+        DrsAuthorizationsResponse {
+            drs_object_id: "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                .to_string(),
+            supported_types: vec!["BearerAuth".to_string()],
+            passport_auth_issuers: vec![],
+            bearer_auth_issuers: vec!["https://login.example.test/realms/aruna".to_string()],
+        },
+    )
+}
+
+enum RequestedObjectId {
+    CanonicalW3id([u8; 32]),
+    ContentHashArn {
+        realm_id: aruna_core::structs::identity::realm::RealmId,
+        node_id: aruna_core::id::NodeId,
+        hash: [u8; 32],
+    },
+    VersionedObject(VersionedObjectArn),
+    /// A distributed bucket's version by its global id.
+    GlobalVersion {
+        realm_id: aruna_core::structs::identity::realm::RealmId,
+        version_id: Ulid,
+    },
+}
+
+struct ResolvedObject {
+    bucket: String,
+    key: String,
+    group_id: Ulid,
+    version_id: Ulid,
+    canonical_w3id: String,
+    requested_id: String,
+    size: u64,
+    /// Ordered, so the same object always reports its checksums in one order.
+    hashes: BTreeMap<String, Vec<u8>>,
+    source_metadata: Option<SourceMetadata>,
+    /// Present only when the bytes live here; a routed resolve reports metadata.
+    location: Option<BackendLocation>,
+    /// The owning node's published base URL when the bytes live there.
+    origin: Option<String>,
+    /// The members that keep the bytes of a distributed object; empty for ordinary objects.
+    holders: Vec<aruna_core::id::NodeId>,
+    /// The base URL of the holder chosen to serve; its access URL is pinned there.
+    pinned: Option<String>,
+    /// The node that answered for bytes that live elsewhere.
+    answered_by: Option<aruna_core::id::NodeId>,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the found object would allocate on every resolve"
+)]
+enum ResolveOutcome {
+    Found(ResolvedObject),
+    Denied,
+    NotFound,
+    /// The owning node could not answer; absence was never established.
+    Unavailable,
 }
 
 /// Who asks for a download: the authenticated caller, its token and its address.
@@ -865,6 +831,77 @@ struct Caller {
     auth: Option<AuthContext>,
     bearer: Option<crate::auth::ValidatedBearer>,
     address: std::net::IpAddr,
+}
+
+/// One exact object version a resolution names.
+struct ObjectRef<'a> {
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Ulid,
+    canonical_w3id: &'a str,
+}
+
+#[derive(Debug)]
+struct DrsError {
+    status: StatusCode,
+    message: String,
+}
+
+impl DrsError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    /// The owning node did not answer, so absence was never established.
+    fn unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "DRS object owner unavailable".to_string(),
+        }
+    }
+}
+
+impl IntoResponse for DrsError {
+    fn into_response(self) -> Response {
+        drs_error(self.status, self.message)
+    }
+}
+
+/// The still percent-encoded identifier after `/resolve/` of a request path.
+fn raw_id(uri: &http::Uri) -> Option<String> {
+    let (_, id) = uri.path().split_once("/resolve/")?;
+    Some(id.to_string())
 }
 
 /// Serves or redirects one download of `object_id`; `here` marks a pinned URL.
@@ -978,19 +1015,32 @@ async fn serve_download(
     response
 }
 
-/// Signs a ticket for one redirect with this node's key; `now` is Unix seconds.
-fn issue_ticket(context: &DriverContext, input: TicketInput, now: u64) -> Option<SignedTicket> {
-    let net = context.net_handle.as_ref()?;
-    let ticket = unsigned_ticket(
-        (net.node_id(), *net.realm_id()),
-        input,
-        (now, rand::random()),
-    );
-    let bytes = ticket.signing_bytes().ok()?;
-    Some(SignedTicket {
-        signature: net.sign(&bytes),
-        ticket,
-    })
+/// Maps a source read failure onto its DRS status: an observation the source no
+/// longer serves is a 404, transient drift a 503, and an exhausted binding a 409
+/// because only an explicit rebind heals it.
+fn download_error(error: GetObjectError) -> Response {
+    match error {
+        GetObjectError::NoSuchKey
+        | GetObjectError::NoSuchVersion
+        | GetObjectError::DeleteMarker => drs_error(StatusCode::NOT_FOUND, "DRS object not found"),
+        GetObjectError::HistoricalReferenceUnavailable => drs_error(
+            StatusCode::NOT_FOUND,
+            "the recorded reference observation is no longer served by the source",
+        ),
+        GetObjectError::ReferenceSourceChanged => drs_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the reference source is changing; retry this download",
+        ),
+        GetObjectError::ReferenceChecksumMismatch => drs_error(
+            StatusCode::PRECONDITION_FAILED,
+            "the reference source no longer matches its recorded checksum",
+        ),
+        GetObjectError::ReferenceAdvanceExhausted => drs_error(
+            StatusCode::CONFLICT,
+            "the reference binding reached its automatic advance limit; rebind it with an explicit write",
+        ),
+        error => DrsError::internal(error.to_string()).into_response(),
+    }
 }
 
 /// Redeems a download ticket for `object_id`; a refusal is the response to send.
@@ -1008,6 +1058,15 @@ async fn redeem(
         Ok(auth) => Ok(auth),
         Err(RedeemError::Unavailable) => Err(DrsError::unavailable().into_response()),
         Err(_) => Err(refused()),
+    }
+}
+
+/// Points the access URL of a distributed object at the holder chosen to serve it.
+async fn pin_holder(state: &ServerState, resolved: &mut ResolvedObject) {
+    if let Some(node_id) = chosen_holder(state, resolved).await
+        && let Ok(Some(origin)) = owner_origin(state, node_id).await
+    {
+        resolved.pinned = Some(origin);
     }
 }
 
@@ -1032,28 +1091,6 @@ async fn chosen_holder(
     chosen
         .map(|chosen| chosen.node_id)
         .filter(|node_id| *node_id != local)
-}
-
-/// Points the access URL of a distributed object at the holder chosen to serve it.
-async fn pin_holder(state: &ServerState, resolved: &mut ResolvedObject) {
-    if let Some(node_id) = chosen_holder(state, resolved).await
-        && let Ok(Some(origin)) = owner_origin(state, node_id).await
-    {
-        resolved.pinned = Some(origin);
-    }
-}
-
-/// The pinned download URL of `object_id` on `node_id`.
-async fn pinned_url(
-    state: &ServerState,
-    node_id: aruna_core::id::NodeId,
-    object_id: &str,
-) -> Option<String> {
-    let origin = owner_origin(state, node_id).await.ok()??;
-    Some(format!(
-        "{origin}/api/v1/ga4gh/drs/v1/download?object_id={}&here=true",
-        encode_component(object_id)
-    ))
 }
 
 /// A redirect would drop a credential no ticket can carry, so the caller gets the holder's
@@ -1105,6 +1142,34 @@ async fn holder_redirect(
         http::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+/// Signs a ticket for one redirect with this node's key; `now` is Unix seconds.
+fn issue_ticket(context: &DriverContext, input: TicketInput, now: u64) -> Option<SignedTicket> {
+    let net = context.net_handle.as_ref()?;
+    let ticket = unsigned_ticket(
+        (net.node_id(), *net.realm_id()),
+        input,
+        (now, rand::random()),
+    );
+    let bytes = ticket.signing_bytes().ok()?;
+    Some(SignedTicket {
+        signature: net.sign(&bytes),
+        ticket,
+    })
+}
+
+/// The pinned download URL of `object_id` on `node_id`.
+async fn pinned_url(
+    state: &ServerState,
+    node_id: aruna_core::id::NodeId,
+    object_id: &str,
+) -> Option<String> {
+    let origin = owner_origin(state, node_id).await.ok()??;
+    Some(format!(
+        "{origin}/api/v1/ga4gh/drs/v1/download?object_id={}&here=true",
+        encode_component(object_id)
+    ))
 }
 
 /// The datasets whose linked parts contain a local object; `None` when no metadata node
@@ -1198,13 +1263,6 @@ fn build_object_response(base_url: &str, resolved: &ResolvedObject) -> DrsObject
     }
 }
 
-fn require_drs_auth(
-    state: &ServerState,
-    auth: Option<AuthContext>,
-) -> Result<AuthContext, DrsError> {
-    require_realm_auth(state, auth).map_err(|_| DrsError::forbidden("Forbidden"))
-}
-
 /// Requests without a bearer token resolve as the Everyone principal. Public
 /// roles are then the only grants that can make an object readable; denied
 /// anonymous lookups are mapped to 404 at the route layer.
@@ -1215,17 +1273,19 @@ fn drs_auth(state: &ServerState, auth: Option<AuthContext>) -> Result<AuthContex
     }
 }
 
+fn require_drs_auth(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+) -> Result<AuthContext, DrsError> {
+    require_realm_auth(state, auth).map_err(|_| DrsError::forbidden("Forbidden"))
+}
+
 fn drs_denied_error(anonymous: bool) -> DrsError {
     if anonymous {
         DrsError::not_found("DRS object not found")
     } else {
         DrsError::forbidden("Forbidden")
     }
-}
-
-/// The time left until `deadline`, which a resolve run measures on its own clock.
-fn within(deadline: Instant) -> std::time::Duration {
-    deadline.saturating_duration_since(Instant::now())
 }
 
 fn routed_deadline() -> Instant {
@@ -1395,56 +1455,53 @@ async fn resolve_global(
     Ok(with_holders(outcome))
 }
 
-/// The request that asks a node where it keeps `object`, for the caller's authorization.
-fn location_request(
+/// The time left until `deadline`, which a resolve run measures on its own clock.
+fn within(deadline: Instant) -> std::time::Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+async fn resolve_versioned(
     state: &ServerState,
     auth: &AuthContext,
-    object: &ObjectRef<'_>,
-) -> LocationSummaryRequest {
-    LocationSummaryRequest {
-        realm_id: state.get_realm_id(),
-        bucket: object.bucket.to_string(),
-        key: object.key.to_string(),
-        version_id: Some(object.version_id),
-        auth_context: auth.clone(),
-    }
-}
-
-/// The object `node_id` answered for, served from `origin`; `None` without its group or size.
-fn held_object(
     requested_id: &str,
-    object: &ObjectRef<'_>,
-    node_id: aruna_core::id::NodeId,
-    summary: &LocationSummary,
-    origin: String,
-) -> Option<ResolvedObject> {
-    let (Some(group_id), Some(size)) = (summary.group_id, summary.blob_size) else {
-        return None;
+    arn: &VersionedObjectArn,
+    deadline: Instant,
+) -> Result<ResolveOutcome, DrsError> {
+    // This node serves exactly one realm, so a foreign realm is definitive absence.
+    if arn.realm_id != state.get_realm_id() {
+        return Ok(ResolveOutcome::NotFound);
+    }
+    if arn.node_id != state.get_node_id() {
+        return resolve_routed(state, auth, requested_id, arn, deadline).await;
+    }
+    // A member bucket of a distributed bucket is named by the global id, never by a node ARN.
+    let member = drive(
+        GetBucketOperation::new(arn.bucket.clone()),
+        &state.get_ctx(),
+    )
+    .await
+    .is_ok_and(|info| info.distribution.is_some());
+    let canonical = match member {
+        true => GlobalId::Version {
+            realm_id: arn.realm_id,
+            version_id: arn.version,
+        }
+        .to_url(),
+        false => arn.to_w3id(),
     };
-    Some(ResolvedObject {
-        bucket: object.bucket.to_string(),
-        key: object.key.to_string(),
-        group_id,
-        version_id: object.version_id,
-        canonical_w3id: object.canonical_w3id.to_string(),
-        requested_id: requested_id.to_string(),
-        size,
-        hashes: summary.hashes.clone().into_iter().collect(),
-        source_metadata: None,
-        location: None,
-        origin: Some(origin),
-        holders: Vec::new(),
-        pinned: None,
-        answered_by: Some(node_id),
-    })
-}
-
-/// One exact object version a resolution names.
-struct ObjectRef<'a> {
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Ulid,
-    canonical_w3id: &'a str,
+    let object = ObjectRef {
+        bucket: &arn.bucket,
+        key: &arn.key,
+        version_id: arn.version,
+        canonical_w3id: &canonical,
+    };
+    match resolve_local(state, auth, requested_id, &object).await? {
+        // Only this node's current binding was asked, which proves no absence.
+        ResolveOutcome::NotFound if member => Err(DrsError::conflict(
+            "not resolvable as a node ARN of a distributed bucket; use the global id",
+        )),
+        outcome => Ok(outcome),
+    }
 }
 
 /// Resolve a versioned ARN owned by another node in this realm. Only the owner
@@ -1509,6 +1566,50 @@ async fn resolve_at(
     Ok(held.map_or(ResolveOutcome::Unavailable, ResolveOutcome::Found))
 }
 
+/// The request that asks a node where it keeps `object`, for the caller's authorization.
+fn location_request(
+    state: &ServerState,
+    auth: &AuthContext,
+    object: &ObjectRef<'_>,
+) -> LocationSummaryRequest {
+    LocationSummaryRequest {
+        realm_id: state.get_realm_id(),
+        bucket: object.bucket.to_string(),
+        key: object.key.to_string(),
+        version_id: Some(object.version_id),
+        auth_context: auth.clone(),
+    }
+}
+
+/// The object `node_id` answered for, served from `origin`; `None` without its group or size.
+fn held_object(
+    requested_id: &str,
+    object: &ObjectRef<'_>,
+    node_id: aruna_core::id::NodeId,
+    summary: &LocationSummary,
+    origin: String,
+) -> Option<ResolvedObject> {
+    let (Some(group_id), Some(size)) = (summary.group_id, summary.blob_size) else {
+        return None;
+    };
+    Some(ResolvedObject {
+        bucket: object.bucket.to_string(),
+        key: object.key.to_string(),
+        group_id,
+        version_id: object.version_id,
+        canonical_w3id: object.canonical_w3id.to_string(),
+        requested_id: requested_id.to_string(),
+        size,
+        hashes: summary.hashes.clone().into_iter().collect(),
+        source_metadata: None,
+        location: None,
+        origin: Some(origin),
+        holders: Vec::new(),
+        pinned: None,
+        answered_by: Some(node_id),
+    })
+}
+
 /// The owner's published base URL, or `None` when it has not published one.
 async fn owner_origin(
     state: &ServerState,
@@ -1529,50 +1630,6 @@ fn origin_url(published: &str) -> String {
     // The published url is absolute, so no bind address is used.
     let unused = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
     RestInterfaceRuntime::from_bind_address(unused, Some(published)).base_url
-}
-
-async fn resolve_versioned(
-    state: &ServerState,
-    auth: &AuthContext,
-    requested_id: &str,
-    arn: &VersionedObjectArn,
-    deadline: Instant,
-) -> Result<ResolveOutcome, DrsError> {
-    // This node serves exactly one realm, so a foreign realm is definitive absence.
-    if arn.realm_id != state.get_realm_id() {
-        return Ok(ResolveOutcome::NotFound);
-    }
-    if arn.node_id != state.get_node_id() {
-        return resolve_routed(state, auth, requested_id, arn, deadline).await;
-    }
-    // A member bucket of a distributed bucket is named by the global id, never by a node ARN.
-    let member = drive(
-        GetBucketOperation::new(arn.bucket.clone()),
-        &state.get_ctx(),
-    )
-    .await
-    .is_ok_and(|info| info.distribution.is_some());
-    let canonical = match member {
-        true => GlobalId::Version {
-            realm_id: arn.realm_id,
-            version_id: arn.version,
-        }
-        .to_url(),
-        false => arn.to_w3id(),
-    };
-    let object = ObjectRef {
-        bucket: &arn.bucket,
-        key: &arn.key,
-        version_id: arn.version,
-        canonical_w3id: &canonical,
-    };
-    match resolve_local(state, auth, requested_id, &object).await? {
-        // Only this node's current binding was asked, which proves no absence.
-        ResolveOutcome::NotFound if member => Err(DrsError::conflict(
-            "not resolvable as a node ARN of a distributed bucket; use the global id",
-        )),
-        outcome => Ok(outcome),
-    }
 }
 
 /// Resolves one version of a bucket on this node, checked on this node's own path.
@@ -1829,17 +1886,6 @@ fn encode_component(value: &str) -> String {
     byte_serialize(value.as_bytes()).collect()
 }
 
-fn drs_json_response<T: Serialize>(status: StatusCode, value: T) -> Response {
-    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    response
-}
-
 fn drs_error(status: StatusCode, message: impl Into<String>) -> Response {
     drs_json_response(
         status,
@@ -1850,61 +1896,15 @@ fn drs_error(status: StatusCode, message: impl Into<String>) -> Response {
     )
 }
 
-#[derive(Debug)]
-struct DrsError {
-    status: StatusCode,
-    message: String,
-}
-
-impl DrsError {
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
-    }
-
-    fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            message: message.into(),
-        }
-    }
-
-    fn forbidden(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            message: message.into(),
-        }
-    }
-
-    fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: message.into(),
-        }
-    }
-
-    /// The owning node did not answer, so absence was never established.
-    fn unavailable() -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "DRS object owner unavailable".to_string(),
-        }
-    }
-}
-
-impl IntoResponse for DrsError {
-    fn into_response(self) -> Response {
-        drs_error(self.status, self.message)
-    }
+fn drs_json_response<T: Serialize>(status: StatusCode, value: T) -> Response {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
 }
 
 #[cfg(test)]

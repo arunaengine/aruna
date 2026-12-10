@@ -95,6 +95,17 @@ pub struct CreateGroupResponse {
     pub roles: Vec<RoleResponse>,
 }
 
+impl From<(Group, GroupAuthorizationDocument)> for CreateGroupResponse {
+    fn from((group, auth): (Group, GroupAuthorizationDocument)) -> Self {
+        Self {
+            display_name: group.display_name,
+            group_id: group.group_id.to_string(),
+            realm_id: group.realm_id.to_string(),
+            roles: map_roles(auth, group.realm_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UpdateGroupRequest {
     pub display_name: String,
@@ -221,16 +232,6 @@ pub struct PaginationParams {
     pub offset: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct ListGroupsQuery {
-    #[serde(default)]
-    pub limit: Option<u32>,
-    #[serde(default)]
-    pub offset: Option<u32>,
-    #[serde(default)]
-    pub include: Option<String>,
-}
-
 impl PaginationParams {
     pub fn limit_or(&self, default: u32) -> u32 {
         self.limit.unwrap_or(default)
@@ -239,6 +240,16 @@ impl PaginationParams {
     pub fn offset_or(&self, default: u32) -> u32 {
         self.offset.unwrap_or(default)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
+pub struct ListGroupsQuery {
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+    #[serde(default)]
+    pub include: Option<String>,
 }
 
 impl ListGroupsQuery {
@@ -261,130 +272,6 @@ pub struct GroupInfoResponse {
     pub dataset_location: Option<StorageLocationRequest>,
 }
 
-/// A group's default dataset location; `null` restores the generated group bucket.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct GroupLocationRequest {
-    pub location: Option<StorageLocationRequest>,
-}
-
-fn map_roles(auth: GroupAuthorizationDocument, realm_id: RealmId) -> Vec<RoleResponse> {
-    map_visible_roles(auth, realm_id, true)
-}
-
-/// Member lists are only visible to group members; open endpoints get the
-/// roles without `assigned_users`.
-fn map_visible_roles(
-    auth: GroupAuthorizationDocument,
-    realm_id: RealmId,
-    include_members: bool,
-) -> Vec<RoleResponse> {
-    auth.roles
-        .into_iter()
-        .map(|(role_id, role)| RoleResponse {
-            role_id: role_id.to_string(),
-            name: role.name.clone(),
-            permissions: role
-                .permissions
-                .iter()
-                .map(|(k, v)| (k.clone(), v.to_string()))
-                .collect(),
-            public: role.is_public(realm_id),
-            // The Everyone principal is surfaced via `public`, not as a member.
-            assigned_users: include_members.then(|| {
-                role.assigned_users
-                    .iter()
-                    .filter(|u| !u.is_nil())
-                    .map(|u| u.to_string())
-                    .collect()
-            }),
-        })
-        .collect()
-}
-
-fn is_group_member(auth_doc: &GroupAuthorizationDocument, user_id: UserId) -> bool {
-    if user_id.is_nil() {
-        return false;
-    }
-
-    auth_doc
-        .roles
-        .values()
-        .any(|role| role.assigned_users.contains(&user_id))
-}
-
-fn parse_group_id(group_id: &str) -> ServerResult<Ulid> {
-    Ulid::from_string(group_id).map_err(|_| ServerError::BadRequest)
-}
-
-fn parse_role_id(role_id: &str) -> ServerResult<RoleId> {
-    Ulid::from_string(role_id).map_err(|_| ServerError::BadRequest)
-}
-
-fn parse_user_id(user_id: &str) -> ServerResult<UserId> {
-    UserId::from_string(user_id).map_err(|_| ServerError::BadRequest)
-}
-
-fn parse_member_id(user_id: &str) -> ServerResult<UserId> {
-    let user_id = parse_user_id(user_id)?;
-    if user_id.is_nil() {
-        return Err(ServerError::BadRequest);
-    }
-    Ok(user_id)
-}
-
-/// Write endpoints mint their permission checks from the caller identity, so
-/// path-restricted (delegated) tokens must not reach them.
-fn require_unrestricted(auth: AuthContext) -> ServerResult<AuthContext> {
-    if auth.path_restrictions.is_some() {
-        return Err(ServerError::Forbidden);
-    }
-    Ok(auth)
-}
-
-/// Refuses a group-document edit on a device. Every realm holder rejects an
-/// admin envelope a device originated, so applying it locally would answer the
-/// caller with success and then diverge; the action journal replaces this.
-pub(crate) async fn refuse_group_edit(state: &ServerState) -> ServerResult<()> {
-    match user_origin(state).await? {
-        true => Err(ServerError::Conflict(
-            "group changes are made through the realm".to_string(),
-        )),
-        false => Ok(()),
-    }
-}
-
-fn actor_for(state: &ServerState, auth: &AuthContext) -> Actor {
-    Actor {
-        node_id: state.get_node_id(),
-        user_id: auth.user_id,
-        realm_id: auth.realm_id,
-    }
-}
-
-pub(crate) async fn load_group(
-    state: &ServerState,
-    group_id: Ulid,
-) -> ServerResult<(Group, GroupAuthorizationDocument)> {
-    drive(
-        GetGroupOperation::new(GetGroupConfig { group_id }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)
-}
-
-impl From<(Group, GroupAuthorizationDocument)> for CreateGroupResponse {
-    fn from((group, auth): (Group, GroupAuthorizationDocument)) -> Self {
-        Self {
-            display_name: group.display_name,
-            group_id: group.group_id.to_string(),
-            realm_id: group.realm_id.to_string(),
-            roles: map_roles(auth, group.realm_id),
-        }
-    }
-}
-
 impl From<(Group, GroupAuthorizationDocument)> for GroupInfoResponse {
     fn from((group, auth): (Group, GroupAuthorizationDocument)) -> Self {
         Self {
@@ -395,6 +282,72 @@ impl From<(Group, GroupAuthorizationDocument)> for GroupInfoResponse {
             dataset_location: None,
         }
     }
+}
+
+/// A group's default dataset location; `null` restores the generated group bucket.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupLocationRequest {
+    pub location: Option<StorageLocationRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DeletionBlockersResponse {
+    /// One entry per current realm node, ordered by node id.
+    pub nodes: Vec<NodeBlockers>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NodeBlockers {
+    pub node_id: String,
+    /// Kinds of resources on this node that block the deletion; empty when none do.
+    pub kinds: Vec<String>,
+    /// Up to five blocking S3 bucket names the caller may read.
+    pub buckets: Vec<String>,
+    /// The scan stopped after five blocking buckets, so more of them exist on this node.
+    pub more: bool,
+    /// Blocking buckets the scan found that the caller may not read; a lower bound when
+    /// `more` is set.
+    pub hidden: u64,
+    /// Set when the node did not answer the check; its kinds are then unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DataPathKind {
+    Folder,
+    Object,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DataPathEntry {
+    /// Node-scoped data permission path as consumed by role permissions.
+    pub permission_path: String,
+    pub kind: DataPathKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DataPathsResponse {
+    pub entries: Vec<DataPathEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct DataPathsQuery {
+    /// Data permission path to browse under; empty lists the group's buckets, a
+    /// bucket path lists its contents, any other bare segment filters bucket
+    /// names by that prefix.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub delimiter: Option<String>,
+    #[serde(default)]
+    pub continuation_token: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 #[utoipa::path(
@@ -665,55 +618,6 @@ pub async fn list_groups(
     ))
 }
 
-fn parse_group_include(include: Option<&str>) -> ServerResult<bool> {
-    let Some(include) = include else {
-        return Ok(false);
-    };
-    let mut include_roles = false;
-    for value in include.split(',').map(str::trim) {
-        if value.is_empty() {
-            continue;
-        }
-        match value {
-            "roles" => include_roles = true,
-            _ => return Err(ServerError::BadRequest),
-        }
-    }
-    Ok(include_roles)
-}
-
-async fn build_api_groups(
-    state: &ServerState,
-    groups: Vec<aruna_core::structs::identity::group::Group>,
-    include_roles: bool,
-    caller: UserId,
-) -> ServerResult<Vec<ApiGroup>> {
-    let mut response = Vec::with_capacity(groups.len());
-    for group in groups {
-        let roles = if include_roles {
-            let (_, auth_doc) = drive(
-                GetGroupOperation::new(GetGroupConfig {
-                    group_id: group.group_id,
-                }),
-                &state.get_ctx(),
-            )
-            .await
-            .map_err(|err| ServerError::InternalError(err.into()))?;
-            let is_member = is_group_member(&auth_doc, caller);
-            Some(map_visible_roles(auth_doc, group.realm_id, is_member))
-        } else {
-            None
-        };
-        response.push(ApiGroup {
-            display_name: group.display_name,
-            group_id: group.group_id.to_string(),
-            realm_id: group.realm_id.to_string(),
-            roles,
-        });
-    }
-    Ok(response)
-}
-
 #[utoipa::path(
     get,
     path = "/access/groups/{id}",
@@ -770,35 +674,6 @@ pub async fn get_group(
         StatusCode::OK,
         Json(run_get_group(&state, Some(auth), &group_id).await?),
     ))
-}
-
-pub async fn run_get_group(
-    state: &ServerState,
-    auth: Option<AuthContext>,
-    group_id: &str,
-) -> ServerResult<GroupInfoResponse> {
-    let auth = require_unrestricted_auth(state, auth)?;
-    let group_id = parse_group_id(group_id)?;
-    let (group, auth_doc) = load_group(state, group_id).await?;
-    let is_member = is_group_member(&auth_doc, auth.user_id);
-    let dataset_location = match is_member {
-        true => drive(group_default(group_id), &state.get_ctx())
-            .await
-            .map(|location| StorageLocationRequest {
-                bucket: location.bucket,
-                prefix: location.prefix,
-            })
-            .map(Some)
-            .map_err(|_| ServerError::ServiceUnavailable)?,
-        false => None,
-    };
-    Ok(GroupInfoResponse {
-        display_name: group.display_name,
-        group_id: group.group_id.to_string(),
-        realm_id: group.realm_id.to_string(),
-        roles: map_visible_roles(auth_doc, group.realm_id, is_member),
-        dataset_location,
-    })
 }
 
 #[utoipa::path(
@@ -889,27 +764,71 @@ pub async fn update_group(
     ))
 }
 
-/// The operation decides again; the boundary refuses early for anyone who is
-/// neither a group admin nor a realm groups administrator, or whom a group policy denies.
-pub async fn ensure_group_admin(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-) -> ServerResult<()> {
-    let realm_id = auth.realm_id;
-    let group_admin = format!("/{realm_id}/g/{group_id}/admin");
-    let realm_admin = format!("/{realm_id}/admin/groups");
-    drive(
-        AuthorizeEitherOperation::new(
-            state.get_realm_id(),
-            auth,
-            (&group_admin, &realm_admin),
-            &Permission::WRITE,
-        ),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)
+#[utoipa::path(
+    delete,
+    path = "/access/groups/{id}",
+    tag = "access/groups",
+    summary = "Delete an empty group",
+    description = r#"Removes an empty group and releases its owner's group allocation.
+
+**Authentication**: realm bearer token without path restrictions, carrying WRITE on the group's
+administrative path or on the realm group-administration path.
+
+**Behavior**
+- Every current realm node must confirm that the group owns no resources.
+- Repeating a completed deletion is harmless and returns 204.
+- Retry an unavailable response to resume the persisted decision.
+
+**Limits**
+- Owned data and credentials are preserved; a nonempty group returns 409.
+- An unavailable participant prevents completion and returns 503."#,
+    params(("id" = String, Path, description = "Group id as a 26-character ULID")),
+    responses(
+        (status = 204, description = "Empty group deleted, or its deletion was already committed"),
+        (status = 400, description = "Invalid group identifier", body = ErrorResponse),
+        (status = 403, description = "Caller may not administer this group", body = ErrorResponse),
+        (status = 404, description = "Group not found", body = ErrorResponse),
+        (status = 409, description = "Group still owns resources, or deletion must be retried", body = ErrorResponse),
+        (status = 503, description = "A realm node is unavailable; retry to resume the durable decision", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn delete_group(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path(group_id): Path<String>,
+) -> ServerResult<StatusCode> {
+    let group_id = parse_group_id(&group_id)?;
+    let token = forwarded_bearer(bearer.as_ref().map(|bearer| bearer.as_str()))
+        .map_err(ServerError::from)?;
+    let ctx = state.get_ctx();
+    let delete = aruna_ops_identity::groups::deletion::coordinator::DeleteGroupOperation::new(
+        ctx.node_and_realm(),
+        auth,
+        token,
+        group_id,
+        Ulid::generate(),
+    );
+    aruna_runner::driver::drive(delete, &ctx)
+        .await
+        .map_err(|error| {
+            use aruna_core::structs::identity::group_delete::GroupDeletionError;
+            match error {
+                GroupDeletionError::Unauthorized => ServerError::Forbidden,
+                GroupDeletionError::NotFound => ServerError::NotFound,
+                error @ GroupDeletionError::NotEmpty { .. } => {
+                    warn!(%group_id, reason = %error, "group delete refused");
+                    ServerError::Conflict(error.to_string())
+                }
+                GroupDeletionError::Conflict(reason) => ServerError::Conflict(reason),
+                GroupDeletionError::Invalid(reason) => ServerError::BadRequestMessage(reason),
+                GroupDeletionError::Unavailable(reason) => ServerError::ServiceUnavailableReason(
+                    format!("{reason}; retry group deletion to resume"),
+                ),
+            }
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -999,93 +918,85 @@ pub async fn set_group_location(
 }
 
 #[utoipa::path(
-    delete,
-    path = "/access/groups/{id}",
+    get,
+    path = "/access/groups/{id}/usage",
     tag = "access/groups",
-    summary = "Delete an empty group",
-    description = r#"Removes an empty group and releases its owner's group allocation.
+    summary = "Read a group's storage usage",
+    description = r#"Reports what this node stores for a group next to the realm-wide totals.
 
-**Authentication**: realm bearer token without path restrictions, carrying WRITE on the group's
-administrative path or on the realm group-administration path.
+**Authentication**: realm bearer token without path restrictions, and membership in the group.
+Membership is the only permission check, so a realm administrator who is not a member is refused.
 
 **Behavior**
-- Every current realm node must confirm that the group owns no resources.
-- Repeating a completed deletion is harmless and returns 204.
-- Retry an unavailable response to resume the persisted decision.
+- The flat counters report what this node stores for the group, while `realm` reports the totals
+  aggregated from the usage summaries the realm's nodes publish, which trail recent writes.
+- `realm.objects`, `realm.logical_bytes` and `realm.referenced_bytes` count each object once: the
+  copies other member nodes hold of a distributed bucket's key range are left out.
+- `stored_blobs` and `stored_bytes` are omitted from both: a blob copy is content-addressed and
+  shared by every group referencing it, so it is counted per node and per storage backend only, and
+  `/system/usage` reports those node-wide figures.
+- `dataset_count`, `profile_count` and `process_run_count` are exact lifecycle-live counts when this
+  node's metadata subsystem can answer, and all three are omitted together when it cannot.
+- Classification reads each live registry record's root-only RO-Crate summary: a root whose `@type`
+  contains `http://www.w3.org/ns/dx/prof/Profile` is a Profile, one with exact `conformsTo`
+  `https://w3id.org/ro/wfrun/process/0.5` is a Process Run, and every other root is a Dataset.
+- `realm.distinct_buckets` is `realm.buckets` with each distributed bucket of the group counted
+  once instead of once per member node; it is omitted when this node cannot read all its records
+  of the distributed buckets, and while one of the group's distributed buckets is being deleted.
+- `quota` restates the realm quota configuration for this group with a warning flag evaluated
+  against the group's realm-wide logical bytes, plus the copies' logical bytes when the group counts
+  replicas; it is omitted when the realm configuration cannot be read. References never count.
 
 **Limits**
-- Owned data and credentials are preserved; a nonempty group returns 409.
-- An unavailable participant prevents completion and returns 503."#,
+- The candidate set is bounded by the metadata registry limit and root-summary reads have at most
+  eight in flight, so an over-limit or unreadable set is reported as unavailable rather than
+  partially counted.
+- Full crates are never scanned."#,
     params(("id" = String, Path, description = "Group id as a 26-character ULID")),
     responses(
-        (status = 204, description = "Empty group deleted, or its deletion was already committed"),
-        (status = 400, description = "Invalid group identifier", body = ErrorResponse),
-        (status = 403, description = "Caller may not administer this group", body = ErrorResponse),
-        (status = 404, description = "Group not found", body = ErrorResponse),
-        (status = 409, description = "Group still owns resources, or deletion must be retried", body = ErrorResponse),
-        (status = 503, description = "A realm node is unavailable; retry to resume the durable decision", body = ErrorResponse)
+        (
+            status = 200,
+            description = "This node's counters for the group, the realm-wide totals, and the quota status when it is available",
+            body = crate::routes::info::UsageResponse,
+            example = json!({
+                "buckets": 3,
+                "objects": 1284,
+                "logical_bytes": 91002113024_i64,
+                "referenced_bytes": 91002113024_i64,
+                "dataset_count": 37,
+                "profile_count": 4,
+                "process_run_count": 19,
+                "realm": {
+                    "buckets": 5,
+                    "distinct_buckets": 4,
+                    "objects": 2048,
+                    "logical_bytes": 152882105100_i64,
+                    "referenced_bytes": 152882105100_i64
+                },
+                "quota": {
+                    "used_bytes": 152882105100_i64,
+                    "quota_bytes": 214748364800_i64,
+                    "ceiling_bytes": 236223201280_i64,
+                    "warn_threshold_percent": 80,
+                    "warning": false
+                }
+            })
+        ),
+        (status = 400, description = "The path segment is not a valid ULID", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller is not a member of the group", body = ErrorResponse),
+        (status = 404, description = "No such group on this node", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn delete_group(
+pub async fn get_group_usage(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(group_id): Path<String>,
-) -> ServerResult<StatusCode> {
-    let group_id = parse_group_id(&group_id)?;
-    let token = forwarded_bearer(bearer.as_ref().map(|bearer| bearer.as_str()))
-        .map_err(ServerError::from)?;
-    let ctx = state.get_ctx();
-    let delete = aruna_ops_identity::groups::deletion::coordinator::DeleteGroupOperation::new(
-        ctx.node_and_realm(),
-        auth,
-        token,
-        group_id,
-        Ulid::generate(),
-    );
-    aruna_runner::driver::drive(delete, &ctx)
-        .await
-        .map_err(|error| {
-            use aruna_core::structs::identity::group_delete::GroupDeletionError;
-            match error {
-                GroupDeletionError::Unauthorized => ServerError::Forbidden,
-                GroupDeletionError::NotFound => ServerError::NotFound,
-                error @ GroupDeletionError::NotEmpty { .. } => {
-                    warn!(%group_id, reason = %error, "group delete refused");
-                    ServerError::Conflict(error.to_string())
-                }
-                GroupDeletionError::Conflict(reason) => ServerError::Conflict(reason),
-                GroupDeletionError::Invalid(reason) => ServerError::BadRequestMessage(reason),
-                GroupDeletionError::Unavailable(reason) => ServerError::ServiceUnavailableReason(
-                    format!("{reason}; retry group deletion to resume"),
-                ),
-            }
-        })?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DeletionBlockersResponse {
-    /// One entry per current realm node, ordered by node id.
-    pub nodes: Vec<NodeBlockers>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct NodeBlockers {
-    pub node_id: String,
-    /// Kinds of resources on this node that block the deletion; empty when none do.
-    pub kinds: Vec<String>,
-    /// Up to five blocking S3 bucket names the caller may read.
-    pub buckets: Vec<String>,
-    /// The scan stopped after five blocking buckets, so more of them exist on this node.
-    pub more: bool,
-    /// Blocking buckets the scan found that the caller may not read; a lower bound when
-    /// `more` is set.
-    pub hidden: u64,
-    /// Set when the node did not answer the check; its kinds are then unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+) -> ServerResult<(StatusCode, Json<crate::routes::info::UsageResponse>)> {
+    Ok((
+        StatusCode::OK,
+        Json(run_group_usage(&state, Some(auth), &group_id).await?),
+    ))
 }
 
 #[utoipa::path(
@@ -1193,143 +1104,134 @@ pub async fn get_deletion_blockers(
 
 #[utoipa::path(
     get,
-    path = "/access/groups/{id}/usage",
+    path = "/access/groups/{id}/data/paths",
     tag = "access/groups",
-    summary = "Read a group's storage usage",
-    description = r#"Reports what this node stores for a group next to the realm-wide totals.
+    summary = "Browse the data permission paths of a group",
+    description = r#"Returns one page of the data permission paths a group's role grants are written against.
 
-**Authentication**: realm bearer token without path restrictions, and membership in the group.
-Membership is the only permission check, so a realm administrator who is not a member is refused.
+**Authentication**: realm bearer token without path restrictions and membership in the group.
+Every page is additionally authorized as a data read, needing READ on the group's data root at the
+bucket level and READ on the bucket or listed prefix inside one.
 
 **Behavior**
-- The flat counters report what this node stores for the group, while `realm` reports the totals
-  aggregated from the usage summaries the realm's nodes publish, which trail recent writes.
-- `realm.objects`, `realm.logical_bytes` and `realm.referenced_bytes` count each object once: the
-  copies other member nodes hold of a distributed bucket's key range are left out.
-- `stored_blobs` and `stored_bytes` are omitted from both: a blob copy is content-addressed and
-  shared by every group referencing it, so it is counted per node and per storage backend only, and
-  `/system/usage` reports those node-wide figures.
-- `dataset_count`, `profile_count` and `process_run_count` are exact lifecycle-live counts when this
-  node's metadata subsystem can answer, and all three are omitted together when it cannot.
-- Classification reads each live registry record's root-only RO-Crate summary: a root whose `@type`
-  contains `http://www.w3.org/ns/dx/prof/Profile` is a Profile, one with exact `conformsTo`
-  `https://w3id.org/ro/wfrun/process/0.5` is a Process Run, and every other root is a Dataset.
-- `realm.distinct_buckets` is `realm.buckets` with each distributed bucket of the group counted
-  once instead of once per member node; it is omitted when this node cannot read all its records
-  of the distributed buckets, and while one of the group's distributed buckets is being deleted.
-- `quota` restates the realm quota configuration for this group with a warning flag evaluated
-  against the group's realm-wide logical bytes, plus the copies' logical bytes when the group counts
-  replicas; it is omitted when the realm configuration cannot be read. References never count.
-
-**Limits**
-- The candidate set is bounded by the metadata registry limit and root-summary reads have at most
-  eight in flight, so an over-limit or unreadable set is reported as unavailable rather than
-  partially counted.
-- Full crates are never scanned."#,
-    params(("id" = String, Path, description = "Group id as a 26-character ULID")),
+- Entries are folders ending at the delimiter and objects as leaves, scoped to this node, so a
+  prefix belonging to another node is rejected.
+- Bucket names are globally unique: naming a bucket owned by another group returns an empty page
+  instead of an error.
+- Paging is forward-only through an opaque token that must be echoed back unchanged; a response
+  without one is the last page."#,
+    params(
+        ("id" = String, Path, description = "Group id as a 26-character ULID"),
+        ("prefix" = Option<String>, Query, description = "Data permission path to browse under; empty or the group data path lists buckets; a bucket path lists that bucket's contents; any other bare segment filters bucket names by that prefix"),
+        ("delimiter" = Option<String>, Query, description = "Folder delimiter that collapses keys sharing a prefix into one folder entry, typically '/'; when omitted every matching object is listed individually"),
+        ("continuation_token" = Option<String>, Query, description = "Opaque base64 token copied from the previous page; omit it to start at the beginning, and pass back the exact value received"),
+        ("limit" = Option<u32>, Query, description = "Maximum entries per page; defaults to 1000 and is clamped to the range 1-1000")
+    ),
     responses(
         (
             status = 200,
-            description = "This node's counters for the group, the realm-wide totals, and the quota status when it is available",
-            body = crate::routes::info::UsageResponse,
+            description = "One page of data permission paths on this node, with a continuation token when more entries remain",
+            body = DataPathsResponse,
             example = json!({
-                "buckets": 3,
-                "objects": 1284,
-                "logical_bytes": 91002113024_i64,
-                "referenced_bytes": 91002113024_i64,
-                "dataset_count": 37,
-                "profile_count": 4,
-                "process_run_count": 19,
-                "realm": {
-                    "buckets": 5,
-                    "distinct_buckets": 4,
-                    "objects": 2048,
-                    "logical_bytes": 152882105100_i64,
-                    "referenced_bytes": 152882105100_i64
-                },
-                "quota": {
-                    "used_bytes": 152882105100_i64,
-                    "quota_bytes": 214748364800_i64,
-                    "ceiling_bytes": 236223201280_i64,
-                    "warn_threshold_percent": 80,
-                    "warning": false
-                }
+                "entries": [
+                    {
+                        "permission_path": "/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8/g/01JABCDEF0123456789ABCDEFG/data/1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978/proteomics/runs/",
+                        "kind": "folder"
+                    },
+                    {
+                        "permission_path": "/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8/g/01JABCDEF0123456789ABCDEFG/data/1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978/proteomics/README.md",
+                        "kind": "object"
+                    }
+                ],
+                "continuation_token": "cHJvdGVvbWljcy9SRUFETUUubWQ="
             })
         ),
-        (status = 400, description = "The path segment is not a valid ULID", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller is not a member of the group", body = ErrorResponse),
-        (status = 404, description = "No such group on this node", body = ErrorResponse)
+        (status = 400, description = "Malformed group id, a prefix outside this node's group data path, or an unreadable continuation token", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or belongs to another realm, the caller is not a member of the group, or the caller lacks READ on the browsed path", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn get_group_usage(
+pub async fn list_data_paths(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
+    Extension(bearer): Extension<Option<crate::auth::ValidatedBearer>>,
     Path(group_id): Path<String>,
-) -> ServerResult<(StatusCode, Json<crate::routes::info::UsageResponse>)> {
-    Ok((
-        StatusCode::OK,
-        Json(run_group_usage(&state, Some(auth), &group_id).await?),
-    ))
-}
-
-pub async fn run_group_usage(
-    state: &ServerState,
-    auth: Option<AuthContext>,
-    group_id: &str,
-) -> ServerResult<crate::routes::info::UsageResponse> {
-    let auth = require_unrestricted_auth(state, auth)?;
-    let group_id = parse_group_id(group_id)?;
-    let (_, auth_doc) = load_group(state, group_id).await?;
+    Query(query): Query<DataPathsQuery>,
+) -> ServerResult<(StatusCode, Json<DataPathsResponse>)> {
+    let group_id = parse_group_id(&group_id)?;
+    let (_, auth_doc) = load_group(&state, group_id).await?;
     if !is_group_member(&auth_doc, auth.user_id) {
         return Err(ServerError::Forbidden);
     }
 
-    let local = crate::routes::info::load_usage_counters(state, usage_group_key(group_id)).await?;
-    let realm = crate::routes::info::load_realm_usage(
-        state,
-        aruna_ops_data::s3::realm_usage::RealmUsageScope::Group(group_id),
-    )
-    .await?;
+    let realm_id = state.get_realm_id();
+    let node_id = state.get_node_id();
+    let limit = query.limit.unwrap_or(1_000).clamp(1, 1_000) as usize;
 
-    // The QuotaGate enforces against the group's realm-wide logical_bytes, the replicas' share
-    // only when the group counts it, so the warning threshold is evaluated against the same sum.
-    let (group_logical_bytes, replica_bytes) =
-        (realm.counters.logical_bytes, realm.replicas.logical_bytes);
-    let mut response = crate::routes::info::UsageResponse::for_group(local, realm.counters);
-    response.realm.distinct_buckets =
-        crate::routes::info::distinct_buckets(state, Some(group_id), response.realm.buckets).await;
-    let count = GroupPurposeOperation::new(state.get_realm_id(), group_id);
-    match aruna_runner::driver::drive(count, state.get_ctx().as_ref()).await {
-        Ok(Some(counts)) => {
-            response.dataset_count = Some(counts.dataset_count);
-            response.profile_count = Some(counts.profile_count);
-            response.process_run_count = Some(counts.process_run_count);
+    // Permission paths are node-scoped; only paths under this node's group data
+    // root are browsable, so a foreign prefix is rejected outright.
+    let group_path = group_permission_path(realm_id, group_id, node_id);
+    let remainder = match query.prefix.as_deref().filter(|prefix| !prefix.is_empty()) {
+        Some(prefix) => {
+            let rest = prefix
+                .strip_prefix(group_path.as_str())
+                .ok_or(ServerError::BadRequest)?;
+            rest.strip_prefix('/').unwrap_or(rest).to_string()
         }
-        Ok(None) => {}
-        Err(error) => {
-            warn!(group_id = %group_id, error = %error, "metadata purpose counts unavailable for group usage response");
+        None => String::new(),
+    };
+
+    // An existing bare bucket browses its root; other bare segments remain name filters.
+    let bucket_target = match remainder.split_once('/') {
+        Some((bucket, key_prefix)) => Some((bucket.to_string(), key_prefix.to_string())),
+        None => {
+            if !remainder.is_empty()
+                && get_bucket_group(&state, &remainder).await? == Some(group_id)
+            {
+                Some((remainder.clone(), String::new()))
+            } else {
+                None
+            }
         }
-    }
-    // Best effort: omit the quota block rather than failing the request if the
-    // realm config is unavailable.
-    if let Ok(config) = drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        let replicas = match config.replica_quota.counts(&group_id) {
-            true => replica_bytes,
-            false => 0,
-        };
-        response.quota = Some(crate::routes::info::GroupQuotaStatus::resolve(
-            &config.quota,
-            &group_id,
-            group_logical_bytes.saturating_add(replicas),
-        ));
-    }
-    Ok(response)
+    };
+
+    let response = match bucket_target {
+        Some((bucket, key_prefix)) => {
+            // Listing inside a bucket requires READ on the bucket, or the prefix
+            // being browsed, so path-restricted tokens see only what they may read.
+            let listing_path = if key_prefix.is_empty() {
+                bucket_permission_path(realm_id, group_id, node_id, &bucket)
+            } else {
+                object_permission_path(realm_id, group_id, node_id, &bucket, &key_prefix)
+            };
+            require_data_read(&state, &auth, listing_path).await?;
+            list_bucket_objects(
+                &state,
+                (group_id, bearer.as_ref(), &auth),
+                &bucket,
+                &key_prefix,
+                query.delimiter.as_deref(),
+                query.continuation_token.as_deref(),
+                limit,
+            )
+            .await?
+        }
+        None => {
+            // Browsing the bucket level requires READ on the group data root.
+            require_data_read(&state, &auth, group_path).await?;
+            let name_filter = (!remainder.is_empty()).then_some(remainder.as_str());
+            list_group_buckets(
+                &state,
+                group_id,
+                name_filter,
+                query.continuation_token.as_deref(),
+                limit,
+            )
+            .await?
+        }
+    };
+
+    Ok((StatusCode::OK, Json(response)))
 }
 
 #[utoipa::path(
@@ -1394,102 +1296,6 @@ pub async fn list_group_members(
         StatusCode::OK,
         Json(member_page(&state, Some(auth), &group_id, &page).await?),
     ))
-}
-
-pub async fn run_group_members(
-    state: &ServerState,
-    auth: Option<AuthContext>,
-    group_id: &str,
-) -> ServerResult<GroupMembersResponse> {
-    member_page(state, auth, group_id, &InventoryQuery::default()).await
-}
-
-async fn member_page(
-    state: &ServerState,
-    auth: Option<AuthContext>,
-    group_id: &str,
-    page: &InventoryQuery,
-) -> ServerResult<GroupMembersResponse> {
-    let auth = require_unrestricted_auth(state, auth)?;
-    let group_id = parse_group_id(group_id)?;
-    let (_, auth_doc) = load_group(state, group_id).await?;
-    if !is_group_member(&auth_doc, auth.user_id) {
-        return Err(ServerError::Forbidden);
-    }
-
-    let mut roles_by_user: HashMap<UserId, Vec<_>> = HashMap::new();
-    for (role_id, role) in &auth_doc.roles {
-        for user in &role.assigned_users {
-            if user.is_nil() {
-                continue;
-            }
-            roles_by_user
-                .entry(*user)
-                .or_default()
-                .push((role_id, &role.name));
-        }
-    }
-
-    let mut users: Vec<_> = roles_by_user.into_iter().collect();
-    let next_cursor = if page.limit.is_some() || page.cursor.is_some() || page.q.is_some() {
-        page.page(&mut users, |row| row.0.to_string())?
-    } else {
-        None
-    };
-    let names = resolve_member_names(state, users.iter().map(|row| row.0).collect()).await;
-    let mut members: Vec<GroupMemberResponse> = users
-        .into_iter()
-        .map(|(user_id, mut roles)| {
-            roles.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
-            let roles = roles
-                .into_iter()
-                .map(|(id, name)| GroupRoleResponse {
-                    role_id: id.to_string(),
-                    name: name.clone(),
-                })
-                .collect();
-            GroupMemberResponse {
-                admin: auth_doc.is_admin(auth.realm_id, user_id),
-                name: names.get(&user_id).cloned(),
-                user_id: user_id.to_string(),
-                roles,
-            }
-        })
-        .collect();
-    members.sort_by(|a, b| a.user_id.cmp(&b.user_id));
-
-    members.retain(|row| page.matches(&[&row.user_id, row.name.as_deref().unwrap_or_default()]));
-    Ok(GroupMembersResponse {
-        members,
-        next_cursor,
-    })
-}
-
-/// Best-effort name lookup: a resolve failure leaves every member unnamed
-/// rather than failing the members listing.
-async fn resolve_member_names(
-    state: &ServerState,
-    user_ids: Vec<UserId>,
-) -> HashMap<UserId, String> {
-    match drive(
-        ResolveUsersOperation::new(ResolveUsersInput {
-            realm_id: state.get_realm_id(),
-            user_ids,
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(output) => output
-            .users
-            .into_iter()
-            .map(|user| (user.user_id, user.name))
-            .collect(),
-        Err(error) => {
-            trace!(event = "group.members.resolve_failed", error = %error);
-            HashMap::new()
-        }
-    }
 }
 
 #[utoipa::path(
@@ -1997,172 +1803,253 @@ pub async fn delete_group_role(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum DataPathKind {
-    Folder,
-    Object,
+/// Refuses a group-document edit on a device. Every realm holder rejects an
+/// admin envelope a device originated, so applying it locally would answer the
+/// caller with success and then diverge; the action journal replaces this.
+pub(crate) async fn refuse_group_edit(state: &ServerState) -> ServerResult<()> {
+    match user_origin(state).await? {
+        true => Err(ServerError::Conflict(
+            "group changes are made through the realm".to_string(),
+        )),
+        false => Ok(()),
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DataPathEntry {
-    /// Node-scoped data permission path as consumed by role permissions.
-    pub permission_path: String,
-    pub kind: DataPathKind,
+pub(crate) async fn load_group(
+    state: &ServerState,
+    group_id: Ulid,
+) -> ServerResult<(Group, GroupAuthorizationDocument)> {
+    drive(
+        GetGroupOperation::new(GetGroupConfig { group_id }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DataPathsResponse {
-    pub entries: Vec<DataPathEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuation_token: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-pub struct DataPathsQuery {
-    /// Data permission path to browse under; empty lists the group's buckets, a
-    /// bucket path lists its contents, any other bare segment filters bucket
-    /// names by that prefix.
-    #[serde(default)]
-    pub prefix: Option<String>,
-    #[serde(default)]
-    pub delimiter: Option<String>,
-    #[serde(default)]
-    pub continuation_token: Option<String>,
-    #[serde(default)]
-    pub limit: Option<u32>,
-}
-
-#[utoipa::path(
-    get,
-    path = "/access/groups/{id}/data/paths",
-    tag = "access/groups",
-    summary = "Browse the data permission paths of a group",
-    description = r#"Returns one page of the data permission paths a group's role grants are written against.
-
-**Authentication**: realm bearer token without path restrictions and membership in the group.
-Every page is additionally authorized as a data read, needing READ on the group's data root at the
-bucket level and READ on the bucket or listed prefix inside one.
-
-**Behavior**
-- Entries are folders ending at the delimiter and objects as leaves, scoped to this node, so a
-  prefix belonging to another node is rejected.
-- Bucket names are globally unique: naming a bucket owned by another group returns an empty page
-  instead of an error.
-- Paging is forward-only through an opaque token that must be echoed back unchanged; a response
-  without one is the last page."#,
-    params(
-        ("id" = String, Path, description = "Group id as a 26-character ULID"),
-        ("prefix" = Option<String>, Query, description = "Data permission path to browse under; empty or the group data path lists buckets; a bucket path lists that bucket's contents; any other bare segment filters bucket names by that prefix"),
-        ("delimiter" = Option<String>, Query, description = "Folder delimiter that collapses keys sharing a prefix into one folder entry, typically '/'; when omitted every matching object is listed individually"),
-        ("continuation_token" = Option<String>, Query, description = "Opaque base64 token copied from the previous page; omit it to start at the beginning, and pass back the exact value received"),
-        ("limit" = Option<u32>, Query, description = "Maximum entries per page; defaults to 1000 and is clamped to the range 1-1000")
-    ),
-    responses(
-        (
-            status = 200,
-            description = "One page of data permission paths on this node, with a continuation token when more entries remain",
-            body = DataPathsResponse,
-            example = json!({
-                "entries": [
-                    {
-                        "permission_path": "/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8/g/01JABCDEF0123456789ABCDEFG/data/1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978/proteomics/runs/",
-                        "kind": "folder"
-                    },
-                    {
-                        "permission_path": "/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8/g/01JABCDEF0123456789ABCDEFG/data/1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978/proteomics/README.md",
-                        "kind": "object"
-                    }
-                ],
-                "continuation_token": "cHJvdGVvbWljcy9SRUFETUUubWQ="
+pub async fn run_get_group(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+    group_id: &str,
+) -> ServerResult<GroupInfoResponse> {
+    let auth = require_unrestricted_auth(state, auth)?;
+    let group_id = parse_group_id(group_id)?;
+    let (group, auth_doc) = load_group(state, group_id).await?;
+    let is_member = is_group_member(&auth_doc, auth.user_id);
+    let dataset_location = match is_member {
+        true => drive(group_default(group_id), &state.get_ctx())
+            .await
+            .map(|location| StorageLocationRequest {
+                bucket: location.bucket,
+                prefix: location.prefix,
             })
+            .map(Some)
+            .map_err(|_| ServerError::ServiceUnavailable)?,
+        false => None,
+    };
+    Ok(GroupInfoResponse {
+        display_name: group.display_name,
+        group_id: group.group_id.to_string(),
+        realm_id: group.realm_id.to_string(),
+        roles: map_visible_roles(auth_doc, group.realm_id, is_member),
+        dataset_location,
+    })
+}
+
+/// The operation decides again; the boundary refuses early for anyone who is
+/// neither a group admin nor a realm groups administrator, or whom a group policy denies.
+pub async fn ensure_group_admin(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+) -> ServerResult<()> {
+    let realm_id = auth.realm_id;
+    let group_admin = format!("/{realm_id}/g/{group_id}/admin");
+    let realm_admin = format!("/{realm_id}/admin/groups");
+    drive(
+        AuthorizeEitherOperation::new(
+            state.get_realm_id(),
+            auth,
+            (&group_admin, &realm_admin),
+            &Permission::WRITE,
         ),
-        (status = 400, description = "Malformed group id, a prefix outside this node's group data path, or an unreadable continuation token", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted or belongs to another realm, the caller is not a member of the group, or the caller lacks READ on the browsed path", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_data_paths(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Extension(bearer): Extension<Option<crate::auth::ValidatedBearer>>,
-    Path(group_id): Path<String>,
-    Query(query): Query<DataPathsQuery>,
-) -> ServerResult<(StatusCode, Json<DataPathsResponse>)> {
-    let group_id = parse_group_id(&group_id)?;
-    let (_, auth_doc) = load_group(&state, group_id).await?;
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)
+}
+
+pub async fn run_group_usage(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+    group_id: &str,
+) -> ServerResult<crate::routes::info::UsageResponse> {
+    let auth = require_unrestricted_auth(state, auth)?;
+    let group_id = parse_group_id(group_id)?;
+    let (_, auth_doc) = load_group(state, group_id).await?;
     if !is_group_member(&auth_doc, auth.user_id) {
         return Err(ServerError::Forbidden);
     }
 
-    let realm_id = state.get_realm_id();
-    let node_id = state.get_node_id();
-    let limit = query.limit.unwrap_or(1_000).clamp(1, 1_000) as usize;
+    let local = crate::routes::info::load_usage_counters(state, usage_group_key(group_id)).await?;
+    let realm = crate::routes::info::load_realm_usage(
+        state,
+        aruna_ops_data::s3::realm_usage::RealmUsageScope::Group(group_id),
+    )
+    .await?;
 
-    // Permission paths are node-scoped; only paths under this node's group data
-    // root are browsable, so a foreign prefix is rejected outright.
-    let group_path = group_permission_path(realm_id, group_id, node_id);
-    let remainder = match query.prefix.as_deref().filter(|prefix| !prefix.is_empty()) {
-        Some(prefix) => {
-            let rest = prefix
-                .strip_prefix(group_path.as_str())
-                .ok_or(ServerError::BadRequest)?;
-            rest.strip_prefix('/').unwrap_or(rest).to_string()
+    // The QuotaGate enforces against the group's realm-wide logical_bytes, the replicas' share
+    // only when the group counts it, so the warning threshold is evaluated against the same sum.
+    let (group_logical_bytes, replica_bytes) =
+        (realm.counters.logical_bytes, realm.replicas.logical_bytes);
+    let mut response = crate::routes::info::UsageResponse::for_group(local, realm.counters);
+    response.realm.distinct_buckets =
+        crate::routes::info::distinct_buckets(state, Some(group_id), response.realm.buckets).await;
+    let count = GroupPurposeOperation::new(state.get_realm_id(), group_id);
+    match aruna_runner::driver::drive(count, state.get_ctx().as_ref()).await {
+        Ok(Some(counts)) => {
+            response.dataset_count = Some(counts.dataset_count);
+            response.profile_count = Some(counts.profile_count);
+            response.process_run_count = Some(counts.process_run_count);
         }
-        None => String::new(),
-    };
-
-    // An existing bare bucket browses its root; other bare segments remain name filters.
-    let bucket_target = match remainder.split_once('/') {
-        Some((bucket, key_prefix)) => Some((bucket.to_string(), key_prefix.to_string())),
-        None => {
-            if !remainder.is_empty()
-                && get_bucket_group(&state, &remainder).await? == Some(group_id)
-            {
-                Some((remainder.clone(), String::new()))
-            } else {
-                None
-            }
+        Ok(None) => {}
+        Err(error) => {
+            warn!(group_id = %group_id, error = %error, "metadata purpose counts unavailable for group usage response");
         }
-    };
+    }
+    // Best effort: omit the quota block rather than failing the request if the
+    // realm config is unavailable.
+    if let Ok(config) = drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        let replicas = match config.replica_quota.counts(&group_id) {
+            true => replica_bytes,
+            false => 0,
+        };
+        response.quota = Some(crate::routes::info::GroupQuotaStatus::resolve(
+            &config.quota,
+            &group_id,
+            group_logical_bytes.saturating_add(replicas),
+        ));
+    }
+    Ok(response)
+}
 
-    let response = match bucket_target {
-        Some((bucket, key_prefix)) => {
-            // Listing inside a bucket requires READ on the bucket, or the prefix
-            // being browsed, so path-restricted tokens see only what they may read.
-            let listing_path = if key_prefix.is_empty() {
-                bucket_permission_path(realm_id, group_id, node_id, &bucket)
-            } else {
-                object_permission_path(realm_id, group_id, node_id, &bucket, &key_prefix)
-            };
-            require_data_read(&state, &auth, listing_path).await?;
-            list_bucket_objects(
-                &state,
-                (group_id, bearer.as_ref(), &auth),
-                &bucket,
-                &key_prefix,
-                query.delimiter.as_deref(),
-                query.continuation_token.as_deref(),
-                limit,
+pub async fn run_group_members(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+    group_id: &str,
+) -> ServerResult<GroupMembersResponse> {
+    member_page(state, auth, group_id, &InventoryQuery::default()).await
+}
+
+fn map_roles(auth: GroupAuthorizationDocument, realm_id: RealmId) -> Vec<RoleResponse> {
+    map_visible_roles(auth, realm_id, true)
+}
+
+/// Member lists are only visible to group members; open endpoints get the
+/// roles without `assigned_users`.
+fn map_visible_roles(
+    auth: GroupAuthorizationDocument,
+    realm_id: RealmId,
+    include_members: bool,
+) -> Vec<RoleResponse> {
+    auth.roles
+        .into_iter()
+        .map(|(role_id, role)| RoleResponse {
+            role_id: role_id.to_string(),
+            name: role.name.clone(),
+            permissions: role
+                .permissions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_string()))
+                .collect(),
+            public: role.is_public(realm_id),
+            // The Everyone principal is surfaced via `public`, not as a member.
+            assigned_users: include_members.then(|| {
+                role.assigned_users
+                    .iter()
+                    .filter(|u| !u.is_nil())
+                    .map(|u| u.to_string())
+                    .collect()
+            }),
+        })
+        .collect()
+}
+
+fn actor_for(state: &ServerState, auth: &AuthContext) -> Actor {
+    Actor {
+        node_id: state.get_node_id(),
+        user_id: auth.user_id,
+        realm_id: auth.realm_id,
+    }
+}
+
+fn parse_group_include(include: Option<&str>) -> ServerResult<bool> {
+    let Some(include) = include else {
+        return Ok(false);
+    };
+    let mut include_roles = false;
+    for value in include.split(',').map(str::trim) {
+        if value.is_empty() {
+            continue;
+        }
+        match value {
+            "roles" => include_roles = true,
+            _ => return Err(ServerError::BadRequest),
+        }
+    }
+    Ok(include_roles)
+}
+
+async fn build_api_groups(
+    state: &ServerState,
+    groups: Vec<aruna_core::structs::identity::group::Group>,
+    include_roles: bool,
+    caller: UserId,
+) -> ServerResult<Vec<ApiGroup>> {
+    let mut response = Vec::with_capacity(groups.len());
+    for group in groups {
+        let roles = if include_roles {
+            let (_, auth_doc) = drive(
+                GetGroupOperation::new(GetGroupConfig {
+                    group_id: group.group_id,
+                }),
+                &state.get_ctx(),
             )
-            .await?
-        }
-        None => {
-            // Browsing the bucket level requires READ on the group data root.
-            require_data_read(&state, &auth, group_path).await?;
-            let name_filter = (!remainder.is_empty()).then_some(remainder.as_str());
-            list_group_buckets(
-                &state,
-                group_id,
-                name_filter,
-                query.continuation_token.as_deref(),
-                limit,
-            )
-            .await?
-        }
-    };
+            .await
+            .map_err(|err| ServerError::InternalError(err.into()))?;
+            let is_member = is_group_member(&auth_doc, caller);
+            Some(map_visible_roles(auth_doc, group.realm_id, is_member))
+        } else {
+            None
+        };
+        response.push(ApiGroup {
+            display_name: group.display_name,
+            group_id: group.group_id.to_string(),
+            realm_id: group.realm_id.to_string(),
+            roles,
+        });
+    }
+    Ok(response)
+}
 
-    Ok((StatusCode::OK, Json(response)))
+fn is_group_member(auth_doc: &GroupAuthorizationDocument, user_id: UserId) -> bool {
+    if user_id.is_nil() {
+        return false;
+    }
+
+    auth_doc
+        .roles
+        .values()
+        .any(|role| role.assigned_users.contains(&user_id))
+}
+
+fn parse_group_id(group_id: &str) -> ServerResult<Ulid> {
+    Ulid::from_string(group_id).map_err(|_| ServerError::BadRequest)
 }
 
 /// Authorizes READ on a data permission path via the shared CheckPermissions
@@ -2174,42 +2061,6 @@ async fn require_data_read(
     path: String,
 ) -> ServerResult<()> {
     crate::auth::ensure_permission(state, auth, path, Permission::READ).await
-}
-
-async fn list_group_buckets(
-    state: &ServerState,
-    group_id: Ulid,
-    name_filter: Option<&str>,
-    continuation_token: Option<&str>,
-    limit: usize,
-) -> ServerResult<DataPathsResponse> {
-    let realm_id = state.get_realm_id();
-    let node_id = state.get_node_id();
-    let continuation_token = decode_bucket_token(continuation_token)?;
-    let result = drive(
-        ListBucketsOperation::new(ListBucketsInput {
-            group_id,
-            prefix: name_filter.map(str::to_string),
-            continuation_token,
-            max_buckets: Some(limit),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| ServerError::InternalError(err.into()))?;
-
-    let entries = result
-        .buckets
-        .into_iter()
-        .map(|(bucket, _info)| DataPathEntry {
-            permission_path: bucket_permission_path(realm_id, group_id, node_id, &bucket),
-            kind: DataPathKind::Folder,
-        })
-        .collect();
-    Ok(DataPathsResponse {
-        entries,
-        continuation_token: result.continuation_token.map(encode_bucket_token),
-    })
 }
 
 async fn list_bucket_objects(
@@ -2282,6 +2133,42 @@ async fn listed_bucket(
     }
 }
 
+async fn list_group_buckets(
+    state: &ServerState,
+    group_id: Ulid,
+    name_filter: Option<&str>,
+    continuation_token: Option<&str>,
+    limit: usize,
+) -> ServerResult<DataPathsResponse> {
+    let realm_id = state.get_realm_id();
+    let node_id = state.get_node_id();
+    let continuation_token = decode_bucket_token(continuation_token)?;
+    let result = drive(
+        ListBucketsOperation::new(ListBucketsInput {
+            group_id,
+            prefix: name_filter.map(str::to_string),
+            continuation_token,
+            max_buckets: Some(limit),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|err| ServerError::InternalError(err.into()))?;
+
+    let entries = result
+        .buckets
+        .into_iter()
+        .map(|(bucket, _info)| DataPathEntry {
+            permission_path: bucket_permission_path(realm_id, group_id, node_id, &bucket),
+            kind: DataPathKind::Folder,
+        })
+        .collect();
+    Ok(DataPathsResponse {
+        entries,
+        continuation_token: result.continuation_token.map(encode_bucket_token),
+    })
+}
+
 fn decode_bucket_token(token: Option<&str>) -> ServerResult<Option<String>> {
     token
         .map(|token| {
@@ -2295,6 +2182,119 @@ fn decode_bucket_token(token: Option<&str>) -> ServerResult<Option<String>> {
 
 fn encode_bucket_token(bucket: String) -> String {
     STANDARD.encode(bucket.as_bytes())
+}
+
+async fn member_page(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+    group_id: &str,
+    page: &InventoryQuery,
+) -> ServerResult<GroupMembersResponse> {
+    let auth = require_unrestricted_auth(state, auth)?;
+    let group_id = parse_group_id(group_id)?;
+    let (_, auth_doc) = load_group(state, group_id).await?;
+    if !is_group_member(&auth_doc, auth.user_id) {
+        return Err(ServerError::Forbidden);
+    }
+
+    let mut roles_by_user: HashMap<UserId, Vec<_>> = HashMap::new();
+    for (role_id, role) in &auth_doc.roles {
+        for user in &role.assigned_users {
+            if user.is_nil() {
+                continue;
+            }
+            roles_by_user
+                .entry(*user)
+                .or_default()
+                .push((role_id, &role.name));
+        }
+    }
+
+    let mut users: Vec<_> = roles_by_user.into_iter().collect();
+    let next_cursor = if page.limit.is_some() || page.cursor.is_some() || page.q.is_some() {
+        page.page(&mut users, |row| row.0.to_string())?
+    } else {
+        None
+    };
+    let names = resolve_member_names(state, users.iter().map(|row| row.0).collect()).await;
+    let mut members: Vec<GroupMemberResponse> = users
+        .into_iter()
+        .map(|(user_id, mut roles)| {
+            roles.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+            let roles = roles
+                .into_iter()
+                .map(|(id, name)| GroupRoleResponse {
+                    role_id: id.to_string(),
+                    name: name.clone(),
+                })
+                .collect();
+            GroupMemberResponse {
+                admin: auth_doc.is_admin(auth.realm_id, user_id),
+                name: names.get(&user_id).cloned(),
+                user_id: user_id.to_string(),
+                roles,
+            }
+        })
+        .collect();
+    members.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+
+    members.retain(|row| page.matches(&[&row.user_id, row.name.as_deref().unwrap_or_default()]));
+    Ok(GroupMembersResponse {
+        members,
+        next_cursor,
+    })
+}
+
+/// Best-effort name lookup: a resolve failure leaves every member unnamed
+/// rather than failing the members listing.
+async fn resolve_member_names(
+    state: &ServerState,
+    user_ids: Vec<UserId>,
+) -> HashMap<UserId, String> {
+    match drive(
+        ResolveUsersOperation::new(ResolveUsersInput {
+            realm_id: state.get_realm_id(),
+            user_ids,
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok(output) => output
+            .users
+            .into_iter()
+            .map(|user| (user.user_id, user.name))
+            .collect(),
+        Err(error) => {
+            trace!(event = "group.members.resolve_failed", error = %error);
+            HashMap::new()
+        }
+    }
+}
+
+/// Write endpoints mint their permission checks from the caller identity, so
+/// path-restricted (delegated) tokens must not reach them.
+fn require_unrestricted(auth: AuthContext) -> ServerResult<AuthContext> {
+    if auth.path_restrictions.is_some() {
+        return Err(ServerError::Forbidden);
+    }
+    Ok(auth)
+}
+
+fn parse_member_id(user_id: &str) -> ServerResult<UserId> {
+    let user_id = parse_user_id(user_id)?;
+    if user_id.is_nil() {
+        return Err(ServerError::BadRequest);
+    }
+    Ok(user_id)
+}
+
+fn parse_user_id(user_id: &str) -> ServerResult<UserId> {
+    UserId::from_string(user_id).map_err(|_| ServerError::BadRequest)
+}
+
+fn parse_role_id(role_id: &str) -> ServerResult<RoleId> {
+    Ulid::from_string(role_id).map_err(|_| ServerError::BadRequest)
 }
 
 #[cfg(test)]

@@ -177,112 +177,6 @@ pub struct DrainResponse {
     pub changed: bool,
 }
 
-impl From<ComputeQuota> for ComputeQuotaBody {
-    fn from(quota: ComputeQuota) -> Self {
-        Self {
-            max_jobs: quota.max_jobs,
-            max_cpu_cores: quota.max_cpu_cores,
-            max_ram_bytes: quota.max_ram_bytes,
-            max_disk_bytes: quota.max_disk_bytes,
-            job_cpu_cores: quota.job_cpu_cores,
-            job_ram_bytes: quota.job_ram_bytes,
-            job_disk_bytes: quota.job_disk_bytes,
-            job_walltime_ms: quota.job_walltime_ms,
-        }
-    }
-}
-
-impl From<ComputeQuotaBody> for ComputeQuota {
-    fn from(body: ComputeQuotaBody) -> Self {
-        Self {
-            max_jobs: body.max_jobs,
-            max_cpu_cores: body.max_cpu_cores,
-            max_ram_bytes: body.max_ram_bytes,
-            max_disk_bytes: body.max_disk_bytes,
-            job_cpu_cores: body.job_cpu_cores,
-            job_ram_bytes: body.job_ram_bytes,
-            job_disk_bytes: body.job_disk_bytes,
-            job_walltime_ms: body.job_walltime_ms,
-        }
-    }
-}
-
-impl From<ResourceTotals> for ResourceTotalsBody {
-    fn from(totals: ResourceTotals) -> Self {
-        Self {
-            count: totals.count,
-            cpu_cores: totals.cpu_cores,
-            ram_bytes: totals.ram_bytes,
-            disk_bytes: totals.disk_bytes,
-        }
-    }
-}
-
-fn config_body(compute: &RealmComputeConfig) -> ComputeConfigBody {
-    ComputeConfigBody {
-        links: compute
-            .links
-            .iter()
-            .map(|link| LocationLinkBody {
-                from: link.from.clone(),
-                to: link.to.clone(),
-                bandwidth_per_sec: link.bandwidth_per_sec,
-            })
-            .collect(),
-        pessimistic_per_sec: compute.pessimistic_per_sec,
-        availability_stale_ms: compute.availability_stale_ms,
-        witness_delay_ms: compute.witness_delay_ms,
-        default_group_quota: compute.default_group_quota.into(),
-        group_quotas: compute
-            .group_quotas
-            .iter()
-            .map(|entry| GroupQuotaBody {
-                group_id: entry.group_id.to_string(),
-                quota: entry.quota.into(),
-            })
-            .collect(),
-        catch_up_ms: compute.catch_up_ms,
-        session_idle_ms: compute.session_idle_ms,
-    }
-}
-
-fn compute_config(body: ComputeConfigBody) -> ServerResult<RealmComputeConfig> {
-    let mut group_quotas = Vec::with_capacity(body.group_quotas.len());
-    for entry in body.group_quotas {
-        group_quotas.push(GroupComputeQuota {
-            group_id: Ulid::from_string(&entry.group_id).map_err(|_| ServerError::BadRequest)?,
-            quota: entry.quota.into(),
-        });
-    }
-    Ok(RealmComputeConfig {
-        links: body
-            .links
-            .into_iter()
-            .map(|link| LocationLink {
-                from: link.from,
-                to: link.to,
-                bandwidth_per_sec: link.bandwidth_per_sec,
-            })
-            .collect(),
-        pessimistic_per_sec: body.pessimistic_per_sec,
-        availability_stale_ms: body.availability_stale_ms,
-        witness_delay_ms: body.witness_delay_ms,
-        default_group_quota: body.default_group_quota.into(),
-        group_quotas,
-        catch_up_ms: body.catch_up_ms,
-        session_idle_ms: body.session_idle_ms,
-    })
-}
-
-async fn require_config_admin(
-    state: &Arc<ServerState>,
-    auth: AuthContext,
-    permission: Permission,
-) -> ServerResult<AuthContext> {
-    ensure_permission(state, &auth, policy_admin_path(auth.realm_id), permission).await?;
-    Ok(auth)
-}
-
 #[utoipa::path(
     get,
     path = "/compute/config",
@@ -713,6 +607,112 @@ pub async fn set_compute_drain(
             changed,
         }),
     ))
+}
+
+impl From<ComputeQuota> for ComputeQuotaBody {
+    fn from(quota: ComputeQuota) -> Self {
+        Self {
+            max_jobs: quota.max_jobs,
+            max_cpu_cores: quota.max_cpu_cores,
+            max_ram_bytes: quota.max_ram_bytes,
+            max_disk_bytes: quota.max_disk_bytes,
+            job_cpu_cores: quota.job_cpu_cores,
+            job_ram_bytes: quota.job_ram_bytes,
+            job_disk_bytes: quota.job_disk_bytes,
+            job_walltime_ms: quota.job_walltime_ms,
+        }
+    }
+}
+
+impl From<ComputeQuotaBody> for ComputeQuota {
+    fn from(body: ComputeQuotaBody) -> Self {
+        Self {
+            max_jobs: body.max_jobs,
+            max_cpu_cores: body.max_cpu_cores,
+            max_ram_bytes: body.max_ram_bytes,
+            max_disk_bytes: body.max_disk_bytes,
+            job_cpu_cores: body.job_cpu_cores,
+            job_ram_bytes: body.job_ram_bytes,
+            job_disk_bytes: body.job_disk_bytes,
+            job_walltime_ms: body.job_walltime_ms,
+        }
+    }
+}
+
+impl From<ResourceTotals> for ResourceTotalsBody {
+    fn from(totals: ResourceTotals) -> Self {
+        Self {
+            count: totals.count,
+            cpu_cores: totals.cpu_cores,
+            ram_bytes: totals.ram_bytes,
+            disk_bytes: totals.disk_bytes,
+        }
+    }
+}
+
+async fn require_config_admin(
+    state: &Arc<ServerState>,
+    auth: AuthContext,
+    permission: Permission,
+) -> ServerResult<AuthContext> {
+    ensure_permission(state, &auth, policy_admin_path(auth.realm_id), permission).await?;
+    Ok(auth)
+}
+
+fn config_body(compute: &RealmComputeConfig) -> ComputeConfigBody {
+    ComputeConfigBody {
+        links: compute
+            .links
+            .iter()
+            .map(|link| LocationLinkBody {
+                from: link.from.clone(),
+                to: link.to.clone(),
+                bandwidth_per_sec: link.bandwidth_per_sec,
+            })
+            .collect(),
+        pessimistic_per_sec: compute.pessimistic_per_sec,
+        availability_stale_ms: compute.availability_stale_ms,
+        witness_delay_ms: compute.witness_delay_ms,
+        default_group_quota: compute.default_group_quota.into(),
+        group_quotas: compute
+            .group_quotas
+            .iter()
+            .map(|entry| GroupQuotaBody {
+                group_id: entry.group_id.to_string(),
+                quota: entry.quota.into(),
+            })
+            .collect(),
+        catch_up_ms: compute.catch_up_ms,
+        session_idle_ms: compute.session_idle_ms,
+    }
+}
+
+fn compute_config(body: ComputeConfigBody) -> ServerResult<RealmComputeConfig> {
+    let mut group_quotas = Vec::with_capacity(body.group_quotas.len());
+    for entry in body.group_quotas {
+        group_quotas.push(GroupComputeQuota {
+            group_id: Ulid::from_string(&entry.group_id).map_err(|_| ServerError::BadRequest)?,
+            quota: entry.quota.into(),
+        });
+    }
+    Ok(RealmComputeConfig {
+        links: body
+            .links
+            .into_iter()
+            .map(|link| LocationLink {
+                from: link.from,
+                to: link.to,
+                bandwidth_per_sec: link.bandwidth_per_sec,
+            })
+            .collect(),
+        pessimistic_per_sec: body.pessimistic_per_sec,
+        availability_stale_ms: body.availability_stale_ms,
+        witness_delay_ms: body.witness_delay_ms,
+        default_group_quota: body.default_group_quota.into(),
+        group_quotas,
+        catch_up_ms: body.catch_up_ms,
+        session_idle_ms: body.session_idle_ms,
+    })
 }
 
 #[cfg(test)]

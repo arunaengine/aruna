@@ -104,66 +104,6 @@ pub struct QuarantinePruneResponse {
     pub usage: QuarantineUsageResponse,
 }
 
-/// Realm admins only: retained evidence carries whole replicated documents.
-async fn authorize_quarantine_admin(
-    state: &Arc<ServerState>,
-    auth: AuthContext,
-) -> ServerResult<AuthContext> {
-    ensure_permission(
-        state,
-        &auth,
-        format!("/{}/admin/sync-quarantine", state.get_realm_id()),
-        Permission::WRITE,
-    )
-    .await?;
-    Ok(auth)
-}
-
-fn page_request(query: &QuarantineQuery) -> ServerResult<QuarantinePageRequest> {
-    let decode = |value: &str| hex::decode(value).map_err(|_| ServerError::BadRequest);
-    Ok(QuarantinePageRequest {
-        start_after: query.cursor.as_deref().map(decode).transpose()?,
-        topic: query.topic.as_deref().map(decode).transpose()?,
-        limit: query.limit,
-    })
-}
-
-fn map_usage(usage: SyncQuarantineUsage) -> QuarantineUsageResponse {
-    let capacity = SyncQuarantineCapacity::default();
-    QuarantineUsageResponse {
-        records: usage.records,
-        bytes: usage.bytes,
-        max_records: capacity.max_records,
-        max_bytes: capacity.max_bytes,
-    }
-}
-
-fn map_record(record: &SyncQuarantineRecord) -> QuarantineRecordResponse {
-    QuarantineRecordResponse {
-        id: hex::encode(record.storage_key()),
-        topic: record.identity.topic.to_string(),
-        actor: record.identity.actor.to_string(),
-        actor_seq: record.identity.actor_seq,
-        event_id: record.event_id().map(|event_id| event_id.to_string()),
-        family: record.family().map(|family| family.as_str().to_string()),
-        target: record.target().map(|target| format!("{target:?}")),
-        origin_node_id: record.origin().map(|origin| origin.to_string()),
-        reason: record.reason.clone(),
-        quarantined_at_ms: record.quarantined_at_ms,
-        acknowledged: record.acknowledged,
-        event_bytes: record.evidence.bytes().len(),
-    }
-}
-
-fn event_summary(event: &DocumentEvent) -> String {
-    format!(
-        "{:?} target={:?} placement={:?}",
-        event.event_id(),
-        event.target(),
-        event.placement()
-    )
-}
-
 #[utoipa::path(
     get,
     path = "/data/sync/quarantine",
@@ -244,6 +184,78 @@ pub async fn list_quarantine(
             records: page.records.iter().map(map_record).collect(),
             next_cursor: page.next_start_after.map(hex::encode),
             usage: map_usage(page.usage),
+        }),
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/data/sync/quarantine",
+    tag = "data/sync",
+    summary = "Prune acknowledged quarantine evidence",
+    description = r#"Runs one bounded sweep over this node's evidence and deletes the acknowledged rows it scanned.
+
+**Authentication**: realm bearer token with WRITE on the realm's sync-quarantine admin path; a
+path-restricted token is refused.
+
+**Behavior**
+- Only acknowledged rows are removed, so unreviewed evidence is never lost to a sweep, and deletion
+  is permanent: the rejected events are gone from this node and removing them replays nothing.
+- One call is a page, not the whole store: repeat it with the returned `next_cursor` until none
+  comes back.
+- Pruning is how a node reclaims its fixed quarantine budget, and a node whose budget is full stops
+  accepting further replicated events on the affected topics until it has room again, so `usage` is
+  the signal to keep sweeping.
+
+**Limits**
+- `limit` bounds the rows examined in one pass, not the rows deleted. Default 50, clamped to
+  1..=200."#,
+    params(
+        ("cursor" = Option<String>, Query, description = "Opaque continuation token from a previous pass's `next_cursor`, hex encoded. Absent starts at the first row"),
+        ("topic" = Option<String>, Query, description = "Hex-encoded sync topic, 64 characters; a shorter even-length hex string matches as a leading prefix. Absent sweeps every topic"),
+        ("limit" = Option<usize>, Query, description = "Maximum rows examined in one pass, of which only the acknowledged ones are deleted. Default 50, clamped to 1..=200")
+    ),
+    responses(
+        (
+            status = 200,
+            description = "Rows examined and deleted in this pass, the cursor to continue with, and the node's quarantine usage after the deletions",
+            body = QuarantinePruneResponse,
+            example = json!({
+                "pruned": 1,
+                "scanned": 50,
+                "next_cursor": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a950000000000000007",
+                "usage": {
+                    "records": 2,
+                    "bytes": 1536,
+                    "max_records": 4096,
+                    "max_bytes": 67108864
+                }
+            })
+        ),
+        (status = 400, description = "The cursor or topic filter is not valid hex", body = ErrorResponse),
+        (status = 403, description = "Token from another realm or path-restricted, or no WRITE on the realm's sync-quarantine admin path", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn prune_quarantine(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Query(query): Query<QuarantineQuery>,
+) -> ServerResult<(StatusCode, Json<QuarantinePruneResponse>)> {
+    authorize_quarantine_admin(&state, auth).await?;
+    let request = page_request(&query)?;
+    let build = || PruneQuarantineOperation::new(request.clone());
+    let result = drive_retry(build, &state.get_ctx(), b"sync-quarantine-prune")
+        .await
+        .map_err(ServerError::from)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(QuarantinePruneResponse {
+            pruned: result.pruned,
+            scanned: result.scanned,
+            next_cursor: result.next_start_after.map(hex::encode),
+            usage: map_usage(result.usage),
         }),
     ))
 }
@@ -371,76 +383,64 @@ pub async fn acknowledge_quarantine(
     Ok((StatusCode::OK, Json(map_record(&record))))
 }
 
-#[utoipa::path(
-    delete,
-    path = "/data/sync/quarantine",
-    tag = "data/sync",
-    summary = "Prune acknowledged quarantine evidence",
-    description = r#"Runs one bounded sweep over this node's evidence and deletes the acknowledged rows it scanned.
+/// Realm admins only: retained evidence carries whole replicated documents.
+async fn authorize_quarantine_admin(
+    state: &Arc<ServerState>,
+    auth: AuthContext,
+) -> ServerResult<AuthContext> {
+    ensure_permission(
+        state,
+        &auth,
+        format!("/{}/admin/sync-quarantine", state.get_realm_id()),
+        Permission::WRITE,
+    )
+    .await?;
+    Ok(auth)
+}
 
-**Authentication**: realm bearer token with WRITE on the realm's sync-quarantine admin path; a
-path-restricted token is refused.
+fn page_request(query: &QuarantineQuery) -> ServerResult<QuarantinePageRequest> {
+    let decode = |value: &str| hex::decode(value).map_err(|_| ServerError::BadRequest);
+    Ok(QuarantinePageRequest {
+        start_after: query.cursor.as_deref().map(decode).transpose()?,
+        topic: query.topic.as_deref().map(decode).transpose()?,
+        limit: query.limit,
+    })
+}
 
-**Behavior**
-- Only acknowledged rows are removed, so unreviewed evidence is never lost to a sweep, and deletion
-  is permanent: the rejected events are gone from this node and removing them replays nothing.
-- One call is a page, not the whole store: repeat it with the returned `next_cursor` until none
-  comes back.
-- Pruning is how a node reclaims its fixed quarantine budget, and a node whose budget is full stops
-  accepting further replicated events on the affected topics until it has room again, so `usage` is
-  the signal to keep sweeping.
+fn map_record(record: &SyncQuarantineRecord) -> QuarantineRecordResponse {
+    QuarantineRecordResponse {
+        id: hex::encode(record.storage_key()),
+        topic: record.identity.topic.to_string(),
+        actor: record.identity.actor.to_string(),
+        actor_seq: record.identity.actor_seq,
+        event_id: record.event_id().map(|event_id| event_id.to_string()),
+        family: record.family().map(|family| family.as_str().to_string()),
+        target: record.target().map(|target| format!("{target:?}")),
+        origin_node_id: record.origin().map(|origin| origin.to_string()),
+        reason: record.reason.clone(),
+        quarantined_at_ms: record.quarantined_at_ms,
+        acknowledged: record.acknowledged,
+        event_bytes: record.evidence.bytes().len(),
+    }
+}
 
-**Limits**
-- `limit` bounds the rows examined in one pass, not the rows deleted. Default 50, clamped to
-  1..=200."#,
-    params(
-        ("cursor" = Option<String>, Query, description = "Opaque continuation token from a previous pass's `next_cursor`, hex encoded. Absent starts at the first row"),
-        ("topic" = Option<String>, Query, description = "Hex-encoded sync topic, 64 characters; a shorter even-length hex string matches as a leading prefix. Absent sweeps every topic"),
-        ("limit" = Option<usize>, Query, description = "Maximum rows examined in one pass, of which only the acknowledged ones are deleted. Default 50, clamped to 1..=200")
-    ),
-    responses(
-        (
-            status = 200,
-            description = "Rows examined and deleted in this pass, the cursor to continue with, and the node's quarantine usage after the deletions",
-            body = QuarantinePruneResponse,
-            example = json!({
-                "pruned": 1,
-                "scanned": 50,
-                "next_cursor": "a5d03b267c5480c60614edcfc08d83615fd0d6ce38048282ba9a85e8d9d61b64d8d15044cac756439413aaa60e3fa5cf7e7c500a6433f9512c1700b7f7fc0a950000000000000007",
-                "usage": {
-                    "records": 2,
-                    "bytes": 1536,
-                    "max_records": 4096,
-                    "max_bytes": 67108864
-                }
-            })
-        ),
-        (status = 400, description = "The cursor or topic filter is not valid hex", body = ErrorResponse),
-        (status = 403, description = "Token from another realm or path-restricted, or no WRITE on the realm's sync-quarantine admin path", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn prune_quarantine(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Query(query): Query<QuarantineQuery>,
-) -> ServerResult<(StatusCode, Json<QuarantinePruneResponse>)> {
-    authorize_quarantine_admin(&state, auth).await?;
-    let request = page_request(&query)?;
-    let build = || PruneQuarantineOperation::new(request.clone());
-    let result = drive_retry(build, &state.get_ctx(), b"sync-quarantine-prune")
-        .await
-        .map_err(ServerError::from)?;
+fn map_usage(usage: SyncQuarantineUsage) -> QuarantineUsageResponse {
+    let capacity = SyncQuarantineCapacity::default();
+    QuarantineUsageResponse {
+        records: usage.records,
+        bytes: usage.bytes,
+        max_records: capacity.max_records,
+        max_bytes: capacity.max_bytes,
+    }
+}
 
-    Ok((
-        StatusCode::OK,
-        Json(QuarantinePruneResponse {
-            pruned: result.pruned,
-            scanned: result.scanned,
-            next_cursor: result.next_start_after.map(hex::encode),
-            usage: map_usage(result.usage),
-        }),
-    ))
+fn event_summary(event: &DocumentEvent) -> String {
+    format!(
+        "{:?} target={:?} placement={:?}",
+        event.event_id(),
+        event.target(),
+        event.placement()
+    )
 }
 
 #[cfg(test)]

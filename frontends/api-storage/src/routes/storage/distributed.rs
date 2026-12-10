@@ -295,97 +295,250 @@ pub struct DeletionResponse {
     pub waiting: Vec<String>,
 }
 
-pub(crate) fn strategy(value: StrategyName) -> DataStrategy {
-    match value {
-        StrategyName::Copy => DataStrategy::Copy,
-        StrategyName::CopyOnUse => DataStrategy::CopyOnUse,
-        StrategyName::CacheOnUse => DataStrategy::CacheOnUse,
-        StrategyName::Stream => DataStrategy::Stream,
-    }
+#[utoipa::path(
+    post,
+    path = "/data/groups/{group_id}/distributed-buckets",
+    tag = "data/storage",
+    summary = "Create a distributed bucket",
+    description = r#"Creates a distributed bucket of one name on the chosen member nodes, with this node as the publisher of its configuration.
+
+**Authentication**: realm bearer token with WRITE on the group's admin path, and WRITE on the bucket path of every member node. Each member node checks the forwarded token on its own path.
+
+**Behavior**
+- This node records the pending set, then asks every member node to create its local bucket
+  and admit it. A member node signs its admission with its own key.
+- When every coordinator and replica is admitted, the set becomes active and serves. Writes go
+  to the coordinator of the key's range; other members forward them.
+- A member that fails keeps the set pending. Its error is listed; retry the admission later.
+- Once the set is recorded, the answer is 201 with its `set_id` even when admission or
+  activation stopped; `error` then says why.
+  Admitted members and their buckets are kept, nothing is deleted.
+- An existing bucket of the name on a member node fails that member, unless it is this
+  member's own bucket from an earlier attempt.
+- Grant permissions with node globs such as `/{realm}/g/{group}/data/*/{bucket}/**`: every
+  read and write is checked on the node that serves it.
+
+**Limits**
+- At most 256 members and 4096 ranges. Members must be realm infrastructure nodes."#,
+    params(("group_id" = String, Path, description = "Owner group id")),
+    request_body(
+        content = CreateDistributedRequest,
+        description = "Bucket name, layout and member nodes",
+        example = json!({
+            "bucket": "spire",
+            "layout": "replica",
+            "nodes": [
+                "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
+                "2f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
+            ]
+        })
+    ),
+    responses(
+        (status = 201, description = "The set and each member's admission", body = AdmissionResponse, example = admission_example),
+        (status = 400, description = "Invalid layout, bucket name or node", body = ErrorResponse),
+        (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
+        (status = 409, description = "The publisher refused the change", body = ErrorResponse),
+        (status = 503, description = "Configuration changes unavailable", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn create_distributed(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path(group_id): Path<Ulid>,
+    Json(request): Json<CreateDistributedRequest>,
+) -> ServerResult<(StatusCode, Json<AdmissionResponse>)> {
+    ensure_group_admin(&state, &auth, group_id).await?;
+    let input = create_input(group_id, request)?;
+    let bearer = crate::metadata::forwarded_auth_token(bearer)?;
+    let report = drive(
+        create_set(state.get_ctx().here(), &auth, bearer, input),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+    Ok((StatusCode::CREATED, Json(admission_response(report))))
 }
 
-fn strategy_name(value: DataStrategy) -> StrategyName {
-    match value {
-        DataStrategy::Copy => StrategyName::Copy,
-        DataStrategy::CopyOnUse => StrategyName::CopyOnUse,
-        DataStrategy::CacheOnUse => StrategyName::CacheOnUse,
-        DataStrategy::Stream => StrategyName::Stream,
+#[utoipa::path(
+    get,
+    path = "/data/groups/{group_id}/distributed-buckets/{set_id}",
+    tag = "data/storage",
+    summary = "Read a distributed bucket's status",
+    description = r#"Returns the members, key ranges and service state of a distributed bucket from this node's copy of its record.
+
+**Authentication**: realm bearer token with READ on the bucket path on this node, which a node glob grant covers.
+
+**Behavior**
+- `degraded` marks ranges whose coordinator this node has not heard from recently. Writes to
+  them fail with a hint; reads continue from copies.
+- `configuration_changes_unavailable` means the publisher is unreachable or no longer a realm
+  node that may publish: data service continues, but admissions and other configuration
+  changes wait.
+- `recommended_grant` is the node glob grant that lets reads that pull from another member
+  pass that member's own check.
+- `search_index` shows this node's search index of a range: whether it is ready, the keys
+  indexed so far and the range's key count.
+- `copies` lists, on the coordinator's node only, each member the range is published to: the
+  versions still queued for it and the age of the oldest. The count reads a bounded part of
+  the queues; `copies_counted` is false when they held more, and the counts are lower bounds.
+  `copies_behind` is true while any listed member has versions queued.
+- `settings` holds every current setting in the shape the settings route takes. A change
+  replaces them all, so send them back with only the changed field edited."#,
+    params(
+        ("group_id" = String, Path, description = "Owner group id"),
+        ("set_id" = String, Path, description = "Distributed bucket set id")
+    ),
+    responses(
+        (status = 200, description = "The set's status", body = DistributedResponse, example = status_example),
+        (status = 403, description = "No READ on the bucket path", body = ErrorResponse),
+        (status = 404, description = "This node holds no record of the set", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_distributed(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((group_id, set_id)): Path<(Ulid, Ulid)>,
+) -> ServerResult<Json<DistributedResponse>> {
+    let mut status = owned_status(&state, group_id, set_id).await?;
+    let path = bucket_permission_path(
+        state.get_realm_id(),
+        group_id,
+        state.get_node_id(),
+        &status.bucket,
+    );
+    ensure_permission(&state, &auth, path, Permission::READ).await?;
+    let context = state.get_ctx();
+    if let Ok(progress) = drive(
+        add_progress(
+            context.node_id(),
+            context.storage_handle.range_indexes().is_some(),
+            &status,
+        ),
+        &context,
+    )
+    .await
+    {
+        status = progress;
     }
+    Ok(Json(status_response(status)))
 }
 
-pub(crate) fn node(value: &str) -> ServerResult<NodeId> {
-    value
-        .parse()
-        .map_err(|_| ServerError::BadRequestMessage(format!("`{value}` is not a node id")))
+#[utoipa::path(
+    post,
+    path = "/data/groups/{group_id}/distributed-buckets/{set_id}/admission",
+    tag = "data/storage",
+    summary = "Retry a distributed bucket's admissions",
+    description = r#"Asks every member the record has not admitted yet to create and admit its local bucket again, then activates the set when it can.
+
+**Authentication**: realm bearer token with WRITE on the group's admin path; member nodes and the publisher check the forwarded token again.
+
+**Behavior**
+- Runs on any node that holds the set's record. Admissions and activation go to the publisher.
+- A retry finds a member's own bucket from an earlier attempt and admits it once.
+- A member with a filling copy of a range is admitted again, so its node opens that range.
+- If the publisher is unreachable, the answer is 503 and nothing is queued."#,
+    params(
+        ("group_id" = String, Path, description = "Owner group id"),
+        ("set_id" = String, Path, description = "Distributed bucket set id")
+    ),
+    responses(
+        (status = 200, description = "Each member's admission", body = AdmissionResponse, example = admission_example),
+        (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
+        (status = 404, description = "This node holds no record of the set", body = ErrorResponse),
+        (status = 409, description = "The publisher refused the change or the record conflicts", body = ErrorResponse),
+        (status = 503, description = "Configuration changes unavailable", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn retry_admission(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path((group_id, set_id)): Path<(Ulid, Ulid)>,
+) -> ServerResult<Json<AdmissionResponse>> {
+    ensure_group_admin(&state, &auth, group_id).await?;
+    owned_status(&state, group_id, set_id).await?;
+    let sizes = range_sizes(&state, bearer.as_ref(), set_id).await?;
+    let bearer = crate::metadata::forwarded_auth_token(bearer)?;
+    let report = drive(
+        admit_pending(
+            state.get_ctx().here(),
+            &auth,
+            bearer,
+            (set_id, None),
+            &sizes,
+        ),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+    Ok(Json(admission_response(report)))
 }
 
-fn create_input(group_id: Ulid, request: CreateDistributedRequest) -> ServerResult<CreateInput> {
-    // Every member serves the bucket over S3, so its name follows the S3 rules.
-    if let Some(reason) = crate::object_key::bucket_name_reason(&request.bucket) {
-        return Err(ServerError::BadRequestMessage(reason.to_string()));
-    }
-    let nodes = request
-        .nodes
-        .iter()
-        .map(|value| node(value))
-        .collect::<ServerResult<Vec<_>>>()?;
-    let edges = request
-        .edges
-        .iter()
-        .map(|edge| Ok((node(&edge.node_id)?, strategy(edge.strategy))))
-        .collect::<ServerResult<Vec<_>>>()?;
-    let layout = match request.layout {
-        LayoutName::Replica if request.boundaries.is_empty() && request.replicas == 0 => {
-            LayoutKind::Replica
-        }
-        LayoutName::Replica => {
-            return Err(ServerError::BadRequestMessage(
-                "a replica layout takes no boundaries or replica count".to_string(),
-            ));
-        }
-        LayoutName::Sharding => LayoutKind::Sharding {
-            boundaries: request.boundaries,
-            replicas: request.replicas,
-        },
+#[utoipa::path(
+    get,
+    path = "/data/buckets/{bucket}/distribution",
+    tag = "data/storage",
+    summary = "Read the distributed bucket a bucket belongs to",
+    description = r#"Returns the status of the distributed bucket this node's bucket is a member of.
+
+**Authentication**: realm bearer token with READ on the bucket. Without a token, READ granted
+by public roles applies, and a refusal answers 401.
+
+**Behavior**
+- An ordinary bucket answers 404.
+- The fields are those of the distributed bucket status route."#,
+    params(("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash")),
+    responses(
+        (status = 200, description = "The set's status", body = DistributedResponse, example = status_example),
+        (status = 401, description = "Invalid bearer token, or no public READ without one", body = ErrorResponse),
+        (status = 403, description = "No READ on the bucket", body = ErrorResponse),
+        (status = 404, description = "Bucket not found, ordinary, or its record not here yet", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []), ())
+)]
+pub async fn get_bucket_distribution(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(bucket): Path<String>,
+) -> ServerResult<Json<DistributedResponse>> {
+    // Signed out, only public roles grant READ, and a refusal hides whether the bucket exists.
+    let signed_out = auth.is_none();
+    let auth = auth.unwrap_or_else(|| AuthContext::anonymous(state.get_realm_id()));
+    let auth = require_realm_auth(&state, Some(auth))?;
+    let hidden = |error| match error {
+        ServerError::NotFound | ServerError::Forbidden if signed_out => ServerError::Unauthorized,
+        error => error,
     };
-    let settings = settings_of(&request.settings);
-    Ok(CreateInput {
-        bucket: request.bucket,
-        owner_group: group_id,
-        nodes,
-        layout,
-        edges,
-        settings,
-    })
-}
-
-pub(crate) fn behaviour(value: BehaviourName) -> RangeBehaviour {
-    match value {
-        BehaviourName::Passthrough => RangeBehaviour::Passthrough,
-        BehaviourName::FillFirst => RangeBehaviour::FillFirst,
-        BehaviourName::ServeAndFill => RangeBehaviour::ServeAndFill,
+    let info = bucket_info(&state, &bucket).await.map_err(hidden)?;
+    let path = bucket_permission_path(
+        state.get_realm_id(),
+        info.group_id,
+        state.get_node_id(),
+        &bucket,
+    );
+    ensure_permission(&state, &auth, path, Permission::READ)
+        .await
+        .map_err(hidden)?;
+    let binding = info.distribution.ok_or(ServerError::NotFound)?;
+    let mut status = owned_status(&state, info.group_id, binding.set_id).await?;
+    let context = state.get_ctx();
+    if let Ok(progress) = drive(
+        add_progress(
+            context.node_id(),
+            context.storage_handle.range_indexes().is_some(),
+            &status,
+        ),
+        &context,
+    )
+    .await
+    {
+        status = progress;
     }
-}
-
-fn behaviour_name(value: RangeBehaviour) -> BehaviourName {
-    match value {
-        RangeBehaviour::Passthrough => BehaviourName::Passthrough,
-        RangeBehaviour::FillFirst => BehaviourName::FillFirst,
-        RangeBehaviour::ServeAndFill => BehaviourName::ServeAndFill,
-    }
-}
-
-pub(crate) fn settings_of(request: &SettingsRequest) -> DistributionSettings {
-    DistributionSettings {
-        refresh_secs: request.refresh_secs,
-        range_behaviour: request.range_behaviour.map(behaviour),
-        search_index: request.search_index,
-        public: request.public,
-        split_objects: request.split_objects,
-        split_bytes: request.split_bytes,
-        // Set through the bucket metadata route; a settings change keeps the stored value.
-        metadata: None,
-    }
+    Ok(Json(status_response(status)))
 }
 
 pub(crate) fn admission_response(report: CreationReport) -> AdmissionResponse {
@@ -406,25 +559,21 @@ pub(crate) fn admission_response(report: CreationReport) -> AdmissionResponse {
     }
 }
 
-fn state_name(state: MemberState) -> &'static str {
-    match state {
-        MemberState::Created => "created",
-        MemberState::CatchingUp => "catching_up",
-        MemberState::Ready => "ready",
-        MemberState::Leaving => "leaving",
-        MemberState::Failed => "failed",
-    }
-}
-
-/// The set's phase; a recorded deletion names its step instead, as `deletion` reports it.
-fn phase_name(phase: SetPhase, deletion: Option<&DeletionStatus>) -> &'static str {
-    match (deletion, phase) {
-        (Some(deletion), _) if deletion.committed => "deletion_committed",
-        (Some(deletion), _) if deletion.waiting.is_empty() => "deletion_fenced",
-        (Some(_), _) => "deletion_prepared",
-        (None, SetPhase::Pending) => "pending",
-        (None, SetPhase::Active) => "active",
-    }
+/// The set's status, only when it belongs to `group_id`.
+pub(crate) async fn owned_status(
+    state: &ServerState,
+    group_id: Ulid,
+    set_id: Ulid,
+) -> ServerResult<DistributionStatus> {
+    let status = drive(
+        read_status(state.get_ctx().heard(), state.get_realm_id(), set_id),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::InternalError(error.into()))?
+    .filter(|status| status.owner_group == group_id)
+    .ok_or(ServerError::NotFound)?;
+    Ok(status)
 }
 
 pub(crate) fn status_response(status: DistributionStatus) -> DistributedResponse {
@@ -543,6 +692,140 @@ pub(crate) fn status_response(status: DistributionStatus) -> DistributedResponse
     }
 }
 
+pub(crate) fn settings_of(request: &SettingsRequest) -> DistributionSettings {
+    DistributionSettings {
+        refresh_secs: request.refresh_secs,
+        range_behaviour: request.range_behaviour.map(behaviour),
+        search_index: request.search_index,
+        public: request.public,
+        split_objects: request.split_objects,
+        split_bytes: request.split_bytes,
+        // Set through the bucket metadata route; a settings change keeps the stored value.
+        metadata: None,
+    }
+}
+
+pub(crate) fn behaviour(value: BehaviourName) -> RangeBehaviour {
+    match value {
+        BehaviourName::Passthrough => RangeBehaviour::Passthrough,
+        BehaviourName::FillFirst => RangeBehaviour::FillFirst,
+        BehaviourName::ServeAndFill => RangeBehaviour::ServeAndFill,
+    }
+}
+
+pub(crate) fn strategy(value: StrategyName) -> DataStrategy {
+    match value {
+        StrategyName::Copy => DataStrategy::Copy,
+        StrategyName::CopyOnUse => DataStrategy::CopyOnUse,
+        StrategyName::CacheOnUse => DataStrategy::CacheOnUse,
+        StrategyName::Stream => DataStrategy::Stream,
+    }
+}
+
+pub(crate) fn node(value: &str) -> ServerResult<NodeId> {
+    value
+        .parse()
+        .map_err(|_| ServerError::BadRequestMessage(format!("`{value}` is not a node id")))
+}
+
+pub(super) fn admission_example() -> serde_json::Value {
+    json!({
+        "set_id": "01JMPRT0123456789ABCDEFGHJ",
+        "active": false,
+        "members": [
+            {
+                "member_id": "01JMPRT1123456789ABCDEFGHJ",
+                "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
+                "admitted": true
+            },
+            {
+                "member_id": "01JMPRT3123456789ABCDEFGHJ",
+                "node_id": "2f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
+                "admitted": false,
+                "error": "the member node is unreachable or busy; retry"
+            }
+        ]
+    })
+}
+
+fn create_input(group_id: Ulid, request: CreateDistributedRequest) -> ServerResult<CreateInput> {
+    // Every member serves the bucket over S3, so its name follows the S3 rules.
+    if let Some(reason) = crate::object_key::bucket_name_reason(&request.bucket) {
+        return Err(ServerError::BadRequestMessage(reason.to_string()));
+    }
+    let nodes = request
+        .nodes
+        .iter()
+        .map(|value| node(value))
+        .collect::<ServerResult<Vec<_>>>()?;
+    let edges = request
+        .edges
+        .iter()
+        .map(|edge| Ok((node(&edge.node_id)?, strategy(edge.strategy))))
+        .collect::<ServerResult<Vec<_>>>()?;
+    let layout = match request.layout {
+        LayoutName::Replica if request.boundaries.is_empty() && request.replicas == 0 => {
+            LayoutKind::Replica
+        }
+        LayoutName::Replica => {
+            return Err(ServerError::BadRequestMessage(
+                "a replica layout takes no boundaries or replica count".to_string(),
+            ));
+        }
+        LayoutName::Sharding => LayoutKind::Sharding {
+            boundaries: request.boundaries,
+            replicas: request.replicas,
+        },
+    };
+    let settings = settings_of(&request.settings);
+    Ok(CreateInput {
+        bucket: request.bucket,
+        owner_group: group_id,
+        nodes,
+        layout,
+        edges,
+        settings,
+    })
+}
+
+fn strategy_name(value: DataStrategy) -> StrategyName {
+    match value {
+        DataStrategy::Copy => StrategyName::Copy,
+        DataStrategy::CopyOnUse => StrategyName::CopyOnUse,
+        DataStrategy::CacheOnUse => StrategyName::CacheOnUse,
+        DataStrategy::Stream => StrategyName::Stream,
+    }
+}
+
+fn behaviour_name(value: RangeBehaviour) -> BehaviourName {
+    match value {
+        RangeBehaviour::Passthrough => BehaviourName::Passthrough,
+        RangeBehaviour::FillFirst => BehaviourName::FillFirst,
+        RangeBehaviour::ServeAndFill => BehaviourName::ServeAndFill,
+    }
+}
+
+fn state_name(state: MemberState) -> &'static str {
+    match state {
+        MemberState::Created => "created",
+        MemberState::CatchingUp => "catching_up",
+        MemberState::Ready => "ready",
+        MemberState::Leaving => "leaving",
+        MemberState::Failed => "failed",
+    }
+}
+
+/// The set's phase; a recorded deletion names its step instead, as `deletion` reports it.
+fn phase_name(phase: SetPhase, deletion: Option<&DeletionStatus>) -> &'static str {
+    match (deletion, phase) {
+        (Some(deletion), _) if deletion.committed => "deletion_committed",
+        (Some(deletion), _) if deletion.waiting.is_empty() => "deletion_fenced",
+        (Some(_), _) => "deletion_prepared",
+        (None, SetPhase::Pending) => "pending",
+        (None, SetPhase::Active) => "active",
+    }
+}
+
 const STATUS_EXAMPLE: &str = r#"{
     "set_id": "01JMPRT0123456789ABCDEFGHJ",
     "bucket": "spire",
@@ -601,289 +884,6 @@ const STATUS_EXAMPLE: &str = r#"{
 
 fn status_example() -> serde_json::Value {
     serde_json::from_str(STATUS_EXAMPLE).unwrap_or_default()
-}
-
-pub(super) fn admission_example() -> serde_json::Value {
-    json!({
-        "set_id": "01JMPRT0123456789ABCDEFGHJ",
-        "active": false,
-        "members": [
-            {
-                "member_id": "01JMPRT1123456789ABCDEFGHJ",
-                "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
-                "admitted": true
-            },
-            {
-                "member_id": "01JMPRT3123456789ABCDEFGHJ",
-                "node_id": "2f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
-                "admitted": false,
-                "error": "the member node is unreachable or busy; retry"
-            }
-        ]
-    })
-}
-
-#[utoipa::path(
-    post,
-    path = "/data/groups/{group_id}/distributed-buckets",
-    tag = "data/storage",
-    summary = "Create a distributed bucket",
-    description = r#"Creates a distributed bucket of one name on the chosen member nodes, with this node as the publisher of its configuration.
-
-**Authentication**: realm bearer token with WRITE on the group's admin path, and WRITE on the bucket path of every member node. Each member node checks the forwarded token on its own path.
-
-**Behavior**
-- This node records the pending set, then asks every member node to create its local bucket
-  and admit it. A member node signs its admission with its own key.
-- When every coordinator and replica is admitted, the set becomes active and serves. Writes go
-  to the coordinator of the key's range; other members forward them.
-- A member that fails keeps the set pending. Its error is listed; retry the admission later.
-- Once the set is recorded, the answer is 201 with its `set_id` even when admission or
-  activation stopped; `error` then says why.
-  Admitted members and their buckets are kept, nothing is deleted.
-- An existing bucket of the name on a member node fails that member, unless it is this
-  member's own bucket from an earlier attempt.
-- Grant permissions with node globs such as `/{realm}/g/{group}/data/*/{bucket}/**`: every
-  read and write is checked on the node that serves it.
-
-**Limits**
-- At most 256 members and 4096 ranges. Members must be realm infrastructure nodes."#,
-    params(("group_id" = String, Path, description = "Owner group id")),
-    request_body(
-        content = CreateDistributedRequest,
-        description = "Bucket name, layout and member nodes",
-        example = json!({
-            "bucket": "spire",
-            "layout": "replica",
-            "nodes": [
-                "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
-                "2f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
-            ]
-        })
-    ),
-    responses(
-        (status = 201, description = "The set and each member's admission", body = AdmissionResponse, example = admission_example),
-        (status = 400, description = "Invalid layout, bucket name or node", body = ErrorResponse),
-        (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
-        (status = 409, description = "The publisher refused the change", body = ErrorResponse),
-        (status = 503, description = "Configuration changes unavailable", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn create_distributed(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Path(group_id): Path<Ulid>,
-    Json(request): Json<CreateDistributedRequest>,
-) -> ServerResult<(StatusCode, Json<AdmissionResponse>)> {
-    ensure_group_admin(&state, &auth, group_id).await?;
-    let input = create_input(group_id, request)?;
-    let bearer = crate::metadata::forwarded_auth_token(bearer)?;
-    let report = drive(
-        create_set(state.get_ctx().here(), &auth, bearer, input),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    Ok((StatusCode::CREATED, Json(admission_response(report))))
-}
-
-#[utoipa::path(
-    post,
-    path = "/data/groups/{group_id}/distributed-buckets/{set_id}/admission",
-    tag = "data/storage",
-    summary = "Retry a distributed bucket's admissions",
-    description = r#"Asks every member the record has not admitted yet to create and admit its local bucket again, then activates the set when it can.
-
-**Authentication**: realm bearer token with WRITE on the group's admin path; member nodes and the publisher check the forwarded token again.
-
-**Behavior**
-- Runs on any node that holds the set's record. Admissions and activation go to the publisher.
-- A retry finds a member's own bucket from an earlier attempt and admits it once.
-- A member with a filling copy of a range is admitted again, so its node opens that range.
-- If the publisher is unreachable, the answer is 503 and nothing is queued."#,
-    params(
-        ("group_id" = String, Path, description = "Owner group id"),
-        ("set_id" = String, Path, description = "Distributed bucket set id")
-    ),
-    responses(
-        (status = 200, description = "Each member's admission", body = AdmissionResponse, example = admission_example),
-        (status = 403, description = "No WRITE on the group's admin path", body = ErrorResponse),
-        (status = 404, description = "This node holds no record of the set", body = ErrorResponse),
-        (status = 409, description = "The publisher refused the change or the record conflicts", body = ErrorResponse),
-        (status = 503, description = "Configuration changes unavailable", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn retry_admission(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Path((group_id, set_id)): Path<(Ulid, Ulid)>,
-) -> ServerResult<Json<AdmissionResponse>> {
-    ensure_group_admin(&state, &auth, group_id).await?;
-    owned_status(&state, group_id, set_id).await?;
-    let sizes = range_sizes(&state, bearer.as_ref(), set_id).await?;
-    let bearer = crate::metadata::forwarded_auth_token(bearer)?;
-    let report = drive(
-        admit_pending(
-            state.get_ctx().here(),
-            &auth,
-            bearer,
-            (set_id, None),
-            &sizes,
-        ),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    Ok(Json(admission_response(report)))
-}
-
-/// The set's status, only when it belongs to `group_id`.
-pub(crate) async fn owned_status(
-    state: &ServerState,
-    group_id: Ulid,
-    set_id: Ulid,
-) -> ServerResult<DistributionStatus> {
-    let status = drive(
-        read_status(state.get_ctx().heard(), state.get_realm_id(), set_id),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| ServerError::InternalError(error.into()))?
-    .filter(|status| status.owner_group == group_id)
-    .ok_or(ServerError::NotFound)?;
-    Ok(status)
-}
-
-#[utoipa::path(
-    get,
-    path = "/data/groups/{group_id}/distributed-buckets/{set_id}",
-    tag = "data/storage",
-    summary = "Read a distributed bucket's status",
-    description = r#"Returns the members, key ranges and service state of a distributed bucket from this node's copy of its record.
-
-**Authentication**: realm bearer token with READ on the bucket path on this node, which a node glob grant covers.
-
-**Behavior**
-- `degraded` marks ranges whose coordinator this node has not heard from recently. Writes to
-  them fail with a hint; reads continue from copies.
-- `configuration_changes_unavailable` means the publisher is unreachable or no longer a realm
-  node that may publish: data service continues, but admissions and other configuration
-  changes wait.
-- `recommended_grant` is the node glob grant that lets reads that pull from another member
-  pass that member's own check.
-- `search_index` shows this node's search index of a range: whether it is ready, the keys
-  indexed so far and the range's key count.
-- `copies` lists, on the coordinator's node only, each member the range is published to: the
-  versions still queued for it and the age of the oldest. The count reads a bounded part of
-  the queues; `copies_counted` is false when they held more, and the counts are lower bounds.
-  `copies_behind` is true while any listed member has versions queued.
-- `settings` holds every current setting in the shape the settings route takes. A change
-  replaces them all, so send them back with only the changed field edited."#,
-    params(
-        ("group_id" = String, Path, description = "Owner group id"),
-        ("set_id" = String, Path, description = "Distributed bucket set id")
-    ),
-    responses(
-        (status = 200, description = "The set's status", body = DistributedResponse, example = status_example),
-        (status = 403, description = "No READ on the bucket path", body = ErrorResponse),
-        (status = 404, description = "This node holds no record of the set", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_distributed(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Path((group_id, set_id)): Path<(Ulid, Ulid)>,
-) -> ServerResult<Json<DistributedResponse>> {
-    let mut status = owned_status(&state, group_id, set_id).await?;
-    let path = bucket_permission_path(
-        state.get_realm_id(),
-        group_id,
-        state.get_node_id(),
-        &status.bucket,
-    );
-    ensure_permission(&state, &auth, path, Permission::READ).await?;
-    let context = state.get_ctx();
-    if let Ok(progress) = drive(
-        add_progress(
-            context.node_id(),
-            context.storage_handle.range_indexes().is_some(),
-            &status,
-        ),
-        &context,
-    )
-    .await
-    {
-        status = progress;
-    }
-    Ok(Json(status_response(status)))
-}
-
-#[utoipa::path(
-    get,
-    path = "/data/buckets/{bucket}/distribution",
-    tag = "data/storage",
-    summary = "Read the distributed bucket a bucket belongs to",
-    description = r#"Returns the status of the distributed bucket this node's bucket is a member of.
-
-**Authentication**: realm bearer token with READ on the bucket. Without a token, READ granted
-by public roles applies, and a refusal answers 401.
-
-**Behavior**
-- An ordinary bucket answers 404.
-- The fields are those of the distributed bucket status route."#,
-    params(("bucket" = String, Path, description = "Bucket name as used on the S3 surface, without a leading slash")),
-    responses(
-        (status = 200, description = "The set's status", body = DistributedResponse, example = status_example),
-        (status = 401, description = "Invalid bearer token, or no public READ without one", body = ErrorResponse),
-        (status = 403, description = "No READ on the bucket", body = ErrorResponse),
-        (status = 404, description = "Bucket not found, ordinary, or its record not here yet", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []), ())
-)]
-pub async fn get_bucket_distribution(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Path(bucket): Path<String>,
-) -> ServerResult<Json<DistributedResponse>> {
-    // Signed out, only public roles grant READ, and a refusal hides whether the bucket exists.
-    let signed_out = auth.is_none();
-    let auth = auth.unwrap_or_else(|| AuthContext::anonymous(state.get_realm_id()));
-    let auth = require_realm_auth(&state, Some(auth))?;
-    let hidden = |error| match error {
-        ServerError::NotFound | ServerError::Forbidden if signed_out => ServerError::Unauthorized,
-        error => error,
-    };
-    let info = bucket_info(&state, &bucket).await.map_err(hidden)?;
-    let path = bucket_permission_path(
-        state.get_realm_id(),
-        info.group_id,
-        state.get_node_id(),
-        &bucket,
-    );
-    ensure_permission(&state, &auth, path, Permission::READ)
-        .await
-        .map_err(hidden)?;
-    let binding = info.distribution.ok_or(ServerError::NotFound)?;
-    let mut status = owned_status(&state, info.group_id, binding.set_id).await?;
-    let context = state.get_ctx();
-    if let Ok(progress) = drive(
-        add_progress(
-            context.node_id(),
-            context.storage_handle.range_indexes().is_some(),
-            &status,
-        ),
-        &context,
-    )
-    .await
-    {
-        status = progress;
-    }
-    Ok(Json(status_response(status)))
 }
 
 #[cfg(test)]

@@ -95,81 +95,6 @@ pub struct DiffBody {
     pub unsandboxed: bool,
 }
 
-fn packages(list: &[Package], catalogue: &[CataloguePackage]) -> Vec<PackageBody> {
-    (list.iter())
-        .map(|package| {
-            let entry = catalogue.iter().find(|entry| entry.name == package.name);
-            PackageBody {
-                name: package.name.clone(),
-                version: package.version.clone(),
-                catalogue_version: entry.map(|entry| entry.version.clone()),
-                license: entry.map(|entry| entry.license.clone()),
-            }
-        })
-        .collect()
-}
-
-fn diff_body(
-    diff: ApprovalDiff,
-    base: Option<u32>,
-    pending: bool,
-    catalogue: &[CataloguePackage],
-) -> DiffBody {
-    DiffBody {
-        version: diff.version,
-        base,
-        live: diff.live,
-        pending,
-        commit_before: diff.commits.0,
-        commit_after: diff.commits.1,
-        access_before: diff.access.0.into(),
-        access_after: diff.access.1.into(),
-        files: FilesBody {
-            added: diff.files.added,
-            removed: diff.files.removed,
-            changed: diff.files.changed,
-        },
-        packages: PackagesBody {
-            added: packages(&diff.packages.added, catalogue),
-            removed: packages(&diff.packages.removed, catalogue),
-            changed: packages(&diff.packages.changed, catalogue),
-        },
-        grants_before: GrantsBody::from(&diff.grants.0),
-        grants_after: GrantsBody::from(&diff.grants.1),
-        origins_added: diff.origins_added,
-        domains: diff.domains,
-        shared_domains: diff.shared_domains,
-        unsandboxed: diff.unsandboxed,
-    }
-}
-
-/// The version `version` is compared against: the live one, else the newest earlier approved.
-fn base_version(applet: &Applet, version: u32) -> Option<u32> {
-    let earlier = (applet.versions.iter())
-        .filter(|entry| entry.state == VersionState::Approved && entry.version < version)
-        .map(|entry| entry.version)
-        .max();
-    applet.live.filter(|live| *live != version).or(earlier)
-}
-
-/// The pending request for `version`, else the applet's current access and grants unchanged.
-fn request(applet: &Applet, version: u32) -> (ApprovalRequest, bool) {
-    match &applet.pending {
-        Some(pending) if pending.version == version => (pending.clone(), true),
-        _ => (
-            ApprovalRequest {
-                version,
-                access: applet.access,
-                grants: applet.grants.clone(),
-                origins: applet.embedding.origins.clone(),
-                requested_by: applet.created_by,
-                requested_at_ms: 0,
-            },
-            false,
-        ),
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/applets/{applet_id}/versions/{version}/diff",
@@ -228,4 +153,79 @@ pub async fn version_diff(
     let catalogue = (state.applet_settings().building.as_ref())
         .map_or_else(default_catalogue, |building| building.catalogue.clone());
     Ok(Json(diff_body(diff, base, requested, &catalogue)))
+}
+
+/// The version `version` is compared against: the live one, else the newest earlier approved.
+fn base_version(applet: &Applet, version: u32) -> Option<u32> {
+    let earlier = (applet.versions.iter())
+        .filter(|entry| entry.state == VersionState::Approved && entry.version < version)
+        .map(|entry| entry.version)
+        .max();
+    applet.live.filter(|live| *live != version).or(earlier)
+}
+
+/// The pending request for `version`, else the applet's current access and grants unchanged.
+fn request(applet: &Applet, version: u32) -> (ApprovalRequest, bool) {
+    match &applet.pending {
+        Some(pending) if pending.version == version => (pending.clone(), true),
+        _ => (
+            ApprovalRequest {
+                version,
+                access: applet.access,
+                grants: applet.grants.clone(),
+                origins: applet.embedding.origins.clone(),
+                requested_by: applet.created_by,
+                requested_at_ms: 0,
+            },
+            false,
+        ),
+    }
+}
+
+fn diff_body(
+    diff: ApprovalDiff,
+    base: Option<u32>,
+    pending: bool,
+    catalogue: &[CataloguePackage],
+) -> DiffBody {
+    DiffBody {
+        version: diff.version,
+        base,
+        live: diff.live,
+        pending,
+        commit_before: diff.commits.0,
+        commit_after: diff.commits.1,
+        access_before: diff.access.0.into(),
+        access_after: diff.access.1.into(),
+        files: FilesBody {
+            added: diff.files.added,
+            removed: diff.files.removed,
+            changed: diff.files.changed,
+        },
+        packages: PackagesBody {
+            added: packages(&diff.packages.added, catalogue),
+            removed: packages(&diff.packages.removed, catalogue),
+            changed: packages(&diff.packages.changed, catalogue),
+        },
+        grants_before: GrantsBody::from(&diff.grants.0),
+        grants_after: GrantsBody::from(&diff.grants.1),
+        origins_added: diff.origins_added,
+        domains: diff.domains,
+        shared_domains: diff.shared_domains,
+        unsandboxed: diff.unsandboxed,
+    }
+}
+
+fn packages(list: &[Package], catalogue: &[CataloguePackage]) -> Vec<PackageBody> {
+    (list.iter())
+        .map(|package| {
+            let entry = catalogue.iter().find(|entry| entry.name == package.name);
+            PackageBody {
+                name: package.name.clone(),
+                version: package.version.clone(),
+                catalogue_version: entry.map(|entry| entry.version.clone()),
+                license: entry.map(|entry| entry.license.clone()),
+            }
+        })
+        .collect()
 }

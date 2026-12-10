@@ -37,6 +37,9 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+/// Intents of one path a link status reads at most; more hide the file.
+const INTENT_PAGE: usize = 64;
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(preview_move))
@@ -160,24 +163,6 @@ pub struct OrganizeJob {
     pub controls: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct LinkConflict {
-    pub path: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct LinkStatus {
-    /// Not counted per caller yet; always omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files: Option<u64>,
-    /// Not counted yet; always omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes: Option<u64>,
-    /// Files the last sync could not take, such as a file two links claim.
-    pub conflicts: Vec<LinkConflict>,
-}
-
 impl From<BucketJob> for OrganizeJob {
     fn from(job: BucketJob) -> Self {
         match job {
@@ -207,149 +192,22 @@ impl From<BucketJob> for OrganizeJob {
     }
 }
 
-fn linked_job(job: LinkedJob) -> OrganizeJob {
-    let kind = match job.task {
-        LinkedTask::Remap(_) => "move",
-        LinkedTask::Unify { .. } => "duplicates",
-    };
-    let state = match job.state {
-        LinkedState::Running => "running",
-        LinkedState::Paused => "paused",
-        LinkedState::Aborted => "aborted",
-        LinkedState::Finished => "done",
-    };
-    OrganizeJob {
-        kind: kind.to_string(),
-        state: state.to_string(),
-        done: job.done,
-        skipped: job.skipped,
-        failed: job.failed,
-        total: job.total,
-        counted: job.counted,
-        waiting: job.waiting.clone(),
-        started_at_ms: job.started_at_ms,
-        finished_at_ms: job.finished_at_ms,
-        controls: job.is_active(),
-    }
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct LinkConflict {
+    pub path: String,
+    pub reason: String,
 }
 
-fn job_error(error: LinkedError) -> ServerError {
-    match error {
-        LinkedError::Invalid(message) => ServerError::BadRequestMessage(message),
-        LinkedError::NotFound => ServerError::NotFound,
-        LinkedError::Busy(message) => {
-            ServerError::Refused(StatusCode::CONFLICT, "job_running", message)
-        }
-        LinkedError::NoJob(message) => {
-            ServerError::Refused(StatusCode::CONFLICT, "no_job", message)
-        }
-        LinkedError::Storage(aruna_core::errors::StorageError::TransactionConflict) => {
-            ServerError::Conflict("the bucket job changed meanwhile; try again".to_string())
-        }
-        other => ServerError::InternalError(other.into()),
-    }
-}
-
-/// The rule, the caller and the caller's WRITE on its bucket; restricted tokens are refused.
-async fn caller(
-    state: &ServerState,
-    auth: AuthContext,
-    (group_id, import_id): (&str, &str),
-) -> ServerResult<(BackendImport, AuthContext, BucketAccess)> {
-    let (group_id, auth) = admin_of_group(state, auth, group_id).await?;
-    let rule = existing_rule(state, group_id, import_id).await?;
-    let access = drive(
-        RuleAccessOperation::new(&auth, state.get_node_id(), &rule),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    Ok((rule, auth, access))
-}
-
-fn page_of(page: &PageRequest) -> ServerResult<(Option<String>, usize)> {
-    let limit = page.limit.unwrap_or(remap::DEFAULT_PAGE);
-    if !(1..=remap::MAX_PAGE).contains(&limit) {
-        return Err(ServerError::BadRequestMessage(format!(
-            "limit takes 1 to {}",
-            remap::MAX_PAGE
-        )));
-    }
-    let after = page.after.as_deref().map(decode_cursor).transpose()?;
-    Ok((after, limit))
-}
-
-/// Cursors name a key the caller may read; they are encoded so clients pass them back as is.
-fn encode_cursor(key: String) -> String {
-    aruna_core::cursor::encode(key)
-}
-
-fn decode_cursor(cursor: &str) -> ServerResult<String> {
-    let bytes = aruna_core::cursor::decode(cursor)
-        .map_err(|_| ServerError::BadRequestMessage("`after` is not a cursor".to_string()))?;
-    String::from_utf8(bytes)
-        .map_err(|_| ServerError::BadRequestMessage("`after` is not a cursor".to_string()))
-}
-
-fn plan(rule: &BackendImport, request: MoveRequest) -> ServerResult<RemapPlan> {
-    let plan = RemapPlan {
-        from: request.from.unwrap_or_else(|| rule.key_prefix.clone()),
-        pattern: request.pattern,
-        template: request.target,
-        subfolders: request.subfolders,
-    };
-    plan.check().map_err(ServerError::BadRequestMessage)?;
-    Ok(plan)
-}
-
-fn scope(
-    state: &ServerState,
-    (rule, auth): (&BackendImport, &AuthContext),
-    access: BucketAccess,
-) -> RemapScope {
-    RemapScope {
-        realm_id: auth.realm_id,
-        group_id: rule.group_id,
-        node_id: state.get_node_id(),
-        bucket: rule.bucket.clone(),
-        access: Arc::new(access),
-    }
-}
-
-/// Starts a job of the rule's bucket as the caller, whose token the job checks on each page.
-async fn start_job(
-    state: &ServerState,
-    (rule, auth, bearer): (&BackendImport, AuthContext, Option<ValidatedBearer>),
-    (task, total): (LinkedTask, (u64, bool)),
-) -> ServerResult<(StatusCode, Json<OrganizeJob>)> {
-    let bearer = bearer.ok_or(ServerError::Unauthorized)?;
-    let grant = token_grant(bearer.as_str()).map_err(|_| ServerError::Unauthorized)?;
-    let now = unix_timestamp_millis();
-    let job = LinkedJob {
-        id: Ulid::generate(),
-        task,
-        group_id: rule.group_id,
-        auth,
-        node_id: state.get_node_id(),
-        grant,
-        state: LinkedState::Running,
-        cursor: None,
-        total: total.0,
-        counted: total.1,
-        done: 0,
-        skipped: 0,
-        failed: 0,
-        waiting: None,
-        started_at_ms: now,
-        updated_at_ms: now,
-        finished_at_ms: None,
-    };
-    let action = LinkedAction::Start(Box::new(job));
-    let operation = BucketJobOperation::new(rule.bucket.clone(), rule.group_id, action, now);
-    let job = drive(operation, &state.get_ctx())
-        .await
-        .map_err(job_error)?;
-    Ok((StatusCode::ACCEPTED, Json(job.into())))
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct LinkStatus {
+    /// Not counted per caller yet; always omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// Not counted yet; always omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Files the last sync could not take, such as a file two links claim.
+    pub conflicts: Vec<LinkConflict>,
 }
 
 #[utoipa::path(
@@ -683,28 +541,6 @@ pub async fn get_job(
     }
 }
 
-/// The job as the routes show it, with the files a rename planned to rename where its start
-/// stored them for its move.
-async fn shown(
-    context: &aruna_runner::driver::DriverContext,
-    bucket: &str,
-    job: BucketJob,
-) -> ServerResult<OrganizeJob> {
-    let total = match &job {
-        BucketJob::Rename(record, _) => {
-            let read = RenameTotalOperation::new(bucket, record.started_at_ms);
-            let total = drive(read, context).await;
-            total.map_err(|error| ServerError::InternalError(error.into()))?
-        }
-        _ => None,
-    };
-    let mut shown = OrganizeJob::from(job);
-    if let Some(total) = total {
-        (shown.total, shown.counted) = (total, true);
-    }
-    Ok(shown)
-}
-
 #[utoipa::path(
     post,
     path = "/data/groups/{group_id}/storage/imports/{import_id}/organize/job/{action}",
@@ -836,8 +672,146 @@ pub async fn link_status(
     }))
 }
 
-/// Intents of one path a link status reads at most; more hide the file.
-const INTENT_PAGE: usize = 64;
+/// The rule, the caller and the caller's WRITE on its bucket; restricted tokens are refused.
+async fn caller(
+    state: &ServerState,
+    auth: AuthContext,
+    (group_id, import_id): (&str, &str),
+) -> ServerResult<(BackendImport, AuthContext, BucketAccess)> {
+    let (group_id, auth) = admin_of_group(state, auth, group_id).await?;
+    let rule = existing_rule(state, group_id, import_id).await?;
+    let access = drive(
+        RuleAccessOperation::new(&auth, state.get_node_id(), &rule),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+    Ok((rule, auth, access))
+}
+
+fn plan(rule: &BackendImport, request: MoveRequest) -> ServerResult<RemapPlan> {
+    let plan = RemapPlan {
+        from: request.from.unwrap_or_else(|| rule.key_prefix.clone()),
+        pattern: request.pattern,
+        template: request.target,
+        subfolders: request.subfolders,
+    };
+    plan.check().map_err(ServerError::BadRequestMessage)?;
+    Ok(plan)
+}
+
+fn page_of(page: &PageRequest) -> ServerResult<(Option<String>, usize)> {
+    let limit = page.limit.unwrap_or(remap::DEFAULT_PAGE);
+    if !(1..=remap::MAX_PAGE).contains(&limit) {
+        return Err(ServerError::BadRequestMessage(format!(
+            "limit takes 1 to {}",
+            remap::MAX_PAGE
+        )));
+    }
+    let after = page.after.as_deref().map(decode_cursor).transpose()?;
+    Ok((after, limit))
+}
+
+fn decode_cursor(cursor: &str) -> ServerResult<String> {
+    let bytes = aruna_core::cursor::decode(cursor)
+        .map_err(|_| ServerError::BadRequestMessage("`after` is not a cursor".to_string()))?;
+    String::from_utf8(bytes)
+        .map_err(|_| ServerError::BadRequestMessage("`after` is not a cursor".to_string()))
+}
+
+fn scope(
+    state: &ServerState,
+    (rule, auth): (&BackendImport, &AuthContext),
+    access: BucketAccess,
+) -> RemapScope {
+    RemapScope {
+        realm_id: auth.realm_id,
+        group_id: rule.group_id,
+        node_id: state.get_node_id(),
+        bucket: rule.bucket.clone(),
+        access: Arc::new(access),
+    }
+}
+
+/// Cursors name a key the caller may read; they are encoded so clients pass them back as is.
+fn encode_cursor(key: String) -> String {
+    aruna_core::cursor::encode(key)
+}
+
+/// Starts a job of the rule's bucket as the caller, whose token the job checks on each page.
+async fn start_job(
+    state: &ServerState,
+    (rule, auth, bearer): (&BackendImport, AuthContext, Option<ValidatedBearer>),
+    (task, total): (LinkedTask, (u64, bool)),
+) -> ServerResult<(StatusCode, Json<OrganizeJob>)> {
+    let bearer = bearer.ok_or(ServerError::Unauthorized)?;
+    let grant = token_grant(bearer.as_str()).map_err(|_| ServerError::Unauthorized)?;
+    let now = unix_timestamp_millis();
+    let job = LinkedJob {
+        id: Ulid::generate(),
+        task,
+        group_id: rule.group_id,
+        auth,
+        node_id: state.get_node_id(),
+        grant,
+        state: LinkedState::Running,
+        cursor: None,
+        total: total.0,
+        counted: total.1,
+        done: 0,
+        skipped: 0,
+        failed: 0,
+        waiting: None,
+        started_at_ms: now,
+        updated_at_ms: now,
+        finished_at_ms: None,
+    };
+    let action = LinkedAction::Start(Box::new(job));
+    let operation = BucketJobOperation::new(rule.bucket.clone(), rule.group_id, action, now);
+    let job = drive(operation, &state.get_ctx())
+        .await
+        .map_err(job_error)?;
+    Ok((StatusCode::ACCEPTED, Json(job.into())))
+}
+
+fn job_error(error: LinkedError) -> ServerError {
+    match error {
+        LinkedError::Invalid(message) => ServerError::BadRequestMessage(message),
+        LinkedError::NotFound => ServerError::NotFound,
+        LinkedError::Busy(message) => {
+            ServerError::Refused(StatusCode::CONFLICT, "job_running", message)
+        }
+        LinkedError::NoJob(message) => {
+            ServerError::Refused(StatusCode::CONFLICT, "no_job", message)
+        }
+        LinkedError::Storage(aruna_core::errors::StorageError::TransactionConflict) => {
+            ServerError::Conflict("the bucket job changed meanwhile; try again".to_string())
+        }
+        other => ServerError::InternalError(other.into()),
+    }
+}
+
+/// The job as the routes show it, with the files a rename planned to rename where its start
+/// stored them for its move.
+async fn shown(
+    context: &aruna_runner::driver::DriverContext,
+    bucket: &str,
+    job: BucketJob,
+) -> ServerResult<OrganizeJob> {
+    let total = match &job {
+        BucketJob::Rename(record, _) => {
+            let read = RenameTotalOperation::new(bucket, record.started_at_ms);
+            let total = drive(read, context).await;
+            total.map_err(|error| ServerError::InternalError(error.into()))?
+        }
+        _ => None,
+    };
+    let mut shown = OrganizeJob::from(job);
+    if let Some(total) = total {
+        (shown.total, shown.counted) = (total, true);
+    }
+    Ok(shown)
+}
 
 /// Every key the rule may give the file at `path`: the key its row records, the keys of its
 /// pending writes, the key its folders give it, and the key discovery gives it. Empty when
@@ -902,6 +876,32 @@ async fn file_keys(
         None => {}
     }
     Ok(keys)
+}
+
+fn linked_job(job: LinkedJob) -> OrganizeJob {
+    let kind = match job.task {
+        LinkedTask::Remap(_) => "move",
+        LinkedTask::Unify { .. } => "duplicates",
+    };
+    let state = match job.state {
+        LinkedState::Running => "running",
+        LinkedState::Paused => "paused",
+        LinkedState::Aborted => "aborted",
+        LinkedState::Finished => "done",
+    };
+    OrganizeJob {
+        kind: kind.to_string(),
+        state: state.to_string(),
+        done: job.done,
+        skipped: job.skipped,
+        failed: job.failed,
+        total: job.total,
+        counted: job.counted,
+        waiting: job.waiting.clone(),
+        started_at_ms: job.started_at_ms,
+        finished_at_ms: job.finished_at_ms,
+        controls: job.is_active(),
+    }
 }
 
 #[cfg(test)]

@@ -52,157 +52,6 @@ use tracing::warn;
 
 pub const ROCRATE_UPLOAD_SLOTS: usize = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClaimInitialOutcome {
-    Claimed,
-    AlreadyClaimed,
-    NotClaimable,
-}
-
-/// Identity and realm trust roots. The `Arc`
-/// fields are the node's shared owners: cloning the state clones these handles
-/// and never recreates the guarded contents.
-#[derive(Clone, Debug)]
-struct IdentityState {
-    // Realm membership.
-    realm_id: RealmId,
-    // Realm membership.
-    node_id: NodeId,
-    // Capabilities defined as in spec: Management, Server and User node capabilities.
-    node_capabilities: NodeCapabilities,
-    // Issuer-local key that encrypts S3 credential secrets at rest, derived from
-    // this node's secret so it matches the S3 verifier on the same node.
-    credential_encryption_key: CredentialEncryptionKey,
-    // Contains OIDC config and Client.
-    oidc_validator: Option<Arc<OidcValidator>>,
-    // Contains trusted realms. A mutation inserts under the write guard and
-    // persists the snapshot after the guard drops, so no lock crosses I/O.
-    trusted_realms_list: Arc<RwLock<HashSet<RealmId, ahash::RandomState>>>,
-    // One-time initial-admin latch. The claim is persisted after the flag is
-    // set, so a durable claim always implies a latched flag.
-    initial_admin_claim: Option<Arc<AtomicBool>>,
-}
-
-impl IdentityState {
-    async fn add_trusted_realm(&self, driver_ctx: &DriverContext, realm_id: RealmId) {
-        self.trusted_realms_list.write().await.insert(realm_id);
-        self.persist_trusted_realms(driver_ctx).await;
-    }
-
-    async fn persist_trusted_realms(&self, driver_ctx: &DriverContext) {
-        let trusted_realms = self.trusted_realms_list.read().await.clone();
-        save_state(driver_ctx, REALMS_LIST_KEY, &trusted_realms).await;
-    }
-
-    async fn claim_initial_admin(
-        &self,
-        driver_ctx: &DriverContext,
-        auth: &AuthContext,
-    ) -> Result<ClaimInitialOutcome, ClaimInitialError> {
-        let Some(initial_admin_claim) = &self.initial_admin_claim else {
-            return Ok(ClaimInitialOutcome::NotClaimable);
-        };
-
-        if auth.realm_id != self.realm_id {
-            return Ok(ClaimInitialOutcome::NotClaimable);
-        }
-
-        if initial_admin_claim.load(Ordering::Acquire) {
-            return Ok(ClaimInitialOutcome::AlreadyClaimed);
-        }
-
-        for _ in 0..3 {
-            let result = drive(
-                ClaimInitialOperation::new(ClaimInitialInput {
-                    actor: Actor {
-                        node_id: self.node_id,
-                        user_id: auth.user_id,
-                        realm_id: auth.realm_id,
-                    },
-                }),
-                driver_ctx,
-            )
-            .await;
-
-            let outcome = match result {
-                Ok(ClaimInitialResult::Claimed(_)) => ClaimInitialOutcome::Claimed,
-                Ok(ClaimInitialResult::AlreadyClaimed) => ClaimInitialOutcome::AlreadyClaimed,
-                Err(ClaimInitialError::StorageError(StorageError::TransactionConflict)) => {
-                    if initial_admin_claim.load(Ordering::Acquire) {
-                        return Ok(ClaimInitialOutcome::AlreadyClaimed);
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            initial_admin_claim.store(true, Ordering::Release);
-            self.persist_admin_claim(driver_ctx).await;
-            return Ok(outcome);
-        }
-
-        Err(ClaimInitialError::StorageError(
-            StorageError::TransactionConflict,
-        ))
-    }
-
-    async fn persist_admin_claim(&self, driver_ctx: &DriverContext) {
-        let Some(initial_admin_claim) = &self.initial_admin_claim else {
-            return;
-        };
-        let claimed = initial_admin_claim.load(Ordering::Acquire);
-        save_state(driver_ctx, ADMIN_CLAIMED_KEY, &claimed).await;
-    }
-}
-
-/// Request admission limits: bounded operation slots, proxy trust, and the
-/// operator-configured rate limiter.
-#[derive(Clone, Debug)]
-struct RequestLimits {
-    rocrate_limits: RoCrateLimits,
-    // Peers allowed to set `x-forwarded-*`; empty means no proxy is trusted.
-    trusted_proxies: Vec<ipnet::IpNet>,
-    rate_limits: Arc<crate::rate_limit::ApiRateLimits>,
-    // Semaphore owners are moved into the state, never recreated per clone.
-    rocrate_upload_slots: Arc<Semaphore>,
-    /// Shared with the node's heartbeat, which reports the slot use.
-    download_slots: Arc<aruna_core::download_slots::DownloadGauge>,
-}
-
-/// Interface and portal runtime state, the process shutdown token, and the
-/// user-node wipe latch.
-#[derive(Clone, Debug)]
-struct Interfaces {
-    // One lock guards the rest/s3/mcp tuple: the MCP entry is derived from the
-    // registered REST entry, so the three must change together.
-    interface_state: Arc<RwLock<InterfaceRuntimeState>>,
-    // One lock guards `status` and `portal_dir` together: a non-installed
-    // status always clears the directory.
-    portal: Arc<RwLock<PortalRuntimeState>>,
-    // Cached management urls the management-route relay re-issues against.
-    management_urls: Arc<RwLock<ManagementUrlCache>>,
-    // Long-lived response streams end when this fires, so the ingress drain
-    // does not have to wait for client disconnects.
-    shutdown_token: CancellationToken,
-    // Present only on a user node: the owner's local wipe latch.
-    device_wipe: Option<Arc<DeviceWipe>>,
-    // Present when ARUNA_VFS_SMB_TUNNEL is enabled on this node.
-    smb_tunnel: Option<Arc<dyn SmbTunnel>>,
-}
-
-/// Outbound assistant provider connections. The client is built once with its
-/// egress policy by the route that uses it and shared by every state clone.
-#[derive(Clone, Debug)]
-struct AssistantConnections {
-    proxy_enabled: bool,
-    // `None` when the platform client cannot be built; the proxy answers 500.
-    client: Option<reqwest::Client>,
-    // Guarded map of live per-provider refresh locks. The guard protects only
-    // the map; a refresh runs under the per-provider lock, never under it.
-    chatgpt_refresh_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
-    chatgpt_issuer: String,
-    chatgpt_base_url: String,
-}
-
 /// The one server-state entry point. Cloning it shares every underlying owner
 /// (driver context, semaphores, locks, caches) rather than duplicating them.
 #[derive(Clone, Debug)]
@@ -227,40 +76,6 @@ pub struct ServerState {
     signin_codes: Arc<SigninCodes>,
     /// The digest-pinned node image `aruna query-job` runs from; query jobs need it.
     query_image: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PortalRuntimeState {
-    pub status: PortalStatus,
-    pub portal_dir: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct InterfaceRuntimeState {
-    pub rest: Option<RestInterfaceRuntime>,
-    pub s3: Option<S3InterfaceRuntime>,
-    pub mcp: Option<McpInterfaceRuntime>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RestInterfaceRuntime {
-    pub bind_address: SocketAddr,
-    pub base_url: String,
-    pub api_base_url: String,
-    pub info_url: String,
-    pub swagger_ui_url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct S3InterfaceRuntime {
-    pub bind_address: SocketAddr,
-    pub base_url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpInterfaceRuntime {
-    pub bind_address: SocketAddr,
-    pub url: String,
 }
 
 impl ServerState {
@@ -788,23 +603,33 @@ impl ServerState {
     }
 }
 
-/// A loaded API state row; a failed load counts as absent.
-fn loaded<T>(result: Result<Option<T>, StateError>) -> Option<T> {
-    result.unwrap_or_else(|error| {
-        warn!(error = %error, "Failed to load persisted API state");
-        None
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimInitialOutcome {
+    Claimed,
+    AlreadyClaimed,
+    NotClaimable,
 }
 
-/// Saves one API state row; a failure only warns, as the state is rebuilt on change.
-async fn save_state<T: Serialize>(driver_ctx: &DriverContext, key: &[u8], value: &T) {
-    let saved = match SaveStateOperation::new(key, value) {
-        Ok(operation) => drive(operation, driver_ctx).await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = saved {
-        warn!(error = %error, "Failed to persist API state");
-    }
+#[derive(Clone, Debug, Default)]
+pub struct PortalRuntimeState {
+    pub status: PortalStatus,
+    pub portal_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InterfaceRuntimeState {
+    pub rest: Option<RestInterfaceRuntime>,
+    pub s3: Option<S3InterfaceRuntime>,
+    pub mcp: Option<McpInterfaceRuntime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestInterfaceRuntime {
+    pub bind_address: SocketAddr,
+    pub base_url: String,
+    pub api_base_url: String,
+    pub info_url: String,
+    pub swagger_ui_url: String,
 }
 
 impl RestInterfaceRuntime {
@@ -818,6 +643,18 @@ impl RestInterfaceRuntime {
             base_url,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3InterfaceRuntime {
+    pub bind_address: SocketAddr,
+    pub base_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpInterfaceRuntime {
+    pub bind_address: SocketAddr,
+    pub url: String,
 }
 
 /// Refusal of a tunneled SMB stream before the WebSocket upgrade completes.
@@ -842,15 +679,6 @@ pub trait SmbTunnel: Send + Sync + std::fmt::Debug {
 #[derive(Default)]
 pub struct SigninCodes {
     table: std::sync::Mutex<HashMap<String, PendingCode>>,
-}
-
-/// A minted sign-in code waiting for its one redemption.
-pub struct PendingCode {
-    pub applet_id: ulid::Ulid,
-    pub host: String,
-    pub user: AuthContext,
-    pub preview: bool,
-    pub expires: Instant,
 }
 
 // Shows only how many codes wait, never a code.
@@ -880,6 +708,178 @@ impl SigninCodes {
     pub fn take(&self, code: &str) -> Option<PendingCode> {
         let entry = self.table.lock().ok()?.remove(code)?;
         (entry.expires > Instant::now()).then_some(entry)
+    }
+}
+
+/// A minted sign-in code waiting for its one redemption.
+pub struct PendingCode {
+    pub applet_id: ulid::Ulid,
+    pub host: String,
+    pub user: AuthContext,
+    pub preview: bool,
+    pub expires: Instant,
+}
+
+/// Identity and realm trust roots. The `Arc`
+/// fields are the node's shared owners: cloning the state clones these handles
+/// and never recreates the guarded contents.
+#[derive(Clone, Debug)]
+struct IdentityState {
+    // Realm membership.
+    realm_id: RealmId,
+    // Realm membership.
+    node_id: NodeId,
+    // Capabilities defined as in spec: Management, Server and User node capabilities.
+    node_capabilities: NodeCapabilities,
+    // Issuer-local key that encrypts S3 credential secrets at rest, derived from
+    // this node's secret so it matches the S3 verifier on the same node.
+    credential_encryption_key: CredentialEncryptionKey,
+    // Contains OIDC config and Client.
+    oidc_validator: Option<Arc<OidcValidator>>,
+    // Contains trusted realms. A mutation inserts under the write guard and
+    // persists the snapshot after the guard drops, so no lock crosses I/O.
+    trusted_realms_list: Arc<RwLock<HashSet<RealmId, ahash::RandomState>>>,
+    // One-time initial-admin latch. The claim is persisted after the flag is
+    // set, so a durable claim always implies a latched flag.
+    initial_admin_claim: Option<Arc<AtomicBool>>,
+}
+
+impl IdentityState {
+    async fn add_trusted_realm(&self, driver_ctx: &DriverContext, realm_id: RealmId) {
+        self.trusted_realms_list.write().await.insert(realm_id);
+        self.persist_trusted_realms(driver_ctx).await;
+    }
+
+    async fn persist_trusted_realms(&self, driver_ctx: &DriverContext) {
+        let trusted_realms = self.trusted_realms_list.read().await.clone();
+        save_state(driver_ctx, REALMS_LIST_KEY, &trusted_realms).await;
+    }
+
+    async fn claim_initial_admin(
+        &self,
+        driver_ctx: &DriverContext,
+        auth: &AuthContext,
+    ) -> Result<ClaimInitialOutcome, ClaimInitialError> {
+        let Some(initial_admin_claim) = &self.initial_admin_claim else {
+            return Ok(ClaimInitialOutcome::NotClaimable);
+        };
+
+        if auth.realm_id != self.realm_id {
+            return Ok(ClaimInitialOutcome::NotClaimable);
+        }
+
+        if initial_admin_claim.load(Ordering::Acquire) {
+            return Ok(ClaimInitialOutcome::AlreadyClaimed);
+        }
+
+        for _ in 0..3 {
+            let result = drive(
+                ClaimInitialOperation::new(ClaimInitialInput {
+                    actor: Actor {
+                        node_id: self.node_id,
+                        user_id: auth.user_id,
+                        realm_id: auth.realm_id,
+                    },
+                }),
+                driver_ctx,
+            )
+            .await;
+
+            let outcome = match result {
+                Ok(ClaimInitialResult::Claimed(_)) => ClaimInitialOutcome::Claimed,
+                Ok(ClaimInitialResult::AlreadyClaimed) => ClaimInitialOutcome::AlreadyClaimed,
+                Err(ClaimInitialError::StorageError(StorageError::TransactionConflict)) => {
+                    if initial_admin_claim.load(Ordering::Acquire) {
+                        return Ok(ClaimInitialOutcome::AlreadyClaimed);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            initial_admin_claim.store(true, Ordering::Release);
+            self.persist_admin_claim(driver_ctx).await;
+            return Ok(outcome);
+        }
+
+        Err(ClaimInitialError::StorageError(
+            StorageError::TransactionConflict,
+        ))
+    }
+
+    async fn persist_admin_claim(&self, driver_ctx: &DriverContext) {
+        let Some(initial_admin_claim) = &self.initial_admin_claim else {
+            return;
+        };
+        let claimed = initial_admin_claim.load(Ordering::Acquire);
+        save_state(driver_ctx, ADMIN_CLAIMED_KEY, &claimed).await;
+    }
+}
+
+/// Request admission limits: bounded operation slots, proxy trust, and the
+/// operator-configured rate limiter.
+#[derive(Clone, Debug)]
+struct RequestLimits {
+    rocrate_limits: RoCrateLimits,
+    // Peers allowed to set `x-forwarded-*`; empty means no proxy is trusted.
+    trusted_proxies: Vec<ipnet::IpNet>,
+    rate_limits: Arc<crate::rate_limit::ApiRateLimits>,
+    // Semaphore owners are moved into the state, never recreated per clone.
+    rocrate_upload_slots: Arc<Semaphore>,
+    /// Shared with the node's heartbeat, which reports the slot use.
+    download_slots: Arc<aruna_core::download_slots::DownloadGauge>,
+}
+
+/// Interface and portal runtime state, the process shutdown token, and the
+/// user-node wipe latch.
+#[derive(Clone, Debug)]
+struct Interfaces {
+    // One lock guards the rest/s3/mcp tuple: the MCP entry is derived from the
+    // registered REST entry, so the three must change together.
+    interface_state: Arc<RwLock<InterfaceRuntimeState>>,
+    // One lock guards `status` and `portal_dir` together: a non-installed
+    // status always clears the directory.
+    portal: Arc<RwLock<PortalRuntimeState>>,
+    // Cached management urls the management-route relay re-issues against.
+    management_urls: Arc<RwLock<ManagementUrlCache>>,
+    // Long-lived response streams end when this fires, so the ingress drain
+    // does not have to wait for client disconnects.
+    shutdown_token: CancellationToken,
+    // Present only on a user node: the owner's local wipe latch.
+    device_wipe: Option<Arc<DeviceWipe>>,
+    // Present when ARUNA_VFS_SMB_TUNNEL is enabled on this node.
+    smb_tunnel: Option<Arc<dyn SmbTunnel>>,
+}
+
+/// Outbound assistant provider connections. The client is built once with its
+/// egress policy by the route that uses it and shared by every state clone.
+#[derive(Clone, Debug)]
+struct AssistantConnections {
+    proxy_enabled: bool,
+    // `None` when the platform client cannot be built; the proxy answers 500.
+    client: Option<reqwest::Client>,
+    // Guarded map of live per-provider refresh locks. The guard protects only
+    // the map; a refresh runs under the per-provider lock, never under it.
+    chatgpt_refresh_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+    chatgpt_issuer: String,
+    chatgpt_base_url: String,
+}
+
+/// A loaded API state row; a failed load counts as absent.
+fn loaded<T>(result: Result<Option<T>, StateError>) -> Option<T> {
+    result.unwrap_or_else(|error| {
+        warn!(error = %error, "Failed to load persisted API state");
+        None
+    })
+}
+
+/// Saves one API state row; a failure only warns, as the state is rebuilt on change.
+async fn save_state<T: Serialize>(driver_ctx: &DriverContext, key: &[u8], value: &T) {
+    let saved = match SaveStateOperation::new(key, value) {
+        Ok(operation) => drive(operation, driver_ctx).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = saved {
+        warn!(error = %error, "Failed to persist API state");
     }
 }
 

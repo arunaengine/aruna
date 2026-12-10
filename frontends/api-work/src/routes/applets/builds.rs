@@ -37,6 +37,9 @@ use crate::jobs::{JobRequestError, family_report, map_job_route, rfc3339, submit
 use crate::routes::git::git_node;
 use crate::server::state::ServerState;
 
+/// Bytes a build's lockfile may hold.
+const MAX_LOCKFILE: usize = 16 << 20;
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(start_build))
@@ -91,53 +94,6 @@ pub struct DraftsBody {
 #[schema(example = json!({"build_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2"}))]
 pub struct CaptureRequest {
     pub build_id: String,
-}
-
-/// Bytes a build's lockfile may hold.
-const MAX_LOCKFILE: usize = 16 << 20;
-
-fn building(state: &ServerState) -> ServerResult<&BuildingSettings> {
-    (state.applet_settings().building.as_ref()).ok_or_else(|| {
-        ServerError::ServiceUnavailableReason("this node builds no applets".to_string())
-    })
-}
-
-fn draft_body(draft: &Draft) -> DraftBody {
-    DraftBody {
-        build_id: draft.build_id.to_string(),
-        job_id: draft.job_id.to_string(),
-        state: match (&draft.manifest, &draft.failed) {
-            (Some(_), _) => DraftState::Ready,
-            (None, Some(_)) => DraftState::Failed,
-            (None, None) => DraftState::Building,
-        },
-        commit: draft.commit.clone(),
-        started_by: draft.started_by.to_string(),
-        started_at: rfc3339(draft.started_at_ms),
-        expires_at: rfc3339(draft.expires_at_ms),
-        reason: draft.failed.clone(),
-    }
-}
-
-fn drafts_body(applet: &Applet, settings: &BuildingSettings) -> DraftsBody {
-    DraftsBody {
-        max: settings.max_drafts,
-        remaining: applet.draft_room(settings.max_drafts),
-        ttl_hours: settings.draft_ttl_hours,
-        drafts: applet.drafts.iter().map(draft_body).collect(),
-    }
-}
-
-fn build_id(text: &str) -> ServerResult<Ulid> {
-    Ulid::from_string(text).map_err(|_| ServerError::NotFound)
-}
-
-/// The applet as a caller that may change it reads it, after the feature check.
-async fn writable(state: &ServerState, auth: &AuthContext, id: &str) -> ServerResult<Applet> {
-    let read = AppletAccessOperation::new(auth, applet_id(id)?, Need::Write);
-    let applet = drive(read, &state.get_ctx()).await.map_err(applet_error)?;
-    require_feature(state, applet.group_id).await?;
-    Ok(applet)
 }
 
 #[utoipa::path(
@@ -259,27 +215,6 @@ pub async fn list_drafts(
     let read = AppletAccessOperation::new(&auth, applet_id(&id)?, Need::Write);
     let applet = drive(read, &state.get_ctx()).await.map_err(applet_error)?;
     Ok(Json(drafts_body(&applet, settings)))
-}
-
-/// The lockfile output of a successful build, read so its packages can be listed.
-async fn lockfile(
-    state: &ServerState,
-    applet: &Applet,
-    outputs: &[aruna_core::structs::execution::job::local::OutputObject],
-) -> ServerResult<Option<Bytes>> {
-    let suffix = format!("/out/{LOCKFILE}");
-    let Some(output) = outputs.iter().find(|output| output.key.ends_with(&suffix)) else {
-        return Ok(None);
-    };
-    let pinned = PinnedObject {
-        node: output.node_id,
-        bucket: output.bucket.clone(),
-        key: output.key.clone(),
-        version_id: output.version_id.to_string(),
-        blake3: output.digest.clone().unwrap_or_default(),
-    };
-    let bytes = read_bytes(state, applet, &pinned, MAX_LOCKFILE).await?;
-    Ok(Some(Bytes::from(bytes)))
 }
 
 #[utoipa::path(
@@ -437,4 +372,69 @@ pub async fn keep_draft(
             state: super::wire::VersionStateBody::Private,
         }),
     ))
+}
+
+fn building(state: &ServerState) -> ServerResult<&BuildingSettings> {
+    (state.applet_settings().building.as_ref()).ok_or_else(|| {
+        ServerError::ServiceUnavailableReason("this node builds no applets".to_string())
+    })
+}
+
+/// The applet as a caller that may change it reads it, after the feature check.
+async fn writable(state: &ServerState, auth: &AuthContext, id: &str) -> ServerResult<Applet> {
+    let read = AppletAccessOperation::new(auth, applet_id(id)?, Need::Write);
+    let applet = drive(read, &state.get_ctx()).await.map_err(applet_error)?;
+    require_feature(state, applet.group_id).await?;
+    Ok(applet)
+}
+
+fn drafts_body(applet: &Applet, settings: &BuildingSettings) -> DraftsBody {
+    DraftsBody {
+        max: settings.max_drafts,
+        remaining: applet.draft_room(settings.max_drafts),
+        ttl_hours: settings.draft_ttl_hours,
+        drafts: applet.drafts.iter().map(draft_body).collect(),
+    }
+}
+
+fn draft_body(draft: &Draft) -> DraftBody {
+    DraftBody {
+        build_id: draft.build_id.to_string(),
+        job_id: draft.job_id.to_string(),
+        state: match (&draft.manifest, &draft.failed) {
+            (Some(_), _) => DraftState::Ready,
+            (None, Some(_)) => DraftState::Failed,
+            (None, None) => DraftState::Building,
+        },
+        commit: draft.commit.clone(),
+        started_by: draft.started_by.to_string(),
+        started_at: rfc3339(draft.started_at_ms),
+        expires_at: rfc3339(draft.expires_at_ms),
+        reason: draft.failed.clone(),
+    }
+}
+
+fn build_id(text: &str) -> ServerResult<Ulid> {
+    Ulid::from_string(text).map_err(|_| ServerError::NotFound)
+}
+
+/// The lockfile output of a successful build, read so its packages can be listed.
+async fn lockfile(
+    state: &ServerState,
+    applet: &Applet,
+    outputs: &[aruna_core::structs::execution::job::local::OutputObject],
+) -> ServerResult<Option<Bytes>> {
+    let suffix = format!("/out/{LOCKFILE}");
+    let Some(output) = outputs.iter().find(|output| output.key.ends_with(&suffix)) else {
+        return Ok(None);
+    };
+    let pinned = PinnedObject {
+        node: output.node_id,
+        bucket: output.bucket.clone(),
+        key: output.key.clone(),
+        version_id: output.version_id.to_string(),
+        blake3: output.digest.clone().unwrap_or_default(),
+    };
+    let bytes = read_bytes(state, applet, &pinned, MAX_LOCKFILE).await?;
+    Ok(Some(Bytes::from(bytes)))
 }

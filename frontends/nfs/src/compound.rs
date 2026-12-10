@@ -45,250 +45,6 @@ const FORE_CHANNEL: u32 = 1;
 /// `channel_dir_from_client4` value asking for the back channel only.
 const BACK_ONLY: u32 = 2;
 
-/// Every volatile table behind one lock, which is never held across an await.
-pub struct Tables {
-    pub sessions: SessionTable,
-    pub states: StateTable,
-}
-
-/// One established connection: its id, the enrolled host it proved and its peer address.
-#[derive(Clone, Debug)]
-pub struct ConnectionInfo {
-    pub id: u64,
-    pub host: HostIdentity,
-    pub peer: IpAddr,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompoundOutcome {
-    /// An encoded COMPOUND4res.
-    Reply(Bytes),
-    /// A cached reply that may no longer be released: refused at RPC admission.
-    Denied(AuthStat),
-    /// The compound header itself does not decode.
-    Garbage,
-}
-
-/// How one operation failed. `keep` retains the result body an error carries, such as the
-/// conflicting lock of LOCK or the empty attribute mask of SETATTR.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpError {
-    pub status: NfsStat4,
-    pub keep: bool,
-}
-
-impl From<NfsStat4> for OpError {
-    fn from(status: NfsStat4) -> Self {
-        Self {
-            status,
-            keep: false,
-        }
-    }
-}
-
-impl From<crate::xdr::XdrError> for OpError {
-    fn from(_: crate::xdr::XdrError) -> Self {
-        NfsStat4::BadXdr.into()
-    }
-}
-
-pub type OpResult = Result<(), OpError>;
-
-/// The current or saved filehandle of a compound.
-#[derive(Clone, Debug)]
-pub enum Current {
-    None,
-    Root,
-    Mounts,
-    Object {
-        export: Arc<MountExport>,
-        object: ObjectRef,
-        /// An expired volatile handle; its FHEXPIRED waits for the first operation using it.
-        expired: bool,
-    },
-}
-
-/// A usable current filehandle.
-#[derive(Clone, Debug)]
-pub enum Target {
-    Root,
-    Mounts,
-    Object {
-        export: Arc<MountExport>,
-        object: ObjectRef,
-    },
-}
-
-/// The slot a compound holds; dropping it unfinished leaves an uncached reply, so a lost
-/// connection never blocks the slot or lets the mutation run twice.
-struct SlotLease {
-    tables: Arc<Mutex<Tables>>,
-    session: [u8; 16],
-    slot: u32,
-    digest: [u8; 32],
-    done: bool,
-}
-
-impl SlotLease {
-    fn finish(mut self, reply: SlotReply) {
-        self.tables
-            .lock()
-            .sessions
-            .finish(&self.session, self.slot, reply);
-        self.done = true;
-    }
-}
-
-impl Drop for SlotLease {
-    fn drop(&mut self) {
-        if !self.done {
-            let reply = SlotReply::Uncached {
-                digest: self.digest,
-            };
-            self.tables
-                .lock()
-                .sessions
-                .finish(&self.session, self.slot, reply);
-        }
-    }
-}
-
-struct SessionUse {
-    client_id: u64,
-    cache: bool,
-    max_cached: usize,
-    lease: SlotLease,
-}
-
-/// What one compound used, for the replay check of its cached reply.
-#[derive(Default)]
-pub struct GrantTrace {
-    pub mounts: Vec<Ulid>,
-    pub checks: Vec<ReplayCheck>,
-}
-
-impl GrantTrace {
-    /// Records one object use that a replay of the reply must be admitted for again.
-    pub fn record(&mut self, object: ObjectRef, access: ReplayAccess) {
-        let check = ReplayCheck { object, access };
-        if !self.checks.contains(&check) {
-            self.checks.push(check);
-        }
-    }
-}
-
-pub struct Context<'a> {
-    pub connection: &'a ConnectionInfo,
-    pub principal: RpcPrincipal,
-    pub current: Current,
-    pub saved: Current,
-    pub current_stateid: Option<Stateid>,
-    pub saved_stateid: Option<Stateid>,
-    pub exports: HashMap<Ulid, Arc<MountExport>>,
-    pub grant: GrantTrace,
-    pub now: Instant,
-    pub max_response: usize,
-    /// The encoded COMPOUND4res bytes before the results: status, tag and count.
-    header: usize,
-    session: Option<SessionUse>,
-    /// A retry of an uncached reply: the operation after SEQUENCE answers RETRY_UNCACHED_REP.
-    uncached: bool,
-}
-
-impl Context<'_> {
-    /// Installs a new current filehandle and clears the current stateid.
-    pub fn set_current(&mut self, current: Current) {
-        self.current = current;
-        self.current_stateid = None;
-    }
-
-    pub fn target(&self) -> Result<Target, NfsStat4> {
-        match &self.current {
-            Current::None => Err(NfsStat4::NoFilehandle),
-            Current::Root => Ok(Target::Root),
-            Current::Mounts => Ok(Target::Mounts),
-            Current::Object { expired: true, .. } => Err(NfsStat4::FilehandleExpired),
-            Current::Object { export, object, .. } => Ok(Target::Object {
-                export: export.clone(),
-                object: *object,
-            }),
-        }
-    }
-
-    pub fn caller(&self, export: &Arc<MountExport>) -> Caller {
-        Caller {
-            host: self.connection.host,
-            peer: self.connection.peer,
-            export: export.clone(),
-        }
-    }
-
-    /// The cached reply size when the client asked to cache this compound.
-    fn cache_limit(&self) -> Option<usize> {
-        let session = self.session.as_ref().filter(|session| session.cache)?;
-        Some(session.max_cached)
-    }
-
-    /// The largest reply this compound may build, which a cached compound also keeps to.
-    pub fn reply_limit(&self) -> usize {
-        let limit = self.cache_limit().unwrap_or(usize::MAX);
-        self.max_response.min(limit)
-    }
-
-    /// The READ length that fits after `results` bytes of results, in whole XDR words. When
-    /// no data byte fits, a READ for some bytes fails instead of answering zero short of eof.
-    pub fn read_room(&self, results: usize, wanted: u32) -> Result<u32, NfsStat4> {
-        let fixed = results + READ_FIXED;
-        let open = self.max_response.saturating_sub(fixed + REPLY_RESERVE) & !3;
-        let cached = self.cache_limit().map(|limit| {
-            let used = self.header + fixed + STATUS_SIZE;
-            limit.saturating_sub(used) & !3
-        });
-        if wanted > 0 && cached == Some(0) {
-            return Err(NfsStat4::ReplyUncacheable);
-        }
-        if wanted > 0 && open == 0 {
-            return Err(NfsStat4::ReplyTooBig);
-        }
-        let room = cached.map_or(open, |cached| cached.min(open));
-        Ok(wanted.min(u32::try_from(room).unwrap_or(u32::MAX)))
-    }
-
-    pub fn client_id(&self) -> Result<u64, NfsStat4> {
-        self.session
-            .as_ref()
-            .map(|session| session.client_id)
-            .ok_or(NfsStat4::NotInSession)
-    }
-
-    fn sender(&self) -> Sender<'_> {
-        Sender {
-            host_id: self.connection.host.host_id,
-            connection: self.connection.id,
-            principal: &self.principal,
-        }
-    }
-
-    /// Resolves the current-stateid special value; other special stateids pass unchanged.
-    pub fn resolve_stateid(&self, stateid: Stateid) -> Result<Stateid, NfsStat4> {
-        if stateid == Stateid::CURRENT {
-            return self.current_stateid.ok_or(NfsStat4::BadStateid);
-        }
-        Ok(stateid)
-    }
-}
-
-/// Engine settings fixed for one server instance. It holds a key, so it never prints.
-#[derive(Clone)]
-pub struct EngineConfig {
-    pub lease: Duration,
-    pub limits: ServerLimits,
-    /// Distinguishes this server instance; earlier sessions, clients and stateids are unknown.
-    pub boot: u32,
-    pub session_key: [u8; 32],
-    pub server_owner: Bytes,
-}
-
 /// The NFSv4.1 protocol engine shared by every connection of one server.
 pub struct Engine<B> {
     pub(crate) backend: Arc<B>,
@@ -843,6 +599,261 @@ impl<B: NfsBackend> Engine<B> {
     }
 }
 
+/// Engine settings fixed for one server instance. It holds a key, so it never prints.
+#[derive(Clone)]
+pub struct EngineConfig {
+    pub lease: Duration,
+    pub limits: ServerLimits,
+    /// Distinguishes this server instance; earlier sessions, clients and stateids are unknown.
+    pub boot: u32,
+    pub session_key: [u8; 32],
+    pub server_owner: Bytes,
+}
+
+/// Every volatile table behind one lock, which is never held across an await.
+pub struct Tables {
+    pub sessions: SessionTable,
+    pub states: StateTable,
+}
+
+/// One established connection: its id, the enrolled host it proved and its peer address.
+#[derive(Clone, Debug)]
+pub struct ConnectionInfo {
+    pub id: u64,
+    pub host: HostIdentity,
+    pub peer: IpAddr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompoundOutcome {
+    /// An encoded COMPOUND4res.
+    Reply(Bytes),
+    /// A cached reply that may no longer be released: refused at RPC admission.
+    Denied(AuthStat),
+    /// The compound header itself does not decode.
+    Garbage,
+}
+
+/// How one operation failed. `keep` retains the result body an error carries, such as the
+/// conflicting lock of LOCK or the empty attribute mask of SETATTR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpError {
+    pub status: NfsStat4,
+    pub keep: bool,
+}
+
+impl From<NfsStat4> for OpError {
+    fn from(status: NfsStat4) -> Self {
+        Self {
+            status,
+            keep: false,
+        }
+    }
+}
+
+impl From<crate::xdr::XdrError> for OpError {
+    fn from(_: crate::xdr::XdrError) -> Self {
+        NfsStat4::BadXdr.into()
+    }
+}
+
+pub type OpResult = Result<(), OpError>;
+
+/// The current or saved filehandle of a compound.
+#[derive(Clone, Debug)]
+pub enum Current {
+    None,
+    Root,
+    Mounts,
+    Object {
+        export: Arc<MountExport>,
+        object: ObjectRef,
+        /// An expired volatile handle; its FHEXPIRED waits for the first operation using it.
+        expired: bool,
+    },
+}
+
+/// A usable current filehandle.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Root,
+    Mounts,
+    Object {
+        export: Arc<MountExport>,
+        object: ObjectRef,
+    },
+}
+
+/// What one compound used, for the replay check of its cached reply.
+#[derive(Default)]
+pub struct GrantTrace {
+    pub mounts: Vec<Ulid>,
+    pub checks: Vec<ReplayCheck>,
+}
+
+impl GrantTrace {
+    /// Records one object use that a replay of the reply must be admitted for again.
+    pub fn record(&mut self, object: ObjectRef, access: ReplayAccess) {
+        let check = ReplayCheck { object, access };
+        if !self.checks.contains(&check) {
+            self.checks.push(check);
+        }
+    }
+}
+
+pub struct Context<'a> {
+    pub connection: &'a ConnectionInfo,
+    pub principal: RpcPrincipal,
+    pub current: Current,
+    pub saved: Current,
+    pub current_stateid: Option<Stateid>,
+    pub saved_stateid: Option<Stateid>,
+    pub exports: HashMap<Ulid, Arc<MountExport>>,
+    pub grant: GrantTrace,
+    pub now: Instant,
+    pub max_response: usize,
+    /// The encoded COMPOUND4res bytes before the results: status, tag and count.
+    header: usize,
+    session: Option<SessionUse>,
+    /// A retry of an uncached reply: the operation after SEQUENCE answers RETRY_UNCACHED_REP.
+    uncached: bool,
+}
+
+impl Context<'_> {
+    /// Installs a new current filehandle and clears the current stateid.
+    pub fn set_current(&mut self, current: Current) {
+        self.current = current;
+        self.current_stateid = None;
+    }
+
+    pub fn target(&self) -> Result<Target, NfsStat4> {
+        match &self.current {
+            Current::None => Err(NfsStat4::NoFilehandle),
+            Current::Root => Ok(Target::Root),
+            Current::Mounts => Ok(Target::Mounts),
+            Current::Object { expired: true, .. } => Err(NfsStat4::FilehandleExpired),
+            Current::Object { export, object, .. } => Ok(Target::Object {
+                export: export.clone(),
+                object: *object,
+            }),
+        }
+    }
+
+    pub fn caller(&self, export: &Arc<MountExport>) -> Caller {
+        Caller {
+            host: self.connection.host,
+            peer: self.connection.peer,
+            export: export.clone(),
+        }
+    }
+
+    /// The cached reply size when the client asked to cache this compound.
+    fn cache_limit(&self) -> Option<usize> {
+        let session = self.session.as_ref().filter(|session| session.cache)?;
+        Some(session.max_cached)
+    }
+
+    /// The largest reply this compound may build, which a cached compound also keeps to.
+    pub fn reply_limit(&self) -> usize {
+        let limit = self.cache_limit().unwrap_or(usize::MAX);
+        self.max_response.min(limit)
+    }
+
+    /// The READ length that fits after `results` bytes of results, in whole XDR words. When
+    /// no data byte fits, a READ for some bytes fails instead of answering zero short of eof.
+    pub fn read_room(&self, results: usize, wanted: u32) -> Result<u32, NfsStat4> {
+        let fixed = results + READ_FIXED;
+        let open = self.max_response.saturating_sub(fixed + REPLY_RESERVE) & !3;
+        let cached = self.cache_limit().map(|limit| {
+            let used = self.header + fixed + STATUS_SIZE;
+            limit.saturating_sub(used) & !3
+        });
+        if wanted > 0 && cached == Some(0) {
+            return Err(NfsStat4::ReplyUncacheable);
+        }
+        if wanted > 0 && open == 0 {
+            return Err(NfsStat4::ReplyTooBig);
+        }
+        let room = cached.map_or(open, |cached| cached.min(open));
+        Ok(wanted.min(u32::try_from(room).unwrap_or(u32::MAX)))
+    }
+
+    pub fn client_id(&self) -> Result<u64, NfsStat4> {
+        self.session
+            .as_ref()
+            .map(|session| session.client_id)
+            .ok_or(NfsStat4::NotInSession)
+    }
+
+    fn sender(&self) -> Sender<'_> {
+        Sender {
+            host_id: self.connection.host.host_id,
+            connection: self.connection.id,
+            principal: &self.principal,
+        }
+    }
+
+    /// Resolves the current-stateid special value; other special stateids pass unchanged.
+    pub fn resolve_stateid(&self, stateid: Stateid) -> Result<Stateid, NfsStat4> {
+        if stateid == Stateid::CURRENT {
+            return self.current_stateid.ok_or(NfsStat4::BadStateid);
+        }
+        Ok(stateid)
+    }
+}
+
+pub fn put_stateid(out: &mut XdrWriter, stateid: &Stateid) {
+    out.put_u32(stateid.seqid);
+    out.put_fixed(&stateid.other);
+}
+
+pub fn put_change(out: &mut XdrWriter, change: &ChangeInfo) {
+    out.put_bool(change.atomic);
+    out.put_u64(change.before);
+    out.put_u64(change.after);
+}
+
+/// The slot a compound holds; dropping it unfinished leaves an uncached reply, so a lost
+/// connection never blocks the slot or lets the mutation run twice.
+struct SlotLease {
+    tables: Arc<Mutex<Tables>>,
+    session: [u8; 16],
+    slot: u32,
+    digest: [u8; 32],
+    done: bool,
+}
+
+impl SlotLease {
+    fn finish(mut self, reply: SlotReply) {
+        self.tables
+            .lock()
+            .sessions
+            .finish(&self.session, self.slot, reply);
+        self.done = true;
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        if !self.done {
+            let reply = SlotReply::Uncached {
+                digest: self.digest,
+            };
+            self.tables
+                .lock()
+                .sessions
+                .finish(&self.session, self.slot, reply);
+        }
+    }
+}
+
+struct SessionUse {
+    client_id: u64,
+    cache: bool,
+    max_cached: usize,
+    lease: SlotLease,
+}
+
 enum SequenceFlow {
     Run(OpResult),
     Replay(Bytes),
@@ -925,17 +936,6 @@ fn put_channel(out: &mut XdrWriter, channel: &ChannelAttributes) {
     out.put_u32(channel.max_operations);
     out.put_u32(channel.max_requests);
     out.put_u32(0);
-}
-
-pub fn put_stateid(out: &mut XdrWriter, stateid: &Stateid) {
-    out.put_u32(stateid.seqid);
-    out.put_fixed(&stateid.other);
-}
-
-pub fn put_change(out: &mut XdrWriter, change: &ChangeInfo) {
-    out.put_bool(change.atomic);
-    out.put_u64(change.before);
-    out.put_u64(change.after);
 }
 
 #[cfg(test)]

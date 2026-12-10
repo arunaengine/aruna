@@ -77,143 +77,6 @@ pub struct ObjectListResponse {
     pub stale_ranges: Vec<String>,
 }
 
-/// A holder's refusal as this node's answer.
-fn refusal_error(refusal: RangeRefusal) -> ServerError {
-    let RangeRefusal {
-        node_id,
-        status,
-        message,
-        ..
-    } = refusal;
-    match status {
-        400 => ServerError::BadRequestMessage(message),
-        401 => ServerError::Unauthorized,
-        403 => ServerError::Forbidden,
-        404 => ServerError::NotFound,
-        409 => ServerError::Conflict(message),
-        503 => ServerError::ServiceUnavailableReason(message),
-        _ => ServerError::BadGatewayReason(format!(
-            "coordinator node {node_id} answered {status}: {message}"
-        )),
-    }
-}
-
-pub fn page_error(error: PageError) -> ServerError {
-    match error {
-        PageError::Cursor => ServerError::BadRequestReason(error.to_string()),
-        PageError::Unanswered { .. } => ServerError::ServiceUnavailableReason(error.to_string()),
-        PageError::Guard(error) => ServerError::from(error),
-        PageError::Internal(error) => ServerError::InternalError(error.into()),
-        PageError::Relay(refusal) => refusal_error(refusal),
-    }
-}
-
-fn listed(bucket: String, page: ObjectPage<ObjectOutput>) -> ObjectListResponse {
-    ObjectListResponse {
-        bucket,
-        objects: page.objects,
-        prefixes: page.prefixes,
-        next_cursor: page.next_cursor,
-        stale_ranges: page.stale_ranges,
-    }
-}
-
-/// This node as a listing needs it.
-pub fn page_node(state: &ServerState) -> PageNode {
-    PageNode {
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        ids: state.get_ctx().node_and_realm(),
-    }
-}
-
-/// The caller's bearer token, which other members check themselves.
-pub(crate) fn bearer_access(bearer: Option<&ValidatedBearer>) -> MemberAccess {
-    let secret = |bearer: &ValidatedBearer| {
-        SharedSecret::new(SecretBytes::new(bearer.as_str().as_bytes().to_vec()))
-    };
-    MemberAccess::Bearer(bearer.map(secret))
-}
-
-/// One page of `info`'s objects on this node: local for an ordinary bucket, merged across the
-/// key ranges of a distributed one. With a caller, only what that caller may read shows.
-pub async fn object_page(
-    state: &ServerState,
-    info: &BucketInfo,
-    caller: (Option<&ValidatedBearer>, Option<pages::Caller<'_>>),
-    request: ListRequest,
-) -> ServerResult<ObjectListResponse> {
-    run_page(state, info, caller, None, request).await
-}
-
-async fn run_page(
-    state: &ServerState,
-    info: &BucketInfo,
-    (bearer, caller): (Option<&ValidatedBearer>, Option<pages::Caller<'_>>),
-    loaded: Option<Arc<BucketAccess>>,
-    request: ListRequest,
-) -> ServerResult<ObjectListResponse> {
-    let bucket = request.bucket.clone();
-    let access = bearer_access(bearer);
-    let node = page_node(state);
-    let mut list = ObjectPageOperation::<ObjectOutput>::new(node, access, info, caller, request);
-    if let Some(loaded) = loaded {
-        list = list.with_access(loaded);
-    }
-    let page = drive(list, &state.get_ctx()).await;
-    Ok(listed(bucket, page.map_err(page_error)?))
-}
-
-/// The range bounds a relayed request names, when this member lists every key inside them.
-async fn relayed_bounds(
-    state: &ServerState,
-    info: &BucketInfo,
-    headers: &HeaderMap,
-    query: &ObjectListQuery,
-) -> ServerResult<Option<(String, Option<String>)>> {
-    let Some(lower) = query.lower.clone() else {
-        return match query.upper.is_some() {
-            true => Err(ServerError::BadRequestReason("upper needs lower".into())),
-            false => Ok(None),
-        };
-    };
-    let Some(binding) = info.distribution.as_ref() else {
-        return Err(ServerError::BadRequestReason(
-            "range bounds apply only to distributed buckets".into(),
-        ));
-    };
-    relayed_set(info, headers)?;
-    if !headers.contains_key(RELAY_HOP_HEADER) {
-        return Err(ServerError::BadRequestReason(
-            "range bounds are only accepted from another member".into(),
-        ));
-    }
-    let upper = query.upper.clone();
-    let context = state.get_ctx();
-    let held = match drive(
-        lists_interval(binding, &lower, upper.as_deref()),
-        context.as_ref(),
-    )
-    .await
-    {
-        Ok(false) if query.copy == Some(true) => {
-            drive(
-                copies_interval(binding, &lower, upper.as_deref()),
-                context.as_ref(),
-            )
-            .await
-        }
-        held => held,
-    };
-    match held {
-        Ok(true) => Ok(Some((lower, upper))),
-        Ok(false) => Err(ServerError::ServiceUnavailableReason(
-            "this member does not list the named key range".into(),
-        )),
-        Err(error) => Err(ServerError::from(error)),
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/data/buckets/{bucket}/objects",
@@ -344,6 +207,143 @@ pub async fn list_objects(
     )
     .await?;
     Ok(Json(page))
+}
+
+/// The range bounds a relayed request names, when this member lists every key inside them.
+async fn relayed_bounds(
+    state: &ServerState,
+    info: &BucketInfo,
+    headers: &HeaderMap,
+    query: &ObjectListQuery,
+) -> ServerResult<Option<(String, Option<String>)>> {
+    let Some(lower) = query.lower.clone() else {
+        return match query.upper.is_some() {
+            true => Err(ServerError::BadRequestReason("upper needs lower".into())),
+            false => Ok(None),
+        };
+    };
+    let Some(binding) = info.distribution.as_ref() else {
+        return Err(ServerError::BadRequestReason(
+            "range bounds apply only to distributed buckets".into(),
+        ));
+    };
+    relayed_set(info, headers)?;
+    if !headers.contains_key(RELAY_HOP_HEADER) {
+        return Err(ServerError::BadRequestReason(
+            "range bounds are only accepted from another member".into(),
+        ));
+    }
+    let upper = query.upper.clone();
+    let context = state.get_ctx();
+    let held = match drive(
+        lists_interval(binding, &lower, upper.as_deref()),
+        context.as_ref(),
+    )
+    .await
+    {
+        Ok(false) if query.copy == Some(true) => {
+            drive(
+                copies_interval(binding, &lower, upper.as_deref()),
+                context.as_ref(),
+            )
+            .await
+        }
+        held => held,
+    };
+    match held {
+        Ok(true) => Ok(Some((lower, upper))),
+        Ok(false) => Err(ServerError::ServiceUnavailableReason(
+            "this member does not list the named key range".into(),
+        )),
+        Err(error) => Err(ServerError::from(error)),
+    }
+}
+
+/// One page of `info`'s objects on this node: local for an ordinary bucket, merged across the
+/// key ranges of a distributed one. With a caller, only what that caller may read shows.
+pub async fn object_page(
+    state: &ServerState,
+    info: &BucketInfo,
+    caller: (Option<&ValidatedBearer>, Option<pages::Caller<'_>>),
+    request: ListRequest,
+) -> ServerResult<ObjectListResponse> {
+    run_page(state, info, caller, None, request).await
+}
+
+async fn run_page(
+    state: &ServerState,
+    info: &BucketInfo,
+    (bearer, caller): (Option<&ValidatedBearer>, Option<pages::Caller<'_>>),
+    loaded: Option<Arc<BucketAccess>>,
+    request: ListRequest,
+) -> ServerResult<ObjectListResponse> {
+    let bucket = request.bucket.clone();
+    let access = bearer_access(bearer);
+    let node = page_node(state);
+    let mut list = ObjectPageOperation::<ObjectOutput>::new(node, access, info, caller, request);
+    if let Some(loaded) = loaded {
+        list = list.with_access(loaded);
+    }
+    let page = drive(list, &state.get_ctx()).await;
+    Ok(listed(bucket, page.map_err(page_error)?))
+}
+
+fn listed(bucket: String, page: ObjectPage<ObjectOutput>) -> ObjectListResponse {
+    ObjectListResponse {
+        bucket,
+        objects: page.objects,
+        prefixes: page.prefixes,
+        next_cursor: page.next_cursor,
+        stale_ranges: page.stale_ranges,
+    }
+}
+
+pub fn page_error(error: PageError) -> ServerError {
+    match error {
+        PageError::Cursor => ServerError::BadRequestReason(error.to_string()),
+        PageError::Unanswered { .. } => ServerError::ServiceUnavailableReason(error.to_string()),
+        PageError::Guard(error) => ServerError::from(error),
+        PageError::Internal(error) => ServerError::InternalError(error.into()),
+        PageError::Relay(refusal) => refusal_error(refusal),
+    }
+}
+
+/// A holder's refusal as this node's answer.
+fn refusal_error(refusal: RangeRefusal) -> ServerError {
+    let RangeRefusal {
+        node_id,
+        status,
+        message,
+        ..
+    } = refusal;
+    match status {
+        400 => ServerError::BadRequestMessage(message),
+        401 => ServerError::Unauthorized,
+        403 => ServerError::Forbidden,
+        404 => ServerError::NotFound,
+        409 => ServerError::Conflict(message),
+        503 => ServerError::ServiceUnavailableReason(message),
+        _ => ServerError::BadGatewayReason(format!(
+            "coordinator node {node_id} answered {status}: {message}"
+        )),
+    }
+}
+
+/// The caller's bearer token, which other members check themselves.
+pub(crate) fn bearer_access(bearer: Option<&ValidatedBearer>) -> MemberAccess {
+    let secret = |bearer: &ValidatedBearer| {
+        SharedSecret::new(SecretBytes::new(bearer.as_str().as_bytes().to_vec()))
+    };
+    MemberAccess::Bearer(bearer.map(secret))
+}
+
+/// This node as a listing needs it.
+pub fn page_node(state: &ServerState) -> PageNode {
+    PageNode {
+        realm_id: state.get_realm_id(),
+        node_id: state.get_node_id(),
+        ids: state.get_ctx().node_and_realm(),
+    }
 }
 
 #[cfg(test)]

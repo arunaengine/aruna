@@ -20,6 +20,51 @@ pub use aruna_api_work::routes::*;
 // Temporary aliases for the pre-family module paths; the access, execution
 // and storage families own these modules now. Remove once consumers migrate.
 
+pub fn rest_router(state: Arc<ServerState>) -> Router {
+    let (router, _) = rest_api().split_for_parts();
+    router
+        .layer(from_fn_with_state(
+            state.clone(),
+            management_relay::relay_middleware,
+        ))
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::features::gate_middleware,
+        ))
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::rate_limit::principal_middleware,
+        ))
+        .layer(from_fn_with_state(state.clone(), auth_middleware))
+        .layer(axum::middleware::from_fn(git::credentials))
+        .layer(from_fn_with_state(
+            state.clone(),
+            request_tracing_middleware,
+        ))
+        .layer(axum::middleware::from_fn(crate::object_key::middleware))
+        .with_state(state)
+}
+
+/// The Iceberg REST catalog, behind the same authentication, limits and tracing as REST.
+pub fn iceberg_router(state: Arc<ServerState>) -> Router {
+    iceberg::routes()
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::rate_limit::principal_middleware,
+        ))
+        .layer(from_fn_with_state(state.clone(), auth_middleware))
+        .layer(from_fn_with_state(
+            state.clone(),
+            request_tracing_middleware,
+        ))
+        .with_state(state)
+}
+
+/// The co-registered REST operations, merged into `ApiDoc` and served by Swagger UI.
+pub fn rest_openapi() -> OpenApi {
+    rest_api().into_openapi()
+}
+
 /// The single REST source: every route is registered from a `#[utoipa::path]`
 /// handler, so the runtime router and the generated document cannot diverge.
 fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
@@ -125,51 +170,6 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(execution::tes::router())
         .merge(access::tokens::router())
         .merge(access::users::router())
-}
-
-pub fn rest_router(state: Arc<ServerState>) -> Router {
-    let (router, _) = rest_api().split_for_parts();
-    router
-        .layer(from_fn_with_state(
-            state.clone(),
-            management_relay::relay_middleware,
-        ))
-        .layer(from_fn_with_state(
-            state.clone(),
-            crate::features::gate_middleware,
-        ))
-        .layer(from_fn_with_state(
-            state.clone(),
-            crate::rate_limit::principal_middleware,
-        ))
-        .layer(from_fn_with_state(state.clone(), auth_middleware))
-        .layer(axum::middleware::from_fn(git::credentials))
-        .layer(from_fn_with_state(
-            state.clone(),
-            request_tracing_middleware,
-        ))
-        .layer(axum::middleware::from_fn(crate::object_key::middleware))
-        .with_state(state)
-}
-
-/// The Iceberg REST catalog, behind the same authentication, limits and tracing as REST.
-pub fn iceberg_router(state: Arc<ServerState>) -> Router {
-    iceberg::routes()
-        .layer(from_fn_with_state(
-            state.clone(),
-            crate::rate_limit::principal_middleware,
-        ))
-        .layer(from_fn_with_state(state.clone(), auth_middleware))
-        .layer(from_fn_with_state(
-            state.clone(),
-            request_tracing_middleware,
-        ))
-        .with_state(state)
-}
-
-/// The co-registered REST operations, merged into `ApiDoc` and served by Swagger UI.
-pub fn rest_openapi() -> OpenApi {
-    rest_api().into_openapi()
 }
 
 #[cfg(test)]

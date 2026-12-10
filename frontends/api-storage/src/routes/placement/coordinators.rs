@@ -43,6 +43,84 @@ impl SpreadCursor {
     }
 }
 
+/// Runs one pass on every coordinator whose pass has not ended, this node through `local` and the
+/// others with the caller's bearer token, where each checks the caller again on its own path.
+pub(super) async fn run_spread(
+    state: &ServerState,
+    bucket: &str,
+    binding: &DistributionBinding,
+    bearer: Option<&ValidatedBearer>,
+    request: &BulkRunRequest,
+    local: impl AsyncFnOnce(Option<String>) -> ServerResult<BulkRunResponse>,
+) -> ServerResult<BulkRunResponse> {
+    let plan = plan(state, binding, request.cursor.as_deref()).await?;
+    let path = bucket_path(bucket, "runs");
+    let mut local = Some(local);
+    let mut results = Vec::with_capacity(plan.asks.len());
+    for (forward, position) in plan.asks {
+        let here = forward.node_id == state.get_node_id();
+        let answer = match local.take_if(|_| here) {
+            Some(run) => run(position).await,
+            None => {
+                let asked = BulkRunRequest {
+                    operation_id: request.operation_id.clone(),
+                    limit: request.limit,
+                    cursor: position,
+                };
+                relay_json::<BulkRunResponse>(state, &forward, &path, bearer, &asked)
+                    .await
+                    .map(|(_, answer)| answer)
+            }
+        };
+        results.push((forward.node_id, answer));
+    }
+    let spread = collect(plan.cursor, results)?;
+    join(request, spread.answers, spread.cursor, spread.unreached)
+}
+
+/// Reads one coverage page from every coordinator whose scan has not ended and joins them, so
+/// the report covers the whole bucket and names the coordinators that did not answer.
+pub(super) async fn coverage_spread(
+    state: &ServerState,
+    bucket: &str,
+    binding: &DistributionBinding,
+    bearer: Option<&ValidatedBearer>,
+    query: &CoverageQuery,
+    local: impl AsyncFnOnce(Option<String>) -> ServerResult<CoverageResponse>,
+) -> ServerResult<CoverageResponse> {
+    let plan = plan(state, binding, query.cursor.as_deref()).await?;
+    let base = bucket_path(bucket, "coverage");
+    let mut local = Some(local);
+    let mut results = Vec::with_capacity(plan.asks.len());
+    for (forward, position) in plan.asks {
+        let here = forward.node_id == state.get_node_id();
+        let answer = match local.take_if(|_| here) {
+            Some(read) => read(position).await,
+            None => {
+                let path = coverage_path(&base, query, position.as_deref());
+                match relay_get::<CoverageResponse>(
+                    state,
+                    &forward,
+                    &path,
+                    bearer,
+                    HeaderMap::new(),
+                )
+                .await
+                {
+                    Ok(Some(answer)) => Ok(answer),
+                    Ok(None) => Err(ServerError::ServiceUnavailableReason(format!(
+                        "node {} is not reachable",
+                        forward.node_id
+                    ))),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        results.push((forward.node_id, answer));
+    }
+    join_coverage(bucket, collect(plan.cursor, results)?)
+}
+
 /// The nodes that coordinate a range of the set, from this node's record, each with one range.
 pub(super) async fn coordinators(
     state: &ServerState,
@@ -81,6 +159,11 @@ pub(super) async fn set_members(
         .map_err(ServerError::from)?;
     let members = &view.snapshot().config.members;
     Ok(members.iter().map(|member| member.node_id).collect())
+}
+
+pub(super) fn bucket_path(bucket: &str, route: &str) -> String {
+    let bucket: String = url::form_urlencoded::byte_serialize(bucket.as_bytes()).collect();
+    format!("/data/buckets/{bucket}/placement/{route}")
 }
 
 /// A coordinator's answer, as far as the spread needs it: where its own pass goes on.
@@ -178,44 +261,42 @@ fn collect<T: Paged>(
     })
 }
 
-pub(super) fn bucket_path(bucket: &str, route: &str) -> String {
-    let bucket: String = url::form_urlencoded::byte_serialize(bucket.as_bytes()).collect();
-    format!("/data/buckets/{bucket}/placement/{route}")
-}
-
-/// Runs one pass on every coordinator whose pass has not ended, this node through `local` and the
-/// others with the caller's bearer token, where each checks the caller again on its own path.
-pub(super) async fn run_spread(
-    state: &ServerState,
-    bucket: &str,
-    binding: &DistributionBinding,
-    bearer: Option<&ValidatedBearer>,
+/// One answer for the whole bucket: counts add up and the run is complete once every
+/// coordinator's pass reached its end.
+fn join(
     request: &BulkRunRequest,
-    local: impl AsyncFnOnce(Option<String>) -> ServerResult<BulkRunResponse>,
+    answers: Vec<BulkRunResponse>,
+    cursor: SpreadCursor,
+    unreached: Vec<String>,
 ) -> ServerResult<BulkRunResponse> {
-    let plan = plan(state, binding, request.cursor.as_deref()).await?;
-    let path = bucket_path(bucket, "runs");
-    let mut local = Some(local);
-    let mut results = Vec::with_capacity(plan.asks.len());
-    for (forward, position) in plan.asks {
-        let here = forward.node_id == state.get_node_id();
-        let answer = match local.take_if(|_| here) {
-            Some(run) => run(position).await,
-            None => {
-                let asked = BulkRunRequest {
-                    operation_id: request.operation_id.clone(),
-                    limit: request.limit,
-                    cursor: position,
-                };
-                relay_json::<BulkRunResponse>(state, &forward, &path, bearer, &asked)
-                    .await
-                    .map(|(_, answer)| answer)
-            }
-        };
-        results.push((forward.node_id, answer));
-    }
-    let spread = collect(plan.cursor, results)?;
-    join(request, spread.answers, spread.cursor, spread.unreached)
+    let complete = cursor.next.is_empty() && unreached.is_empty();
+    let status = if answers.iter().any(|answer| answer.status == "superseded") {
+        "superseded"
+    } else if complete && answers.iter().all(|answer| answer.status == "completed") {
+        "completed"
+    } else {
+        "active"
+    };
+    let first = answers.first();
+    Ok(BulkRunResponse {
+        operation_id: request.operation_id.clone(),
+        status: status.to_string(),
+        generation: first.map_or(0, |answer| answer.generation),
+        target_policies: first
+            .map(|answer| answer.target_policies.clone())
+            .unwrap_or_default(),
+        observed: answers.iter().map(|answer| answer.observed).sum(),
+        covered: answers.iter().map(|answer| answer.covered).sum(),
+        minted: answers.iter().map(|answer| answer.minted).sum(),
+        replanned: answers.iter().map(|answer| answer.replanned).sum(),
+        blocked: answers
+            .iter()
+            .flat_map(|answer| answer.blocked.clone())
+            .collect(),
+        cursor: (!complete).then(|| cursor.encode()).transpose()?,
+        complete,
+        unreached,
+    })
 }
 
 /// The coverage route on another node with the caller's query and that node's own position.
@@ -231,49 +312,6 @@ fn coverage_path(base: &str, query: &CoverageQuery, cursor: Option<&str>) -> Str
         asked.append_pair("cursor", cursor);
     }
     format!("{base}?{}", asked.finish())
-}
-
-/// Reads one coverage page from every coordinator whose scan has not ended and joins them, so
-/// the report covers the whole bucket and names the coordinators that did not answer.
-pub(super) async fn coverage_spread(
-    state: &ServerState,
-    bucket: &str,
-    binding: &DistributionBinding,
-    bearer: Option<&ValidatedBearer>,
-    query: &CoverageQuery,
-    local: impl AsyncFnOnce(Option<String>) -> ServerResult<CoverageResponse>,
-) -> ServerResult<CoverageResponse> {
-    let plan = plan(state, binding, query.cursor.as_deref()).await?;
-    let base = bucket_path(bucket, "coverage");
-    let mut local = Some(local);
-    let mut results = Vec::with_capacity(plan.asks.len());
-    for (forward, position) in plan.asks {
-        let here = forward.node_id == state.get_node_id();
-        let answer = match local.take_if(|_| here) {
-            Some(read) => read(position).await,
-            None => {
-                let path = coverage_path(&base, query, position.as_deref());
-                match relay_get::<CoverageResponse>(
-                    state,
-                    &forward,
-                    &path,
-                    bearer,
-                    HeaderMap::new(),
-                )
-                .await
-                {
-                    Ok(Some(answer)) => Ok(answer),
-                    Ok(None) => Err(ServerError::ServiceUnavailableReason(format!(
-                        "node {} is not reachable",
-                        forward.node_id
-                    ))),
-                    Err(error) => Err(error),
-                }
-            }
-        };
-        results.push((forward.node_id, answer));
-    }
-    join_coverage(bucket, collect(plan.cursor, results)?)
 }
 
 /// One coverage report for the whole bucket: counts and gaps add up, and the limits drop the
@@ -316,44 +354,6 @@ fn join_coverage(bucket: &str, spread: Spread<CoverageResponse>) -> ServerResult
         complete,
         limits: limits.into_iter().collect(),
         unreached: spread.unreached,
-    })
-}
-
-/// One answer for the whole bucket: counts add up and the run is complete once every
-/// coordinator's pass reached its end.
-fn join(
-    request: &BulkRunRequest,
-    answers: Vec<BulkRunResponse>,
-    cursor: SpreadCursor,
-    unreached: Vec<String>,
-) -> ServerResult<BulkRunResponse> {
-    let complete = cursor.next.is_empty() && unreached.is_empty();
-    let status = if answers.iter().any(|answer| answer.status == "superseded") {
-        "superseded"
-    } else if complete && answers.iter().all(|answer| answer.status == "completed") {
-        "completed"
-    } else {
-        "active"
-    };
-    let first = answers.first();
-    Ok(BulkRunResponse {
-        operation_id: request.operation_id.clone(),
-        status: status.to_string(),
-        generation: first.map_or(0, |answer| answer.generation),
-        target_policies: first
-            .map(|answer| answer.target_policies.clone())
-            .unwrap_or_default(),
-        observed: answers.iter().map(|answer| answer.observed).sum(),
-        covered: answers.iter().map(|answer| answer.covered).sum(),
-        minted: answers.iter().map(|answer| answer.minted).sum(),
-        replanned: answers.iter().map(|answer| answer.replanned).sum(),
-        blocked: answers
-            .iter()
-            .flat_map(|answer| answer.blocked.clone())
-            .collect(),
-        cursor: (!complete).then(|| cursor.encode()).transpose()?,
-        complete,
-        unreached,
     })
 }
 

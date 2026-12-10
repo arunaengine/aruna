@@ -40,62 +40,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(pull_link))
 }
 
-/// Stores a decided review on the link and answers the link as stored.
-async fn refreshed(state: &ServerState, link: &RepositoryLink) -> ServerResult<RepositoryLink> {
-    let context = state.get_ctx();
-    let refresh = RefreshReviewOperation::new(context.node_scope(), link.clone());
-    drive(refresh, context.as_ref()).await.map_err(link_error)
-}
-
-/// Starts a push of the dataset's current revision.
-async fn push_current(
-    context: &DriverContext,
-    link: &RepositoryLink,
-    publish: bool,
-) -> Result<aruna_core::structs::execution::job::identity::JobId, LinkError> {
-    let revision = drive(PushRevisionOperation::new(link.document_id), context).await?;
-    let event = revision_event(revision)?;
-    let push = StartPushOperation::new(context.node_scope(), link.clone(), event, publish);
-    drive(push, context).await
-}
-
-/// Publishing and the push settings act for the creator's repository account, so only the
-/// creator may change them.
-fn ensure_creator(auth: &AuthContext, link: &RepositoryLink) -> ServerResult<()> {
-    if link.created_by != auth.user_id {
-        return Err(ServerError::Forbidden);
-    }
-    Ok(())
-}
-
-/// Push actions do not apply to a link that pulls.
-fn ensure_push(link: &RepositoryLink) -> ServerResult<()> {
-    if link.pull().is_some() {
-        return Err(ServerError::Conflict(
-            "this link pulls from the repository; use the pull route".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Stops the link's running push; the job also stops by itself at its next remote write.
-async fn cancel_push(state: &ServerState, link: &RepositoryLink) {
-    let Some(job_id) = link.active_job else {
-        return;
-    };
-    let runtime = state.jobs_runtime();
-    let context = state.get_ctx();
-    let cancelled = Box::pin(cancel_owned_job(
-        &context,
-        &runtime,
-        link.created_by,
-        job_id,
-    ));
-    if let Err(error) = cancelled.await {
-        tracing::warn!(%job_id, %error, "Cancelling the link push failed");
-    }
-}
-
 #[utoipa::path(
     get, path = "/metadata/{document_id}/repository/links/{link_id}", tag = "metadata/repository",
     summary = "Read one repository link",
@@ -543,4 +487,60 @@ pub async fn pull_link(
         .await
         .map_err(link_error)?;
     job_response(&state, job_id).await
+}
+
+/// Publishing and the push settings act for the creator's repository account, so only the
+/// creator may change them.
+fn ensure_creator(auth: &AuthContext, link: &RepositoryLink) -> ServerResult<()> {
+    if link.created_by != auth.user_id {
+        return Err(ServerError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Stops the link's running push; the job also stops by itself at its next remote write.
+async fn cancel_push(state: &ServerState, link: &RepositoryLink) {
+    let Some(job_id) = link.active_job else {
+        return;
+    };
+    let runtime = state.jobs_runtime();
+    let context = state.get_ctx();
+    let cancelled = Box::pin(cancel_owned_job(
+        &context,
+        &runtime,
+        link.created_by,
+        job_id,
+    ));
+    if let Err(error) = cancelled.await {
+        tracing::warn!(%job_id, %error, "Cancelling the link push failed");
+    }
+}
+
+/// Push actions do not apply to a link that pulls.
+fn ensure_push(link: &RepositoryLink) -> ServerResult<()> {
+    if link.pull().is_some() {
+        return Err(ServerError::Conflict(
+            "this link pulls from the repository; use the pull route".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Starts a push of the dataset's current revision.
+async fn push_current(
+    context: &DriverContext,
+    link: &RepositoryLink,
+    publish: bool,
+) -> Result<aruna_core::structs::execution::job::identity::JobId, LinkError> {
+    let revision = drive(PushRevisionOperation::new(link.document_id), context).await?;
+    let event = revision_event(revision)?;
+    let push = StartPushOperation::new(context.node_scope(), link.clone(), event, publish);
+    drive(push, context).await
+}
+
+/// Stores a decided review on the link and answers the link as stored.
+async fn refreshed(state: &ServerState, link: &RepositoryLink) -> ServerResult<RepositoryLink> {
+    let context = state.get_ctx();
+    let refresh = RefreshReviewOperation::new(context.node_scope(), link.clone());
+    drive(refresh, context.as_ref()).await.map_err(link_error)
 }

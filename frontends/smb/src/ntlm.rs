@@ -106,138 +106,6 @@ pub struct Challenge {
     server_challenge: [u8; 8],
 }
 
-impl std::fmt::Debug for Challenge {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Challenge(***)")
-    }
-}
-
-/// A decoded AUTHENTICATE message; nothing in it is trusted before `verify`.
-#[derive(Clone, Debug)]
-pub struct Authenticate {
-    pub user: String,
-    pub domain: String,
-    pub workstation: String,
-    pub flags: u32,
-    nt_response: Vec<u8>,
-    encrypted_key: Vec<u8>,
-    raw: Vec<u8>,
-}
-
-/// The result of a verified AUTHENTICATE message.
-pub struct Verified {
-    pub session_key: Zeroizing<[u8; 16]>,
-    pub mic_present: bool,
-}
-
-impl std::fmt::Debug for Verified {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Verified")
-            .field("mic_present", &self.mic_present)
-            .finish_non_exhaustive()
-    }
-}
-
-fn read_u16(bytes: &[u8], at: usize) -> Result<u16, NtlmError> {
-    let slice = bytes
-        .get(at..at + 2)
-        .ok_or(NtlmError::Malformed("truncated"))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32(bytes: &[u8], at: usize) -> Result<u32, NtlmError> {
-    let slice = bytes
-        .get(at..at + 4)
-        .ok_or(NtlmError::Malformed("truncated"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-/// The payload slice named by a Len/MaxLen/Offset field at `at`, plus its offset.
-fn field_at(bytes: &[u8], at: usize) -> Result<(&[u8], usize), NtlmError> {
-    let length = read_u16(bytes, at)? as usize;
-    let offset = read_u32(bytes, at + 4)? as usize;
-    if length == 0 {
-        return Ok((&[], offset));
-    }
-    let end = offset
-        .checked_add(length)
-        .ok_or(NtlmError::Malformed("field overflow"))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or(NtlmError::Malformed("field out of bounds"))?;
-    Ok((slice, offset))
-}
-
-fn check_header(bytes: &[u8], kind: u32) -> Result<(), NtlmError> {
-    if bytes.len() < 12 || &bytes[..8] != SIGNATURE {
-        return Err(NtlmError::Malformed("signature"));
-    }
-    if read_u32(bytes, 8)? != kind {
-        return Err(NtlmError::Malformed("message type"));
-    }
-    Ok(())
-}
-
-pub(crate) fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 16], NtlmError> {
-    let mut mac =
-        <Hmac<Md5> as hmac::KeyInit>::new_from_slice(key).map_err(|_| NtlmError::KeyLength)?;
-    for part in parts {
-        mac.update(part);
-    }
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&mac.finalize().into_bytes());
-    Ok(out)
-}
-
-/// MD4 of the UTF-16LE secret, the NT one-way function.
-pub(crate) fn nt_hash(secret: &str) -> Zeroizing<[u8; 16]> {
-    let units = Zeroizing::new(utf16_bytes(secret));
-    let mut out = Zeroizing::new([0u8; 16]);
-    out.copy_from_slice(&Md4::digest(units.as_slice()));
-    out
-}
-
-/// NTOWFv2: HMAC-MD5 of the NT hash over UTF-16LE `UPPER(user) || domain`.
-pub(crate) fn response_key(
-    hash: &[u8; 16],
-    user: &str,
-    domain: &str,
-) -> Result<Zeroizing<[u8; 16]>, NtlmError> {
-    let identity = utf16_bytes(&format!("{}{}", user.to_uppercase(), domain));
-    Ok(Zeroizing::new(hmac_md5(hash, &[&identity])?))
-}
-
-pub(crate) fn rc4_apply(key: &[u8], data: &mut [u8]) -> Result<(), NtlmError> {
-    let mut cipher =
-        <Rc4 as rc4::KeyInit>::new_from_slice(key).map_err(|_| NtlmError::KeyLength)?;
-    cipher.apply_keystream(data);
-    Ok(())
-}
-
-/// Reads AV pairs up to MsvAvEOL, failing on a pair that runs past the buffer.
-pub(crate) fn av_pairs(mut bytes: &[u8]) -> Result<Vec<(u16, &[u8])>, NtlmError> {
-    let mut pairs = Vec::new();
-    loop {
-        let id = read_u16(bytes, 0)?;
-        let length = read_u16(bytes, 2)? as usize;
-        let value = bytes
-            .get(4..4 + length)
-            .ok_or(NtlmError::Malformed("AV pair out of bounds"))?;
-        if id == AV_END {
-            return Ok(pairs);
-        }
-        pairs.push((id, value));
-        bytes = &bytes[4 + length..];
-    }
-}
-
-fn push_pair(out: &mut Vec<u8>, id: u16, value: &[u8]) {
-    out.extend_from_slice(&id.to_le_bytes());
-    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
-    out.extend_from_slice(value);
-}
-
 impl Challenge {
     /// Answers a NEGOTIATE message. `timestamp` is the server FILETIME placed in
     /// MsvAvTimestamp, which obliges conforming clients to send a MIC.
@@ -340,18 +208,76 @@ impl Challenge {
     }
 }
 
-/// The MsvAvFlags value of an NTLMv2 client blob, zero when absent.
-fn blob_flags(blob: &[u8]) -> Result<u32, NtlmError> {
-    let pairs = av_pairs(&blob[BLOB_HEADER..])?;
-    for (id, value) in pairs {
-        if id == AV_FLAGS {
-            if value.len() != 4 {
-                return Err(NtlmError::Malformed("MsvAvFlags length"));
-            }
-            return read_u32(value, 0);
-        }
+impl std::fmt::Debug for Challenge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Challenge(***)")
     }
-    Ok(0)
+}
+
+/// A decoded AUTHENTICATE message; nothing in it is trusted before `verify`.
+#[derive(Clone, Debug)]
+pub struct Authenticate {
+    pub user: String,
+    pub domain: String,
+    pub workstation: String,
+    pub flags: u32,
+    nt_response: Vec<u8>,
+    encrypted_key: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+/// The result of a verified AUTHENTICATE message.
+pub struct Verified {
+    pub session_key: Zeroizing<[u8; 16]>,
+    pub mic_present: bool,
+}
+
+impl std::fmt::Debug for Verified {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Verified")
+            .field("mic_present", &self.mic_present)
+            .finish_non_exhaustive()
+    }
+}
+
+/// NTLM session security with extended session security and key exchange, used only for
+/// the SPNEGO mechListMIC of each direction.
+pub struct SessionSecurity {
+    client_sign: Zeroizing<[u8; 16]>,
+    server_sign: Zeroizing<[u8; 16]>,
+    client_seal: Rc4,
+    server_seal: Rc4,
+}
+
+impl SessionSecurity {
+    pub fn new(session_key: &[u8; 16]) -> Result<Self, NtlmError> {
+        let client_key = magic_key(session_key, CLIENT_SEALING);
+        let server_key = magic_key(session_key, SERVER_SEALING);
+        Ok(Self {
+            client_sign: magic_key(session_key, CLIENT_SIGNING),
+            server_sign: magic_key(session_key, SERVER_SIGNING),
+            client_seal: <Rc4 as rc4::KeyInit>::new_from_slice(client_key.as_slice())
+                .map_err(|_| NtlmError::KeyLength)?,
+            server_seal: <Rc4 as rc4::KeyInit>::new_from_slice(server_key.as_slice())
+                .map_err(|_| NtlmError::KeyLength)?,
+        })
+    }
+
+    /// The signature a client produces over `message` with sequence number `sequence`.
+    pub fn client_mic(&mut self, sequence: u32, message: &[u8]) -> Result<[u8; 16], NtlmError> {
+        seal_mac(&self.client_sign, &mut self.client_seal, sequence, message)
+    }
+
+    pub fn server_mic(&mut self, sequence: u32, message: &[u8]) -> Result<[u8; 16], NtlmError> {
+        seal_mac(&self.server_sign, &mut self.server_seal, sequence, message)
+    }
+}
+
+impl std::fmt::Debug for SessionSecurity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SessionSecurity(***)")
+    }
 }
 
 /// Decodes an AUTHENTICATE message and refuses anonymous, guest and NTLMv1 logons.
@@ -406,19 +332,103 @@ pub fn parse_authenticate(bytes: &[u8]) -> Result<Authenticate, NtlmError> {
     })
 }
 
-/// NTLM session security with extended session security and key exchange, used only for
-/// the SPNEGO mechListMIC of each direction.
-pub struct SessionSecurity {
-    client_sign: Zeroizing<[u8; 16]>,
-    server_sign: Zeroizing<[u8; 16]>,
-    client_seal: Rc4,
-    server_seal: Rc4,
+pub(crate) fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 16], NtlmError> {
+    let mut mac =
+        <Hmac<Md5> as hmac::KeyInit>::new_from_slice(key).map_err(|_| NtlmError::KeyLength)?;
+    for part in parts {
+        mac.update(part);
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&mac.finalize().into_bytes());
+    Ok(out)
 }
 
-impl std::fmt::Debug for SessionSecurity {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SessionSecurity(***)")
+/// MD4 of the UTF-16LE secret, the NT one-way function.
+pub(crate) fn nt_hash(secret: &str) -> Zeroizing<[u8; 16]> {
+    let units = Zeroizing::new(utf16_bytes(secret));
+    let mut out = Zeroizing::new([0u8; 16]);
+    out.copy_from_slice(&Md4::digest(units.as_slice()));
+    out
+}
+
+/// NTOWFv2: HMAC-MD5 of the NT hash over UTF-16LE `UPPER(user) || domain`.
+pub(crate) fn response_key(
+    hash: &[u8; 16],
+    user: &str,
+    domain: &str,
+) -> Result<Zeroizing<[u8; 16]>, NtlmError> {
+    let identity = utf16_bytes(&format!("{}{}", user.to_uppercase(), domain));
+    Ok(Zeroizing::new(hmac_md5(hash, &[&identity])?))
+}
+
+pub(crate) fn rc4_apply(key: &[u8], data: &mut [u8]) -> Result<(), NtlmError> {
+    let mut cipher =
+        <Rc4 as rc4::KeyInit>::new_from_slice(key).map_err(|_| NtlmError::KeyLength)?;
+    cipher.apply_keystream(data);
+    Ok(())
+}
+
+/// Reads AV pairs up to MsvAvEOL, failing on a pair that runs past the buffer.
+pub(crate) fn av_pairs(mut bytes: &[u8]) -> Result<Vec<(u16, &[u8])>, NtlmError> {
+    let mut pairs = Vec::new();
+    loop {
+        let id = read_u16(bytes, 0)?;
+        let length = read_u16(bytes, 2)? as usize;
+        let value = bytes
+            .get(4..4 + length)
+            .ok_or(NtlmError::Malformed("AV pair out of bounds"))?;
+        if id == AV_END {
+            return Ok(pairs);
+        }
+        pairs.push((id, value));
+        bytes = &bytes[4 + length..];
     }
+}
+
+/// The MsvAvFlags value of an NTLMv2 client blob, zero when absent.
+fn blob_flags(blob: &[u8]) -> Result<u32, NtlmError> {
+    let pairs = av_pairs(&blob[BLOB_HEADER..])?;
+    for (id, value) in pairs {
+        if id == AV_FLAGS {
+            if value.len() != 4 {
+                return Err(NtlmError::Malformed("MsvAvFlags length"));
+            }
+            return read_u32(value, 0);
+        }
+    }
+    Ok(0)
+}
+
+fn check_header(bytes: &[u8], kind: u32) -> Result<(), NtlmError> {
+    if bytes.len() < 12 || &bytes[..8] != SIGNATURE {
+        return Err(NtlmError::Malformed("signature"));
+    }
+    if read_u32(bytes, 8)? != kind {
+        return Err(NtlmError::Malformed("message type"));
+    }
+    Ok(())
+}
+
+/// The payload slice named by a Len/MaxLen/Offset field at `at`, plus its offset.
+fn field_at(bytes: &[u8], at: usize) -> Result<(&[u8], usize), NtlmError> {
+    let length = read_u16(bytes, at)? as usize;
+    let offset = read_u32(bytes, at + 4)? as usize;
+    if length == 0 {
+        return Ok((&[], offset));
+    }
+    let end = offset
+        .checked_add(length)
+        .ok_or(NtlmError::Malformed("field overflow"))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(NtlmError::Malformed("field out of bounds"))?;
+    Ok((slice, offset))
+}
+
+fn push_pair(out: &mut Vec<u8>, id: u16, value: &[u8]) {
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value);
 }
 
 fn magic_key(session_key: &[u8; 16], magic: &[u8]) -> Zeroizing<[u8; 16]> {
@@ -447,28 +457,18 @@ fn seal_mac(
     Ok(out)
 }
 
-impl SessionSecurity {
-    pub fn new(session_key: &[u8; 16]) -> Result<Self, NtlmError> {
-        let client_key = magic_key(session_key, CLIENT_SEALING);
-        let server_key = magic_key(session_key, SERVER_SEALING);
-        Ok(Self {
-            client_sign: magic_key(session_key, CLIENT_SIGNING),
-            server_sign: magic_key(session_key, SERVER_SIGNING),
-            client_seal: <Rc4 as rc4::KeyInit>::new_from_slice(client_key.as_slice())
-                .map_err(|_| NtlmError::KeyLength)?,
-            server_seal: <Rc4 as rc4::KeyInit>::new_from_slice(server_key.as_slice())
-                .map_err(|_| NtlmError::KeyLength)?,
-        })
-    }
+fn read_u16(bytes: &[u8], at: usize) -> Result<u16, NtlmError> {
+    let slice = bytes
+        .get(at..at + 2)
+        .ok_or(NtlmError::Malformed("truncated"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
 
-    /// The signature a client produces over `message` with sequence number `sequence`.
-    pub fn client_mic(&mut self, sequence: u32, message: &[u8]) -> Result<[u8; 16], NtlmError> {
-        seal_mac(&self.client_sign, &mut self.client_seal, sequence, message)
-    }
-
-    pub fn server_mic(&mut self, sequence: u32, message: &[u8]) -> Result<[u8; 16], NtlmError> {
-        seal_mac(&self.server_sign, &mut self.server_seal, sequence, message)
-    }
+fn read_u32(bytes: &[u8], at: usize) -> Result<u32, NtlmError> {
+    let slice = bytes
+        .get(at..at + 4)
+        .ok_or(NtlmError::Malformed("truncated"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 #[cfg(test)]

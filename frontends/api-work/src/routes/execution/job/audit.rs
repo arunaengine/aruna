@@ -106,126 +106,6 @@ pub struct JobAuditResponse {
     pub partial: bool,
 }
 
-fn parse_range(scope: Option<&str>) -> ServerResult<(AuditRange, &'static str)> {
-    match scope {
-        None | Some("family") => Ok((AuditRange::Family, "family")),
-        Some("submission") => Ok((AuditRange::Submission, "submission")),
-        Some(_) => Err(ServerError::BadRequest),
-    }
-}
-
-/// Both bounds are the record store's own, validated before any read starts.
-fn parse_paging(query: &AuditQuery) -> ServerResult<AuditPaging> {
-    let cursor = query
-        .cursor
-        .as_deref()
-        .map(aruna_core::cursor::decode)
-        .transpose()
-        .map_err(|_| ServerError::BadRequest)?;
-    AuditPaging::new(cursor, query.limit)
-        .map_err(|error| ServerError::BadRequestReason(error.to_string()))
-}
-
-/// Projects one record. Publishers, executors, schedulers and signatures are
-/// dropped: the audit answers what happened, never who may be reached.
-fn audit_record(
-    envelope: &JobRecordEnvelope,
-    family_digest: &[u8; 32],
-    canonical: JobId,
-    output_endpoints: &BTreeMap<NodeId, String>,
-) -> Option<JobAuditRecord> {
-    let digest = envelope.record.digest().ok().map(|digest| hex32(&digest))?;
-    let record_family = envelope.family();
-    let mut record = JobAuditRecord {
-        kind: kind_name(&envelope.record).to_string(),
-        digest,
-        request_digest: hex32(&record_family.request_digest),
-        conflicting_family: &record_family.request_digest != family_digest,
-        job_id: None,
-        canonical_alias: None,
-        execution_id: None,
-        sequence: None,
-        state: None,
-        spec_digest: None,
-        plan_digest: None,
-        outputs: Vec::new(),
-        at_ms: 0,
-    };
-    match &envelope.record {
-        JobFamilyRecord::Spec(spec) => {
-            record.job_id = Some(spec.job_id.to_string());
-            record.spec_digest = Some(hex32(&spec.spec_digest));
-            record.at_ms = spec.created_at_ms;
-        }
-        JobFamilyRecord::Claim(claim) => {
-            record.job_id = Some(claim.job_id.to_string());
-            record.canonical_alias = Some(claim.job_id == canonical);
-            record.spec_digest = Some(hex32(&claim.spec_digest));
-            record.at_ms = claim.accepted_at_ms;
-        }
-        JobFamilyRecord::Budget(budget) => {
-            record.spec_digest = Some(hex32(&budget.source_spec_digest));
-            record.sequence = Some(u64::from(budget.max_launches));
-        }
-        JobFamilyRecord::Launch(launch) => {
-            record.job_id = Some(launch.job_id.to_string());
-            record.sequence = Some(u64::from(launch.scheduler_seq));
-            record.plan_digest = Some(hex32(&launch.plan_digest));
-            record.spec_digest = Some(hex32(&launch.spec_digest));
-            record.at_ms = launch.created_at_ms;
-        }
-        JobFamilyRecord::Receipt(receipt) => {
-            record.job_id = Some(receipt.job_id.to_string());
-            record.execution_id = Some(receipt.execution_id.to_string());
-            record.spec_digest = Some(hex32(&receipt.spec_digest));
-            record.at_ms = receipt.accepted_at_ms;
-        }
-        JobFamilyRecord::Update(update) => {
-            record.execution_id = Some(update.execution_id.to_string());
-            record.sequence = Some(update.sequence);
-            record.state = Some(update.state.name().to_string());
-            record.at_ms = update.observed_at_ms;
-        }
-        JobFamilyRecord::Output(output) => {
-            record.job_id = Some(output.job_id.to_string());
-            record.execution_id = Some(output.execution_id.to_string());
-            // An unknown endpoint must not withhold the audited record itself.
-            record.outputs = output
-                .outputs
-                .as_slice()
-                .iter()
-                .map(|output| output_response(output, output_endpoints.get(&output.node_id)))
-                .collect();
-            record.at_ms = output.committed_at_ms;
-        }
-        JobFamilyRecord::Cancel(cancel) => {
-            record.job_id = Some(cancel.job_id.to_string());
-            record.spec_digest = Some(hex32(&cancel.spec_digest));
-            record.at_ms = cancel.requested_at_ms;
-        }
-        JobFamilyRecord::Stop(stop) => {
-            record.execution_id = Some(stop.execution_id.to_string());
-            record.sequence = Some(stop.update_sequence);
-            record.at_ms = stop.stopped_at_ms;
-        }
-    }
-    Some(record)
-}
-
-fn kind_name(record: &JobFamilyRecord) -> &'static str {
-    match record {
-        JobFamilyRecord::Spec(_) => "spec",
-        JobFamilyRecord::Claim(_) => "claim",
-        JobFamilyRecord::Budget(_) => "budget",
-        JobFamilyRecord::Launch(_) => "launch",
-        JobFamilyRecord::Receipt(_) => "receipt",
-        JobFamilyRecord::Update(_) => "update",
-        JobFamilyRecord::Output(_) => "output",
-        JobFamilyRecord::Cancel(_) => "cancel",
-        JobFamilyRecord::Stop(_) => "stop",
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/compute/jobs/{job_id}/audit",
@@ -392,6 +272,126 @@ pub async fn get_job_audit(
             partial: report.partial,
         }),
     ))
+}
+
+fn parse_range(scope: Option<&str>) -> ServerResult<(AuditRange, &'static str)> {
+    match scope {
+        None | Some("family") => Ok((AuditRange::Family, "family")),
+        Some("submission") => Ok((AuditRange::Submission, "submission")),
+        Some(_) => Err(ServerError::BadRequest),
+    }
+}
+
+/// Both bounds are the record store's own, validated before any read starts.
+fn parse_paging(query: &AuditQuery) -> ServerResult<AuditPaging> {
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(aruna_core::cursor::decode)
+        .transpose()
+        .map_err(|_| ServerError::BadRequest)?;
+    AuditPaging::new(cursor, query.limit)
+        .map_err(|error| ServerError::BadRequestReason(error.to_string()))
+}
+
+/// Projects one record. Publishers, executors, schedulers and signatures are
+/// dropped: the audit answers what happened, never who may be reached.
+fn audit_record(
+    envelope: &JobRecordEnvelope,
+    family_digest: &[u8; 32],
+    canonical: JobId,
+    output_endpoints: &BTreeMap<NodeId, String>,
+) -> Option<JobAuditRecord> {
+    let digest = envelope.record.digest().ok().map(|digest| hex32(&digest))?;
+    let record_family = envelope.family();
+    let mut record = JobAuditRecord {
+        kind: kind_name(&envelope.record).to_string(),
+        digest,
+        request_digest: hex32(&record_family.request_digest),
+        conflicting_family: &record_family.request_digest != family_digest,
+        job_id: None,
+        canonical_alias: None,
+        execution_id: None,
+        sequence: None,
+        state: None,
+        spec_digest: None,
+        plan_digest: None,
+        outputs: Vec::new(),
+        at_ms: 0,
+    };
+    match &envelope.record {
+        JobFamilyRecord::Spec(spec) => {
+            record.job_id = Some(spec.job_id.to_string());
+            record.spec_digest = Some(hex32(&spec.spec_digest));
+            record.at_ms = spec.created_at_ms;
+        }
+        JobFamilyRecord::Claim(claim) => {
+            record.job_id = Some(claim.job_id.to_string());
+            record.canonical_alias = Some(claim.job_id == canonical);
+            record.spec_digest = Some(hex32(&claim.spec_digest));
+            record.at_ms = claim.accepted_at_ms;
+        }
+        JobFamilyRecord::Budget(budget) => {
+            record.spec_digest = Some(hex32(&budget.source_spec_digest));
+            record.sequence = Some(u64::from(budget.max_launches));
+        }
+        JobFamilyRecord::Launch(launch) => {
+            record.job_id = Some(launch.job_id.to_string());
+            record.sequence = Some(u64::from(launch.scheduler_seq));
+            record.plan_digest = Some(hex32(&launch.plan_digest));
+            record.spec_digest = Some(hex32(&launch.spec_digest));
+            record.at_ms = launch.created_at_ms;
+        }
+        JobFamilyRecord::Receipt(receipt) => {
+            record.job_id = Some(receipt.job_id.to_string());
+            record.execution_id = Some(receipt.execution_id.to_string());
+            record.spec_digest = Some(hex32(&receipt.spec_digest));
+            record.at_ms = receipt.accepted_at_ms;
+        }
+        JobFamilyRecord::Update(update) => {
+            record.execution_id = Some(update.execution_id.to_string());
+            record.sequence = Some(update.sequence);
+            record.state = Some(update.state.name().to_string());
+            record.at_ms = update.observed_at_ms;
+        }
+        JobFamilyRecord::Output(output) => {
+            record.job_id = Some(output.job_id.to_string());
+            record.execution_id = Some(output.execution_id.to_string());
+            // An unknown endpoint must not withhold the audited record itself.
+            record.outputs = output
+                .outputs
+                .as_slice()
+                .iter()
+                .map(|output| output_response(output, output_endpoints.get(&output.node_id)))
+                .collect();
+            record.at_ms = output.committed_at_ms;
+        }
+        JobFamilyRecord::Cancel(cancel) => {
+            record.job_id = Some(cancel.job_id.to_string());
+            record.spec_digest = Some(hex32(&cancel.spec_digest));
+            record.at_ms = cancel.requested_at_ms;
+        }
+        JobFamilyRecord::Stop(stop) => {
+            record.execution_id = Some(stop.execution_id.to_string());
+            record.sequence = Some(stop.update_sequence);
+            record.at_ms = stop.stopped_at_ms;
+        }
+    }
+    Some(record)
+}
+
+fn kind_name(record: &JobFamilyRecord) -> &'static str {
+    match record {
+        JobFamilyRecord::Spec(_) => "spec",
+        JobFamilyRecord::Claim(_) => "claim",
+        JobFamilyRecord::Budget(_) => "budget",
+        JobFamilyRecord::Launch(_) => "launch",
+        JobFamilyRecord::Receipt(_) => "receipt",
+        JobFamilyRecord::Update(_) => "update",
+        JobFamilyRecord::Output(_) => "output",
+        JobFamilyRecord::Cancel(_) => "cancel",
+        JobFamilyRecord::Stop(_) => "stop",
+    }
 }
 
 #[cfg(test)]

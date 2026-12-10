@@ -82,288 +82,6 @@ pub(crate) struct Push {
     pub key: String,
 }
 
-fn import_refused(error: ImportError) -> ServerError {
-    let message = error.to_string();
-    match error {
-        ImportError::Denied => {
-            ServerError::Refused(StatusCode::FORBIDDEN, "import_denied", message)
-        }
-        ImportError::Unbound => {
-            ServerError::Refused(StatusCode::FORBIDDEN, "import_denied", message)
-        }
-        ImportError::NoBucket => ServerError::NotFound,
-        ImportError::OtherNode => {
-            ServerError::Refused(StatusCode::CONFLICT, "import_other_node", message)
-        }
-        ImportError::Conflict => {
-            ServerError::Refused(StatusCode::CONFLICT, "import_conflict", message)
-        }
-        ImportError::Expired => transfer_refused(TransferError::BadLifetime),
-        ImportError::Storage(_) => ServerError::ServiceUnavailableReason(message),
-        ImportError::Unreachable(_) => gateway("pull_unreachable", message),
-        ImportError::Refused(_) => {
-            ServerError::Refused(StatusCode::FORBIDDEN, "source_refused", message)
-        }
-    }
-}
-
-fn gateway(code: &'static str, message: String) -> ServerError {
-    ServerError::Refused(StatusCode::BAD_GATEWAY, code, message)
-}
-
-fn admission_refused(error: TransferAdmitError) -> ServerError {
-    let message = error.to_string();
-    match error {
-        TransferAdmitError::Disabled => {
-            ServerError::Refused(StatusCode::FORBIDDEN, "federation_disabled", message)
-        }
-        TransferAdmitError::Rejected(error) => transfer_refused(error),
-        TransferAdmitError::CutOff => {
-            ServerError::Refused(StatusCode::FORBIDDEN, "import_denied", message)
-        }
-        TransferAdmitError::Config(_) => ServerError::ServiceUnavailableReason(message),
-        TransferAdmitError::Sign(_)
-        | TransferAdmitError::NotFinished
-        | TransferAdmitError::UnexpectedEvent => ServerError::InternalError(message.into()),
-    }
-}
-
-fn principal(state: &ServerState, intent: &ImportIntent) -> AuthContext {
-    AuthContext {
-        user_id: intent.principal,
-        realm_id: state.get_realm_id(),
-        path_restrictions: None,
-        session: None,
-    }
-}
-
-/// Admits the intent and grant against the current descriptor, then the import checks of the
-/// intent's principal. `secret` is present when the browser posts it.
-async fn admit(
-    state: &ServerState,
-    intent: &Signed<ImportIntent>,
-    grant: &Signed<ExportGrant>,
-    secret: Option<&[u8]>,
-) -> ServerResult<String> {
-    let admit = AdmitTransferOperation::new(AdmitTransferConfig {
-        realm_id: state.get_realm_id(),
-        intent: intent.clone(),
-        grant: grant.clone(),
-        secret: secret.map(<[u8]>::to_vec),
-        now: unix_timestamp_secs(),
-    });
-    let context = state.get_ctx();
-    let key = drive(admit, &context).await.map_err(admission_refused)?;
-    let (payload, source) = (&intent.payload, Some(grant.payload.source));
-    let authorize = AuthorizeImportOperation::new(
-        principal(state, payload),
-        payload.destination.clone(),
-        source,
-        state.get_node_id(),
-    );
-    drive(authorize, context.as_ref())
-        .await
-        .map_err(import_refused)?;
-    Ok(key)
-}
-
-/// Admits a push from the source realm; `None` without intent and grant headers.
-pub(crate) async fn admit_push(
-    state: &ServerState,
-    headers: &HeaderMap,
-) -> ServerResult<Option<Push>> {
-    let intent = decode_header::<Signed<ImportIntent>>(headers, INTENT_HEADER)?;
-    let grant = grant_header(headers)?;
-    let (intent, grant) = match (intent, grant) {
-        (Some(intent), Some(grant)) => (intent, grant),
-        (None, None) => return Ok(None),
-        _ => return Err(ServerError::Unauthorized),
-    };
-    let key = admit(state, &intent, &grant, None).await?;
-    Ok(Some(Push { intent, grant, key }))
-}
-
-/// The upload an earlier transfer of the same import key left on this node. After an import
-/// used it, the answer still names it, so that import's idempotency key returns the same job.
-/// An upload that expired unused is not returned; the push then stores and binds new bytes.
-pub(crate) async fn pushed_upload(
-    state: &ServerState,
-    push: &Push,
-) -> ServerResult<Option<UploadRoCrateResponse>> {
-    let context = state.get_ctx();
-    let (intent, grant) = (&push.intent.payload, &push.grant.payload);
-    let reuse = ReusableUploadOperation::new(intent.clone(), grant.clone(), &push.key);
-    let Some(upload_id) = drive(reuse, context.as_ref())
-        .await
-        .map_err(import_refused)?
-    else {
-        return Ok(None);
-    };
-    // The source's push confirms its grant again; a paused import resumes with this consent.
-    rebind(state, &push.intent, &push.grant, &push.key, upload_id).await?;
-    let record = aruna_runner::driver::drive(
-        aruna_ops_work::jobs::import::upload_store::ReadUploadOperation::new(upload_id),
-        &context,
-    )
-    .await
-    .map_err(|error| error.0)
-    .map_err(|error| ServerError::InternalError(error.into()))?;
-    let owner_node_url = owner_node_url(state).await?;
-    match record {
-        Some(record) => upload_response(&record, owner_node_url).map(Some),
-        // An import job used the upload; its import key returns that job, never another one.
-        None => Ok(Some(UploadRoCrateResponse {
-            upload_id: upload_id.to_string(),
-            blake3: grant.artifact_blake3.clone(),
-            size: grant.artifact_size,
-            expires_at: Utc::now().to_rfc3339(),
-            owner_node_url,
-        })),
-    }
-}
-
-/// Checks a transferred upload against the grant and binds it to the intent and import key.
-/// When a racing transfer bound its upload first, that one is kept and this spool discarded.
-pub(crate) async fn bind_upload(
-    state: &ServerState,
-    intent: &Signed<ImportIntent>,
-    grant: &Signed<ExportGrant>,
-    key: &str,
-    record: &RoCrateUploadRecord,
-) -> ServerResult<RoCrateUploadRecord> {
-    let expected = &grant.payload;
-    if hex::encode(record.blake3) != expected.artifact_blake3
-        || record.size != expected.artifact_size
-    {
-        return Err(gateway(
-            "artifact_mismatch",
-            "the artifact does not match its grant".to_string(),
-        ));
-    }
-    // Both callers bind right after the source confirmed the grant by a pull or a push.
-    let binding = ImportRecord {
-        intent: intent.clone(),
-        grant: grant.clone(),
-        confirmed: true,
-    };
-    let context = state.get_ctx();
-    let write = WriteImportOperation::new(key, record.upload_id, binding);
-    let bound = drive(write, context.as_ref()).await;
-    if bound == Ok(record.upload_id) {
-        return Ok(record.clone());
-    }
-    // An expired upload is removed by the next hidden sweep; a conflicting winner is a 409.
-    let losing = RoCrateUploadRecord {
-        expires_at_ms: 0,
-        ..record.clone()
-    };
-    aruna_runner::driver::drive(
-        aruna_ops_work::jobs::import::upload_store::WriteUploadOperation::new(losing.clone()),
-        &context,
-    )
-    .await
-    .map_err(|error| error.0)
-    .map_err(ServerError::ServiceUnavailableReason)?;
-    let bound = bound.map_err(import_refused)?;
-    aruna_runner::driver::drive(
-        aruna_ops_work::jobs::import::upload_store::ReadUploadOperation::new(bound),
-        &context,
-    )
-    .await
-    .map_err(|error| error.0)
-    .map_err(|error| ServerError::InternalError(error.into()))?
-    .ok_or(ServerError::NotFound)
-}
-
-/// Replaces the intent and grant of a bound upload with a fresh consent to the same transfer.
-async fn rebind(
-    state: &ServerState,
-    intent: &Signed<ImportIntent>,
-    grant: &Signed<ExportGrant>,
-    key: &str,
-    upload_id: Ulid,
-) -> ServerResult<()> {
-    // Both callers bind right after the source confirmed the grant by a pull or a push.
-    let binding = ImportRecord {
-        intent: intent.clone(),
-        grant: grant.clone(),
-        confirmed: true,
-    };
-    let write = WriteImportOperation::new(key, upload_id, binding);
-    let bound = drive(write, state.get_ctx().as_ref())
-        .await
-        .map_err(import_refused)?;
-    if bound != upload_id {
-        return Err(import_refused(ImportError::Conflict));
-    }
-    Ok(())
-}
-
-/// Sends `method` for the grant's artifact to the source realm through the egress guard.
-async fn source_request(
-    state: &ServerState,
-    method: reqwest::Method,
-    grant: &Signed<ExportGrant>,
-) -> ServerResult<reqwest::Response> {
-    let context = state.get_ctx();
-    let unreachable = |error: String| import_refused(ImportError::Unreachable(error));
-    let blob = context.blob_handle.as_ref().ok_or_else(|| {
-        import_refused(ImportError::Storage("blob handle unavailable".to_string()))
-    })?;
-    let header = header_value(grant)
-        .map_err(|error| import_refused(ImportError::Storage(error.to_string())))?;
-    let response = blob
-        .repository_request(method, grant.payload.artifact_url.clone())
-        .map_err(|error| unreachable(error.to_string()))?
-        .header(GRANT_HEADER, header)
-        .timeout(PULL_TIMEOUT)
-        .send()
-        .await
-        .map_err(|error| unreachable(error.to_string()))?;
-    if !response.status().is_success() {
-        return Err(import_refused(answer_error(response.status())));
-    }
-    Ok(response)
-}
-
-/// A `Sync` byte stream over a response body, as the upload writer needs.
-pub(crate) fn shared_stream(
-    body: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
-) -> BackendStream<Result<bytes::Bytes, aruna_core::stream::StreamError>> {
-    let body = Mutex::new(Box::pin(
-        body.map(|item| item.map_err(std::io::Error::other)),
-    ));
-    BackendStream::new(stream::poll_fn(move |cx| {
-        let mut body = body.lock().unwrap_or_else(|error| error.into_inner());
-        body.as_mut().poll_next(cx)
-    }))
-}
-
-/// Pulls the artifact from the source realm with the grant into a new upload of `intent`'s
-/// principal on this node.
-async fn pull_artifact(
-    state: &ServerState,
-    intent: &Signed<ImportIntent>,
-    grant: &Signed<ExportGrant>,
-) -> ServerResult<RoCrateUploadRecord> {
-    let context = state.get_ctx();
-    let response = source_request(state, reqwest::Method::GET, grant).await?;
-    let expires_at_ms =
-        unix_timestamp_millis().saturating_add(state.rocrate_limits().upload_retention_ms);
-    let config = CreateRoCrateConfig {
-        upload_id: Ulid::generate(),
-        owner: intent.payload.principal,
-        media_type: RoCrateMediaType::Zip,
-        expires_at_ms,
-        max_bytes: grant.payload.artifact_size,
-        deadline: None,
-        blob: shared_stream(response.bytes_stream()),
-    };
-    drive(CreateRoCrateOperation::new(config), &context)
-        .await
-        .map_err(ServerError::from)
-}
-
 #[utoipa::path(
     post,
     path = "/federation/import-intents",
@@ -533,6 +251,288 @@ pub async fn create_import(
         idempotency_key: Some(key),
     };
     submit_import(State(state), UnrestrictedAuth(auth), Json(submit)).await
+}
+
+/// Admits a push from the source realm; `None` without intent and grant headers.
+pub(crate) async fn admit_push(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> ServerResult<Option<Push>> {
+    let intent = decode_header::<Signed<ImportIntent>>(headers, INTENT_HEADER)?;
+    let grant = grant_header(headers)?;
+    let (intent, grant) = match (intent, grant) {
+        (Some(intent), Some(grant)) => (intent, grant),
+        (None, None) => return Ok(None),
+        _ => return Err(ServerError::Unauthorized),
+    };
+    let key = admit(state, &intent, &grant, None).await?;
+    Ok(Some(Push { intent, grant, key }))
+}
+
+/// The upload an earlier transfer of the same import key left on this node. After an import
+/// used it, the answer still names it, so that import's idempotency key returns the same job.
+/// An upload that expired unused is not returned; the push then stores and binds new bytes.
+pub(crate) async fn pushed_upload(
+    state: &ServerState,
+    push: &Push,
+) -> ServerResult<Option<UploadRoCrateResponse>> {
+    let context = state.get_ctx();
+    let (intent, grant) = (&push.intent.payload, &push.grant.payload);
+    let reuse = ReusableUploadOperation::new(intent.clone(), grant.clone(), &push.key);
+    let Some(upload_id) = drive(reuse, context.as_ref())
+        .await
+        .map_err(import_refused)?
+    else {
+        return Ok(None);
+    };
+    // The source's push confirms its grant again; a paused import resumes with this consent.
+    rebind(state, &push.intent, &push.grant, &push.key, upload_id).await?;
+    let record = aruna_runner::driver::drive(
+        aruna_ops_work::jobs::import::upload_store::ReadUploadOperation::new(upload_id),
+        &context,
+    )
+    .await
+    .map_err(|error| error.0)
+    .map_err(|error| ServerError::InternalError(error.into()))?;
+    let owner_node_url = owner_node_url(state).await?;
+    match record {
+        Some(record) => upload_response(&record, owner_node_url).map(Some),
+        // An import job used the upload; its import key returns that job, never another one.
+        None => Ok(Some(UploadRoCrateResponse {
+            upload_id: upload_id.to_string(),
+            blake3: grant.artifact_blake3.clone(),
+            size: grant.artifact_size,
+            expires_at: Utc::now().to_rfc3339(),
+            owner_node_url,
+        })),
+    }
+}
+
+/// Checks a transferred upload against the grant and binds it to the intent and import key.
+/// When a racing transfer bound its upload first, that one is kept and this spool discarded.
+pub(crate) async fn bind_upload(
+    state: &ServerState,
+    intent: &Signed<ImportIntent>,
+    grant: &Signed<ExportGrant>,
+    key: &str,
+    record: &RoCrateUploadRecord,
+) -> ServerResult<RoCrateUploadRecord> {
+    let expected = &grant.payload;
+    if hex::encode(record.blake3) != expected.artifact_blake3
+        || record.size != expected.artifact_size
+    {
+        return Err(gateway(
+            "artifact_mismatch",
+            "the artifact does not match its grant".to_string(),
+        ));
+    }
+    // Both callers bind right after the source confirmed the grant by a pull or a push.
+    let binding = ImportRecord {
+        intent: intent.clone(),
+        grant: grant.clone(),
+        confirmed: true,
+    };
+    let context = state.get_ctx();
+    let write = WriteImportOperation::new(key, record.upload_id, binding);
+    let bound = drive(write, context.as_ref()).await;
+    if bound == Ok(record.upload_id) {
+        return Ok(record.clone());
+    }
+    // An expired upload is removed by the next hidden sweep; a conflicting winner is a 409.
+    let losing = RoCrateUploadRecord {
+        expires_at_ms: 0,
+        ..record.clone()
+    };
+    aruna_runner::driver::drive(
+        aruna_ops_work::jobs::import::upload_store::WriteUploadOperation::new(losing.clone()),
+        &context,
+    )
+    .await
+    .map_err(|error| error.0)
+    .map_err(ServerError::ServiceUnavailableReason)?;
+    let bound = bound.map_err(import_refused)?;
+    aruna_runner::driver::drive(
+        aruna_ops_work::jobs::import::upload_store::ReadUploadOperation::new(bound),
+        &context,
+    )
+    .await
+    .map_err(|error| error.0)
+    .map_err(|error| ServerError::InternalError(error.into()))?
+    .ok_or(ServerError::NotFound)
+}
+
+/// A `Sync` byte stream over a response body, as the upload writer needs.
+pub(crate) fn shared_stream(
+    body: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
+) -> BackendStream<Result<bytes::Bytes, aruna_core::stream::StreamError>> {
+    let body = Mutex::new(Box::pin(
+        body.map(|item| item.map_err(std::io::Error::other)),
+    ));
+    BackendStream::new(stream::poll_fn(move |cx| {
+        let mut body = body.lock().unwrap_or_else(|error| error.into_inner());
+        body.as_mut().poll_next(cx)
+    }))
+}
+
+/// Admits the intent and grant against the current descriptor, then the import checks of the
+/// intent's principal. `secret` is present when the browser posts it.
+async fn admit(
+    state: &ServerState,
+    intent: &Signed<ImportIntent>,
+    grant: &Signed<ExportGrant>,
+    secret: Option<&[u8]>,
+) -> ServerResult<String> {
+    let admit = AdmitTransferOperation::new(AdmitTransferConfig {
+        realm_id: state.get_realm_id(),
+        intent: intent.clone(),
+        grant: grant.clone(),
+        secret: secret.map(<[u8]>::to_vec),
+        now: unix_timestamp_secs(),
+    });
+    let context = state.get_ctx();
+    let key = drive(admit, &context).await.map_err(admission_refused)?;
+    let (payload, source) = (&intent.payload, Some(grant.payload.source));
+    let authorize = AuthorizeImportOperation::new(
+        principal(state, payload),
+        payload.destination.clone(),
+        source,
+        state.get_node_id(),
+    );
+    drive(authorize, context.as_ref())
+        .await
+        .map_err(import_refused)?;
+    Ok(key)
+}
+
+/// Pulls the artifact from the source realm with the grant into a new upload of `intent`'s
+/// principal on this node.
+async fn pull_artifact(
+    state: &ServerState,
+    intent: &Signed<ImportIntent>,
+    grant: &Signed<ExportGrant>,
+) -> ServerResult<RoCrateUploadRecord> {
+    let context = state.get_ctx();
+    let response = source_request(state, reqwest::Method::GET, grant).await?;
+    let expires_at_ms =
+        unix_timestamp_millis().saturating_add(state.rocrate_limits().upload_retention_ms);
+    let config = CreateRoCrateConfig {
+        upload_id: Ulid::generate(),
+        owner: intent.payload.principal,
+        media_type: RoCrateMediaType::Zip,
+        expires_at_ms,
+        max_bytes: grant.payload.artifact_size,
+        deadline: None,
+        blob: shared_stream(response.bytes_stream()),
+    };
+    drive(CreateRoCrateOperation::new(config), &context)
+        .await
+        .map_err(ServerError::from)
+}
+
+/// Replaces the intent and grant of a bound upload with a fresh consent to the same transfer.
+async fn rebind(
+    state: &ServerState,
+    intent: &Signed<ImportIntent>,
+    grant: &Signed<ExportGrant>,
+    key: &str,
+    upload_id: Ulid,
+) -> ServerResult<()> {
+    // Both callers bind right after the source confirmed the grant by a pull or a push.
+    let binding = ImportRecord {
+        intent: intent.clone(),
+        grant: grant.clone(),
+        confirmed: true,
+    };
+    let write = WriteImportOperation::new(key, upload_id, binding);
+    let bound = drive(write, state.get_ctx().as_ref())
+        .await
+        .map_err(import_refused)?;
+    if bound != upload_id {
+        return Err(import_refused(ImportError::Conflict));
+    }
+    Ok(())
+}
+
+/// Sends `method` for the grant's artifact to the source realm through the egress guard.
+async fn source_request(
+    state: &ServerState,
+    method: reqwest::Method,
+    grant: &Signed<ExportGrant>,
+) -> ServerResult<reqwest::Response> {
+    let context = state.get_ctx();
+    let unreachable = |error: String| import_refused(ImportError::Unreachable(error));
+    let blob = context.blob_handle.as_ref().ok_or_else(|| {
+        import_refused(ImportError::Storage("blob handle unavailable".to_string()))
+    })?;
+    let header = header_value(grant)
+        .map_err(|error| import_refused(ImportError::Storage(error.to_string())))?;
+    let response = blob
+        .repository_request(method, grant.payload.artifact_url.clone())
+        .map_err(|error| unreachable(error.to_string()))?
+        .header(GRANT_HEADER, header)
+        .timeout(PULL_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| unreachable(error.to_string()))?;
+    if !response.status().is_success() {
+        return Err(import_refused(answer_error(response.status())));
+    }
+    Ok(response)
+}
+
+fn principal(state: &ServerState, intent: &ImportIntent) -> AuthContext {
+    AuthContext {
+        user_id: intent.principal,
+        realm_id: state.get_realm_id(),
+        path_restrictions: None,
+        session: None,
+    }
+}
+
+fn admission_refused(error: TransferAdmitError) -> ServerError {
+    let message = error.to_string();
+    match error {
+        TransferAdmitError::Disabled => {
+            ServerError::Refused(StatusCode::FORBIDDEN, "federation_disabled", message)
+        }
+        TransferAdmitError::Rejected(error) => transfer_refused(error),
+        TransferAdmitError::CutOff => {
+            ServerError::Refused(StatusCode::FORBIDDEN, "import_denied", message)
+        }
+        TransferAdmitError::Config(_) => ServerError::ServiceUnavailableReason(message),
+        TransferAdmitError::Sign(_)
+        | TransferAdmitError::NotFinished
+        | TransferAdmitError::UnexpectedEvent => ServerError::InternalError(message.into()),
+    }
+}
+
+fn import_refused(error: ImportError) -> ServerError {
+    let message = error.to_string();
+    match error {
+        ImportError::Denied => {
+            ServerError::Refused(StatusCode::FORBIDDEN, "import_denied", message)
+        }
+        ImportError::Unbound => {
+            ServerError::Refused(StatusCode::FORBIDDEN, "import_denied", message)
+        }
+        ImportError::NoBucket => ServerError::NotFound,
+        ImportError::OtherNode => {
+            ServerError::Refused(StatusCode::CONFLICT, "import_other_node", message)
+        }
+        ImportError::Conflict => {
+            ServerError::Refused(StatusCode::CONFLICT, "import_conflict", message)
+        }
+        ImportError::Expired => transfer_refused(TransferError::BadLifetime),
+        ImportError::Storage(_) => ServerError::ServiceUnavailableReason(message),
+        ImportError::Unreachable(_) => gateway("pull_unreachable", message),
+        ImportError::Refused(_) => {
+            ServerError::Refused(StatusCode::FORBIDDEN, "source_refused", message)
+        }
+    }
+}
+
+fn gateway(code: &'static str, message: String) -> ServerError {
+    ServerError::Refused(StatusCode::BAD_GATEWAY, code, message)
 }
 
 #[cfg(test)]

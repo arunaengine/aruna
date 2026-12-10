@@ -176,469 +176,6 @@ impl From<OnboardingSecretRecord> for OnboardingSecretSummary {
     }
 }
 
-pub(crate) async fn authorize_onboarding_admin(
-    state: &Arc<ServerState>,
-    auth: Option<AuthContext>,
-) -> ServerResult<AuthContext> {
-    let auth = auth.ok_or(ServerError::Unauthorized)?;
-    let realm_id = state.get_realm_id();
-    if auth.realm_id != realm_id || !state.is_management_node() {
-        return Err(ServerError::Forbidden);
-    }
-
-    // Route through the single authorization boundary so realm and group
-    // request policies also constrain onboarding administration.
-    crate::auth::ensure_permission(
-        state,
-        &auth,
-        format!("/{realm_id}/admin/onboarding"),
-        Permission::WRITE,
-    )
-    .await?;
-
-    Ok(auth)
-}
-
-/// Lets an authenticated realm member mint a User-mode secret bound to their identity.
-/// Path-restricted tokens cannot grant the unrestricted identity a device receives.
-fn authorize_device_enrollment(
-    state: &Arc<ServerState>,
-    auth: Option<AuthContext>,
-) -> ServerResult<AuthContext> {
-    let auth = auth.ok_or(ServerError::Unauthorized)?;
-    // Only a management node redeems enrollment, so only it may mint.
-    if auth.realm_id != state.get_realm_id() || auth.user_id.is_nil() || !state.is_management_node()
-    {
-        return Err(ServerError::Forbidden);
-    }
-    if auth.path_restrictions.is_some() {
-        return Err(ServerError::Forbidden);
-    }
-    Ok(auth)
-}
-
-/// Device enrollment grants no role, so the realm's request policies are the
-/// only place an administrator can forbid it. They run under their own
-/// operation name, which lets a policy target enrollment and nothing else.
-async fn enforce_enrollment_policies(
-    state: &Arc<ServerState>,
-    auth: &AuthContext,
-) -> ServerResult<()> {
-    let realm_id = state.get_realm_id();
-    let request = policy_request_with(
-        &format!("/{realm_id}/onboarding/devices"),
-        &Permission::WRITE,
-        Some(auth),
-        PolicyRequestExtras::operation(ENROLL_DEVICE_OPERATION),
-    );
-    // Fail closed: a denial and unreadable policy state both refuse.
-    drive(
-        EnforcePolicyOperation::new(realm_id, request.clone()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|_| ServerError::Forbidden)
-}
-
-/// Prunes the expired secrets of the first expiry page that no enrollment finishes, so a mint
-/// frees what lapsed without walking a whole backlog; later pages go with later requests.
-async fn prune_head(state: &Arc<ServerState>) -> ServerResult<()> {
-    let head = LivePageOperation::new(now_timestamp(), None, 256);
-    drive(head, &state.get_ctx())
-        .await
-        .map_err(|err| ServerError::InternalError(err.into()))?;
-    Ok(())
-}
-
-#[utoipa::path(
-    post,
-    path = "/access/onboarding/secrets",
-    tag = "access/onboarding",
-    summary = "Mint an onboarding secret",
-    description = r#"Mints a single-use onboarding secret that a joining node or device redeems to enter the realm.
-
-**Authentication**: `Management` and `Server` secrets need a realm bearer token with WRITE on the
-realm's onboarding admin path. A `User` secret is self-service for any member holding an
-unrestricted token. A management node serves the route, and every other node relays the call to one.
-
-**Behavior**
-- `onboarding_secret` is returned here and never again, because only its hash is stored: treat it
-  like a credential, hand it to exactly one joiner, and revoke and re-mint a lost one.
-- `enrollment_id` is the non-secret handle the status and revoke routes take.
-- `mode` fixes what the joiner may become. A `Management` secret later carries the realm private key
-  wrapped to the joiner's transport key, so it is the most sensitive of the three.
-- A `User` secret enrolls an owner-bound device whose owner is always the calling user; the body
-  cannot name one, and a path-restricted token cannot mint one at all.
-- Self-service device minting rests on no role grant, so the realm request policies gate it: a
-  `User` mint is evaluated under the operation `onboarding.enroll_device` and the path
-  `/{realm_id}/onboarding/devices`, and policy state that cannot be read refuses the mint.
-- `seed_url` is the origin the joiner calls back, without any path, since it appends
-  `/api/v1/access/onboarding/bootstrap` itself. Leave it empty to have this node fill in its own
-  published REST origin.
-- `enroll_url` is the deep link a device app opens to claim the secret without a copy and paste:
-  scheme `aruna`, host `enroll`, query keys `secret`, `seed` and `realm`. It is null for the other
-  modes.
-- Expired secrets that are not mid-enrollment are discarded before the new one is created.
-
-**Limits**
-- `expires_in_seconds` defaults to 3600 and is clamped to 60..=86400; `expires_at` is the resulting
-  absolute expiry in Unix seconds.
-- A `User` mint is refused once the owner holds the realm's `max_devices_per_user` devices. Enrolled
-  devices and outstanding device secrets both occupy a slot, a secret already claimed by an enrolled
-  device is charged once, and a realm without that quota caps nothing.
-- The count is transactional per node and checked again at redemption, so two management nodes
-  minting at the same time each see only their own outstanding secrets and stay best effort."#,
-    request_body(
-        content = CreateRequestDoc,
-        description = "Seed URL the joiner calls back, the mode it is enrolled as, and an optional lifetime",
-        example = json!({
-            "seed_url": "https://node.example.test",
-            "mode": "Server",
-            "expires_in_seconds": 3600
-        })
-    ),
-    responses(
-        (
-            status = 201,
-            description = "Secret created; `onboarding_secret` is shown here and never again",
-            body = CreateResponseDoc,
-            example = json!({
-                "onboarding_secret": "<enrollment-secret-shown-once>",
-                "enrollment_id": "01JABCDEF0123456789ABCDEFG",
-                "mode": "Server",
-                "expires_at": 1775748191,
-                "enroll_url": null
-            })
-        ),
-        (status = 400, description = "No seed URL was given and this node publishes no REST interface", body = crate::error::ErrorResponse),
-        (status = 403, description = "Token belongs to another realm or is path-restricted, the caller lacks WRITE on the realm's onboarding admin path, or a realm policy forbids device enrollment", body = crate::error::ErrorResponse),
-        (status = 409, description = "The owner is at the realm's device cap, or a concurrent mint won the transaction; retryable", body = crate::error::ErrorResponse),
-        (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = crate::error::ErrorResponse),
-        (status = 503, description = "Storage cleanup capacity is exhausted, or no management node was reachable to serve the relayed call; code `no_management_node`", body = crate::error::ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn create_onboarding_secret(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Json(request): Json<CreateSecretRequest>,
-) -> ServerResult<(StatusCode, Json<CreateSecretResponse>)> {
-    let auth = match request.mode {
-        RequestedOnboardingMode::User => {
-            let auth = authorize_device_enrollment(&state, auth)?;
-            enforce_enrollment_policies(&state, &auth).await?;
-            auth
-        }
-        RequestedOnboardingMode::Management | RequestedOnboardingMode::Server => {
-            authorize_onboarding_admin(&state, auth).await?
-        }
-    };
-    // The owner binding comes from the caller's credential, never the body.
-    let mode = match request.mode {
-        RequestedOnboardingMode::Management => OnboardingMode::Management,
-        RequestedOnboardingMode::Server => OnboardingMode::Server,
-        RequestedOnboardingMode::User => OnboardingMode::User {
-            owner: auth.user_id,
-        },
-    };
-    prune_head(&state).await?;
-
-    let ttl = request
-        .expires_in_seconds
-        .unwrap_or(SECRET_TTL_SECS)
-        .clamp(60, 86_400);
-    let expires_at = now_timestamp().saturating_add(ttl);
-
-    let mut secret_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut secret_bytes);
-
-    let seed_url = seed_url(&state, request.seed_url).await?;
-    let onboarding_secret = OnboardingSecret {
-        seed_url,
-        enrollment_id: ulid::Ulid::generate(),
-        secret: secret_bytes,
-        mode,
-        realm_id: state.get_realm_id(),
-        purpose: OnboardingPurpose::NodeEnrollment,
-    };
-    let encoded_secret = onboarding_secret
-        .encode()
-        .map_err(|err| ServerError::InternalError(err.into()))?;
-    let record = OnboardingSecretRecord {
-        enrollment_id: onboarding_secret.enrollment_id,
-        secret_hash: onboarding_secret.secret_hash(),
-        mode: onboarding_secret.mode,
-        purpose: OnboardingPurpose::NodeEnrollment,
-        expires_at,
-        claimed_node_id: None,
-    };
-
-    drive(
-        CreateSecretOperation::new(CreateSecretInput { record }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-
-    let enroll_url = match request.mode {
-        RequestedOnboardingMode::User => Some(enroll_url(
-            &encoded_secret,
-            &onboarding_secret.seed_url,
-            state.get_realm_id(),
-        )?),
-        RequestedOnboardingMode::Management | RequestedOnboardingMode::Server => None,
-    };
-
-    Ok((
-        StatusCode::CREATED,
-        Json(CreateSecretResponse {
-            onboarding_secret: encoded_secret,
-            enrollment_id: onboarding_secret.enrollment_id.to_string(),
-            mode: request.mode,
-            expires_at,
-            enroll_url,
-        }),
-    ))
-}
-
-/// The URL a joiner calls back. An empty request field means "this node", which
-/// is what a self-service device mint sends, so the wizard needs no knowledge
-/// of how the node is published.
-async fn seed_url(state: &Arc<ServerState>, requested: String) -> ServerResult<String> {
-    if !requested.trim().is_empty() {
-        return Ok(requested);
-    }
-    state
-        .interface_state()
-        .await
-        .rest
-        .map(|rest| rest.base_url)
-        .ok_or_else(|| {
-            ServerError::BadRequestReason(
-                "seed_url is required: this node serves no published REST interface".to_string(),
-            )
-        })
-}
-
-/// The `aruna://enroll` deep link a device app opens. The contract the desktop
-/// app and the portal wizard both parse: scheme `aruna`, host `enroll`, and the
-/// query keys `secret`, `seed` and `realm`.
-fn enroll_url(secret: &str, seed_url: &str, realm_id: RealmId) -> ServerResult<String> {
-    let mut url =
-        Url::parse("aruna://enroll").map_err(|err| ServerError::InternalError(err.into()))?;
-    url.query_pairs_mut()
-        .append_pair("secret", secret)
-        .append_pair("seed", seed_url)
-        .append_pair("realm", &realm_id.to_string());
-    Ok(url.to_string())
-}
-
-#[utoipa::path(
-    get,
-    path = "/access/onboarding/secrets",
-    tag = "access/onboarding",
-    summary = "List outstanding onboarding secrets",
-    description = r#"Lists this management node's live and in-flight onboarding secrets, soonest expiry first.
-
-**Authentication**: realm bearer token with WRITE on the realm's onboarding admin path. A management
-node serves it, and every other node relays the call to one.
-
-**Behavior**
-- The secret value itself is never returned, because only its hash was kept when it was minted.
-- Expired secrets of the returned page that are not mid-enrollment are discarded and left out.
-- The list comes in pages of `limit` secrets (1 to 1000, 100 by default); `next_cursor`
-  continues it, soonest expiry first across pages.
-- The list is this management node's own state, not a realm-wide fan-out."#,
-    params(ListSecretsQuery),
-    responses(
-        (
-            status = 200,
-            description = "Live and in-flight onboarding secrets, soonest expiry first",
-            body = ListSecretsResponse,
-            example = json!({
-                "secrets": [
-                    {
-                        "enrollment_id": "01JABCDEF0123456789ABCDEFG",
-                        "mode": "Server",
-                        "owner": null,
-                        "expires_at": 1775748191,
-                        "claimed_node_id": null
-                    },
-                    {
-                        "enrollment_id": "01JMETADATA0123456789ABCDE",
-                        "mode": "User",
-                        "owner": "01JHKMNPQR0123456789ABCDEF@AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-                        "expires_at": 1775751791,
-                        "claimed_node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
-                    }
-                ]
-            })
-        ),
-        (status = 403, description = "Token belongs to another realm, or the caller lacks WRITE on the realm's onboarding admin path", body = crate::error::ErrorResponse),
-        (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_onboarding_secrets(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Query(query): Query<ListSecretsQuery>,
-) -> ServerResult<(StatusCode, Json<ListSecretsResponse>)> {
-    let _auth = authorize_onboarding_admin(&state, auth).await?;
-    let after = match query.cursor {
-        Some(text) => {
-            let key = aruna_core::cursor::decode(&text).map_err(|_| ServerError::BadRequest)?;
-            if !ExpiryPageOperation::index_key(&key) {
-                return Err(ServerError::BadRequest);
-            }
-            Some(byteview::ByteView::from(key))
-        }
-        None => None,
-    };
-    // The page's own expired secrets are pruned and left out; finalizing ones stay listed.
-    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-    let page = LivePageOperation::new(now_timestamp(), after, limit);
-    let page = drive(page, &state.get_ctx())
-        .await
-        .map_err(|err| ServerError::InternalError(err.into()))?;
-
-    Ok((
-        StatusCode::OK,
-        Json(ListSecretsResponse {
-            secrets: (page.entries.into_iter())
-                .map(|entry| OnboardingSecretSummary::from(entry.record))
-                .collect(),
-            next_cursor: page.next.map(aruna_core::cursor::encode),
-        }),
-    ))
-}
-
-#[utoipa::path(
-    delete,
-    path = "/access/onboarding/secrets/{id}",
-    tag = "access/onboarding",
-    summary = "Revoke a pending onboarding secret",
-    description = r#"Deletes the enrollment record on this node, making the secret unredeemable from here on.
-
-**Authentication**: realm bearer token with WRITE on the realm's onboarding admin path. A management
-node serves it, and every other node relays the call to one.
-
-**Behavior**
-- This is the only remedy for a secret that leaked or was never used, since the secret value itself
-  was never stored.
-- Revocation does not undo an enrollment that already completed: a node that finished bootstrapping
-  stays a member of the realm and has to be removed through the realm configuration instead."#,
-    params(("id" = String, Path, description = "Enrollment id of the secret, as reported when it was minted and by the listing")),
-    responses(
-        (status = 204, description = "Secret deleted and no longer redeemable"),
-        (status = 403, description = "Token belongs to another realm, or the caller lacks WRITE on the realm's onboarding admin path", body = crate::error::ErrorResponse),
-        (status = 404, description = "No onboarding secret with this id on this node, including one an earlier call already revoked", body = crate::error::ErrorResponse),
-        (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = crate::error::ErrorResponse),
-        (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn revoke_onboarding_secret(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Path(enrollment_id): Path<String>,
-) -> ServerResult<StatusCode> {
-    let _auth = authorize_onboarding_admin(&state, auth).await?;
-    let enrollment_id = Ulid::from_string(&enrollment_id).map_err(|_| ServerError::BadRequest)?;
-
-    drive(
-        DeleteSecretOperation::new(DeleteSecretInput { enrollment_id }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[utoipa::path(
-    get,
-    path = "/access/onboarding/secrets/{id}/status",
-    tag = "access/onboarding",
-    summary = "Poll an onboarding secret's claim state",
-    description = r#"Reports whether an outstanding onboarding secret is still pending, already claimed or expired.
-
-**Authentication**: realm bearer token. The owner a `User` secret is bound to may poll its own
-secret; every other caller needs WRITE on the realm's onboarding admin path. A management node
-serves the route, and every other node relays the call to one.
-
-**Behavior**
-- This is the progress poll for an enrollment: watch it until `status` turns `claimed` and
-  `claimed_node_id` names the node that redeemed the secret.
-- `pending` means the secret is live and unclaimed, `claimed` means a joiner has reserved, finalized
-  or consumed it, and `expired` means its lifetime ran out before any joiner claimed it.
-- A claim outlives the secret's expiry: a secret claimed before it expired keeps reading `claimed`.
-- The secret value itself is never returned, because only its hash was kept when it was minted.
-- Nothing here is realm-wide: it is the claim state this management node recorded."#,
-    params(("id" = String, Path, description = "Enrollment id of the secret, as reported when it was minted")),
-    responses(
-        (
-            status = 200,
-            description = "The claim state this node recorded for the secret",
-            body = OnboardingSecretResponse,
-            example = json!({
-                "enrollment_id": "01JABCDEF0123456789ABCDEFG",
-                "mode": "User",
-                "owner": "01JHKMNPQR0123456789ABCDEF@AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-                "status": "claimed",
-                "claimed_node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
-                "expires_at": 1775748191
-            })
-        ),
-        (status = 400, description = "The enrollment id is not a ULID", body = crate::error::ErrorResponse),
-        (status = 401, description = "Missing or unusable bearer token", body = crate::error::ErrorResponse),
-        (status = 404, description = "No onboarding secret with this id on this node, or the caller is neither its owner nor an onboarding administrator, so polling cannot reveal that somebody else's enrollment exists", body = crate::error::ErrorResponse),
-        (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_secret_status(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Path(enrollment_id): Path<String>,
-) -> ServerResult<(StatusCode, Json<OnboardingSecretResponse>)> {
-    let enrollment_id = Ulid::from_string(&enrollment_id).map_err(|_| ServerError::BadRequest)?;
-    let caller = auth.clone().ok_or(ServerError::Unauthorized)?;
-    let entry = drive(ReadSecretOperation::new(enrollment_id), &state.get_ctx())
-        .await
-        .map_err(|err| ServerError::InternalError(err.into()))?
-        .ok_or(ServerError::NotFound)?;
-
-    // The owner polls its own device; anybody else needs the admin path. A
-    // refusal answers 404 so the route cannot confirm a foreign secret exists.
-    let owns = caller.realm_id == state.get_realm_id()
-        && entry.record.mode.owner() == Some(caller.user_id);
-    if !owns {
-        authorize_onboarding_admin(&state, auth)
-            .await
-            .map_err(|_| ServerError::NotFound)?;
-    }
-
-    let claimed_node_id = entry.state.claimed_node_id().map(str::to_string);
-    let status = match (&claimed_node_id, entry.record.expires_at < now_timestamp()) {
-        (Some(_), _) => "claimed",
-        (None, true) => "expired",
-        (None, false) => "pending",
-    };
-
-    Ok((
-        StatusCode::OK,
-        Json(OnboardingSecretResponse {
-            enrollment_id: entry.record.enrollment_id.to_string(),
-            mode: format!("{:?}", RequestedOnboardingMode::from(entry.record.mode)),
-            owner: entry.record.mode.owner().map(|owner| owner.to_string()),
-            status: status.to_string(),
-            claimed_node_id,
-            expires_at: entry.record.expires_at,
-        }),
-    ))
-}
-
 #[utoipa::path(
     post,
     path = "/access/onboarding/bootstrap",
@@ -862,6 +399,418 @@ pub async fn bootstrap_onboarding(
     Ok((StatusCode::OK, Json(response)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/access/onboarding/secrets",
+    tag = "access/onboarding",
+    summary = "Mint an onboarding secret",
+    description = r#"Mints a single-use onboarding secret that a joining node or device redeems to enter the realm.
+
+**Authentication**: `Management` and `Server` secrets need a realm bearer token with WRITE on the
+realm's onboarding admin path. A `User` secret is self-service for any member holding an
+unrestricted token. A management node serves the route, and every other node relays the call to one.
+
+**Behavior**
+- `onboarding_secret` is returned here and never again, because only its hash is stored: treat it
+  like a credential, hand it to exactly one joiner, and revoke and re-mint a lost one.
+- `enrollment_id` is the non-secret handle the status and revoke routes take.
+- `mode` fixes what the joiner may become. A `Management` secret later carries the realm private key
+  wrapped to the joiner's transport key, so it is the most sensitive of the three.
+- A `User` secret enrolls an owner-bound device whose owner is always the calling user; the body
+  cannot name one, and a path-restricted token cannot mint one at all.
+- Self-service device minting rests on no role grant, so the realm request policies gate it: a
+  `User` mint is evaluated under the operation `onboarding.enroll_device` and the path
+  `/{realm_id}/onboarding/devices`, and policy state that cannot be read refuses the mint.
+- `seed_url` is the origin the joiner calls back, without any path, since it appends
+  `/api/v1/access/onboarding/bootstrap` itself. Leave it empty to have this node fill in its own
+  published REST origin.
+- `enroll_url` is the deep link a device app opens to claim the secret without a copy and paste:
+  scheme `aruna`, host `enroll`, query keys `secret`, `seed` and `realm`. It is null for the other
+  modes.
+- Expired secrets that are not mid-enrollment are discarded before the new one is created.
+
+**Limits**
+- `expires_in_seconds` defaults to 3600 and is clamped to 60..=86400; `expires_at` is the resulting
+  absolute expiry in Unix seconds.
+- A `User` mint is refused once the owner holds the realm's `max_devices_per_user` devices. Enrolled
+  devices and outstanding device secrets both occupy a slot, a secret already claimed by an enrolled
+  device is charged once, and a realm without that quota caps nothing.
+- The count is transactional per node and checked again at redemption, so two management nodes
+  minting at the same time each see only their own outstanding secrets and stay best effort."#,
+    request_body(
+        content = CreateRequestDoc,
+        description = "Seed URL the joiner calls back, the mode it is enrolled as, and an optional lifetime",
+        example = json!({
+            "seed_url": "https://node.example.test",
+            "mode": "Server",
+            "expires_in_seconds": 3600
+        })
+    ),
+    responses(
+        (
+            status = 201,
+            description = "Secret created; `onboarding_secret` is shown here and never again",
+            body = CreateResponseDoc,
+            example = json!({
+                "onboarding_secret": "<enrollment-secret-shown-once>",
+                "enrollment_id": "01JABCDEF0123456789ABCDEFG",
+                "mode": "Server",
+                "expires_at": 1775748191,
+                "enroll_url": null
+            })
+        ),
+        (status = 400, description = "No seed URL was given and this node publishes no REST interface", body = crate::error::ErrorResponse),
+        (status = 403, description = "Token belongs to another realm or is path-restricted, the caller lacks WRITE on the realm's onboarding admin path, or a realm policy forbids device enrollment", body = crate::error::ErrorResponse),
+        (status = 409, description = "The owner is at the realm's device cap, or a concurrent mint won the transaction; retryable", body = crate::error::ErrorResponse),
+        (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = crate::error::ErrorResponse),
+        (status = 503, description = "Storage cleanup capacity is exhausted, or no management node was reachable to serve the relayed call; code `no_management_node`", body = crate::error::ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn create_onboarding_secret(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Json(request): Json<CreateSecretRequest>,
+) -> ServerResult<(StatusCode, Json<CreateSecretResponse>)> {
+    let auth = match request.mode {
+        RequestedOnboardingMode::User => {
+            let auth = authorize_device_enrollment(&state, auth)?;
+            enforce_enrollment_policies(&state, &auth).await?;
+            auth
+        }
+        RequestedOnboardingMode::Management | RequestedOnboardingMode::Server => {
+            authorize_onboarding_admin(&state, auth).await?
+        }
+    };
+    // The owner binding comes from the caller's credential, never the body.
+    let mode = match request.mode {
+        RequestedOnboardingMode::Management => OnboardingMode::Management,
+        RequestedOnboardingMode::Server => OnboardingMode::Server,
+        RequestedOnboardingMode::User => OnboardingMode::User {
+            owner: auth.user_id,
+        },
+    };
+    prune_head(&state).await?;
+
+    let ttl = request
+        .expires_in_seconds
+        .unwrap_or(SECRET_TTL_SECS)
+        .clamp(60, 86_400);
+    let expires_at = now_timestamp().saturating_add(ttl);
+
+    let mut secret_bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut secret_bytes);
+
+    let seed_url = seed_url(&state, request.seed_url).await?;
+    let onboarding_secret = OnboardingSecret {
+        seed_url,
+        enrollment_id: ulid::Ulid::generate(),
+        secret: secret_bytes,
+        mode,
+        realm_id: state.get_realm_id(),
+        purpose: OnboardingPurpose::NodeEnrollment,
+    };
+    let encoded_secret = onboarding_secret
+        .encode()
+        .map_err(|err| ServerError::InternalError(err.into()))?;
+    let record = OnboardingSecretRecord {
+        enrollment_id: onboarding_secret.enrollment_id,
+        secret_hash: onboarding_secret.secret_hash(),
+        mode: onboarding_secret.mode,
+        purpose: OnboardingPurpose::NodeEnrollment,
+        expires_at,
+        claimed_node_id: None,
+    };
+
+    drive(
+        CreateSecretOperation::new(CreateSecretInput { record }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+
+    let enroll_url = match request.mode {
+        RequestedOnboardingMode::User => Some(enroll_url(
+            &encoded_secret,
+            &onboarding_secret.seed_url,
+            state.get_realm_id(),
+        )?),
+        RequestedOnboardingMode::Management | RequestedOnboardingMode::Server => None,
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateSecretResponse {
+            onboarding_secret: encoded_secret,
+            enrollment_id: onboarding_secret.enrollment_id.to_string(),
+            mode: request.mode,
+            expires_at,
+            enroll_url,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/access/onboarding/secrets",
+    tag = "access/onboarding",
+    summary = "List outstanding onboarding secrets",
+    description = r#"Lists this management node's live and in-flight onboarding secrets, soonest expiry first.
+
+**Authentication**: realm bearer token with WRITE on the realm's onboarding admin path. A management
+node serves it, and every other node relays the call to one.
+
+**Behavior**
+- The secret value itself is never returned, because only its hash was kept when it was minted.
+- Expired secrets of the returned page that are not mid-enrollment are discarded and left out.
+- The list comes in pages of `limit` secrets (1 to 1000, 100 by default); `next_cursor`
+  continues it, soonest expiry first across pages.
+- The list is this management node's own state, not a realm-wide fan-out."#,
+    params(ListSecretsQuery),
+    responses(
+        (
+            status = 200,
+            description = "Live and in-flight onboarding secrets, soonest expiry first",
+            body = ListSecretsResponse,
+            example = json!({
+                "secrets": [
+                    {
+                        "enrollment_id": "01JABCDEF0123456789ABCDEFG",
+                        "mode": "Server",
+                        "owner": null,
+                        "expires_at": 1775748191,
+                        "claimed_node_id": null
+                    },
+                    {
+                        "enrollment_id": "01JMETADATA0123456789ABCDE",
+                        "mode": "User",
+                        "owner": "01JHKMNPQR0123456789ABCDEF@AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                        "expires_at": 1775751791,
+                        "claimed_node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
+                    }
+                ]
+            })
+        ),
+        (status = 403, description = "Token belongs to another realm, or the caller lacks WRITE on the realm's onboarding admin path", body = crate::error::ErrorResponse),
+        (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_onboarding_secrets(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(query): Query<ListSecretsQuery>,
+) -> ServerResult<(StatusCode, Json<ListSecretsResponse>)> {
+    let _auth = authorize_onboarding_admin(&state, auth).await?;
+    let after = match query.cursor {
+        Some(text) => {
+            let key = aruna_core::cursor::decode(&text).map_err(|_| ServerError::BadRequest)?;
+            if !ExpiryPageOperation::index_key(&key) {
+                return Err(ServerError::BadRequest);
+            }
+            Some(byteview::ByteView::from(key))
+        }
+        None => None,
+    };
+    // The page's own expired secrets are pruned and left out; finalizing ones stay listed.
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let page = LivePageOperation::new(now_timestamp(), after, limit);
+    let page = drive(page, &state.get_ctx())
+        .await
+        .map_err(|err| ServerError::InternalError(err.into()))?;
+
+    Ok((
+        StatusCode::OK,
+        Json(ListSecretsResponse {
+            secrets: (page.entries.into_iter())
+                .map(|entry| OnboardingSecretSummary::from(entry.record))
+                .collect(),
+            next_cursor: page.next.map(aruna_core::cursor::encode),
+        }),
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/access/onboarding/secrets/{id}",
+    tag = "access/onboarding",
+    summary = "Revoke a pending onboarding secret",
+    description = r#"Deletes the enrollment record on this node, making the secret unredeemable from here on.
+
+**Authentication**: realm bearer token with WRITE on the realm's onboarding admin path. A management
+node serves it, and every other node relays the call to one.
+
+**Behavior**
+- This is the only remedy for a secret that leaked or was never used, since the secret value itself
+  was never stored.
+- Revocation does not undo an enrollment that already completed: a node that finished bootstrapping
+  stays a member of the realm and has to be removed through the realm configuration instead."#,
+    params(("id" = String, Path, description = "Enrollment id of the secret, as reported when it was minted and by the listing")),
+    responses(
+        (status = 204, description = "Secret deleted and no longer redeemable"),
+        (status = 403, description = "Token belongs to another realm, or the caller lacks WRITE on the realm's onboarding admin path", body = crate::error::ErrorResponse),
+        (status = 404, description = "No onboarding secret with this id on this node, including one an earlier call already revoked", body = crate::error::ErrorResponse),
+        (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = crate::error::ErrorResponse),
+        (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn revoke_onboarding_secret(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(enrollment_id): Path<String>,
+) -> ServerResult<StatusCode> {
+    let _auth = authorize_onboarding_admin(&state, auth).await?;
+    let enrollment_id = Ulid::from_string(&enrollment_id).map_err(|_| ServerError::BadRequest)?;
+
+    drive(
+        DeleteSecretOperation::new(DeleteSecretInput { enrollment_id }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/access/onboarding/secrets/{id}/status",
+    tag = "access/onboarding",
+    summary = "Poll an onboarding secret's claim state",
+    description = r#"Reports whether an outstanding onboarding secret is still pending, already claimed or expired.
+
+**Authentication**: realm bearer token. The owner a `User` secret is bound to may poll its own
+secret; every other caller needs WRITE on the realm's onboarding admin path. A management node
+serves the route, and every other node relays the call to one.
+
+**Behavior**
+- This is the progress poll for an enrollment: watch it until `status` turns `claimed` and
+  `claimed_node_id` names the node that redeemed the secret.
+- `pending` means the secret is live and unclaimed, `claimed` means a joiner has reserved, finalized
+  or consumed it, and `expired` means its lifetime ran out before any joiner claimed it.
+- A claim outlives the secret's expiry: a secret claimed before it expired keeps reading `claimed`.
+- The secret value itself is never returned, because only its hash was kept when it was minted.
+- Nothing here is realm-wide: it is the claim state this management node recorded."#,
+    params(("id" = String, Path, description = "Enrollment id of the secret, as reported when it was minted")),
+    responses(
+        (
+            status = 200,
+            description = "The claim state this node recorded for the secret",
+            body = OnboardingSecretResponse,
+            example = json!({
+                "enrollment_id": "01JABCDEF0123456789ABCDEFG",
+                "mode": "User",
+                "owner": "01JHKMNPQR0123456789ABCDEF@AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                "status": "claimed",
+                "claimed_node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
+                "expires_at": 1775748191
+            })
+        ),
+        (status = 400, description = "The enrollment id is not a ULID", body = crate::error::ErrorResponse),
+        (status = 401, description = "Missing or unusable bearer token", body = crate::error::ErrorResponse),
+        (status = 404, description = "No onboarding secret with this id on this node, or the caller is neither its owner nor an onboarding administrator, so polling cannot reveal that somebody else's enrollment exists", body = crate::error::ErrorResponse),
+        (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = crate::error::ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_secret_status(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(enrollment_id): Path<String>,
+) -> ServerResult<(StatusCode, Json<OnboardingSecretResponse>)> {
+    let enrollment_id = Ulid::from_string(&enrollment_id).map_err(|_| ServerError::BadRequest)?;
+    let caller = auth.clone().ok_or(ServerError::Unauthorized)?;
+    let entry = drive(ReadSecretOperation::new(enrollment_id), &state.get_ctx())
+        .await
+        .map_err(|err| ServerError::InternalError(err.into()))?
+        .ok_or(ServerError::NotFound)?;
+
+    // The owner polls its own device; anybody else needs the admin path. A
+    // refusal answers 404 so the route cannot confirm a foreign secret exists.
+    let owns = caller.realm_id == state.get_realm_id()
+        && entry.record.mode.owner() == Some(caller.user_id);
+    if !owns {
+        authorize_onboarding_admin(&state, auth)
+            .await
+            .map_err(|_| ServerError::NotFound)?;
+    }
+
+    let claimed_node_id = entry.state.claimed_node_id().map(str::to_string);
+    let status = match (&claimed_node_id, entry.record.expires_at < now_timestamp()) {
+        (Some(_), _) => "claimed",
+        (None, true) => "expired",
+        (None, false) => "pending",
+    };
+
+    Ok((
+        StatusCode::OK,
+        Json(OnboardingSecretResponse {
+            enrollment_id: entry.record.enrollment_id.to_string(),
+            mode: format!("{:?}", RequestedOnboardingMode::from(entry.record.mode)),
+            owner: entry.record.mode.owner().map(|owner| owner.to_string()),
+            status: status.to_string(),
+            claimed_node_id,
+            expires_at: entry.record.expires_at,
+        }),
+    ))
+}
+
+pub(crate) async fn authorize_onboarding_admin(
+    state: &Arc<ServerState>,
+    auth: Option<AuthContext>,
+) -> ServerResult<AuthContext> {
+    let auth = auth.ok_or(ServerError::Unauthorized)?;
+    let realm_id = state.get_realm_id();
+    if auth.realm_id != realm_id || !state.is_management_node() {
+        return Err(ServerError::Forbidden);
+    }
+
+    // Route through the single authorization boundary so realm and group
+    // request policies also constrain onboarding administration.
+    crate::auth::ensure_permission(
+        state,
+        &auth,
+        format!("/{realm_id}/admin/onboarding"),
+        Permission::WRITE,
+    )
+    .await?;
+
+    Ok(auth)
+}
+
+/// The URL a joiner calls back. An empty request field means "this node", which
+/// is what a self-service device mint sends, so the wizard needs no knowledge
+/// of how the node is published.
+async fn seed_url(state: &Arc<ServerState>, requested: String) -> ServerResult<String> {
+    if !requested.trim().is_empty() {
+        return Ok(requested);
+    }
+    state
+        .interface_state()
+        .await
+        .rest
+        .map(|rest| rest.base_url)
+        .ok_or_else(|| {
+            ServerError::BadRequestReason(
+                "seed_url is required: this node serves no published REST interface".to_string(),
+            )
+        })
+}
+
+/// The `aruna://enroll` deep link a device app opens. The contract the desktop
+/// app and the portal wizard both parse: scheme `aruna`, host `enroll`, and the
+/// query keys `secret`, `seed` and `realm`.
+fn enroll_url(secret: &str, seed_url: &str, realm_id: RealmId) -> ServerResult<String> {
+    let mut url =
+        Url::parse("aruna://enroll").map_err(|err| ServerError::InternalError(err.into()))?;
+    url.query_pairs_mut()
+        .append_pair("secret", secret)
+        .append_pair("seed", seed_url)
+        .append_pair("realm", &realm_id.to_string());
+    Ok(url.to_string())
+}
+
 /// Returns declared endpoints for configured, sync-eligible members other than the joiner.
 /// The serving node is returned separately as the temporary bootstrap endpoint.
 async fn realm_endpoints(
@@ -978,6 +927,57 @@ fn wrap_realm_key(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
         wrapping_public_key,
     ))
+}
+
+/// Lets an authenticated realm member mint a User-mode secret bound to their identity.
+/// Path-restricted tokens cannot grant the unrestricted identity a device receives.
+fn authorize_device_enrollment(
+    state: &Arc<ServerState>,
+    auth: Option<AuthContext>,
+) -> ServerResult<AuthContext> {
+    let auth = auth.ok_or(ServerError::Unauthorized)?;
+    // Only a management node redeems enrollment, so only it may mint.
+    if auth.realm_id != state.get_realm_id() || auth.user_id.is_nil() || !state.is_management_node()
+    {
+        return Err(ServerError::Forbidden);
+    }
+    if auth.path_restrictions.is_some() {
+        return Err(ServerError::Forbidden);
+    }
+    Ok(auth)
+}
+
+/// Device enrollment grants no role, so the realm's request policies are the
+/// only place an administrator can forbid it. They run under their own
+/// operation name, which lets a policy target enrollment and nothing else.
+async fn enforce_enrollment_policies(
+    state: &Arc<ServerState>,
+    auth: &AuthContext,
+) -> ServerResult<()> {
+    let realm_id = state.get_realm_id();
+    let request = policy_request_with(
+        &format!("/{realm_id}/onboarding/devices"),
+        &Permission::WRITE,
+        Some(auth),
+        PolicyRequestExtras::operation(ENROLL_DEVICE_OPERATION),
+    );
+    // Fail closed: a denial and unreadable policy state both refuse.
+    drive(
+        EnforcePolicyOperation::new(realm_id, request.clone()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|_| ServerError::Forbidden)
+}
+
+/// Prunes the expired secrets of the first expiry page that no enrollment finishes, so a mint
+/// frees what lapsed without walking a whole backlog; later pages go with later requests.
+async fn prune_head(state: &Arc<ServerState>) -> ServerResult<()> {
+    let head = LivePageOperation::new(now_timestamp(), None, 256);
+    drive(head, &state.get_ctx())
+        .await
+        .map_err(|err| ServerError::InternalError(err.into()))?;
+    Ok(())
 }
 
 #[cfg(test)]

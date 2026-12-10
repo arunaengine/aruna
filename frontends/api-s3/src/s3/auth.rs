@@ -69,69 +69,6 @@ tokio::task_local! {
     static REQUEST_TOKEN: Option<String>;
 }
 
-/// Runs `future` with the request's session token available to secret lookup.
-pub(crate) async fn with_request_token<F: Future>(token: Option<String>, future: F) -> F::Output {
-    REQUEST_TOKEN.scope(token, future).await
-}
-
-pub(crate) fn request_token(headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    request_token_hash(headers, uri).ok()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Access {
-    Read,
-    Write,
-}
-
-/// Marks a request that arrived with a delegation; it is never forwarded again, and its body
-/// is checked against the binding the issuer signed.
-#[derive(Clone, Debug)]
-pub(crate) struct DelegatedRequest {
-    pub issuer: NodeId,
-    pub nonce: [u8; 16],
-    pub payload: Payload,
-    /// The issuer asked this node as a copy, so a current read is answered and marked stale.
-    pub copy_read: bool,
-    /// The share session a link's request runs as; its listing shows only what it may read.
-    pub share: Option<AuthContext>,
-}
-
-/// The body binding each forwarded operation must carry.
-fn payload_fits(operation: &str, payload: &Payload) -> bool {
-    match operation {
-        "PutObject" | "UploadPart" => matches!(payload, Payload::Framed { .. }),
-        "CompleteMultipartUpload" => matches!(payload, Payload::Digest(_)),
-        _ => matches!(payload, Payload::Empty),
-    }
-}
-
-/// The S3 operations a member forwards to a range's coordinator, or reads to a holder.
-const DELEGATED_OPERATIONS: &[&str] = &[
-    "PutObject",
-    "DeleteObject",
-    "CreateMultipartUpload",
-    "UploadPart",
-    "CompleteMultipartUpload",
-    "AbortMultipartUpload",
-    "ListParts",
-    "CopyObject",
-    "UploadPartCopy",
-    "ListObjectsV2",
-    "ListObjectVersions",
-    "ListMultipartUploads",
-    "GetObject",
-    "HeadObject",
-];
-
-/// Forwarded listings address a bucket and name their key range in the query.
-fn delegated_listing(operation: &str) -> bool {
-    matches!(
-        operation,
-        "ListObjectsV2" | "ListObjectVersions" | "ListMultipartUploads"
-    )
-}
-
 #[derive(Clone)]
 pub struct AuthProvider {
     pub(crate) driver_ctx: Arc<DriverContext>,
@@ -143,19 +80,6 @@ pub struct AuthProvider {
     pub(crate) query_keys: QueryKeys,
     /// Only the loopback listener of query workers accepts their credentials.
     pub(crate) query_access: bool,
-}
-
-/// The writes a query's result needs: one object, by a single request or by multipart.
-fn query_write(operation_name: &str) -> bool {
-    S3Write::parse(operation_name).is_some_and(S3Write::uploads)
-}
-
-/// The answer to an unknown or refused access key, the same for every kind of key.
-fn unknown_key() -> s3s::S3Error {
-    s3_error!(
-        InvalidAccessKeyId,
-        "The Access Key Id you provided does not exist in our records."
-    )
 }
 
 #[async_trait::async_trait]
@@ -389,23 +313,6 @@ impl S3Access for AuthProvider {
             cx.extensions_mut().insert(ObjectKey(Ok(Some(key))));
         }
         Ok(())
-    }
-}
-
-impl AuthProvider {
-    /// The class an admitted write on a table bucket takes, bound to the bucket incarnation.
-    async fn table_write(&self, bucket: &str, operation: &str) -> S3Result<Option<TableWrite>> {
-        let row = drive(ReadTableOperation::new(bucket), self.driver_ctx.as_ref()).await;
-        let row = row.map_err(|error| s3_error!(InternalError, "{error}"))?;
-        let class = match S3Write::parse(operation) {
-            Some(S3Write::DeleteObject) => TableClass::ReleaseDelete,
-            Some(S3Write::DeleteBucket) => TableClass::Teardown,
-            _ => TableClass::DataOrMetadata,
-        };
-        Ok(row.map(|row| TableWrite {
-            class,
-            incarnation: row.incarnation,
-        }))
     }
 }
 
@@ -780,6 +687,23 @@ fn map_offered_error(error: OfferedDirectoryError) -> s3s::S3Error {
             "Bucket {bucket} is an offered directory and is read-only"
         ),
         error => s3_error!(InternalError, "{}", error),
+    }
+}
+
+impl AuthProvider {
+    /// The class an admitted write on a table bucket takes, bound to the bucket incarnation.
+    async fn table_write(&self, bucket: &str, operation: &str) -> S3Result<Option<TableWrite>> {
+        let row = drive(ReadTableOperation::new(bucket), self.driver_ctx.as_ref()).await;
+        let row = row.map_err(|error| s3_error!(InternalError, "{error}"))?;
+        let class = match S3Write::parse(operation) {
+            Some(S3Write::DeleteObject) => TableClass::ReleaseDelete,
+            Some(S3Write::DeleteBucket) => TableClass::Teardown,
+            _ => TableClass::DataOrMetadata,
+        };
+        Ok(row.map(|row| TableWrite {
+            class,
+            incarnation: row.incarnation,
+        }))
     }
 }
 
@@ -1277,6 +1201,82 @@ impl AuthProvider {
         }
         Ok(())
     }
+}
+
+/// Runs `future` with the request's session token available to secret lookup.
+pub(crate) async fn with_request_token<F: Future>(token: Option<String>, future: F) -> F::Output {
+    REQUEST_TOKEN.scope(token, future).await
+}
+
+pub(crate) fn request_token(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    request_token_hash(headers, uri).ok()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// Marks a request that arrived with a delegation; it is never forwarded again, and its body
+/// is checked against the binding the issuer signed.
+#[derive(Clone, Debug)]
+pub(crate) struct DelegatedRequest {
+    pub issuer: NodeId,
+    pub nonce: [u8; 16],
+    pub payload: Payload,
+    /// The issuer asked this node as a copy, so a current read is answered and marked stale.
+    pub copy_read: bool,
+    /// The share session a link's request runs as; its listing shows only what it may read.
+    pub share: Option<AuthContext>,
+}
+
+/// The body binding each forwarded operation must carry.
+fn payload_fits(operation: &str, payload: &Payload) -> bool {
+    match operation {
+        "PutObject" | "UploadPart" => matches!(payload, Payload::Framed { .. }),
+        "CompleteMultipartUpload" => matches!(payload, Payload::Digest(_)),
+        _ => matches!(payload, Payload::Empty),
+    }
+}
+
+/// The S3 operations a member forwards to a range's coordinator, or reads to a holder.
+const DELEGATED_OPERATIONS: &[&str] = &[
+    "PutObject",
+    "DeleteObject",
+    "CreateMultipartUpload",
+    "UploadPart",
+    "CompleteMultipartUpload",
+    "AbortMultipartUpload",
+    "ListParts",
+    "CopyObject",
+    "UploadPartCopy",
+    "ListObjectsV2",
+    "ListObjectVersions",
+    "ListMultipartUploads",
+    "GetObject",
+    "HeadObject",
+];
+
+/// Forwarded listings address a bucket and name their key range in the query.
+fn delegated_listing(operation: &str) -> bool {
+    matches!(
+        operation,
+        "ListObjectsV2" | "ListObjectVersions" | "ListMultipartUploads"
+    )
+}
+
+/// The writes a query's result needs: one object, by a single request or by multipart.
+fn query_write(operation_name: &str) -> bool {
+    S3Write::parse(operation_name).is_some_and(S3Write::uploads)
+}
+
+/// The answer to an unknown or refused access key, the same for every kind of key.
+fn unknown_key() -> s3s::S3Error {
+    s3_error!(
+        InvalidAccessKeyId,
+        "The Access Key Id you provided does not exist in our records."
+    )
 }
 
 /// The context a request is authorized as: a query reads with its caller's own authority, the

@@ -239,200 +239,6 @@ pub struct SessionInputsResponse {
     pub failed: Vec<FailedInputResponse>,
 }
 
-/// The live session's answer to `request`, or the coded answer that says why there is no
-/// session here. A node restart re-adopts the container and opens a new session, so a
-/// non-terminal job without one is starting, never ended.
-async fn ask_session(
-    state: &ServerState,
-    record: &JobRecord,
-    physical_job_id: Option<JobId>,
-    state_read: bool,
-    request: SessionRequest,
-) -> Result<SessionAnswer, Response> {
-    if physical_job_id.is_some() && record.owner_node_id != state.get_node_id() {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "the session runs on another node",
-                "code": "session_not_here",
-                "executor_node_id": record.owner_node_id.to_string(),
-            })),
-        )
-            .into_response());
-    }
-    if let Some(job_id) = physical_job_id {
-        match session_call(state, job_id, request).await {
-            SessionAnswer::Missing => {}
-            answer => return Ok(answer),
-        }
-    }
-    if !state_read {
-        return Err(session_error(if record.state.is_terminal() {
-            SessionError::Ended
-        } else {
-            SessionError::Starting
-        }));
-    }
-    if !record.state.is_terminal() {
-        return Err(starting_response(record).into_response());
-    }
-    Err(ended_response(state, record, physical_job_id)
-        .await
-        .into_response())
-}
-
-/// A job whose session has not started here yet.
-fn starting_response(record: &JobRecord) -> Json<SessionResponse> {
-    Json(SessionResponse {
-        state: "starting".to_string(),
-        ended: None,
-        ..base_response(record)
-    })
-}
-
-/// A finished session job. The reason comes from the report the workflow wrote,
-/// so a failed session says why it stopped rather than reading as a clean end.
-async fn ended_response(
-    state: &ServerState,
-    record: &JobRecord,
-    physical_job_id: Option<JobId>,
-) -> Json<SessionResponse> {
-    let reason = read_session_reason(
-        &state.get_ctx(),
-        record.created_by,
-        physical_job_id.unwrap_or(record.job_id),
-    )
-    .await
-    .unwrap_or_else(|| default_reason(record).to_string());
-    Json(SessionResponse {
-        state: "ended".to_string(),
-        ended: Some(SessionEndedResponse {
-            reason,
-            ended_at_ms: record.finished_at_ms,
-        }),
-        ..base_response(record)
-    })
-}
-
-fn default_reason(record: &JobRecord) -> &'static str {
-    match record.state {
-        JobState::Cancelled => EndReason::Cancelled.as_str(),
-        _ => EndReason::Ended.as_str(),
-    }
-}
-
-/// The fields every answer about a job without a live session shares.
-fn base_response(record: &JobRecord) -> SessionResponse {
-    let requested = match &record.payload {
-        JobPayload::Execution(spec) => session_of(spec),
-        _ => None,
-    };
-    SessionResponse {
-        job_id: record.job_id.to_string(),
-        group_id: group_of(record),
-        state: String::new(),
-        runtime: requested.map(|session| session.runtime).unwrap_or_default(),
-        workspace_bucket: record.workspace_bucket.clone().unwrap_or_default(),
-        executor_node_id: record.owner_node_id.to_string(),
-        started_at_ms: record.started_at_ms.unwrap_or(record.created_at_ms),
-        idle_after_ms: 0,
-        idle_deadline_ms: 0,
-        credential_expires_ms: 0,
-        last_event_id: 0,
-        cells: Some(Vec::new()),
-        ended: None,
-    }
-}
-
-fn group_of(record: &JobRecord) -> Option<String> {
-    match &record.payload {
-        JobPayload::Execution(spec) => Some(spec.group_id.to_string()),
-        _ => None,
-    }
-}
-
-fn session_response(
-    snapshot: SessionSnapshot,
-    record: &JobRecord,
-    with_cells: bool,
-) -> SessionResponse {
-    SessionResponse {
-        job_id: snapshot.job_id,
-        group_id: group_of(record),
-        state: snapshot.state.as_str().to_string(),
-        runtime: snapshot.runtime,
-        workspace_bucket: snapshot.workspace_bucket,
-        executor_node_id: snapshot.executor_node_id,
-        started_at_ms: snapshot.started_at_ms,
-        idle_after_ms: snapshot.idle_after_ms,
-        idle_deadline_ms: snapshot.idle_deadline_ms,
-        credential_expires_ms: snapshot.credential_expires_ms,
-        last_event_id: snapshot.last_event_id,
-        cells: with_cells.then(|| {
-            snapshot
-                .cells
-                .into_iter()
-                .map(|cell| SessionCellResponse {
-                    cell_id: cell.cell_id,
-                    state: cell.state.as_str().to_string(),
-                    execution_count: cell.execution_count,
-                    started_at_ms: cell.started_at_ms,
-                    finished_at_ms: cell.finished_at_ms,
-                })
-                .collect()
-        }),
-        ended: snapshot.ended.map(|reason| SessionEndedResponse {
-            reason: reason.as_str().to_string(),
-            ended_at_ms: record.state.is_terminal().then_some(record.updated_at_ms),
-        }),
-    }
-}
-
-/// The answer to a request whose own answer did not come: a refusal keeps its code, and a
-/// session that closed meanwhile has ended.
-fn other_answer(answer: SessionAnswer) -> Response {
-    match answer {
-        SessionAnswer::Refused(error) => session_error(error),
-        SessionAnswer::Missing => session_error(SessionError::Ended),
-        _ => ServerError::InternalError("unexpected session answer".to_string().into())
-            .into_response(),
-    }
-}
-
-/// Maps a session refusal to the coded answer the contract names.
-fn session_error(error: SessionError) -> Response {
-    match error {
-        SessionError::Starting => coded_response(
-            StatusCode::CONFLICT,
-            "the session is still starting",
-            "session_starting",
-        ),
-        SessionError::Ended => coded_response(
-            StatusCode::CONFLICT,
-            "the session has ended",
-            "session_ended",
-        ),
-        SessionError::CellBusy(_) => coded_response(
-            StatusCode::CONFLICT,
-            "that cell is already queued or running",
-            "cell_busy",
-        ),
-        SessionError::TooMany => coded_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many cells queued or submitted",
-            "session_busy",
-        ),
-        SessionError::CellId | SessionError::CodeTooLarge | SessionError::Path => {
-            ServerError::BadRequestMessage(error.to_string()).into_response()
-        }
-        SessionError::NoReply => {
-            ServerError::ServiceUnavailableReason("session_helper_silent".to_string())
-                .into_response()
-        }
-        SessionError::Helper(message) => ServerError::BadRequestMessage(message).into_response(),
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/compute/jobs/{job_id}/session",
@@ -567,83 +373,6 @@ pub async fn stream_session(
             .chain(live_stream(receiver, last_id, ended)),
         &state,
     ))
-}
-
-/// True when the replayed frames already carry the end of the session, so the
-/// live tail must close instead of waiting for a frame that never comes.
-fn stream_ended(backlog: &[SessionEvent]) -> bool {
-    backlog
-        .last()
-        .is_some_and(|event| event.kind == EventKind::Ended)
-}
-
-fn sse<S>(events: S, state: &ServerState) -> Response
-where
-    S: Stream<Item = Event> + Send + 'static,
-{
-    let shutdown = state.shutdown_token();
-    let events = events
-        .take_until(async move { shutdown.cancelled().await })
-        .map(Ok::<Event, Infallible>);
-    Sse::new(events)
-        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
-        .into_response()
-}
-
-/// The live tail of the stream. It stops right after `ended`, and a reader that
-/// fell behind is told the exact range it lost before the next event.
-fn live_stream(
-    receiver: BackendStream<SessionEvent>,
-    last_id: u64,
-    ended: bool,
-) -> impl Stream<Item = Event> + Send {
-    stream::unfold(
-        (receiver, last_id, VecDeque::new(), ended),
-        |(mut receiver, mut last_id, mut pending, done)| async move {
-            if let Some(event) = pending.pop_front() {
-                return Some((event, (receiver, last_id, pending, done)));
-            }
-            if done {
-                return None;
-            }
-            let event = receiver.next().await?;
-            let ended = event.kind == EventKind::Ended;
-            let id = event.id;
-            if id > last_id.saturating_add(1) {
-                pending.push_back(sse_event(event));
-                let gap = frame(
-                    "gap",
-                    &json!({ "from": last_id.saturating_add(1), "to": id }),
-                );
-                return Some((gap, (receiver, id, pending, ended)));
-            }
-            last_id = id;
-            Some((sse_event(event), (receiver, last_id, pending, ended)))
-        },
-    )
-}
-
-fn sse_event(event: SessionEvent) -> Event {
-    Event::default()
-        .id(event.id.to_string())
-        .event(event.kind.as_str())
-        .data(event.data)
-}
-
-fn frame<T: Serialize>(name: &str, data: &T) -> Event {
-    Event::default()
-        .event(name)
-        .data(serde_json::to_string(data).unwrap_or_else(|_| "{}".to_string()))
-}
-
-fn last_event_id(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get("last-event-id")?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
 }
 
 #[utoipa::path(
@@ -917,296 +646,6 @@ pub async fn stage_inputs(
     inputs_outcome(staged, pending, failed, refusal)
 }
 
-/// Transport checks every item must pass before the first copy, so a refused
-/// key never leaves part of a call staged.
-fn check_item(item: &SessionInputRequest, node_id: &str) -> ServerResult<String> {
-    let dest_key = item.dest_key.trim();
-    if dest_key.is_empty()
-        || dest_key.starts_with('/')
-        || dest_key.split('/').any(|part| part == "..")
-    {
-        return Err(ServerError::BadRequestMessage(
-            "a destination key is relative and carries no `..`".to_string(),
-        ));
-    }
-    if let Some(source) = item.source_node_id.as_deref()
-        && source != node_id
-    {
-        return Err(ServerError::BadRequestMessage(
-            "a source on another node must be imported into a bucket of this node first"
-                .to_string(),
-        ));
-    }
-    Ok(dest_key.to_string())
-}
-
-/// A call that staged or queued something answers 202 and names what failed
-/// after it. A call that did neither keeps the refusal its first item earned.
-fn inputs_outcome(
-    staged: Vec<StagedInputResponse>,
-    pending: Vec<PendingInputResponse>,
-    failed: Vec<FailedInputResponse>,
-    refusal: Option<ServerError>,
-) -> ServerResult<Response> {
-    if staged.is_empty()
-        && pending.is_empty()
-        && let Some(error) = refusal
-    {
-        return Err(error);
-    }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(SessionInputsResponse {
-            staged,
-            pending,
-            failed,
-        }),
-    )
-        .into_response())
-}
-
-fn failed_input(dest_key: String, error: &ServerError) -> FailedInputResponse {
-    FailedInputResponse {
-        dest_key,
-        error: error.public_message(),
-    }
-}
-
-/// What one item became: an object in the bucket, or a job still bringing it.
-enum InputOutcome {
-    Staged(StagedInputResponse),
-    Pending(PendingInputResponse),
-}
-
-/// The spec of the execution that runs the session. A logical id answers with the request,
-/// while the backend the run was placed on is stored only in its physical execution.
-async fn running_spec(
-    state: &ServerState,
-    record: &JobRecord,
-    physical_job_id: Option<JobId>,
-) -> ServerResult<Option<ExecutionSpec>> {
-    let physical = match physical_job_id {
-        Some(job_id) if job_id != record.job_id => read_job_record(&state.get_ctx(), job_id)
-            .await
-            .map_err(|error| ServerError::InternalError(error.into()))?,
-        _ => Some(record.clone()),
-    };
-    Ok(physical.and_then(|record| match record.payload {
-        JobPayload::Execution(spec) => Some(spec),
-        _ => None,
-    }))
-}
-
-/// The gate context of the backend a session runs on, carrying the subject that backend
-/// advertises: data staged into the session is checked against where its workers really run.
-/// `None` when this node or the backend has no subject, which leaves governed data refused.
-async fn session_gate(
-    state: &ServerState,
-    spec: &ExecutionSpec,
-) -> ServerResult<Option<GateContext>> {
-    let context = state.get_ctx();
-    let read = GateOperation::new(state.get_realm_id(), unix_timestamp_millis());
-    let gate = drive(read, &context)
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let (Some(mut gate), Some(registry)) = (gate, context.compute_handle.as_ref()) else {
-        return Ok(None);
-    };
-    let kind = (spec.executor_constraint.as_deref()).map(ExecutorKind::from_wire);
-    let Some((name, _)) = registry.placed(spec.backend.as_deref(), kind.as_ref()) else {
-        return Ok(None);
-    };
-    let advertised = registry.capabilities(&gate.subject, false).ok();
-    let found = (advertised.into_iter().flatten()).find(|capability| capability.backend == name);
-    let Some(capability) = found else {
-        return Ok(None);
-    };
-    gate.subject = capability.subject;
-    Ok(Some(gate))
-}
-
-/// A placement refusal of one staged item: a policy that does not admit the session's site is
-/// forbidden, one this node cannot resolve right now is unavailable; neither grants.
-fn gate_refusal(error: PolicyGateError) -> ServerError {
-    match error {
-        PolicyGateError::Denied { .. }
-        | PolicyGateError::NoSubject
-        | PolicyGateError::ForeignPolicy { .. }
-        | PolicyGateError::Invalid
-        | PolicyGateError::Policy(_) => ServerError::Forbidden,
-        PolicyGateError::Unavailable { .. }
-        | PolicyGateError::Required { .. }
-        | PolicyGateError::Drift
-        | PolicyGateError::AdmissionStopped
-        | PolicyGateError::Read(_) => {
-            ServerError::ServiceUnavailableReason("placement_policy_unavailable".to_string())
-        }
-        other => ServerError::InternalError(other.to_string().into()),
-    }
-}
-
-/// Brings one object into the workspace bucket. A source stored here is
-/// deduplicated inline; one behind a connector is pulled by a job or linked.
-async fn stage_one(
-    state: &ServerState,
-    auth: &AuthContext,
-    (bucket, gate): (&str, Option<&GateContext>),
-    item: SessionInputRequest,
-    dest_key: &str,
-) -> ServerResult<InputOutcome> {
-    let node_id = state.get_node_id();
-    let context = state.get_ctx();
-    let source_info = bucket_info(state, &item.bucket).await?;
-    let dest_info = bucket_info(state, bucket).await?;
-    ensure_permission(
-        state,
-        auth,
-        blob_permission_path(state, source_info.group_id, &item.bucket, &item.key),
-        Permission::READ,
-    )
-    .await?;
-    let version_id = item
-        .version_id
-        .as_deref()
-        .map(Ulid::from_string)
-        .transpose()
-        .map_err(|_| ServerError::BadRequestMessage("an unreadable version id".to_string()))?;
-    let head = drive(
-        HeadObjectOperation::new(HeadObjectInput {
-            bucket: item.bucket.clone(),
-            key: item.key.clone(),
-            version_id,
-        }),
-        &context,
-    )
-    .await
-    .map_err(ServerError::from)?;
-    // The version's own refs must admit where the session's workers run, and the copy takes
-    // exactly that version, so a write after the check cannot bring in other refs.
-    if let Some(operation) = write_gate(gate, &head.source_policies, None).map_err(gate_refusal)? {
-        let outcome = drive(operation, &context)
-            .await
-            .map_err(|error| gate_refusal(PolicyGateError::Read(error)))?;
-        gate_decision(outcome).map_err(gate_refusal)?;
-    }
-    let version_id = head.resolved_version_id.or(version_id);
-    // A stored source deduplicates inline whatever was asked. A reference is
-    // either queued for its pull or kept as a reference, which moves no byte.
-    if head.location.is_none() && item.strategy == SessionInputStrategy::Snapshot {
-        let spec = CopyJobSpec {
-            auth_context: auth.clone(),
-            node_id,
-            source_bucket: item.bucket,
-            source_key: item.key,
-            source_version_id: version_id,
-            source_group_id: source_info.group_id,
-            dest_bucket: bucket.to_string(),
-            dest_key: dest_key.to_string(),
-            group_id: dest_info.group_id,
-        };
-        return queue_copy(state, spec, dest_key)
-            .await
-            .map(InputOutcome::Pending);
-    }
-    let realm_config = drive(GetConfigOperation::new(state.get_realm_id()), &context)
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let input = CopyObjectInput {
-        source_bucket: item.bucket,
-        source_key: item.key,
-        source_version_id: version_id,
-        source_group_id: source_info.group_id,
-        source_auth_context: auth.clone(),
-        dest_bucket: bucket.to_string(),
-        dest_key: dest_key.to_string(),
-        user_id: auth.user_id,
-        group_id: dest_info.group_id,
-        realm_id: state.get_realm_id(),
-        node_id,
-        quota_ceiling: realm_config
-            .quota
-            .effective_group_ceiling(&dest_info.group_id),
-        conditions: CopySourceConditions::default(),
-        metadata: None,
-        restrictions: auth.path_restrictions.clone(),
-        references: match item.strategy {
-            SessionInputStrategy::Snapshot => CopyReferences::Materialize,
-            SessionInputStrategy::Reference => CopyReferences::Preserve,
-        },
-        job_id: None,
-    };
-    copy_inline(state, auth, input, dest_key)
-        .await
-        .map(InputOutcome::Staged)
-}
-
-/// Copies one object into the workspace bucket: stored bytes deduplicate onto
-/// their blob, a kept reference moves none at all.
-async fn copy_inline(
-    state: &ServerState,
-    auth: &AuthContext,
-    input: CopyObjectInput,
-    dest_key: &str,
-) -> ServerResult<StagedInputResponse> {
-    let bucket = input.dest_bucket.clone();
-    let context = state.get_ctx();
-    let copy = CopyObjectOperation::new(input, node_routing(&context));
-    let result = drive(copy, &context)
-        .await
-        .map_err(|error| ServerError::BadRequestMessage(error.to_string()))?;
-    let linked = result.location.is_none();
-    if linked {
-        // A kept reference writes no replication obligation of its own.
-        queue_live_replication(
-            state,
-            auth.clone(),
-            bucket,
-            dest_key.to_string(),
-            result.version_id,
-            false,
-        )
-        .await;
-    }
-    Ok(StagedInputResponse {
-        dest_key: dest_key.to_string(),
-        bytes: result.size,
-        blake3: result
-            .location
-            .as_ref()
-            .and_then(|location| location.hashes.get(HASH_BLAKE3))
-            .map(hex::encode)
-            .unwrap_or_default(),
-        source_node_id: state.get_node_id().to_string(),
-        version_id: result
-            .source_version_id
-            .map(|version| version.to_string())
-            .unwrap_or_default(),
-        linked,
-    })
-}
-
-/// Hands the copy to a job, since pulling a reference can outlive a request.
-async fn queue_copy(
-    state: &ServerState,
-    spec: CopyJobSpec,
-    dest_key: &str,
-) -> ServerResult<PendingInputResponse> {
-    let node_id = state.get_node_id();
-    let result = submit_copy_job(
-        &state.get_ctx(),
-        spec,
-        node_id,
-        state.rocrate_limits().artifact_retention_ms,
-    )
-    .await
-    .map_err(ServerError::from)?;
-    Ok(PendingInputResponse {
-        dest_key: dest_key.to_string(),
-        job_id: result.job_id.to_string(),
-        source_node_id: node_id.to_string(),
-    })
-}
-
 #[utoipa::path(
     get,
     path = "/compute/jobs/{job_id}/session/scratch",
@@ -1329,6 +768,567 @@ pub async fn read_scratch(
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, content_type)],
         bytes,
+    )
+        .into_response())
+}
+
+/// What one item became: an object in the bucket, or a job still bringing it.
+enum InputOutcome {
+    Staged(StagedInputResponse),
+    Pending(PendingInputResponse),
+}
+
+/// The live session's answer to `request`, or the coded answer that says why there is no
+/// session here. A node restart re-adopts the container and opens a new session, so a
+/// non-terminal job without one is starting, never ended.
+async fn ask_session(
+    state: &ServerState,
+    record: &JobRecord,
+    physical_job_id: Option<JobId>,
+    state_read: bool,
+    request: SessionRequest,
+) -> Result<SessionAnswer, Response> {
+    if physical_job_id.is_some() && record.owner_node_id != state.get_node_id() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "the session runs on another node",
+                "code": "session_not_here",
+                "executor_node_id": record.owner_node_id.to_string(),
+            })),
+        )
+            .into_response());
+    }
+    if let Some(job_id) = physical_job_id {
+        match session_call(state, job_id, request).await {
+            SessionAnswer::Missing => {}
+            answer => return Ok(answer),
+        }
+    }
+    if !state_read {
+        return Err(session_error(if record.state.is_terminal() {
+            SessionError::Ended
+        } else {
+            SessionError::Starting
+        }));
+    }
+    if !record.state.is_terminal() {
+        return Err(starting_response(record).into_response());
+    }
+    Err(ended_response(state, record, physical_job_id)
+        .await
+        .into_response())
+}
+
+/// A job whose session has not started here yet.
+fn starting_response(record: &JobRecord) -> Json<SessionResponse> {
+    Json(SessionResponse {
+        state: "starting".to_string(),
+        ended: None,
+        ..base_response(record)
+    })
+}
+
+/// A finished session job. The reason comes from the report the workflow wrote,
+/// so a failed session says why it stopped rather than reading as a clean end.
+async fn ended_response(
+    state: &ServerState,
+    record: &JobRecord,
+    physical_job_id: Option<JobId>,
+) -> Json<SessionResponse> {
+    let reason = read_session_reason(
+        &state.get_ctx(),
+        record.created_by,
+        physical_job_id.unwrap_or(record.job_id),
+    )
+    .await
+    .unwrap_or_else(|| default_reason(record).to_string());
+    Json(SessionResponse {
+        state: "ended".to_string(),
+        ended: Some(SessionEndedResponse {
+            reason,
+            ended_at_ms: record.finished_at_ms,
+        }),
+        ..base_response(record)
+    })
+}
+
+fn default_reason(record: &JobRecord) -> &'static str {
+    match record.state {
+        JobState::Cancelled => EndReason::Cancelled.as_str(),
+        _ => EndReason::Ended.as_str(),
+    }
+}
+
+/// The fields every answer about a job without a live session shares.
+fn base_response(record: &JobRecord) -> SessionResponse {
+    let requested = match &record.payload {
+        JobPayload::Execution(spec) => session_of(spec),
+        _ => None,
+    };
+    SessionResponse {
+        job_id: record.job_id.to_string(),
+        group_id: group_of(record),
+        state: String::new(),
+        runtime: requested.map(|session| session.runtime).unwrap_or_default(),
+        workspace_bucket: record.workspace_bucket.clone().unwrap_or_default(),
+        executor_node_id: record.owner_node_id.to_string(),
+        started_at_ms: record.started_at_ms.unwrap_or(record.created_at_ms),
+        idle_after_ms: 0,
+        idle_deadline_ms: 0,
+        credential_expires_ms: 0,
+        last_event_id: 0,
+        cells: Some(Vec::new()),
+        ended: None,
+    }
+}
+
+fn session_response(
+    snapshot: SessionSnapshot,
+    record: &JobRecord,
+    with_cells: bool,
+) -> SessionResponse {
+    SessionResponse {
+        job_id: snapshot.job_id,
+        group_id: group_of(record),
+        state: snapshot.state.as_str().to_string(),
+        runtime: snapshot.runtime,
+        workspace_bucket: snapshot.workspace_bucket,
+        executor_node_id: snapshot.executor_node_id,
+        started_at_ms: snapshot.started_at_ms,
+        idle_after_ms: snapshot.idle_after_ms,
+        idle_deadline_ms: snapshot.idle_deadline_ms,
+        credential_expires_ms: snapshot.credential_expires_ms,
+        last_event_id: snapshot.last_event_id,
+        cells: with_cells.then(|| {
+            snapshot
+                .cells
+                .into_iter()
+                .map(|cell| SessionCellResponse {
+                    cell_id: cell.cell_id,
+                    state: cell.state.as_str().to_string(),
+                    execution_count: cell.execution_count,
+                    started_at_ms: cell.started_at_ms,
+                    finished_at_ms: cell.finished_at_ms,
+                })
+                .collect()
+        }),
+        ended: snapshot.ended.map(|reason| SessionEndedResponse {
+            reason: reason.as_str().to_string(),
+            ended_at_ms: record.state.is_terminal().then_some(record.updated_at_ms),
+        }),
+    }
+}
+
+fn group_of(record: &JobRecord) -> Option<String> {
+    match &record.payload {
+        JobPayload::Execution(spec) => Some(spec.group_id.to_string()),
+        _ => None,
+    }
+}
+
+fn last_event_id(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("last-event-id")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The answer to a request whose own answer did not come: a refusal keeps its code, and a
+/// session that closed meanwhile has ended.
+fn other_answer(answer: SessionAnswer) -> Response {
+    match answer {
+        SessionAnswer::Refused(error) => session_error(error),
+        SessionAnswer::Missing => session_error(SessionError::Ended),
+        _ => ServerError::InternalError("unexpected session answer".to_string().into())
+            .into_response(),
+    }
+}
+
+/// Maps a session refusal to the coded answer the contract names.
+fn session_error(error: SessionError) -> Response {
+    match error {
+        SessionError::Starting => coded_response(
+            StatusCode::CONFLICT,
+            "the session is still starting",
+            "session_starting",
+        ),
+        SessionError::Ended => coded_response(
+            StatusCode::CONFLICT,
+            "the session has ended",
+            "session_ended",
+        ),
+        SessionError::CellBusy(_) => coded_response(
+            StatusCode::CONFLICT,
+            "that cell is already queued or running",
+            "cell_busy",
+        ),
+        SessionError::TooMany => coded_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many cells queued or submitted",
+            "session_busy",
+        ),
+        SessionError::CellId | SessionError::CodeTooLarge | SessionError::Path => {
+            ServerError::BadRequestMessage(error.to_string()).into_response()
+        }
+        SessionError::NoReply => {
+            ServerError::ServiceUnavailableReason("session_helper_silent".to_string())
+                .into_response()
+        }
+        SessionError::Helper(message) => ServerError::BadRequestMessage(message).into_response(),
+    }
+}
+
+/// True when the replayed frames already carry the end of the session, so the
+/// live tail must close instead of waiting for a frame that never comes.
+fn stream_ended(backlog: &[SessionEvent]) -> bool {
+    backlog
+        .last()
+        .is_some_and(|event| event.kind == EventKind::Ended)
+}
+
+fn sse<S>(events: S, state: &ServerState) -> Response
+where
+    S: Stream<Item = Event> + Send + 'static,
+{
+    let shutdown = state.shutdown_token();
+    let events = events
+        .take_until(async move { shutdown.cancelled().await })
+        .map(Ok::<Event, Infallible>);
+    Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+        .into_response()
+}
+
+/// The live tail of the stream. It stops right after `ended`, and a reader that
+/// fell behind is told the exact range it lost before the next event.
+fn live_stream(
+    receiver: BackendStream<SessionEvent>,
+    last_id: u64,
+    ended: bool,
+) -> impl Stream<Item = Event> + Send {
+    stream::unfold(
+        (receiver, last_id, VecDeque::new(), ended),
+        |(mut receiver, mut last_id, mut pending, done)| async move {
+            if let Some(event) = pending.pop_front() {
+                return Some((event, (receiver, last_id, pending, done)));
+            }
+            if done {
+                return None;
+            }
+            let event = receiver.next().await?;
+            let ended = event.kind == EventKind::Ended;
+            let id = event.id;
+            if id > last_id.saturating_add(1) {
+                pending.push_back(sse_event(event));
+                let gap = frame(
+                    "gap",
+                    &json!({ "from": last_id.saturating_add(1), "to": id }),
+                );
+                return Some((gap, (receiver, id, pending, ended)));
+            }
+            last_id = id;
+            Some((sse_event(event), (receiver, last_id, pending, ended)))
+        },
+    )
+}
+
+fn sse_event(event: SessionEvent) -> Event {
+    Event::default()
+        .id(event.id.to_string())
+        .event(event.kind.as_str())
+        .data(event.data)
+}
+
+fn frame<T: Serialize>(name: &str, data: &T) -> Event {
+    Event::default()
+        .event(name)
+        .data(serde_json::to_string(data).unwrap_or_else(|_| "{}".to_string()))
+}
+
+/// Transport checks every item must pass before the first copy, so a refused
+/// key never leaves part of a call staged.
+fn check_item(item: &SessionInputRequest, node_id: &str) -> ServerResult<String> {
+    let dest_key = item.dest_key.trim();
+    if dest_key.is_empty()
+        || dest_key.starts_with('/')
+        || dest_key.split('/').any(|part| part == "..")
+    {
+        return Err(ServerError::BadRequestMessage(
+            "a destination key is relative and carries no `..`".to_string(),
+        ));
+    }
+    if let Some(source) = item.source_node_id.as_deref()
+        && source != node_id
+    {
+        return Err(ServerError::BadRequestMessage(
+            "a source on another node must be imported into a bucket of this node first"
+                .to_string(),
+        ));
+    }
+    Ok(dest_key.to_string())
+}
+
+/// The spec of the execution that runs the session. A logical id answers with the request,
+/// while the backend the run was placed on is stored only in its physical execution.
+async fn running_spec(
+    state: &ServerState,
+    record: &JobRecord,
+    physical_job_id: Option<JobId>,
+) -> ServerResult<Option<ExecutionSpec>> {
+    let physical = match physical_job_id {
+        Some(job_id) if job_id != record.job_id => read_job_record(&state.get_ctx(), job_id)
+            .await
+            .map_err(|error| ServerError::InternalError(error.into()))?,
+        _ => Some(record.clone()),
+    };
+    Ok(physical.and_then(|record| match record.payload {
+        JobPayload::Execution(spec) => Some(spec),
+        _ => None,
+    }))
+}
+
+/// The gate context of the backend a session runs on, carrying the subject that backend
+/// advertises: data staged into the session is checked against where its workers really run.
+/// `None` when this node or the backend has no subject, which leaves governed data refused.
+async fn session_gate(
+    state: &ServerState,
+    spec: &ExecutionSpec,
+) -> ServerResult<Option<GateContext>> {
+    let context = state.get_ctx();
+    let read = GateOperation::new(state.get_realm_id(), unix_timestamp_millis());
+    let gate = drive(read, &context)
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let (Some(mut gate), Some(registry)) = (gate, context.compute_handle.as_ref()) else {
+        return Ok(None);
+    };
+    let kind = (spec.executor_constraint.as_deref()).map(ExecutorKind::from_wire);
+    let Some((name, _)) = registry.placed(spec.backend.as_deref(), kind.as_ref()) else {
+        return Ok(None);
+    };
+    let advertised = registry.capabilities(&gate.subject, false).ok();
+    let found = (advertised.into_iter().flatten()).find(|capability| capability.backend == name);
+    let Some(capability) = found else {
+        return Ok(None);
+    };
+    gate.subject = capability.subject;
+    Ok(Some(gate))
+}
+
+/// Brings one object into the workspace bucket. A source stored here is
+/// deduplicated inline; one behind a connector is pulled by a job or linked.
+async fn stage_one(
+    state: &ServerState,
+    auth: &AuthContext,
+    (bucket, gate): (&str, Option<&GateContext>),
+    item: SessionInputRequest,
+    dest_key: &str,
+) -> ServerResult<InputOutcome> {
+    let node_id = state.get_node_id();
+    let context = state.get_ctx();
+    let source_info = bucket_info(state, &item.bucket).await?;
+    let dest_info = bucket_info(state, bucket).await?;
+    ensure_permission(
+        state,
+        auth,
+        blob_permission_path(state, source_info.group_id, &item.bucket, &item.key),
+        Permission::READ,
+    )
+    .await?;
+    let version_id = item
+        .version_id
+        .as_deref()
+        .map(Ulid::from_string)
+        .transpose()
+        .map_err(|_| ServerError::BadRequestMessage("an unreadable version id".to_string()))?;
+    let head = drive(
+        HeadObjectOperation::new(HeadObjectInput {
+            bucket: item.bucket.clone(),
+            key: item.key.clone(),
+            version_id,
+        }),
+        &context,
+    )
+    .await
+    .map_err(ServerError::from)?;
+    // The version's own refs must admit where the session's workers run, and the copy takes
+    // exactly that version, so a write after the check cannot bring in other refs.
+    if let Some(operation) = write_gate(gate, &head.source_policies, None).map_err(gate_refusal)? {
+        let outcome = drive(operation, &context)
+            .await
+            .map_err(|error| gate_refusal(PolicyGateError::Read(error)))?;
+        gate_decision(outcome).map_err(gate_refusal)?;
+    }
+    let version_id = head.resolved_version_id.or(version_id);
+    // A stored source deduplicates inline whatever was asked. A reference is
+    // either queued for its pull or kept as a reference, which moves no byte.
+    if head.location.is_none() && item.strategy == SessionInputStrategy::Snapshot {
+        let spec = CopyJobSpec {
+            auth_context: auth.clone(),
+            node_id,
+            source_bucket: item.bucket,
+            source_key: item.key,
+            source_version_id: version_id,
+            source_group_id: source_info.group_id,
+            dest_bucket: bucket.to_string(),
+            dest_key: dest_key.to_string(),
+            group_id: dest_info.group_id,
+        };
+        return queue_copy(state, spec, dest_key)
+            .await
+            .map(InputOutcome::Pending);
+    }
+    let realm_config = drive(GetConfigOperation::new(state.get_realm_id()), &context)
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let input = CopyObjectInput {
+        source_bucket: item.bucket,
+        source_key: item.key,
+        source_version_id: version_id,
+        source_group_id: source_info.group_id,
+        source_auth_context: auth.clone(),
+        dest_bucket: bucket.to_string(),
+        dest_key: dest_key.to_string(),
+        user_id: auth.user_id,
+        group_id: dest_info.group_id,
+        realm_id: state.get_realm_id(),
+        node_id,
+        quota_ceiling: realm_config
+            .quota
+            .effective_group_ceiling(&dest_info.group_id),
+        conditions: CopySourceConditions::default(),
+        metadata: None,
+        restrictions: auth.path_restrictions.clone(),
+        references: match item.strategy {
+            SessionInputStrategy::Snapshot => CopyReferences::Materialize,
+            SessionInputStrategy::Reference => CopyReferences::Preserve,
+        },
+        job_id: None,
+    };
+    copy_inline(state, auth, input, dest_key)
+        .await
+        .map(InputOutcome::Staged)
+}
+
+/// A placement refusal of one staged item: a policy that does not admit the session's site is
+/// forbidden, one this node cannot resolve right now is unavailable; neither grants.
+fn gate_refusal(error: PolicyGateError) -> ServerError {
+    match error {
+        PolicyGateError::Denied { .. }
+        | PolicyGateError::NoSubject
+        | PolicyGateError::ForeignPolicy { .. }
+        | PolicyGateError::Invalid
+        | PolicyGateError::Policy(_) => ServerError::Forbidden,
+        PolicyGateError::Unavailable { .. }
+        | PolicyGateError::Required { .. }
+        | PolicyGateError::Drift
+        | PolicyGateError::AdmissionStopped
+        | PolicyGateError::Read(_) => {
+            ServerError::ServiceUnavailableReason("placement_policy_unavailable".to_string())
+        }
+        other => ServerError::InternalError(other.to_string().into()),
+    }
+}
+
+/// Hands the copy to a job, since pulling a reference can outlive a request.
+async fn queue_copy(
+    state: &ServerState,
+    spec: CopyJobSpec,
+    dest_key: &str,
+) -> ServerResult<PendingInputResponse> {
+    let node_id = state.get_node_id();
+    let result = submit_copy_job(
+        &state.get_ctx(),
+        spec,
+        node_id,
+        state.rocrate_limits().artifact_retention_ms,
+    )
+    .await
+    .map_err(ServerError::from)?;
+    Ok(PendingInputResponse {
+        dest_key: dest_key.to_string(),
+        job_id: result.job_id.to_string(),
+        source_node_id: node_id.to_string(),
+    })
+}
+
+/// Copies one object into the workspace bucket: stored bytes deduplicate onto
+/// their blob, a kept reference moves none at all.
+async fn copy_inline(
+    state: &ServerState,
+    auth: &AuthContext,
+    input: CopyObjectInput,
+    dest_key: &str,
+) -> ServerResult<StagedInputResponse> {
+    let bucket = input.dest_bucket.clone();
+    let context = state.get_ctx();
+    let copy = CopyObjectOperation::new(input, node_routing(&context));
+    let result = drive(copy, &context)
+        .await
+        .map_err(|error| ServerError::BadRequestMessage(error.to_string()))?;
+    let linked = result.location.is_none();
+    if linked {
+        // A kept reference writes no replication obligation of its own.
+        queue_live_replication(
+            state,
+            auth.clone(),
+            bucket,
+            dest_key.to_string(),
+            result.version_id,
+            false,
+        )
+        .await;
+    }
+    Ok(StagedInputResponse {
+        dest_key: dest_key.to_string(),
+        bytes: result.size,
+        blake3: result
+            .location
+            .as_ref()
+            .and_then(|location| location.hashes.get(HASH_BLAKE3))
+            .map(hex::encode)
+            .unwrap_or_default(),
+        source_node_id: state.get_node_id().to_string(),
+        version_id: result
+            .source_version_id
+            .map(|version| version.to_string())
+            .unwrap_or_default(),
+        linked,
+    })
+}
+
+fn failed_input(dest_key: String, error: &ServerError) -> FailedInputResponse {
+    FailedInputResponse {
+        dest_key,
+        error: error.public_message(),
+    }
+}
+
+/// A call that staged or queued something answers 202 and names what failed
+/// after it. A call that did neither keeps the refusal its first item earned.
+fn inputs_outcome(
+    staged: Vec<StagedInputResponse>,
+    pending: Vec<PendingInputResponse>,
+    failed: Vec<FailedInputResponse>,
+    refusal: Option<ServerError>,
+) -> ServerResult<Response> {
+    if staged.is_empty()
+        && pending.is_empty()
+        && let Some(error) = refusal
+    {
+        return Err(error);
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SessionInputsResponse {
+            staged,
+            pending,
+            failed,
+        }),
     )
         .into_response())
 }

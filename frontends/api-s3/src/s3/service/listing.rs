@@ -37,104 +37,6 @@ use s3s::dto::{
 use s3s::{S3Response, S3Result, s3_error};
 use ulid::Ulid;
 
-/// The keys an S3 caller may list: inside its scope, and what its share session may read.
-#[derive(Debug, PartialEq)]
-struct ListedKeys {
-    scope: Option<SubpathScope>,
-    access: Option<BucketAccess>,
-}
-
-impl ListedKeys {
-    fn reads(&self, key: &str) -> bool {
-        (self.access.as_ref()).is_none_or(|access| access.allows(Some(key), &Permission::READ))
-    }
-}
-
-impl ListingKeys for ListedKeys {
-    fn allows(&self, key: &str) -> bool {
-        self.scope
-            .as_ref()
-            .is_none_or(|scope| scope.allows_key(key))
-            && self.reads(key)
-    }
-
-    fn groups(&self, prefix: &str) -> bool {
-        (self.scope.as_ref()).is_none_or(|scope| scope.allows_prefix(prefix)) && self.reads(prefix)
-    }
-}
-
-/// The keys a merged listing shows: those inside the caller's scope, here and from any member.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ScopedKeys(pub(super) Option<SubpathScope>);
-
-impl ListingKeys for ScopedKeys {
-    fn allows(&self, key: &str) -> bool {
-        self.0.as_ref().is_none_or(|scope| scope.allows_key(key))
-    }
-
-    fn groups(&self, prefix: &str) -> bool {
-        (self.0.as_ref()).is_none_or(|scope| scope.allows_prefix(prefix))
-    }
-}
-
-/// One page of a shared object listing before protocol-specific mapping.
-pub(super) struct ObjectListingPage {
-    pub(super) contents: Vec<Object>,
-    pub(super) common_prefixes: Vec<CommonPrefix>,
-    pub(super) continuation_token: Option<ListContinuationToken>,
-    /// A sealed cursor in place of the token, when the page stopped among hidden entries.
-    pub(super) sealed: Option<String>,
-}
-
-/// Resumes a delimited ListObjects page past the group the marker collapses
-/// into, because such a marker names an already returned common prefix.
-pub(super) fn marker_continuation_token(
-    bucket: &str,
-    marker: Option<&str>,
-    prefix: Option<&str>,
-    delimiter: Option<&str>,
-) -> S3Result<Option<ListContinuationToken>> {
-    let Some(marker) = marker.filter(|marker| !marker.is_empty()) else {
-        return Ok(None);
-    };
-    let Some(group) = common_prefix_of(marker, prefix, delimiter) else {
-        return Ok(None);
-    };
-    let last_key = BlobHeadKey::object_prefix(bucket, marker)
-        .map_err(|_| s3_error!(InvalidArgument, "Invalid marker"))?;
-    Ok(Some(ListContinuationToken {
-        last_key,
-        last_common_prefix: Some(group),
-    }))
-}
-
-/// V1 `NextMarker`. A delimited page may end on a common prefix, and a page whose keys
-/// were all filtered out has no trailing `<Key>` to resume from, so both dead-end without
-/// one. An undelimited page with contents needs none: the client resumes from its last key.
-pub(super) fn next_marker_for(
-    delimiter: Option<&str>,
-    token: Option<&ListContinuationToken>,
-    contents_empty: bool,
-) -> Option<String> {
-    let token = token?;
-    if delimiter.is_some() || contents_empty {
-        next_marker_of(token)
-    } else {
-        None
-    }
-}
-
-/// Names the last entry of a truncated page, preferring the common prefix the
-/// page stopped inside.
-pub(super) fn next_marker_of(token: &ListContinuationToken) -> Option<String> {
-    if let Some(group) = token.last_common_prefix.clone() {
-        return Some(group);
-    }
-    BlobHeadKey::from_bytes(&token.last_key)
-        .ok()
-        .map(|head| head.key)
-}
-
 impl ArunaS3Service {
     pub(super) fn decode_list_token(
         token: Option<&str>,
@@ -237,6 +139,182 @@ impl ArunaS3Service {
             sealed,
         })
     }
+}
+
+impl ArunaS3Service {
+    pub(super) fn list_versions_output(
+        &self,
+        input: ListObjectVersionsInput,
+        group_id: Ulid,
+        max_keys: usize,
+        result: ListVersionsResult,
+    ) -> S3Response<ListObjectVersionsOutput> {
+        let owner = Some(Owner {
+            display_name: None,
+            id: Some(group_id.to_string()),
+        });
+        let url_encoded = input
+            .encoding_type
+            .as_ref()
+            .is_some_and(|encoding_type| encoding_type.as_str() == EncodingType::URL);
+        let encode_field = |value: String| -> String {
+            if url_encoded {
+                utf8_percent_encode(&value, URL_ENCODE_SET).to_string()
+            } else {
+                value
+            }
+        };
+
+        let mut versions = Vec::new();
+        let mut delete_markers = Vec::new();
+        for item in result.items {
+            match item {
+                ListVersionsItem::Version {
+                    key,
+                    version_id,
+                    is_latest,
+                    location,
+                    source_metadata,
+                    created_at,
+                    ..
+                } => {
+                    let response_fields = self.build_response_fields(
+                        location.as_ref(),
+                        None,
+                        None,
+                        source_metadata.as_ref(),
+                        None,
+                        Some(created_at),
+                    );
+                    versions.push(ObjectVersion {
+                        key: Some(encode_field(key)),
+                        version_id: Some(version_id.to_string()),
+                        is_latest: Some(is_latest),
+                        last_modified: Some(created_at.into()),
+                        e_tag: response_fields.e_tag,
+                        size: response_fields.content_length,
+                        owner: owner.clone(),
+                        storage_class: Some(ObjectVersionStorageClass::from_static(
+                            ObjectVersionStorageClass::STANDARD,
+                        )),
+                        ..Default::default()
+                    });
+                }
+                ListVersionsItem::DeleteMarker {
+                    key,
+                    version_id,
+                    is_latest,
+                    created_at,
+                } => {
+                    delete_markers.push(DeleteMarkerEntry {
+                        key: Some(encode_field(key)),
+                        version_id: Some(version_id.to_string()),
+                        is_latest: Some(is_latest),
+                        last_modified: Some(created_at.into()),
+                        owner: owner.clone(),
+                    });
+                }
+            }
+        }
+        let common_prefixes: Vec<CommonPrefix> = result
+            .common_prefixes
+            .into_iter()
+            .map(|prefix| CommonPrefix {
+                prefix: Some(encode_field(prefix)),
+            })
+            .collect();
+
+        S3Response::new(ListObjectVersionsOutput {
+            name: Some(input.bucket),
+            prefix: input.prefix.map(encode_field),
+            delimiter: input.delimiter.map(encode_field),
+            key_marker: input.key_marker.map(encode_field),
+            version_id_marker: input.version_id_marker,
+            max_keys: Some(i32::try_from(max_keys).unwrap_or(i32::MAX)),
+            is_truncated: Some(result.is_truncated),
+            next_key_marker: result.next_key_marker.map(encode_field),
+            next_version_id_marker: result
+                .next_version_marker
+                .map(|version_id| version_id.to_string()),
+            versions: Some(versions),
+            delete_markers: Some(delete_markers),
+            common_prefixes: Some(common_prefixes),
+            encoding_type: input.encoding_type,
+            ..Default::default()
+        })
+    }
+}
+
+/// The keys a merged listing shows: those inside the caller's scope, here and from any member.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ScopedKeys(pub(super) Option<SubpathScope>);
+
+impl ListingKeys for ScopedKeys {
+    fn allows(&self, key: &str) -> bool {
+        self.0.as_ref().is_none_or(|scope| scope.allows_key(key))
+    }
+
+    fn groups(&self, prefix: &str) -> bool {
+        (self.0.as_ref()).is_none_or(|scope| scope.allows_prefix(prefix))
+    }
+}
+
+/// One page of a shared object listing before protocol-specific mapping.
+pub(super) struct ObjectListingPage {
+    pub(super) contents: Vec<Object>,
+    pub(super) common_prefixes: Vec<CommonPrefix>,
+    pub(super) continuation_token: Option<ListContinuationToken>,
+    /// A sealed cursor in place of the token, when the page stopped among hidden entries.
+    pub(super) sealed: Option<String>,
+}
+
+/// Resumes a delimited ListObjects page past the group the marker collapses
+/// into, because such a marker names an already returned common prefix.
+pub(super) fn marker_continuation_token(
+    bucket: &str,
+    marker: Option<&str>,
+    prefix: Option<&str>,
+    delimiter: Option<&str>,
+) -> S3Result<Option<ListContinuationToken>> {
+    let Some(marker) = marker.filter(|marker| !marker.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(group) = common_prefix_of(marker, prefix, delimiter) else {
+        return Ok(None);
+    };
+    let last_key = BlobHeadKey::object_prefix(bucket, marker)
+        .map_err(|_| s3_error!(InvalidArgument, "Invalid marker"))?;
+    Ok(Some(ListContinuationToken {
+        last_key,
+        last_common_prefix: Some(group),
+    }))
+}
+
+/// V1 `NextMarker`. A delimited page may end on a common prefix, and a page whose keys
+/// were all filtered out has no trailing `<Key>` to resume from, so both dead-end without
+/// one. An undelimited page with contents needs none: the client resumes from its last key.
+pub(super) fn next_marker_for(
+    delimiter: Option<&str>,
+    token: Option<&ListContinuationToken>,
+    contents_empty: bool,
+) -> Option<String> {
+    let token = token?;
+    if delimiter.is_some() || contents_empty {
+        next_marker_of(token)
+    } else {
+        None
+    }
+}
+
+/// Names the last entry of a truncated page, preferring the common prefix the
+/// page stopped inside.
+pub(super) fn next_marker_of(token: &ListContinuationToken) -> Option<String> {
+    if let Some(group) = token.last_common_prefix.clone() {
+        return Some(group);
+    }
+    BlobHeadKey::from_bytes(&token.last_key)
+        .ok()
+        .map(|head| head.key)
 }
 
 pub(super) fn list_parts_output(
@@ -386,107 +464,29 @@ pub(super) fn list_uploads_output(
     })
 }
 
-impl ArunaS3Service {
-    pub(super) fn list_versions_output(
-        &self,
-        input: ListObjectVersionsInput,
-        group_id: Ulid,
-        max_keys: usize,
-        result: ListVersionsResult,
-    ) -> S3Response<ListObjectVersionsOutput> {
-        let owner = Some(Owner {
-            display_name: None,
-            id: Some(group_id.to_string()),
-        });
-        let url_encoded = input
-            .encoding_type
+/// The keys an S3 caller may list: inside its scope, and what its share session may read.
+#[derive(Debug, PartialEq)]
+struct ListedKeys {
+    scope: Option<SubpathScope>,
+    access: Option<BucketAccess>,
+}
+
+impl ListedKeys {
+    fn reads(&self, key: &str) -> bool {
+        (self.access.as_ref()).is_none_or(|access| access.allows(Some(key), &Permission::READ))
+    }
+}
+
+impl ListingKeys for ListedKeys {
+    fn allows(&self, key: &str) -> bool {
+        self.scope
             .as_ref()
-            .is_some_and(|encoding_type| encoding_type.as_str() == EncodingType::URL);
-        let encode_field = |value: String| -> String {
-            if url_encoded {
-                utf8_percent_encode(&value, URL_ENCODE_SET).to_string()
-            } else {
-                value
-            }
-        };
+            .is_none_or(|scope| scope.allows_key(key))
+            && self.reads(key)
+    }
 
-        let mut versions = Vec::new();
-        let mut delete_markers = Vec::new();
-        for item in result.items {
-            match item {
-                ListVersionsItem::Version {
-                    key,
-                    version_id,
-                    is_latest,
-                    location,
-                    source_metadata,
-                    created_at,
-                    ..
-                } => {
-                    let response_fields = self.build_response_fields(
-                        location.as_ref(),
-                        None,
-                        None,
-                        source_metadata.as_ref(),
-                        None,
-                        Some(created_at),
-                    );
-                    versions.push(ObjectVersion {
-                        key: Some(encode_field(key)),
-                        version_id: Some(version_id.to_string()),
-                        is_latest: Some(is_latest),
-                        last_modified: Some(created_at.into()),
-                        e_tag: response_fields.e_tag,
-                        size: response_fields.content_length,
-                        owner: owner.clone(),
-                        storage_class: Some(ObjectVersionStorageClass::from_static(
-                            ObjectVersionStorageClass::STANDARD,
-                        )),
-                        ..Default::default()
-                    });
-                }
-                ListVersionsItem::DeleteMarker {
-                    key,
-                    version_id,
-                    is_latest,
-                    created_at,
-                } => {
-                    delete_markers.push(DeleteMarkerEntry {
-                        key: Some(encode_field(key)),
-                        version_id: Some(version_id.to_string()),
-                        is_latest: Some(is_latest),
-                        last_modified: Some(created_at.into()),
-                        owner: owner.clone(),
-                    });
-                }
-            }
-        }
-        let common_prefixes: Vec<CommonPrefix> = result
-            .common_prefixes
-            .into_iter()
-            .map(|prefix| CommonPrefix {
-                prefix: Some(encode_field(prefix)),
-            })
-            .collect();
-
-        S3Response::new(ListObjectVersionsOutput {
-            name: Some(input.bucket),
-            prefix: input.prefix.map(encode_field),
-            delimiter: input.delimiter.map(encode_field),
-            key_marker: input.key_marker.map(encode_field),
-            version_id_marker: input.version_id_marker,
-            max_keys: Some(i32::try_from(max_keys).unwrap_or(i32::MAX)),
-            is_truncated: Some(result.is_truncated),
-            next_key_marker: result.next_key_marker.map(encode_field),
-            next_version_id_marker: result
-                .next_version_marker
-                .map(|version_id| version_id.to_string()),
-            versions: Some(versions),
-            delete_markers: Some(delete_markers),
-            common_prefixes: Some(common_prefixes),
-            encoding_type: input.encoding_type,
-            ..Default::default()
-        })
+    fn groups(&self, prefix: &str) -> bool {
+        (self.scope.as_ref()).is_none_or(|scope| scope.allows_prefix(prefix)) && self.reads(prefix)
     }
 }
 

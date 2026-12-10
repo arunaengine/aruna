@@ -41,81 +41,6 @@ const REVOCATION_BACKLOG: usize = 256;
 /// Directory cookie names kept in memory; an evicted cookie resumes from its durable position.
 const COOKIE_CACHE: usize = 65_536;
 
-/// What the node supplies to the NFS backend.
-#[derive(Clone)]
-pub struct ArunaNfsConfig {
-    pub context: Arc<DriverContext>,
-    pub realm_id: RealmId,
-    pub node_id: NodeId,
-}
-
-/// One NFS open of an owner on a shared file instance.
-#[derive(Clone, Debug, PartialEq)]
-struct OpenSlot {
-    open_id: Ulid,
-    instance_id: u64,
-    key: String,
-    write: bool,
-    identity: HandleIdentity,
-    /// The committed version the instance's untouched bytes come from.
-    version_id: Option<Ulid>,
-    size: u64,
-    access: u32,
-    deny: u32,
-}
-
-/// The name each issued directory cookie was emitted for, by mount and cookie, oldest first
-/// out once full.
-#[derive(Default)]
-struct CookieCache {
-    names: HashMap<(Ulid, u64), String>,
-    order: VecDeque<(Ulid, u64)>,
-}
-
-impl CookieCache {
-    fn insert(&mut self, cookie: (Ulid, u64), name: String) {
-        if self.names.insert(cookie, name).is_none() {
-            self.order.push_back(cookie);
-        }
-        while self.names.len() > COOKIE_CACHE {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.names.remove(&oldest);
-        }
-    }
-
-    fn get(&self, cookie: &(Ulid, u64)) -> Option<String> {
-        self.names.get(cookie).cloned()
-    }
-
-    fn forget(&mut self, mount_id: Ulid) {
-        self.names.retain(|(mount, _), _| *mount != mount_id);
-        self.order.retain(|(mount, _)| *mount != mount_id);
-    }
-}
-
-/// Protocol bookkeeping only; every request admits its caller again from live state.
-#[derive(Default)]
-struct Tables {
-    /// The binding each export of the current compounds was admitted with.
-    mounts: HashMap<Ulid, NfsMountBinding>,
-    /// Deleted bindings whose opens and locks the engine still releases.
-    closing: HashMap<Ulid, NfsMountBinding>,
-    opens: HashMap<(ObjectRef, OwnerKey), OpenSlot>,
-    /// The answer of each close that ended its open with an error, so a retried CLOSE of the
-    /// same stateid gets it again; a new open of the owner or its release forgets it.
-    closed_errors: HashMap<(ObjectRef, OwnerKey), NfsStat4>,
-    /// The open of a new file with its creating owner's modes, until that owner's OPEN takes
-    /// it over.
-    created: HashMap<(ObjectRef, OwnerKey), OpenSlot>,
-    cookies: CookieCache,
-    /// Exclusive create verifier and the durable handle of the file it created.
-    exclusive: HashMap<(Ulid, String), ([u8; 8], ObjectRef)>,
-    locks: HashMap<(ObjectRef, OwnerKey), Vec<LockRange>>,
-    write_verifier: Option<[u8; 8]>,
-}
-
 /// The NFS backend over Aruna local buckets, scoped folders and job input views. Every call
 /// drives the shared operations through the runner; AUTH_SYS ids never select a principal.
 pub struct ArunaNfsBackend {
@@ -195,48 +120,32 @@ impl ArunaNfsBackend {
     }
 }
 
-/// The NFS status of a file server failure.
-pub fn vfs_status(error: &VfsError) -> NfsStat4 {
-    match error {
-        VfsError::NotFound => NfsStat4::NoEntry,
-        VfsError::Denied
-        | VfsError::Distributed
-        | VfsError::VaultLocked
-        | VfsError::KeyRequired
-        | VfsError::Quarantined
-        | VfsError::DeletePending => NfsStat4::Access,
-        VfsError::InvalidName => NfsStat4::Invalid,
-        VfsError::IsDirectory => NfsStat4::IsDirectory,
-        VfsError::NotDirectory => NfsStat4::NotDirectory,
-        VfsError::NotEmpty => NfsStat4::NotEmpty,
-        VfsError::Exists => NfsStat4::Exist,
-        VfsError::CrossExport => NfsStat4::Xdev,
-        VfsError::ReadOnly => NfsStat4::ReadOnly,
-        VfsError::QuotaExceeded => NfsStat4::QuotaExceeded,
-        VfsError::NoSpace => NfsStat4::NoSpace,
-        VfsError::ShareViolation => NfsStat4::ShareDenied,
-        VfsError::LockConflict => NfsStat4::Denied,
-        VfsError::StaleHandle => NfsStat4::Stale,
-        VfsError::ExpiredHandle => NfsStat4::FilehandleExpired,
-        VfsError::BadCookie => NfsStat4::BadCookie,
-        VfsError::Conflict | VfsError::Unavailable(_) => NfsStat4::Delay,
-        VfsError::CorruptStage | VfsError::Storage(_) | VfsError::Vfs(_) => NfsStat4::Io,
+impl ArunaNfsBackend {
+    /// Records a granted lock range of `owner`.
+    fn remember_lock(&self, object: ObjectRef, owner: &OwnerKey, range: LockRange) {
+        let mut tables = self.tables.lock();
+        let held = tables.locks.entry((object, owner.clone())).or_default();
+        held.push(range);
     }
-}
 
-/// The NFS status of a job input view failure; a view never substitutes another version.
-pub fn view_status(error: &ViewError) -> NfsStat4 {
-    match error {
-        ViewError::NotFound => NfsStat4::NoEntry,
-        ViewError::Denied | ViewError::Locked | ViewError::KeyRequired => NfsStat4::Access,
-        ViewError::MissingVersion => NfsStat4::Stale,
-        ViewError::Unavailable(_) | ViewError::AmbiguousTree => NfsStat4::Io,
+    /// Drops the ranges of `owner` the unlock covers; answers whether any lock remains.
+    fn forget_lock(&self, object: ObjectRef, owner: &OwnerKey, range: LockRange) -> bool {
+        let mut tables = self.tables.lock();
+        let key = (object, owner.clone());
+        let Some(held) = tables.locks.get_mut(&key) else {
+            return false;
+        };
+        let end = range.offset.saturating_add(range.length);
+        held.retain(|lock| {
+            let lock_end = lock.offset.saturating_add(lock.length);
+            !(lock.offset >= range.offset && lock_end <= end)
+        });
+        let remaining = !held.is_empty();
+        if !remaining {
+            tables.locks.remove(&key);
+        }
+        remaining
     }
-}
-
-/// Whether a binding exports an immutable job input view.
-fn job_view(binding: &NfsMountBinding) -> bool {
-    matches!(binding.target, NfsMountTarget::JobInputView { .. })
 }
 
 impl NfsBackend for ArunaNfsBackend {
@@ -557,32 +466,123 @@ impl NfsBackend for ArunaNfsBackend {
     }
 }
 
-impl ArunaNfsBackend {
-    /// Records a granted lock range of `owner`.
-    fn remember_lock(&self, object: ObjectRef, owner: &OwnerKey, range: LockRange) {
-        let mut tables = self.tables.lock();
-        let held = tables.locks.entry((object, owner.clone())).or_default();
-        held.push(range);
+/// What the node supplies to the NFS backend.
+#[derive(Clone)]
+pub struct ArunaNfsConfig {
+    pub context: Arc<DriverContext>,
+    pub realm_id: RealmId,
+    pub node_id: NodeId,
+}
+
+/// The NFS status of a file server failure.
+pub fn vfs_status(error: &VfsError) -> NfsStat4 {
+    match error {
+        VfsError::NotFound => NfsStat4::NoEntry,
+        VfsError::Denied
+        | VfsError::Distributed
+        | VfsError::VaultLocked
+        | VfsError::KeyRequired
+        | VfsError::Quarantined
+        | VfsError::DeletePending => NfsStat4::Access,
+        VfsError::InvalidName => NfsStat4::Invalid,
+        VfsError::IsDirectory => NfsStat4::IsDirectory,
+        VfsError::NotDirectory => NfsStat4::NotDirectory,
+        VfsError::NotEmpty => NfsStat4::NotEmpty,
+        VfsError::Exists => NfsStat4::Exist,
+        VfsError::CrossExport => NfsStat4::Xdev,
+        VfsError::ReadOnly => NfsStat4::ReadOnly,
+        VfsError::QuotaExceeded => NfsStat4::QuotaExceeded,
+        VfsError::NoSpace => NfsStat4::NoSpace,
+        VfsError::ShareViolation => NfsStat4::ShareDenied,
+        VfsError::LockConflict => NfsStat4::Denied,
+        VfsError::StaleHandle => NfsStat4::Stale,
+        VfsError::ExpiredHandle => NfsStat4::FilehandleExpired,
+        VfsError::BadCookie => NfsStat4::BadCookie,
+        VfsError::Conflict | VfsError::Unavailable(_) => NfsStat4::Delay,
+        VfsError::CorruptStage | VfsError::Storage(_) | VfsError::Vfs(_) => NfsStat4::Io,
+    }
+}
+
+/// The NFS status of a job input view failure; a view never substitutes another version.
+pub fn view_status(error: &ViewError) -> NfsStat4 {
+    match error {
+        ViewError::NotFound => NfsStat4::NoEntry,
+        ViewError::Denied | ViewError::Locked | ViewError::KeyRequired => NfsStat4::Access,
+        ViewError::MissingVersion => NfsStat4::Stale,
+        ViewError::Unavailable(_) | ViewError::AmbiguousTree => NfsStat4::Io,
+    }
+}
+
+/// One NFS open of an owner on a shared file instance.
+#[derive(Clone, Debug, PartialEq)]
+struct OpenSlot {
+    open_id: Ulid,
+    instance_id: u64,
+    key: String,
+    write: bool,
+    identity: HandleIdentity,
+    /// The committed version the instance's untouched bytes come from.
+    version_id: Option<Ulid>,
+    size: u64,
+    access: u32,
+    deny: u32,
+}
+
+/// The name each issued directory cookie was emitted for, by mount and cookie, oldest first
+/// out once full.
+#[derive(Default)]
+struct CookieCache {
+    names: HashMap<(Ulid, u64), String>,
+    order: VecDeque<(Ulid, u64)>,
+}
+
+impl CookieCache {
+    fn insert(&mut self, cookie: (Ulid, u64), name: String) {
+        if self.names.insert(cookie, name).is_none() {
+            self.order.push_back(cookie);
+        }
+        while self.names.len() > COOKIE_CACHE {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.names.remove(&oldest);
+        }
     }
 
-    /// Drops the ranges of `owner` the unlock covers; answers whether any lock remains.
-    fn forget_lock(&self, object: ObjectRef, owner: &OwnerKey, range: LockRange) -> bool {
-        let mut tables = self.tables.lock();
-        let key = (object, owner.clone());
-        let Some(held) = tables.locks.get_mut(&key) else {
-            return false;
-        };
-        let end = range.offset.saturating_add(range.length);
-        held.retain(|lock| {
-            let lock_end = lock.offset.saturating_add(lock.length);
-            !(lock.offset >= range.offset && lock_end <= end)
-        });
-        let remaining = !held.is_empty();
-        if !remaining {
-            tables.locks.remove(&key);
-        }
-        remaining
+    fn get(&self, cookie: &(Ulid, u64)) -> Option<String> {
+        self.names.get(cookie).cloned()
     }
+
+    fn forget(&mut self, mount_id: Ulid) {
+        self.names.retain(|(mount, _), _| *mount != mount_id);
+        self.order.retain(|(mount, _)| *mount != mount_id);
+    }
+}
+
+/// Protocol bookkeeping only; every request admits its caller again from live state.
+#[derive(Default)]
+struct Tables {
+    /// The binding each export of the current compounds was admitted with.
+    mounts: HashMap<Ulid, NfsMountBinding>,
+    /// Deleted bindings whose opens and locks the engine still releases.
+    closing: HashMap<Ulid, NfsMountBinding>,
+    opens: HashMap<(ObjectRef, OwnerKey), OpenSlot>,
+    /// The answer of each close that ended its open with an error, so a retried CLOSE of the
+    /// same stateid gets it again; a new open of the owner or its release forgets it.
+    closed_errors: HashMap<(ObjectRef, OwnerKey), NfsStat4>,
+    /// The open of a new file with its creating owner's modes, until that owner's OPEN takes
+    /// it over.
+    created: HashMap<(ObjectRef, OwnerKey), OpenSlot>,
+    cookies: CookieCache,
+    /// Exclusive create verifier and the durable handle of the file it created.
+    exclusive: HashMap<(Ulid, String), ([u8; 8], ObjectRef)>,
+    locks: HashMap<(ObjectRef, OwnerKey), Vec<LockRange>>,
+    write_verifier: Option<[u8; 8]>,
+}
+
+/// Whether a binding exports an immutable job input view.
+fn job_view(binding: &NfsMountBinding) -> bool {
+    matches!(binding.target, NfsMountTarget::JobInputView { .. })
 }
 
 #[cfg(test)]

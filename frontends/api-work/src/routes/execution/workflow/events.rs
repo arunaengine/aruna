@@ -41,19 +41,64 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(run_events))
 }
 
-/// The newest sequence the client saw: the larger of `?after=` and `Last-Event-ID`.
-fn last_seen(query: &RunEventsQuery, headers: &HeaderMap) -> u64 {
-    let header = (headers.get("last-event-id"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse().ok());
-    query.after.unwrap_or(0).max(header.unwrap_or(0))
-}
+#[utoipa::path(
+    get,
+    path = "/compute/workflow-runs/{run_id}/events",
+    tag = "compute/workflow-runs",
+    summary = "Follow the events of a workflow run",
+    description = r#"Streams the events of a run as `text/event-stream`.
 
-fn sse_event(row: &RunEventRecord) -> Event {
-    Event::default()
-        .id(row.seq.to_string())
-        .event(row.event_type.as_str())
-        .data(row.payload_json.as_str())
+**Authentication**: realm bearer token.
+
+**Behavior**
+- Each frame has `id: <seq>`, `event: run|state|step|task` and one `data:` line of JSON that
+  always names the `run_id`. `run` and `state` frames carry fields of the run, `step` frames a
+  step summary and `task` frames a task, as the other run routes return them.
+- `?after=<seq>` or the `Last-Event-ID` header continue after that event; the larger wins. The
+  stored events after it are sent first, then each new one as the run stores it.
+- The stream ends cleanly once the run ended and every event was sent; a client reconnects only
+  while the run is active.
+- An idle stream sends a comment every 20 s."#,
+    params(
+        ("run_id" = String, Path, description = "Run id, as a 26-character ULID"),
+        ("Last-Event-ID" = Option<String>, Header, description = "The last sequence seen"),
+        RunEventsQuery
+    ),
+    responses(
+        (status = 200, description = "The event stream of the run", body = String, content_type = "text/event-stream"),
+        (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn run_events(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path(run): Path<String>,
+    Query(query): Query<RunEventsQuery>,
+    headers: HeaderMap,
+) -> ServerResult<Sse<impl Stream<Item = Result<Event, Infallible>> + Send>> {
+    let run_id = run_id(&run)?;
+    let after = last_seen(&query, &headers);
+    let context = state.get_ctx();
+    let wakes = (context.compute_handle.as_ref()).map(|registry| registry.run_wakes());
+    let read = ReadEventsOperation::new(&auth, run_id, after, READ_EVENTS);
+    let batch = drive(read, &context).await.map_err(catalog_error)?;
+    let mut follow = Follow {
+        context,
+        auth,
+        run_id,
+        after,
+        pending: VecDeque::new(),
+        more: false,
+        done: false,
+        wakes,
+    };
+    follow.take(batch);
+    let events = stream::unfold(follow, |mut follow| async move {
+        let event = follow.next().await?;
+        Some((Ok(event), follow))
+    });
+    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)))
 }
 
 /// One open stream: the rows read and not yet sent, and whether the run's events are all read.
@@ -122,62 +167,17 @@ impl Follow {
     }
 }
 
-#[utoipa::path(
-    get,
-    path = "/compute/workflow-runs/{run_id}/events",
-    tag = "compute/workflow-runs",
-    summary = "Follow the events of a workflow run",
-    description = r#"Streams the events of a run as `text/event-stream`.
+/// The newest sequence the client saw: the larger of `?after=` and `Last-Event-ID`.
+fn last_seen(query: &RunEventsQuery, headers: &HeaderMap) -> u64 {
+    let header = (headers.get("last-event-id"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok());
+    query.after.unwrap_or(0).max(header.unwrap_or(0))
+}
 
-**Authentication**: realm bearer token.
-
-**Behavior**
-- Each frame has `id: <seq>`, `event: run|state|step|task` and one `data:` line of JSON that
-  always names the `run_id`. `run` and `state` frames carry fields of the run, `step` frames a
-  step summary and `task` frames a task, as the other run routes return them.
-- `?after=<seq>` or the `Last-Event-ID` header continue after that event; the larger wins. The
-  stored events after it are sent first, then each new one as the run stores it.
-- The stream ends cleanly once the run ended and every event was sent; a client reconnects only
-  while the run is active.
-- An idle stream sends a comment every 20 s."#,
-    params(
-        ("run_id" = String, Path, description = "Run id, as a 26-character ULID"),
-        ("Last-Event-ID" = Option<String>, Header, description = "The last sequence seen"),
-        RunEventsQuery
-    ),
-    responses(
-        (status = 200, description = "The event stream of the run", body = String, content_type = "text/event-stream"),
-        (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn run_events(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Path(run): Path<String>,
-    Query(query): Query<RunEventsQuery>,
-    headers: HeaderMap,
-) -> ServerResult<Sse<impl Stream<Item = Result<Event, Infallible>> + Send>> {
-    let run_id = run_id(&run)?;
-    let after = last_seen(&query, &headers);
-    let context = state.get_ctx();
-    let wakes = (context.compute_handle.as_ref()).map(|registry| registry.run_wakes());
-    let read = ReadEventsOperation::new(&auth, run_id, after, READ_EVENTS);
-    let batch = drive(read, &context).await.map_err(catalog_error)?;
-    let mut follow = Follow {
-        context,
-        auth,
-        run_id,
-        after,
-        pending: VecDeque::new(),
-        more: false,
-        done: false,
-        wakes,
-    };
-    follow.take(batch);
-    let events = stream::unfold(follow, |mut follow| async move {
-        let event = follow.next().await?;
-        Some((Ok(event), follow))
-    });
-    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)))
+fn sse_event(row: &RunEventRecord) -> Event {
+    Event::default()
+        .id(row.seq.to_string())
+        .event(row.event_type.as_str())
+        .data(row.payload_json.as_str())
 }

@@ -107,65 +107,6 @@ impl OidcTokenSelector {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct OidcDiscoveryDocument {
-    issuer: String,
-    jwks_uri: String,
-    #[serde(default)]
-    userinfo_endpoint: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct UserinfoClaims {
-    sub: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    preferred_username: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    given_name: Option<String>,
-    #[serde(default)]
-    family_name: Option<String>,
-    #[serde(default)]
-    email_verified: Option<Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct OidcClaims {
-    sub: String,
-    iss: String,
-    exp: u64,
-    #[serde(default)]
-    nbf: Option<u64>,
-    aud: OidcAudience,
-    #[serde(default)]
-    azp: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    preferred_username: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    given_name: Option<String>,
-    #[serde(default)]
-    family_name: Option<String>,
-    #[serde(default)]
-    auth_time: Option<u64>,
-    /// A boolean, or the string `"true"` some providers send.
-    #[serde(default)]
-    email_verified: Option<Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum OidcAudience {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
 impl OidcValidator {
     pub fn new() -> Result<Self, AuthorizationError> {
         Ok(Self {
@@ -477,6 +418,65 @@ impl OidcValidator {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct OidcDiscoveryDocument {
+    issuer: String,
+    jwks_uri: String,
+    #[serde(default)]
+    userinfo_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UserinfoClaims {
+    sub: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    preferred_username: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    given_name: Option<String>,
+    #[serde(default)]
+    family_name: Option<String>,
+    #[serde(default)]
+    email_verified: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OidcClaims {
+    sub: String,
+    iss: String,
+    exp: u64,
+    #[serde(default)]
+    nbf: Option<u64>,
+    aud: OidcAudience,
+    #[serde(default)]
+    azp: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    preferred_username: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    given_name: Option<String>,
+    #[serde(default)]
+    family_name: Option<String>,
+    #[serde(default)]
+    auth_time: Option<u64>,
+    /// A boolean, or the string `"true"` some providers send.
+    #[serde(default)]
+    email_verified: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum OidcAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
 fn matches_audience(aud: &OidcAudience, expected: &str) -> bool {
     match aud {
         OidcAudience::Single(value) => value == expected,
@@ -510,16 +510,6 @@ fn email_verified(value: Option<&Value>) -> bool {
     value.is_some_and(|flag| flag.as_bool() == Some(true) || flag.as_str() == Some("true"))
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    unbracketed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
-}
-
 pub(crate) fn allowed_userinfo_url(endpoint: &str, discovery_url: &str) -> Option<reqwest::Url> {
     let endpoint_url = reqwest::Url::parse(endpoint).ok()?;
     let discovery = reqwest::Url::parse(discovery_url).ok()?;
@@ -538,6 +528,16 @@ pub(crate) fn allowed_userinfo_url(endpoint: &str, discovery_url: &str) -> Optio
         }
         _ => None,
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 fn profile_display_name(
@@ -631,27 +631,6 @@ pub enum AuthorizationError {
     ReqwestError(#[from] reqwest::Error),
 }
 
-/// Awaits `future` and attributes its wall time to the named request stage.
-async fn time_stage<F: Future>(name: &'static str, future: F) -> F::Output {
-    let started = Instant::now();
-    let output = future.await;
-    aruna_core::telemetry::record_stage(name, started.elapsed());
-    output
-}
-
-async fn extract_auth_parts(
-    state: &ServerState,
-    headers: &HeaderMap,
-) -> (Option<AuthContext>, Option<ValidatedBearer>) {
-    let Some(token) = bearer_token(headers) else {
-        return (None, None);
-    };
-    match bearer_auth(state, token).await {
-        Some((auth_context, bearer)) => (Some(auth_context), Some(bearer)),
-        None => (None, None),
-    }
-}
-
 /// The caller a bearer token names now, checked in full: signature, expiry and revocation.
 pub async fn bearer_auth(
     state: &ServerState,
@@ -699,6 +678,27 @@ pub async fn auth_middleware(
 
     // Always continue to handler
     next.run(request).await
+}
+
+/// Awaits `future` and attributes its wall time to the named request stage.
+async fn time_stage<F: Future>(name: &'static str, future: F) -> F::Output {
+    let started = Instant::now();
+    let output = future.await;
+    aruna_core::telemetry::record_stage(name, started.elapsed());
+    output
+}
+
+async fn extract_auth_parts(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> (Option<AuthContext>, Option<ValidatedBearer>) {
+    let Some(token) = bearer_token(headers) else {
+        return (None, None);
+    };
+    match bearer_auth(state, token).await {
+        Some((auth_context, bearer)) => (Some(auth_context), Some(bearer)),
+        None => (None, None),
+    }
 }
 
 pub fn parse_group_id(group_id: &str) -> ServerResult<Ulid> {
@@ -783,17 +783,6 @@ pub struct UnrestrictedAuth(pub AuthContext);
 /// The bound owner of this device, checked by [`require_owner`].
 pub struct OwnerAuth(pub AuthContext);
 
-/// Reads the context the auth middleware stored; a missing one answers like `Extension` does.
-async fn request_auth(
-    parts: &mut Parts,
-    state: &Arc<ServerState>,
-) -> Result<Option<AuthContext>, Response> {
-    Extension::<Option<AuthContext>>::from_request_parts(parts, state)
-        .await
-        .map(|Extension(auth)| auth)
-        .map_err(IntoResponse::into_response)
-}
-
 impl FromRequestParts<Arc<ServerState>> for TokenAuth {
     type Rejection = Response;
 
@@ -848,6 +837,17 @@ impl FromRequestParts<Arc<ServerState>> for OwnerAuth {
             .map(Self)
             .map_err(IntoResponse::into_response)
     }
+}
+
+/// Reads the context the auth middleware stored; a missing one answers like `Extension` does.
+async fn request_auth(
+    parts: &mut Parts,
+    state: &Arc<ServerState>,
+) -> Result<Option<AuthContext>, Response> {
+    Extension::<Option<AuthContext>>::from_request_parts(parts, state)
+        .await
+        .map(|Extension(auth)| auth)
+        .map_err(IntoResponse::into_response)
 }
 
 /// Runs an auth extractor on a request that carries `auth` as the middleware leaves it.

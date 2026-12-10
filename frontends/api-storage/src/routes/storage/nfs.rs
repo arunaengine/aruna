@@ -209,218 +209,6 @@ pub struct StageDelete {
     pub generation: u64,
 }
 
-/// The REST answer to a file server refusal; storage faults stay unavailable.
-pub(crate) fn nfs_refusal(error: VfsError) -> ServerError {
-    let message = error.to_string();
-    let (status, code) = match &error {
-        VfsError::InvalidName => (StatusCode::BAD_REQUEST, "invalid_name"),
-        VfsError::BadCookie => (StatusCode::BAD_REQUEST, "bad_cookie"),
-        VfsError::Denied => return ServerError::Forbidden,
-        VfsError::VaultLocked => (StatusCode::FORBIDDEN, "vault_locked"),
-        VfsError::KeyRequired => (StatusCode::FORBIDDEN, "object_key_required"),
-        VfsError::Quarantined => (StatusCode::FORBIDDEN, "quarantined"),
-        VfsError::ReadOnly => (StatusCode::FORBIDDEN, "read_only"),
-        VfsError::NotFound | VfsError::StaleHandle | VfsError::ExpiredHandle => {
-            return ServerError::NotFound;
-        }
-        VfsError::Exists => (StatusCode::CONFLICT, "exists"),
-        VfsError::Conflict => (StatusCode::CONFLICT, "conflict"),
-        VfsError::NotEmpty => (StatusCode::CONFLICT, "not_empty"),
-        VfsError::IsDirectory => (StatusCode::CONFLICT, "is_directory"),
-        VfsError::NotDirectory => (StatusCode::CONFLICT, "not_directory"),
-        VfsError::ShareViolation => (StatusCode::CONFLICT, "share_violation"),
-        VfsError::LockConflict => (StatusCode::CONFLICT, "lock_conflict"),
-        VfsError::DeletePending => (StatusCode::CONFLICT, "delete_pending"),
-        VfsError::QuotaExceeded => (StatusCode::PAYLOAD_TOO_LARGE, "quota_exceeded"),
-        VfsError::NoSpace => (StatusCode::INSUFFICIENT_STORAGE, "no_space"),
-        VfsError::Distributed => (StatusCode::UNPROCESSABLE_ENTITY, "distributed_bucket"),
-        VfsError::CrossExport => (StatusCode::UNPROCESSABLE_ENTITY, "cross_export"),
-        VfsError::CorruptStage => return ServerError::InternalError(message.into()),
-        VfsError::Unavailable(_) | VfsError::Storage(_) | VfsError::Vfs(_) => {
-            return ServerError::ServiceUnavailable;
-        }
-    };
-    ServerError::Refused(status, code, message)
-}
-
-fn parse_id(text: &str) -> ServerResult<Ulid> {
-    Ulid::from_string(text).map_err(|_| ServerError::BadRequestReason(format!("{text:?} is no id")))
-}
-
-fn parse_cursor(cursor: Option<&str>) -> ServerResult<Option<Ulid>> {
-    cursor.map(parse_id).transpose()
-}
-
-fn parse_fingerprints(fingerprints: &[String]) -> ServerResult<Vec<[u8; 32]>> {
-    let parse = |text: &String| {
-        let bytes = hex::decode(text.trim()).ok()?;
-        <[u8; 32]>::try_from(bytes).ok()
-    };
-    let parsed = fingerprints.iter().map(parse).collect::<Option<Vec<_>>>();
-    match parsed {
-        Some(parsed) if !parsed.is_empty() => Ok(parsed),
-        _ => Err(ServerError::BadRequestReason(
-            "fingerprints must be one or more hex SHA-256 digests".to_string(),
-        )),
-    }
-}
-
-/// The challenge a host key signs to prove possession for `user`.
-pub(crate) fn enroll_challenge(user: &UserId, fingerprint: &[u8; 32]) -> String {
-    format!("{ENROLL_CHALLENGE}:{user}:{}", hex::encode(fingerprint))
-}
-
-/// The DER SPKI of the presented public key or certificate.
-fn presented_key(key: &KeyProof) -> ServerResult<Vec<u8>> {
-    let refused = |reason: &str| ServerError::BadRequestReason(reason.to_string());
-    match (&key.public_key_pem, &key.certificate_pem) {
-        (Some(pem), None) => SubjectPublicKeyInfoDer::from_pem_slice(pem.as_bytes())
-            .map(|spki| spki.as_ref().to_vec())
-            .map_err(|_| refused("public_key_pem is no PEM public key")),
-        (None, Some(pem)) => {
-            let der = CertificateDer::from_pem_slice(pem.as_bytes())
-                .map_err(|_| refused("certificate_pem is no PEM certificate"))?;
-            let certificate = webpki::EndEntityCert::try_from(&der)
-                .map_err(|_| refused("certificate_pem is no valid certificate"))?;
-            Ok(certificate.subject_public_key_info().as_ref().to_vec())
-        }
-        _ => Err(refused(
-            "send exactly one of public_key_pem and certificate_pem",
-        )),
-    }
-}
-
-/// Verifies the signed challenge and returns the fingerprint of the key that signed it.
-pub(crate) fn proven_key(user: &UserId, key: &KeyProof) -> ServerResult<[u8; 32]> {
-    let spki = presented_key(key)?;
-    let fingerprint = Hasher::new_with_bytes(&spki).finalize().sha256;
-    let verifying = VerifyingKey::from_public_key_der(&spki)
-        .map_err(|_| ServerError::BadRequestReason("the key is no Ed25519 key".to_string()))?;
-    let signature = STANDARD
-        .decode(key.proof.trim())
-        .ok()
-        .and_then(|bytes| Signature::from_slice(&bytes).ok())
-        .ok_or_else(|| {
-            ServerError::BadRequestReason("proof is no base64 Ed25519 signature".to_string())
-        })?;
-    let challenge = enroll_challenge(user, &fingerprint);
-    verifying
-        .verify_strict(challenge.as_bytes(), &signature)
-        .map_err(|_| ServerError::Forbidden)?;
-    Ok(fingerprint)
-}
-
-fn host_view(host: EnrolledHostRecord) -> HostView {
-    HostView {
-        host_id: host.host_id.to_string(),
-        fingerprints: host.fingerprints.iter().map(hex::encode).collect(),
-        allowed_networks: host.allowed_networks,
-        worker_pool: host.worker_pool,
-        created_at_ms: host.created_at_ms,
-        revoked_at_ms: host.revoked_at_ms,
-    }
-}
-
-fn mount_view(mount: NfsMountBinding) -> MountView {
-    let (kind, bucket, prefix, job_id) = match mount.target {
-        NfsMountTarget::Bucket { bucket, .. } => ("bucket", Some(bucket), None, None),
-        NfsMountTarget::Folder { bucket, prefix, .. } => {
-            ("folder", Some(bucket), Some(prefix), None)
-        }
-        NfsMountTarget::JobInputView { job_id } => {
-            ("job_inputs", None, None, Some(job_id.to_string()))
-        }
-    };
-    MountView {
-        mount_id: mount.mount_id.to_string(),
-        host_id: mount.host_id.to_string(),
-        access_key: mount.access_key,
-        group_id: mount.group_id.to_string(),
-        kind: kind.to_string(),
-        bucket,
-        prefix,
-        job_id,
-        read_only: mount.read_only,
-        allowed_networks: mount.allowed_networks,
-        display_uid: mount.display_uid,
-        display_gid: mount.display_gid,
-        mode: mount.mode,
-        created_at_ms: mount.created_at_ms,
-    }
-}
-
-fn stage_view(stage: NfsStageRecord) -> StageView {
-    let reason = match stage.disposition {
-        StageDisposition::Retained { reason } => Some(match reason {
-            DetachReason::Unlinked => "unlinked",
-            DetachReason::Displaced => "displaced",
-            DetachReason::LostLife => "lost_life",
-        }),
-        StageDisposition::Live | StageDisposition::DeletePending => None,
-    };
-    StageView {
-        stage_id: stage.stage_id.to_string(),
-        key: stage.key,
-        generation: stage.generation,
-        logical_size: stage.logical_size,
-        owner: stage.owner.user.to_string(),
-        reason: reason.map(str::to_string),
-        foreign_life: stage.foreign_life.map(|life| life.to_string()),
-        updated_at_ms: stage.updated_at_ms,
-    }
-}
-
-fn page_of<T, V>(page: AdminPage<T>, view: fn(T) -> V) -> (Vec<V>, Option<String>) {
-    let items = page.items.into_iter().map(view).collect();
-    (items, page.next.map(|next| next.to_string()))
-}
-
-/// The bucket export of `bucket` at its live incarnation, admitted through `access_key`.
-async fn access_context(
-    state: &ServerState,
-    bucket: &str,
-    access_key: String,
-) -> ServerResult<VfsAccessContext> {
-    let scope = drive(BucketScopeOperation::new(bucket), &state.get_ctx())
-        .await
-        .map_err(nfs_refusal)?;
-    let target = NfsMountTarget::for_bucket(&scope.bucket, scope.incarnation)
-        .map_err(|error| ServerError::BadRequestReason(error.to_string()))?;
-    Ok(VfsAccessContext {
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        access_key,
-        protocol: VfsProtocol::Nfs,
-        target,
-        read_only: false,
-        now_ms: unix_timestamp_millis(),
-    })
-}
-
-/// A stage admin acting through one of the caller's own access keys.
-async fn stage_admin(
-    state: &ServerState,
-    auth: &AuthContext,
-    bucket: &str,
-    access_key: String,
-) -> ServerResult<StageAdmin> {
-    let read = GetAccessOperation::new(access_key.clone());
-    match drive(read, &state.get_ctx()).await {
-        Ok(access) if access.user_identity == auth.user_id => {}
-        Ok(_) | Err(GetAccessError::NotFound) => return Err(ServerError::Forbidden),
-        Err(_) => return Err(ServerError::ServiceUnavailable),
-    }
-    let context = access_context(state, bucket, access_key).await?;
-    Ok(StageAdmin {
-        context,
-        bucket: bucket.to_string(),
-    })
-}
-
-fn retry_seed() -> [u8; 16] {
-    Ulid::generate().to_bytes()
-}
-
 #[utoipa::path(post, path = "/data/nfs/hosts", tag = "data/nfs",
     summary = "Enroll an NFS client host",
     description = r#"Enrolls a host whose client certificate keys may connect to the embedded NFS server.
@@ -916,6 +704,218 @@ pub async fn delete_stage(
     let delete = DeleteStageOperation::new(admin, stage_id, query.generation);
     drive(delete, &state.get_ctx()).await.map_err(nfs_refusal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn parse_fingerprints(fingerprints: &[String]) -> ServerResult<Vec<[u8; 32]>> {
+    let parse = |text: &String| {
+        let bytes = hex::decode(text.trim()).ok()?;
+        <[u8; 32]>::try_from(bytes).ok()
+    };
+    let parsed = fingerprints.iter().map(parse).collect::<Option<Vec<_>>>();
+    match parsed {
+        Some(parsed) if !parsed.is_empty() => Ok(parsed),
+        _ => Err(ServerError::BadRequestReason(
+            "fingerprints must be one or more hex SHA-256 digests".to_string(),
+        )),
+    }
+}
+
+/// Verifies the signed challenge and returns the fingerprint of the key that signed it.
+pub(crate) fn proven_key(user: &UserId, key: &KeyProof) -> ServerResult<[u8; 32]> {
+    let spki = presented_key(key)?;
+    let fingerprint = Hasher::new_with_bytes(&spki).finalize().sha256;
+    let verifying = VerifyingKey::from_public_key_der(&spki)
+        .map_err(|_| ServerError::BadRequestReason("the key is no Ed25519 key".to_string()))?;
+    let signature = STANDARD
+        .decode(key.proof.trim())
+        .ok()
+        .and_then(|bytes| Signature::from_slice(&bytes).ok())
+        .ok_or_else(|| {
+            ServerError::BadRequestReason("proof is no base64 Ed25519 signature".to_string())
+        })?;
+    let challenge = enroll_challenge(user, &fingerprint);
+    verifying
+        .verify_strict(challenge.as_bytes(), &signature)
+        .map_err(|_| ServerError::Forbidden)?;
+    Ok(fingerprint)
+}
+
+/// The DER SPKI of the presented public key or certificate.
+fn presented_key(key: &KeyProof) -> ServerResult<Vec<u8>> {
+    let refused = |reason: &str| ServerError::BadRequestReason(reason.to_string());
+    match (&key.public_key_pem, &key.certificate_pem) {
+        (Some(pem), None) => SubjectPublicKeyInfoDer::from_pem_slice(pem.as_bytes())
+            .map(|spki| spki.as_ref().to_vec())
+            .map_err(|_| refused("public_key_pem is no PEM public key")),
+        (None, Some(pem)) => {
+            let der = CertificateDer::from_pem_slice(pem.as_bytes())
+                .map_err(|_| refused("certificate_pem is no PEM certificate"))?;
+            let certificate = webpki::EndEntityCert::try_from(&der)
+                .map_err(|_| refused("certificate_pem is no valid certificate"))?;
+            Ok(certificate.subject_public_key_info().as_ref().to_vec())
+        }
+        _ => Err(refused(
+            "send exactly one of public_key_pem and certificate_pem",
+        )),
+    }
+}
+
+/// The challenge a host key signs to prove possession for `user`.
+pub(crate) fn enroll_challenge(user: &UserId, fingerprint: &[u8; 32]) -> String {
+    format!("{ENROLL_CHALLENGE}:{user}:{}", hex::encode(fingerprint))
+}
+
+fn retry_seed() -> [u8; 16] {
+    Ulid::generate().to_bytes()
+}
+
+fn host_view(host: EnrolledHostRecord) -> HostView {
+    HostView {
+        host_id: host.host_id.to_string(),
+        fingerprints: host.fingerprints.iter().map(hex::encode).collect(),
+        allowed_networks: host.allowed_networks,
+        worker_pool: host.worker_pool,
+        created_at_ms: host.created_at_ms,
+        revoked_at_ms: host.revoked_at_ms,
+    }
+}
+
+fn parse_cursor(cursor: Option<&str>) -> ServerResult<Option<Ulid>> {
+    cursor.map(parse_id).transpose()
+}
+
+fn parse_id(text: &str) -> ServerResult<Ulid> {
+    Ulid::from_string(text).map_err(|_| ServerError::BadRequestReason(format!("{text:?} is no id")))
+}
+
+fn page_of<T, V>(page: AdminPage<T>, view: fn(T) -> V) -> (Vec<V>, Option<String>) {
+    let items = page.items.into_iter().map(view).collect();
+    (items, page.next.map(|next| next.to_string()))
+}
+
+fn mount_view(mount: NfsMountBinding) -> MountView {
+    let (kind, bucket, prefix, job_id) = match mount.target {
+        NfsMountTarget::Bucket { bucket, .. } => ("bucket", Some(bucket), None, None),
+        NfsMountTarget::Folder { bucket, prefix, .. } => {
+            ("folder", Some(bucket), Some(prefix), None)
+        }
+        NfsMountTarget::JobInputView { job_id } => {
+            ("job_inputs", None, None, Some(job_id.to_string()))
+        }
+    };
+    MountView {
+        mount_id: mount.mount_id.to_string(),
+        host_id: mount.host_id.to_string(),
+        access_key: mount.access_key,
+        group_id: mount.group_id.to_string(),
+        kind: kind.to_string(),
+        bucket,
+        prefix,
+        job_id,
+        read_only: mount.read_only,
+        allowed_networks: mount.allowed_networks,
+        display_uid: mount.display_uid,
+        display_gid: mount.display_gid,
+        mode: mount.mode,
+        created_at_ms: mount.created_at_ms,
+    }
+}
+
+/// A stage admin acting through one of the caller's own access keys.
+async fn stage_admin(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket: &str,
+    access_key: String,
+) -> ServerResult<StageAdmin> {
+    let read = GetAccessOperation::new(access_key.clone());
+    match drive(read, &state.get_ctx()).await {
+        Ok(access) if access.user_identity == auth.user_id => {}
+        Ok(_) | Err(GetAccessError::NotFound) => return Err(ServerError::Forbidden),
+        Err(_) => return Err(ServerError::ServiceUnavailable),
+    }
+    let context = access_context(state, bucket, access_key).await?;
+    Ok(StageAdmin {
+        context,
+        bucket: bucket.to_string(),
+    })
+}
+
+/// The bucket export of `bucket` at its live incarnation, admitted through `access_key`.
+async fn access_context(
+    state: &ServerState,
+    bucket: &str,
+    access_key: String,
+) -> ServerResult<VfsAccessContext> {
+    let scope = drive(BucketScopeOperation::new(bucket), &state.get_ctx())
+        .await
+        .map_err(nfs_refusal)?;
+    let target = NfsMountTarget::for_bucket(&scope.bucket, scope.incarnation)
+        .map_err(|error| ServerError::BadRequestReason(error.to_string()))?;
+    Ok(VfsAccessContext {
+        realm_id: state.get_realm_id(),
+        node_id: state.get_node_id(),
+        access_key,
+        protocol: VfsProtocol::Nfs,
+        target,
+        read_only: false,
+        now_ms: unix_timestamp_millis(),
+    })
+}
+
+/// The REST answer to a file server refusal; storage faults stay unavailable.
+pub(crate) fn nfs_refusal(error: VfsError) -> ServerError {
+    let message = error.to_string();
+    let (status, code) = match &error {
+        VfsError::InvalidName => (StatusCode::BAD_REQUEST, "invalid_name"),
+        VfsError::BadCookie => (StatusCode::BAD_REQUEST, "bad_cookie"),
+        VfsError::Denied => return ServerError::Forbidden,
+        VfsError::VaultLocked => (StatusCode::FORBIDDEN, "vault_locked"),
+        VfsError::KeyRequired => (StatusCode::FORBIDDEN, "object_key_required"),
+        VfsError::Quarantined => (StatusCode::FORBIDDEN, "quarantined"),
+        VfsError::ReadOnly => (StatusCode::FORBIDDEN, "read_only"),
+        VfsError::NotFound | VfsError::StaleHandle | VfsError::ExpiredHandle => {
+            return ServerError::NotFound;
+        }
+        VfsError::Exists => (StatusCode::CONFLICT, "exists"),
+        VfsError::Conflict => (StatusCode::CONFLICT, "conflict"),
+        VfsError::NotEmpty => (StatusCode::CONFLICT, "not_empty"),
+        VfsError::IsDirectory => (StatusCode::CONFLICT, "is_directory"),
+        VfsError::NotDirectory => (StatusCode::CONFLICT, "not_directory"),
+        VfsError::ShareViolation => (StatusCode::CONFLICT, "share_violation"),
+        VfsError::LockConflict => (StatusCode::CONFLICT, "lock_conflict"),
+        VfsError::DeletePending => (StatusCode::CONFLICT, "delete_pending"),
+        VfsError::QuotaExceeded => (StatusCode::PAYLOAD_TOO_LARGE, "quota_exceeded"),
+        VfsError::NoSpace => (StatusCode::INSUFFICIENT_STORAGE, "no_space"),
+        VfsError::Distributed => (StatusCode::UNPROCESSABLE_ENTITY, "distributed_bucket"),
+        VfsError::CrossExport => (StatusCode::UNPROCESSABLE_ENTITY, "cross_export"),
+        VfsError::CorruptStage => return ServerError::InternalError(message.into()),
+        VfsError::Unavailable(_) | VfsError::Storage(_) | VfsError::Vfs(_) => {
+            return ServerError::ServiceUnavailable;
+        }
+    };
+    ServerError::Refused(status, code, message)
+}
+
+fn stage_view(stage: NfsStageRecord) -> StageView {
+    let reason = match stage.disposition {
+        StageDisposition::Retained { reason } => Some(match reason {
+            DetachReason::Unlinked => "unlinked",
+            DetachReason::Displaced => "displaced",
+            DetachReason::LostLife => "lost_life",
+        }),
+        StageDisposition::Live | StageDisposition::DeletePending => None,
+    };
+    StageView {
+        stage_id: stage.stage_id.to_string(),
+        key: stage.key,
+        generation: stage.generation,
+        logical_size: stage.logical_size,
+        owner: stage.owner.user.to_string(),
+        reason: reason.map(str::to_string),
+        foreign_life: stage.foreign_life.map(|life| life.to_string()),
+        updated_at_ms: stage.updated_at_ms,
+    }
 }
 
 #[cfg(test)]

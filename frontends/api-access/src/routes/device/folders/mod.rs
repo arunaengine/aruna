@@ -140,59 +140,6 @@ pub struct FolderActionRequest {
     pub confirm: String,
 }
 
-fn parse_folder_id(folder_id: &str) -> ServerResult<Ulid> {
-    Ulid::from_str(folder_id).map_err(|_| ServerError::BadRequest)
-}
-
-fn parse_hash(hash: &str) -> ServerResult<[u8; 32]> {
-    if hash.len() != 64 {
-        return Err(ServerError::BadRequestReason(
-            "blake3 must be 64 hex characters".to_string(),
-        ));
-    }
-    let mut bytes = [0u8; 32];
-    hex::decode_to_slice(hash, &mut bytes)
-        .map_err(|_| ServerError::BadRequestReason("blake3 must be hex".to_string()))?;
-    Ok(bytes)
-}
-
-/// The name the owner types to confirm a folder-wide replacement: the last
-/// segment of the root, whichever separator the platform writes.
-fn folder_name(root: &str) -> String {
-    root.trim()
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn encode_cursor(cursor: Option<Key>) -> Option<String> {
-    cursor.map(aruna_core::cursor::encode)
-}
-
-fn decode_cursor(cursor: Option<String>) -> ServerResult<Option<Key>> {
-    cursor
-        .map(|cursor| {
-            aruna_core::cursor::decode(cursor)
-                .map(Key::from)
-                .map_err(|_| ServerError::BadRequestReason("malformed cursor".to_string()))
-        })
-        .transpose()
-}
-
-/// One folder with the counters its entries currently add up to.
-async fn folder_detail(
-    state: &ServerState,
-    folder: aruna_core::structs::synced_folder::SyncedFolder,
-) -> ServerResult<SyncedFolderView> {
-    let counters = drive(folder_counters(folder.folder_id), &state.get_ctx())
-        .await
-        .map_err(ServerError::from)?;
-    Ok(folder_view(folder, counters))
-}
-
 #[utoipa::path(
     post,
     path = "/device/folders",
@@ -465,6 +412,49 @@ async fn get_synced_folder(
 }
 
 #[utoipa::path(
+    delete,
+    path = "/device/folders/{folder_id}",
+    tag = "device",
+    summary = "Stop syncing a folder",
+    description = r#"Unbinds one folder without touching anything on the owner's filesystem.
+
+**Authentication**: unrestricted realm bearer token belonging to the user this device is enrolled
+for. Nothing outside this device is decided here, so the owner binding is the whole authority.
+
+**Behavior**
+- The answer comes at once: the folder turns `deleting` and the folder pass, started right away,
+  removes it after any pass still running on it. A removal cut short, also by a restart, resumes in
+  the next pass.
+- The binding, its merge bases, its queued uploads and its audit log are removed from this device.
+- The device's own observation bucket is deleted; the realm objects the folder published stay.
+- The files on disk, including any conflicted copies and anything in the folder's trash, are left
+  exactly as they are."#,
+    params(("folder_id" = String, Path, description = "Folder ULID")),
+    responses(
+        (status = 200, description = "The folder is marked `deleting` and is removed in the background", body = UnboundFolder,
+            example = json!({"folder_id": "01JFOLDER0123456789ABCDEFG"})),
+        (status = 400, description = "The folder id is not a ULID", body = ErrorResponse),
+        (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
+        (status = 404, description = "No such folder, or this node is not a user node", body = ErrorResponse),
+        (status = 503, description = "The realm configuration has not reached this device yet, or a concurrent change to the folder caused a storage conflict; retryable", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn unbind_synced_folder(
+    State(state): State<Arc<ServerState>>,
+    _: OwnerAuth,
+    Path(folder_id): Path<String>,
+) -> ServerResult<Json<UnboundFolder>> {
+    let folder_id = parse_folder_id(&folder_id)?;
+    drive(unbind_folder(folder_id), &state.get_ctx())
+        .await
+        .map_err(ServerError::from)?;
+    Ok(Json(UnboundFolder {
+        folder_id: folder_id.to_string(),
+    }))
+}
+
+#[utoipa::path(
     patch,
     path = "/device/folders/{folder_id}",
     tag = "device",
@@ -530,49 +520,6 @@ async fn update_synced_folder(
     .await
     .map_err(ServerError::from)?;
     Ok(Json(folder_detail(&state, folder).await?))
-}
-
-#[utoipa::path(
-    delete,
-    path = "/device/folders/{folder_id}",
-    tag = "device",
-    summary = "Stop syncing a folder",
-    description = r#"Unbinds one folder without touching anything on the owner's filesystem.
-
-**Authentication**: unrestricted realm bearer token belonging to the user this device is enrolled
-for. Nothing outside this device is decided here, so the owner binding is the whole authority.
-
-**Behavior**
-- The answer comes at once: the folder turns `deleting` and the folder pass, started right away,
-  removes it after any pass still running on it. A removal cut short, also by a restart, resumes in
-  the next pass.
-- The binding, its merge bases, its queued uploads and its audit log are removed from this device.
-- The device's own observation bucket is deleted; the realm objects the folder published stay.
-- The files on disk, including any conflicted copies and anything in the folder's trash, are left
-  exactly as they are."#,
-    params(("folder_id" = String, Path, description = "Folder ULID")),
-    responses(
-        (status = 200, description = "The folder is marked `deleting` and is removed in the background", body = UnboundFolder,
-            example = json!({"folder_id": "01JFOLDER0123456789ABCDEFG"})),
-        (status = 400, description = "The folder id is not a ULID", body = ErrorResponse),
-        (status = 403, description = "The caller is not the user this device is enrolled for", body = ErrorResponse),
-        (status = 404, description = "No such folder, or this node is not a user node", body = ErrorResponse),
-        (status = 503, description = "The realm configuration has not reached this device yet, or a concurrent change to the folder caused a storage conflict; retryable", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-async fn unbind_synced_folder(
-    State(state): State<Arc<ServerState>>,
-    _: OwnerAuth,
-    Path(folder_id): Path<String>,
-) -> ServerResult<Json<UnboundFolder>> {
-    let folder_id = parse_folder_id(&folder_id)?;
-    drive(unbind_folder(folder_id), &state.get_ctx())
-        .await
-        .map_err(ServerError::from)?;
-    Ok(Json(UnboundFolder {
-        folder_id: folder_id.to_string(),
-    }))
 }
 
 #[utoipa::path(
@@ -958,15 +905,6 @@ async fn act_on_entry(
     Ok(Json(entry_view(path, base)))
 }
 
-fn action_kind(action: EntryAction) -> ActionKind {
-    match action {
-        EntryAction::ReplaceLocal => ActionKind::Replace,
-        EntryAction::KeepLocal => ActionKind::KeepLocal,
-        EntryAction::RemoveLocal => ActionKind::RemoveLocal,
-        EntryAction::Resolve => ActionKind::Resolve,
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/device/folders/{folder_id}/actions",
@@ -1112,6 +1050,68 @@ async fn list_folder_actions(
         actions: actions.into_iter().map(action_view).collect(),
         next_cursor: encode_cursor(next),
     }))
+}
+
+/// One folder with the counters its entries currently add up to.
+async fn folder_detail(
+    state: &ServerState,
+    folder: aruna_core::structs::synced_folder::SyncedFolder,
+) -> ServerResult<SyncedFolderView> {
+    let counters = drive(folder_counters(folder.folder_id), &state.get_ctx())
+        .await
+        .map_err(ServerError::from)?;
+    Ok(folder_view(folder, counters))
+}
+
+fn parse_folder_id(folder_id: &str) -> ServerResult<Ulid> {
+    Ulid::from_str(folder_id).map_err(|_| ServerError::BadRequest)
+}
+
+fn decode_cursor(cursor: Option<String>) -> ServerResult<Option<Key>> {
+    cursor
+        .map(|cursor| {
+            aruna_core::cursor::decode(cursor)
+                .map(Key::from)
+                .map_err(|_| ServerError::BadRequestReason("malformed cursor".to_string()))
+        })
+        .transpose()
+}
+
+fn encode_cursor(cursor: Option<Key>) -> Option<String> {
+    cursor.map(aruna_core::cursor::encode)
+}
+
+fn parse_hash(hash: &str) -> ServerResult<[u8; 32]> {
+    if hash.len() != 64 {
+        return Err(ServerError::BadRequestReason(
+            "blake3 must be 64 hex characters".to_string(),
+        ));
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(hash, &mut bytes)
+        .map_err(|_| ServerError::BadRequestReason("blake3 must be hex".to_string()))?;
+    Ok(bytes)
+}
+
+fn action_kind(action: EntryAction) -> ActionKind {
+    match action {
+        EntryAction::ReplaceLocal => ActionKind::Replace,
+        EntryAction::KeepLocal => ActionKind::KeepLocal,
+        EntryAction::RemoveLocal => ActionKind::RemoveLocal,
+        EntryAction::Resolve => ActionKind::Resolve,
+    }
+}
+
+/// The name the owner types to confirm a folder-wide replacement: the last
+/// segment of the root, whichever separator the platform writes.
+fn folder_name(root: &str) -> String {
+    root.trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]

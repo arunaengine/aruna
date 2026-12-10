@@ -101,54 +101,6 @@ impl RealmFederation {
     }
 }
 
-fn parse_url(value: &str) -> ServerResult<Url> {
-    Url::parse(value).map_err(|error| ServerError::BadRequestReason(format!("{value}: {error}")))
-}
-
-/// Policy checks need the realm config, so its absence is read before they can turn it into 403.
-async fn read_config(state: &ServerState) -> ServerResult<RealmConfigDocument> {
-    drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| match error {
-        GetConfigError::DocumentNotFound => config_missing(),
-        error => ServerError::InternalError(error.into()),
-    })
-}
-
-/// The settings with their digest as a quoted `ETag`, the version a later change names.
-fn settings_response(
-    settings: &FederationSettings,
-) -> ServerResult<(HeaderMap, Json<RealmFederation>)> {
-    let digest = settings
-        .digest()
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let etag = HeaderValue::from_str(&format!("\"{digest}\""))
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    Ok((
-        HeaderMap::from_iter([(header::ETAG, etag)]),
-        Json(RealmFederation::from_settings(settings)?),
-    ))
-}
-
-/// The settings digest a change expects: `If-Match` names one, `If-None-Match: *` none.
-fn expected_settings(headers: &HeaderMap) -> ServerResult<Option<String>> {
-    if let Some(digest) = expected(headers) {
-        return Ok(Some(digest));
-    }
-    match headers.get(header::IF_NONE_MATCH) {
-        Some(value) if value.as_bytes().trim_ascii() == b"*" => Ok(None),
-        _ => Err(ServerError::Refused(
-            StatusCode::PRECONDITION_REQUIRED,
-            "precondition_required",
-            "send If-Match with the settings ETag, or If-None-Match: * for a first setup"
-                .to_string(),
-        )),
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/system/realm/federation",
@@ -425,4 +377,52 @@ pub async fn descriptor_response(state: &ServerState) -> Response {
         HeaderValue::from_static("*"),
     );
     response
+}
+
+/// Policy checks need the realm config, so its absence is read before they can turn it into 403.
+async fn read_config(state: &ServerState) -> ServerResult<RealmConfigDocument> {
+    drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| match error {
+        GetConfigError::DocumentNotFound => config_missing(),
+        error => ServerError::InternalError(error.into()),
+    })
+}
+
+/// The settings with their digest as a quoted `ETag`, the version a later change names.
+fn settings_response(
+    settings: &FederationSettings,
+) -> ServerResult<(HeaderMap, Json<RealmFederation>)> {
+    let digest = settings
+        .digest()
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let etag = HeaderValue::from_str(&format!("\"{digest}\""))
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    Ok((
+        HeaderMap::from_iter([(header::ETAG, etag)]),
+        Json(RealmFederation::from_settings(settings)?),
+    ))
+}
+
+/// The settings digest a change expects: `If-Match` names one, `If-None-Match: *` none.
+fn expected_settings(headers: &HeaderMap) -> ServerResult<Option<String>> {
+    if let Some(digest) = expected(headers) {
+        return Ok(Some(digest));
+    }
+    match headers.get(header::IF_NONE_MATCH) {
+        Some(value) if value.as_bytes().trim_ascii() == b"*" => Ok(None),
+        _ => Err(ServerError::Refused(
+            StatusCode::PRECONDITION_REQUIRED,
+            "precondition_required",
+            "send If-Match with the settings ETag, or If-None-Match: * for a first setup"
+                .to_string(),
+        )),
+    }
+}
+
+fn parse_url(value: &str) -> ServerResult<Url> {
+    Url::parse(value).map_err(|error| ServerError::BadRequestReason(format!("{value}: {error}")))
 }

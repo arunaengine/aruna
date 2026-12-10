@@ -44,369 +44,8 @@ use s3s::{S3Error, S3ErrorCode, s3_error};
 use std::fmt::Display;
 use tracing::warn;
 
-fn internal_error<E: Display>(err: E) -> S3Error {
-    s3_error!(InternalError, "{}", err)
-}
-
-/// A group storage quota rejection. S3 has no standard quota code, so we return a
-/// custom `QuotaExceeded` code with an explicit 403 status, matching the
-/// convention used by S3-compatible object stores.
-fn quota_exceeded_error(limit: u64, usage: u64) -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::Custom("QuotaExceeded".into()),
-        format!("Group storage quota exceeded: {usage} bytes would exceed limit of {limit} bytes"),
-    );
-    error.set_status_code(http::StatusCode::FORBIDDEN);
-    error
-}
-
-/// A write for a group with a quota while this node rebuilds its usage counters: retryable.
-fn usage_rebuilding_error() -> S3Error {
-    s3_error!(SlowDown, "Usage counters are being rebuilt; retry later")
-}
-
 /// Response header that tells a locked bucket apart from other `AccessDenied` refusals.
 pub(crate) const LOCKED_HEADER: &str = "x-aruna-bucket-locked";
-
-/// Plaintext of a locked encrypted bucket: 403 `AccessDenied` with the locked header.
-pub(crate) fn bucket_locked_error() -> S3Error {
-    let mut error = S3Error::with_message(S3ErrorCode::AccessDenied, "Bucket is locked");
-    error.set_status_code(http::StatusCode::FORBIDDEN);
-    let mut headers = http::HeaderMap::new();
-    headers.insert(LOCKED_HEADER, http::HeaderValue::from_static("true"));
-    error.set_headers(headers);
-    error
-}
-
-/// A reference binding at its automatic advance cap. S3 has no standard code
-/// for it, so we return a custom code with an explicit 409 and the remedy.
-fn reference_exhausted_error() -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::Custom("ReferenceAdvanceExhausted".into()),
-        "The reference binding reached its automatic advance limit; rebind it with an explicit write.".to_string(),
-    );
-    error.set_status_code(http::StatusCode::CONFLICT);
-    error
-}
-
-/// A placement-policy refusal. The response never names a policy, a ref, or a
-/// node: a public caller must not learn the residency rule from a refusal.
-fn placement_denied_error(action: &str) -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::Custom("PlacementPolicyDenied".into()),
-        format!("{action} is not permitted for this object on this node."),
-    );
-    error.set_status_code(http::StatusCode::FORBIDDEN);
-    error
-}
-
-/// A governed copy this node cannot currently answer for. Retryable and equally
-/// non-disclosing: an unregistered, quarantined and blocked copy look alike.
-fn placement_unavailable_error() -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::Custom("PlacementUnavailable".into()),
-        "The requested object is not currently available from this node.".to_string(),
-    );
-    error.set_status_code(http::StatusCode::SERVICE_UNAVAILABLE);
-    error
-}
-
-/// A write a table bucket's layout or incarnation does not admit.
-fn table_refusal() -> S3Error {
-    s3_error!(AccessDenied, "This table bucket takes no such write")
-}
-
-fn purge_progress_error() -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::Custom("PurgeInProgress".into()),
-        "Writes to this object scope are temporarily suspended while a permanent purge is in progress; retry later."
-            .to_string(),
-    );
-    error.set_status_code(http::StatusCode::SERVICE_UNAVAILABLE);
-    error
-}
-
-/// A distributed bucket refusal under a stable code; 503 when a retry may succeed.
-fn distributed_error(code: &'static str, message: String, retry: bool) -> S3Error {
-    let mut error = S3Error::with_message(S3ErrorCode::Custom(code.into()), message);
-    error.set_status_code(match retry {
-        true => http::StatusCode::SERVICE_UNAVAILABLE,
-        false => http::StatusCode::CONFLICT,
-    });
-    error
-}
-
-/// A write this member of a distributed bucket may not take now, with the reason as hint.
-pub(crate) fn guard_error(error: &GuardError) -> S3Error {
-    let message = error.to_string();
-    match error {
-        GuardError::NotCoordinator { .. } => distributed_error("WrongCoordinator", message, true),
-        GuardError::RecordMissing(_)
-        | GuardError::Unreadable(_)
-        | GuardError::Route(
-            RouteError::Pending(_) | RouteError::Moving(_) | RouteError::StaleRange(_),
-        ) => distributed_error("DistributedBucketUnavailable", message, true),
-        GuardError::Route(
-            RouteError::Deleting(_) | RouteError::NotMember(_) | RouteError::NoRange(_),
-        )
-        | GuardError::Unbound(_) => distributed_error("InvalidBucketState", message, false),
-        GuardError::Conversion(_) => internal_error(error),
-    }
-}
-
-/// Inventory refusals of a distributed bucket are retryable; anything else is an accounting
-/// fault.
-fn usage_update_error(error: &UsageUpdateError) -> S3Error {
-    let UsageUpdateError::Inventory(inventory) = error else {
-        return usage_accounting_error();
-    };
-    inventory_error(inventory)
-}
-
-/// The retryable inventory refusals of a distributed bucket; other inventory faults are an
-/// accounting failure.
-fn inventory_error(inventory: &InventoryError) -> S3Error {
-    let message = match inventory {
-        InventoryError::RangeMissing { .. } => {
-            "This node holds no open range of the distributed bucket for the key yet; retry later."
-        }
-        InventoryError::RangeRetired(_) => "The key's range was just split; retry the request.",
-        InventoryError::Collision(_) => "The new version id was already taken; retry the request.",
-        InventoryError::Storage(StorageError::TransactionConflict) => {
-            "The key's range changed during the request; retry it."
-        }
-        _ => return usage_accounting_error(),
-    };
-    distributed_error("DistributedBucketUnavailable", message.to_string(), true)
-}
-
-/// A usage accounting failure. Decrements saturate, so only a real accounting
-/// fault reaches here; the caller gets one stable code instead of a Rust error.
-fn usage_accounting_error() -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::Custom("UsageAccountingFailed".into()),
-        "The request was not applied because this node could not update its usage counters."
-            .to_string(),
-    );
-    error.set_status_code(http::StatusCode::INTERNAL_SERVER_ERROR);
-    error
-}
-
-/// One stable mapping for every managed-copy outcome, so a caller cannot tell
-/// an absent registration from a quarantined or blocked one.
-fn managed_copy_error(error: &ManagedCopyError) -> S3Error {
-    match error {
-        ManagedCopyError::Unregistered
-        | ManagedCopyError::NotServeable(_)
-        | ManagedCopyError::Mismatched
-        | ManagedCopyError::NoSubject
-        | ManagedCopyError::ServingBlocked => placement_unavailable_error(),
-        other => internal_error(other),
-    }
-}
-
-/// A denial and an unresolved rule map apart only by retryability; neither
-/// discloses which policy decided.
-fn policy_gate_error(error: &PolicyGateError, action: &str) -> S3Error {
-    match error {
-        PolicyGateError::Denied { .. }
-        | PolicyGateError::ForeignPolicy { .. }
-        | PolicyGateError::NoSubject => placement_denied_error(action),
-        PolicyGateError::Unavailable { .. }
-        | PolicyGateError::Required { .. }
-        | PolicyGateError::Drift
-        | PolicyGateError::AdmissionStopped
-        | PolicyGateError::Read(_) => placement_unavailable_error(),
-        PolicyGateError::Invalid | PolicyGateError::Policy(_) => placement_denied_error(action),
-        PolicyGateError::InvalidEvent | PolicyGateError::Conversion(_) => internal_error(error),
-    }
-}
-
-/// A bucket key that is locked or does not open answers as the read paths do; an encryption
-/// change during the request is a conflict, as `PutBucketEncryption` reports it.
-fn bucket_key_error(error: &BucketKeyError) -> S3Error {
-    match error {
-        BucketKeyError::Locked(_) => bucket_locked_error(),
-        BucketKeyError::InvalidToken => s3_error!(
-            InvalidToken,
-            "The security token does not open the bucket key"
-        ),
-        BucketKeyError::StaleGeneration { .. } => s3_error!(
-            OperationAborted,
-            "The bucket encryption changed during the request"
-        ),
-        other => internal_error(other),
-    }
-}
-
-/// A reference source that cannot be headed answers as `HeadObject` does.
-fn head_source_error(error: HeadSourceError) -> S3Error {
-    match error {
-        HeadSourceError::Resolve(error) => source_resolution_error(error),
-        HeadSourceError::Staging(error) => staging_source_error(error),
-        err => internal_error(err),
-    }
-}
-
-/// A reference source that cannot be resolved now is a retryable 503.
-fn source_resolution_error(error: SourceResolutionError) -> S3Error {
-    match error {
-        SourceResolutionError::ResolveFailed | SourceResolutionError::NotFound => s3_error!(
-            ServiceUnavailable,
-            "Reference source is currently unavailable"
-        ),
-        err => internal_error(err),
-    }
-}
-
-/// A lost reference source is 404, a refused one 403, and any other failure a retryable 503.
-fn staging_source_error(error: StagingSourceError) -> S3Error {
-    match error {
-        StagingSourceError::NotFound => {
-            s3_error!(NoSuchKey, "The referenced source object does not exist.")
-        }
-        StagingSourceError::AccessDenied => {
-            s3_error!(AccessDenied, "Access to the referenced source was denied.")
-        }
-        err => s3_error!(ServiceUnavailable, "{}", err),
-    }
-}
-
-/// A named backend that has reached its operator quota. Refusing loudly beats
-/// hiding exhaustion by writing somewhere the rule did not name.
-fn backend_full_error(backend: &str) -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::Custom("QuotaExceeded".into()),
-        format!("Storage backend {backend} has reached its quota"),
-    );
-    error.set_status_code(http::StatusCode::FORBIDDEN);
-    error
-}
-
-/// A write whose routing inputs could not be read is refused: landing it on the
-/// node default would permanently record the wrong backend.
-pub(crate) fn routing_inputs_error(error: RoutingInputsError) -> S3Error {
-    warn!(error = %error, "Refusing write with unreadable routing inputs");
-    s3_error!(InternalError, "Storage routing inputs are unavailable")
-}
-
-/// A destination gate that could not be built at all. An admission stop is not
-/// one: `policy_gate_error` reports that, and only for a write carrying refs.
-pub(crate) fn gate_context_error(error: GateContextError) -> S3Error {
-    warn!(error = %error, "Refusing write with unreadable routing inputs");
-    s3_error!(InternalError, "Storage routing inputs are unavailable")
-}
-
-fn missing_upload_error() -> S3Error {
-    s3_error!(NoSuchUpload, "The specified upload does not exist.")
-}
-
-/// A completion already owns the upload. It must never read as `NoSuchUpload`:
-/// the upload exists and the same request succeeds once the holder is done.
-fn completion_lease_error() -> S3Error {
-    let mut error = S3Error::with_message(
-        S3ErrorCode::OperationAborted,
-        "The upload is being completed, retry shortly.".to_string(),
-    );
-    error.set_status_code(http::StatusCode::CONFLICT);
-    error
-}
-
-/// Another upload created the same new file of a linked folder first; a retry stores this
-/// one next to it.
-fn path_taken_error() -> S3Error {
-    s3_error!(
-        ServiceUnavailable,
-        "Another upload created this file first, retry the request."
-    )
-}
-
-fn long_key_error() -> S3Error {
-    s3_error!(
-        KeyTooLongError,
-        "The path is too long for the group's storage: keys there are at most 1024 bytes."
-    )
-}
-
-fn incomplete_body_error() -> S3Error {
-    s3_error!(
-        IncompleteBody,
-        "You did not provide the number of bytes specified by the Content-Length HTTP header."
-    )
-}
-
-fn missing_key_error() -> S3Error {
-    s3_error!(NoSuchKey, "The specified key does not exist.")
-}
-
-fn missing_version_error() -> S3Error {
-    s3_error!(NoSuchVersion, "The specified version does not exist.")
-}
-
-fn delete_marker_error() -> S3Error {
-    s3_error!(
-        MethodNotAllowed,
-        "The specified version is a delete marker."
-    )
-}
-
-fn missing_bucket_error() -> S3Error {
-    s3_error!(NoSuchBucket, "The specified bucket does not exist.")
-}
-
-fn existing_bucket_error() -> S3Error {
-    s3_error!(BucketAlreadyExists, "Bucket already exists")
-}
-
-fn nonempty_bucket_error() -> S3Error {
-    s3_error!(
-        BucketNotEmpty,
-        "The bucket you tried to delete is not empty."
-    )
-}
-
-fn missing_cors_error() -> S3Error {
-    s3_error!(NoSuchCORSConfiguration, "CORS configuration not found")
-}
-
-fn checksum_mismatch_logged(algorithm: &'static str, operation: &'static str) -> S3Error {
-    warn!(algorithm, "Checksum mismatch during {}", operation);
-    checksum_mismatch_error()
-}
-
-fn missing_checksum_error(algorithm: &'static str, operation: &'static str) -> S3Error {
-    warn!(algorithm, "Missing checksum during {}", operation);
-    s3_error!(InternalError, "Missing stored checksum")
-}
-
-/// A rejected body stream (trailer checksum mismatch or interrupted upload)
-/// must surface as a client error so SDKs do not retry it as a server fault.
-fn write_failed_error(message: &str, operation: &'static str) -> S3Error {
-    warn!(message, "Blob write failed during {}", operation);
-    checksum_mismatch_error()
-}
-
-/// Names the failed step without backend paths; the parts stay, so the client may retry.
-fn compose_failed_error(error: &dyn Display, reading: bool) -> S3Error {
-    warn!(%error, "Assembling a multipart object failed");
-    let step = if reading {
-        "reading a stored part"
-    } else {
-        "writing the assembled object"
-    };
-    s3_error!(
-        InternalError,
-        "The storage backend failed while {step}. The uploaded parts are kept, so the completion can be retried."
-    )
-}
-
-fn part_store_error(error: &dyn Display) -> S3Error {
-    warn!(%error, "Storing a multipart part failed");
-    s3_error!(
-        InternalError,
-        "The storage backend failed to store this part. The part can be uploaded again."
-    )
-}
 
 pub(crate) trait IntoS3Error {
     fn into_s3_error(self) -> S3Error;
@@ -939,6 +578,367 @@ impl IntoS3Error for DeleteCorsError {
             err => internal_error(err),
         }
     }
+}
+
+/// Plaintext of a locked encrypted bucket: 403 `AccessDenied` with the locked header.
+pub(crate) fn bucket_locked_error() -> S3Error {
+    let mut error = S3Error::with_message(S3ErrorCode::AccessDenied, "Bucket is locked");
+    error.set_status_code(http::StatusCode::FORBIDDEN);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(LOCKED_HEADER, http::HeaderValue::from_static("true"));
+    error.set_headers(headers);
+    error
+}
+
+/// A write this member of a distributed bucket may not take now, with the reason as hint.
+pub(crate) fn guard_error(error: &GuardError) -> S3Error {
+    let message = error.to_string();
+    match error {
+        GuardError::NotCoordinator { .. } => distributed_error("WrongCoordinator", message, true),
+        GuardError::RecordMissing(_)
+        | GuardError::Unreadable(_)
+        | GuardError::Route(
+            RouteError::Pending(_) | RouteError::Moving(_) | RouteError::StaleRange(_),
+        ) => distributed_error("DistributedBucketUnavailable", message, true),
+        GuardError::Route(
+            RouteError::Deleting(_) | RouteError::NotMember(_) | RouteError::NoRange(_),
+        )
+        | GuardError::Unbound(_) => distributed_error("InvalidBucketState", message, false),
+        GuardError::Conversion(_) => internal_error(error),
+    }
+}
+
+/// A write whose routing inputs could not be read is refused: landing it on the
+/// node default would permanently record the wrong backend.
+pub(crate) fn routing_inputs_error(error: RoutingInputsError) -> S3Error {
+    warn!(error = %error, "Refusing write with unreadable routing inputs");
+    s3_error!(InternalError, "Storage routing inputs are unavailable")
+}
+
+/// A destination gate that could not be built at all. An admission stop is not
+/// one: `policy_gate_error` reports that, and only for a write carrying refs.
+pub(crate) fn gate_context_error(error: GateContextError) -> S3Error {
+    warn!(error = %error, "Refusing write with unreadable routing inputs");
+    s3_error!(InternalError, "Storage routing inputs are unavailable")
+}
+
+/// Inventory refusals of a distributed bucket are retryable; anything else is an accounting
+/// fault.
+fn usage_update_error(error: &UsageUpdateError) -> S3Error {
+    let UsageUpdateError::Inventory(inventory) = error else {
+        return usage_accounting_error();
+    };
+    inventory_error(inventory)
+}
+
+/// The retryable inventory refusals of a distributed bucket; other inventory faults are an
+/// accounting failure.
+fn inventory_error(inventory: &InventoryError) -> S3Error {
+    let message = match inventory {
+        InventoryError::RangeMissing { .. } => {
+            "This node holds no open range of the distributed bucket for the key yet; retry later."
+        }
+        InventoryError::RangeRetired(_) => "The key's range was just split; retry the request.",
+        InventoryError::Collision(_) => "The new version id was already taken; retry the request.",
+        InventoryError::Storage(StorageError::TransactionConflict) => {
+            "The key's range changed during the request; retry it."
+        }
+        _ => return usage_accounting_error(),
+    };
+    distributed_error("DistributedBucketUnavailable", message.to_string(), true)
+}
+
+/// A usage accounting failure. Decrements saturate, so only a real accounting
+/// fault reaches here; the caller gets one stable code instead of a Rust error.
+fn usage_accounting_error() -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("UsageAccountingFailed".into()),
+        "The request was not applied because this node could not update its usage counters."
+            .to_string(),
+    );
+    error.set_status_code(http::StatusCode::INTERNAL_SERVER_ERROR);
+    error
+}
+
+/// One stable mapping for every managed-copy outcome, so a caller cannot tell
+/// an absent registration from a quarantined or blocked one.
+fn managed_copy_error(error: &ManagedCopyError) -> S3Error {
+    match error {
+        ManagedCopyError::Unregistered
+        | ManagedCopyError::NotServeable(_)
+        | ManagedCopyError::Mismatched
+        | ManagedCopyError::NoSubject
+        | ManagedCopyError::ServingBlocked => placement_unavailable_error(),
+        other => internal_error(other),
+    }
+}
+
+/// A denial and an unresolved rule map apart only by retryability; neither
+/// discloses which policy decided.
+fn policy_gate_error(error: &PolicyGateError, action: &str) -> S3Error {
+    match error {
+        PolicyGateError::Denied { .. }
+        | PolicyGateError::ForeignPolicy { .. }
+        | PolicyGateError::NoSubject => placement_denied_error(action),
+        PolicyGateError::Unavailable { .. }
+        | PolicyGateError::Required { .. }
+        | PolicyGateError::Drift
+        | PolicyGateError::AdmissionStopped
+        | PolicyGateError::Read(_) => placement_unavailable_error(),
+        PolicyGateError::Invalid | PolicyGateError::Policy(_) => placement_denied_error(action),
+        PolicyGateError::InvalidEvent | PolicyGateError::Conversion(_) => internal_error(error),
+    }
+}
+
+/// A bucket key that is locked or does not open answers as the read paths do; an encryption
+/// change during the request is a conflict, as `PutBucketEncryption` reports it.
+fn bucket_key_error(error: &BucketKeyError) -> S3Error {
+    match error {
+        BucketKeyError::Locked(_) => bucket_locked_error(),
+        BucketKeyError::InvalidToken => s3_error!(
+            InvalidToken,
+            "The security token does not open the bucket key"
+        ),
+        BucketKeyError::StaleGeneration { .. } => s3_error!(
+            OperationAborted,
+            "The bucket encryption changed during the request"
+        ),
+        other => internal_error(other),
+    }
+}
+
+/// A reference source that cannot be headed answers as `HeadObject` does.
+fn head_source_error(error: HeadSourceError) -> S3Error {
+    match error {
+        HeadSourceError::Resolve(error) => source_resolution_error(error),
+        HeadSourceError::Staging(error) => staging_source_error(error),
+        err => internal_error(err),
+    }
+}
+
+/// A reference source that cannot be resolved now is a retryable 503.
+fn source_resolution_error(error: SourceResolutionError) -> S3Error {
+    match error {
+        SourceResolutionError::ResolveFailed | SourceResolutionError::NotFound => s3_error!(
+            ServiceUnavailable,
+            "Reference source is currently unavailable"
+        ),
+        err => internal_error(err),
+    }
+}
+
+/// A lost reference source is 404, a refused one 403, and any other failure a retryable 503.
+fn staging_source_error(error: StagingSourceError) -> S3Error {
+    match error {
+        StagingSourceError::NotFound => {
+            s3_error!(NoSuchKey, "The referenced source object does not exist.")
+        }
+        StagingSourceError::AccessDenied => {
+            s3_error!(AccessDenied, "Access to the referenced source was denied.")
+        }
+        err => s3_error!(ServiceUnavailable, "{}", err),
+    }
+}
+
+/// A group storage quota rejection. S3 has no standard quota code, so we return a
+/// custom `QuotaExceeded` code with an explicit 403 status, matching the
+/// convention used by S3-compatible object stores.
+fn quota_exceeded_error(limit: u64, usage: u64) -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("QuotaExceeded".into()),
+        format!("Group storage quota exceeded: {usage} bytes would exceed limit of {limit} bytes"),
+    );
+    error.set_status_code(http::StatusCode::FORBIDDEN);
+    error
+}
+
+/// A write for a group with a quota while this node rebuilds its usage counters: retryable.
+fn usage_rebuilding_error() -> S3Error {
+    s3_error!(SlowDown, "Usage counters are being rebuilt; retry later")
+}
+
+/// A reference binding at its automatic advance cap. S3 has no standard code
+/// for it, so we return a custom code with an explicit 409 and the remedy.
+fn reference_exhausted_error() -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("ReferenceAdvanceExhausted".into()),
+        "The reference binding reached its automatic advance limit; rebind it with an explicit write.".to_string(),
+    );
+    error.set_status_code(http::StatusCode::CONFLICT);
+    error
+}
+
+/// A placement-policy refusal. The response never names a policy, a ref, or a
+/// node: a public caller must not learn the residency rule from a refusal.
+fn placement_denied_error(action: &str) -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("PlacementPolicyDenied".into()),
+        format!("{action} is not permitted for this object on this node."),
+    );
+    error.set_status_code(http::StatusCode::FORBIDDEN);
+    error
+}
+
+/// A governed copy this node cannot currently answer for. Retryable and equally
+/// non-disclosing: an unregistered, quarantined and blocked copy look alike.
+fn placement_unavailable_error() -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("PlacementUnavailable".into()),
+        "The requested object is not currently available from this node.".to_string(),
+    );
+    error.set_status_code(http::StatusCode::SERVICE_UNAVAILABLE);
+    error
+}
+
+/// A write a table bucket's layout or incarnation does not admit.
+fn table_refusal() -> S3Error {
+    s3_error!(AccessDenied, "This table bucket takes no such write")
+}
+
+fn purge_progress_error() -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("PurgeInProgress".into()),
+        "Writes to this object scope are temporarily suspended while a permanent purge is in progress; retry later."
+            .to_string(),
+    );
+    error.set_status_code(http::StatusCode::SERVICE_UNAVAILABLE);
+    error
+}
+
+/// A distributed bucket refusal under a stable code; 503 when a retry may succeed.
+fn distributed_error(code: &'static str, message: String, retry: bool) -> S3Error {
+    let mut error = S3Error::with_message(S3ErrorCode::Custom(code.into()), message);
+    error.set_status_code(match retry {
+        true => http::StatusCode::SERVICE_UNAVAILABLE,
+        false => http::StatusCode::CONFLICT,
+    });
+    error
+}
+
+/// A named backend that has reached its operator quota. Refusing loudly beats
+/// hiding exhaustion by writing somewhere the rule did not name.
+fn backend_full_error(backend: &str) -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("QuotaExceeded".into()),
+        format!("Storage backend {backend} has reached its quota"),
+    );
+    error.set_status_code(http::StatusCode::FORBIDDEN);
+    error
+}
+
+fn missing_upload_error() -> S3Error {
+    s3_error!(NoSuchUpload, "The specified upload does not exist.")
+}
+
+/// A completion already owns the upload. It must never read as `NoSuchUpload`:
+/// the upload exists and the same request succeeds once the holder is done.
+fn completion_lease_error() -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::OperationAborted,
+        "The upload is being completed, retry shortly.".to_string(),
+    );
+    error.set_status_code(http::StatusCode::CONFLICT);
+    error
+}
+
+/// Another upload created the same new file of a linked folder first; a retry stores this
+/// one next to it.
+fn path_taken_error() -> S3Error {
+    s3_error!(
+        ServiceUnavailable,
+        "Another upload created this file first, retry the request."
+    )
+}
+
+fn long_key_error() -> S3Error {
+    s3_error!(
+        KeyTooLongError,
+        "The path is too long for the group's storage: keys there are at most 1024 bytes."
+    )
+}
+
+fn incomplete_body_error() -> S3Error {
+    s3_error!(
+        IncompleteBody,
+        "You did not provide the number of bytes specified by the Content-Length HTTP header."
+    )
+}
+
+fn missing_key_error() -> S3Error {
+    s3_error!(NoSuchKey, "The specified key does not exist.")
+}
+
+fn missing_version_error() -> S3Error {
+    s3_error!(NoSuchVersion, "The specified version does not exist.")
+}
+
+fn delete_marker_error() -> S3Error {
+    s3_error!(
+        MethodNotAllowed,
+        "The specified version is a delete marker."
+    )
+}
+
+fn missing_bucket_error() -> S3Error {
+    s3_error!(NoSuchBucket, "The specified bucket does not exist.")
+}
+
+fn existing_bucket_error() -> S3Error {
+    s3_error!(BucketAlreadyExists, "Bucket already exists")
+}
+
+fn nonempty_bucket_error() -> S3Error {
+    s3_error!(
+        BucketNotEmpty,
+        "The bucket you tried to delete is not empty."
+    )
+}
+
+fn missing_cors_error() -> S3Error {
+    s3_error!(NoSuchCORSConfiguration, "CORS configuration not found")
+}
+
+fn checksum_mismatch_logged(algorithm: &'static str, operation: &'static str) -> S3Error {
+    warn!(algorithm, "Checksum mismatch during {}", operation);
+    checksum_mismatch_error()
+}
+
+fn missing_checksum_error(algorithm: &'static str, operation: &'static str) -> S3Error {
+    warn!(algorithm, "Missing checksum during {}", operation);
+    s3_error!(InternalError, "Missing stored checksum")
+}
+
+/// A rejected body stream (trailer checksum mismatch or interrupted upload)
+/// must surface as a client error so SDKs do not retry it as a server fault.
+fn write_failed_error(message: &str, operation: &'static str) -> S3Error {
+    warn!(message, "Blob write failed during {}", operation);
+    checksum_mismatch_error()
+}
+
+/// Names the failed step without backend paths; the parts stay, so the client may retry.
+fn compose_failed_error(error: &dyn Display, reading: bool) -> S3Error {
+    warn!(%error, "Assembling a multipart object failed");
+    let step = if reading {
+        "reading a stored part"
+    } else {
+        "writing the assembled object"
+    };
+    s3_error!(
+        InternalError,
+        "The storage backend failed while {step}. The uploaded parts are kept, so the completion can be retried."
+    )
+}
+
+fn part_store_error(error: &dyn Display) -> S3Error {
+    warn!(%error, "Storing a multipart part failed");
+    s3_error!(
+        InternalError,
+        "The storage backend failed to store this part. The part can be uploaded again."
+    )
+}
+
+fn internal_error<E: Display>(err: E) -> S3Error {
+    s3_error!(InternalError, "{}", err)
 }
 
 #[cfg(test)]

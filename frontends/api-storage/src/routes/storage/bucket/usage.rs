@@ -35,6 +35,9 @@ use crate::routes::management_relay::RELAY_HOP_HEADER;
 use crate::routes::relay::{RestForward, relay_get};
 use crate::server::state::ServerState;
 
+/// Holders one usage answer asks at most for the ranges this node does not coordinate.
+const MAX_HOLDERS_ASKED: usize = 16;
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(get_bucket_usage))
 }
@@ -234,191 +237,6 @@ impl BucketUsageResponse {
     }
 }
 
-/// Holders one usage answer asks at most for the ranges this node does not coordinate.
-const MAX_HOLDERS_ASKED: usize = 16;
-
-/// The counter rows counted for one range and the node that served them.
-struct CountedRange {
-    range: HeldRange,
-    node: NodeId,
-}
-
-/// The usage of a distributed bucket and where each range was counted: the ranges this node
-/// coordinates, the others at their coordinators, and a copy only where one did not answer.
-async fn merged_usage(
-    state: &ServerState,
-    caller: (&str, Option<&ValidatedBearer>),
-    (binding, snapshot): (&DistributionBinding, &DistributionSnapshot),
-    held: Vec<HeldRange>,
-) -> ServerResult<(RangeUsage, Vec<RangeSourceResponse>)> {
-    let member = Some(binding.member_id);
-    let ranges = holder_ranges(state, caller, (member, snapshot), held).await?;
-    let wanted = snapshot.config.ranges.len();
-    let mut sources = Vec::with_capacity(wanted);
-    let mut counted = Vec::with_capacity(wanted);
-    for range in &snapshot.config.ranges {
-        let found = ranges.get(&range.range_id);
-        let coordinator = snapshot.member(range.coordinator);
-        let source = found.map(|found| match found.range.coordinated {
-            true => CounterSource::Coordinator,
-            false => CounterSource::Copy,
-        });
-        sources.push(RangeSourceResponse {
-            range_id: range.range_id.to_string(),
-            coordinator: coordinator.map(|member| member.node_id.to_string()),
-            epoch: range.epoch,
-            revision: snapshot.number,
-            counted_by: found.map(|found| found.node.to_string()),
-            source,
-            current: (source == Some(CounterSource::Coordinator)).then_some(true),
-            complete: found.is_some_and(|found| found.range.complete),
-        });
-        counted.extend(found.map(|found| &found.range));
-    }
-    let counters = sum_held(counted.iter().copied())
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let usage = RangeUsage {
-        counters,
-        ranges: wanted,
-        counted: counted.len(),
-        complete: counted.len() == wanted && counted.iter().all(|range| range.complete),
-    };
-    Ok((usage, sources))
-}
-
-/// Adds a holder's answer: a coordinator's rows count as they are, a copy's only as fallback.
-fn merge_answer(
-    answer: Option<BucketUsageResponse>,
-    node: NodeId,
-    ranges: &mut BTreeMap<Ulid, CountedRange>,
-    copies: &mut BTreeMap<Ulid, CountedRange>,
-) {
-    let held = answer.and_then(|answer| answer.held_ranges);
-    for range in held
-        .unwrap_or_default()
-        .iter()
-        .filter_map(HeldRangeResponse::held)
-    {
-        let target = match range.coordinated {
-            true => &mut *ranges,
-            false => &mut *copies,
-        };
-        target
-            .entry(range.range_id)
-            .or_insert(CountedRange { range, node });
-    }
-}
-
-/// The counter rows of every range: its coordinator's where it answers, else a copy's. A range
-/// no holder answered for is left out.
-async fn holder_ranges(
-    state: &ServerState,
-    (bucket, bearer): (&str, Option<&ValidatedBearer>),
-    (member, snapshot): (Option<Ulid>, &DistributionSnapshot),
-    held: Vec<HeldRange>,
-) -> ServerResult<BTreeMap<Ulid, CountedRange>> {
-    let local = state.get_node_id();
-    let (mut ranges, mut copies) = (BTreeMap::new(), BTreeMap::new());
-    for range in held {
-        let target = match range.coordinated {
-            true => &mut ranges,
-            false => &mut copies,
-        };
-        target.insert(range.range_id, CountedRange { range, node: local });
-    }
-    let mut asked = BTreeSet::new();
-    let path = format!("/data/buckets/{bucket}/usage?held=true");
-    let set_id = snapshot.set_id();
-    // Each range's coordinator first, so a lagging copy is never summed where it can be avoided.
-    for range in &snapshot.config.ranges {
-        let coordinator = snapshot.member(range.coordinator);
-        let Some(coordinator) = coordinator.filter(|c| Some(c.member_id) != member) else {
-            continue;
-        };
-        let node_id = coordinator.node_id;
-        if ranges.contains_key(&range.range_id)
-            || asked.contains(&node_id)
-            || asked.len() >= MAX_HOLDERS_ASKED
-        {
-            continue;
-        }
-        asked.insert(node_id);
-        let range_id = range.range_id;
-        let forward = RestForward {
-            set_id,
-            range_id,
-            node_id,
-        };
-        let answer = relay_get(state, &forward, &path, bearer, HeaderMap::new()).await?;
-        merge_answer(answer, node_id, &mut ranges, &mut copies);
-    }
-    for range in &snapshot.config.ranges {
-        if ranges.contains_key(&range.range_id) {
-            continue;
-        }
-        if !copies.contains_key(&range.range_id) {
-            let holders = snapshot.record_holders(range).into_iter();
-            let holder = holders
-                .filter(|holder| Some(holder.member_id) != member)
-                .find(|holder| !asked.contains(&holder.node_id));
-            if let Some(holder) = holder.filter(|_| asked.len() < MAX_HOLDERS_ASKED) {
-                asked.insert(holder.node_id);
-                let forward = RestForward {
-                    set_id,
-                    range_id: range.range_id,
-                    node_id: holder.node_id,
-                };
-                let answer = relay_get(state, &forward, &path, bearer, HeaderMap::new()).await?;
-                merge_answer(answer, holder.node_id, &mut ranges, &mut copies);
-            }
-        }
-        if let Some(copy) = copies.remove(&range.range_id) {
-            ranges.entry(range.range_id).or_insert(copy);
-        }
-    }
-    Ok(ranges)
-}
-
-/// Each range's expected size from its coordinator's complete counters, for capacity admission.
-/// A copy may lag, so a range whose coordinator did not answer is left out and refused; a split
-/// child includes its parent's shared row, so sizes may exceed the data.
-pub(crate) async fn range_sizes(
-    state: &ServerState,
-    bearer: Option<&ValidatedBearer>,
-    set_id: Ulid,
-) -> ServerResult<Vec<RangeSize>> {
-    let internal = |error: String| ServerError::InternalError(error.into());
-    let view = drive(read_view(set_id), &state.get_ctx()).await;
-    let Some(view) = view.map_err(|error| internal(error.to_string()))? else {
-        return Ok(Vec::new());
-    };
-    let snapshot = &view.head.snapshot;
-    let bucket = snapshot.config.bucket.as_str();
-    let local = drive(held_ranges(bucket), &state.get_ctx()).await;
-    let local = local.map_err(|error| ServerError::InternalError(error.into()))?;
-    let (member, held) = match local {
-        Some((binding, _, held)) if binding.set_id == snapshot.set_id() => {
-            (Some(binding.member_id), held)
-        }
-        _ => (None, Vec::new()),
-    };
-    let ranges = holder_ranges(state, (bucket, bearer), (member, snapshot), held).await?;
-    let count = |value: i128| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
-    let mut sizes = Vec::with_capacity(ranges.len());
-    let counted = (ranges.into_iter())
-        .filter(|(_, counted)| counted.range.complete && counted.range.coordinated);
-    for (range_id, counted) in counted {
-        let counters =
-            sum_held([&counted.range]).map_err(|error| ServerError::InternalError(error.into()))?;
-        sizes.push(RangeSize {
-            range_id,
-            bytes: count(counters.logical_bytes),
-            objects: count(counters.versions.saturating_add(counters.delete_markers)),
-        });
-    }
-    Ok(sizes)
-}
-
 #[utoipa::path(
     get,
     path = "/data/buckets/{bucket}/usage",
@@ -548,6 +366,188 @@ pub async fn get_bucket_usage(
                 .map_err(|error| ServerError::InternalError(error.into()))?;
             Ok(Json(BucketUsageResponse::new(bucket, counters, complete)))
         }
+    }
+}
+
+/// Each range's expected size from its coordinator's complete counters, for capacity admission.
+/// A copy may lag, so a range whose coordinator did not answer is left out and refused; a split
+/// child includes its parent's shared row, so sizes may exceed the data.
+pub(crate) async fn range_sizes(
+    state: &ServerState,
+    bearer: Option<&ValidatedBearer>,
+    set_id: Ulid,
+) -> ServerResult<Vec<RangeSize>> {
+    let internal = |error: String| ServerError::InternalError(error.into());
+    let view = drive(read_view(set_id), &state.get_ctx()).await;
+    let Some(view) = view.map_err(|error| internal(error.to_string()))? else {
+        return Ok(Vec::new());
+    };
+    let snapshot = &view.head.snapshot;
+    let bucket = snapshot.config.bucket.as_str();
+    let local = drive(held_ranges(bucket), &state.get_ctx()).await;
+    let local = local.map_err(|error| ServerError::InternalError(error.into()))?;
+    let (member, held) = match local {
+        Some((binding, _, held)) if binding.set_id == snapshot.set_id() => {
+            (Some(binding.member_id), held)
+        }
+        _ => (None, Vec::new()),
+    };
+    let ranges = holder_ranges(state, (bucket, bearer), (member, snapshot), held).await?;
+    let count = |value: i128| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
+    let mut sizes = Vec::with_capacity(ranges.len());
+    let counted = (ranges.into_iter())
+        .filter(|(_, counted)| counted.range.complete && counted.range.coordinated);
+    for (range_id, counted) in counted {
+        let counters =
+            sum_held([&counted.range]).map_err(|error| ServerError::InternalError(error.into()))?;
+        sizes.push(RangeSize {
+            range_id,
+            bytes: count(counters.logical_bytes),
+            objects: count(counters.versions.saturating_add(counters.delete_markers)),
+        });
+    }
+    Ok(sizes)
+}
+
+/// The counter rows counted for one range and the node that served them.
+struct CountedRange {
+    range: HeldRange,
+    node: NodeId,
+}
+
+/// The usage of a distributed bucket and where each range was counted: the ranges this node
+/// coordinates, the others at their coordinators, and a copy only where one did not answer.
+async fn merged_usage(
+    state: &ServerState,
+    caller: (&str, Option<&ValidatedBearer>),
+    (binding, snapshot): (&DistributionBinding, &DistributionSnapshot),
+    held: Vec<HeldRange>,
+) -> ServerResult<(RangeUsage, Vec<RangeSourceResponse>)> {
+    let member = Some(binding.member_id);
+    let ranges = holder_ranges(state, caller, (member, snapshot), held).await?;
+    let wanted = snapshot.config.ranges.len();
+    let mut sources = Vec::with_capacity(wanted);
+    let mut counted = Vec::with_capacity(wanted);
+    for range in &snapshot.config.ranges {
+        let found = ranges.get(&range.range_id);
+        let coordinator = snapshot.member(range.coordinator);
+        let source = found.map(|found| match found.range.coordinated {
+            true => CounterSource::Coordinator,
+            false => CounterSource::Copy,
+        });
+        sources.push(RangeSourceResponse {
+            range_id: range.range_id.to_string(),
+            coordinator: coordinator.map(|member| member.node_id.to_string()),
+            epoch: range.epoch,
+            revision: snapshot.number,
+            counted_by: found.map(|found| found.node.to_string()),
+            source,
+            current: (source == Some(CounterSource::Coordinator)).then_some(true),
+            complete: found.is_some_and(|found| found.range.complete),
+        });
+        counted.extend(found.map(|found| &found.range));
+    }
+    let counters = sum_held(counted.iter().copied())
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let usage = RangeUsage {
+        counters,
+        ranges: wanted,
+        counted: counted.len(),
+        complete: counted.len() == wanted && counted.iter().all(|range| range.complete),
+    };
+    Ok((usage, sources))
+}
+
+/// The counter rows of every range: its coordinator's where it answers, else a copy's. A range
+/// no holder answered for is left out.
+async fn holder_ranges(
+    state: &ServerState,
+    (bucket, bearer): (&str, Option<&ValidatedBearer>),
+    (member, snapshot): (Option<Ulid>, &DistributionSnapshot),
+    held: Vec<HeldRange>,
+) -> ServerResult<BTreeMap<Ulid, CountedRange>> {
+    let local = state.get_node_id();
+    let (mut ranges, mut copies) = (BTreeMap::new(), BTreeMap::new());
+    for range in held {
+        let target = match range.coordinated {
+            true => &mut ranges,
+            false => &mut copies,
+        };
+        target.insert(range.range_id, CountedRange { range, node: local });
+    }
+    let mut asked = BTreeSet::new();
+    let path = format!("/data/buckets/{bucket}/usage?held=true");
+    let set_id = snapshot.set_id();
+    // Each range's coordinator first, so a lagging copy is never summed where it can be avoided.
+    for range in &snapshot.config.ranges {
+        let coordinator = snapshot.member(range.coordinator);
+        let Some(coordinator) = coordinator.filter(|c| Some(c.member_id) != member) else {
+            continue;
+        };
+        let node_id = coordinator.node_id;
+        if ranges.contains_key(&range.range_id)
+            || asked.contains(&node_id)
+            || asked.len() >= MAX_HOLDERS_ASKED
+        {
+            continue;
+        }
+        asked.insert(node_id);
+        let range_id = range.range_id;
+        let forward = RestForward {
+            set_id,
+            range_id,
+            node_id,
+        };
+        let answer = relay_get(state, &forward, &path, bearer, HeaderMap::new()).await?;
+        merge_answer(answer, node_id, &mut ranges, &mut copies);
+    }
+    for range in &snapshot.config.ranges {
+        if ranges.contains_key(&range.range_id) {
+            continue;
+        }
+        if !copies.contains_key(&range.range_id) {
+            let holders = snapshot.record_holders(range).into_iter();
+            let holder = holders
+                .filter(|holder| Some(holder.member_id) != member)
+                .find(|holder| !asked.contains(&holder.node_id));
+            if let Some(holder) = holder.filter(|_| asked.len() < MAX_HOLDERS_ASKED) {
+                asked.insert(holder.node_id);
+                let forward = RestForward {
+                    set_id,
+                    range_id: range.range_id,
+                    node_id: holder.node_id,
+                };
+                let answer = relay_get(state, &forward, &path, bearer, HeaderMap::new()).await?;
+                merge_answer(answer, holder.node_id, &mut ranges, &mut copies);
+            }
+        }
+        if let Some(copy) = copies.remove(&range.range_id) {
+            ranges.entry(range.range_id).or_insert(copy);
+        }
+    }
+    Ok(ranges)
+}
+
+/// Adds a holder's answer: a coordinator's rows count as they are, a copy's only as fallback.
+fn merge_answer(
+    answer: Option<BucketUsageResponse>,
+    node: NodeId,
+    ranges: &mut BTreeMap<Ulid, CountedRange>,
+    copies: &mut BTreeMap<Ulid, CountedRange>,
+) {
+    let held = answer.and_then(|answer| answer.held_ranges);
+    for range in held
+        .unwrap_or_default()
+        .iter()
+        .filter_map(HeldRangeResponse::held)
+    {
+        let target = match range.coordinated {
+            true => &mut *ranges,
+            false => &mut *copies,
+        };
+        target
+            .entry(range.range_id)
+            .or_insert(CountedRange { range, node });
     }
 }
 

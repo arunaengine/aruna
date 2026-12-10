@@ -16,6 +16,210 @@ use ulid::Ulid;
 use crate::rpc::RpcPrincipal;
 use crate::types::{NfsStat4, NfsTime, NfsType4, StableHow};
 
+/// Every Aruna interaction of the NFS engine. Each call checks the live binding, grants,
+/// policy, quarantine and vault state itself; the engine adds only protocol state.
+pub trait NfsBackend: Send + Sync + 'static {
+    /// The enrolled, unrevoked host pinning this SPKI SHA-256 digest whose networks hold `peer`.
+    fn enrolled_host(
+        &self,
+        fingerprint: [u8; 32],
+        peer: IpAddr,
+    ) -> impl Future<Output = Option<HostIdentity>> + Send;
+
+    /// The host a cleartext loopback connection acts as, when the operator allows one.
+    fn loopback_host(&self, peer: IpAddr) -> impl Future<Output = Option<HostIdentity>> + Send {
+        let _ = peer;
+        async { None }
+    }
+
+    /// The live binding `mount_id` of `host`, checked against the peer network.
+    fn mount_export(
+        &self,
+        host: &HostIdentity,
+        peer: IpAddr,
+        mount_id: Ulid,
+    ) -> impl Future<Output = Result<MountExport, NfsStat4>> + Send;
+
+    /// Whether a cached reply produced under `grant` may still be released.
+    fn recheck_replay(
+        &self,
+        grant: &ReplayGrant,
+    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
+
+    fn resolve(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+    ) -> impl Future<Output = HandleStatus> + Send;
+
+    fn lookup(
+        &self,
+        caller: &Caller,
+        directory: ObjectRef,
+        name: &str,
+    ) -> impl Future<Output = Result<ObjectRef, NfsStat4>> + Send;
+
+    /// The parent directory inside the export; never called for the export root.
+    fn parent(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+    ) -> impl Future<Output = Result<ObjectRef, NfsStat4>> + Send;
+
+    fn attributes(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+    ) -> impl Future<Output = Result<ObjectAttributes, NfsStat4>> + Send;
+
+    /// The subset of the `ACCESS4_*` bits in `requested` the caller holds.
+    fn access(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        requested: u32,
+    ) -> impl Future<Output = Result<u32, NfsStat4>> + Send;
+
+    fn set_attributes(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        state: &IoState,
+        change: &AttributeChange,
+    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
+
+    /// One page after `cookie`; a nonzero cookie whose verifier no longer matches is NOT_SAME
+    /// or BAD_COOKIE.
+    fn read_directory(
+        &self,
+        caller: &Caller,
+        directory: ObjectRef,
+        cookie: u64,
+        verifier: [u8; 8],
+        limit: usize,
+    ) -> impl Future<Output = Result<DirectoryPage, NfsStat4>> + Send;
+
+    /// Sets the share reservation of `share.owner` on `object`, or SHARE_DENIED on conflict.
+    fn open(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        share: &ShareRequest,
+    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
+
+    /// Ends the open of `owner`, publishing what its last writer close requires.
+    fn close(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        owner: &OwnerKey,
+    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
+
+    /// Ends the open of a revoked, expired or purged stateid. An error means the backend still
+    /// holds the open, and the engine retries the release later.
+    fn release_open(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        owner: &OwnerKey,
+    ) -> impl Future<Output = Result<(), NfsStat4>> + Send {
+        self.close(caller, object, owner)
+    }
+
+    fn read(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        state: &IoState,
+        offset: u64,
+        count: u32,
+    ) -> impl Future<Output = Result<ReadReply, NfsStat4>> + Send;
+
+    fn write(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        state: &IoState,
+        offset: u64,
+        data: Bytes,
+        stable: StableHow,
+    ) -> impl Future<Output = Result<WriteReply, NfsStat4>> + Send;
+
+    /// Makes acknowledged writes in the range durable and returns the write verifier.
+    fn commit(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        offset: u64,
+        count: u32,
+    ) -> impl Future<Output = Result<[u8; 8], NfsStat4>> + Send;
+
+    /// Creates or opens `name` and holds `share` for its owner until the OPEN takes it over.
+    fn create_file(
+        &self,
+        caller: &Caller,
+        directory: ObjectRef,
+        name: &str,
+        mode: CreateMode,
+        share: &ShareRequest,
+        change: &AttributeChange,
+    ) -> impl Future<Output = Result<CreateReply, NfsStat4>> + Send;
+
+    fn create_directory(
+        &self,
+        caller: &Caller,
+        directory: ObjectRef,
+        name: &str,
+        change: &AttributeChange,
+    ) -> impl Future<Output = Result<CreateReply, NfsStat4>> + Send;
+
+    fn remove(
+        &self,
+        caller: &Caller,
+        directory: ObjectRef,
+        name: &str,
+    ) -> impl Future<Output = Result<ChangeInfo, NfsStat4>> + Send;
+
+    /// Renames inside one export; the engine refuses a cross-export rename with XDEV first.
+    fn rename(
+        &self,
+        caller: &Caller,
+        source: ObjectRef,
+        old: &str,
+        target: ObjectRef,
+        new: &str,
+    ) -> impl Future<Output = Result<(ChangeInfo, ChangeInfo), NfsStat4>> + Send;
+
+    fn lock(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        owner: &OwnerKey,
+        kind: LockKind,
+        range: LockRange,
+    ) -> impl Future<Output = Result<(), LockError>> + Send;
+
+    fn test_lock(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        owner: &OwnerKey,
+        kind: LockKind,
+        range: LockRange,
+    ) -> impl Future<Output = Result<(), LockError>> + Send;
+
+    /// Releases the range and reports whether `owner` still holds any lock on `object`.
+    fn unlock(
+        &self,
+        caller: &Caller,
+        object: ObjectRef,
+        owner: &OwnerKey,
+        range: LockRange,
+    ) -> impl Future<Output = Result<bool, NfsStat4>> + Send;
+
+    fn revocations(&self) -> broadcast::Receiver<Revocation>;
+}
+
 /// An enrolled host that proved possession of one of its pinned keys from an allowed network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostIdentity {
@@ -288,208 +492,4 @@ pub struct ReplayGrant {
     pub mounts: Vec<Ulid>,
     /// Every object use whose names, metadata or bytes the reply carries.
     pub checks: Vec<ReplayCheck>,
-}
-
-/// Every Aruna interaction of the NFS engine. Each call checks the live binding, grants,
-/// policy, quarantine and vault state itself; the engine adds only protocol state.
-pub trait NfsBackend: Send + Sync + 'static {
-    /// The enrolled, unrevoked host pinning this SPKI SHA-256 digest whose networks hold `peer`.
-    fn enrolled_host(
-        &self,
-        fingerprint: [u8; 32],
-        peer: IpAddr,
-    ) -> impl Future<Output = Option<HostIdentity>> + Send;
-
-    /// The host a cleartext loopback connection acts as, when the operator allows one.
-    fn loopback_host(&self, peer: IpAddr) -> impl Future<Output = Option<HostIdentity>> + Send {
-        let _ = peer;
-        async { None }
-    }
-
-    /// The live binding `mount_id` of `host`, checked against the peer network.
-    fn mount_export(
-        &self,
-        host: &HostIdentity,
-        peer: IpAddr,
-        mount_id: Ulid,
-    ) -> impl Future<Output = Result<MountExport, NfsStat4>> + Send;
-
-    /// Whether a cached reply produced under `grant` may still be released.
-    fn recheck_replay(
-        &self,
-        grant: &ReplayGrant,
-    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
-
-    fn resolve(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-    ) -> impl Future<Output = HandleStatus> + Send;
-
-    fn lookup(
-        &self,
-        caller: &Caller,
-        directory: ObjectRef,
-        name: &str,
-    ) -> impl Future<Output = Result<ObjectRef, NfsStat4>> + Send;
-
-    /// The parent directory inside the export; never called for the export root.
-    fn parent(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-    ) -> impl Future<Output = Result<ObjectRef, NfsStat4>> + Send;
-
-    fn attributes(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-    ) -> impl Future<Output = Result<ObjectAttributes, NfsStat4>> + Send;
-
-    /// The subset of the `ACCESS4_*` bits in `requested` the caller holds.
-    fn access(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        requested: u32,
-    ) -> impl Future<Output = Result<u32, NfsStat4>> + Send;
-
-    fn set_attributes(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        state: &IoState,
-        change: &AttributeChange,
-    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
-
-    /// One page after `cookie`; a nonzero cookie whose verifier no longer matches is NOT_SAME
-    /// or BAD_COOKIE.
-    fn read_directory(
-        &self,
-        caller: &Caller,
-        directory: ObjectRef,
-        cookie: u64,
-        verifier: [u8; 8],
-        limit: usize,
-    ) -> impl Future<Output = Result<DirectoryPage, NfsStat4>> + Send;
-
-    /// Sets the share reservation of `share.owner` on `object`, or SHARE_DENIED on conflict.
-    fn open(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        share: &ShareRequest,
-    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
-
-    /// Ends the open of `owner`, publishing what its last writer close requires.
-    fn close(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        owner: &OwnerKey,
-    ) -> impl Future<Output = Result<(), NfsStat4>> + Send;
-
-    /// Ends the open of a revoked, expired or purged stateid. An error means the backend still
-    /// holds the open, and the engine retries the release later.
-    fn release_open(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        owner: &OwnerKey,
-    ) -> impl Future<Output = Result<(), NfsStat4>> + Send {
-        self.close(caller, object, owner)
-    }
-
-    fn read(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        state: &IoState,
-        offset: u64,
-        count: u32,
-    ) -> impl Future<Output = Result<ReadReply, NfsStat4>> + Send;
-
-    fn write(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        state: &IoState,
-        offset: u64,
-        data: Bytes,
-        stable: StableHow,
-    ) -> impl Future<Output = Result<WriteReply, NfsStat4>> + Send;
-
-    /// Makes acknowledged writes in the range durable and returns the write verifier.
-    fn commit(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        offset: u64,
-        count: u32,
-    ) -> impl Future<Output = Result<[u8; 8], NfsStat4>> + Send;
-
-    /// Creates or opens `name` and holds `share` for its owner until the OPEN takes it over.
-    fn create_file(
-        &self,
-        caller: &Caller,
-        directory: ObjectRef,
-        name: &str,
-        mode: CreateMode,
-        share: &ShareRequest,
-        change: &AttributeChange,
-    ) -> impl Future<Output = Result<CreateReply, NfsStat4>> + Send;
-
-    fn create_directory(
-        &self,
-        caller: &Caller,
-        directory: ObjectRef,
-        name: &str,
-        change: &AttributeChange,
-    ) -> impl Future<Output = Result<CreateReply, NfsStat4>> + Send;
-
-    fn remove(
-        &self,
-        caller: &Caller,
-        directory: ObjectRef,
-        name: &str,
-    ) -> impl Future<Output = Result<ChangeInfo, NfsStat4>> + Send;
-
-    /// Renames inside one export; the engine refuses a cross-export rename with XDEV first.
-    fn rename(
-        &self,
-        caller: &Caller,
-        source: ObjectRef,
-        old: &str,
-        target: ObjectRef,
-        new: &str,
-    ) -> impl Future<Output = Result<(ChangeInfo, ChangeInfo), NfsStat4>> + Send;
-
-    fn lock(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        owner: &OwnerKey,
-        kind: LockKind,
-        range: LockRange,
-    ) -> impl Future<Output = Result<(), LockError>> + Send;
-
-    fn test_lock(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        owner: &OwnerKey,
-        kind: LockKind,
-        range: LockRange,
-    ) -> impl Future<Output = Result<(), LockError>> + Send;
-
-    /// Releases the range and reports whether `owner` still holds any lock on `object`.
-    fn unlock(
-        &self,
-        caller: &Caller,
-        object: ObjectRef,
-        owner: &OwnerKey,
-        range: LockRange,
-    ) -> impl Future<Output = Result<bool, NfsStat4>> + Send;
-
-    fn revocations(&self) -> broadcast::Receiver<Revocation>;
 }

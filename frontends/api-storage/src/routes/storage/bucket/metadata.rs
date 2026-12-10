@@ -132,142 +132,6 @@ impl From<DatasetDescription> for DatasetDescriptionBody {
     }
 }
 
-/// The linked dataset's description read with the caller's access, or why there is none now.
-pub(crate) async fn describe_bucket(
-    state: &ServerState,
-    metadata: Option<&BucketMetadata>,
-    (auth, token): (Option<&AuthContext>, Option<AuthToken>),
-) -> (Option<DatasetDescriptionBody>, Option<String>) {
-    let Some(dataset) = metadata.and_then(|metadata| metadata.dataset) else {
-        return (None, None);
-    };
-    let ctx = state.get_ctx();
-    let read = DatasetSummaryOperation::new(state.get_realm_id(), dataset, (auth, token));
-    let read = drive(read, &ctx).await;
-    match read {
-        Ok(described) => (Some(described.into()), None),
-        Err(error) => (None, Some(error.to_string())),
-    }
-}
-
-/// Refuses a dataset link the caller cannot read or whose root is not a Dataset.
-/// Falls back to a routed raw export during the brief window before local materialization lands.
-async fn check_link(
-    state: &ServerState,
-    metadata: Option<&BucketMetadata>,
-    (auth, token): (&AuthContext, Option<AuthToken>),
-) -> ServerResult<Option<DatasetDescriptionBody>> {
-    let Some(dataset) = metadata.and_then(|metadata| metadata.dataset) else {
-        return Ok(None);
-    };
-    let ctx = state.get_ctx();
-    let read =
-        DatasetSummaryOperation::new(state.get_realm_id(), dataset, (Some(auth), token.clone()));
-    match drive(read, &ctx).await {
-        Ok(described) => Ok(Some(described.into())),
-        Err(DescriptionError::Unreadable) => Err(ServerError::BadRequestReason(format!(
-            "dataset {dataset} does not exist or you may not read it"
-        ))),
-        Err(DescriptionError::Invalid(reason)) => Err(ServerError::BadRequestReason(reason)),
-        Err(DescriptionError::Unavailable) => {
-            let local = ctx.net_handle.as_ref().map(|net| net.node_id());
-            let request = ExportMetadataRequest {
-                document_id: dataset,
-                auth: Some(auth.clone()),
-                view: RoCrateExportView::Raw,
-                limit: None,
-                offset: None,
-                after: None,
-            };
-            let raw = RoutedExportOperation::new(
-                local,
-                state.get_realm_id(),
-                request,
-                token,
-                state.rocrate_limits().metadata_bytes,
-            );
-            match drive(raw, &ctx).await {
-                Ok(ExportMetadataResult::Raw { raw, .. }) => describe(&raw.revision.jsonld)
-                    .map(|described| Some(described.into()))
-                    .map_err(ServerError::BadRequestReason),
-                Err(
-                    MetadataApiError::NotFound
-                    | MetadataApiError::Forbidden
-                    | MetadataApiError::Unauthorized
-                    | MetadataApiError::BadRequest,
-                ) => Err(ServerError::BadRequestReason(format!(
-                    "dataset {dataset} does not exist or you may not read it"
-                ))),
-                Ok(_) | Err(_) => Err(ServerError::ServiceUnavailableReason(format!(
-                    "dataset {dataset} could not be read now"
-                ))),
-            }
-        }
-    }
-}
-
-/// Writes a bucket's metadata: on this node for an ordinary bucket, through the set's publisher
-/// for a distributed one. With `expected`, only while the current metadata is still that.
-pub(crate) async fn write_metadata(
-    state: &ServerState,
-    (auth, bearer): (&AuthContext, Option<ValidatedBearer>),
-    (bucket, info): (&str, &BucketInfo),
-    (metadata, expected): (Option<BucketMetadata>, Option<BucketMetadata>),
-) -> ServerResult<()> {
-    match &info.distribution {
-        Some(binding) => {
-            let bearer = forwarded_auth_token(bearer)?;
-            let change = (metadata, expected);
-            drive(
-                change_metadata(
-                    state.get_ctx().here(),
-                    (auth, bearer),
-                    binding.set_id,
-                    change,
-                ),
-                &state.get_ctx(),
-            )
-            .await
-            .map_err(ServerError::from)?;
-        }
-        None => {
-            drive_retry(
-                || {
-                    let mut put = PutMetadataOperation::new(
-                        (auth.clone(), state.get_realm_id()),
-                        bucket.to_string(),
-                        info.group_id,
-                        metadata.clone(),
-                    );
-                    if let Some(expected) = expected.clone() {
-                        put = put.expecting(expected);
-                    }
-                    put
-                },
-                &state.get_ctx(),
-                bucket.as_bytes(),
-            )
-            .await
-            .map_err(put_metadata_error)?;
-        }
-    }
-    Ok(())
-}
-
-/// Maps local bucket-metadata write errors; an exhausted transaction conflict never committed, so
-/// it surfaces as `Conflict` (a definite refusal) rather than an ambiguous `InternalError`.
-pub(crate) fn put_metadata_error(error: PutMetadataError) -> ServerError {
-    match error {
-        PutMetadataError::NoSuchBucket | PutMetadataError::GroupMismatch => ServerError::NotFound,
-        PutMetadataError::Forbidden => ServerError::Forbidden,
-        PutMetadataError::Changed
-        | PutMetadataError::Storage(StorageError::TransactionConflict) => {
-            ServerError::Conflict(error.to_string())
-        }
-        error => ServerError::InternalError(error.into()),
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BucketMetadataResponse {
     pub bucket: String,
@@ -422,6 +286,142 @@ pub async fn put_bucket_metadata(
         description,
         description_unavailable: None,
     }))
+}
+
+/// The linked dataset's description read with the caller's access, or why there is none now.
+pub(crate) async fn describe_bucket(
+    state: &ServerState,
+    metadata: Option<&BucketMetadata>,
+    (auth, token): (Option<&AuthContext>, Option<AuthToken>),
+) -> (Option<DatasetDescriptionBody>, Option<String>) {
+    let Some(dataset) = metadata.and_then(|metadata| metadata.dataset) else {
+        return (None, None);
+    };
+    let ctx = state.get_ctx();
+    let read = DatasetSummaryOperation::new(state.get_realm_id(), dataset, (auth, token));
+    let read = drive(read, &ctx).await;
+    match read {
+        Ok(described) => (Some(described.into()), None),
+        Err(error) => (None, Some(error.to_string())),
+    }
+}
+
+/// Writes a bucket's metadata: on this node for an ordinary bucket, through the set's publisher
+/// for a distributed one. With `expected`, only while the current metadata is still that.
+pub(crate) async fn write_metadata(
+    state: &ServerState,
+    (auth, bearer): (&AuthContext, Option<ValidatedBearer>),
+    (bucket, info): (&str, &BucketInfo),
+    (metadata, expected): (Option<BucketMetadata>, Option<BucketMetadata>),
+) -> ServerResult<()> {
+    match &info.distribution {
+        Some(binding) => {
+            let bearer = forwarded_auth_token(bearer)?;
+            let change = (metadata, expected);
+            drive(
+                change_metadata(
+                    state.get_ctx().here(),
+                    (auth, bearer),
+                    binding.set_id,
+                    change,
+                ),
+                &state.get_ctx(),
+            )
+            .await
+            .map_err(ServerError::from)?;
+        }
+        None => {
+            drive_retry(
+                || {
+                    let mut put = PutMetadataOperation::new(
+                        (auth.clone(), state.get_realm_id()),
+                        bucket.to_string(),
+                        info.group_id,
+                        metadata.clone(),
+                    );
+                    if let Some(expected) = expected.clone() {
+                        put = put.expecting(expected);
+                    }
+                    put
+                },
+                &state.get_ctx(),
+                bucket.as_bytes(),
+            )
+            .await
+            .map_err(put_metadata_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Maps local bucket-metadata write errors; an exhausted transaction conflict never committed, so
+/// it surfaces as `Conflict` (a definite refusal) rather than an ambiguous `InternalError`.
+pub(crate) fn put_metadata_error(error: PutMetadataError) -> ServerError {
+    match error {
+        PutMetadataError::NoSuchBucket | PutMetadataError::GroupMismatch => ServerError::NotFound,
+        PutMetadataError::Forbidden => ServerError::Forbidden,
+        PutMetadataError::Changed
+        | PutMetadataError::Storage(StorageError::TransactionConflict) => {
+            ServerError::Conflict(error.to_string())
+        }
+        error => ServerError::InternalError(error.into()),
+    }
+}
+
+/// Refuses a dataset link the caller cannot read or whose root is not a Dataset.
+/// Falls back to a routed raw export during the brief window before local materialization lands.
+async fn check_link(
+    state: &ServerState,
+    metadata: Option<&BucketMetadata>,
+    (auth, token): (&AuthContext, Option<AuthToken>),
+) -> ServerResult<Option<DatasetDescriptionBody>> {
+    let Some(dataset) = metadata.and_then(|metadata| metadata.dataset) else {
+        return Ok(None);
+    };
+    let ctx = state.get_ctx();
+    let read =
+        DatasetSummaryOperation::new(state.get_realm_id(), dataset, (Some(auth), token.clone()));
+    match drive(read, &ctx).await {
+        Ok(described) => Ok(Some(described.into())),
+        Err(DescriptionError::Unreadable) => Err(ServerError::BadRequestReason(format!(
+            "dataset {dataset} does not exist or you may not read it"
+        ))),
+        Err(DescriptionError::Invalid(reason)) => Err(ServerError::BadRequestReason(reason)),
+        Err(DescriptionError::Unavailable) => {
+            let local = ctx.net_handle.as_ref().map(|net| net.node_id());
+            let request = ExportMetadataRequest {
+                document_id: dataset,
+                auth: Some(auth.clone()),
+                view: RoCrateExportView::Raw,
+                limit: None,
+                offset: None,
+                after: None,
+            };
+            let raw = RoutedExportOperation::new(
+                local,
+                state.get_realm_id(),
+                request,
+                token,
+                state.rocrate_limits().metadata_bytes,
+            );
+            match drive(raw, &ctx).await {
+                Ok(ExportMetadataResult::Raw { raw, .. }) => describe(&raw.revision.jsonld)
+                    .map(|described| Some(described.into()))
+                    .map_err(ServerError::BadRequestReason),
+                Err(
+                    MetadataApiError::NotFound
+                    | MetadataApiError::Forbidden
+                    | MetadataApiError::Unauthorized
+                    | MetadataApiError::BadRequest,
+                ) => Err(ServerError::BadRequestReason(format!(
+                    "dataset {dataset} does not exist or you may not read it"
+                ))),
+                Ok(_) | Err(_) => Err(ServerError::ServiceUnavailableReason(format!(
+                    "dataset {dataset} could not be read now"
+                ))),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,19 @@ use utoipa::openapi::security::{
 use utoipa::openapi::{Content, Ref, RefOr};
 use utoipa::{Modify, OpenApi};
 
+pub struct ApiDoc;
+
+impl ApiDoc {
+    /// Serves the document built by the same registration that builds the
+    /// runtime router, so a live route is never missing from it.
+    pub fn openapi() -> utoipa::openapi::OpenApi {
+        let mut openapi = BaseApiDoc::openapi();
+        openapi.merge(crate::routes::rest_openapi());
+        add_transport_responses(&mut openapi);
+        openapi
+    }
+}
+
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -102,19 +115,6 @@ Native Git/LFS also accepts HTTP Basic with an Aruna bearer token as the passwor
     ))
 )]
 struct BaseApiDoc;
-
-pub struct ApiDoc;
-
-impl ApiDoc {
-    /// Serves the document built by the same registration that builds the
-    /// runtime router, so a live route is never missing from it.
-    pub fn openapi() -> utoipa::openapi::OpenApi {
-        let mut openapi = BaseApiDoc::openapi();
-        openapi.merge(crate::routes::rest_openapi());
-        add_transport_responses(&mut openapi);
-        openapi
-    }
-}
 
 struct SecurityAddon;
 
@@ -268,12 +268,6 @@ fn needs_internal(path: &str, method: &str, operation: &utoipa::openapi::path::O
     })
 }
 
-fn error_body(schema: &str, example: serde_json::Value) -> Content {
-    let mut content = Content::new(Some(Ref::from_schema_name(schema)));
-    content.example = Some(example);
-    content
-}
-
 fn unauthorized_response() -> Response {
     ResponseBuilder::new()
         .description("Missing or invalid bearer token")
@@ -338,6 +332,12 @@ fn internal_response(path: &str) -> Response {
         .description("Unexpected internal failure")
         .content("application/json", error_body(schema, example))
         .build()
+}
+
+fn error_body(schema: &str, example: serde_json::Value) -> Content {
+    let mut content = Content::new(Some(Ref::from_schema_name(schema)));
+    content.example = Some(example);
+    content
 }
 
 #[cfg(test)]
