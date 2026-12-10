@@ -34,10 +34,10 @@ pub mod storage_errors;
 pub mod telemetry;
 pub mod work_errors;
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod tests;
+
 /// The shared server state.
 pub mod server {
     pub mod state;
 }
-
-#[cfg(any(test, feature = "test-hooks"))]
-pub mod tests;
