@@ -39,102 +39,6 @@ pub const PULL_CHECK_MS: u64 = 86_400_000;
 pub const PULL_RETRY_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum LinkFailure {
-    RemoteChanged,
-    TokenRejected,
-    SourceUnavailable,
-    Other(String),
-    /// The owner node no longer holds the dataset, so it cannot push it.
-    OwnerNotHolder,
-    /// The crate does not meet the repository's requirements; the next dataset change retries.
-    RequirementsUnmet(Vec<ProfileValidationFinding>),
-}
-
-impl LinkFailure {
-    pub fn reason(&self) -> &str {
-        match self {
-            Self::RemoteChanged => "remote_changed",
-            Self::TokenRejected => "token_rejected",
-            Self::SourceUnavailable => "source_unavailable",
-            Self::Other(reason) => reason,
-            Self::OwnerNotHolder => "owner_not_holder",
-            Self::RequirementsUnmet(_) => "requirements_unmet",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum LinkStatus {
-    Enabled,
-    Paused,
-    Failed { reason: LinkFailure },
-}
-
-/// State of the community review that the first version of a record waits for.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum LinkReview {
-    #[default]
-    None,
-    Pending,
-    Accepted,
-    Declined,
-}
-
-impl LinkReview {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Pending => "pending",
-            Self::Accepted => "accepted",
-            Self::Declined => "declined",
-        }
-    }
-}
-
-/// The repository side: `record_id` is the last version this link published.
-/// `identifier` is the open draft's reserved identifier while `identifier_reserved` is set.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LinkRemote {
-    pub parent_id: Option<String>,
-    pub draft_id: Option<String>,
-    pub record_id: Option<String>,
-    pub identifier: Option<String>,
-    pub record_url: Option<String>,
-    pub published: bool,
-    pub concept_identifier: Option<String>,
-    pub identifier_reserved: bool,
-    /// Draft revision after this link's last write; another revision means a remote edit.
-    pub revision_id: Option<u64>,
-    pub review: LinkReview,
-    /// File keys of the last push, so a push only deletes files this link put there.
-    pub files: Vec<String>,
-}
-
-impl LinkRemote {
-    /// `review` while a review is pending, `draft` while a draft is open, `published` once a
-    /// version is out, else `none`.
-    pub fn state(&self) -> &'static str {
-        if self.review == LinkReview::Pending {
-            "review"
-        } else if self.draft_id.is_some() {
-            "draft"
-        } else if self.published || self.record_id.is_some() {
-            "published"
-        } else {
-            "none"
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LinkPush {
-    pub event_id: Ulid,
-    pub dataset_digest: Option<[u8; 32]>,
-    pub job_id: JobId,
-    pub pushed_at: SystemTime,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RepositoryLink {
     pub link_id: Ulid,
     pub document_id: Ulid,
@@ -166,128 +70,6 @@ pub struct RepositoryLink {
     /// The connector's repository kind when the link was made; it never changes.
     pub kind: RepositoryConnectorKind,
 }
-
-/// Which way a link carries changes: from the dataset to the repository, or back.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum LinkDirection {
-    #[default]
-    Push,
-    Pull(Box<LinkPull>),
-}
-
-/// A pull link's import settings and what its checks found. The link's `remote` names the
-/// version the dataset holds and its revision.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LinkPull {
-    pub auto_update: bool,
-    /// The mode and version choice of the import; updates import the same way.
-    pub options: ImportOptions,
-    /// Where the import wrote its files; updates add new versions there.
-    pub target: ImportRoCrateTarget,
-    /// The lineage's latest published version at the last check, with its revision.
-    pub latest_remote_id: Option<String>,
-    pub latest_revision: Option<u64>,
-    pub last_checked_at: Option<SystemTime>,
-    pub next_check_ms: u64,
-    /// Checks in a row that found the repository busy or unreachable.
-    pub failures: u32,
-    /// The dataset revision the last pull wrote; another revision means a local edit.
-    pub revision: Option<Ulid>,
-    /// An update waits because the dataset changed since the last pull.
-    pub local_changed: bool,
-}
-
-/// What a pull check learned from the repository.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PullCheck {
-    /// The latest published version and its revision; `local` is the dataset's revision now.
-    Found {
-        latest_id: String,
-        revision: u64,
-        local: Option<Ulid>,
-    },
-    /// The repository was busy or unreachable; the next check waits longer.
-    Unavailable,
-}
-
-/// Link identity and lineage a push job checks before it touches the repository.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LinkTarget {
-    pub link_id: Ulid,
-    pub published_id: Option<String>,
-    pub parent_id: Option<String>,
-    pub revision_id: Option<u64>,
-    pub files: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LinkPatch {
-    pub paused: Option<bool>,
-    pub auto_publish: Option<bool>,
-    pub public_files: Option<bool>,
-    pub metadata_json: Option<String>,
-    /// Pull links only: import new versions without asking.
-    pub auto_update: Option<bool>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum PushOutcome {
-    Pushed {
-        record: Box<RepositoryRecord>,
-        event_id: Ulid,
-        dataset_digest: Option<[u8; 32]>,
-        /// The file keys the record holds after the push.
-        files: Vec<String>,
-    },
-    Failed(LinkFailure),
-    Cancelled,
-}
-
-/// A durable request to compare a link with its dataset once `due_at_ms` passes.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LinkQueueEntry {
-    pub document_id: Ulid,
-    pub due_at_ms: u64,
-    /// When the oldest change still waiting was queued; it caps the debounce.
-    pub first_at_ms: u64,
-    /// Only waits for the running push to end; no dataset change is queued.
-    pub settle_only: bool,
-}
-
-impl LinkQueueEntry {
-    /// Queues a change at `now_ms`: each change moves the due time, up to the cap.
-    /// A publish or review wait is due past the cap; a change after it starts a new debounce.
-    pub fn debounce(document_id: Ulid, previous: Option<&Self>, now_ms: u64) -> Self {
-        let first_at_ms = previous
-            .filter(|entry| entry.due_at_ms <= entry.first_at_ms.saturating_add(DEBOUNCE_CAP_MS))
-            .map_or(now_ms, |entry| entry.first_at_ms.min(now_ms));
-        Self {
-            document_id,
-            due_at_ms: now_ms
-                .saturating_add(LINK_DEBOUNCE_MS)
-                .min(first_at_ms.saturating_add(DEBOUNCE_CAP_MS)),
-            first_at_ms,
-            settle_only: false,
-        }
-    }
-}
-
-/// What the repository says about a link's record, read when a review ends or the user
-/// accepts remote changes.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RemoteState {
-    /// The open draft with its revision, if one remains.
-    pub draft: Option<RepositoryRecord>,
-    /// The latest published version of the lineage.
-    pub latest: Option<RepositoryRecord>,
-    pub review: LinkReview,
-    /// File keys of the open draft; accepting them lets later pushes replace them.
-    pub files: Vec<String>,
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-#[error("another push of this link is still running")]
-pub struct LinkBusy;
 
 impl RepositoryLink {
     pub fn target(&self) -> DocumentTarget {
@@ -697,10 +479,223 @@ impl RepositoryLink {
     }
 }
 
-fn millis(time: SystemTime) -> u64 {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LinkFailure {
+    RemoteChanged,
+    TokenRejected,
+    SourceUnavailable,
+    Other(String),
+    /// The owner node no longer holds the dataset, so it cannot push it.
+    OwnerNotHolder,
+    /// The crate does not meet the repository's requirements; the next dataset change retries.
+    RequirementsUnmet(Vec<ProfileValidationFinding>),
 }
+
+impl LinkFailure {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::RemoteChanged => "remote_changed",
+            Self::TokenRejected => "token_rejected",
+            Self::SourceUnavailable => "source_unavailable",
+            Self::Other(reason) => reason,
+            Self::OwnerNotHolder => "owner_not_holder",
+            Self::RequirementsUnmet(_) => "requirements_unmet",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LinkStatus {
+    Enabled,
+    Paused,
+    Failed { reason: LinkFailure },
+}
+
+/// State of the community review that the first version of a record waits for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LinkReview {
+    #[default]
+    None,
+    Pending,
+    Accepted,
+    Declined,
+}
+
+impl LinkReview {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+/// The repository side: `record_id` is the last version this link published.
+/// `identifier` is the open draft's reserved identifier while `identifier_reserved` is set.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkRemote {
+    pub parent_id: Option<String>,
+    pub draft_id: Option<String>,
+    pub record_id: Option<String>,
+    pub identifier: Option<String>,
+    pub record_url: Option<String>,
+    pub published: bool,
+    pub concept_identifier: Option<String>,
+    pub identifier_reserved: bool,
+    /// Draft revision after this link's last write; another revision means a remote edit.
+    pub revision_id: Option<u64>,
+    pub review: LinkReview,
+    /// File keys of the last push, so a push only deletes files this link put there.
+    pub files: Vec<String>,
+}
+
+impl LinkRemote {
+    /// `review` while a review is pending, `draft` while a draft is open, `published` once a
+    /// version is out, else `none`.
+    pub fn state(&self) -> &'static str {
+        if self.review == LinkReview::Pending {
+            "review"
+        } else if self.draft_id.is_some() {
+            "draft"
+        } else if self.published || self.record_id.is_some() {
+            "published"
+        } else {
+            "none"
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkPush {
+    pub event_id: Ulid,
+    pub dataset_digest: Option<[u8; 32]>,
+    pub job_id: JobId,
+    pub pushed_at: SystemTime,
+}
+
+/// Which way a link carries changes: from the dataset to the repository, or back.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LinkDirection {
+    #[default]
+    Push,
+    Pull(Box<LinkPull>),
+}
+
+/// A pull link's import settings and what its checks found. The link's `remote` names the
+/// version the dataset holds and its revision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkPull {
+    pub auto_update: bool,
+    /// The mode and version choice of the import; updates import the same way.
+    pub options: ImportOptions,
+    /// Where the import wrote its files; updates add new versions there.
+    pub target: ImportRoCrateTarget,
+    /// The lineage's latest published version at the last check, with its revision.
+    pub latest_remote_id: Option<String>,
+    pub latest_revision: Option<u64>,
+    pub last_checked_at: Option<SystemTime>,
+    pub next_check_ms: u64,
+    /// Checks in a row that found the repository busy or unreachable.
+    pub failures: u32,
+    /// The dataset revision the last pull wrote; another revision means a local edit.
+    pub revision: Option<Ulid>,
+    /// An update waits because the dataset changed since the last pull.
+    pub local_changed: bool,
+}
+
+/// What a pull check learned from the repository.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PullCheck {
+    /// The latest published version and its revision; `local` is the dataset's revision now.
+    Found {
+        latest_id: String,
+        revision: u64,
+        local: Option<Ulid>,
+    },
+    /// The repository was busy or unreachable; the next check waits longer.
+    Unavailable,
+}
+
+/// Link identity and lineage a push job checks before it touches the repository.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkTarget {
+    pub link_id: Ulid,
+    pub published_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub revision_id: Option<u64>,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkPatch {
+    pub paused: Option<bool>,
+    pub auto_publish: Option<bool>,
+    pub public_files: Option<bool>,
+    pub metadata_json: Option<String>,
+    /// Pull links only: import new versions without asking.
+    pub auto_update: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PushOutcome {
+    Pushed {
+        record: Box<RepositoryRecord>,
+        event_id: Ulid,
+        dataset_digest: Option<[u8; 32]>,
+        /// The file keys the record holds after the push.
+        files: Vec<String>,
+    },
+    Failed(LinkFailure),
+    Cancelled,
+}
+
+/// A durable request to compare a link with its dataset once `due_at_ms` passes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkQueueEntry {
+    pub document_id: Ulid,
+    pub due_at_ms: u64,
+    /// When the oldest change still waiting was queued; it caps the debounce.
+    pub first_at_ms: u64,
+    /// Only waits for the running push to end; no dataset change is queued.
+    pub settle_only: bool,
+}
+
+impl LinkQueueEntry {
+    /// Queues a change at `now_ms`: each change moves the due time, up to the cap.
+    /// A publish or review wait is due past the cap; a change after it starts a new debounce.
+    pub fn debounce(document_id: Ulid, previous: Option<&Self>, now_ms: u64) -> Self {
+        let first_at_ms = previous
+            .filter(|entry| entry.due_at_ms <= entry.first_at_ms.saturating_add(DEBOUNCE_CAP_MS))
+            .map_or(now_ms, |entry| entry.first_at_ms.min(now_ms));
+        Self {
+            document_id,
+            due_at_ms: now_ms
+                .saturating_add(LINK_DEBOUNCE_MS)
+                .min(first_at_ms.saturating_add(DEBOUNCE_CAP_MS)),
+            first_at_ms,
+            settle_only: false,
+        }
+    }
+}
+
+/// What the repository says about a link's record, read when a review ends or the user
+/// accepts remote changes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteState {
+    /// The open draft with its revision, if one remains.
+    pub draft: Option<RepositoryRecord>,
+    /// The latest published version of the lineage.
+    pub latest: Option<RepositoryRecord>,
+    pub review: LinkReview,
+    /// File keys of the open draft; accepting them lets later pushes replace them.
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("another push of this link is still running")]
+pub struct LinkBusy;
 
 pub fn link_key(document_id: Ulid, link_id: Ulid) -> Vec<u8> {
     let mut key = link_prefix(document_id);
@@ -739,6 +734,11 @@ pub fn schedule_drain(after: Duration) -> Effect {
         key: TaskKey::DrainLinkQueue,
         after,
     })
+}
+
+fn millis(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 #[cfg(test)]
