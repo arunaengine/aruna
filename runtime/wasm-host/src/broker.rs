@@ -8,126 +8,6 @@ use aruna_plugin_contract::calls::{
 };
 use async_trait::async_trait;
 
-/// A copy a run starts: object paths as the plugin gave them, the source pinned when a version
-/// is given. The ordinal names the job across reruns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobCopy {
-    pub source: String,
-    pub version: Option<String>,
-    pub target: String,
-    pub intent: Intent,
-}
-
-/// A download through a service into an object path; the ordinal names the job across reruns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobDownload {
-    pub service: String,
-    pub path: String,
-    pub query: Vec<Field>,
-    pub headers: Vec<Field>,
-    pub target: String,
-    pub size_limit: Option<u64>,
-    /// Expected digests by algorithm name, hex encoded.
-    pub checksums: Vec<Field>,
-    pub intent: Intent,
-}
-
-/// An upload of an object version through a service, as the body or as the file part of a form;
-/// the ordinal names the job across reruns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobUpload {
-    pub service: String,
-    pub method: Method,
-    pub path: String,
-    pub query: Vec<Field>,
-    pub headers: Vec<Field>,
-    pub source: String,
-    pub version: Option<String>,
-    pub file_field: Option<String>,
-    pub fields: Vec<Field>,
-    pub intent: Intent,
-}
-
-/// A container task a run starts: object paths as the plugin gave them; the ordinal names the
-/// job across reruns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobTask {
-    pub task: String,
-    pub parameters: Vec<Field>,
-    /// Container path, object path and an optional pinned version.
-    pub inputs: Vec<(String, String, Option<String>)>,
-    pub files: Vec<(String, Vec<u8>)>,
-    /// Container directory and object path prefix.
-    pub outputs: Vec<Field>,
-    pub intent: Intent,
-}
-
-/// Identity of the run that issued a host call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallContext {
-    pub run: String,
-    pub install: String,
-    /// The broker must not buffer a reply larger than this.
-    pub max_bytes: usize,
-}
-
-/// A revision-checked metadata change.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MetadataPatch {
-    pub resource: String,
-    pub patch: String,
-    pub expected: String,
-    pub intent: Intent,
-}
-
-/// A revision-checked change of one file entity: its JSON object, or its `@id` for a removal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileChange {
-    pub resource: String,
-    pub file: String,
-    pub expected: String,
-    pub intent: Intent,
-}
-
-/// A keyed dataset create: `path` below the group's metadata root, one dataset entity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MetadataCreate {
-    pub path: String,
-    pub dataset: String,
-    /// Names the document across runs; the guest's path.
-    pub key: String,
-    pub intent: Intent,
-}
-
-/// A request through a declared connection; mutating methods carry an intent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SendRequest {
-    pub connection: String,
-    pub method: Method,
-    pub path: String,
-    pub query: Vec<Field>,
-    pub headers: Vec<Field>,
-    pub body: Vec<u8>,
-    pub intent: Option<Intent>,
-}
-
-/// A compare-and-swap write of a private state value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatePut {
-    pub key: String,
-    pub value: Vec<u8>,
-    pub expected: Option<u64>,
-    pub intent: Intent,
-}
-
-/// A version-checked removal of a private state value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateRemove {
-    pub key: String,
-    pub expected: u64,
-    pub intent: Intent,
-}
-
 /// Runs host calls under the install's current grants and authority. The runtime has
 /// already checked that the permission or connection is granted at all and the budgets.
 #[async_trait]
@@ -322,4 +202,124 @@ pub trait Broker: Send + Sync {
     async fn abandoned(&self, cx: &CallContext, intent: &Intent);
     /// Keeps one guest log line, already cut to its bound; a broker may drop it.
     async fn log(&self, _cx: &CallContext, _level: &str, _message: &str) {}
+}
+
+/// A copy a run starts: object paths as the plugin gave them, the source pinned when a version
+/// is given. The ordinal names the job across reruns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobCopy {
+    pub source: String,
+    pub version: Option<String>,
+    pub target: String,
+    pub intent: Intent,
+}
+
+/// A download through a service into an object path; the ordinal names the job across reruns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobDownload {
+    pub service: String,
+    pub path: String,
+    pub query: Vec<Field>,
+    pub headers: Vec<Field>,
+    pub target: String,
+    pub size_limit: Option<u64>,
+    /// Expected digests by algorithm name, hex encoded.
+    pub checksums: Vec<Field>,
+    pub intent: Intent,
+}
+
+/// An upload of an object version through a service, as the body or as the file part of a form;
+/// the ordinal names the job across reruns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobUpload {
+    pub service: String,
+    pub method: Method,
+    pub path: String,
+    pub query: Vec<Field>,
+    pub headers: Vec<Field>,
+    pub source: String,
+    pub version: Option<String>,
+    pub file_field: Option<String>,
+    pub fields: Vec<Field>,
+    pub intent: Intent,
+}
+
+/// A container task a run starts: object paths as the plugin gave them; the ordinal names the
+/// job across reruns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobTask {
+    pub task: String,
+    pub parameters: Vec<Field>,
+    /// Container path, object path and an optional pinned version.
+    pub inputs: Vec<(String, String, Option<String>)>,
+    pub files: Vec<(String, Vec<u8>)>,
+    /// Container directory and object path prefix.
+    pub outputs: Vec<Field>,
+    pub intent: Intent,
+}
+
+/// Identity of the run that issued a host call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallContext {
+    pub run: String,
+    pub install: String,
+    /// The broker must not buffer a reply larger than this.
+    pub max_bytes: usize,
+}
+
+/// A revision-checked metadata change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataPatch {
+    pub resource: String,
+    pub patch: String,
+    pub expected: String,
+    pub intent: Intent,
+}
+
+/// A revision-checked change of one file entity: its JSON object, or its `@id` for a removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub resource: String,
+    pub file: String,
+    pub expected: String,
+    pub intent: Intent,
+}
+
+/// A keyed dataset create: `path` below the group's metadata root, one dataset entity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataCreate {
+    pub path: String,
+    pub dataset: String,
+    /// Names the document across runs; the guest's path.
+    pub key: String,
+    pub intent: Intent,
+}
+
+/// A request through a declared connection; mutating methods carry an intent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendRequest {
+    pub connection: String,
+    pub method: Method,
+    pub path: String,
+    pub query: Vec<Field>,
+    pub headers: Vec<Field>,
+    pub body: Vec<u8>,
+    pub intent: Option<Intent>,
+}
+
+/// A compare-and-swap write of a private state value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatePut {
+    pub key: String,
+    pub value: Vec<u8>,
+    pub expected: Option<u64>,
+    pub intent: Intent,
+}
+
+/// A version-checked removal of a private state value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateRemove {
+    pub key: String,
+    pub expected: u64,
+    pub intent: Intent,
 }
