@@ -34,6 +34,9 @@ use aruna_runner::effect_adapters::job::{JobHost, with_job_host};
 use aruna_runner::jobs::context::JobContext;
 use aruna_runner::jobs::executor::RangeTurns;
 
+/// How often the bytes pulled so far reach the job's progress.
+const PROGRESS_TICK: Duration = Duration::from_secs(1);
+
 /// This job as the repository and harvest operations see it.
 pub fn job_scope(ctx: &JobContext) -> JobScope {
     let stop = aruna_blob::remote::job_stop(ctx.cancel.clone(), ctx.shutdown.clone());
@@ -45,61 +48,6 @@ pub fn job_scope(ctx: &JobContext) -> JobScope {
         stop,
         progress,
     )
-}
-
-/// The running job's signals and shared state, as its operations reach them through effects.
-struct ContextHost {
-    cancel: CancellationToken,
-    shutdown: CancellationToken,
-    progress: ProgressReporter,
-    turns: RangeTurns,
-}
-
-impl JobHost for ContextHost {
-    fn stops(&self) -> JobStops {
-        JobStops {
-            cancelled: self.cancel.is_cancelled(),
-            shutdown: self.shutdown.is_cancelled(),
-        }
-    }
-
-    fn report(&self, report: JobReport) {
-        if let Some(current) = report.current {
-            self.progress.set_current(current);
-        }
-        if let Some(total) = report.total {
-            self.progress.set_total(total);
-        }
-        if report.advance > 0 {
-            self.progress.advance(report.advance);
-        }
-        if report.checkpoint {
-            self.progress.checkpoint();
-        }
-    }
-
-    fn stopped(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            tokio::select! {
-                _ = self.cancel.cancelled() => {}
-                _ = self.shutdown.cancelled() => {}
-            }
-        })
-    }
-
-    fn take_turns<'a>(
-        &'a self,
-        turns: &'a BTreeSet<(Ulid, Ulid)>,
-    ) -> BoxFuture<'a, Box<dyn Any + Send>> {
-        Box::pin(async move {
-            let locks = self.turns.turn_locks(turns);
-            let mut guards = Vec::with_capacity(locks.len());
-            for lock in locks {
-                guards.push(lock.lock_owned().await);
-            }
-            Box::new(guards) as Box<dyn Any + Send>
-        })
-    }
 }
 
 /// Drives a job's operation with the job's host answering its effects. A failure of the run
@@ -170,9 +118,6 @@ pub async fn run_staging_job(ctx: &JobContext, spec: &StagingJobSpec) -> JobRunO
     }
 }
 
-/// How often the bytes pulled so far reach the job's progress.
-const PROGRESS_TICK: Duration = Duration::from_secs(1);
-
 /// Copies one object, reporting the bytes read so far while the source is pulled.
 /// Cancellation drops the copy unwritten.
 pub async fn run_copy_job(ctx: &JobContext, spec: &CopyJobSpec) -> JobRunOutcome {
@@ -189,5 +134,60 @@ pub async fn run_copy_job(ctx: &JobContext, spec: &CopyJobSpec) -> JobRunOutcome
             _ = ctx.cancel.cancelled() => return JobRunOutcome::Cancelled,
             _ = ctx.shutdown.cancelled() => return JobRunOutcome::Interrupted,
         }
+    }
+}
+
+/// The running job's signals and shared state, as its operations reach them through effects.
+struct ContextHost {
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+    progress: ProgressReporter,
+    turns: RangeTurns,
+}
+
+impl JobHost for ContextHost {
+    fn stops(&self) -> JobStops {
+        JobStops {
+            cancelled: self.cancel.is_cancelled(),
+            shutdown: self.shutdown.is_cancelled(),
+        }
+    }
+
+    fn report(&self, report: JobReport) {
+        if let Some(current) = report.current {
+            self.progress.set_current(current);
+        }
+        if let Some(total) = report.total {
+            self.progress.set_total(total);
+        }
+        if report.advance > 0 {
+            self.progress.advance(report.advance);
+        }
+        if report.checkpoint {
+            self.progress.checkpoint();
+        }
+    }
+
+    fn stopped(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {}
+                _ = self.shutdown.cancelled() => {}
+            }
+        })
+    }
+
+    fn take_turns<'a>(
+        &'a self,
+        turns: &'a BTreeSet<(Ulid, Ulid)>,
+    ) -> BoxFuture<'a, Box<dyn Any + Send>> {
+        Box::pin(async move {
+            let locks = self.turns.turn_locks(turns);
+            let mut guards = Vec::with_capacity(locks.len());
+            for lock in locks {
+                guards.push(lock.lock_owned().await);
+            }
+            Box::new(guards) as Box<dyn Any + Send>
+        })
     }
 }
