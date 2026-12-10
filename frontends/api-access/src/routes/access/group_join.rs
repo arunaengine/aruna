@@ -87,179 +87,6 @@ pub struct JoinDecisionResponse {
     pub key_requests_failed: Vec<KeyRequestFailure>,
 }
 
-fn timestamp(value: u64) -> ServerResult<String> {
-    i64::try_from(value)
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|value| value.to_rfc3339())
-        .ok_or_else(|| ServerError::InternalError("invalid membership request timestamp".into()))
-}
-
-fn response(entry: JoinRequestState) -> ServerResult<JoinResponse> {
-    let status = match entry.decision.as_ref().map(|decision| decision.kind) {
-        None => "pending",
-        Some(JoinDecisionKind::Approved) => "approved",
-        Some(JoinDecisionKind::Denied) => "denied",
-        Some(JoinDecisionKind::Withdrawn) => "withdrawn",
-    };
-    Ok(JoinResponse {
-        request_id: entry.request.request_id.to_string(),
-        group_id: entry.request.group_id.to_string(),
-        user_id: entry.request.user_id.to_string(),
-        user_name: None,
-        message: entry.request.message,
-        status: status.into(),
-        created_at: timestamp(entry.request.created_at)?,
-        decided_by: entry
-            .decision
-            .as_ref()
-            .map(|decision| decision.decided_by.to_string()),
-        decision_reason: entry
-            .decision
-            .as_ref()
-            .and_then(|decision| decision.reason.clone()),
-        decided_at: entry
-            .decision
-            .as_ref()
-            .map(|decision| timestamp(decision.decided_at))
-            .transpose()?,
-    })
-}
-
-async fn authorize_join(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Option<Ulid>,
-    permission: Permission,
-) -> ServerResult<()> {
-    let path = match group_id {
-        Some(group_id) => format!(
-            "/{}/g/{group_id}/admin/join-requests/{}",
-            auth.realm_id, auth.user_id
-        ),
-        None => format!("/{}/admin/u/{}/join-requests", auth.realm_id, auth.user_id),
-    };
-    drive(
-        EnforcePolicyOperation::new(
-            state.get_realm_id(),
-            policy_request_with(&path, &permission, Some(auth), PolicyRequestExtras::rest())
-                .clone(),
-        ),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| match error {
-        PolicyEnforcementError::Denied { .. } => ServerError::Forbidden,
-        other => ServerError::InternalError(other.into()),
-    })
-}
-
-async fn mutate(
-    state: &ServerState,
-    auth: AuthContext,
-    group_id: Ulid,
-    action: JoinAction,
-) -> ServerResult<JoinResponse> {
-    super::groups::refuse_group_edit(state).await?;
-    response(
-        drive(
-            GroupJoinOperation::new(GroupJoinInput {
-                actor: Actor {
-                    node_id: state.get_node_id(),
-                    user_id: auth.user_id,
-                    realm_id: auth.realm_id,
-                },
-                auth,
-                group_id,
-                action,
-                now_ms: aruna_clock::unix_timestamp_millis(),
-            }),
-            &state.get_ctx(),
-        )
-        .await
-        .map_err(ServerError::from)?,
-    )
-}
-
-async fn list(
-    state: &ServerState,
-    auth: AuthContext,
-    group_id: Option<Ulid>,
-    query: JoinQuery,
-) -> ServerResult<JoinPage> {
-    if query
-        .status
-        .as_deref()
-        .is_some_and(|status| status != "pending")
-    {
-        return Err(ServerError::BadRequest);
-    }
-    let cursor = query
-        .start_after
-        .as_deref()
-        .map(|cursor| {
-            let (group, request) = cursor.split_once(':').ok_or(ServerError::BadRequest)?;
-            let group = group.parse::<Ulid>().map_err(|_| ServerError::BadRequest)?;
-            if group_id.is_some_and(|expected| group != expected) {
-                return Err(ServerError::BadRequest);
-            }
-            Ok((
-                group,
-                request
-                    .parse::<Ulid>()
-                    .map_err(|_| ServerError::BadRequest)?,
-            ))
-        })
-        .transpose()?;
-    let page = drive(
-        ListJoinOperation::new(ListJoinInput {
-            auth,
-            group_id,
-            pending_only: query.status.is_some(),
-            start_after: cursor,
-            limit: query.limit.unwrap_or(100),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| match error {
-        ListJoinError::Unauthorized => ServerError::Forbidden,
-        other => ServerError::InternalError(other.into()),
-    })?;
-    let names = drive(
-        ResolveUsersOperation::new(ResolveUsersInput {
-            realm_id: state.get_realm_id(),
-            user_ids: page
-                .requests
-                .iter()
-                .map(|entry| entry.request.user_id)
-                .collect(),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| ServerError::InternalError(error.into()))?
-    .users
-    .into_iter()
-    .map(|user| (user.user_id.to_string(), user.name))
-    .collect::<HashMap<_, _>>();
-    let requests = page
-        .requests
-        .into_iter()
-        .map(|entry| {
-            let mut entry = response(entry)?;
-            entry.user_name = names.get(&entry.user_id).cloned();
-            Ok(entry)
-        })
-        .collect::<ServerResult<_>>()?;
-    Ok(JoinPage {
-        requests,
-        next_start_after: page
-            .next_start_after
-            .map(|(group, request)| format!("{group}:{request}")),
-    })
-}
-
 #[utoipa::path(post, path = "/access/groups/{id}/join-requests", tag = "access/groups",
     summary = "Request group membership",
     description = r#"Requests group membership for the calling user.
@@ -328,29 +155,6 @@ async fn list_joins(
     )
     .await?;
     Ok(Json(list(&state, auth, Some(group_id), query).await?))
-}
-
-#[utoipa::path(get, path = "/access/users/join-requests", tag = "access/users",
-    summary = "List your membership requests",
-    description = r#"Lists the calling user's membership requests.
-
-**Authentication**: unrestricted realm bearer token. Realm request policies may deny.
-
-**Behavior**
-- Returns only the caller's requests, including approved and denied history.
-- Withdrawn requests are omitted; status=pending selects only pending requests.
-- Results cover the group state held by this node.
-- Follow next_start_after until null; page size is clamped to 1 to 100."#,
-    params(("status" = Option<String>, Query, description = "Optional pending filter"), ("start_after" = Option<String>, Query, description = "Cursor from the previous page"), ("limit" = Option<usize>, Query, description = "Page size, 1 to 100")),
-    responses((status = 200, body = JoinPage, description = "Your membership requests", example = json!({"requests":[],"next_start_after":null})),
-        (status = 400, body = ErrorResponse, description = "Invalid cursor"), (status = 403, body = ErrorResponse, description = "Restricted token or policy denial")), security(("bearer_auth" = [])))]
-async fn own_joins(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Query(query): Query<JoinQuery>,
-) -> ServerResult<Json<JoinPage>> {
-    authorize_join(&state, &auth, None, Permission::READ).await?;
-    Ok(Json(list(&state, auth, None, query).await?))
 }
 
 #[utoipa::path(delete, path = "/access/groups/{id}/join-requests/{request_id}", tag = "access/groups",
@@ -434,4 +238,200 @@ async fn decide_join(
         key_requests_complete: keys.complete,
         key_requests_failed: keys.failed,
     }))
+}
+
+#[utoipa::path(get, path = "/access/users/join-requests", tag = "access/users",
+    summary = "List your membership requests",
+    description = r#"Lists the calling user's membership requests.
+
+**Authentication**: unrestricted realm bearer token. Realm request policies may deny.
+
+**Behavior**
+- Returns only the caller's requests, including approved and denied history.
+- Withdrawn requests are omitted; status=pending selects only pending requests.
+- Results cover the group state held by this node.
+- Follow next_start_after until null; page size is clamped to 1 to 100."#,
+    params(("status" = Option<String>, Query, description = "Optional pending filter"), ("start_after" = Option<String>, Query, description = "Cursor from the previous page"), ("limit" = Option<usize>, Query, description = "Page size, 1 to 100")),
+    responses((status = 200, body = JoinPage, description = "Your membership requests", example = json!({"requests":[],"next_start_after":null})),
+        (status = 400, body = ErrorResponse, description = "Invalid cursor"), (status = 403, body = ErrorResponse, description = "Restricted token or policy denial")), security(("bearer_auth" = [])))]
+async fn own_joins(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Query(query): Query<JoinQuery>,
+) -> ServerResult<Json<JoinPage>> {
+    authorize_join(&state, &auth, None, Permission::READ).await?;
+    Ok(Json(list(&state, auth, None, query).await?))
+}
+
+async fn authorize_join(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Option<Ulid>,
+    permission: Permission,
+) -> ServerResult<()> {
+    let path = match group_id {
+        Some(group_id) => format!(
+            "/{}/g/{group_id}/admin/join-requests/{}",
+            auth.realm_id, auth.user_id
+        ),
+        None => format!("/{}/admin/u/{}/join-requests", auth.realm_id, auth.user_id),
+    };
+    drive(
+        EnforcePolicyOperation::new(
+            state.get_realm_id(),
+            policy_request_with(&path, &permission, Some(auth), PolicyRequestExtras::rest())
+                .clone(),
+        ),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| match error {
+        PolicyEnforcementError::Denied { .. } => ServerError::Forbidden,
+        other => ServerError::InternalError(other.into()),
+    })
+}
+
+async fn mutate(
+    state: &ServerState,
+    auth: AuthContext,
+    group_id: Ulid,
+    action: JoinAction,
+) -> ServerResult<JoinResponse> {
+    super::groups::refuse_group_edit(state).await?;
+    response(
+        drive(
+            GroupJoinOperation::new(GroupJoinInput {
+                actor: Actor {
+                    node_id: state.get_node_id(),
+                    user_id: auth.user_id,
+                    realm_id: auth.realm_id,
+                },
+                auth,
+                group_id,
+                action,
+                now_ms: aruna_clock::unix_timestamp_millis(),
+            }),
+            &state.get_ctx(),
+        )
+        .await
+        .map_err(ServerError::from)?,
+    )
+}
+
+fn response(entry: JoinRequestState) -> ServerResult<JoinResponse> {
+    let status = match entry.decision.as_ref().map(|decision| decision.kind) {
+        None => "pending",
+        Some(JoinDecisionKind::Approved) => "approved",
+        Some(JoinDecisionKind::Denied) => "denied",
+        Some(JoinDecisionKind::Withdrawn) => "withdrawn",
+    };
+    Ok(JoinResponse {
+        request_id: entry.request.request_id.to_string(),
+        group_id: entry.request.group_id.to_string(),
+        user_id: entry.request.user_id.to_string(),
+        user_name: None,
+        message: entry.request.message,
+        status: status.into(),
+        created_at: timestamp(entry.request.created_at)?,
+        decided_by: entry
+            .decision
+            .as_ref()
+            .map(|decision| decision.decided_by.to_string()),
+        decision_reason: entry
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.reason.clone()),
+        decided_at: entry
+            .decision
+            .as_ref()
+            .map(|decision| timestamp(decision.decided_at))
+            .transpose()?,
+    })
+}
+
+fn timestamp(value: u64) -> ServerResult<String> {
+    i64::try_from(value)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|value| value.to_rfc3339())
+        .ok_or_else(|| ServerError::InternalError("invalid membership request timestamp".into()))
+}
+
+async fn list(
+    state: &ServerState,
+    auth: AuthContext,
+    group_id: Option<Ulid>,
+    query: JoinQuery,
+) -> ServerResult<JoinPage> {
+    if query
+        .status
+        .as_deref()
+        .is_some_and(|status| status != "pending")
+    {
+        return Err(ServerError::BadRequest);
+    }
+    let cursor = query
+        .start_after
+        .as_deref()
+        .map(|cursor| {
+            let (group, request) = cursor.split_once(':').ok_or(ServerError::BadRequest)?;
+            let group = group.parse::<Ulid>().map_err(|_| ServerError::BadRequest)?;
+            if group_id.is_some_and(|expected| group != expected) {
+                return Err(ServerError::BadRequest);
+            }
+            Ok((
+                group,
+                request
+                    .parse::<Ulid>()
+                    .map_err(|_| ServerError::BadRequest)?,
+            ))
+        })
+        .transpose()?;
+    let page = drive(
+        ListJoinOperation::new(ListJoinInput {
+            auth,
+            group_id,
+            pending_only: query.status.is_some(),
+            start_after: cursor,
+            limit: query.limit.unwrap_or(100),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| match error {
+        ListJoinError::Unauthorized => ServerError::Forbidden,
+        other => ServerError::InternalError(other.into()),
+    })?;
+    let names = drive(
+        ResolveUsersOperation::new(ResolveUsersInput {
+            realm_id: state.get_realm_id(),
+            user_ids: page
+                .requests
+                .iter()
+                .map(|entry| entry.request.user_id)
+                .collect(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::InternalError(error.into()))?
+    .users
+    .into_iter()
+    .map(|user| (user.user_id.to_string(), user.name))
+    .collect::<HashMap<_, _>>();
+    let requests = page
+        .requests
+        .into_iter()
+        .map(|entry| {
+            let mut entry = response(entry)?;
+            entry.user_name = names.get(&entry.user_id).cloned();
+            Ok(entry)
+        })
+        .collect::<ServerResult<_>>()?;
+    Ok(JoinPage {
+        requests,
+        next_start_after: page
+            .next_start_after
+            .map(|(group, request)| format!("{group}:{request}")),
+    })
 }
