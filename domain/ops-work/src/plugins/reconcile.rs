@@ -23,94 +23,6 @@ use aruna_ops_identity::realm::mutate_placement::is_management;
 /// The node a repair runs on.
 pub type RepairNode = (RealmId, NodeId);
 
-/// The repair of one install's account and role, as the admin who granted it.
-pub(crate) fn repair_account(
-    (realm_id, node_id): RepairNode,
-    install: &PluginInstall,
-    now_ms: u64,
-) -> RepairAccount {
-    let user_id = install.granted_by;
-    let actor = Actor {
-        node_id,
-        user_id,
-        realm_id,
-    };
-    let auth = AuthContext {
-        user_id,
-        realm_id,
-        path_restrictions: None,
-        session: None,
-    };
-    let change = AccountChange::of((&actor, &auth), install, now_ms / 1000);
-    RepairAccount::new(change, install)
-}
-
-/// Repairs each settled install and answers how many changed; one that fails is logged and the
-/// others are still repaired.
-#[derive(Debug, PartialEq)]
-pub(crate) struct RepairSettled {
-    node: RepairNode,
-    now_ms: u64,
-    installs: VecDeque<PluginInstall>,
-    current: Option<Ulid>,
-    repaired: usize,
-}
-
-impl RepairSettled {
-    pub(crate) fn new(node: RepairNode, installs: &[PluginInstall], now_ms: u64) -> Self {
-        let unsettled = [InstallState::Preparing, InstallState::Removing];
-        let installs = (installs.iter())
-            .filter(|install| !unsettled.contains(&install.state))
-            .cloned()
-            .collect();
-        Self {
-            node,
-            now_ms,
-            installs,
-            current: None,
-            repaired: 0,
-        }
-    }
-
-    fn advance(&mut self) -> Next<usize> {
-        let Some(install) = self.installs.pop_front() else {
-            return Next::Done(self.repaired);
-        };
-        self.current = Some(install.install_id);
-        let repair = repair_account(self.node, &install, self.now_ms);
-        Next::Call(IoCall::child(repair))
-    }
-}
-
-impl Operation for RepairSettled {
-    type Output = usize;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<usize>, IoError> {
-        Ok(self.advance())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
-        let install = self.current.take().ok_or(IoError::Unfinished)?;
-        match result.child::<bool, StepError>()? {
-            Ok(true) => {
-                info!(%install, "Repaired a plugin install's account and role");
-                self.repaired += 1;
-            }
-            Ok(false) => {}
-            Err(error) => warn!(%install, %error, "Could not repair a plugin install"),
-        }
-        Ok(self.advance())
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ReconcilePhase {
-    Config,
-    Repair(Arc<RealmConfigDocument>),
-    Sweep(usize),
-}
-
 /// Repairs every settled install from its current record on a management node, then sweeps
 /// accounts no record names any more. Another node has nothing to do.
 #[derive(Debug, PartialEq)]
@@ -120,14 +32,11 @@ pub struct ReconcileInstalls {
     phase: ReconcilePhase,
 }
 
-impl ReconcileInstalls {
-    pub fn new(node: RepairNode, now_ms: u64) -> Self {
-        Self {
-            node,
-            now_ms,
-            phase: ReconcilePhase::Config,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum ReconcilePhase {
+    Config,
+    Repair(Arc<RealmConfigDocument>),
+    Sweep(usize),
 }
 
 impl Operation for ReconcileInstalls {
@@ -165,6 +74,97 @@ impl Operation for ReconcileInstalls {
             }
         }
     }
+}
+
+impl ReconcileInstalls {
+    pub fn new(node: RepairNode, now_ms: u64) -> Self {
+        Self {
+            node,
+            now_ms,
+            phase: ReconcilePhase::Config,
+        }
+    }
+}
+
+/// Repairs each settled install and answers how many changed; one that fails is logged and the
+/// others are still repaired.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RepairSettled {
+    node: RepairNode,
+    now_ms: u64,
+    installs: VecDeque<PluginInstall>,
+    current: Option<Ulid>,
+    repaired: usize,
+}
+
+impl Operation for RepairSettled {
+    type Output = usize;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<usize>, IoError> {
+        Ok(self.advance())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
+        let install = self.current.take().ok_or(IoError::Unfinished)?;
+        match result.child::<bool, StepError>()? {
+            Ok(true) => {
+                info!(%install, "Repaired a plugin install's account and role");
+                self.repaired += 1;
+            }
+            Ok(false) => {}
+            Err(error) => warn!(%install, %error, "Could not repair a plugin install"),
+        }
+        Ok(self.advance())
+    }
+}
+
+impl RepairSettled {
+    pub(crate) fn new(node: RepairNode, installs: &[PluginInstall], now_ms: u64) -> Self {
+        let unsettled = [InstallState::Preparing, InstallState::Removing];
+        let installs = (installs.iter())
+            .filter(|install| !unsettled.contains(&install.state))
+            .cloned()
+            .collect();
+        Self {
+            node,
+            now_ms,
+            installs,
+            current: None,
+            repaired: 0,
+        }
+    }
+
+    fn advance(&mut self) -> Next<usize> {
+        let Some(install) = self.installs.pop_front() else {
+            return Next::Done(self.repaired);
+        };
+        self.current = Some(install.install_id);
+        let repair = repair_account(self.node, &install, self.now_ms);
+        Next::Call(IoCall::child(repair))
+    }
+}
+
+/// The repair of one install's account and role, as the admin who granted it.
+pub(crate) fn repair_account(
+    (realm_id, node_id): RepairNode,
+    install: &PluginInstall,
+    now_ms: u64,
+) -> RepairAccount {
+    let user_id = install.granted_by;
+    let actor = Actor {
+        node_id,
+        user_id,
+        realm_id,
+    };
+    let auth = AuthContext {
+        user_id,
+        realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    let change = AccountChange::of((&actor, &auth), install, now_ms / 1000);
+    RepairAccount::new(change, install)
 }
 
 #[cfg(test)]
