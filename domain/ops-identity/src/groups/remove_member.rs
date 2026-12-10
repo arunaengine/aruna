@@ -46,14 +46,6 @@ pub struct RemoveFromInput {
     pub role_ids: Option<HashSet<RoleId>>,
 }
 
-/// Checks the caller unless the user leaves on their own, then removes the assignments in a write
-/// transaction that reruns after a lost conflict, since background writes touch the same rows.
-#[derive(Debug, PartialEq)]
-pub struct RemoveFromOperation {
-    input: RemoveFromInput,
-    authorized: bool,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum RemoveFromError {
     #[error(transparent)]
@@ -105,21 +97,12 @@ impl From<IoError> for RemoveFromError {
     }
 }
 
-impl RemoveFromOperation {
-    pub fn new(input: RemoveFromInput) -> Self {
-        RemoveFromOperation {
-            input,
-            authorized: false,
-        }
-    }
-
-    fn change(&mut self) -> Next<GroupAuthorizationDocument> {
-        self.authorized = true;
-        let input = self.input.clone();
-        let seed = self.input.user_id.to_bytes();
-        let build = move || MemberRemoval::new(input.clone());
-        Next::Call(IoCall::retry_with(build, &seed))
-    }
+/// Checks the caller unless the user leaves on their own, then removes the assignments in a write
+/// transaction that reruns after a lost conflict, since background writes touch the same rows.
+#[derive(Debug, PartialEq)]
+pub struct RemoveFromOperation {
+    input: RemoveFromInput,
+    authorized: bool,
 }
 
 impl Operation for RemoveFromOperation {
@@ -162,6 +145,23 @@ impl Operation for RemoveFromOperation {
     }
 }
 
+impl RemoveFromOperation {
+    pub fn new(input: RemoveFromInput) -> Self {
+        RemoveFromOperation {
+            input,
+            authorized: false,
+        }
+    }
+
+    fn change(&mut self) -> Next<GroupAuthorizationDocument> {
+        self.authorized = true;
+        let input = self.input.clone();
+        let seed = self.input.user_id.to_bytes();
+        let build = move || MemberRemoval::new(input.clone());
+        Next::Call(IoCall::retry_with(build, &seed))
+    }
+}
+
 /// Reads the group's documents, removes the assignments, takes the bucket fence and marks the
 /// group's key epochs due, in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -173,6 +173,47 @@ struct MemberRemoval {
     was_member: bool,
     ids: IdMint,
     now_ms: u64,
+}
+
+impl Operation for MemberRemoval {
+    type Output = GroupAuthorizationDocument;
+    type Error = RemoveFromError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.write.marks.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        u32::from(super::CONFLICT_RETRIES)
+    }
+
+    fn first(&mut self) -> Result<Next<GroupAuthorizationDocument>, RemoveFromError> {
+        let reads = crate::groups::member_reads(self.input.group_id, self.input.actor.realm_id);
+        Ok(Next::Call(reads))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<GroupAuthorizationDocument>, RemoveFromError> {
+        match self.write.step(result)? {
+            FencedStep::Read([auth_doc, reducer, realm_config]) => {
+                self.emit_auth_write(auth_doc, reducer, realm_config)
+            }
+            FencedStep::Call(call) => Ok(Next::Call(call)),
+            FencedStep::Fenced => Err(RemoveFromError::PlacementFenced),
+            FencedStep::Done => self.finish(),
+        }
+    }
 }
 
 impl MemberRemoval {
@@ -347,47 +388,6 @@ impl MemberRemoval {
             return Ok(Next::Done(output));
         }
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for MemberRemoval {
-    type Output = GroupAuthorizationDocument;
-    type Error = RemoveFromError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.write.marks.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        u32::from(super::CONFLICT_RETRIES)
-    }
-
-    fn first(&mut self) -> Result<Next<GroupAuthorizationDocument>, RemoveFromError> {
-        let reads = crate::groups::member_reads(self.input.group_id, self.input.actor.realm_id);
-        Ok(Next::Call(reads))
-    }
-
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<GroupAuthorizationDocument>, RemoveFromError> {
-        match self.write.step(result)? {
-            FencedStep::Read([auth_doc, reducer, realm_config]) => {
-                self.emit_auth_write(auth_doc, reducer, realm_config)
-            }
-            FencedStep::Call(call) => Ok(Next::Call(call)),
-            FencedStep::Fenced => Err(RemoveFromError::PlacementFenced),
-            FencedStep::Done => self.finish(),
-        }
     }
 }
 
