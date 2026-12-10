@@ -78,6 +78,7 @@ fn catalog_error(error: CatalogError) -> ServerError {
             ServerError::ServiceUnavailableReason(error.to_string())
         }
         CatalogError::Storage(message) => ServerError::InternalError(message.into()),
+        CatalogError::Io(error) => ServerError::InternalError(error.to_string().into()),
     }
 }
 

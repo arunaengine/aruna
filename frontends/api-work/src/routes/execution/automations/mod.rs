@@ -68,5 +68,6 @@ pub(crate) fn auto_error(error: AutomationError) -> ServerError {
         },
         AutomationError::Unavailable(msg) => ServerError::ServiceUnavailableReason(msg),
         AutomationError::Storage(msg) => ServerError::InternalError(msg.into()),
+        AutomationError::Io(error) => ServerError::InternalError(error.to_string().into()),
     }
 }

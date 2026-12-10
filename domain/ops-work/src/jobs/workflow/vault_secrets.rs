@@ -44,54 +44,6 @@ use ulid::Ulid;
 
 use super::credential::RunIdentity;
 
-#[derive(Clone, Debug, PartialEq)]
-enum SealedValue {
-    Owner(Box<SecretEntry>),
-    Realm(RealmVaultRecord),
-    Node(Ulid),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    env_name: String,
-    binding: TaskSecretBinding,
-    scope: SecretScope,
-    kind: SecretKind,
-    incarnation: Option<Ulid>,
-    value_id: Ulid,
-    sealed: SealedValue,
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    Idle,
-    VerifyRun,
-    RunConfig,
-    PeerRun {
-        peer: NodeId,
-        rest: Vec<NodeId>,
-        transient: bool,
-    },
-    OwnerEntry {
-        env_name: String,
-        binding: TaskSecretBinding,
-        reader: EntryReader,
-    },
-    RealmConfig {
-        env_name: String,
-        binding: TaskSecretBinding,
-    },
-    NodeRecord {
-        env_name: String,
-        binding: TaskSecretBinding,
-    },
-    Policies(Box<Candidate>),
-    Compile(Box<Candidate>),
-    Audit(Box<Candidate>),
-    RefuseAudit(String),
-    Open(Box<Candidate>),
-}
-
 /// Releases every vault secret bound to a workflow child job attempt, writing an audit row for
 /// every release or refusal before any secret value is opened.
 #[derive(Debug, PartialEq)]
@@ -106,6 +58,56 @@ pub struct ReleaseVaultSecrets {
 }
 
 type SecretNext = Result<Next<BTreeMap<String, Secret>>, JobError>;
+
+impl Operation for ReleaseVaultSecrets {
+    type Output = BTreeMap<String, Secret>;
+    type Error = JobError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> SecretNext {
+        self.step = Step::VerifyRun;
+        Ok(Next::Call(IoCall::Read(vec![(
+            WORKFLOW_RUN_KEYSPACE,
+            run_key(self.run_id),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> SecretNext {
+        match std::mem::replace(&mut self.step, Step::Idle) {
+            Step::Idle => Err(JobError::retryable(IoError::Unfinished.to_string())),
+            Step::VerifyRun => self.run_record_read(result),
+            Step::RunConfig => self.run_config_read(result),
+            Step::PeerRun {
+                peer,
+                rest,
+                transient,
+            } => self.peer_answered(result, peer, rest, transient),
+            Step::OwnerEntry {
+                env_name,
+                binding,
+                reader,
+            } => self.owner_entry_read(result, env_name, binding, reader),
+            Step::RealmConfig { env_name, binding } => {
+                self.realm_config_read(result, env_name, binding)
+            }
+            Step::NodeRecord { env_name, binding } => {
+                self.node_record_read(result, env_name, binding)
+            }
+            Step::Policies(candidate) => self.policies_read(result, candidate),
+            Step::Compile(candidate) => self.policies_compiled(result, candidate),
+            Step::Audit(candidate) => self.release_audited(result, candidate),
+            Step::RefuseAudit(message) => self.refusal_audited(result, message),
+            Step::Open(candidate) => self.secret_opened(result, *candidate),
+        }
+    }
+}
 
 impl ReleaseVaultSecrets {
     pub fn new(
@@ -362,263 +364,304 @@ impl ReleaseVaultSecrets {
         self.released.insert(candidate.env_name, secret);
         self.next_secret()
     }
-}
 
-impl Operation for ReleaseVaultSecrets {
-    type Output = BTreeMap<String, Secret>;
-    type Error = JobError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+    fn run_record_read(&mut self, result: IoResult) -> SecretNext {
+        if let Some(bytes) = result
+            .value()
+            .map_err(|error| JobError::retryable(error.to_string()))?
+        {
+            let record = WorkflowRunRecord::from_bytes(&bytes).map_err(|error| {
+                JobError::permanent(format!("workflow run record is corrupt: {error}"))
+            })?;
+            self.verify_record(&record, false)?;
+            return self.next_secret();
+        }
+        self.step = Step::RunConfig;
+        let read = GetConfigOperation::new(self.run.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> SecretNext {
-        self.step = Step::VerifyRun;
-        Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_RUN_KEYSPACE,
-            run_key(self.run_id),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> SecretNext {
-        match std::mem::replace(&mut self.step, Step::Idle) {
-            Step::Idle => Err(JobError::retryable(IoError::Unfinished.to_string())),
-            Step::VerifyRun => {
-                if let Some(bytes) = result
-                    .value()
-                    .map_err(|error| JobError::retryable(error.to_string()))?
-                {
-                    let record = WorkflowRunRecord::from_bytes(&bytes).map_err(|error| {
-                        JobError::permanent(format!("workflow run record is corrupt: {error}"))
-                    })?;
-                    self.verify_record(&record, false)?;
-                    return self.next_secret();
-                }
-                self.step = Step::RunConfig;
-                let read = GetConfigOperation::new(self.run.realm_id);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            Step::RunConfig => {
-                let config = result
-                    .child::<RealmConfigDocument, GetConfigError>()
-                    .map_err(|error| JobError::retryable(error.to_string()))?
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                let target = DocumentTarget::Group {
-                    group_id: self.run.group_id,
-                };
-                let ctx = PlacementResolutionContext {
-                    group_id: Some(self.run.group_id),
-                    metadata_path: None,
-                };
-                let mut peers: Vec<NodeId> = plan_target_placement(&config, &target, ctx)
-                    .ok()
-                    .flatten()
-                    .map(|plan| plan.holders)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|node| *node != self.run.node_id)
-                    .collect();
-                for node in config.sync_eligible_nodes().unwrap_or_default() {
-                    if node != self.run.node_id && !peers.contains(&node) {
-                        peers.push(node);
-                    }
-                }
-                peers.reverse();
-                self.next_peer(peers, false)
-            }
-            Step::PeerRun {
-                peer,
-                rest,
-                transient,
-            } => {
-                let reply = peer_reply(peer, result)
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                match reply {
-                    Ok(MetadataTransportMessage::WorkflowRunRead {
-                        result: Ok(Some(auth)),
-                    }) => {
-                        self.verify_auth(&auth)?;
-                        self.next_secret()
-                    }
-                    Ok(MetadataTransportMessage::WorkflowRunRead {
-                        result: Ok(None) | Err(MetadataReadError::Forbidden),
-                    }) => self.next_peer(rest, transient),
-                    _ => self.next_peer(rest, true),
-                }
-            }
-            Step::OwnerEntry {
-                env_name,
-                binding,
-                mut reader,
-            } => {
-                let event = result
-                    .event()
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                match reader
-                    .step(event, None)
-                    .map_err(|error| JobError::retryable(error.to_string()))?
-                {
-                    Some(effect) => {
-                        self.step = Step::OwnerEntry {
-                            env_name,
-                            binding,
-                            reader,
-                        };
-                        Ok(Next::Call(IoCall::Effect(Box::new(effect))))
-                    }
-                    None => {
-                        let Some(entry) = reader.entry().filter(SecretEntry::complete) else {
-                            let msg = format!("secret `{}` is missing or incomplete", binding.name);
-                            return self.refuse(&binding, None, "entry", msg);
-                        };
-                        let (Some(info), Some(value), Some(kind)) =
-                            (entry.info.as_ref(), entry.value.as_ref(), entry.kind())
-                        else {
-                            let msg = format!("secret `{}` is incomplete", binding.name);
-                            return self.refuse(&binding, None, "entry", msg);
-                        };
-                        let SecretBody::Info(info_body) = &info.body else {
-                            let msg = format!("secret `{}` is malformed", binding.name);
-                            return self.refuse(&binding, None, "entry", msg);
-                        };
-                        let uses = info_body.uses.clone();
-                        let candidate = Candidate {
-                            env_name,
-                            scope: self.scope_of(binding.scope),
-                            binding,
-                            kind: kind.clone(),
-                            incarnation: Some(entry.lifecycle.stamp.write_id),
-                            value_id: value.stamp.write_id,
-                            sealed: SealedValue::Owner(Box::new(entry)),
-                        };
-                        self.check_rule(candidate, &uses)
-                    }
-                }
-            }
-            Step::RealmConfig { env_name, binding } => {
-                let config = result
-                    .child::<RealmConfigDocument, GetConfigError>()
-                    .map_err(|error| JobError::retryable(error.to_string()))?
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                let found = config
-                    .secrets
-                    .iter()
-                    .find(|record| record.name == binding.name)
-                    .and_then(|record| {
-                        let entry = RealmSecretRef::named(record.value_id).entry;
-                        let vault = config.vault.iter().find(|held| held.entry == entry)?;
-                        Some((record.clone(), vault.clone()))
-                    });
-                let Some((record, vault)) = found else {
-                    let msg = format!("realm secret `{}` is missing", binding.name);
-                    return self.refuse(&binding, None, "entry", msg);
-                };
-                let candidate = Candidate {
-                    env_name,
-                    scope: SecretScope::Realm,
-                    binding,
-                    kind: record.kind,
-                    incarnation: None,
-                    value_id: record.value_id,
-                    sealed: SealedValue::Realm(vault),
-                };
-                self.check_rule(candidate, &record.uses)
-            }
-            Step::NodeRecord { env_name, binding } => {
-                let row = result
-                    .value()
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                let Some(record) =
-                    row.and_then(|bytes| postcard::from_bytes::<SecretRecord>(&bytes).ok())
-                else {
-                    let msg = format!("node secret `{}` is missing", binding.name);
-                    return self.refuse(&binding, None, "entry", msg);
-                };
-                let candidate = Candidate {
-                    env_name,
-                    scope: SecretScope::Node,
-                    binding,
-                    kind: record.kind,
-                    incarnation: None,
-                    value_id: record.value_id,
-                    sealed: SealedValue::Node(record.value_id),
-                };
-                self.check_rule(candidate, &record.uses)
-            }
-            Step::Policies(candidate) => {
-                let values = result
-                    .values()
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                let sets = read_policies(self.run.realm_id, Some(self.run.group_id), values)
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                self.step = Step::Compile(candidate);
-                Ok(Next::Call(sets.compile()))
-            }
-            Step::Compile(candidate) => {
-                let policies = compiled_policies(result)
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                let request = self.policy_request(&candidate);
-                if policies.evaluate(&request).is_err() {
-                    let binding = candidate.binding.clone();
-                    let msg = format!("secret `{}` denied by request policy", binding.name);
-                    return self.refuse(&binding, Some(&candidate), "policy", msg);
-                }
-                let binding = candidate.binding.clone();
-                let call = self.audit_write(&binding, Some(&candidate), None)?;
-                self.step = Step::Audit(candidate);
-                Ok(Next::Call(call))
-            }
-            Step::Audit(candidate) => {
-                result
-                    .done()
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                self.open_candidate(candidate)
-            }
-            Step::RefuseAudit(message) => {
-                let _ = result.done();
-                Err(JobError::permanent(message))
-            }
-            Step::Open(candidate) => {
-                let event = result
-                    .event()
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                match (&candidate.sealed, event) {
-                    (
-                        SealedValue::Node(_),
-                        Event::Storage(StorageEvent::VaultResult {
-                            secret: Some(bytes),
-                            ..
-                        }),
-                    ) => self.decode_opened(*candidate, bytes),
-                    (SealedValue::Node(_), Event::Storage(StorageEvent::VaultResult { .. })) => {
-                        Err(JobError::permanent("node vault secret value is missing"))
-                    }
-                    (_, Event::Storage(StorageEvent::RealmOpened { result: Ok(bytes) })) => {
-                        self.decode_opened(*candidate, bytes)
-                    }
-                    (
-                        _,
-                        Event::Storage(StorageEvent::RealmOpened {
-                            result: Err(RealmVaultError::NoKey),
-                        }),
-                    ) => Err(JobError::permanent(
-                        "vault secrets require a management node or a node-scoped secret",
-                    )),
-                    (_, Event::Storage(StorageEvent::RealmOpened { result: Err(error) })) => Err(
-                        JobError::retryable(format!("could not open vault secret: {error}")),
-                    ),
-                    (_, other) => Err(JobError::retryable(format!(
-                        "unexpected secret storage answer: {}",
-                        other.label()
-                    ))),
-                }
+    fn run_config_read(&mut self, result: IoResult) -> SecretNext {
+        let config = result
+            .child::<RealmConfigDocument, GetConfigError>()
+            .map_err(|error| JobError::retryable(error.to_string()))?
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        let target = DocumentTarget::Group {
+            group_id: self.run.group_id,
+        };
+        let ctx = PlacementResolutionContext {
+            group_id: Some(self.run.group_id),
+            metadata_path: None,
+        };
+        let mut peers: Vec<NodeId> = plan_target_placement(&config, &target, ctx)
+            .ok()
+            .flatten()
+            .map(|plan| plan.holders)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| *node != self.run.node_id)
+            .collect();
+        for node in config.sync_eligible_nodes().unwrap_or_default() {
+            if node != self.run.node_id && !peers.contains(&node) {
+                peers.push(node);
             }
         }
+        peers.reverse();
+        self.next_peer(peers, false)
     }
+
+    fn peer_answered(
+        &mut self,
+        result: IoResult,
+        peer: NodeId,
+        rest: Vec<NodeId>,
+        transient: bool,
+    ) -> SecretNext {
+        let reply =
+            peer_reply(peer, result).map_err(|error| JobError::retryable(error.to_string()))?;
+        match reply {
+            Ok(MetadataTransportMessage::WorkflowRunRead {
+                result: Ok(Some(auth)),
+            }) => {
+                self.verify_auth(&auth)?;
+                self.next_secret()
+            }
+            Ok(MetadataTransportMessage::WorkflowRunRead {
+                result: Ok(None) | Err(MetadataReadError::Forbidden),
+            }) => self.next_peer(rest, transient),
+            _ => self.next_peer(rest, true),
+        }
+    }
+
+    fn owner_entry_read(
+        &mut self,
+        result: IoResult,
+        env_name: String,
+        binding: TaskSecretBinding,
+        mut reader: EntryReader,
+    ) -> SecretNext {
+        let event = result
+            .event()
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        if let Some(effect) = reader
+            .step(event, None)
+            .map_err(|error| JobError::retryable(error.to_string()))?
+        {
+            self.step = Step::OwnerEntry {
+                env_name,
+                binding,
+                reader,
+            };
+            return Ok(Next::Call(IoCall::Effect(Box::new(effect))));
+        }
+        let Some(entry) = reader.entry().filter(SecretEntry::complete) else {
+            let msg = format!("secret `{}` is missing or incomplete", binding.name);
+            return self.refuse(&binding, None, "entry", msg);
+        };
+        let (Some(info), Some(value), Some(kind)) =
+            (entry.info.as_ref(), entry.value.as_ref(), entry.kind())
+        else {
+            let msg = format!("secret `{}` is incomplete", binding.name);
+            return self.refuse(&binding, None, "entry", msg);
+        };
+        let SecretBody::Info(info_body) = &info.body else {
+            let msg = format!("secret `{}` is malformed", binding.name);
+            return self.refuse(&binding, None, "entry", msg);
+        };
+        let uses = info_body.uses.clone();
+        let candidate = Candidate {
+            env_name,
+            scope: self.scope_of(binding.scope),
+            binding,
+            kind: kind.clone(),
+            incarnation: Some(entry.lifecycle.stamp.write_id),
+            value_id: value.stamp.write_id,
+            sealed: SealedValue::Owner(Box::new(entry)),
+        };
+        self.check_rule(candidate, &uses)
+    }
+
+    fn realm_config_read(
+        &mut self,
+        result: IoResult,
+        env_name: String,
+        binding: TaskSecretBinding,
+    ) -> SecretNext {
+        let config = result
+            .child::<RealmConfigDocument, GetConfigError>()
+            .map_err(|error| JobError::retryable(error.to_string()))?
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        let found = config
+            .secrets
+            .iter()
+            .find(|record| record.name == binding.name)
+            .and_then(|record| {
+                let entry = RealmSecretRef::named(record.value_id).entry;
+                let vault = config.vault.iter().find(|held| held.entry == entry)?;
+                Some((record.clone(), vault.clone()))
+            });
+        let Some((record, vault)) = found else {
+            let msg = format!("realm secret `{}` is missing", binding.name);
+            return self.refuse(&binding, None, "entry", msg);
+        };
+        let candidate = Candidate {
+            env_name,
+            scope: SecretScope::Realm,
+            binding,
+            kind: record.kind,
+            incarnation: None,
+            value_id: record.value_id,
+            sealed: SealedValue::Realm(vault),
+        };
+        self.check_rule(candidate, &record.uses)
+    }
+
+    fn node_record_read(
+        &mut self,
+        result: IoResult,
+        env_name: String,
+        binding: TaskSecretBinding,
+    ) -> SecretNext {
+        let row = result
+            .value()
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        let Some(record) = row.and_then(|bytes| postcard::from_bytes::<SecretRecord>(&bytes).ok())
+        else {
+            let msg = format!("node secret `{}` is missing", binding.name);
+            return self.refuse(&binding, None, "entry", msg);
+        };
+        let candidate = Candidate {
+            env_name,
+            scope: SecretScope::Node,
+            binding,
+            kind: record.kind,
+            incarnation: None,
+            value_id: record.value_id,
+            sealed: SealedValue::Node(record.value_id),
+        };
+        self.check_rule(candidate, &record.uses)
+    }
+
+    fn policies_read(&mut self, result: IoResult, candidate: Box<Candidate>) -> SecretNext {
+        let values = result
+            .values()
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        let sets = read_policies(self.run.realm_id, Some(self.run.group_id), values)
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        self.step = Step::Compile(candidate);
+        Ok(Next::Call(sets.compile()))
+    }
+
+    fn policies_compiled(&mut self, result: IoResult, candidate: Box<Candidate>) -> SecretNext {
+        let policies =
+            compiled_policies(result).map_err(|error| JobError::retryable(error.to_string()))?;
+        let request = self.policy_request(&candidate);
+        if policies.evaluate(&request).is_err() {
+            let binding = candidate.binding.clone();
+            let msg = format!("secret `{}` denied by request policy", binding.name);
+            return self.refuse(&binding, Some(&candidate), "policy", msg);
+        }
+        let binding = candidate.binding.clone();
+        let call = self.audit_write(&binding, Some(&candidate), None)?;
+        self.step = Step::Audit(candidate);
+        Ok(Next::Call(call))
+    }
+
+    fn release_audited(&mut self, result: IoResult, candidate: Box<Candidate>) -> SecretNext {
+        result
+            .done()
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        self.open_candidate(candidate)
+    }
+
+    fn refusal_audited(&mut self, result: IoResult, message: String) -> SecretNext {
+        let _ = result.done();
+        Err(JobError::permanent(message))
+    }
+
+    fn secret_opened(&mut self, result: IoResult, candidate: Candidate) -> SecretNext {
+        let event = result
+            .event()
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        match (&candidate.sealed, event) {
+            (
+                SealedValue::Node(_),
+                Event::Storage(StorageEvent::VaultResult {
+                    secret: Some(bytes),
+                    ..
+                }),
+            ) => self.decode_opened(candidate, bytes),
+            (SealedValue::Node(_), Event::Storage(StorageEvent::VaultResult { .. })) => {
+                Err(JobError::permanent("node vault secret value is missing"))
+            }
+            (_, Event::Storage(StorageEvent::RealmOpened { result: Ok(bytes) })) => {
+                self.decode_opened(candidate, bytes)
+            }
+            (
+                _,
+                Event::Storage(StorageEvent::RealmOpened {
+                    result: Err(RealmVaultError::NoKey),
+                }),
+            ) => Err(JobError::permanent(
+                "vault secrets require a management node or a node-scoped secret",
+            )),
+            (_, Event::Storage(StorageEvent::RealmOpened { result: Err(error) })) => Err(
+                JobError::retryable(format!("could not open vault secret: {error}")),
+            ),
+            (_, other) => Err(JobError::retryable(format!(
+                "unexpected secret storage answer: {}",
+                other.label()
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SealedValue {
+    Owner(Box<SecretEntry>),
+    Realm(RealmVaultRecord),
+    Node(Ulid),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Candidate {
+    env_name: String,
+    binding: TaskSecretBinding,
+    scope: SecretScope,
+    kind: SecretKind,
+    incarnation: Option<Ulid>,
+    value_id: Ulid,
+    sealed: SealedValue,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Idle,
+    VerifyRun,
+    RunConfig,
+    PeerRun {
+        peer: NodeId,
+        rest: Vec<NodeId>,
+        transient: bool,
+    },
+    OwnerEntry {
+        env_name: String,
+        binding: TaskSecretBinding,
+        reader: EntryReader,
+    },
+    RealmConfig {
+        env_name: String,
+        binding: TaskSecretBinding,
+    },
+    NodeRecord {
+        env_name: String,
+        binding: TaskSecretBinding,
+    },
+    Policies(Box<Candidate>),
+    Compile(Box<Candidate>),
+    Audit(Box<Candidate>),
+    RefuseAudit(String),
+    Open(Box<Candidate>),
 }
 
 #[cfg(test)]

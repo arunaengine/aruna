@@ -28,6 +28,666 @@ use super::{
     firing_row, pinned_retry_after, plan_cursor_transition,
 };
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AdmitSource {
+    Manual,
+    Journal {
+        source: String,
+        actor: Option<UserId>,
+    },
+    Replay {
+        event_id: Ulid,
+    },
+    Schedule,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AdmitOutcome {
+    Created(Firing),
+    Skipped(Firing),
+    Existing(Firing),
+    AlreadySeen,
+    Unmatched,
+    ChainDepth,
+}
+
+/// Atomically verifies lifecycle, triggers, outside-input approval, dedup/replay state,
+/// conditions, chain depth, rate counters, active slots and schedule cursors in one transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AdmitFiringOp {
+    auto_id: Ulid,
+    firing_id: Ulid,
+    payload: TriggerPayload,
+    source: AdmitSource,
+    now_ms: u64,
+    window_ms: u64,
+    rate_keys: (Key, Key),
+    step: AdmitStep,
+}
+
+impl Operation for AdmitFiringOp {
+    type Output = AdmitOutcome;
+    type Error = AutomationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<AdmitOutcome>, AutomationError> {
+        self.step = AdmitStep::Read;
+        let (hour_key, day_key) = self.rate_keys.clone();
+        let mut reads = vec![
+            (AUTOMATIONS_KEYSPACE, record_key(self.auto_id)),
+            (AUTOMATIONS_KEYSPACE, hour_key),
+            (AUTOMATIONS_KEYSPACE, day_key),
+        ];
+        match &self.source {
+            AdmitSource::Manual => {}
+            AdmitSource::Journal { source, .. } => {
+                reads.push((AUTOMATIONS_KEYSPACE, seen_key(self.auto_id, source)));
+                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
+                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
+                }
+            }
+            AdmitSource::Replay { event_id } => {
+                reads.push((AUTOMATIONS_KEYSPACE, replay_key(self.auto_id, *event_id)));
+                reads.push((AUTOMATIONS_KEYSPACE, kept_key(self.auto_id, *event_id)));
+                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
+                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
+                }
+            }
+            AdmitSource::Schedule => {
+                reads.push((AUTOMATIONS_KEYSPACE, schedule_cursor_key(self.auto_id)));
+            }
+        }
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AdmitOutcome>, AutomationError> {
+        match std::mem::replace(&mut self.step, AdmitStep::Read) {
+            AdmitStep::Read => self.records_read(result),
+            AdmitStep::LoadExisting => {
+                let bytes = result.value()?.ok_or(AutomationError::NotFound)?;
+                let firing = Firing::from_bytes(&bytes)?;
+                Ok(Next::Done(AdmitOutcome::Existing(firing)))
+            }
+            AdmitStep::Active(scan) => self.active_counted(result, scan),
+            AdmitStep::Write {
+                firing,
+                outcome,
+                deletes,
+            } => self.rows_written(result, firing, outcome, deletes),
+            AdmitStep::DropRows { firing, outcome } => {
+                result.done()?;
+                Self::finish_write(firing, outcome)
+            }
+        }
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
+}
+
+impl AdmitFiringOp {
+    pub(crate) fn manual(
+        auto_id: Ulid,
+        firing_id: Ulid,
+        payload: TriggerPayload,
+        window_ms: u64,
+    ) -> Self {
+        Self::new(auto_id, firing_id, payload, AdmitSource::Manual, window_ms)
+    }
+
+    pub(crate) fn journal(
+        auto_id: Ulid,
+        firing_id: Ulid,
+        source: String,
+        actor: Option<UserId>,
+        payload: TriggerPayload,
+        window_ms: u64,
+    ) -> Self {
+        Self::new(
+            auto_id,
+            firing_id,
+            payload,
+            AdmitSource::Journal { source, actor },
+            window_ms,
+        )
+    }
+
+    pub(crate) fn replay(
+        auto_id: Ulid,
+        event_id: Ulid,
+        firing_id: Ulid,
+        payload: TriggerPayload,
+        window_ms: u64,
+    ) -> Self {
+        Self::new(
+            auto_id,
+            firing_id,
+            payload,
+            AdmitSource::Replay { event_id },
+            window_ms,
+        )
+    }
+
+    pub(crate) fn schedule(auto_id: Ulid, firing_id: Ulid, window_ms: u64) -> Self {
+        Self::new(
+            auto_id,
+            firing_id,
+            TriggerPayload::Schedule { at_ms: 0 },
+            AdmitSource::Schedule,
+            window_ms,
+        )
+    }
+
+    fn new(
+        auto_id: Ulid,
+        firing_id: Ulid,
+        payload: TriggerPayload,
+        source: AdmitSource,
+        window_ms: u64,
+    ) -> Self {
+        Self {
+            auto_id,
+            firing_id,
+            payload,
+            source,
+            now_ms: window_ms,
+            window_ms,
+            rate_keys: rate_keys_for(auto_id, window_ms),
+            step: AdmitStep::Read,
+        }
+    }
+
+    fn records_read(&mut self, result: IoResult) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let values = result.values()?;
+        let Some(auto_bytes) = values.first().and_then(Option::as_ref) else {
+            if matches!(self.source, AdmitSource::Schedule)
+                && let Some(cursor_bytes) = values.get(3).and_then(Option::as_deref)
+            {
+                let cursor = ScheduleCursor::from_bytes(cursor_bytes)?;
+                let sync = clear_schedule_rows(self.auto_id, &cursor);
+                return self.apply_idle_sync(sync, IdleOutcome::Unmatched);
+            }
+            return Err(AutomationError::NotFound);
+        };
+        let auto = Automation::from_bytes(auto_bytes)?;
+        if let AdmitSource::Replay { .. } = &self.source
+            && let Some(bytes) = values.get(3).and_then(Option::as_ref)
+            && let Some((existing_id, _)) = parse_replay(bytes)
+        {
+            self.step = AdmitStep::LoadExisting;
+            return Ok(Next::Call(IoCall::Read(vec![(
+                AUTOMATION_RUNS_KEYSPACE,
+                firing_key(self.auto_id, existing_id),
+            )])));
+        }
+        match &self.source {
+            AdmitSource::Schedule => self.admit_schedule(auto, values),
+            AdmitSource::Manual => {
+                require_active(&auto)?;
+                if !matches_trigger(&auto, &self.payload, None, None) {
+                    return Err(AutomationError::Invalid(
+                        "automation has no manual trigger".into(),
+                    ));
+                }
+                self.evaluate_and_check(auto, values, None)
+            }
+            AdmitSource::Journal { actor, .. } => self.admit_journal(auto, values, *actor),
+            AdmitSource::Replay { .. } => self.admit_replay(auto, values),
+        }
+    }
+
+    fn admit_schedule(
+        &mut self,
+        auto: Automation,
+        values: Vec<Option<Value>>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let stored_cursor = values
+            .get(3)
+            .and_then(Option::as_deref)
+            .map(ScheduleCursor::from_bytes)
+            .transpose()?;
+        if auto.lifecycle != Lifecycle::Active || !auto.spec.has_schedules() {
+            let sync = stored_cursor
+                .as_ref()
+                .map(|cursor| clear_schedule_rows(self.auto_id, cursor))
+                .unwrap_or_default();
+            return self.apply_idle_sync(sync, IdleOutcome::Unmatched);
+        }
+        let Some(cursor) = stored_cursor else {
+            return Ok(Next::Done(AdmitOutcome::AlreadySeen));
+        };
+        let due = schedule_due(&auto.spec, &cursor, self.now_ms);
+        if due.missed_count > 0
+            && let (Some(first_ms), Some(last_ms)) = (due.first_missed_ms, due.last_missed_ms)
+        {
+            self.payload = TriggerPayload::Schedule { at_ms: last_ms };
+            let next_cursor = cursor.advance(&auto.spec, last_ms, self.now_ms);
+            let sync = plan_cursor_transition(
+                auto.automation_id,
+                auto.group_id,
+                Some(&cursor),
+                next_cursor.as_ref(),
+            )?;
+            let reason = missed_reason(due.missed_count, first_ms, last_ms);
+            return self.write_skipped(&auto, reason, Vec::new(), Some(sync));
+        }
+        let Some(slot_ms) = due.live_slot_ms else {
+            let refreshed = ScheduleCursor::for_spec(
+                &auto.spec,
+                Some(&cursor),
+                CursorMode::Preserve,
+                self.now_ms,
+            );
+            let sync = plan_cursor_transition(
+                auto.automation_id,
+                auto.group_id,
+                Some(&cursor),
+                refreshed.as_ref(),
+            )?;
+            return self.apply_idle_sync(sync, IdleOutcome::AlreadySeen);
+        };
+        self.payload = TriggerPayload::Schedule { at_ms: slot_ms };
+        let next_cursor = cursor.advance(&auto.spec, slot_ms, self.now_ms);
+        let schedule_sync = plan_cursor_transition(
+            auto.automation_id,
+            auto.group_id,
+            Some(&cursor),
+            next_cursor.as_ref(),
+        )?;
+        self.evaluate_and_check(auto, values, Some(schedule_sync))
+    }
+
+    fn admit_journal(
+        &mut self,
+        auto: Automation,
+        values: Vec<Option<Value>>,
+        actor: Option<UserId>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        require_active(&auto)?;
+        if values.get(3).and_then(Option::as_ref).is_some() {
+            return Ok(Next::Done(AdmitOutcome::AlreadySeen));
+        }
+        let applet = values
+            .get(4)
+            .and_then(Option::as_deref)
+            .map(Applet::from_bytes)
+            .transpose()?;
+        if !matches_trigger(&auto, &self.payload, actor, applet.as_ref()) {
+            return Ok(Next::Done(AdmitOutcome::Unmatched));
+        }
+        if is_outside_submission(&self.payload, applet.as_ref())
+            && !auto.spec.scope.allow_outside_input
+        {
+            return self.write_skipped(
+                &auto,
+                "Outside input from public or guest applets is not approved on this automation."
+                    .into(),
+                Vec::new(),
+                None,
+            );
+        }
+        self.evaluate_and_check(auto, values, None)
+    }
+
+    fn admit_replay(
+        &mut self,
+        auto: Automation,
+        values: Vec<Option<Value>>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        require_active(&auto)?;
+        let kept_bytes = values
+            .get(4)
+            .and_then(Option::as_deref)
+            .ok_or(AutomationError::NotFound)?;
+        let kept = KeptEvent::from_bytes(kept_bytes)?;
+        self.payload = kept.payload;
+        let applet = values
+            .get(5)
+            .and_then(Option::as_deref)
+            .map(Applet::from_bytes)
+            .transpose()?;
+        if !matches_trigger(&auto, &self.payload, kept.event.actor, applet.as_ref()) {
+            return Ok(Next::Done(AdmitOutcome::Unmatched));
+        }
+        if is_outside_submission(&self.payload, applet.as_ref())
+            && !auto.spec.scope.allow_outside_input
+        {
+            return Err(AutomationError::Conflict(
+                "outside input from public or guest applets is not approved on this automation"
+                    .into(),
+            ));
+        }
+        self.evaluate_and_check(auto, values, None)
+    }
+
+    fn evaluate_and_check(
+        &mut self,
+        auto: Automation,
+        values: Vec<Option<Value>>,
+        schedule_sync: Option<ScheduleSync>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let evaluation = evaluate_conditions(&auto.spec.conditions, self.now_ms, &self.payload);
+        if !evaluation.ok {
+            let reason = evaluation
+                .reason
+                .unwrap_or_else(|| "Conditions were not met.".into());
+            return self.write_skipped(&auto, reason, evaluation.checked, schedule_sync);
+        }
+        if matches!(self.payload, TriggerPayload::RunFinished { .. })
+            && self.payload.chain_depth() >= auto.spec.scope.limits.chain_depth()
+        {
+            return Ok(Next::Done(AdmitOutcome::ChainDepth));
+        }
+        let (hour_key, day_key) = self.rate_keys.clone();
+        let limits = &auto.spec.scope.limits;
+        let hour_cap = limits.hour_limit();
+        let day_cap = limits.day_limit();
+        let hour_count = count_u64(values.get(1).and_then(Option::as_deref));
+        let day_count = count_u64(values.get(2).and_then(Option::as_deref));
+        let hour_next = hour_count.saturating_add(1);
+        let day_next = day_count.saturating_add(1);
+        let over_hour = hour_next > u64::from(hour_cap);
+        let over_day = day_next > u64::from(day_cap);
+        if over_hour || over_day {
+            if matches!(self.source, AdmitSource::Schedule) {
+                let (text, why) = if over_hour {
+                    (
+                        format!("At most {hour_cap} starts per hour"),
+                        format!("{hour_count} starts in this hour already."),
+                    )
+                } else {
+                    (
+                        format!("At most {day_cap} starts per day"),
+                        format!("{day_count} starts today already."),
+                    )
+                };
+                let mut checks = evaluation.checked;
+                let reason = format!("{text}. {why}");
+                checks.push(limit_check(ConditionCheckKind::Starts, text, why));
+                return self.write_skipped(&auto, reason, checks, schedule_sync);
+            }
+            let mut retry_after = 1u64;
+            if over_hour {
+                retry_after = retry_after.max(pinned_retry_after(
+                    Window::Hour,
+                    self.window_ms,
+                    self.now_ms,
+                ));
+            }
+            if over_day {
+                retry_after =
+                    retry_after.max(pinned_retry_after(Window::Day, self.window_ms, self.now_ms));
+            }
+            return Err(AutomationError::limited(
+                "automation rate or byte cap reached",
+                retry_after,
+            ));
+        }
+        self.step = AdmitStep::Active(ActiveScan {
+            auto: Box::new(auto),
+            counters: vec![(hour_key, hour_next), (day_key, day_next)],
+            checks: evaluation.checked,
+            schedule_sync,
+            active_count: 0,
+        });
+        Ok(Next::Call(active_page(None)))
+    }
+
+    fn active_counted(
+        &mut self,
+        result: IoResult,
+        mut scan: ActiveScan,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let (rows, next) = result.page()?;
+        for (_, value) in rows {
+            if decode_ulid(&value) == Some(scan.auto.automation_id) {
+                scan.active_count = scan.active_count.saturating_add(1);
+            }
+        }
+        if let Some(after) = next {
+            self.step = AdmitStep::Active(scan);
+            return Ok(Next::Call(active_page(Some(after))));
+        }
+        let ActiveScan {
+            auto,
+            counters,
+            mut checks,
+            schedule_sync,
+            active_count,
+        } = scan;
+        let active_cap = auto.spec.scope.limits.active_firings();
+        if active_count >= active_cap {
+            if matches!(self.source, AdmitSource::Schedule) {
+                let text = if active_cap == 1 {
+                    "Only one run at a time".into()
+                } else {
+                    format!("At most {active_cap} runs at a time")
+                };
+                let why = if active_cap == 1 {
+                    "A run is still going.".into()
+                } else {
+                    format!("{active_count} runs are still going.")
+                };
+                let reason = format!("{text}. {why}");
+                checks.push(limit_check(ConditionCheckKind::ActiveLimit, text, why));
+                return self.write_skipped(&auto, reason, checks, schedule_sync);
+            }
+            return Err(AutomationError::limited(
+                "max_active_firings limit reached",
+                ACTIVE_RETRY_SECONDS,
+            ));
+        }
+        self.write_created(&auto, counters, checks, schedule_sync)
+    }
+
+    fn write_created(
+        &mut self,
+        auto: &Automation,
+        counters: Vec<(Key, u64)>,
+        checks: Vec<ConditionCheck>,
+        schedule_sync: Option<ScheduleSync>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let firing = Firing::new(
+            self.firing_id,
+            auto.automation_id,
+            auto.group_id,
+            auto.revision,
+            &auto.spec,
+            self.payload.clone(),
+            self.now_ms,
+        )
+        .with_checks(checks);
+        let mut writes = new_firing_rows(&firing)?;
+        for (key, next_val) in counters {
+            writes.push((
+                AUTOMATIONS_KEYSPACE,
+                key,
+                Value::from(next_val.to_be_bytes().to_vec()),
+            ));
+        }
+        let mut deletes = Vec::new();
+        match &self.source {
+            AdmitSource::Manual => {}
+            AdmitSource::Journal { source, .. } => {
+                writes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    seen_key(auto.automation_id, source),
+                    ByteView::from(self.now_ms.to_be_bytes().to_vec()),
+                ));
+            }
+            AdmitSource::Replay { event_id } => {
+                writes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    replay_key(auto.automation_id, *event_id),
+                    replay_value(firing.firing_id, self.now_ms),
+                ));
+                deletes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    kept_key(auto.automation_id, *event_id),
+                ));
+            }
+            AdmitSource::Schedule => {
+                if let Some(sync) = schedule_sync {
+                    writes.extend(sync.writes);
+                    deletes.extend(sync.deletes);
+                }
+            }
+        }
+        self.step = AdmitStep::Write {
+            firing: Some(Box::new(firing)),
+            outcome: WriteOutcome::Created,
+            deletes,
+        };
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn rows_written(
+        &mut self,
+        result: IoResult,
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+        deletes: Vec<(KeySpace, Key)>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        result.done()?;
+        if !deletes.is_empty() {
+            self.step = AdmitStep::DropRows { firing, outcome };
+            return Ok(Next::Call(IoCall::Delete(deletes)));
+        }
+        Self::finish_write(firing, outcome)
+    }
+
+    fn finish_write(
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        match (outcome, firing) {
+            (WriteOutcome::Created, Some(record)) => Ok(Next::Done(AdmitOutcome::Created(*record))),
+            (WriteOutcome::Skipped, Some(record)) => Ok(Next::Done(AdmitOutcome::Skipped(*record))),
+            (WriteOutcome::Idle(IdleOutcome::AlreadySeen), None) => {
+                Ok(Next::Done(AdmitOutcome::AlreadySeen))
+            }
+            (WriteOutcome::Idle(IdleOutcome::Unmatched), None) => {
+                Ok(Next::Done(AdmitOutcome::Unmatched))
+            }
+            _ => Err(IoError::Unfinished.into()),
+        }
+    }
+
+    fn apply_idle_sync(
+        &mut self,
+        sync: ScheduleSync,
+        idle: IdleOutcome,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        if !sync.writes.is_empty() {
+            self.step = AdmitStep::Write {
+                firing: None,
+                outcome: WriteOutcome::Idle(idle),
+                deletes: sync.deletes,
+            };
+            return Ok(Next::Call(IoCall::Write(sync.writes)));
+        }
+        if !sync.deletes.is_empty() {
+            self.step = AdmitStep::DropRows {
+                firing: None,
+                outcome: WriteOutcome::Idle(idle),
+            };
+            return Ok(Next::Call(IoCall::Delete(sync.deletes)));
+        }
+        Self::finish_write(None, WriteOutcome::Idle(idle))
+    }
+
+    fn write_skipped(
+        &mut self,
+        auto: &Automation,
+        reason: String,
+        checks: Vec<ConditionCheck>,
+        schedule_sync: Option<ScheduleSync>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let firing = Firing::skipped(SkippedFiring {
+            firing_id: self.firing_id,
+            automation_id: auto.automation_id,
+            group_id: auto.group_id,
+            revision: auto.revision,
+            spec: &auto.spec,
+            trigger: self.payload.clone(),
+            reason,
+            conditions_checked: checks,
+            now_ms: self.now_ms,
+        });
+        let mut writes = new_firing_rows(&firing)?;
+        let mut deletes = Vec::new();
+        match &self.source {
+            AdmitSource::Manual | AdmitSource::Replay { .. } => {}
+            AdmitSource::Journal { source, .. } => {
+                writes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    seen_key(auto.automation_id, source),
+                    ByteView::from(self.now_ms.to_be_bytes().to_vec()),
+                ));
+            }
+            AdmitSource::Schedule => {
+                if let Some(sync) = schedule_sync {
+                    writes.extend(sync.writes);
+                    deletes.extend(sync.deletes);
+                }
+            }
+        }
+        self.step = AdmitStep::Write {
+            firing: Some(Box::new(firing)),
+            outcome: WriteOutcome::Skipped,
+            deletes,
+        };
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum AdmitStep {
+    Read,
+    LoadExisting,
+    Active(ActiveScan),
+    Write {
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+        deletes: Vec<(KeySpace, Key)>,
+    },
+    DropRows {
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+    },
+}
+
+/// Admission plan held while the active-firing index is paged to count this automation's slots.
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveScan {
+    auto: Box<Automation>,
+    counters: Vec<(Key, u64)>,
+    checks: Vec<ConditionCheck>,
+    schedule_sync: Option<ScheduleSync>,
+    active_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    Created,
+    Skipped,
+    Idle(IdleOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleOutcome {
+    AlreadySeen,
+    Unmatched,
+}
+
 /// Writes a newly created firing along with its active-set (when active) and firing-id index rows.
 pub(crate) fn new_firing_rows(
     firing: &Firing,
@@ -66,42 +726,6 @@ pub(crate) fn parse_replay(bytes: &[u8]) -> Option<(Ulid, u64)> {
         .map(u64::from_be_bytes)
         .unwrap_or(0);
     Some((firing_id, at_ms))
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AdmitSource {
-    Manual,
-    Journal {
-        source: String,
-        actor: Option<UserId>,
-    },
-    Replay {
-        event_id: Ulid,
-    },
-    Schedule,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AdmitOutcome {
-    Created(Firing),
-    Skipped(Firing),
-    Existing(Firing),
-    AlreadySeen,
-    Unmatched,
-    ChainDepth,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WriteOutcome {
-    Created,
-    Skipped,
-    Idle(IdleOutcome),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IdleOutcome {
-    AlreadySeen,
-    Unmatched,
 }
 
 fn matches_trigger(
@@ -198,42 +822,6 @@ fn missed_reason(missed_count: u64, first_ms: u64, last_ms: u64) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum AdmitStep {
-    Read,
-    LoadExisting,
-    Active {
-        auto: Box<Automation>,
-        counters: Vec<(Key, u64)>,
-        checks: Vec<ConditionCheck>,
-        schedule_sync: Option<ScheduleSync>,
-        active_count: u32,
-    },
-    Write {
-        firing: Option<Box<Firing>>,
-        outcome: WriteOutcome,
-        deletes: Vec<(KeySpace, Key)>,
-    },
-    DropRows {
-        firing: Option<Box<Firing>>,
-        outcome: WriteOutcome,
-    },
-}
-
-/// Atomically verifies lifecycle, triggers, outside-input approval, dedup/replay state,
-/// conditions, chain depth, rate counters, active slots and schedule cursors in one transaction.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AdmitFiringOp {
-    auto_id: Ulid,
-    firing_id: Ulid,
-    payload: TriggerPayload,
-    source: AdmitSource,
-    now_ms: u64,
-    window_ms: u64,
-    rate_keys: (Key, Key),
-    step: AdmitStep,
-}
-
 fn require_active(auto: &Automation) -> Result<(), AutomationError> {
     if auto.lifecycle != Lifecycle::Active {
         return Err(AutomationError::Conflict(
@@ -255,548 +843,4 @@ fn rate_keys_for(auto_id: Ulid, window_ms: u64) -> (Key, Key) {
         (Window::Day, Window::Day.start(window_ms)),
     );
     (hour, day)
-}
-
-impl AdmitFiringOp {
-    pub(crate) fn manual(
-        auto_id: Ulid,
-        firing_id: Ulid,
-        payload: TriggerPayload,
-        window_ms: u64,
-    ) -> Self {
-        Self::new(auto_id, firing_id, payload, AdmitSource::Manual, window_ms)
-    }
-
-    pub(crate) fn journal(
-        auto_id: Ulid,
-        firing_id: Ulid,
-        source: String,
-        actor: Option<UserId>,
-        payload: TriggerPayload,
-        window_ms: u64,
-    ) -> Self {
-        Self::new(
-            auto_id,
-            firing_id,
-            payload,
-            AdmitSource::Journal { source, actor },
-            window_ms,
-        )
-    }
-
-    pub(crate) fn replay(
-        auto_id: Ulid,
-        event_id: Ulid,
-        firing_id: Ulid,
-        payload: TriggerPayload,
-        window_ms: u64,
-    ) -> Self {
-        Self::new(
-            auto_id,
-            firing_id,
-            payload,
-            AdmitSource::Replay { event_id },
-            window_ms,
-        )
-    }
-
-    pub(crate) fn schedule(auto_id: Ulid, firing_id: Ulid, window_ms: u64) -> Self {
-        Self::new(
-            auto_id,
-            firing_id,
-            TriggerPayload::Schedule { at_ms: 0 },
-            AdmitSource::Schedule,
-            window_ms,
-        )
-    }
-
-    fn new(
-        auto_id: Ulid,
-        firing_id: Ulid,
-        payload: TriggerPayload,
-        source: AdmitSource,
-        window_ms: u64,
-    ) -> Self {
-        Self {
-            auto_id,
-            firing_id,
-            payload,
-            source,
-            now_ms: window_ms,
-            window_ms,
-            rate_keys: rate_keys_for(auto_id, window_ms),
-            step: AdmitStep::Read,
-        }
-    }
-
-    fn finish_write(
-        firing: Option<Box<Firing>>,
-        outcome: WriteOutcome,
-    ) -> Result<Next<AdmitOutcome>, AutomationError> {
-        match (outcome, firing) {
-            (WriteOutcome::Created, Some(record)) => Ok(Next::Done(AdmitOutcome::Created(*record))),
-            (WriteOutcome::Skipped, Some(record)) => Ok(Next::Done(AdmitOutcome::Skipped(*record))),
-            (WriteOutcome::Idle(IdleOutcome::AlreadySeen), None) => {
-                Ok(Next::Done(AdmitOutcome::AlreadySeen))
-            }
-            (WriteOutcome::Idle(IdleOutcome::Unmatched), None) => {
-                Ok(Next::Done(AdmitOutcome::Unmatched))
-            }
-            _ => Err(IoError::Unfinished.into()),
-        }
-    }
-
-    fn apply_idle_sync(
-        &mut self,
-        sync: ScheduleSync,
-        idle: IdleOutcome,
-    ) -> Result<Next<AdmitOutcome>, AutomationError> {
-        if !sync.writes.is_empty() {
-            self.step = AdmitStep::Write {
-                firing: None,
-                outcome: WriteOutcome::Idle(idle),
-                deletes: sync.deletes,
-            };
-            return Ok(Next::Call(IoCall::Write(sync.writes)));
-        }
-        if !sync.deletes.is_empty() {
-            self.step = AdmitStep::DropRows {
-                firing: None,
-                outcome: WriteOutcome::Idle(idle),
-            };
-            return Ok(Next::Call(IoCall::Delete(sync.deletes)));
-        }
-        Self::finish_write(None, WriteOutcome::Idle(idle))
-    }
-
-    fn write_skipped(
-        &mut self,
-        auto: &Automation,
-        reason: String,
-        checks: Vec<ConditionCheck>,
-        schedule_sync: Option<ScheduleSync>,
-    ) -> Result<Next<AdmitOutcome>, AutomationError> {
-        let firing = Firing::skipped(SkippedFiring {
-            firing_id: self.firing_id,
-            automation_id: auto.automation_id,
-            group_id: auto.group_id,
-            revision: auto.revision,
-            spec: &auto.spec,
-            trigger: self.payload.clone(),
-            reason,
-            conditions_checked: checks,
-            now_ms: self.now_ms,
-        });
-        let mut writes = new_firing_rows(&firing)?;
-        let mut deletes = Vec::new();
-        match &self.source {
-            AdmitSource::Manual | AdmitSource::Replay { .. } => {}
-            AdmitSource::Journal { source, .. } => {
-                writes.push((
-                    AUTOMATIONS_KEYSPACE,
-                    seen_key(auto.automation_id, source),
-                    ByteView::from(self.now_ms.to_be_bytes().to_vec()),
-                ));
-            }
-            AdmitSource::Schedule => {
-                if let Some(sync) = schedule_sync {
-                    writes.extend(sync.writes);
-                    deletes.extend(sync.deletes);
-                }
-            }
-        }
-        self.step = AdmitStep::Write {
-            firing: Some(Box::new(firing)),
-            outcome: WriteOutcome::Skipped,
-            deletes,
-        };
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for AdmitFiringOp {
-    type Output = AdmitOutcome;
-    type Error = AutomationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<AdmitOutcome>, AutomationError> {
-        self.step = AdmitStep::Read;
-        let (hour_key, day_key) = self.rate_keys.clone();
-        let mut reads = vec![
-            (AUTOMATIONS_KEYSPACE, record_key(self.auto_id)),
-            (AUTOMATIONS_KEYSPACE, hour_key),
-            (AUTOMATIONS_KEYSPACE, day_key),
-        ];
-        match &self.source {
-            AdmitSource::Manual => {}
-            AdmitSource::Journal { source, .. } => {
-                reads.push((AUTOMATIONS_KEYSPACE, seen_key(self.auto_id, source)));
-                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
-                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
-                }
-            }
-            AdmitSource::Replay { event_id } => {
-                reads.push((AUTOMATIONS_KEYSPACE, replay_key(self.auto_id, *event_id)));
-                reads.push((AUTOMATIONS_KEYSPACE, kept_key(self.auto_id, *event_id)));
-                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
-                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
-                }
-            }
-            AdmitSource::Schedule => {
-                reads.push((AUTOMATIONS_KEYSPACE, schedule_cursor_key(self.auto_id)));
-            }
-        }
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AdmitOutcome>, AutomationError> {
-        match std::mem::replace(&mut self.step, AdmitStep::Read) {
-            AdmitStep::Read => {
-                let values = result.values()?;
-                let Some(auto_bytes) = values.first().and_then(Option::as_ref) else {
-                    if matches!(self.source, AdmitSource::Schedule)
-                        && let Some(cursor_bytes) = values.get(3).and_then(Option::as_deref)
-                    {
-                        let cursor = ScheduleCursor::from_bytes(cursor_bytes)?;
-                        let sync = clear_schedule_rows(self.auto_id, &cursor);
-                        return self.apply_idle_sync(sync, IdleOutcome::Unmatched);
-                    }
-                    return Err(AutomationError::NotFound);
-                };
-                let auto = Automation::from_bytes(auto_bytes)?;
-                if let AdmitSource::Replay { .. } = &self.source
-                    && let Some(bytes) = values.get(3).and_then(Option::as_ref)
-                    && let Some((existing_id, _)) = parse_replay(bytes)
-                {
-                    self.step = AdmitStep::LoadExisting;
-                    return Ok(Next::Call(IoCall::Read(vec![(
-                        AUTOMATION_RUNS_KEYSPACE,
-                        firing_key(self.auto_id, existing_id),
-                    )])));
-                }
-                match &self.source {
-                    AdmitSource::Schedule => {
-                        let stored_cursor = values
-                            .get(3)
-                            .and_then(Option::as_deref)
-                            .map(ScheduleCursor::from_bytes)
-                            .transpose()?;
-                        if auto.lifecycle != Lifecycle::Active || !auto.spec.has_schedules() {
-                            let sync = stored_cursor
-                                .as_ref()
-                                .map(|cursor| clear_schedule_rows(self.auto_id, cursor))
-                                .unwrap_or_default();
-                            return self.apply_idle_sync(sync, IdleOutcome::Unmatched);
-                        }
-                        let Some(cursor) = stored_cursor else {
-                            return Ok(Next::Done(AdmitOutcome::AlreadySeen));
-                        };
-                        let due = schedule_due(&auto.spec, &cursor, self.now_ms);
-                        if due.missed_count > 0
-                            && let (Some(first_ms), Some(last_ms)) =
-                                (due.first_missed_ms, due.last_missed_ms)
-                        {
-                            self.payload = TriggerPayload::Schedule { at_ms: last_ms };
-                            let next_cursor = cursor.advance(&auto.spec, last_ms, self.now_ms);
-                            let sync = plan_cursor_transition(
-                                auto.automation_id,
-                                auto.group_id,
-                                Some(&cursor),
-                                next_cursor.as_ref(),
-                            )?;
-                            let reason = missed_reason(due.missed_count, first_ms, last_ms);
-                            return self.write_skipped(&auto, reason, Vec::new(), Some(sync));
-                        }
-                        let Some(slot_ms) = due.live_slot_ms else {
-                            let refreshed = ScheduleCursor::for_spec(
-                                &auto.spec,
-                                Some(&cursor),
-                                CursorMode::Preserve,
-                                self.now_ms,
-                            );
-                            let sync = plan_cursor_transition(
-                                auto.automation_id,
-                                auto.group_id,
-                                Some(&cursor),
-                                refreshed.as_ref(),
-                            )?;
-                            return self.apply_idle_sync(sync, IdleOutcome::AlreadySeen);
-                        };
-                        self.payload = TriggerPayload::Schedule { at_ms: slot_ms };
-                        let next_cursor = cursor.advance(&auto.spec, slot_ms, self.now_ms);
-                        let schedule_sync = plan_cursor_transition(
-                            auto.automation_id,
-                            auto.group_id,
-                            Some(&cursor),
-                            next_cursor.as_ref(),
-                        )?;
-                        return self.evaluate_and_check(auto, values, Some(schedule_sync));
-                    }
-                    AdmitSource::Manual => {
-                        require_active(&auto)?;
-                        if !matches_trigger(&auto, &self.payload, None, None) {
-                            return Err(AutomationError::Invalid(
-                                "automation has no manual trigger".into(),
-                            ));
-                        }
-                    }
-                    AdmitSource::Journal { actor, .. } => {
-                        require_active(&auto)?;
-                        if values.get(3).and_then(Option::as_ref).is_some() {
-                            return Ok(Next::Done(AdmitOutcome::AlreadySeen));
-                        }
-                        let applet = values
-                            .get(4)
-                            .and_then(Option::as_deref)
-                            .map(Applet::from_bytes)
-                            .transpose()?;
-                        if !matches_trigger(&auto, &self.payload, *actor, applet.as_ref()) {
-                            return Ok(Next::Done(AdmitOutcome::Unmatched));
-                        }
-                        if is_outside_submission(&self.payload, applet.as_ref())
-                            && !auto.spec.scope.allow_outside_input
-                        {
-                            return self.write_skipped(
-                                &auto,
-                                "Outside input from public or guest applets is not approved on this automation.".into(),
-                                Vec::new(),
-                                None,
-                            );
-                        }
-                    }
-                    AdmitSource::Replay { .. } => {
-                        require_active(&auto)?;
-                        let kept_bytes = values
-                            .get(4)
-                            .and_then(Option::as_deref)
-                            .ok_or(AutomationError::NotFound)?;
-                        let kept = KeptEvent::from_bytes(kept_bytes)?;
-                        self.payload = kept.payload;
-                        let applet = values
-                            .get(5)
-                            .and_then(Option::as_deref)
-                            .map(Applet::from_bytes)
-                            .transpose()?;
-                        if !matches_trigger(&auto, &self.payload, kept.event.actor, applet.as_ref())
-                        {
-                            return Ok(Next::Done(AdmitOutcome::Unmatched));
-                        }
-                        if is_outside_submission(&self.payload, applet.as_ref())
-                            && !auto.spec.scope.allow_outside_input
-                        {
-                            return Err(AutomationError::Conflict(
-                                "outside input from public or guest applets is not approved on this automation".into(),
-                            ));
-                        }
-                    }
-                }
-                self.evaluate_and_check(auto, values, None)
-            }
-            AdmitStep::LoadExisting => {
-                let bytes = result.value()?.ok_or(AutomationError::NotFound)?;
-                let firing = Firing::from_bytes(&bytes)?;
-                Ok(Next::Done(AdmitOutcome::Existing(firing)))
-            }
-            AdmitStep::Active {
-                auto,
-                counters,
-                mut checks,
-                schedule_sync,
-                mut active_count,
-            } => {
-                let (rows, next) = result.page()?;
-                for (_, value) in rows {
-                    if decode_ulid(&value) == Some(auto.automation_id) {
-                        active_count = active_count.saturating_add(1);
-                    }
-                }
-                if let Some(after) = next {
-                    self.step = AdmitStep::Active {
-                        auto,
-                        counters,
-                        checks,
-                        schedule_sync,
-                        active_count,
-                    };
-                    return Ok(Next::Call(active_page(Some(after))));
-                }
-                let active_cap = auto.spec.scope.limits.active_firings();
-                if active_count >= active_cap {
-                    if matches!(self.source, AdmitSource::Schedule) {
-                        let text = if active_cap == 1 {
-                            "Only one run at a time".into()
-                        } else {
-                            format!("At most {active_cap} runs at a time")
-                        };
-                        let why = if active_cap == 1 {
-                            "A run is still going.".into()
-                        } else {
-                            format!("{active_count} runs are still going.")
-                        };
-                        let reason = format!("{text}. {why}");
-                        checks.push(limit_check(ConditionCheckKind::ActiveLimit, text, why));
-                        return self.write_skipped(&auto, reason, checks, schedule_sync);
-                    }
-                    return Err(AutomationError::limited(
-                        "max_active_firings limit reached",
-                        ACTIVE_RETRY_SECONDS,
-                    ));
-                }
-                let firing = Firing::new(
-                    self.firing_id,
-                    auto.automation_id,
-                    auto.group_id,
-                    auto.revision,
-                    &auto.spec,
-                    self.payload.clone(),
-                    self.now_ms,
-                )
-                .with_checks(checks);
-                let mut writes = new_firing_rows(&firing)?;
-                for (key, next_val) in counters {
-                    writes.push((
-                        AUTOMATIONS_KEYSPACE,
-                        key,
-                        Value::from(next_val.to_be_bytes().to_vec()),
-                    ));
-                }
-                let mut deletes = Vec::new();
-                match &self.source {
-                    AdmitSource::Manual => {}
-                    AdmitSource::Journal { source, .. } => {
-                        writes.push((
-                            AUTOMATIONS_KEYSPACE,
-                            seen_key(auto.automation_id, source),
-                            ByteView::from(self.now_ms.to_be_bytes().to_vec()),
-                        ));
-                    }
-                    AdmitSource::Replay { event_id } => {
-                        writes.push((
-                            AUTOMATIONS_KEYSPACE,
-                            replay_key(auto.automation_id, *event_id),
-                            replay_value(firing.firing_id, self.now_ms),
-                        ));
-                        deletes.push((
-                            AUTOMATIONS_KEYSPACE,
-                            kept_key(auto.automation_id, *event_id),
-                        ));
-                    }
-                    AdmitSource::Schedule => {
-                        if let Some(sync) = schedule_sync {
-                            writes.extend(sync.writes);
-                            deletes.extend(sync.deletes);
-                        }
-                    }
-                }
-                self.step = AdmitStep::Write {
-                    firing: Some(Box::new(firing)),
-                    outcome: WriteOutcome::Created,
-                    deletes,
-                };
-                Ok(Next::Call(IoCall::Write(writes)))
-            }
-            AdmitStep::Write {
-                firing,
-                outcome,
-                deletes,
-            } => {
-                result.done()?;
-                if !deletes.is_empty() {
-                    self.step = AdmitStep::DropRows { firing, outcome };
-                    return Ok(Next::Call(IoCall::Delete(deletes)));
-                }
-                Self::finish_write(firing, outcome)
-            }
-            AdmitStep::DropRows { firing, outcome } => {
-                result.done()?;
-                Self::finish_write(firing, outcome)
-            }
-        }
-    }
-
-    fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
-    }
-}
-
-impl AdmitFiringOp {
-    fn evaluate_and_check(
-        &mut self,
-        auto: Automation,
-        values: Vec<Option<Value>>,
-        schedule_sync: Option<ScheduleSync>,
-    ) -> Result<Next<AdmitOutcome>, AutomationError> {
-        let evaluation = evaluate_conditions(&auto.spec.conditions, self.now_ms, &self.payload);
-        if !evaluation.ok {
-            let reason = evaluation
-                .reason
-                .unwrap_or_else(|| "Conditions were not met.".into());
-            return self.write_skipped(&auto, reason, evaluation.checked, schedule_sync);
-        }
-        if matches!(self.payload, TriggerPayload::RunFinished { .. })
-            && self.payload.chain_depth() >= auto.spec.scope.limits.chain_depth()
-        {
-            return Ok(Next::Done(AdmitOutcome::ChainDepth));
-        }
-        let (hour_key, day_key) = self.rate_keys.clone();
-        let limits = &auto.spec.scope.limits;
-        let hour_cap = limits.hour_limit();
-        let day_cap = limits.day_limit();
-        let hour_count = count_u64(values.get(1).and_then(Option::as_deref));
-        let day_count = count_u64(values.get(2).and_then(Option::as_deref));
-        let hour_next = hour_count.saturating_add(1);
-        let day_next = day_count.saturating_add(1);
-        let over_hour = hour_next > u64::from(hour_cap);
-        let over_day = day_next > u64::from(day_cap);
-        if over_hour || over_day {
-            if matches!(self.source, AdmitSource::Schedule) {
-                let (text, why) = if over_hour {
-                    (
-                        format!("At most {hour_cap} starts per hour"),
-                        format!("{hour_count} starts in this hour already."),
-                    )
-                } else {
-                    (
-                        format!("At most {day_cap} starts per day"),
-                        format!("{day_count} starts today already."),
-                    )
-                };
-                let mut checks = evaluation.checked;
-                let reason = format!("{text}. {why}");
-                checks.push(limit_check(ConditionCheckKind::Starts, text, why));
-                return self.write_skipped(&auto, reason, checks, schedule_sync);
-            }
-            let mut retry_after = 1u64;
-            if over_hour {
-                retry_after = retry_after.max(pinned_retry_after(
-                    Window::Hour,
-                    self.window_ms,
-                    self.now_ms,
-                ));
-            }
-            if over_day {
-                retry_after =
-                    retry_after.max(pinned_retry_after(Window::Day, self.window_ms, self.now_ms));
-            }
-            return Err(AutomationError::limited(
-                "automation rate or byte cap reached",
-                retry_after,
-            ));
-        }
-        self.step = AdmitStep::Active {
-            auto: Box::new(auto),
-            counters: vec![(hour_key, hour_next), (day_key, day_next)],
-            checks: evaluation.checked,
-            schedule_sync,
-            active_count: 0,
-        };
-        Ok(Next::Call(active_page(None)))
-    }
 }

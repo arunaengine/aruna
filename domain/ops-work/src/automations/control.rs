@@ -35,15 +35,6 @@ use crate::plugins::rows::{Rows, StoreError, decode, encode, row, scan_rows};
 use crate::workflows::CatalogError;
 use crate::workflows::runs::cancel::CancelRunOperation;
 
-#[derive(Debug, PartialEq)]
-enum CancelStep {
-    Load,
-    Access,
-    Mark,
-    ChildRun(usize, Ulid),
-    RecordReply,
-}
-
 /// Moves a firing into `Cancelling`, persists it atomically, cancels every active child
 /// `WorkflowRunRecord` (signalling local jobs and wakes via effects), and records `cancel_sent`.
 #[derive(Debug, PartialEq)]
@@ -55,34 +46,6 @@ pub struct CancelFiringOperation {
     firing: Option<Firing>,
     child_runs: Vec<(usize, Ulid)>,
     step: CancelStep,
-}
-
-impl CancelFiringOperation {
-    pub fn new(auth: &AuthContext, firing_id: Ulid, local: (NodeId, RealmId)) -> Self {
-        Self {
-            auth: auth.clone(),
-            firing_id,
-            local,
-            auto: None,
-            firing: None,
-            child_runs: Vec::new(),
-            step: CancelStep::Load,
-        }
-    }
-
-    fn next_child(&mut self) -> Result<Next<Firing>, AutomationError> {
-        let Some((idx, run_id)) = self.child_runs.pop() else {
-            return Ok(Next::Done(self.firing.take().ok_or(IoError::Unfinished)?));
-        };
-        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
-        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
-        let caller = automation_auth_for(auto, &firing.spec, self.local.1)
-            .unwrap_or_else(|| self.auth.clone());
-        self.step = CancelStep::ChildRun(idx, run_id);
-        Ok(Next::Call(IoCall::child(CancelRunOperation::new(
-            &caller, run_id, self.local,
-        ))))
-    }
 }
 
 impl Operation for CancelFiringOperation {
@@ -149,18 +112,45 @@ impl Operation for CancelFiringOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
+    }
+}
+
+impl CancelFiringOperation {
+    pub fn new(auth: &AuthContext, firing_id: Ulid, local: (NodeId, RealmId)) -> Self {
+        Self {
+            auth: auth.clone(),
+            firing_id,
+            local,
+            auto: None,
+            firing: None,
+            child_runs: Vec::new(),
+            step: CancelStep::Load,
+        }
+    }
+
+    fn next_child(&mut self) -> Result<Next<Firing>, AutomationError> {
+        let Some((idx, run_id)) = self.child_runs.pop() else {
+            return Ok(Next::Done(self.firing.take().ok_or(IoError::Unfinished)?));
+        };
+        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
+        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+        let caller = automation_auth_for(auto, &firing.spec, self.local.1)
+            .unwrap_or_else(|| self.auth.clone());
+        self.step = CancelStep::ChildRun(idx, run_id);
+        Ok(Next::Call(IoCall::child(CancelRunOperation::new(
+            &caller, run_id, self.local,
+        ))))
     }
 }
 
 #[derive(Debug, PartialEq)]
-enum ResolveStep {
+enum CancelStep {
     Load,
     Access,
-    ScanIntents,
-    LoadPlan(Option<(Vec<u8>, IntentRecord, u32)>),
-    HeadDest(Option<(Vec<u8>, IntentRecord, u32)>, Box<CopiedFile>),
-    Commit,
+    Mark,
+    ChildRun(usize, Ulid),
+    RecordReply,
 }
 
 /// Records an audited human decision (`done: true | false`) for a `NeedsAttention` stage, verifying
@@ -178,6 +168,34 @@ pub struct ResolveStageOperation {
     copy_total: Option<usize>,
     planned: Option<CopiedFile>,
     step: ResolveStep,
+}
+
+impl Operation for ResolveStageOperation {
+    type Output = Firing;
+    type Error = AutomationError;
+
+    fn first(&mut self) -> Result<Next<Firing>, AutomationError> {
+        let get = GetFiringOperation::new(&self.auth, self.firing_id, self.local);
+        Ok(Next::Call(IoCall::child(get)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
+        match std::mem::replace(&mut self.step, ResolveStep::Load) {
+            ResolveStep::Load => self.firing_loaded(result),
+            ResolveStep::Access => self.access_checked(result),
+            ResolveStep::ScanIntents => self.intents_scanned(result),
+            ResolveStep::LoadPlan(open) => self.plan_loaded(result, open),
+            ResolveStep::HeadDest { open, planned } => self.dest_verified(result, open, *planned),
+            ResolveStep::Commit => {
+                let tx = result.child::<FiringCommitResult, AutomationError>()??;
+                Ok(Next::Done(tx.firing))
+            }
+        }
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
 }
 
 impl ResolveStageOperation {
@@ -204,6 +222,198 @@ impl ResolveStageOperation {
         }
     }
 
+    fn firing_loaded(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
+        let (firing, auto) = result.child::<(Firing, Automation), AutomationError>()??;
+        if firing.state == FiringState::Cancelling || firing.state.is_terminal() {
+            return Err(AutomationError::Conflict(format!(
+                "firing is already {}",
+                firing.state.as_str()
+            )));
+        }
+        let idx = firing
+            .stage_index(&self.stage)
+            .ok_or_else(|| AutomationError::Conflict(format!("unknown stage `{}`", self.stage)))?;
+        if firing.stages[idx].state != StageState::NeedsAttention {
+            return Err(AutomationError::Conflict(format!(
+                "stage `{}` is not in needs_attention",
+                self.stage
+            )));
+        }
+        if let StageKind::Copy {
+            from_stage, file, ..
+        } = &firing.spec.stages[idx].kind
+        {
+            self.copy_total = Some(source_count(&firing, from_stage, file.as_deref()));
+            self.planned = firing.stages[idx].receipt.pending_copy.clone();
+        }
+        self.auto_id = Some(auto.automation_id);
+        self.stage_id = Some(stage_intent_id(firing.firing_id, &self.stage));
+        self.step = ResolveStep::Access;
+        Ok(Next::Call(write_access(
+            &self.auth,
+            auto.automation_id,
+            self.local,
+        )))
+    }
+
+    fn access_checked(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
+        let _ = result.child::<Automation, AutomationError>()??;
+        let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
+        self.step = ResolveStep::ScanIntents;
+        Ok(Next::Call(IoCall::child(scan_rows(intent_scan_in(
+            AUTOMATION_INTENTS_KEYSPACE,
+            stage_id,
+        )))))
+    }
+
+    fn intents_scanned(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
+        let rows = result
+            .child::<Rows, StoreError>()?
+            .map_err(|e| AutomationError::Storage(e.detail()))?;
+        let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
+        if self.copy_total.is_some() {
+            return self.resolve_copy(rows, stage_id);
+        }
+        if !self.done {
+            let mut deletes = Vec::new();
+            for (key, value) in rows {
+                let rec = decode::<IntentRecord>(&value)
+                    .map_err(|e| AutomationError::Storage(e.detail()))?;
+                if matches!(
+                    rec.state,
+                    IntentState::Pending
+                        | IntentState::Unknown { .. }
+                        | IntentState::Resolved { done: false }
+                ) {
+                    deletes.push((AUTOMATION_INTENTS_KEYSPACE, Key::from(key)));
+                }
+            }
+            return self.commit_with(Vec::new(), deletes);
+        }
+        let writes = resolved_rows_in(AUTOMATION_INTENTS_KEYSPACE, rows, true)
+            .map_err(|e| AutomationError::Storage(e.detail()))?;
+        self.commit_with(writes, Vec::new())
+    }
+
+    fn resolve_copy(
+        &mut self,
+        rows: Rows,
+        stage_id: Ulid,
+    ) -> Result<Next<Firing>, AutomationError> {
+        let mut open_rows = Vec::new();
+        for (key, value) in &rows {
+            let rec =
+                decode::<IntentRecord>(value).map_err(|e| AutomationError::Storage(e.detail()))?;
+            if matches!(
+                rec.state,
+                IntentState::Pending | IntentState::Unknown { .. }
+            ) && let Some(ord) = intent_ordinal(key)
+            {
+                open_rows.push(OpenIntent {
+                    key: key.clone(),
+                    record: rec,
+                    ordinal: ord,
+                });
+            }
+        }
+        if !self.done {
+            let mut deletes = Vec::new();
+            for open in open_rows {
+                deletes.push((AUTOMATION_INTENTS_KEYSPACE, Key::from(open.key)));
+                deletes.push((
+                    AUTOMATION_RUNS_KEYSPACE,
+                    copy_plan_key(stage_id, open.ordinal),
+                ));
+            }
+            return self.commit_with(Vec::new(), deletes);
+        }
+        let open = open_rows.into_iter().next();
+        if let Some(planned) = self.planned.clone() {
+            return Ok(self.head_planned(open, planned));
+        }
+        if let Some(ordinal) = open.as_ref().map(|row| row.ordinal) {
+            self.step = ResolveStep::LoadPlan(open);
+            return Ok(Next::Call(IoCall::Read(vec![(
+                AUTOMATION_RUNS_KEYSPACE,
+                copy_plan_key(stage_id, ordinal),
+            )])));
+        }
+        Err(AutomationError::Conflict(
+            "copy plan missing; resolve as done=false to retry".into(),
+        ))
+    }
+
+    fn plan_loaded(
+        &mut self,
+        result: IoResult,
+        open: Option<OpenIntent>,
+    ) -> Result<Next<Firing>, AutomationError> {
+        if let Some(bytes) = result.value()? {
+            self.planned = postcard::from_bytes::<CopiedFile>(&bytes).ok();
+        }
+        let Some(planned) = self.planned.clone() else {
+            return Err(AutomationError::Conflict(
+                "copy plan missing; resolve as done=false to retry".into(),
+            ));
+        };
+        Ok(self.head_planned(open, planned))
+    }
+
+    fn dest_verified(
+        &mut self,
+        result: IoResult,
+        open: Option<OpenIntent>,
+        mut planned: CopiedFile,
+    ) -> Result<Next<Firing>, AutomationError> {
+        let head = match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(head) => head,
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => {
+                return Err(AutomationError::Conflict(
+                    "planned copy destination version not found; resolve as done=false to retry"
+                        .into(),
+                ));
+            }
+            Err(err) => {
+                return Err(AutomationError::Storage(format!(
+                    "failed to verify planned copy destination: {err}"
+                )));
+            }
+        };
+        let matched_ver = head.resolved_version_id == Some(planned.dest_version)
+            || head.version_id == Some(planned.dest_version);
+        if !matched_ver {
+            return Err(AutomationError::Conflict(
+                "destination object version does not match planned copy".into(),
+            ));
+        }
+        if let Some(bytes) = source_length(&head) {
+            planned.bytes = planned.bytes.max(bytes);
+        }
+        let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
+        let mut writes = Vec::new();
+        let mut deletes = Vec::new();
+        if let Some(OpenIntent {
+            key,
+            mut record,
+            ordinal,
+        }) = open
+        {
+            record.state = IntentState::Settled {
+                reply: serde_json::to_string(&planned)
+                    .map_err(|e| AutomationError::Storage(e.to_string()))?,
+            };
+            let encoded = encode(&record).map_err(|e| AutomationError::Storage(e.detail()))?;
+            writes.push(row(AUTOMATION_INTENTS_KEYSPACE, key, encoded));
+            deletes.push((AUTOMATION_RUNS_KEYSPACE, copy_plan_key(stage_id, ordinal)));
+        }
+        self.planned = Some(planned);
+        self.commit_with(writes, deletes)
+    }
+
     fn commit_with(
         &mut self,
         writes: Vec<(KeySpace, Key, Value)>,
@@ -227,216 +437,39 @@ impl ResolveStageOperation {
         Ok(Next::Call(IoCall::retry(tx, &self.firing_id.to_bytes())))
     }
 
-    fn head_planned(
-        &mut self,
-        open: Option<(Vec<u8>, IntentRecord, u32)>,
-        planned: CopiedFile,
-    ) -> Next<Firing> {
+    fn head_planned(&mut self, open: Option<OpenIntent>, planned: CopiedFile) -> Next<Firing> {
         let head = HeadObjectOperation::new(HeadObjectInput {
             bucket: planned.dest_bucket.clone(),
             key: planned.dest_key.clone(),
             version_id: Some(planned.dest_version),
         });
-        self.step = ResolveStep::HeadDest(open, Box::new(planned));
+        self.step = ResolveStep::HeadDest {
+            open,
+            planned: Box::new(planned),
+        };
         Next::Call(IoCall::child(head))
     }
 }
 
-fn intent_ordinal(key: &[u8]) -> Option<u32> {
-    key.get(16..20)
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-        .map(u32::from_be_bytes)
-}
-
-impl Operation for ResolveStageOperation {
-    type Output = Firing;
-    type Error = AutomationError;
-
-    fn first(&mut self) -> Result<Next<Firing>, AutomationError> {
-        let get = GetFiringOperation::new(&self.auth, self.firing_id, self.local);
-        Ok(Next::Call(IoCall::child(get)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
-        match std::mem::replace(&mut self.step, ResolveStep::Load) {
-            ResolveStep::Load => {
-                let (firing, auto) = result.child::<(Firing, Automation), AutomationError>()??;
-                if firing.state == FiringState::Cancelling || firing.state.is_terminal() {
-                    return Err(AutomationError::Conflict(format!(
-                        "firing is already {}",
-                        firing.state.as_str()
-                    )));
-                }
-                let idx = firing.stage_index(&self.stage).ok_or_else(|| {
-                    AutomationError::Conflict(format!("unknown stage `{}`", self.stage))
-                })?;
-                if firing.stages[idx].state != StageState::NeedsAttention {
-                    return Err(AutomationError::Conflict(format!(
-                        "stage `{}` is not in needs_attention",
-                        self.stage
-                    )));
-                }
-                if let StageKind::Copy {
-                    from_stage, file, ..
-                } = &firing.spec.stages[idx].kind
-                {
-                    self.copy_total = Some(source_count(&firing, from_stage, file.as_deref()));
-                    self.planned = firing.stages[idx].receipt.pending_copy.clone();
-                }
-                self.auto_id = Some(auto.automation_id);
-                self.stage_id = Some(stage_intent_id(firing.firing_id, &self.stage));
-                self.step = ResolveStep::Access;
-                Ok(Next::Call(write_access(
-                    &self.auth,
-                    auto.automation_id,
-                    self.local,
-                )))
-            }
-            ResolveStep::Access => {
-                let _ = result.child::<Automation, AutomationError>()??;
-                let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
-                self.step = ResolveStep::ScanIntents;
-                Ok(Next::Call(IoCall::child(scan_rows(intent_scan_in(
-                    AUTOMATION_INTENTS_KEYSPACE,
-                    stage_id,
-                )))))
-            }
-            ResolveStep::ScanIntents => {
-                let rows = result
-                    .child::<Rows, StoreError>()?
-                    .map_err(|e| AutomationError::Storage(e.detail()))?;
-                let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
-                if self.copy_total.is_some() {
-                    let mut open_rows = Vec::new();
-                    for (key, value) in &rows {
-                        let rec = decode::<IntentRecord>(value)
-                            .map_err(|e| AutomationError::Storage(e.detail()))?;
-                        if matches!(
-                            rec.state,
-                            IntentState::Pending | IntentState::Unknown { .. }
-                        ) && let Some(ord) = intent_ordinal(key)
-                        {
-                            open_rows.push((key.clone(), rec, ord));
-                        }
-                    }
-                    if !self.done {
-                        let mut deletes = Vec::new();
-                        for (key, _, ord) in open_rows {
-                            deletes.push((AUTOMATION_INTENTS_KEYSPACE, Key::from(key)));
-                            deletes.push((AUTOMATION_RUNS_KEYSPACE, copy_plan_key(stage_id, ord)));
-                        }
-                        return self.commit_with(Vec::new(), deletes);
-                    }
-                    let open = open_rows.into_iter().next();
-                    if let Some(planned) = self.planned.clone() {
-                        return Ok(self.head_planned(open, planned));
-                    }
-                    if let Some((_, _, ord)) = open.as_ref() {
-                        let ord = *ord;
-                        self.step = ResolveStep::LoadPlan(open);
-                        return Ok(Next::Call(IoCall::Read(vec![(
-                            AUTOMATION_RUNS_KEYSPACE,
-                            copy_plan_key(stage_id, ord),
-                        )])));
-                    }
-                    return Err(AutomationError::Conflict(
-                        "copy plan missing; resolve as done=false to retry".into(),
-                    ));
-                }
-                if !self.done {
-                    let mut deletes = Vec::new();
-                    for (key, value) in rows {
-                        let rec = decode::<IntentRecord>(&value)
-                            .map_err(|e| AutomationError::Storage(e.detail()))?;
-                        if matches!(
-                            rec.state,
-                            IntentState::Pending
-                                | IntentState::Unknown { .. }
-                                | IntentState::Resolved { done: false }
-                        ) {
-                            deletes.push((AUTOMATION_INTENTS_KEYSPACE, Key::from(key)));
-                        }
-                    }
-                    return self.commit_with(Vec::new(), deletes);
-                }
-                let writes = resolved_rows_in(AUTOMATION_INTENTS_KEYSPACE, rows, true)
-                    .map_err(|e| AutomationError::Storage(e.detail()))?;
-                self.commit_with(writes, Vec::new())
-            }
-            ResolveStep::LoadPlan(open) => {
-                if let Some(bytes) = result.value()? {
-                    self.planned = postcard::from_bytes::<CopiedFile>(&bytes).ok();
-                }
-                let Some(planned) = self.planned.clone() else {
-                    return Err(AutomationError::Conflict(
-                        "copy plan missing; resolve as done=false to retry".into(),
-                    ));
-                };
-                Ok(self.head_planned(open, planned))
-            }
-            ResolveStep::HeadDest(open, mut planned) => {
-                let head = match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(head) => head,
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) => {
-                        return Err(AutomationError::Conflict(
-                            "planned copy destination version not found; resolve as done=false to retry"
-                                .into(),
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(AutomationError::Storage(format!(
-                            "failed to verify planned copy destination: {err}"
-                        )));
-                    }
-                };
-                let matched_ver = head.resolved_version_id == Some(planned.dest_version)
-                    || head.version_id == Some(planned.dest_version);
-                if !matched_ver {
-                    return Err(AutomationError::Conflict(
-                        "destination object version does not match planned copy".into(),
-                    ));
-                }
-                if let Some(bytes) = source_length(&head) {
-                    planned.bytes = planned.bytes.max(bytes);
-                }
-                let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
-                let mut writes = Vec::new();
-                let mut deletes = Vec::new();
-                if let Some((key, mut record, ordinal)) = open {
-                    record.state = IntentState::Settled {
-                        reply: serde_json::to_string(&*planned)
-                            .map_err(|e| AutomationError::Storage(e.to_string()))?,
-                    };
-                    let encoded =
-                        encode(&record).map_err(|e| AutomationError::Storage(e.detail()))?;
-                    writes.push(row(AUTOMATION_INTENTS_KEYSPACE, key, encoded));
-                    deletes.push((AUTOMATION_RUNS_KEYSPACE, copy_plan_key(stage_id, ordinal)));
-                }
-                self.planned = Some(*planned);
-                self.commit_with(writes, deletes)
-            }
-            ResolveStep::Commit => {
-                let tx = result.child::<FiringCommitResult, AutomationError>()??;
-                Ok(Next::Done(tx.firing))
-            }
-        }
-    }
-
-    fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
-    }
-}
-
 #[derive(Debug, PartialEq)]
-enum ResumeStep {
+enum ResolveStep {
     Load,
     Access,
-    Config(Box<Automation>),
+    ScanIntents,
+    LoadPlan(Option<OpenIntent>),
+    HeadDest {
+        open: Option<OpenIntent>,
+        planned: Box<CopiedFile>,
+    },
     Commit,
+}
+
+/// An unsettled copy intent row with its stored key and copy ordinal.
+#[derive(Debug, PartialEq)]
+struct OpenIntent {
+    key: Vec<u8>,
+    record: IntentRecord,
+    ordinal: u32,
 }
 
 /// Resumes a `Failed` firing, refusing unresolved `NeedsAttention` stages and preserving every
@@ -448,23 +481,6 @@ pub struct ResumeFiringOperation {
     local: NodeId,
     disabled_features: BTreeSet<Feature>,
     step: ResumeStep,
-}
-
-impl ResumeFiringOperation {
-    pub fn new(auth: &AuthContext, firing_id: Ulid, local: NodeId) -> Self {
-        Self {
-            auth: auth.clone(),
-            firing_id,
-            local,
-            disabled_features: BTreeSet::new(),
-            step: ResumeStep::Load,
-        }
-    }
-
-    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
-        self.disabled_features = disabled;
-        self
-    }
 }
 
 impl Operation for ResumeFiringOperation {
@@ -520,14 +536,31 @@ impl Operation for ResumeFiringOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
+    }
+}
+
+impl ResumeFiringOperation {
+    pub fn new(auth: &AuthContext, firing_id: Ulid, local: NodeId) -> Self {
+        Self {
+            auth: auth.clone(),
+            firing_id,
+            local,
+            disabled_features: BTreeSet::new(),
+            step: ResumeStep::Load,
+        }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 }
 
 #[derive(Debug, PartialEq)]
-enum DecideStep {
+enum ResumeStep {
     Load,
-    Admin(Box<Automation>),
+    Access,
     Config(Box<Automation>),
     Commit,
 }
@@ -544,48 +577,6 @@ pub struct DecideStageOperation {
     local: NodeId,
     disabled_features: BTreeSet<Feature>,
     step: DecideStep,
-}
-
-impl DecideStageOperation {
-    pub fn new(
-        auth: &AuthContext,
-        firing_id: Ulid,
-        stage: String,
-        approve: bool,
-        note: Option<String>,
-        local: NodeId,
-    ) -> Self {
-        Self {
-            auth: auth.clone(),
-            firing_id,
-            stage,
-            approve,
-            note,
-            local,
-            disabled_features: BTreeSet::new(),
-            step: DecideStep::Load,
-        }
-    }
-
-    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
-        self.disabled_features = disabled;
-        self
-    }
-
-    fn commit_decision(&mut self, auto_id: Ulid) -> Next<Firing> {
-        let tx = FiringCommitOperation::new(
-            auto_id,
-            self.firing_id,
-            FiringDelta::Decide {
-                stage: self.stage.clone(),
-                approve: self.approve,
-                actor: self.auth.user_id,
-                note: self.note.clone(),
-            },
-        );
-        self.step = DecideStep::Commit;
-        Next::Call(IoCall::retry(tx, &self.firing_id.to_bytes()))
-    }
 }
 
 impl Operation for DecideStageOperation {
@@ -637,8 +628,64 @@ impl Operation for DecideStageOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
+}
+
+impl DecideStageOperation {
+    pub fn new(
+        auth: &AuthContext,
+        firing_id: Ulid,
+        stage: String,
+        approve: bool,
+        note: Option<String>,
+        local: NodeId,
+    ) -> Self {
+        Self {
+            auth: auth.clone(),
+            firing_id,
+            stage,
+            approve,
+            note,
+            local,
+            disabled_features: BTreeSet::new(),
+            step: DecideStep::Load,
+        }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
+    }
+
+    fn commit_decision(&mut self, auto_id: Ulid) -> Next<Firing> {
+        let tx = FiringCommitOperation::new(
+            auto_id,
+            self.firing_id,
+            FiringDelta::Decide {
+                stage: self.stage.clone(),
+                approve: self.approve,
+                actor: self.auth.user_id,
+                note: self.note.clone(),
+            },
+        );
+        self.step = DecideStep::Commit;
+        Next::Call(IoCall::retry(tx, &self.firing_id.to_bytes()))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum DecideStep {
+    Load,
+    Admin(Box<Automation>),
+    Config(Box<Automation>),
+    Commit,
+}
+
+fn intent_ordinal(key: &[u8]) -> Option<u32> {
+    key.get(16..20)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(u32::from_be_bytes)
 }
 
 fn write_access(auth: &AuthContext, auto_id: Ulid, local: NodeId) -> IoCall {

@@ -140,65 +140,6 @@ impl RunRequest {
     }
 }
 
-/// Extracts `aruna://` and `s3://` addresses from workflow values so access, encryption, and
-/// remote capture checks cover file-valued parameters under every scheme the coordinator serves.
-fn value_refs(
-    value: &Value,
-    out: &mut Vec<(String, String, Option<Ulid>, Option<NodeId>)>,
-) -> Result<(), String> {
-    match value {
-        Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
-            let parsed = super::data::parse_address(text).map_err(|error| error.to_string())?;
-            out.push(parsed);
-        }
-        Value::Array(items) => {
-            for item in items {
-                value_refs(item, out)?;
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values() {
-                value_refs(item, out)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Rewrites local unversioned file addresses in `value` with their resolved head versions.
-fn pin_versions(value: &mut Value, local: NodeId, versions: &BTreeMap<(String, String), Ulid>) {
-    match value {
-        Value::String(text) => {
-            let scheme = if text.starts_with("aruna://") {
-                Some("aruna://")
-            } else if text.starts_with("s3://") {
-                Some("s3://")
-            } else {
-                None
-            };
-            if let Some(scheme) = scheme
-                && let Ok((bucket, key, None, node)) = super::data::parse_address(text)
-                && node.is_none_or(|n| n == local)
-                && let Some(&version) = versions.get(&(bucket.clone(), key.clone()))
-            {
-                *text = super::data::format_address(scheme, &bucket, &key, Some(version), node);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                pin_versions(item, local, versions);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                pin_versions(item, local, versions);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Where a new run stands in a lineage: the run it resumes or repeats, and its cache scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lineage {
@@ -218,45 +159,6 @@ pub struct Lineage {
 pub struct AdmittedRun {
     pub record: WorkflowRunRecord,
     pub created: bool,
-}
-
-/// Upper bound on directory-entry pins captured from directory-valued parameters per run.
-const MAX_DIR_PINS: usize = 4096;
-/// Objects requested per listing page while capturing local directory parameters.
-const DIR_LIST_PAGE: usize = 256;
-
-#[derive(Debug, PartialEq)]
-struct DirScan {
-    bucket: String,
-    group_id: GroupId,
-    prefix: String,
-    pending: VecDeque<(String, Ulid)>,
-    checking: Option<(String, Ulid)>,
-    next_token: Option<ListContinuationToken>,
-}
-
-#[derive(Debug, PartialEq)]
-enum AdmitStep {
-    Group,
-    Feature,
-    Version,
-    Key(Box<VersionView>),
-    Existing(Box<VersionView>, [u8; 32]),
-    Inputs(Box<VersionView>),
-    Head(Box<VersionView>, String, String),
-    DirVersion(Box<VersionView>, String, String, Ulid),
-    DirBucket(Box<VersionView>, String, String),
-    DirList(Box<(VersionView, DirScan)>),
-    DirAuth(Box<(VersionView, DirScan)>),
-    Output(Box<VersionView>),
-    Encryption(Box<VersionView>),
-    Config(Box<VersionView>, bool),
-    Remote(Box<VersionView>, bool, bool),
-    Record,
-    Submit(Box<WorkflowRunRecord>),
-    Job(Box<WorkflowRunRecord>),
-    Failed(CatalogError),
-    Rollback(CatalogError),
 }
 
 /// Admits one run on this node; see the module comment for the checks, in that order.
@@ -428,9 +330,197 @@ impl StartRunOperation {
         self.applet = Some(origin);
         self
     }
+}
 
+impl Operation for StartRunOperation {
+    type Output = AdmittedRun;
+    type Error = CatalogError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> AdmitNext {
+        if !self.request.values.is_object() {
+            return Err(CatalogError::Invalid("values must be a JSON object".into()));
+        }
+        if let Some(error) = self.bad_address.take() {
+            return Err(CatalogError::Invalid(error));
+        }
+        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
+        merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
+        if let Some(limits) = self.limits {
+            if limits.active_cap == Some(0) {
+                return Err(CatalogError::Capacity(
+                    "active workflow run limit reached".into(),
+                ));
+            }
+            if limits.cpu_cores == Some(0)
+                || limits.ram_bytes == Some(0)
+                || limits.walltime_ms == Some(0)
+            {
+                return Err(CatalogError::Invalid(
+                    "run compute limits must be greater than zero".into(),
+                ));
+            }
+        }
+        let Some(output) = &self.request.output else {
+            return Err(CatalogError::Invalid(
+                "a run needs an output bucket: its task files are kept below the output prefix"
+                    .into(),
+            ));
+        };
+        if output.node_id.is_some_and(|node| node != self.node.0) {
+            return Err(CatalogError::Invalid(
+                "output node must be the local node".into(),
+            ));
+        }
+        if !self.request.secrets.is_empty() {
+            if self.auth.path_restrictions.is_some() {
+                return Err(CatalogError::Forbidden);
+            }
+            for (name, binding) in &self.request.secrets {
+                if !valid_vault_env(name) {
+                    return Err(CatalogError::Invalid(format!(
+                        "secret name `{name}` is not an allowed environment variable name"
+                    )));
+                }
+                if let Some(field) = &binding.field {
+                    let valid = !field.is_empty()
+                        && field.len() <= 32
+                        && field
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+                    if !valid {
+                        return Err(CatalogError::Invalid(format!(
+                            "secret `{name}` names an invalid field `{field}`"
+                        )));
+                    }
+                }
+            }
+        }
+        self.pending.reverse();
+        self.step = AdmitStep::Group;
+        let check = GroupAccessOperation::new(&self.auth, [self.request.group_id]);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AdmitNext {
+        match std::mem::replace(&mut self.step, AdmitStep::Record) {
+            AdmitStep::Group => self.check_group(result),
+            AdmitStep::Feature => {
+                feature_answer(result)?;
+                self.read_version()
+            }
+            AdmitStep::Version => {
+                let view = result.child::<VersionView, CatalogError>()??;
+                self.after_version(view)
+            }
+            AdmitStep::Key(view) => self.find_key(view, result),
+            AdmitStep::Existing { view, digest } => self.repeat_key(view, digest, result),
+            AdmitStep::Inputs(view) => {
+                require_bucket(result, "a pinned input's bucket does not exist")?;
+                self.next_input(*view)
+            }
+            AdmitStep::Head { view, bucket, key } => self.pin_head(view, bucket, key, result),
+            AdmitStep::DirVersion {
+                view,
+                bucket,
+                key,
+                version_id,
+            } => self.check_retained(view, bucket, key, version_id, result),
+            AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
+            AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
+            AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
+            AdmitStep::Output(view) => {
+                require_bucket(result, "the output bucket does not exist")?;
+                self.encryption(*view)
+            }
+            AdmitStep::Encryption(view) => {
+                let protected = self.protection(result)?;
+                self.read_config(view, protected)
+            }
+            AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
+            AdmitStep::Remote {
+                view,
+                protected,
+                local_only,
+            } => self.capture_remote(view, protected, local_only, result),
+            AdmitStep::Record => {
+                let admitted = result.child::<AdmittedRun, CatalogError>()??;
+                match admitted.created {
+                    true => self.submit(admitted.record),
+                    false => Ok(Next::Done(admitted)),
+                }
+            }
+            AdmitStep::Submit(record) => self.attach_job(record, result),
+            AdmitStep::Job(_) => {
+                let record = changed(result)?;
+                Ok(Next::Done(AdmittedRun {
+                    record,
+                    created: true,
+                }))
+            }
+            AdmitStep::Failed(error) => {
+                changed(result)?;
+                Err(error)
+            }
+            AdmitStep::Rollback(error) => {
+                result.done()?;
+                Err(error)
+            }
+        }
+    }
+
+    fn expected_error(error: &CatalogError) -> bool {
+        matches!(
+            error,
+            CatalogError::NotFound
+                | CatalogError::Forbidden
+                | CatalogError::FeatureOff(..)
+                | CatalogError::Invalid(_)
+                | CatalogError::Conflict(_)
+                | CatalogError::Capacity(_)
+        )
+    }
+}
+
+impl StartRunOperation {
     fn key_row(&self, key: &str) -> Key {
         run_key_row(self.request.group_id, self.auth.user_id, key)
+    }
+
+    /// Needs WRITE on the group: READ alone is forbidden and no access hides the group. Then
+    /// checks that the group may use workflows.
+    fn check_group(&mut self, result: IoResult) -> AdmitNext {
+        let access = access_answer(result)?;
+        let access = access
+            .get(&self.request.group_id)
+            .copied()
+            .unwrap_or_default();
+        match (access.read, access.write) {
+            (_, true) => {}
+            (true, false) => return Err(CatalogError::Forbidden),
+            (false, false) => return Err(CatalogError::NotFound),
+        }
+        self.step = AdmitStep::Feature;
+        Ok(Next::Call(feature_call(
+            self.node.1,
+            self.request.group_id,
+            &self.disabled_features,
+        )))
+    }
+
+    /// Reads the requested workflow version as the caller may see it.
+    fn read_version(&mut self) -> AdmitNext {
+        self.step = AdmitStep::Version;
+        let read =
+            GetVersionOperation::new(&self.auth, self.request.workflow_id, self.request.version);
+        Ok(Next::Call(IoCall::child(read)))
     }
 
     fn after_version(&mut self, view: VersionView) -> AdmitNext {
@@ -443,6 +533,42 @@ impl StartRunOperation {
             RUN_IDEMPOTENCY_KEYSPACE,
             row,
         )])))
+    }
+
+    /// Reads the run a stored idempotency key started; an unknown key admits a new run.
+    fn find_key(&mut self, view: Box<VersionView>, result: IoResult) -> AdmitNext {
+        let Some(value) = result.value()? else {
+            return self.next_input(*view);
+        };
+        let known = RunKeyRecord::from_bytes(&value)?;
+        self.step = AdmitStep::Existing {
+            view,
+            digest: known.request_digest,
+        };
+        Ok(Next::Call(IoCall::Read(vec![(
+            WORKFLOW_RUN_KEYSPACE,
+            run_key(known.run_id),
+        )])))
+    }
+
+    /// Answers a repeated key with its run when the request matches; a key whose run is gone
+    /// admits a new run.
+    fn repeat_key(
+        &mut self,
+        view: Box<VersionView>,
+        digest: [u8; 32],
+        result: IoResult,
+    ) -> AdmitNext {
+        match super::run_answer(result)? {
+            Some(record) if digest == self.request.digest() => Ok(Next::Done(AdmittedRun {
+                record,
+                created: false,
+            })),
+            Some(_) => Err(CatalogError::Conflict(
+                "the idempotency key started another run with other values".into(),
+            )),
+            None => self.next_input(*view),
+        }
     }
 
     /// Checks READ on the next pinned input this node holds; inputs of other nodes are read
@@ -479,13 +605,49 @@ impl StartRunOperation {
                 key: key.clone(),
                 version_id: None,
             });
-            self.step = AdmitStep::Head(Box::new(view), bucket, key);
+            self.step = AdmitStep::Head {
+                view: Box::new(view),
+                bucket,
+                key,
+            };
             return Ok(Next::Call(IoCall::child(head)));
         }
         if !self.value_versions.is_empty() {
             pin_versions(&mut self.resolved_values, self.node.0, &self.value_versions);
         }
         self.next_retained(view)
+    }
+
+    /// Records the head version of a file parameter; a missing object may name a directory.
+    fn pin_head(
+        &mut self,
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        result: IoResult,
+    ) -> AdmitNext {
+        match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(head) => {
+                if let Some(version) = head.resolved_version_id.or(head.version_id) {
+                    self.value_versions.insert((bucket, key), version);
+                }
+            }
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => {
+                if !self
+                    .value_dirs
+                    .iter()
+                    .any(|(b, k)| b == &bucket && k == &key)
+                {
+                    self.value_dirs.push((bucket, key));
+                }
+            }
+            Err(error) => return Err(CatalogError::Storage(error.to_string())),
+        }
+        self.next_head(*view)
     }
 
     /// Verifies each retained local directory pin still exists at its exact version.
@@ -496,10 +658,37 @@ impl StartRunOperation {
                 key: key.clone(),
                 version_id: Some(version_id),
             });
-            self.step = AdmitStep::DirVersion(Box::new(view), bucket, key, version_id);
+            self.step = AdmitStep::DirVersion {
+                view: Box::new(view),
+                bucket,
+                key,
+                version_id,
+            };
             return Ok(Next::Call(IoCall::child(head)));
         }
         self.next_dir(view)
+    }
+
+    /// Refuses the run when a retained directory pin no longer exists at its version.
+    fn check_retained(
+        &mut self,
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        version_id: Ulid,
+        result: IoResult,
+    ) -> AdmitNext {
+        match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(_) => self.next_retained(*view),
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => Err(CatalogError::Invalid(format!(
+                "pinned directory object {bucket}/{key} version {version_id} is unavailable"
+            ))),
+            Err(error) => Err(CatalogError::Storage(error.to_string())),
+        }
     }
 
     /// Captures authorized versioned file entries below each local directory-valued parameter.
@@ -527,7 +716,11 @@ impl StartRunOperation {
                 (&bucket, key.trim_end_matches('/')),
                 Permission::READ,
             );
-            self.step = AdmitStep::DirBucket(Box::new(view), bucket, key);
+            self.step = AdmitStep::DirBucket {
+                view: Box::new(view),
+                bucket,
+                key,
+            };
             return Ok(Next::Call(IoCall::child(access)));
         }
         let local = self.node.0;
@@ -544,6 +737,45 @@ impl StartRunOperation {
         Ok(Next::Call(IoCall::child(access)))
     }
 
+    /// Records a directory parameter the caller may read as a root and lists its entries; a
+    /// bucket that is missing or that the caller may not read is skipped.
+    fn open_dir(
+        &mut self,
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        result: IoResult,
+    ) -> AdmitNext {
+        let info = match super::data::bucket_answer(result) {
+            Ok(info) => info,
+            Err(CatalogError::NotFound | CatalogError::Forbidden) => return self.next_dir(*view),
+            Err(error) => return Err(error),
+        };
+        let prefix = match key.is_empty() || key.ends_with('/') {
+            true => key,
+            false => format!("{key}/"),
+        };
+        if !self.directory_roots.iter().any(|root| {
+            root.source_node_id.is_none() && root.bucket == bucket && root.prefix == prefix
+        }) {
+            self.directory_roots.push(DirectoryRoot {
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                version_id: None,
+                source_node_id: None,
+            });
+        }
+        let scan = DirScan {
+            bucket,
+            group_id: info.group_id,
+            prefix,
+            pending: VecDeque::new(),
+            checking: None,
+            next_token: None,
+        };
+        self.list_dir(*view, scan)
+    }
+
     fn list_dir(&mut self, view: VersionView, mut scan: DirScan) -> AdmitNext {
         let token = scan.next_token.take();
         let list = ListBucketOperation::new(ListBucketInput {
@@ -555,8 +787,28 @@ impl StartRunOperation {
             delimiter: None,
             start_after: None,
         });
-        self.step = AdmitStep::DirList(Box::new((view, scan)));
+        self.step = AdmitStep::DirList {
+            view: Box::new(view),
+            scan: Box::new(scan),
+        };
         Ok(Next::Call(IoCall::child(list)))
+    }
+
+    /// Queues a listed page of directory entries for access checks.
+    fn queue_listed(
+        &mut self,
+        view: Box<VersionView>,
+        mut scan: DirScan,
+        result: IoResult,
+    ) -> AdmitNext {
+        let listed = result
+            .child::<ListBucketResult, ListBucketError>()?
+            .map_err(|error| CatalogError::Storage(error.to_string()))?;
+        for object in listed.objects {
+            scan.pending.push_back((object.head.key, object.version_id));
+        }
+        scan.next_token = listed.continuation_token;
+        self.next_dir_auth(*view, scan)
     }
 
     fn next_dir_auth(&mut self, view: VersionView, mut scan: DirScan) -> AdmitNext {
@@ -576,13 +828,91 @@ impl StartRunOperation {
                 PolicyRequestExtras::rest(),
             );
             scan.checking = Some((key, version_id));
-            self.step = AdmitStep::DirAuth(Box::new((view, scan)));
+            self.step = AdmitStep::DirAuth {
+                view: Box::new(view),
+                scan: Box::new(scan),
+            };
             return Ok(Next::Call(IoCall::child(check)));
         }
         if scan.next_token.is_some() {
             return self.list_dir(view, scan);
         }
         self.next_dir(view)
+    }
+
+    /// Captures the checked directory entry when the caller may read it; a denied entry is
+    /// skipped.
+    fn check_entry(
+        &mut self,
+        view: Box<VersionView>,
+        mut scan: DirScan,
+        result: IoResult,
+    ) -> AdmitNext {
+        let checking = scan.checking.take();
+        match result.child::<(), AuthorizeError>()? {
+            Ok(()) => {
+                if let Some((key, version_id)) = checking {
+                    self.capture_entry(&scan.bucket, key, version_id)?;
+                }
+            }
+            Err(
+                AuthorizeError::PermissionDenied
+                | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
+            ) => {}
+            Err(error) => return Err(CatalogError::Storage(error.to_string())),
+        }
+        self.next_dir_auth(*view, scan)
+    }
+
+    /// Captures a readable entry: a nested directory as a versioned root, a file as a pin, each
+    /// within the capture limit.
+    fn capture_entry(
+        &mut self,
+        bucket: &str,
+        key: String,
+        version_id: Ulid,
+    ) -> Result<(), CatalogError> {
+        if key.ends_with('/') {
+            if let Some(existing) = self.directory_roots.iter_mut().find(|root| {
+                root.source_node_id.is_none() && root.bucket == bucket && root.prefix == key
+            }) {
+                existing.version_id = Some(version_id);
+                return Ok(());
+            }
+            if self.directory_roots.len() >= self.dir_limit {
+                return Err(CatalogError::Invalid(format!(
+                    "directory inputs exceed the maximum of {} captured directories",
+                    self.dir_limit
+                )));
+            }
+            self.directory_roots.push(DirectoryRoot {
+                bucket: bucket.to_owned(),
+                prefix: key,
+                version_id: Some(version_id),
+                source_node_id: None,
+            });
+            return Ok(());
+        }
+        let known = self
+            .directory_pins
+            .iter()
+            .any(|pin| pin.source_node_id.is_none() && pin.bucket == bucket && pin.key == key);
+        if known {
+            return Ok(());
+        }
+        if self.directory_pins.len() >= self.dir_limit {
+            return Err(CatalogError::Invalid(format!(
+                "directory inputs exceed the maximum of {} captured files",
+                self.dir_limit
+            )));
+        }
+        self.directory_pins.push(DirectoryPin {
+            bucket: bucket.to_owned(),
+            key,
+            version_id,
+            source_node_id: None,
+        });
+        Ok(())
     }
 
     /// Reads whether local input buckets (from pins and `values`) and the output bucket encrypt.
@@ -635,6 +965,49 @@ impl StartRunOperation {
             ));
         }
         Ok(self.lineage.protected || output || encrypted.contains(&true))
+    }
+
+    /// Reads the realm configuration, which says what kind of node this is.
+    fn read_config(&mut self, view: Box<VersionView>, protected: bool) -> AdmitNext {
+        self.step = AdmitStep::Config { view, protected };
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.node.1,
+        ))))
+    }
+
+    /// Admits the run on this node: a node a user owns runs only that user's runs, locally and
+    /// with node secrets only. Then captures the inputs other nodes hold.
+    fn check_node(
+        &mut self,
+        view: Box<VersionView>,
+        protected: bool,
+        result: IoResult,
+    ) -> AdmitNext {
+        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+        let cfg = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
+        let kind = node_kind(&cfg, self.node.0).ok_or_else(|| {
+            CatalogError::Storage("this node is not in the realm configuration".into())
+        })?;
+        let local_only = match kind.owner() {
+            Some(owner) if owner != self.auth.user_id => {
+                return Err(CatalogError::Forbidden);
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if local_only
+            && self
+                .request
+                .secrets
+                .values()
+                .any(|binding| binding.scope != WorkflowSecretScope::Node)
+        {
+            return Err(CatalogError::Unsupported(
+                "user, group, and realm vault secrets require a realm server".into(),
+            ));
+        }
+        self.queue_remote(&cfg, local_only)?;
+        self.next_remote(*view, protected, local_only)
     }
 
     fn record(&mut self, view: VersionView, protected: bool, local_only: bool) -> AdmitNext {
@@ -710,8 +1083,58 @@ impl StartRunOperation {
             disallow_encrypted: !protected,
         };
         let resolve = RemoteInputsOperation::new(node, inputs, caller, self.token.clone());
-        self.step = AdmitStep::Remote(Box::new(view), protected, local_only);
+        self.step = AdmitStep::Remote {
+            view: Box::new(view),
+            protected,
+            local_only,
+        };
         Ok(Next::Call(IoCall::child(resolve)))
+    }
+
+    /// Keeps the captures a remote node granted for the asked inputs. A denial refuses the run;
+    /// another failure does so unless the run resumes an earlier one.
+    fn capture_remote(
+        &mut self,
+        view: Box<VersionView>,
+        protected: bool,
+        local_only: bool,
+        result: IoResult,
+    ) -> AdmitNext {
+        type Answers = Vec<(InputSelection, CapturedInput)>;
+        let answers = result.child::<Answers, SubmitJobError>()?;
+        let asked = std::mem::take(&mut self.asked);
+        match answers {
+            Ok(answers) => {
+                for (pin, (resolved, captured)) in asked.into_iter().zip(answers) {
+                    let Some(node) = pin.source_node_id else {
+                        continue;
+                    };
+                    self.captured.retain(|entry| {
+                        !(entry.pin_node_id == node
+                            && entry.pin_bucket == pin.bucket
+                            && entry.pin_key == pin.key
+                            && entry.pin_version_id == pin.version_id)
+                    });
+                    self.captured.push(PrecapturedInput {
+                        pin_node_id: node,
+                        pin_bucket: pin.bucket,
+                        pin_key: pin.key,
+                        pin_version_id: pin.version_id,
+                        resolved,
+                        captured,
+                    });
+                }
+            }
+            Err(SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_)) => {
+                return Err(CatalogError::Forbidden);
+            }
+            Err(SubmitJobError::InvalidWorkspace(reason)) => {
+                return Err(CatalogError::Invalid(reason));
+            }
+            Err(_) if self.lineage.resumes.is_some() => {}
+            Err(other) => return Err(CatalogError::Storage(other.to_string())),
+        }
+        self.next_remote(*view, protected, local_only)
     }
 
     pub(super) fn queue_remote(
@@ -846,6 +1269,169 @@ impl StartRunOperation {
         self.step = AdmitStep::Submit(Box::new(record));
         Ok(Next::Call(IoCall::child(submit)))
     }
+
+    /// Attaches the queued job to the run. A full active job limit deletes the new run again;
+    /// any other failure marks it failed.
+    fn attach_job(&mut self, record: Box<WorkflowRunRecord>, result: IoResult) -> AdmitNext {
+        match result.child::<SubmitJobResult, SubmitJobError>()? {
+            Ok(submitted) => {
+                let run_id = record.run_id;
+                self.step = AdmitStep::Job(record);
+                let change = RunChange::Job(submitted.job_id);
+                Ok(Next::Call(change_call(run_id, vec![change])))
+            }
+            Err(error @ SubmitJobError::ActiveJobLimit { .. }) => {
+                let mut drops = vec![
+                    (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
+                    (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
+                ];
+                if let Some(index_key) = record.visitor_index_key() {
+                    drops.push((APPLETS_KEYSPACE, index_key));
+                }
+                if let Some(key) = self.request.idempotency_key.as_deref() {
+                    drops.push((RUN_IDEMPOTENCY_KEYSPACE, self.key_row(key)));
+                }
+                self.step = AdmitStep::Rollback(CatalogError::Capacity(error.to_string()));
+                Ok(Next::Call(IoCall::Delete(drops)))
+            }
+            Err(error) => {
+                let message = format!("the run could not be queued: {error}");
+                let change = RunChange::State {
+                    state: RunState::Failed,
+                    error: Some(message.clone()),
+                };
+                self.step = AdmitStep::Failed(CatalogError::Storage(message));
+                Ok(Next::Call(change_call(record.run_id, vec![change])))
+            }
+        }
+    }
+}
+
+/// Upper bound on directory-entry pins captured from directory-valued parameters per run.
+const MAX_DIR_PINS: usize = 4096;
+/// Objects requested per listing page while capturing local directory parameters.
+const DIR_LIST_PAGE: usize = 256;
+
+#[derive(Debug, PartialEq)]
+struct DirScan {
+    bucket: String,
+    group_id: GroupId,
+    prefix: String,
+    pending: VecDeque<(String, Ulid)>,
+    checking: Option<(String, Ulid)>,
+    next_token: Option<ListContinuationToken>,
+}
+
+#[derive(Debug, PartialEq)]
+enum AdmitStep {
+    Group,
+    Feature,
+    Version,
+    Key(Box<VersionView>),
+    Existing {
+        view: Box<VersionView>,
+        digest: [u8; 32],
+    },
+    Inputs(Box<VersionView>),
+    Head {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+    },
+    DirVersion {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        version_id: Ulid,
+    },
+    DirBucket {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+    },
+    DirList {
+        view: Box<VersionView>,
+        scan: Box<DirScan>,
+    },
+    DirAuth {
+        view: Box<VersionView>,
+        scan: Box<DirScan>,
+    },
+    Output(Box<VersionView>),
+    Encryption(Box<VersionView>),
+    Config {
+        view: Box<VersionView>,
+        protected: bool,
+    },
+    Remote {
+        view: Box<VersionView>,
+        protected: bool,
+        local_only: bool,
+    },
+    Record,
+    Submit(Box<WorkflowRunRecord>),
+    Job(Box<WorkflowRunRecord>),
+    Failed(CatalogError),
+    Rollback(CatalogError),
+}
+
+/// Extracts `aruna://` and `s3://` addresses from workflow values so access, encryption, and
+/// remote capture checks cover file-valued parameters under every scheme the coordinator serves.
+fn value_refs(
+    value: &Value,
+    out: &mut Vec<(String, String, Option<Ulid>, Option<NodeId>)>,
+) -> Result<(), String> {
+    match value {
+        Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
+            let parsed = super::data::parse_address(text).map_err(|error| error.to_string())?;
+            out.push(parsed);
+        }
+        Value::Array(items) => {
+            for item in items {
+                value_refs(item, out)?;
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                value_refs(item, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Rewrites local unversioned file addresses in `value` with their resolved head versions.
+fn pin_versions(value: &mut Value, local: NodeId, versions: &BTreeMap<(String, String), Ulid>) {
+    match value {
+        Value::String(text) => {
+            let scheme = if text.starts_with("aruna://") {
+                Some("aruna://")
+            } else if text.starts_with("s3://") {
+                Some("s3://")
+            } else {
+                None
+            };
+            if let Some(scheme) = scheme
+                && let Ok((bucket, key, None, node)) = super::data::parse_address(text)
+                && node.is_none_or(|n| n == local)
+                && let Some(&version) = versions.get(&(bucket.clone(), key.clone()))
+            {
+                *text = super::data::format_address(scheme, &bucket, &key, Some(version), node);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                pin_versions(item, local, versions);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                pin_versions(item, local, versions);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn run_job_dedup(record: &WorkflowRunRecord) -> Vec<u8> {
@@ -873,430 +1459,13 @@ fn run_job_spec(record: &WorkflowRunRecord, owner: NodeId, now_ms: u64) -> Submi
     }
 }
 
-impl Operation for StartRunOperation {
-    type Output = AdmittedRun;
-    type Error = CatalogError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> AdmitNext {
-        if !self.request.values.is_object() {
-            return Err(CatalogError::Invalid("values must be a JSON object".into()));
-        }
-        if let Some(error) = self.bad_address.take() {
-            return Err(CatalogError::Invalid(error));
-        }
-        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
-        merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
-        if let Some(limits) = self.limits {
-            if limits.active_cap == Some(0) {
-                return Err(CatalogError::Capacity(
-                    "active workflow run limit reached".into(),
-                ));
-            }
-            if limits.cpu_cores == Some(0)
-                || limits.ram_bytes == Some(0)
-                || limits.walltime_ms == Some(0)
-            {
-                return Err(CatalogError::Invalid(
-                    "run compute limits must be greater than zero".into(),
-                ));
-            }
-        }
-        let Some(output) = &self.request.output else {
-            return Err(CatalogError::Invalid(
-                "a run needs an output bucket: its task files are kept below the output prefix"
-                    .into(),
-            ));
-        };
-        if output.node_id.is_some_and(|node| node != self.node.0) {
-            return Err(CatalogError::Invalid(
-                "output node must be the local node".into(),
-            ));
-        }
-        if !self.request.secrets.is_empty() {
-            if self.auth.path_restrictions.is_some() {
-                return Err(CatalogError::Forbidden);
-            }
-            for (name, binding) in &self.request.secrets {
-                if !valid_vault_env(name) {
-                    return Err(CatalogError::Invalid(format!(
-                        "secret name `{name}` is not an allowed environment variable name"
-                    )));
-                }
-                if let Some(field) = &binding.field {
-                    let valid = !field.is_empty()
-                        && field.len() <= 32
-                        && field
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-                    if !valid {
-                        return Err(CatalogError::Invalid(format!(
-                            "secret `{name}` names an invalid field `{field}`"
-                        )));
-                    }
-                }
-            }
-        }
-        self.pending.reverse();
-        self.step = AdmitStep::Group;
-        let check = GroupAccessOperation::new(&self.auth, [self.request.group_id]);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AdmitNext {
-        match std::mem::replace(&mut self.step, AdmitStep::Record) {
-            AdmitStep::Group => {
-                let access = access_answer(result)?;
-                let access = access
-                    .get(&self.request.group_id)
-                    .copied()
-                    .unwrap_or_default();
-                match (access.read, access.write) {
-                    (_, true) => {}
-                    (true, false) => return Err(CatalogError::Forbidden),
-                    (false, false) => return Err(CatalogError::NotFound),
-                }
-                self.step = AdmitStep::Feature;
-                Ok(Next::Call(feature_call(
-                    self.node.1,
-                    self.request.group_id,
-                    &self.disabled_features,
-                )))
-            }
-            AdmitStep::Feature => {
-                feature_answer(result)?;
-                self.step = AdmitStep::Version;
-                let read = GetVersionOperation::new(
-                    &self.auth,
-                    self.request.workflow_id,
-                    self.request.version,
-                );
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            AdmitStep::Version => {
-                let view = result.child::<VersionView, CatalogError>()??;
-                self.after_version(view)
-            }
-            AdmitStep::Key(view) => {
-                let Some(value) = result.value()? else {
-                    return self.next_input(*view);
-                };
-                let known = RunKeyRecord::from_bytes(&value)?;
-                self.step = AdmitStep::Existing(view, known.request_digest);
-                Ok(Next::Call(IoCall::Read(vec![(
-                    WORKFLOW_RUN_KEYSPACE,
-                    run_key(known.run_id),
-                )])))
-            }
-            AdmitStep::Existing(view, digest) => match super::run_answer(result)? {
-                Some(record) if digest == self.request.digest() => Ok(Next::Done(AdmittedRun {
-                    record,
-                    created: false,
-                })),
-                Some(_) => Err(CatalogError::Conflict(
-                    "the idempotency key started another run with other values".into(),
-                )),
-                None => self.next_input(*view),
-            },
-            AdmitStep::Inputs(view) => {
-                super::data::bucket_answer(result).map_err(|error| match error {
-                    CatalogError::NotFound => {
-                        CatalogError::Invalid("a pinned input's bucket does not exist".into())
-                    }
-                    other => other,
-                })?;
-                self.next_input(*view)
-            }
-            AdmitStep::Head(view, bucket, key) => {
-                match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(head) => {
-                        if let Some(version) = head.resolved_version_id.or(head.version_id) {
-                            self.value_versions.insert((bucket, key), version);
-                        }
-                    }
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) => {
-                        if !self
-                            .value_dirs
-                            .iter()
-                            .any(|(b, k)| b == &bucket && k == &key)
-                        {
-                            self.value_dirs.push((bucket, key));
-                        }
-                    }
-                    Err(error) => return Err(CatalogError::Storage(error.to_string())),
-                }
-                self.next_head(*view)
-            }
-            AdmitStep::DirVersion(view, bucket, key, version_id) => {
-                match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(_) => self.next_retained(*view),
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) => Err(CatalogError::Invalid(format!(
-                        "pinned directory object {bucket}/{key} version {version_id} is unavailable"
-                    ))),
-                    Err(error) => Err(CatalogError::Storage(error.to_string())),
-                }
-            }
-            AdmitStep::DirBucket(view, bucket, key) => match super::data::bucket_answer(result) {
-                Ok(info) => {
-                    let prefix = match key.is_empty() || key.ends_with('/') {
-                        true => key,
-                        false => format!("{key}/"),
-                    };
-                    if !self.directory_roots.iter().any(|root| {
-                        root.source_node_id.is_none()
-                            && root.bucket == bucket
-                            && root.prefix == prefix
-                    }) {
-                        self.directory_roots.push(DirectoryRoot {
-                            bucket: bucket.clone(),
-                            prefix: prefix.clone(),
-                            version_id: None,
-                            source_node_id: None,
-                        });
-                    }
-                    let scan = DirScan {
-                        bucket,
-                        group_id: info.group_id,
-                        prefix,
-                        pending: VecDeque::new(),
-                        checking: None,
-                        next_token: None,
-                    };
-                    self.list_dir(*view, scan)
-                }
-                Err(CatalogError::NotFound | CatalogError::Forbidden) => self.next_dir(*view),
-                Err(error) => Err(error),
-            },
-            AdmitStep::DirList(state) => {
-                let (view, mut scan) = *state;
-                let listed = result
-                    .child::<ListBucketResult, ListBucketError>()?
-                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                for object in listed.objects {
-                    scan.pending.push_back((object.head.key, object.version_id));
-                }
-                scan.next_token = listed.continuation_token;
-                self.next_dir_auth(view, scan)
-            }
-            AdmitStep::DirAuth(state) => {
-                let (view, mut scan) = *state;
-                let checking = scan.checking.take();
-                match result.child::<(), AuthorizeError>()? {
-                    Ok(()) => {
-                        if let Some((key, version_id)) = checking {
-                            if key.ends_with('/') {
-                                if let Some(existing) =
-                                    self.directory_roots.iter_mut().find(|root| {
-                                        root.source_node_id.is_none()
-                                            && root.bucket == scan.bucket
-                                            && root.prefix == key
-                                    })
-                                {
-                                    existing.version_id = Some(version_id);
-                                } else {
-                                    if self.directory_roots.len() >= self.dir_limit {
-                                        return Err(CatalogError::Invalid(format!(
-                                            "directory inputs exceed the maximum of {} captured directories",
-                                            self.dir_limit
-                                        )));
-                                    }
-                                    self.directory_roots.push(DirectoryRoot {
-                                        bucket: scan.bucket.clone(),
-                                        prefix: key,
-                                        version_id: Some(version_id),
-                                        source_node_id: None,
-                                    });
-                                }
-                            } else if !self.directory_pins.iter().any(|pin| {
-                                pin.source_node_id.is_none()
-                                    && pin.bucket == scan.bucket
-                                    && pin.key == key
-                            }) {
-                                if self.directory_pins.len() >= self.dir_limit {
-                                    return Err(CatalogError::Invalid(format!(
-                                        "directory inputs exceed the maximum of {} captured files",
-                                        self.dir_limit
-                                    )));
-                                }
-                                self.directory_pins.push(DirectoryPin {
-                                    bucket: scan.bucket.clone(),
-                                    key,
-                                    version_id,
-                                    source_node_id: None,
-                                });
-                            }
-                        }
-                    }
-                    Err(
-                        AuthorizeError::PermissionDenied
-                        | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
-                    ) => {}
-                    Err(error) => return Err(CatalogError::Storage(error.to_string())),
-                }
-                self.next_dir_auth(view, scan)
-            }
-            AdmitStep::Output(view) => {
-                super::data::bucket_answer(result).map_err(|error| match error {
-                    CatalogError::NotFound => {
-                        CatalogError::Invalid("the output bucket does not exist".into())
-                    }
-                    other => other,
-                })?;
-                self.encryption(*view)
-            }
-            AdmitStep::Encryption(view) => {
-                let protected = self.protection(result)?;
-                self.step = AdmitStep::Config(view, protected);
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.node.1,
-                ))))
-            }
-            AdmitStep::Config(view, protected) => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let cfg = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
-                let kind = node_kind(&cfg, self.node.0).ok_or_else(|| {
-                    CatalogError::Storage("this node is not in the realm configuration".into())
-                })?;
-                let local_only = match kind.owner() {
-                    Some(owner) if owner != self.auth.user_id => {
-                        return Err(CatalogError::Forbidden);
-                    }
-                    Some(_) => true,
-                    None => false,
-                };
-                if local_only
-                    && self
-                        .request
-                        .secrets
-                        .values()
-                        .any(|binding| binding.scope != WorkflowSecretScope::Node)
-                {
-                    return Err(CatalogError::Unsupported(
-                        "user, group, and realm vault secrets require a realm server".into(),
-                    ));
-                }
-                self.queue_remote(&cfg, local_only)?;
-                self.next_remote(*view, protected, local_only)
-            }
-            AdmitStep::Remote(view, protected, local_only) => {
-                type Answers = Vec<(InputSelection, CapturedInput)>;
-                let answers = result.child::<Answers, SubmitJobError>()?;
-                let asked = std::mem::take(&mut self.asked);
-                match answers {
-                    Ok(answers) => {
-                        for (pin, (resolved, captured)) in asked.into_iter().zip(answers) {
-                            let Some(node) = pin.source_node_id else {
-                                continue;
-                            };
-                            self.captured.retain(|entry| {
-                                !(entry.pin_node_id == node
-                                    && entry.pin_bucket == pin.bucket
-                                    && entry.pin_key == pin.key
-                                    && entry.pin_version_id == pin.version_id)
-                            });
-                            self.captured.push(PrecapturedInput {
-                                pin_node_id: node,
-                                pin_bucket: pin.bucket,
-                                pin_key: pin.key,
-                                pin_version_id: pin.version_id,
-                                resolved,
-                                captured,
-                            });
-                        }
-                    }
-                    Err(SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_)) => {
-                        return Err(CatalogError::Forbidden);
-                    }
-                    Err(SubmitJobError::InvalidWorkspace(reason)) => {
-                        return Err(CatalogError::Invalid(reason));
-                    }
-                    Err(_) if self.lineage.resumes.is_some() => {}
-                    Err(other) => return Err(CatalogError::Storage(other.to_string())),
-                }
-                self.next_remote(*view, protected, local_only)
-            }
-            AdmitStep::Record => {
-                let admitted = result.child::<AdmittedRun, CatalogError>()??;
-                match admitted.created {
-                    true => self.submit(admitted.record),
-                    false => Ok(Next::Done(admitted)),
-                }
-            }
-            AdmitStep::Submit(record) => match result.child::<SubmitJobResult, SubmitJobError>()? {
-                Ok(submitted) => {
-                    let run_id = record.run_id;
-                    self.step = AdmitStep::Job(record);
-                    let change = RunChange::Job(submitted.job_id);
-                    Ok(Next::Call(change_call(run_id, vec![change])))
-                }
-                Err(error @ SubmitJobError::ActiveJobLimit { .. }) => {
-                    let mut drops = vec![
-                        (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
-                        (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
-                    ];
-                    if let Some(index_key) = record.visitor_index_key() {
-                        drops.push((APPLETS_KEYSPACE, index_key));
-                    }
-                    if let Some(key) = self.request.idempotency_key.as_deref() {
-                        drops.push((RUN_IDEMPOTENCY_KEYSPACE, self.key_row(key)));
-                    }
-                    self.step = AdmitStep::Rollback(CatalogError::Capacity(error.to_string()));
-                    Ok(Next::Call(IoCall::Delete(drops)))
-                }
-                Err(error) => {
-                    let message = format!("the run could not be queued: {error}");
-                    let change = RunChange::State {
-                        state: RunState::Failed,
-                        error: Some(message.clone()),
-                    };
-                    self.step = AdmitStep::Failed(CatalogError::Storage(message));
-                    Ok(Next::Call(change_call(record.run_id, vec![change])))
-                }
-            },
-            AdmitStep::Job(_) => {
-                let record = changed(result)?;
-                Ok(Next::Done(AdmittedRun {
-                    record,
-                    created: true,
-                }))
-            }
-            AdmitStep::Failed(error) => {
-                changed(result)?;
-                Err(error)
-            }
-            AdmitStep::Rollback(error) => {
-                result.done()?;
-                Err(error)
-            }
-        }
-    }
-
-    fn expected_error(error: &CatalogError) -> bool {
-        matches!(
-            error,
-            CatalogError::NotFound
-                | CatalogError::Forbidden
-                | CatalogError::FeatureOff(..)
-                | CatalogError::Invalid(_)
-                | CatalogError::Conflict(_)
-                | CatalogError::Capacity(_)
-        )
-    }
+/// A bucket answer; a missing bucket makes the request invalid with `missing` as the reason.
+fn require_bucket(result: IoResult, missing: &str) -> Result<(), CatalogError> {
+    super::data::bucket_answer(result).map_err(|error| match error {
+        CatalogError::NotFound => CatalogError::Invalid(missing.into()),
+        other => other,
+    })?;
+    Ok(())
 }
 
 /// Stores a new run with its first event and its idempotency row in one transaction; a key that
@@ -1405,15 +1574,6 @@ pub(crate) enum ReconciledRun {
     Deferred,
 }
 
-#[derive(Debug, PartialEq)]
-enum ReconcileStep {
-    ReadRun,
-    LookupDedup(Box<WorkflowRunRecord>),
-    SubmitJob(Box<WorkflowRunRecord>),
-    Attach,
-    Rollback,
-}
-
 /// Loads a recovered run and reconciles a missing `parent_job_id` through its `workflow-run/{id}`
 /// job deduplication key before a caller adopts or cancels it.
 #[derive(Debug, PartialEq)]
@@ -1459,119 +1619,9 @@ impl Operation for ReconcileRunOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<ReconciledRun>, CatalogError> {
         match std::mem::replace(&mut self.step, ReconcileStep::ReadRun) {
-            ReconcileStep::ReadRun => {
-                let Some(record) = super::run_answer(result)? else {
-                    return Ok(Next::Done(ReconciledRun::Missing(self.run_id)));
-                };
-                if record.state.is_terminal() {
-                    return Ok(Next::Done(ReconciledRun::Ready {
-                        run_id: record.run_id,
-                        terminal: true,
-                    }));
-                }
-                if record.parent_job_id.is_some() || record.node_id != self.local.0 {
-                    return Ok(Next::Done(ReconciledRun::Ready {
-                        run_id: record.run_id,
-                        terminal: false,
-                    }));
-                }
-                let dedup = run_job_dedup(&record);
-                let find = DedupJobOperation::new(record.created_by, &dedup);
-                self.step = ReconcileStep::LookupDedup(Box::new(record));
-                Ok(Next::Call(IoCall::child(find)))
-            }
-            ReconcileStep::LookupDedup(record) => {
-                let found = match result.child::<Option<(
-                    aruna_core::structs::execution::job::identity::JobId,
-                    [u8; 32],
-                )>, SubmitJobError>()?
-                {
-                    Ok(found) => found,
-                    Err(
-                        SubmitJobError::Storage(_)
-                        | SubmitJobError::PlacementUnavailable(_)
-                        | SubmitJobError::ClockHealth(_)
-                        | SubmitJobError::RangeMoving(_),
-                    ) => return Ok(Next::Done(ReconciledRun::Deferred)),
-                    Err(err) => return Err(CatalogError::Storage(err.to_string())),
-                };
-                if let Some((job_id, _)) = found {
-                    self.step = ReconcileStep::Attach;
-                    return Ok(Next::Call(change_call(
-                        record.run_id,
-                        vec![RunChange::Job(job_id)],
-                    )));
-                }
-                let never_started = record.attempts == 0
-                    && record.started_at_ms.is_none()
-                    && record.steps.is_empty();
-                if record.state == RunState::Cancelling && never_started {
-                    self.step = ReconcileStep::Attach;
-                    let change = RunChange::State {
-                        state: RunState::Cancelled,
-                        error: Some("cancelled before it started".into()),
-                    };
-                    return Ok(Next::Call(change_call(record.run_id, vec![change])));
-                }
-                if record.state != RunState::Queued {
-                    return Ok(Next::Done(ReconciledRun::Ready {
-                        run_id: record.run_id,
-                        terminal: false,
-                    }));
-                }
-                if self.cancelling {
-                    self.step = ReconcileStep::Attach;
-                    let change = RunChange::State {
-                        state: RunState::Cancelled,
-                        error: Some("cancelled before it started".into()),
-                    };
-                    return Ok(Next::Call(change_call(record.run_id, vec![change])));
-                }
-                let spec = run_job_spec(&record, self.local.0, self.now_ms);
-                let serving = (!record.local_only).then_some(self.local);
-                let submit = SubmitLocalOperation::new(spec, self.local.1, serving);
-                self.step = ReconcileStep::SubmitJob(record);
-                Ok(Next::Call(IoCall::child(submit)))
-            }
-            ReconcileStep::SubmitJob(record) => {
-                match result.child::<SubmitJobResult, SubmitJobError>()? {
-                    Ok(submitted) => {
-                        self.step = ReconcileStep::Attach;
-                        Ok(Next::Call(change_call(
-                            record.run_id,
-                            vec![RunChange::Job(submitted.job_id)],
-                        )))
-                    }
-                    Err(SubmitJobError::ActiveJobLimit { .. }) => {
-                        let mut drops = vec![
-                            (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
-                            (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
-                        ];
-                        if let Some(index_key) = record.visitor_index_key() {
-                            drops.push((APPLETS_KEYSPACE, index_key));
-                        }
-                        if let Some(key) = self.idempotency_row.take() {
-                            drops.push((RUN_IDEMPOTENCY_KEYSPACE, key));
-                        }
-                        self.step = ReconcileStep::Rollback;
-                        Ok(Next::Call(IoCall::Delete(drops)))
-                    }
-                    Err(
-                        SubmitJobError::Storage(_)
-                        | SubmitJobError::PlacementUnavailable(_)
-                        | SubmitJobError::ClockHealth(_)
-                        | SubmitJobError::RangeMoving(_),
-                    ) => Ok(Next::Done(ReconciledRun::Deferred)),
-                    Err(err) => {
-                        let change = RunChange::State {
-                            state: RunState::Failed,
-                            error: Some(format!("the run could not be queued: {err}")),
-                        };
-                        self.step = ReconcileStep::Attach;
-                        Ok(Next::Call(change_call(record.run_id, vec![change])))
-                    }
-                }
-            }
+            ReconcileStep::ReadRun => self.check_run(result),
+            ReconcileStep::LookupDedup(record) => self.find_job(record, result),
+            ReconcileStep::SubmitJob(record) => self.attach_job(record, result),
             ReconcileStep::Attach => {
                 let record = changed(result)?;
                 Ok(Next::Done(ReconciledRun::Ready {
@@ -1585,4 +1635,144 @@ impl Operation for ReconcileRunOperation {
             }
         }
     }
+}
+
+impl ReconcileRunOperation {
+    /// Answers at once for a missing or ended run, one with its job and one another node
+    /// coordinates; else looks up its job by the deduplication key.
+    fn check_run(&mut self, result: IoResult) -> Result<Next<ReconciledRun>, CatalogError> {
+        let Some(record) = super::run_answer(result)? else {
+            return Ok(Next::Done(ReconciledRun::Missing(self.run_id)));
+        };
+        if record.state.is_terminal() {
+            return Ok(Next::Done(ReconciledRun::Ready {
+                run_id: record.run_id,
+                terminal: true,
+            }));
+        }
+        if record.parent_job_id.is_some() || record.node_id != self.local.0 {
+            return Ok(Next::Done(ReconciledRun::Ready {
+                run_id: record.run_id,
+                terminal: false,
+            }));
+        }
+        let dedup = run_job_dedup(&record);
+        let find = DedupJobOperation::new(record.created_by, &dedup);
+        self.step = ReconcileStep::LookupDedup(Box::new(record));
+        Ok(Next::Call(IoCall::child(find)))
+    }
+
+    /// Attaches the job its key found. Without one, a cancelling run that never started ends
+    /// cancelled; a queued run is cancelled for a cancelling caller or submitted again.
+    fn find_job(
+        &mut self,
+        record: Box<WorkflowRunRecord>,
+        result: IoResult,
+    ) -> Result<Next<ReconciledRun>, CatalogError> {
+        let found = match result.child::<Option<(
+            aruna_core::structs::execution::job::identity::JobId,
+            [u8; 32],
+        )>, SubmitJobError>()?
+        {
+            Ok(found) => found,
+            Err(
+                SubmitJobError::Storage(_)
+                | SubmitJobError::PlacementUnavailable(_)
+                | SubmitJobError::ClockHealth(_)
+                | SubmitJobError::RangeMoving(_),
+            ) => return Ok(Next::Done(ReconciledRun::Deferred)),
+            Err(err) => return Err(CatalogError::Storage(err.to_string())),
+        };
+        if let Some((job_id, _)) = found {
+            self.step = ReconcileStep::Attach;
+            return Ok(Next::Call(change_call(
+                record.run_id,
+                vec![RunChange::Job(job_id)],
+            )));
+        }
+        let never_started =
+            record.attempts == 0 && record.started_at_ms.is_none() && record.steps.is_empty();
+        if record.state == RunState::Cancelling && never_started {
+            self.step = ReconcileStep::Attach;
+            let change = RunChange::State {
+                state: RunState::Cancelled,
+                error: Some("cancelled before it started".into()),
+            };
+            return Ok(Next::Call(change_call(record.run_id, vec![change])));
+        }
+        if record.state != RunState::Queued {
+            return Ok(Next::Done(ReconciledRun::Ready {
+                run_id: record.run_id,
+                terminal: false,
+            }));
+        }
+        if self.cancelling {
+            self.step = ReconcileStep::Attach;
+            let change = RunChange::State {
+                state: RunState::Cancelled,
+                error: Some("cancelled before it started".into()),
+            };
+            return Ok(Next::Call(change_call(record.run_id, vec![change])));
+        }
+        let spec = run_job_spec(&record, self.local.0, self.now_ms);
+        let serving = (!record.local_only).then_some(self.local);
+        let submit = SubmitLocalOperation::new(spec, self.local.1, serving);
+        self.step = ReconcileStep::SubmitJob(record);
+        Ok(Next::Call(IoCall::child(submit)))
+    }
+
+    /// Attaches the submitted job. A full active job limit deletes the run, a storage, placement,
+    /// clock or range move failure defers, and any other failure marks the run failed.
+    fn attach_job(
+        &mut self,
+        record: Box<WorkflowRunRecord>,
+        result: IoResult,
+    ) -> Result<Next<ReconciledRun>, CatalogError> {
+        match result.child::<SubmitJobResult, SubmitJobError>()? {
+            Ok(submitted) => {
+                self.step = ReconcileStep::Attach;
+                Ok(Next::Call(change_call(
+                    record.run_id,
+                    vec![RunChange::Job(submitted.job_id)],
+                )))
+            }
+            Err(SubmitJobError::ActiveJobLimit { .. }) => {
+                let mut drops = vec![
+                    (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
+                    (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
+                ];
+                if let Some(index_key) = record.visitor_index_key() {
+                    drops.push((APPLETS_KEYSPACE, index_key));
+                }
+                if let Some(key) = self.idempotency_row.take() {
+                    drops.push((RUN_IDEMPOTENCY_KEYSPACE, key));
+                }
+                self.step = ReconcileStep::Rollback;
+                Ok(Next::Call(IoCall::Delete(drops)))
+            }
+            Err(
+                SubmitJobError::Storage(_)
+                | SubmitJobError::PlacementUnavailable(_)
+                | SubmitJobError::ClockHealth(_)
+                | SubmitJobError::RangeMoving(_),
+            ) => Ok(Next::Done(ReconciledRun::Deferred)),
+            Err(err) => {
+                let change = RunChange::State {
+                    state: RunState::Failed,
+                    error: Some(format!("the run could not be queued: {err}")),
+                };
+                self.step = ReconcileStep::Attach;
+                Ok(Next::Call(change_call(record.run_id, vec![change])))
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ReconcileStep {
+    ReadRun,
+    LookupDedup(Box<WorkflowRunRecord>),
+    SubmitJob(Box<WorkflowRunRecord>),
+    Attach,
+    Rollback,
 }

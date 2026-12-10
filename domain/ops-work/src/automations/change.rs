@@ -260,7 +260,7 @@ impl Operation for CreateAutomationOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 
@@ -334,7 +334,7 @@ impl Operation for WriteDraftOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 
@@ -787,6 +787,6 @@ impl Operation for WriteAutoOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }

@@ -60,53 +60,6 @@ pub struct MatchReport {
     pub next_cursor: Option<MatchCursor>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowDisposition {
-    Drop,
-    Retain,
-}
-
-#[derive(Debug, PartialEq)]
-struct PendingMatch {
-    automation_index: usize,
-    event: SourceEvent,
-}
-
-#[derive(Debug, PartialEq)]
-enum MatchStep {
-    LastKey,
-    Config,
-    Autos,
-    Journal,
-    Seen {
-        automation_index: usize,
-        event: Box<SourceEvent>,
-    },
-    EnrichUpload {
-        automation_index: usize,
-        event: Box<SourceEvent>,
-        bucket: String,
-        version_id: Ulid,
-        key: String,
-    },
-    Enrich {
-        automation_index: usize,
-        event: Box<SourceEvent>,
-    },
-    PauseChain {
-        automation_index: usize,
-        event: Box<SourceEvent>,
-        payload: Box<TriggerPayload>,
-    },
-    Admit {
-        automation_index: usize,
-        event: Box<SourceEvent>,
-        payload: Box<TriggerPayload>,
-    },
-    Write,
-    DropPending,
-}
-
 /// Scans `EVENT_JOURNAL_KEYSPACE` `AUTO_PENDING_ROW` rows and fires or keeps matched events while
 /// enforcing self-loop guards, node/group feature switches, conditions, chain depth and limits.
 #[derive(Debug, PartialEq)]
@@ -124,6 +77,86 @@ pub struct MatchEventsOperation {
     matches: Vec<PendingMatch>,
     report: MatchReport,
     step: MatchStep,
+}
+
+impl Operation for MatchEventsOperation {
+    type Output = MatchReport;
+    type Error = AutomationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, seed: u128) {
+        self.ids = IdMint::new(seed);
+    }
+
+    fn first(&mut self) -> Result<Next<MatchReport>, AutomationError> {
+        if self.end_key.is_some() {
+            self.step = MatchStep::Journal;
+            return Ok(Next::Call(IoCall::child(journal_page(
+                AUTO_PENDING_ROW,
+                self.after.clone(),
+                MATCH_BATCH,
+            ))));
+        }
+        self.step = MatchStep::LastKey;
+        Ok(Next::Call(IoCall::from(Effect::Storage(
+            StorageEffect::Last {
+                key_space: EVENT_JOURNAL_KEYSPACE,
+                prefix: Some(Key::from(vec![AUTO_PENDING_ROW])),
+                txn_id: None,
+            },
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutomationError> {
+        match std::mem::replace(&mut self.step, MatchStep::Write) {
+            MatchStep::LastKey => self.last_key_read(result),
+            MatchStep::Journal => self.journal_read(result),
+            MatchStep::Config => self.config_read(result),
+            MatchStep::Autos => self.autos_read(result),
+            MatchStep::Seen {
+                automation_index,
+                event,
+            } => self.seen_checked(result, automation_index, event),
+            MatchStep::EnrichUpload {
+                automation_index,
+                event,
+                bucket,
+                version_id,
+                key,
+            } => self.upload_checked(result, automation_index, *event, bucket, version_id, key),
+            MatchStep::Enrich {
+                automation_index,
+                event,
+            } => match event.kind {
+                SourceKind::AppletSubmission => {
+                    self.submission_read(result, automation_index, *event)
+                }
+                SourceKind::RunFinished => self.run_read(result, automation_index, *event),
+                _ => self.next_match(),
+            },
+            MatchStep::PauseChain {
+                automation_index,
+                event,
+                payload,
+            } => self.chain_paused(result, automation_index, *event, *payload),
+            MatchStep::Admit {
+                automation_index,
+                event,
+                payload,
+            } => self.admit_answered(result, automation_index, *event, *payload),
+            MatchStep::Write => {
+                result.done()?;
+                self.next_match()
+            }
+            MatchStep::DropPending => {
+                result.done()?;
+                self.next_row()
+            }
+        }
+    }
 }
 
 impl MatchEventsOperation {
@@ -156,77 +189,340 @@ impl MatchEventsOperation {
         self
     }
 
-    fn retain_current(&mut self) {
-        if let Some((_, disposition)) = &mut self.current_row {
-            *disposition = RowDisposition::Retain;
-        }
-    }
-
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
         self
     }
 
-    fn feature_on(&self, feature: Feature, group_id: GroupId) -> bool {
-        let Some(config) = &self.config else {
-            return false;
+    fn last_key_read(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutomationError> {
+        let (rows, _) = result.page()?;
+        let Some((last_key, _)) = rows.into_iter().next() else {
+            return Ok(Next::Done(std::mem::take(&mut self.report)));
         };
-        resolve(config, &self.disabled_features, feature, Some(&group_id)).on
+        self.end_key = Some(last_key.to_vec());
+        self.step = MatchStep::Journal;
+        Ok(Next::Call(IoCall::child(journal_page(
+            AUTO_PENDING_ROW,
+            self.after.clone(),
+            MATCH_BATCH,
+        ))))
     }
 
-    fn coarse_matches(auto: &Automation, event: &SourceEvent) -> bool {
-        if auto.group_id != event.group_id || auto.lifecycle == Lifecycle::Removed {
-            return false;
+    fn journal_read(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutomationError> {
+        let (mut rows, next) = result
+            .child::<(Vec<JournalRow>, Option<Vec<u8>>), StoreError>()?
+            .map_err(|error| AutomationError::Storage(error.detail()))?;
+        self.report.next_cursor = next.and_then(|after| {
+            let end_key = self.end_key.as_ref()?;
+            (after.as_slice() < end_key.as_slice()).then(|| MatchCursor {
+                after,
+                end_key: end_key.clone(),
+            })
+        });
+        self.report.scanned = rows.len();
+        if rows.is_empty() {
+            return Ok(Next::Done(std::mem::take(&mut self.report)));
         }
-        if auto.account.is_some() && event.actor == auto.account {
-            return false;
+        rows.reverse();
+        self.rows = rows;
+        self.step = MatchStep::Config;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn config_read(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutomationError> {
+        let config = result
+            .child::<RealmConfigDocument, GetConfigError>()?
+            .map_err(|error| AutomationError::Storage(error.to_string()))?;
+        self.config = Some(config);
+        self.step = MatchStep::Autos;
+        Ok(Next::Call(autos_page(None)))
+    }
+
+    fn autos_read(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutomationError> {
+        let (rows, next) = result.page()?;
+        for (_, value) in rows {
+            let auto = Automation::from_bytes(&value)?;
+            if auto.lifecycle != Lifecycle::Removed {
+                self.autos.push(auto);
+            }
+        }
+        if let Some(after) = next {
+            self.step = MatchStep::Autos;
+            return Ok(Next::Call(autos_page(Some(after))));
+        }
+        self.next_row()
+    }
+
+    fn seen_checked(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: Box<SourceEvent>,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        if result.value()?.is_some() {
+            return self.next_match();
         }
         match event.kind {
             SourceKind::DataUploaded => {
-                let Some((bucket, _, key)) = parse_upload(event) else {
-                    return false;
+                let Some((bucket, version_id, key)) = parse_upload(&event) else {
+                    return self.next_match();
                 };
-                let file = key.rsplit('/').next().unwrap_or(&key);
-                auto.spec.triggers.iter().any(|trigger| match trigger {
-                    Trigger::DataUploaded {
-                        bucket: trigger_bucket,
-                        prefix,
-                        pattern,
-                    } => {
-                        bucket == *trigger_bucket
-                            && key.starts_with(prefix)
-                            && pattern.as_deref().is_none_or(|glob| glob_match(glob, file))
-                    }
-                    _ => false,
-                })
+                let head = HeadObjectOperation::new(HeadObjectInput {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    version_id: Some(version_id),
+                });
+                self.step = MatchStep::EnrichUpload {
+                    automation_index,
+                    event,
+                    bucket,
+                    version_id,
+                    key,
+                };
+                Ok(Next::Call(IoCall::child(head)))
             }
             SourceKind::AppletSubmission => {
-                let Ok(applet_id) = Ulid::from_string(&event.resource) else {
-                    return false;
+                let (Ok(applet_id), Ok(version_id)) = (
+                    Ulid::from_string(&event.resource),
+                    Ulid::from_string(&event.revision),
+                ) else {
+                    return self.next_match();
                 };
-                auto.spec.triggers.iter().any(|trigger| match trigger {
-                    Trigger::AppletSubmission {
-                        applet_id: Some(target_id),
-                    } => *target_id == applet_id,
-                    Trigger::AppletSubmission { applet_id: None } => true,
-                    _ => false,
-                })
+                self.step = MatchStep::Enrich {
+                    automation_index,
+                    event,
+                };
+                Ok(Next::Call(IoCall::Read(vec![
+                    (APPLETS_KEYSPACE, submission_key(applet_id, version_id)),
+                    (APPLETS_KEYSPACE, applet_key(applet_id)),
+                ])))
             }
             SourceKind::RunFinished => {
-                let Ok(workflow_id) = Ulid::from_string(&event.resource) else {
-                    return false;
+                let Ok(run_id) = Ulid::from_string(&event.revision) else {
+                    return self.next_match();
                 };
-                auto.spec.triggers.iter().any(|trigger| {
-                    matches!(
-                        trigger,
-                        Trigger::RunFinished {
-                            workflow_id: target_workflow,
-                            ..
-                        } if *target_workflow == workflow_id
-                    )
-                })
+                self.step = MatchStep::Enrich {
+                    automation_index,
+                    event,
+                };
+                Ok(Next::Call(IoCall::Read(vec![(
+                    WORKFLOW_RUN_KEYSPACE,
+                    run_key(run_id),
+                )])))
+            }
+            _ => self.next_match(),
+        }
+    }
+
+    fn upload_checked(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+        bucket: String,
+        version_id: Ulid,
+        key: String,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        let size_bytes = match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(head) => source_length(&head),
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker
+                | HeadObjectError::StagingSourceError(
+                    StagingSourceError::NotFound | StagingSourceError::AccessDenied,
+                ),
+            ) => None,
+            Err(_) => {
+                self.retain_current();
+                return self.next_match();
+            }
+        };
+        let payload = TriggerPayload::DataUploaded {
+            bucket,
+            key,
+            version_id,
+            path: event.path.clone(),
+            size_bytes,
+        };
+        self.decide(automation_index, event, payload)
+    }
+
+    fn submission_read(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        let values = result.values()?;
+        let Some(bytes) = values.first().and_then(Option::as_ref) else {
+            return self.next_match();
+        };
+        let receipt = SubmissionReceipt::from_bytes(bytes)?;
+        let auto = &self.autos[automation_index];
+        let explicit = auto.spec.triggers.iter().any(|trigger| {
+            matches!(
+                trigger,
+                Trigger::AppletSubmission { applet_id: Some(target_id) }
+                    if *target_id == receipt.applet_id
+            )
+        });
+        if !explicit {
+            let linked = values
+                .get(1)
+                .and_then(Option::as_deref)
+                .and_then(|raw| Applet::from_bytes(raw).ok())
+                .is_some_and(|applet| {
+                    applet.lifecycle != AppletLifecycle::TakenDown
+                        && applet.group_id == auto.group_id
+                        && applet.automations.contains(&auto.automation_id)
+                });
+            if !linked {
+                return self.next_match();
+            }
+        }
+        let payload = TriggerPayload::AppletSubmission {
+            applet_id: receipt.applet_id,
+            version_id: receipt.version_id,
+            pseudonym: receipt.pseudonym,
+            guest: receipt.guest,
+            outside_input: receipt.outside_input || receipt.guest,
+            bucket: receipt.bucket,
+            key: receipt.key,
+            files: receipt.files,
+        };
+        self.decide(automation_index, event, payload)
+    }
+
+    fn run_read(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        let Some(bytes) = result.value()? else {
+            return self.next_match();
+        };
+        let run = WorkflowRunRecord::from_bytes(&bytes)?;
+        let auto = &self.autos[automation_index];
+        if run
+            .automation
+            .as_ref()
+            .is_some_and(|origin| origin.automation_id == auto.automation_id)
+        {
+            return self.next_match();
+        }
+        let status = match run.state {
+            RunState::Succeeded => RunStatus::Succeeded,
+            RunState::Failed => RunStatus::Failed,
+            _ => return self.next_match(),
+        };
+        let run_applet = run
+            .automation
+            .as_ref()
+            .and_then(|origin| origin.applet_id)
+            .or_else(|| run.applet.as_ref().map(|origin| origin.applet_id));
+        let matched = auto.spec.triggers.iter().any(|trigger| match trigger {
+            Trigger::RunFinished {
+                workflow_id,
+                status: want_status,
+                applet_id: want_applet,
+            } => {
+                *workflow_id == run.workflow_id
+                    && want_status.is_none_or(|wanted| wanted == status)
+                    && want_applet.is_none_or(|wanted| Some(wanted) == run_applet)
             }
             _ => false,
+        });
+        if !matched {
+            return self.next_match();
+        }
+        let depth = run
+            .automation
+            .as_ref()
+            .map_or(0, |origin| origin.depth)
+            .saturating_add(1);
+        let outside_input = run
+            .automation
+            .as_ref()
+            .is_some_and(|origin| origin.outside_input)
+            || run
+                .applet
+                .as_ref()
+                .is_some_and(|origin| origin.outside_input);
+        let run_visitor = run
+            .automation
+            .as_ref()
+            .and_then(|origin| origin.visitor.clone())
+            .or_else(|| {
+                run.applet
+                    .as_ref()
+                    .and_then(|origin| origin.visitor.clone())
+            });
+        let payload = TriggerPayload::RunFinished {
+            workflow_id: run.workflow_id,
+            run_id: run.run_id,
+            status,
+            outputs: run.outputs,
+            applet_id: run_applet,
+            visitor: run_visitor,
+            outside_input,
+            depth,
+        };
+        self.decide(automation_index, event, payload)
+    }
+
+    fn chain_paused(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+        payload: TriggerPayload,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        if let Ok(updated) = result.child::<Automation, AutomationError>()? {
+            self.autos[automation_index] = updated;
+            self.report.paused += 1;
+        }
+        self.write_kept(automation_index, event, payload, "chain_depth")
+    }
+
+    fn admit_answered(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+        payload: TriggerPayload,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        match result.child::<AdmitOutcome, AutomationError>()? {
+            Ok(AdmitOutcome::Created(_)) => {
+                self.report.fired += 1;
+                self.next_match()
+            }
+            Ok(AdmitOutcome::Skipped(_)) => {
+                self.report.skipped += 1;
+                self.next_match()
+            }
+            Ok(AdmitOutcome::ChainDepth) => {
+                self.pause_chain_depth(automation_index, event, payload)
+            }
+            Ok(AdmitOutcome::AlreadySeen | AdmitOutcome::Existing(_) | AdmitOutcome::Unmatched) => {
+                self.next_match()
+            }
+            Err(AutomationError::Limited { reason, .. }) => {
+                let kept_reason = if reason.contains("active") {
+                    "max_active_firings"
+                } else {
+                    "rate_limited"
+                };
+                self.write_kept(automation_index, event, payload, kept_reason)
+            }
+            Err(AutomationError::Conflict(_)) => {
+                self.write_kept(automation_index, event, payload, "paused")
+            }
+            Err(AutomationError::NotFound) => self.next_match(),
+            Err(error) => Err(error),
         }
     }
 
@@ -374,359 +670,122 @@ impl MatchEventsOperation {
         };
         Ok(Next::Call(IoCall::retry(admit, &auto_id.to_bytes())))
     }
+
+    fn retain_current(&mut self) {
+        if let Some((_, disposition)) = &mut self.current_row {
+            *disposition = RowDisposition::Retain;
+        }
+    }
+
+    fn feature_on(&self, feature: Feature, group_id: GroupId) -> bool {
+        let Some(config) = &self.config else {
+            return false;
+        };
+        resolve(config, &self.disabled_features, feature, Some(&group_id)).on
+    }
+
+    fn coarse_matches(auto: &Automation, event: &SourceEvent) -> bool {
+        if auto.group_id != event.group_id || auto.lifecycle == Lifecycle::Removed {
+            return false;
+        }
+        if auto.account.is_some() && event.actor == auto.account {
+            return false;
+        }
+        match event.kind {
+            SourceKind::DataUploaded => {
+                let Some((bucket, _, key)) = parse_upload(event) else {
+                    return false;
+                };
+                let file = key.rsplit('/').next().unwrap_or(&key);
+                auto.spec.triggers.iter().any(|trigger| match trigger {
+                    Trigger::DataUploaded {
+                        bucket: trigger_bucket,
+                        prefix,
+                        pattern,
+                    } => {
+                        bucket == *trigger_bucket
+                            && key.starts_with(prefix)
+                            && pattern.as_deref().is_none_or(|glob| glob_match(glob, file))
+                    }
+                    _ => false,
+                })
+            }
+            SourceKind::AppletSubmission => {
+                let Ok(applet_id) = Ulid::from_string(&event.resource) else {
+                    return false;
+                };
+                auto.spec.triggers.iter().any(|trigger| match trigger {
+                    Trigger::AppletSubmission {
+                        applet_id: Some(target_id),
+                    } => *target_id == applet_id,
+                    Trigger::AppletSubmission { applet_id: None } => true,
+                    _ => false,
+                })
+            }
+            SourceKind::RunFinished => {
+                let Ok(workflow_id) = Ulid::from_string(&event.resource) else {
+                    return false;
+                };
+                auto.spec.triggers.iter().any(|trigger| {
+                    matches!(
+                        trigger,
+                        Trigger::RunFinished {
+                            workflow_id: target_workflow,
+                            ..
+                        } if *target_workflow == workflow_id
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
 }
 
-impl Operation for MatchEventsOperation {
-    type Output = MatchReport;
-    type Error = AutomationError;
+#[derive(Debug, PartialEq)]
+enum MatchStep {
+    LastKey,
+    Config,
+    Autos,
+    Journal,
+    Seen {
+        automation_index: usize,
+        event: Box<SourceEvent>,
+    },
+    EnrichUpload {
+        automation_index: usize,
+        event: Box<SourceEvent>,
+        bucket: String,
+        version_id: Ulid,
+        key: String,
+    },
+    Enrich {
+        automation_index: usize,
+        event: Box<SourceEvent>,
+    },
+    PauseChain {
+        automation_index: usize,
+        event: Box<SourceEvent>,
+        payload: Box<TriggerPayload>,
+    },
+    Admit {
+        automation_index: usize,
+        event: Box<SourceEvent>,
+        payload: Box<TriggerPayload>,
+    },
+    Write,
+    DropPending,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowDisposition {
+    Drop,
+    Retain,
+}
 
-    fn seed(&mut self, seed: u128) {
-        self.ids = IdMint::new(seed);
-    }
-
-    fn first(&mut self) -> Result<Next<MatchReport>, AutomationError> {
-        if self.end_key.is_some() {
-            self.step = MatchStep::Journal;
-            return Ok(Next::Call(IoCall::child(journal_page(
-                AUTO_PENDING_ROW,
-                self.after.clone(),
-                MATCH_BATCH,
-            ))));
-        }
-        self.step = MatchStep::LastKey;
-        Ok(Next::Call(IoCall::from(Effect::Storage(
-            StorageEffect::Last {
-                key_space: EVENT_JOURNAL_KEYSPACE,
-                prefix: Some(Key::from(vec![AUTO_PENDING_ROW])),
-                txn_id: None,
-            },
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutomationError> {
-        match std::mem::replace(&mut self.step, MatchStep::Write) {
-            MatchStep::LastKey => {
-                let (rows, _) = result.page()?;
-                let Some((last_key, _)) = rows.into_iter().next() else {
-                    return Ok(Next::Done(std::mem::take(&mut self.report)));
-                };
-                self.end_key = Some(last_key.to_vec());
-                self.step = MatchStep::Journal;
-                Ok(Next::Call(IoCall::child(journal_page(
-                    AUTO_PENDING_ROW,
-                    self.after.clone(),
-                    MATCH_BATCH,
-                ))))
-            }
-            MatchStep::Journal => {
-                let (mut rows, next) = result
-                    .child::<(Vec<JournalRow>, Option<Vec<u8>>), StoreError>()?
-                    .map_err(|error| AutomationError::Storage(error.detail()))?;
-                self.report.next_cursor = next.and_then(|after| {
-                    let end_key = self.end_key.as_ref()?;
-                    (after.as_slice() < end_key.as_slice()).then(|| MatchCursor {
-                        after,
-                        end_key: end_key.clone(),
-                    })
-                });
-                self.report.scanned = rows.len();
-                if rows.is_empty() {
-                    return Ok(Next::Done(std::mem::take(&mut self.report)));
-                }
-                rows.reverse();
-                self.rows = rows;
-                self.step = MatchStep::Config;
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.realm_id,
-                ))))
-            }
-            MatchStep::Config => {
-                let config = result
-                    .child::<RealmConfigDocument, GetConfigError>()?
-                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
-                self.config = Some(config);
-                self.step = MatchStep::Autos;
-                Ok(Next::Call(autos_page(None)))
-            }
-            MatchStep::Autos => {
-                let (rows, next) = result.page()?;
-                for (_, value) in rows {
-                    let auto = Automation::from_bytes(&value)?;
-                    if auto.lifecycle != Lifecycle::Removed {
-                        self.autos.push(auto);
-                    }
-                }
-                if let Some(after) = next {
-                    self.step = MatchStep::Autos;
-                    return Ok(Next::Call(autos_page(Some(after))));
-                }
-                self.next_row()
-            }
-            MatchStep::Seen {
-                automation_index,
-                event,
-            } => {
-                if result.value()?.is_some() {
-                    return self.next_match();
-                }
-                match event.kind {
-                    SourceKind::DataUploaded => {
-                        let Some((bucket, version_id, key)) = parse_upload(&event) else {
-                            return self.next_match();
-                        };
-                        let head = HeadObjectOperation::new(HeadObjectInput {
-                            bucket: bucket.clone(),
-                            key: key.clone(),
-                            version_id: Some(version_id),
-                        });
-                        self.step = MatchStep::EnrichUpload {
-                            automation_index,
-                            event,
-                            bucket,
-                            version_id,
-                            key,
-                        };
-                        Ok(Next::Call(IoCall::child(head)))
-                    }
-                    SourceKind::AppletSubmission => {
-                        let (Ok(applet_id), Ok(version_id)) = (
-                            Ulid::from_string(&event.resource),
-                            Ulid::from_string(&event.revision),
-                        ) else {
-                            return self.next_match();
-                        };
-                        self.step = MatchStep::Enrich {
-                            automation_index,
-                            event,
-                        };
-                        Ok(Next::Call(IoCall::Read(vec![
-                            (APPLETS_KEYSPACE, submission_key(applet_id, version_id)),
-                            (APPLETS_KEYSPACE, applet_key(applet_id)),
-                        ])))
-                    }
-                    SourceKind::RunFinished => {
-                        let Ok(run_id) = Ulid::from_string(&event.revision) else {
-                            return self.next_match();
-                        };
-                        self.step = MatchStep::Enrich {
-                            automation_index,
-                            event,
-                        };
-                        Ok(Next::Call(IoCall::Read(vec![(
-                            WORKFLOW_RUN_KEYSPACE,
-                            run_key(run_id),
-                        )])))
-                    }
-                    _ => self.next_match(),
-                }
-            }
-            MatchStep::EnrichUpload {
-                automation_index,
-                event,
-                bucket,
-                version_id,
-                key,
-            } => {
-                let size_bytes = match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(head) => source_length(&head),
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker
-                        | HeadObjectError::StagingSourceError(
-                            StagingSourceError::NotFound | StagingSourceError::AccessDenied,
-                        ),
-                    ) => None,
-                    Err(_) => {
-                        self.retain_current();
-                        return self.next_match();
-                    }
-                };
-                let payload = TriggerPayload::DataUploaded {
-                    bucket,
-                    key,
-                    version_id,
-                    path: event.path.clone(),
-                    size_bytes,
-                };
-                self.decide(automation_index, *event, payload)
-            }
-            MatchStep::Enrich {
-                automation_index,
-                event,
-            } => match event.kind {
-                SourceKind::AppletSubmission => {
-                    let values = result.values()?;
-                    let Some(bytes) = values.first().and_then(Option::as_ref) else {
-                        return self.next_match();
-                    };
-                    let receipt = SubmissionReceipt::from_bytes(bytes)?;
-                    let auto = &self.autos[automation_index];
-                    let explicit = auto.spec.triggers.iter().any(|trigger| {
-                        matches!(
-                            trigger,
-                            Trigger::AppletSubmission { applet_id: Some(target_id) }
-                                if *target_id == receipt.applet_id
-                        )
-                    });
-                    if !explicit {
-                        let linked = values
-                            .get(1)
-                            .and_then(Option::as_deref)
-                            .and_then(|raw| Applet::from_bytes(raw).ok())
-                            .is_some_and(|applet| {
-                                applet.lifecycle != AppletLifecycle::TakenDown
-                                    && applet.group_id == auto.group_id
-                                    && applet.automations.contains(&auto.automation_id)
-                            });
-                        if !linked {
-                            return self.next_match();
-                        }
-                    }
-                    let payload = TriggerPayload::AppletSubmission {
-                        applet_id: receipt.applet_id,
-                        version_id: receipt.version_id,
-                        pseudonym: receipt.pseudonym,
-                        guest: receipt.guest,
-                        outside_input: receipt.outside_input || receipt.guest,
-                        bucket: receipt.bucket,
-                        key: receipt.key,
-                        files: receipt.files,
-                    };
-                    self.decide(automation_index, *event, payload)
-                }
-                SourceKind::RunFinished => {
-                    let Some(bytes) = result.value()? else {
-                        return self.next_match();
-                    };
-                    let run = WorkflowRunRecord::from_bytes(&bytes)?;
-                    let auto = &self.autos[automation_index];
-                    if run
-                        .automation
-                        .as_ref()
-                        .is_some_and(|origin| origin.automation_id == auto.automation_id)
-                    {
-                        return self.next_match();
-                    }
-                    let status = match run.state {
-                        RunState::Succeeded => RunStatus::Succeeded,
-                        RunState::Failed => RunStatus::Failed,
-                        _ => return self.next_match(),
-                    };
-                    let run_applet = run
-                        .automation
-                        .as_ref()
-                        .and_then(|origin| origin.applet_id)
-                        .or_else(|| run.applet.as_ref().map(|origin| origin.applet_id));
-                    let matched = auto.spec.triggers.iter().any(|trigger| match trigger {
-                        Trigger::RunFinished {
-                            workflow_id,
-                            status: want_status,
-                            applet_id: want_applet,
-                        } => {
-                            *workflow_id == run.workflow_id
-                                && want_status.is_none_or(|wanted| wanted == status)
-                                && want_applet.is_none_or(|wanted| Some(wanted) == run_applet)
-                        }
-                        _ => false,
-                    });
-                    if !matched {
-                        return self.next_match();
-                    }
-                    let depth = run
-                        .automation
-                        .as_ref()
-                        .map_or(0, |origin| origin.depth)
-                        .saturating_add(1);
-                    let outside_input = run
-                        .automation
-                        .as_ref()
-                        .is_some_and(|origin| origin.outside_input)
-                        || run
-                            .applet
-                            .as_ref()
-                            .is_some_and(|origin| origin.outside_input);
-                    let run_visitor = run
-                        .automation
-                        .as_ref()
-                        .and_then(|origin| origin.visitor.clone())
-                        .or_else(|| {
-                            run.applet
-                                .as_ref()
-                                .and_then(|origin| origin.visitor.clone())
-                        });
-                    let payload = TriggerPayload::RunFinished {
-                        workflow_id: run.workflow_id,
-                        run_id: run.run_id,
-                        status,
-                        outputs: run.outputs,
-                        applet_id: run_applet,
-                        visitor: run_visitor,
-                        outside_input,
-                        depth,
-                    };
-                    self.decide(automation_index, *event, payload)
-                }
-                _ => self.next_match(),
-            },
-            MatchStep::PauseChain {
-                automation_index,
-                event,
-                payload,
-            } => {
-                if let Ok(updated) = result.child::<Automation, AutomationError>()? {
-                    self.autos[automation_index] = updated;
-                    self.report.paused += 1;
-                }
-                self.write_kept(automation_index, *event, *payload, "chain_depth")
-            }
-            MatchStep::Admit {
-                automation_index,
-                event,
-                payload,
-            } => match result.child::<AdmitOutcome, AutomationError>()? {
-                Ok(AdmitOutcome::Created(_)) => {
-                    self.report.fired += 1;
-                    self.next_match()
-                }
-                Ok(AdmitOutcome::Skipped(_)) => {
-                    self.report.skipped += 1;
-                    self.next_match()
-                }
-                Ok(AdmitOutcome::ChainDepth) => {
-                    self.pause_chain_depth(automation_index, *event, *payload)
-                }
-                Ok(
-                    AdmitOutcome::AlreadySeen | AdmitOutcome::Existing(_) | AdmitOutcome::Unmatched,
-                ) => self.next_match(),
-                Err(AutomationError::Limited { reason, .. }) => {
-                    let kept_reason = if reason.contains("active") {
-                        "max_active_firings"
-                    } else {
-                        "rate_limited"
-                    };
-                    self.write_kept(automation_index, *event, *payload, kept_reason)
-                }
-                Err(AutomationError::Conflict(_)) => {
-                    self.write_kept(automation_index, *event, *payload, "paused")
-                }
-                Err(AutomationError::NotFound) => self.next_match(),
-                Err(error) => Err(error),
-            },
-            MatchStep::Write => {
-                result.done()?;
-                self.next_match()
-            }
-            MatchStep::DropPending => {
-                result.done()?;
-                self.next_row()
-            }
-        }
-    }
+#[derive(Debug, PartialEq)]
+struct PendingMatch {
+    automation_index: usize,
+    event: SourceEvent,
 }
 
 #[cfg(test)]

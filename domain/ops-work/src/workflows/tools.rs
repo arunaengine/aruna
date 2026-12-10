@@ -730,10 +730,7 @@ impl Operation for ExtractToolsOperation {
     }
 
     fn expected_error(error: &CatalogError) -> bool {
-        !matches!(
-            error,
-            CatalogError::Storage(_) | CatalogError::Coordinator(_) | CatalogError::Unavailable(_)
-        )
+        error.is_expected()
     }
 }
 

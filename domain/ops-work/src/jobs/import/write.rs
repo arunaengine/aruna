@@ -37,45 +37,6 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
 use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
 
-/// The connector kind of a repository import in reference mode, read through its connector.
-pub(super) fn reference_kind_call(run: &ImportRun) -> Option<IoCall> {
-    let (group_id, connector_id) = reference_source(&run.spec)?;
-    let view = ConnectorViewOperation::new(group_id, connector_id);
-    Some(IoCall::child(view))
-}
-
-/// The answer to [`reference_kind_call`].
-pub(super) fn reference_kind_of(
-    result: IoResult,
-) -> Result<RepositoryConnectorKind, ImportFailure> {
-    let view = (result.child::<ConnectorView, TransferError>()?).map_err(transfer_failure)?;
-    Ok(view.connector.kind)
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    Federated,
-    Bucket,
-    Allowed,
-    Report,
-    Version,
-    Open,
-    Guard,
-    Kind,
-    Descriptor(RepositoryConnectorKind),
-    Reference,
-    ReferenceReport,
-    ReferenceQueue,
-    Quota,
-    Routing(Option<u64>),
-    Gate(Option<u64>, Box<RoutingSnapshot>),
-    Put,
-    PutStopped(PutObjectError),
-    Divergent,
-    FinalReport,
-    FinalQueue,
-}
-
 /// Imports the entry at the checkpoint's position; past the last entry the phase moves on.
 #[derive(Debug, PartialEq)]
 pub(super) struct WriteEntryOperation {
@@ -91,6 +52,45 @@ pub(super) struct WriteEntryOperation {
 }
 
 type Turn = Result<Next<ImportCheckpoint>, ImportFailure>;
+
+impl Operation for WriteEntryOperation {
+    type Output = ImportCheckpoint;
+    type Error = ImportFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn {
+        Ok(Next::Call(federated_call(&self.run, self.now_ms)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::FinalQueue) {
+            Step::Federated => self.federation_checked(result),
+            Step::Bucket => self.bucket_read(result),
+            Step::Allowed => self.write_allowed(result),
+            Step::Report => self.report_row_read(result),
+            Step::Version => self.version_recorded(result),
+            Step::Open => self.entry_opened(result),
+            Step::Guard => self.stream_guarded(result),
+            Step::Kind => self.kind_read(result),
+            Step::Descriptor(kind) => self.descriptor_collected(result, kind),
+            Step::Reference => self.reference_written(result),
+            Step::ReferenceReport => self.reference_reported(result),
+            Step::ReferenceQueue => self.reference_queued(result),
+            Step::Quota => self.quota_read(result),
+            Step::Routing { quota } => self.routing_read(result, quota),
+            Step::Gate { quota, routing } => self.gate_read(result, quota, *routing),
+            Step::Put => self.put_answered(result),
+            Step::PutStopped(error) => self.put_stopped(result, error),
+            Step::Divergent => self.divergence_reported(result),
+            Step::FinalReport => self.final_reported(result),
+            // A failed queue write leaves the obligation for repair; the import goes on.
+            Step::FinalQueue => Ok(self.advanced()),
+        }
+    }
+}
 
 impl WriteEntryOperation {
     pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint, plan: &ImportPlan) -> Self {
@@ -246,225 +246,275 @@ impl WriteEntryOperation {
         self.checkpoint.next_entry = self.checkpoint.next_entry.saturating_add(1);
         Next::Done(self.checkpoint.clone())
     }
+
+    fn federation_checked(&mut self, result: IoResult) -> Turn {
+        federated_result(result)?;
+        if self.entry.is_none() {
+            self.checkpoint.phase = ImportPhase::Rewrite;
+            return Ok(Next::Done(self.checkpoint.clone()));
+        }
+        self.step = Step::Bucket;
+        Ok(Next::Call(bucket_call(&self.run.spec.target.bucket)))
+    }
+
+    fn bucket_read(&mut self, result: IoResult) -> Turn {
+        let spec = self.run.spec.clone();
+        let auth = &spec.auth_context;
+        let bucket = bucket_result(&spec.target.bucket, result)?;
+        let path = object_permission_path(
+            auth.realm_id,
+            bucket.group_id,
+            self.run.owner_node,
+            &spec.target.bucket,
+            &self.entry()?.target_key,
+        );
+        self.bucket = Some(bucket);
+        self.step = Step::Allowed;
+        Ok(Next::Call(permission_call(auth, path, Permission::WRITE)))
+    }
+
+    fn write_allowed(&mut self, result: IoResult) -> Turn {
+        permission_result(result)?;
+        self.step = Step::Report;
+        Ok(Next::Call(report_read(&self.run, &self.entry()?.path)))
+    }
+
+    fn report_row_read(&mut self, result: IoResult) -> Turn {
+        let entry = self.entry()?.clone();
+        let mut row = report_of(result)?.unwrap_or_else(|| entry_report(&entry));
+        if row.detail.version_id.is_some() {
+            self.row = Some(row);
+            return self.open_entry();
+        }
+        row.detail.version_id = Some(entry.version_id);
+        let write = report_write(&self.run, &row)?;
+        self.row = Some(row);
+        self.step = Step::Version;
+        Ok(Next::Call(write))
+    }
+
+    fn version_recorded(&mut self, result: IoResult) -> Turn {
+        written(result)?;
+        self.open_entry()
+    }
+
+    fn entry_opened(&mut self, result: IoResult) -> Turn {
+        match result.event()? {
+            Event::Job(JobEvent::ArchiveEntry(stream)) => {
+                let stream = stream.map_err(ImportFailure::Permanent)?;
+                self.step = Step::Guard;
+                Ok(Next::Call(job_call(JobEffect::StoppableStream(stream))))
+            }
+            other => Err(unexpected("the opened archive entry", &other).into()),
+        }
+    }
+
+    fn stream_guarded(&mut self, result: IoResult) -> Turn {
+        match result.event()? {
+            Event::Job(JobEvent::Stream(stream)) => {
+                self.body = Some(stream);
+                self.check_kind()
+            }
+            other => Err(unexpected("the guarded stream", &other).into()),
+        }
+    }
+
+    fn kind_read(&mut self, result: IoResult) -> Turn {
+        let kind = reference_kind_of(result)?;
+        if !is_reference(kind, &self.entry()?.path) {
+            return self.quota();
+        }
+        let stream = self.body.take().ok_or_else(lost)?;
+        let limit = self.run.spec.limits.metadata_bytes;
+        self.step = Step::Descriptor(kind);
+        Ok(Next::Call(job_call(JobEffect::CollectUpTo {
+            stream,
+            limit,
+        })))
+    }
+
+    fn descriptor_collected(&mut self, result: IoResult, kind: RepositoryConnectorKind) -> Turn {
+        let event = result.event()?;
+        let Event::Job(JobEvent::CollectedUpTo(bytes)) = event else {
+            return Err(unexpected("the reference descriptor", &event).into());
+        };
+        let bytes = bytes.map_err(ImportFailure::Retryable)?;
+        let bytes = bytes
+            .ok_or_else(|| ImportFailure::Permanent("reference descriptor exceeds limit".into()))?;
+        let descriptor = serde_json::from_slice(&bytes)
+            .map_err(|_| ImportFailure::Permanent("invalid reference descriptor".into()))?;
+        let entry = self.entry()?.clone();
+        let bucket = self.bucket.take().ok_or_else(lost)?;
+        let random = (u128::from(self.run.seed) << 32) | u128::from(self.index);
+        self.step = Step::Reference;
+        let target = ReferenceTarget {
+            bucket,
+            key: entry.target_key,
+            version_id: entry.version_id,
+            descriptor,
+            operation_id: Ulid::from_parts(self.now_ms, random),
+        };
+        let (scope, job) = (self.run.scope.clone(), self.run.job.clone());
+        let spec = (*self.run.spec).clone();
+        let write = WriteRepositoryReference::new(kind, scope, job, spec, target);
+        Ok(Next::Call(IoCall::child(write)))
+    }
+
+    fn reference_written(&mut self, result: IoResult) -> Turn {
+        let metadata =
+            (result.child::<SourceMetadata, TransferError>()?).map_err(transfer_failure)?;
+        let entry = self.entry()?.clone();
+        let arn = entry_arn(&self.run.spec, self.run.owner_node, &entry)?;
+        let row = self.row()?;
+        row.detail.size = Some(metadata.content_length);
+        row.detail.arn = Some(arn.to_string());
+        row.detail.w3id = Some(arn.to_w3id());
+        let row = row.clone();
+        let write = report_write(&self.run, &row)?;
+        self.step = Step::ReferenceReport;
+        Ok(Next::Call(write))
+    }
+
+    fn reference_reported(&mut self, result: IoResult) -> Turn {
+        written(result)?;
+        self.step = Step::ReferenceQueue;
+        Ok(Next::Call(self.queue()?))
+    }
+
+    fn reference_queued(&mut self, result: IoResult) -> Turn {
+        (result.child::<bool, IoError>()?)
+            .map_err(|error| ImportFailure::Retryable(error.to_string()))?;
+        self.checkpoint.imported = self.checkpoint.imported.saturating_add(1);
+        Ok(self.advanced())
+    }
+
+    fn quota_read(&mut self, result: IoResult) -> Turn {
+        let config = (result.child::<RealmConfigDocument, GetConfigError>()?)
+            .map_err(|error| ImportFailure::Retryable(error.to_string()))?;
+        let bucket = self.bucket.as_ref().ok_or_else(lost)?;
+        let quota = config.quota.effective_group_ceiling(&bucket.group_id);
+        self.step = Step::Routing { quota };
+        Ok(Next::Call(IoCall::child(SnapshotOperation::new(
+            &self.run.routing,
+            bucket.group_id,
+            BucketRules::of(bucket),
+        ))))
+    }
+
+    fn routing_read(&mut self, result: IoResult, quota: Option<u64>) -> Turn {
+        let routing = result.child::<RoutingSnapshot, RoutingInputsError>()?;
+        let routing = routing.map_err(|error| match error.storage() {
+            Some(_) => ImportFailure::Retryable(error.to_string()),
+            None => ImportFailure::Permanent(error.to_string()),
+        })?;
+        let routing = Box::new(routing);
+        self.step = Step::Gate { quota, routing };
+        // The archive entry is external, so it carries no refs of its own: only
+        // the destination default governs the imported object.
+        let gate = GateOperation::new(self.run.spec.auth_context.realm_id, self.now_ms);
+        Ok(Next::Call(IoCall::child(gate)))
+    }
+
+    fn gate_read(
+        &mut self,
+        result: IoResult,
+        quota: Option<u64>,
+        routing: RoutingSnapshot,
+    ) -> Turn {
+        let gate =
+            (result.child::<Option<GateContext>, GateContextError>()?).map_err(classify_gate)?;
+        // A node that stopped admitting governed data imports nothing until the
+        // transition it is in ends; the import resumes from its checkpoint.
+        if gate.as_ref().is_some_and(|gate| !gate.admitting) {
+            return Err(ImportFailure::Retryable(
+                "this node is not admitting governed data right now".to_string(),
+            ));
+        }
+        self.put(quota, routing, gate)
+    }
+
+    fn put_answered(&mut self, result: IoResult) -> Turn {
+        match result.child::<PutObjectResult, PutObjectError>()? {
+            Ok(put) => self.put_done(put),
+            Err(error) => {
+                self.step = Step::PutStopped(error);
+                Ok(Next::Call(job_call(JobEffect::Stops)))
+            }
+        }
+    }
+
+    fn put_stopped(&self, result: IoResult, error: PutObjectError) -> Turn {
+        Err(stopped_failure(stops_of(result)?).unwrap_or_else(|| classify_put(error)))
+    }
+
+    fn divergence_reported(&self, result: IoResult) -> Turn {
+        written(result)?;
+        Err(ImportFailure::Permanent(
+            "written object version does not match the planned version".to_string(),
+        ))
+    }
+
+    fn final_reported(&mut self, result: IoResult) -> Turn {
+        written(result)?;
+        let code = self.entry()?.code;
+        let checkpoint = &mut self.checkpoint;
+        use aruna_core::structs::execution::job::input::ReasonCode;
+        match code {
+            ReasonCode::Imported => checkpoint.imported = checkpoint.imported.saturating_add(1),
+            ReasonCode::Unlisted => checkpoint.unlisted = checkpoint.unlisted.saturating_add(1),
+            _ => {}
+        }
+        self.step = Step::FinalQueue;
+        Ok(Next::Call(self.queue()?))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Federated,
+    Bucket,
+    Allowed,
+    Report,
+    Version,
+    Open,
+    Guard,
+    Kind,
+    Descriptor(RepositoryConnectorKind),
+    Reference,
+    ReferenceReport,
+    ReferenceQueue,
+    Quota,
+    Routing {
+        quota: Option<u64>,
+    },
+    Gate {
+        quota: Option<u64>,
+        routing: Box<RoutingSnapshot>,
+    },
+    Put,
+    PutStopped(PutObjectError),
+    Divergent,
+    FinalReport,
+    FinalQueue,
 }
 
 fn lost() -> ImportFailure {
     ImportFailure::Retryable("the import entry lost its state".to_string())
 }
 
-impl Operation for WriteEntryOperation {
-    type Output = ImportCheckpoint;
-    type Error = ImportFailure;
+/// The connector kind of a repository import in reference mode, read through its connector.
+pub(super) fn reference_kind_call(run: &ImportRun) -> Option<IoCall> {
+    let (group_id, connector_id) = reference_source(&run.spec)?;
+    let view = ConnectorViewOperation::new(group_id, connector_id);
+    Some(IoCall::child(view))
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn {
-        Ok(Next::Call(federated_call(&self.run, self.now_ms)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        let spec = self.run.spec.clone();
-        let auth = &spec.auth_context;
-        match std::mem::replace(&mut self.step, Step::FinalQueue) {
-            Step::Federated => {
-                federated_result(result)?;
-                if self.entry.is_none() {
-                    self.checkpoint.phase = ImportPhase::Rewrite;
-                    return Ok(Next::Done(self.checkpoint.clone()));
-                }
-                self.step = Step::Bucket;
-                Ok(Next::Call(bucket_call(&spec.target.bucket)))
-            }
-            Step::Bucket => {
-                let bucket = bucket_result(&spec.target.bucket, result)?;
-                let path = object_permission_path(
-                    auth.realm_id,
-                    bucket.group_id,
-                    self.run.owner_node,
-                    &spec.target.bucket,
-                    &self.entry()?.target_key,
-                );
-                self.bucket = Some(bucket);
-                self.step = Step::Allowed;
-                Ok(Next::Call(permission_call(auth, path, Permission::WRITE)))
-            }
-            Step::Allowed => {
-                permission_result(result)?;
-                self.step = Step::Report;
-                Ok(Next::Call(report_read(&self.run, &self.entry()?.path)))
-            }
-            Step::Report => {
-                let entry = self.entry()?.clone();
-                let mut row = report_of(result)?.unwrap_or_else(|| entry_report(&entry));
-                if row.detail.version_id.is_some() {
-                    self.row = Some(row);
-                    return self.open_entry();
-                }
-                row.detail.version_id = Some(entry.version_id);
-                let write = report_write(&self.run, &row)?;
-                self.row = Some(row);
-                self.step = Step::Version;
-                Ok(Next::Call(write))
-            }
-            Step::Version => {
-                written(result)?;
-                self.open_entry()
-            }
-            Step::Open => match result.event()? {
-                Event::Job(JobEvent::ArchiveEntry(stream)) => {
-                    let stream = stream.map_err(ImportFailure::Permanent)?;
-                    self.step = Step::Guard;
-                    Ok(Next::Call(job_call(JobEffect::StoppableStream(stream))))
-                }
-                other => Err(unexpected("the opened archive entry", &other).into()),
-            },
-            Step::Guard => match result.event()? {
-                Event::Job(JobEvent::Stream(stream)) => {
-                    self.body = Some(stream);
-                    self.check_kind()
-                }
-                other => Err(unexpected("the guarded stream", &other).into()),
-            },
-            Step::Kind => {
-                let kind = reference_kind_of(result)?;
-                if !is_reference(kind, &self.entry()?.path) {
-                    return self.quota();
-                }
-                let stream = self.body.take().ok_or_else(lost)?;
-                let limit = spec.limits.metadata_bytes;
-                self.step = Step::Descriptor(kind);
-                Ok(Next::Call(job_call(JobEffect::CollectUpTo {
-                    stream,
-                    limit,
-                })))
-            }
-            Step::Descriptor(kind) => {
-                let event = result.event()?;
-                let Event::Job(JobEvent::CollectedUpTo(bytes)) = event else {
-                    return Err(unexpected("the reference descriptor", &event).into());
-                };
-                let bytes = bytes.map_err(ImportFailure::Retryable)?;
-                let bytes = bytes.ok_or_else(|| {
-                    ImportFailure::Permanent("reference descriptor exceeds limit".into())
-                })?;
-                let descriptor = serde_json::from_slice(&bytes)
-                    .map_err(|_| ImportFailure::Permanent("invalid reference descriptor".into()))?;
-                let entry = self.entry()?.clone();
-                let bucket = self.bucket.take().ok_or_else(lost)?;
-                let random = (u128::from(self.run.seed) << 32) | u128::from(self.index);
-                self.step = Step::Reference;
-                let target = ReferenceTarget {
-                    bucket,
-                    key: entry.target_key,
-                    version_id: entry.version_id,
-                    descriptor,
-                    operation_id: Ulid::from_parts(self.now_ms, random),
-                };
-                let (scope, job) = (self.run.scope.clone(), self.run.job.clone());
-                let write =
-                    WriteRepositoryReference::new(kind, scope, job, (*spec).clone(), target);
-                Ok(Next::Call(IoCall::child(write)))
-            }
-            Step::Reference => {
-                let metadata =
-                    (result.child::<SourceMetadata, TransferError>()?).map_err(transfer_failure)?;
-                let entry = self.entry()?.clone();
-                let arn = entry_arn(&spec, self.run.owner_node, &entry)?;
-                let row = self.row()?;
-                row.detail.size = Some(metadata.content_length);
-                row.detail.arn = Some(arn.to_string());
-                row.detail.w3id = Some(arn.to_w3id());
-                let row = row.clone();
-                let write = report_write(&self.run, &row)?;
-                self.step = Step::ReferenceReport;
-                Ok(Next::Call(write))
-            }
-            Step::ReferenceReport => {
-                written(result)?;
-                self.step = Step::ReferenceQueue;
-                Ok(Next::Call(self.queue()?))
-            }
-            Step::ReferenceQueue => {
-                (result.child::<bool, IoError>()?)
-                    .map_err(|error| ImportFailure::Retryable(error.to_string()))?;
-                self.checkpoint.imported = self.checkpoint.imported.saturating_add(1);
-                Ok(self.advanced())
-            }
-            Step::Quota => {
-                let config = (result.child::<RealmConfigDocument, GetConfigError>()?)
-                    .map_err(|error| ImportFailure::Retryable(error.to_string()))?;
-                let bucket = self.bucket.as_ref().ok_or_else(lost)?;
-                let quota = config.quota.effective_group_ceiling(&bucket.group_id);
-                self.step = Step::Routing(quota);
-                Ok(Next::Call(IoCall::child(SnapshotOperation::new(
-                    &self.run.routing,
-                    bucket.group_id,
-                    BucketRules::of(bucket),
-                ))))
-            }
-            Step::Routing(quota) => {
-                let routing = result.child::<RoutingSnapshot, RoutingInputsError>()?;
-                let routing = routing.map_err(|error| match error.storage() {
-                    Some(_) => ImportFailure::Retryable(error.to_string()),
-                    None => ImportFailure::Permanent(error.to_string()),
-                })?;
-                self.step = Step::Gate(quota, Box::new(routing));
-                // The archive entry is external, so it carries no refs of its own: only
-                // the destination default governs the imported object.
-                let gate = GateOperation::new(auth.realm_id, self.now_ms);
-                Ok(Next::Call(IoCall::child(gate)))
-            }
-            Step::Gate(quota, routing) => {
-                let gate = (result.child::<Option<GateContext>, GateContextError>()?)
-                    .map_err(classify_gate)?;
-                // A node that stopped admitting governed data imports nothing until the
-                // transition it is in ends; the import resumes from its checkpoint.
-                if gate.as_ref().is_some_and(|gate| !gate.admitting) {
-                    return Err(ImportFailure::Retryable(
-                        "this node is not admitting governed data right now".to_string(),
-                    ));
-                }
-                self.put(quota, *routing, gate)
-            }
-            Step::Put => match result.child::<PutObjectResult, PutObjectError>()? {
-                Ok(put) => self.put_done(put),
-                Err(error) => {
-                    self.step = Step::PutStopped(error);
-                    Ok(Next::Call(job_call(JobEffect::Stops)))
-                }
-            },
-            Step::PutStopped(error) => {
-                Err(stopped_failure(stops_of(result)?).unwrap_or_else(|| classify_put(error)))
-            }
-            Step::Divergent => {
-                written(result)?;
-                Err(ImportFailure::Permanent(
-                    "written object version does not match the planned version".to_string(),
-                ))
-            }
-            Step::FinalReport => {
-                written(result)?;
-                let code = self.entry()?.code;
-                let checkpoint = &mut self.checkpoint;
-                use aruna_core::structs::execution::job::input::ReasonCode;
-                match code {
-                    ReasonCode::Imported => {
-                        checkpoint.imported = checkpoint.imported.saturating_add(1)
-                    }
-                    ReasonCode::Unlisted => {
-                        checkpoint.unlisted = checkpoint.unlisted.saturating_add(1)
-                    }
-                    _ => {}
-                }
-                self.step = Step::FinalQueue;
-                Ok(Next::Call(self.queue()?))
-            }
-            // A failed queue write leaves the obligation for repair; the import goes on.
-            Step::FinalQueue => Ok(self.advanced()),
-        }
-    }
+/// The answer to [`reference_kind_call`].
+pub(super) fn reference_kind_of(
+    result: IoResult,
+) -> Result<RepositoryConnectorKind, ImportFailure> {
+    let view = (result.child::<ConnectorView, TransferError>()?).map_err(transfer_failure)?;
+    Ok(view.connector.kind)
 }
 
 #[cfg(test)]

@@ -1176,10 +1176,7 @@ impl Operation for CreateWorkflowOperation {
     }
 
     fn expected_error(error: &CatalogError) -> bool {
-        !matches!(
-            error,
-            CatalogError::Storage(_) | CatalogError::Coordinator(_) | CatalogError::Unavailable(_)
-        )
+        error.is_expected()
     }
 }
 
@@ -1281,9 +1278,6 @@ impl Operation for AddVersionOperation {
     }
 
     fn expected_error(error: &CatalogError) -> bool {
-        !matches!(
-            error,
-            CatalogError::Storage(_) | CatalogError::Coordinator(_) | CatalogError::Unavailable(_)
-        )
+        error.is_expected()
     }
 }

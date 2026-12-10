@@ -59,96 +59,6 @@ pub enum FinalizeGoal {
     Committed,
 }
 
-/// One piece of work left before the terminal write.
-#[derive(Debug, PartialEq)]
-enum Task {
-    /// Exports the file outputs; with `until_stop` a job stop ends the export.
-    Export {
-        until_stop: bool,
-    },
-    /// Keeps a plugin task's report before any export can see the container's files.
-    PluginReport,
-    Control,
-    Collect,
-    Merge,
-    Logs,
-    Check,
-    Report(EndReason),
-    Store,
-    /// Commits a table job, unless its receipt shows the commit already happened.
-    Table,
-    /// Reads the receipt of a table job whose run is being cancelled or settled.
-    Receipt(ReceiptFor),
-    Finish(Finish),
-}
-
-/// What a table job's receipt is read for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ReceiptFor {
-    Commit,
-    /// A cancel that has not stopped the attempt yet: without a receipt the stop goes on.
-    CancelFirst,
-    /// A stopped cancelled attempt: a receipt still makes it a success.
-    Cancelled,
-    /// A recovery that found the receipt first.
-    Settle,
-}
-
-/// The terminal write that ends the plan.
-#[derive(Debug, PartialEq)]
-enum Finish {
-    /// Success, unless a cancel committed first.
-    Execution,
-    /// Success of a run whose cancel came too late to stop it.
-    AfterCancel,
-    Fail(JobError),
-    Cancel,
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    /// Reads the job's cancel intent before an attempt result is judged.
-    Intent(Box<Result<AttemptStatus, BackendError>>),
-    Started(Box<AttemptStatus>),
-    Cancelling(StopFor),
-    Stop(StopFor),
-    ControlFirst(Box<Result<CancelEvidence, BackendError>>),
-    ExportRecord {
-        until_stop: bool,
-    },
-    Export {
-        until_stop: bool,
-    },
-    ExportStops(Box<JobError>),
-    ExportIntent(Box<JobError>),
-    CaptureCancelling,
-    Control,
-    Collect,
-    Logs,
-    Report,
-    StoreRecord,
-    Store(Arc<JobRecord>),
-    FailRecord(Box<JobError>),
-    Progress(Box<JobResultPayload>),
-    /// The success write of this result.
-    Completed(Box<JobResultPayload>),
-    Receipt(ReceiptFor),
-    /// The attempt control of a job whose receipt settles it, for its output record.
-    ReceiptControl,
-    TableRecord,
-    Table,
-    /// A child that ends the operation.
-    Last,
-}
-
-/// Why the backend is told to stop the attempt.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum StopFor {
-    Cancel,
-    Session(EndReason),
-    Walltime,
-}
-
 type FinalNext = Result<Next<()>, IoError>;
 
 /// Settles an attempt from the evidence of its end: exports and records its outputs when it
@@ -173,9 +83,56 @@ pub struct FinalizeOperation {
     step: Step,
 }
 
-/// A job row that could not be read is a fault for a later pass, never an absent row.
-fn unreadable(error: JobMutationError) -> JobError {
-    JobError::retryable(format!("the job record is not readable: {error}"))
+impl Operation for FinalizeOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> FinalNext {
+        let scope = self.scope.clone();
+        match self.goal.take() {
+            Some(FinalizeGoal::Attempt(result)) => {
+                let read = read_job_record(scope.job_id);
+                self.call(Step::Intent(Box::new(result)), IoCall::child(read))
+            }
+            Some(FinalizeGoal::Cancel) | None => self.cancel(),
+            Some(FinalizeGoal::Committed) => self.read_receipt(ReceiptFor::Settle),
+            Some(FinalizeGoal::Session(reason)) => self.stop_attempt(StopFor::Session(reason)),
+            Some(FinalizeGoal::Walltime) => self.stop_attempt(StopFor::Walltime),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> FinalNext {
+        match std::mem::replace(&mut self.step, Step::Last) {
+            Step::Intent(attempt) => self.intent_answered(result, *attempt),
+            Step::Started(status) => self.start_recorded(result, *status),
+            Step::Cancelling(reason) => self.cancelling_written(result, reason),
+            Step::Stop(reason) => self.stop_answered(result, reason),
+            Step::ControlFirst(evidence) => self.cancel_control_read(result, *evidence),
+            Step::ExportRecord { until_stop } => self.export_record_read(result, until_stop),
+            Step::Export { until_stop } => self.export_answered(result, until_stop),
+            Step::ExportStops(error) => self.export_stops_read(result, error),
+            Step::ExportIntent(error) => self.export_intent_read(result, *error),
+            Step::CaptureCancelling => self.capture_cancel_written(result),
+            Step::Control => self.control_answered(result),
+            Step::Collect => self.outputs_collected(result),
+            Step::Logs => self.logs_fetched(result),
+            Step::Report => self.report_answered(result),
+            Step::StoreRecord => self.store_record_read(result),
+            Step::Store(record) => self.outputs_stored(result, &record),
+            Step::FailRecord(error) => self.fail_record_read(result, *error),
+            Step::Progress(payload) => self.progress_read(result, payload),
+            Step::Completed(payload) => self.completion_written(result, *payload),
+            Step::Receipt(purpose) => self.receipt_read(purpose, receipt_found(result)?),
+            Step::ReceiptControl => self.receipt_control_read(result),
+            Step::TableRecord => self.table_record_read(result),
+            Step::Table => self.table_committed(result.child::<(), FinishError>()?),
+            Step::Last => self.settlement_ended(result),
+        }
+    }
 }
 
 impl FinalizeOperation {
@@ -658,301 +615,306 @@ impl FinalizeOperation {
             false => self.plan_status(status),
         }
     }
-}
 
-impl Operation for FinalizeOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn intent_answered(
+        &mut self,
+        result: IoResult,
+        attempt: Result<AttemptStatus, BackendError>,
+    ) -> FinalNext {
+        let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(record) => record,
+            Err(error) => return self.park(unreadable(error)),
+        };
+        let cancel_requested = record.is_some_and(|record| record.cancel_requested);
+        self.intent_read(cancel_requested, attempt)
     }
 
-    fn first(&mut self) -> FinalNext {
-        let scope = self.scope.clone();
-        match self.goal.take() {
-            Some(FinalizeGoal::Attempt(result)) => {
-                let read = read_job_record(scope.job_id);
-                self.call(Step::Intent(Box::new(result)), IoCall::child(read))
-            }
-            Some(FinalizeGoal::Cancel) | None => self.cancel(),
-            Some(FinalizeGoal::Committed) => self.read_receipt(ReceiptFor::Settle),
-            Some(FinalizeGoal::Session(reason)) => self.stop_attempt(StopFor::Session(reason)),
-            Some(FinalizeGoal::Walltime) => self.stop_attempt(StopFor::Walltime),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> FinalNext {
-        let scope = self.scope.clone();
-        match std::mem::replace(&mut self.step, Step::Last) {
-            Step::Intent(attempt) => {
-                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(record) => record,
-                    Err(error) => return self.park(unreadable(error)),
-                };
-                let cancel_requested = record.is_some_and(|record| record.cancel_requested);
-                self.intent_read(cancel_requested, *attempt)
-            }
-            Step::Started(status) => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(_) => self.judge(self.pending_cancel, *status),
-                Err(error) => {
-                    warn!(job_id = %scope.job_id, error = %error, "Attempt start evidence write failed");
-                    Ok(Next::Done(()))
-                }
-            },
-            // A re-entry may already be cancelling, so this write may lose harmlessly.
-            Step::Cancelling(reason) => {
-                let _ = result.child::<JobRecord, JobMutationError>()?;
-                self.call(Step::Stop(reason), scope.backend(ComputeRequest::Cancel))
-            }
-            Step::Stop(reason) => {
-                let evidence = match compute_answer(result)? {
-                    ComputeAnswer::Cancelled(evidence) => evidence,
-                    _ => Err(BackendError::Unavailable("no backend".to_string())),
-                };
-                match reason {
-                    // The identity is only needed to record outputs, so the stop comes first.
-                    StopFor::Cancel => {
-                        let epoch = scope.fence.attempt_epoch;
-                        let read = read_attempt_control(scope.job_id, epoch);
-                        let step = Step::ControlFirst(Box::new(evidence));
-                        self.call(step, IoCall::child(read))
-                    }
-                    other => self.plan_stopped(other, evidence),
-                }
-            }
-            Step::ControlFirst(evidence) => {
-                self.control_read(result)?;
-                if self.control.is_none() {
-                    return self.control_failed();
-                }
-                self.plan_cancelled(*evidence)
-            }
-            Step::ExportRecord { until_stop } => {
-                match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(Some(record)) => {
-                        let capture = scope.capture(&Arc::new(record), until_stop);
-                        let Some(capture) = capture else {
-                            let error = JobError::permanent("output capture needs a net handle");
-                            return self.fail_empty(Some(0), error);
-                        };
-                        let capture = CaptureOutputsOperation::new(capture);
-                        let step = Step::Export { until_stop };
-                        self.call(step, IoCall::child(capture))
-                    }
-                    Ok(None) => Ok(Next::Done(())),
-                    Err(error) => {
-                        let message = format!("output job lookup failed: {error}");
-                        self.park(JobError::retryable(message))
-                    }
-                }
-            }
-            Step::Export { until_stop } => {
-                match result.child::<Vec<OutputObject>, JobError>()? {
-                    Ok(outputs) => {
-                        self.captured = outputs;
-                        self.next_task()
-                    }
-                    // The cancel path itself captures what finished before the cancel.
-                    Err(error) if !until_stop => {
-                        info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
-                        self.cancel_capture()
-                    }
-                    Err(error) => self.call(Step::ExportStops(Box::new(error)), stops_call()),
-                }
-            }
-            Step::ExportStops(error) => match result.event()? {
-                Event::Job(JobEvent::Stops(stops)) if stops.cancelled => {
-                    info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
-                    self.cancel_capture()
-                }
-                _ => {
-                    let read = read_job_record(scope.job_id);
-                    self.call(Step::ExportIntent(error), IoCall::child(read))
-                }
-            },
-            Step::ExportIntent(error) => {
-                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(record) => record,
-                    Err(read) => return self.park(unreadable(read)),
-                };
-                match record.is_some_and(|record| record.cancel_requested) {
-                    true => {
-                        info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
-                        self.cancel_capture()
-                    }
-                    false => self.capture_failed(*error),
-                }
-            }
-            Step::CaptureCancelling => {
-                let _ = result.child::<JobRecord, JobMutationError>()?;
-                let bucket = &scope.bucket;
-                let result = execution_result(bucket, Some(0), Vec::new(), LogTails::default());
-                self.end(RunEnding::Cancel { result })
-            }
-            Step::Control => {
-                self.control_read(result)?;
-                if self.control.is_none() {
-                    return self.control_failed();
-                }
-                self.next_task()
-            }
-            Step::Collect => match result.child::<Vec<OutputObject>, JobError>()? {
-                Ok(outputs) => {
-                    // A plan with a merge keeps both lists; any other keeps the inventory.
-                    match self.plan.front() {
-                        Some(Task::Merge) => self.inventoried = outputs,
-                        _ => self.outputs = outputs,
-                    }
-                    self.next_task()
-                }
-                Err(error) if error.kind == JobErrorKind::Permanent => {
-                    warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed permanently; failing");
-                    self.fail_or_park(error)
-                }
-                Err(error) => {
-                    warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed; parking");
-                    self.park(error)
-                }
-            },
-            Step::Logs => match compute_answer(result)? {
-                ComputeAnswer::Logs(Ok(logs)) => {
-                    self.logs = logs;
-                    self.next_task()
-                }
-                ComputeAnswer::Logs(Err(error)) => {
-                    warn!(job_id = %scope.job_id, error = %error, "Container log capture failed");
-                    let message = format!("container log capture failed: {error}");
-                    self.park(JobError::retryable(message))
-                }
-                _ => self.park(JobError::retryable(
-                    "container log capture failed: backend unavailable",
-                )),
-            },
-            Step::Report => {
-                let _ = result.child::<(), IoError>()?;
-                self.next_task()
-            }
-            Step::StoreRecord => match result.child::<Option<JobRecord>, JobMutationError>()? {
-                Ok(Some(record)) => {
-                    let control = self.control.as_ref().ok_or(IoError::Unfinished)?;
-                    let Some(JobResultPayload::Execution { outputs, .. }) = &self.result else {
-                        return Ok(Next::Done(()));
-                    };
-                    let store = StoreOutputsOperation::new(
-                        &record,
-                        control,
-                        outputs,
-                        scope.wiring.serving,
-                        self.now_ms,
-                    );
-                    self.call(Step::Store(Arc::new(record)), IoCall::child(store))
-                }
-                _ => self.park(JobError::retryable("output record job lookup failed")),
-            },
-            // A success whose immutable output record is not durable must never be published.
-            Step::Store(record) => match result.child::<[u8; 32], JobError>()? {
-                Ok(digest) => {
-                    if let Some(result) = self.result.as_mut() {
-                        name_output_record(result, digest);
-                    }
-                    self.next_task()
-                }
-                Err(error) if error.kind == JobErrorKind::Permanent => {
-                    warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output record store failed; failing");
-                    let bucket = job_bucket(&record);
-                    let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
-                    self.end(RunEnding::Fail { error, result })
-                }
-                Err(error) => self.park(error),
-            },
-            Step::FailRecord(error) => match result
-                .child::<Option<JobRecord>, JobMutationError>()?
-            {
-                Ok(Some(record)) => {
-                    let bucket = job_bucket(&record);
-                    let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
-                    self.end(RunEnding::Fail {
-                        error: *error,
-                        result,
-                    })
-                }
-                _ => self.park(*error),
-            },
-            Step::Progress(payload) => {
-                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(record) => record,
-                    Err(error) => return self.park(unreadable(error)),
-                };
-                let progress =
-                    record.map_or_else(|| JobProgress::new("phases"), |record| record.progress);
-                let success = RunSuccess {
-                    result: (*payload).clone(),
-                    progress,
-                    now_ms: self.now_ms,
-                };
-                let write = complete_execution(scope.job_id, scope.token, success);
-                self.call(Step::Completed(payload), IoCall::child(write))
-            }
-            Step::Completed(payload) => {
-                match result.child::<ExecutionCompleteOutcome, JobMutationError>()? {
-                    Ok(ExecutionCompleteOutcome::Completed(record)) => {
-                        let settle = scope.settle(self.now_ms);
-                        let announce = AnnounceTerminalOperation::new(record, settle);
-                        self.call(Step::Last, IoCall::child(announce))
-                    }
-                    // A table job is committed by now, so a late cancel settles it as succeeded.
-                    Ok(ExecutionCompleteOutcome::CancelRequested(_)) if self.table_job() => {
-                        self.end(RunEnding::Complete { result: *payload })
-                    }
-                    Ok(ExecutionCompleteOutcome::CancelRequested(_)) => {
-                        *self = Self::new(scope, FinalizeGoal::Cancel).with_clock(self.now_ms);
-                        self.stop_attempt(StopFor::Cancel)
-                    }
-                    Err(error) => {
-                        warn!(job_id = %scope.job_id, error = %error, "Execution complete write failed");
-                        Ok(Next::Done(()))
-                    }
-                }
-            }
-            Step::Receipt(purpose) => {
-                let found = receipt_found(result)?;
-                self.receipt_read(purpose, found)
-            }
-            Step::ReceiptControl => {
-                let read = match result.child::<Option<AttemptControl>, JobMutationError>()? {
-                    Ok(read) => read,
-                    Err(error) => return self.park(unreadable(error)),
-                };
-                let Some(digest) = read.and_then(|control| control.output_record) else {
-                    return self.park(JobError::retryable(
-                        "the committed run has no output record",
-                    ));
-                };
-                let mut result =
-                    execution_result(&scope.bucket, Some(0), Vec::new(), LogTails::default());
-                name_output_record(&mut result, digest);
-                self.end(RunEnding::Complete { result })
-            }
-            Step::TableRecord => match result.child::<Option<JobRecord>, JobMutationError>()? {
-                Ok(Some(record)) => self.commit_table(record),
-                _ => self.park(JobError::retryable("table job lookup failed")),
-            },
-            Step::Table => {
-                let answer = result.child::<(), FinishError>()?;
-                self.table_committed(answer)
-            }
-            Step::Last => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(job_id = %scope.job_id, %error, "Attempt settlement failed");
-                }
+    fn start_recorded(&mut self, result: IoResult, status: AttemptStatus) -> FinalNext {
+        match result.child::<JobRecord, JobMutationError>()? {
+            Ok(_) => self.judge(self.pending_cancel, status),
+            Err(error) => {
+                warn!(job_id = %self.scope.job_id, error = %error, "Attempt start evidence write failed");
                 Ok(Next::Done(()))
             }
         }
     }
-}
 
-impl FinalizeOperation {
+    fn cancelling_written(&mut self, result: IoResult, reason: StopFor) -> FinalNext {
+        // A re-entry may already be cancelling, so this write may lose harmlessly.
+        let _ = result.child::<JobRecord, JobMutationError>()?;
+        let stop = self.scope.backend(ComputeRequest::Cancel);
+        self.call(Step::Stop(reason), stop)
+    }
+
+    fn stop_answered(&mut self, result: IoResult, reason: StopFor) -> FinalNext {
+        let evidence = match compute_answer(result)? {
+            ComputeAnswer::Cancelled(evidence) => evidence,
+            _ => Err(BackendError::Unavailable("no backend".to_string())),
+        };
+        match reason {
+            // The identity is only needed to record outputs, so the stop comes first.
+            StopFor::Cancel => {
+                let epoch = self.scope.fence.attempt_epoch;
+                let read = read_attempt_control(self.scope.job_id, epoch);
+                let step = Step::ControlFirst(Box::new(evidence));
+                self.call(step, IoCall::child(read))
+            }
+            other => self.plan_stopped(other, evidence),
+        }
+    }
+
+    fn cancel_control_read(
+        &mut self,
+        result: IoResult,
+        evidence: Result<CancelEvidence, BackendError>,
+    ) -> FinalNext {
+        self.control_read(result)?;
+        if self.control.is_none() {
+            return self.control_failed();
+        }
+        self.plan_cancelled(evidence)
+    }
+
+    fn export_record_read(&mut self, result: IoResult, until_stop: bool) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => {
+                let capture = self.scope.capture(&Arc::new(record), until_stop);
+                let Some(capture) = capture else {
+                    let error = JobError::permanent("output capture needs a net handle");
+                    return self.fail_empty(Some(0), error);
+                };
+                let capture = CaptureOutputsOperation::new(capture);
+                let step = Step::Export { until_stop };
+                self.call(step, IoCall::child(capture))
+            }
+            Ok(None) => Ok(Next::Done(())),
+            Err(error) => {
+                let message = format!("output job lookup failed: {error}");
+                self.park(JobError::retryable(message))
+            }
+        }
+    }
+
+    fn export_answered(&mut self, result: IoResult, until_stop: bool) -> FinalNext {
+        match result.child::<Vec<OutputObject>, JobError>()? {
+            Ok(outputs) => {
+                self.captured = outputs;
+                self.next_task()
+            }
+            // The cancel path itself captures what finished before the cancel.
+            Err(error) if !until_stop => {
+                info!(job_id = %self.scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
+                self.cancel_capture()
+            }
+            Err(error) => self.call(Step::ExportStops(Box::new(error)), stops_call()),
+        }
+    }
+
+    fn export_stops_read(&mut self, result: IoResult, error: Box<JobError>) -> FinalNext {
+        match result.event()? {
+            Event::Job(JobEvent::Stops(stops)) if stops.cancelled => {
+                info!(job_id = %self.scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
+                self.cancel_capture()
+            }
+            _ => {
+                let read = read_job_record(self.scope.job_id);
+                self.call(Step::ExportIntent(error), IoCall::child(read))
+            }
+        }
+    }
+
+    fn export_intent_read(&mut self, result: IoResult, error: JobError) -> FinalNext {
+        let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(record) => record,
+            Err(read) => return self.park(unreadable(read)),
+        };
+        match record.is_some_and(|record| record.cancel_requested) {
+            true => {
+                info!(job_id = %self.scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
+                self.cancel_capture()
+            }
+            false => self.capture_failed(error),
+        }
+    }
+
+    fn capture_cancel_written(&mut self, result: IoResult) -> FinalNext {
+        let _ = result.child::<JobRecord, JobMutationError>()?;
+        let bucket = &self.scope.bucket;
+        let result = execution_result(bucket, Some(0), Vec::new(), LogTails::default());
+        self.end(RunEnding::Cancel { result })
+    }
+
+    fn control_answered(&mut self, result: IoResult) -> FinalNext {
+        self.control_read(result)?;
+        if self.control.is_none() {
+            return self.control_failed();
+        }
+        self.next_task()
+    }
+
+    fn outputs_collected(&mut self, result: IoResult) -> FinalNext {
+        let scope = self.scope.clone();
+        match result.child::<Vec<OutputObject>, JobError>()? {
+            Ok(outputs) => {
+                // A plan with a merge keeps both lists; any other keeps the inventory.
+                match self.plan.front() {
+                    Some(Task::Merge) => self.inventoried = outputs,
+                    _ => self.outputs = outputs,
+                }
+                self.next_task()
+            }
+            Err(error) if error.kind == JobErrorKind::Permanent => {
+                warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed permanently; failing");
+                self.fail_or_park(error)
+            }
+            Err(error) => {
+                warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed; parking");
+                self.park(error)
+            }
+        }
+    }
+
+    fn logs_fetched(&mut self, result: IoResult) -> FinalNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Logs(Ok(logs)) => {
+                self.logs = logs;
+                self.next_task()
+            }
+            ComputeAnswer::Logs(Err(error)) => {
+                warn!(job_id = %self.scope.job_id, error = %error, "Container log capture failed");
+                let message = format!("container log capture failed: {error}");
+                self.park(JobError::retryable(message))
+            }
+            _ => self.park(JobError::retryable(
+                "container log capture failed: backend unavailable",
+            )),
+        }
+    }
+
+    fn report_answered(&mut self, result: IoResult) -> FinalNext {
+        let _ = result.child::<(), IoError>()?;
+        self.next_task()
+    }
+
+    fn store_record_read(&mut self, result: IoResult) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => {
+                let control = self.control.as_ref().ok_or(IoError::Unfinished)?;
+                let Some(JobResultPayload::Execution { outputs, .. }) = &self.result else {
+                    return Ok(Next::Done(()));
+                };
+                let store = StoreOutputsOperation::new(
+                    &record,
+                    control,
+                    outputs,
+                    self.scope.wiring.serving,
+                    self.now_ms,
+                );
+                self.call(Step::Store(Arc::new(record)), IoCall::child(store))
+            }
+            _ => self.park(JobError::retryable("output record job lookup failed")),
+        }
+    }
+
+    /// A success whose immutable output record is not durable must never be published.
+    fn outputs_stored(&mut self, result: IoResult, record: &JobRecord) -> FinalNext {
+        match result.child::<[u8; 32], JobError>()? {
+            Ok(digest) => {
+                if let Some(result) = self.result.as_mut() {
+                    name_output_record(result, digest);
+                }
+                self.next_task()
+            }
+            Err(error) if error.kind == JobErrorKind::Permanent => {
+                let scope = &self.scope;
+                warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output record store failed; failing");
+                let bucket = job_bucket(record);
+                let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
+                self.end(RunEnding::Fail { error, result })
+            }
+            Err(error) => self.park(error),
+        }
+    }
+
+    fn fail_record_read(&mut self, result: IoResult, error: JobError) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => {
+                let bucket = job_bucket(&record);
+                let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
+                self.end(RunEnding::Fail { error, result })
+            }
+            _ => self.park(error),
+        }
+    }
+
+    fn progress_read(&mut self, result: IoResult, payload: Box<JobResultPayload>) -> FinalNext {
+        let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(record) => record,
+            Err(error) => return self.park(unreadable(error)),
+        };
+        let progress = record.map_or_else(|| JobProgress::new("phases"), |record| record.progress);
+        let success = RunSuccess {
+            result: (*payload).clone(),
+            progress,
+            now_ms: self.now_ms,
+        };
+        let write = complete_execution(self.scope.job_id, self.scope.token, success);
+        self.call(Step::Completed(payload), IoCall::child(write))
+    }
+
+    fn completion_written(&mut self, result: IoResult, payload: JobResultPayload) -> FinalNext {
+        let scope = self.scope.clone();
+        match result.child::<ExecutionCompleteOutcome, JobMutationError>()? {
+            Ok(ExecutionCompleteOutcome::Completed(record)) => {
+                let settle = scope.settle(self.now_ms);
+                let announce = AnnounceTerminalOperation::new(record, settle);
+                self.call(Step::Last, IoCall::child(announce))
+            }
+            // A table job is committed by now, so a late cancel settles it as succeeded.
+            Ok(ExecutionCompleteOutcome::CancelRequested(_)) if self.table_job() => {
+                self.end(RunEnding::Complete { result: payload })
+            }
+            Ok(ExecutionCompleteOutcome::CancelRequested(_)) => {
+                *self = Self::new(scope, FinalizeGoal::Cancel).with_clock(self.now_ms);
+                self.stop_attempt(StopFor::Cancel)
+            }
+            Err(error) => {
+                warn!(job_id = %scope.job_id, error = %error, "Execution complete write failed");
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn receipt_control_read(&mut self, result: IoResult) -> FinalNext {
+        let read = match result.child::<Option<AttemptControl>, JobMutationError>()? {
+            Ok(read) => read,
+            Err(error) => return self.park(unreadable(error)),
+        };
+        let Some(digest) = read.and_then(|control| control.output_record) else {
+            return self.park(JobError::retryable(
+                "the committed run has no output record",
+            ));
+        };
+        let bucket = &self.scope.bucket;
+        let mut result = execution_result(bucket, Some(0), Vec::new(), LogTails::default());
+        name_output_record(&mut result, digest);
+        self.end(RunEnding::Complete { result })
+    }
+
+    fn table_record_read(&mut self, result: IoResult) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => self.commit_table(record),
+            _ => self.park(JobError::retryable("table job lookup failed")),
+        }
+    }
+
+    fn settlement_ended(&mut self, result: IoResult) -> FinalNext {
+        if let Err(error) = result.child::<(), IoError>()? {
+            warn!(job_id = %self.scope.job_id, %error, "Attempt settlement failed");
+        }
+        Ok(Next::Done(()))
+    }
+
     fn with_clock(mut self, now_ms: u64) -> Self {
         self.now_ms = now_ms;
         self
@@ -986,6 +948,101 @@ impl FinalizeOperation {
             .unwrap_or_else(|| JobError::retryable("attempt control lookup failed"));
         self.park(error)
     }
+}
+
+/// One piece of work left before the terminal write.
+#[derive(Debug, PartialEq)]
+enum Task {
+    /// Exports the file outputs; with `until_stop` a job stop ends the export.
+    Export {
+        until_stop: bool,
+    },
+    /// Keeps a plugin task's report before any export can see the container's files.
+    PluginReport,
+    Control,
+    Collect,
+    Merge,
+    Logs,
+    Check,
+    Report(EndReason),
+    Store,
+    /// Commits a table job, unless its receipt shows the commit already happened.
+    Table,
+    /// Reads the receipt of a table job whose run is being cancelled or settled.
+    Receipt(ReceiptFor),
+    Finish(Finish),
+}
+
+/// What a table job's receipt is read for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReceiptFor {
+    Commit,
+    /// A cancel that has not stopped the attempt yet: without a receipt the stop goes on.
+    CancelFirst,
+    /// A stopped cancelled attempt: a receipt still makes it a success.
+    Cancelled,
+    /// A recovery that found the receipt first.
+    Settle,
+}
+
+/// The terminal write that ends the plan.
+#[derive(Debug, PartialEq)]
+enum Finish {
+    /// Success, unless a cancel committed first.
+    Execution,
+    /// Success of a run whose cancel came too late to stop it.
+    AfterCancel,
+    Fail(JobError),
+    Cancel,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Reads the job's cancel intent before an attempt result is judged.
+    Intent(Box<Result<AttemptStatus, BackendError>>),
+    Started(Box<AttemptStatus>),
+    Cancelling(StopFor),
+    Stop(StopFor),
+    ControlFirst(Box<Result<CancelEvidence, BackendError>>),
+    ExportRecord {
+        until_stop: bool,
+    },
+    Export {
+        until_stop: bool,
+    },
+    ExportStops(Box<JobError>),
+    ExportIntent(Box<JobError>),
+    CaptureCancelling,
+    Control,
+    Collect,
+    Logs,
+    Report,
+    StoreRecord,
+    Store(Arc<JobRecord>),
+    FailRecord(Box<JobError>),
+    Progress(Box<JobResultPayload>),
+    /// The success write of this result.
+    Completed(Box<JobResultPayload>),
+    Receipt(ReceiptFor),
+    /// The attempt control of a job whose receipt settles it, for its output record.
+    ReceiptControl,
+    TableRecord,
+    Table,
+    /// A child that ends the operation.
+    Last,
+}
+
+/// Why the backend is told to stop the attempt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopFor {
+    Cancel,
+    Session(EndReason),
+    Walltime,
+}
+
+/// A job row that could not be read is a fault for a later pass, never an absent row.
+fn unreadable(error: JobMutationError) -> JobError {
+    JobError::retryable(format!("the job record is not readable: {error}"))
 }
 
 /// Name the durable output record on a terminal success result.

@@ -12,11 +12,11 @@ use smallvec::smallvec;
 use tracing::warn;
 
 use crate::effects::{
-    BlobEffect, Effect, EffectGroup, GroupForm, IterStart, StagingSourceEffect, StorageEffect,
-    abort_effects,
+    BlobEffect, Effect, EffectGroup, GroupForm, IterStart, NetEffect, StagingSourceEffect,
+    StorageEffect, abort_effects,
 };
 use crate::errors::StorageError;
-use crate::events::{BlobEvent, Event, GroupEvent, StagingSourceEvent, StorageEvent};
+use crate::events::{BlobEvent, Event, GroupEvent, NetEvent, StagingSourceEvent, StorageEvent};
 use crate::keyspaces::USAGE_STATS_KEYSPACE;
 use crate::operation::{
     AfterConflict, HoldScope, Operation, SubOperation, TransactionMode, boxed_retry,
@@ -24,6 +24,7 @@ use crate::operation::{
 };
 use crate::structs::storage::distribution::accounting::RangeCounters;
 use crate::structs::storage::usage::{BucketDelta, UsageDelta};
+use crate::task::{TaskEffect, TaskEvent};
 use crate::types::{Effects, Key, KeySpace, TxnId, Value};
 
 /// One I/O request of an operation. Storage reads, pages, writes and deletes run in the
@@ -110,6 +111,16 @@ impl IoCall {
     /// Runs `effect` on the staging-source adapter; answered by [`IoResult::staging`].
     pub fn staging(effect: StagingSourceEffect) -> Self {
         Self::Effect(Box::new(Effect::staging(effect)))
+    }
+
+    /// Runs `effect` on the net adapter; answered by [`IoResult::net`].
+    pub fn net(effect: NetEffect) -> Self {
+        Self::Effect(Box::new(Effect::Net(effect)))
+    }
+
+    /// Runs `effect` on the task adapter; answered by [`IoResult::task`].
+    pub fn task(effect: TaskEffect) -> Self {
+        Self::Effect(Box::new(Effect::Task(effect)))
     }
 
     /// Runs `operation` as a child; its result comes back as [`IoResult::Child`].
@@ -346,6 +357,22 @@ impl IoResult {
         match self.event()? {
             Event::StagingSource(event) => Ok(*event),
             other => Err(unexpected("a staging source event", other.label())),
+        }
+    }
+
+    /// The net event that answered an [`IoCall::net`] call.
+    pub fn net(self) -> Result<NetEvent, IoError> {
+        match self.event()? {
+            Event::Net(event) => Ok(event),
+            other => Err(unexpected("a net event", other.label())),
+        }
+    }
+
+    /// The task event that answered an [`IoCall::task`] call.
+    pub fn task(self) -> Result<TaskEvent, IoError> {
+        match self.event()? {
+            Event::Task(event) => Ok(event),
+            other => Err(unexpected("a task event", other.label())),
         }
     }
 }

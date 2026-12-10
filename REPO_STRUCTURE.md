@@ -177,11 +177,15 @@ crates remain forbidden even as dev-dependencies. The current state:
 
 1. Define the input, output, error and a private state enum in
    `domain/ops-<group>/src/<area>/<verb>.rs`. Keep `Output` one domain value; failure
-   belongs in the error type.
+   belongs in the error type. Carry runner and storage failures as
+   `Io(#[from] IoError)`. Hold the data of each phase in a named struct (`STYLE.md`
+   section 9).
 2. Implement `Operation` (`domain/core/src/operation.rs`): `first`, `next`, and as
    needed `transaction`, `hold_scope`, `abort`, `stamp`, `seed`, `on_conflict`,
    and `expected_error` for ordinary client outcomes such as not found. `next`
-   rejects any result that does not fit the current state.
+   rejects any result that does not fit the current state. Keep `next` a short
+   transition map that hands each multi-step phase to a named method (`STYLE.md`
+   section 6). `expected_error` treats `Io(_)` and `Storage(_)` as unexpected.
 3. Test it with state and result combinations and no runtime: the success path,
    every error result, unexpected results, `abort` in every phase, and the exact
    calls of each step.

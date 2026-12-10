@@ -34,6 +34,597 @@ use super::creator_auth;
 use super::data::{DataCall, ObjectAccessOperation, Target, bucket_answer};
 use crate::workflows::CatalogError;
 
+/// Answers a stat or a chunk read of an object another node holds; a listing there is refused.
+#[derive(Debug, PartialEq)]
+pub struct RemoteReadOperation {
+    run: WorkflowRunRecord,
+    target: Target,
+    /// Original link pin that must pass READ before reading a resolved target.
+    link_pin: Option<Target>,
+    /// Requested directory `(holder, bucket, key)` kept before resolving precaptured markers.
+    dir_target: Option<(NodeId, String, String)>,
+    /// Admitted version of the requested address (preserves link version across multi-chunk reads).
+    reported_version: Option<Ulid>,
+    node: NodeId,
+    call: DataCall,
+    size: u64,
+    step: RemoteStep,
+}
+
+type RemoteNext = Result<Next<HostRpcResult>, CatalogError>;
+
+impl RemoteReadOperation {
+    pub fn new(run: WorkflowRunRecord, target: Target, node: NodeId, call: DataCall) -> Self {
+        let pinned = pin_directory_child(&run, target, run.node_id);
+        let (pin, target) = resolve_pin(&run, pinned.clone(), run.node_id);
+        let is_alias = is_link_alias(&pin, &target, run.node_id);
+        // A resolved standalone file or link takes precedence over folder fallback on unversioned
+        // Stat, while explicit trailing-slash directory markers stay on the folder auth path.
+        let dir_target = match &call {
+            DataCall::List { .. } => Some((
+                pinned.node.unwrap_or(node),
+                pinned.bucket.clone(),
+                pinned.key.clone(),
+            )),
+            DataCall::Stat { .. }
+                if pinned.version.is_none()
+                    && (pinned.key.ends_with('/') || pin.version.is_none()) =>
+            {
+                Some((
+                    pinned.node.unwrap_or(node),
+                    pinned.bucket.clone(),
+                    pinned.key.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let reported_version = pin.version;
+        // Keep `link_pin` whenever `is_alias` is true; folder Stat returns early if checks exist.
+        let link_pin = is_alias.then_some(pin);
+        let node = target.node.unwrap_or(node);
+        Self {
+            run,
+            target,
+            link_pin,
+            dir_target,
+            reported_version,
+            node,
+            call,
+            size: 0,
+            step: RemoteStep::Head,
+        }
+    }
+}
+
+impl Operation for RemoteReadOperation {
+    type Output = HostRpcResult;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> RemoteNext {
+        if matches!(self.call, DataCall::List { .. }) {
+            let Some((holder, bucket, key)) = self.dir_target.clone() else {
+                return Err(IoError::Unfinished.into());
+            };
+            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
+            if checks.is_empty() {
+                return Self::failed(ContractError::unsupported(format!(
+                    "a folder on node {holder} is not listed from here"
+                )));
+            }
+            return self.next_dir_auth(AuthDir {
+                stat: false,
+                holder,
+                bucket,
+                pending: checks.into(),
+                checking: None,
+                allowed: BTreeMap::new(),
+                any_allowed: false,
+            });
+        }
+        if matches!(self.call, DataCall::Stat { .. })
+            && let Some((holder, bucket, key)) = self.dir_target.clone()
+        {
+            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
+            if !checks.is_empty() {
+                return self.next_dir_auth(AuthDir {
+                    stat: true,
+                    holder,
+                    bucket,
+                    pending: checks.into(),
+                    checking: None,
+                    allowed: BTreeMap::new(),
+                    any_allowed: false,
+                });
+            }
+        }
+        if let Some(pin) = self.link_pin.clone() {
+            let holder = pin.node.unwrap_or(self.run.node_id);
+            if holder == self.run.node_id {
+                let access = ObjectAccessOperation::new(
+                    &creator_auth(&self.run),
+                    self.run.node_id,
+                    (&pin.bucket, &pin.key),
+                    Permission::READ,
+                )
+                .owned(pin.owned);
+                self.step = RemoteStep::PinCheck(PinPhase::LocalAccess(pin));
+                return Ok(Next::Call(IoCall::child(access)));
+            }
+            let Some(check) = link_check(&self.run, holder, &pin) else {
+                return Self::failed(ContractError::invalid(
+                    "an object on another node is read by its exact version",
+                ));
+            };
+            self.step = RemoteStep::PinCheck(PinPhase::Remote);
+            return Ok(Next::Call(check));
+        }
+        self.start_head()
+    }
+
+    fn next(&mut self, result: IoResult) -> RemoteNext {
+        match std::mem::replace(&mut self.step, RemoteStep::Head) {
+            RemoteStep::PinCheck(PinPhase::Remote) => self.pin_authorized(result),
+            RemoteStep::PinCheck(PinPhase::LocalAccess(pin)) => self.pin_access(pin, result),
+            RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin)) => self.pin_encryption(pin, result),
+            RemoteStep::PinCheck(PinPhase::LocalHead) => self.pin_exists(result),
+            RemoteStep::Head => match read_answer(result)? {
+                Ok(BaoReadOutput::Metadata { size, hashes, .. })
+                | Ok(BaoReadOutput::Stream { size, hashes, .. }) => self.headed(size, &hashes),
+                Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
+                Err(error) => Self::failed(error),
+            },
+            RemoteStep::Read => self.collect_chunk(result),
+            RemoteStep::Collect => self.answer_chunk(result),
+            RemoteStep::AuthList(state) => self.check_entry(*state, result),
+        }
+    }
+}
+
+impl RemoteReadOperation {
+    fn start_head(&mut self) -> RemoteNext {
+        let Some(head) = exact_read(&self.run, self.node, self.target.clone(), (true, None)) else {
+            return Self::failed(ContractError::invalid(
+                "an object on another node is read by its exact version",
+            ));
+        };
+        self.step = RemoteStep::Head;
+        Ok(Next::Call(head))
+    }
+
+    fn head_pin(&mut self, pin: Target) -> RemoteNext {
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: pin.bucket,
+            key: pin.key,
+            version_id: pin.version,
+        });
+        self.step = RemoteStep::PinCheck(PinPhase::LocalHead);
+        Ok(Next::Call(IoCall::child(head)))
+    }
+
+    /// Reads the target once its holder authorized READ on the link pin; a stat of a pin the
+    /// holder does not find answers no entry.
+    fn pin_authorized(&mut self, result: IoResult) -> RemoteNext {
+        match result.child::<BaoReadOutput, BaoReadError>()? {
+            Ok(BaoReadOutput::Authorized) => self.start_head(),
+            Ok(_) => Err(IoError::Unfinished.into()),
+            Err(BaoReadError::Refused(BaoReadRefusal::NotFound))
+                if matches!(self.call, DataCall::Stat { .. }) =>
+            {
+                Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+            }
+            Err(BaoReadError::Refused(refusal)) => Self::failed(refusal_error(refusal)),
+            Err(error) => Self::failed(ContractError::internal(error.to_string())),
+        }
+    }
+
+    /// With READ on a local link pin, reads its bucket's encryption unless the run is protected
+    /// or owns the pin, then heads the pin. A stat that finds no pin answers no entry.
+    fn pin_access(&mut self, pin: Target, result: IoResult) -> RemoteNext {
+        match bucket_answer(result) {
+            Ok(_) if !self.run.protected && !pin.owned => {
+                let key = Key::from(pin.bucket.as_bytes().to_vec());
+                self.step = RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin));
+                Ok(Next::Call(IoCall::Read(vec![(
+                    BUCKET_ENCRYPTION_KEYSPACE,
+                    key,
+                )])))
+            }
+            Ok(_) => self.head_pin(pin),
+            Err(CatalogError::NotFound) if matches!(self.call, DataCall::Stat { .. }) => {
+                Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+            }
+            Err(error) => Self::failed(super::data::refusal(error, self.call.address())?),
+        }
+    }
+
+    /// Refuses an encrypted input to an unprotected run; else heads the pin.
+    fn pin_encryption(&mut self, pin: Target, result: IoResult) -> RemoteNext {
+        let row = result.value()?;
+        let settings = BucketEncryption::from_row(row.as_deref())
+            .map_err(|error| CatalogError::Storage(error.to_string()))?;
+        if settings.is_encrypted() {
+            Self::failed(ContractError::Denied {
+                message: "encrypted inputs require a protected workflow run".into(),
+            })
+        } else {
+            self.head_pin(pin)
+        }
+    }
+
+    /// Reads the target once the local link pin exists; a stat of a missing pin answers no
+    /// entry.
+    fn pin_exists(&mut self, result: IoResult) -> RemoteNext {
+        match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(_) => self.start_head(),
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) if matches!(self.call, DataCall::Stat { .. }) => {
+                Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+            }
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => Self::failed(ContractError::NotFound {
+                message: format!("{} does not exist", self.call.address()),
+            }),
+            Err(error) => Err(CatalogError::Storage(error.to_string())),
+        }
+    }
+
+    fn failed(error: ContractError) -> RemoteNext {
+        Ok(Next::Done(HostRpcResult::Failed(error)))
+    }
+
+    fn version(&self) -> Option<String> {
+        self.reported_version
+            .or(self.target.version)
+            .map(|version| version.to_string())
+    }
+
+    fn headed(
+        &mut self,
+        size: u64,
+        hashes: &std::collections::HashMap<String, Vec<u8>>,
+    ) -> RemoteNext {
+        self.size = size;
+        let offset = match self.call {
+            DataCall::Stat { .. } => {
+                let entry = StorageEntry {
+                    directory: false,
+                    size,
+                    modified_ms: None,
+                    version: self.version(),
+                    sha256: hashes.get(HASH_SHA256).map(hex::encode),
+                    aruna_id: None,
+                    endpoints: Vec::new(),
+                };
+                return Ok(Next::Done(HostRpcResult::StorageStat {
+                    entry: Some(entry),
+                }));
+            }
+            DataCall::Download { offset, .. } => offset,
+            DataCall::List { .. } => return Err(IoError::Unfinished.into()),
+        };
+        if offset >= size {
+            return Ok(Next::Done(HostRpcResult::StorageChunk {
+                bytes: Vec::new(),
+                eof: true,
+                version: self.version(),
+            }));
+        }
+        let end = size.min(offset.saturating_add(DATA_CHUNK_BYTES as u64));
+        let read = read_call(
+            &self.run,
+            &self.target,
+            self.node,
+            (false, Some(offset..end)),
+        );
+        self.step = RemoteStep::Read;
+        Ok(Next::Call(read.ok_or(IoError::Unfinished)?))
+    }
+
+    /// Collects the chunk the holder streams back.
+    fn collect_chunk(&mut self, result: IoResult) -> RemoteNext {
+        match read_answer(result)? {
+            Ok(BaoReadOutput::Stream { blob, .. }) => {
+                let collect = JobEffect::CollectUpTo {
+                    stream: blob,
+                    limit: DATA_CHUNK_BYTES as u64,
+                };
+                self.step = RemoteStep::Collect;
+                Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(collect)))))
+            }
+            Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
+                Err(IoError::Unfinished.into())
+            }
+            Err(error) => Self::failed(error),
+        }
+    }
+
+    /// Answers the collected chunk; it ends the object when it reaches the object's size.
+    fn answer_chunk(&mut self, result: IoResult) -> RemoteNext {
+        let DataCall::Download { offset, .. } = self.call else {
+            return Err(IoError::Unfinished.into());
+        };
+        let bytes = match result.event()? {
+            Event::Job(JobEvent::CollectedUpTo(Ok(Some(bytes)))) => bytes,
+            Event::Job(JobEvent::CollectedUpTo(other)) => {
+                let message = format!("a remote chunk was not read: {other:?}");
+                return Err(CatalogError::Storage(message));
+            }
+            _ => return Err(crate::workflows::unexpected("JobEvent::CollectedUpTo")),
+        };
+        let eof = offset + bytes.len() as u64 >= self.size;
+        Ok(Next::Done(HostRpcResult::StorageChunk {
+            bytes,
+            eof,
+            version: self.version(),
+        }))
+    }
+
+    fn next_dir_auth(&mut self, mut state: AuthDir) -> RemoteNext {
+        if let Some((key, version, entry)) = state.pending.pop_front() {
+            let pin = Target {
+                bucket: state.bucket.clone(),
+                key,
+                version: Some(version),
+                owned: false,
+                node: Some(state.holder),
+            };
+            let resolved = resolve_precaptured(&self.run, pin.clone(), self.run.node_id);
+            let is_alias = is_link_alias(&pin, &resolved, self.run.node_id);
+            // Check READ on the original pin at its holder before accepting any link target.
+            let (call, phase) = match is_alias {
+                true => (
+                    link_check(&self.run, state.holder, &pin).ok_or(IoError::Unfinished)?,
+                    CheckPhase::LinkPin,
+                ),
+                false => (
+                    exact_read(&self.run, state.holder, pin, (true, None))
+                        .ok_or(IoError::Unfinished)?,
+                    CheckPhase::Remote,
+                ),
+            };
+            state.checking = Some(DirCheck {
+                entry,
+                follow_up: is_alias.then_some(resolved),
+                phase,
+            });
+            self.step = RemoteStep::AuthList(Box::new(state));
+            return Ok(Next::Call(call));
+        }
+        if state.stat {
+            return Ok(Next::Done(HostRpcResult::StorageStat {
+                entry: state.any_allowed.then(super::data::folder_entry),
+            }));
+        }
+        if !state.any_allowed {
+            return Self::failed(ContractError::Denied {
+                message: "the holder refused access to the folder".into(),
+            });
+        }
+        let entries = state
+            .allowed
+            .into_iter()
+            .map(|(name, directory)| ListEntry { name, directory })
+            .collect();
+        Ok(Next::Done(HostRpcResult::StorageList { entries }))
+    }
+
+    /// Applies one access check of a folder entry: its link pin, then the link target at its
+    /// holder or here. A denied entry is left out.
+    fn check_entry(&mut self, mut state: AuthDir, result: IoResult) -> RemoteNext {
+        let check = state.checking.take().ok_or(IoError::Unfinished)?;
+        match check.phase {
+            CheckPhase::LinkPin => match result.child::<BaoReadOutput, BaoReadError>()? {
+                Ok(BaoReadOutput::Authorized) => {
+                    self.follow_entry(state, check.entry, check.follow_up)
+                }
+                Ok(_) => Err(IoError::Unfinished.into()),
+                Err(BaoReadError::Refused(BaoReadRefusal::ReadDenied)) => self.next_dir_auth(state),
+                Err(BaoReadError::Refused(refusal)) => Self::failed(refusal_error(refusal)),
+                Err(error) => Self::failed(ContractError::internal(error.to_string())),
+            },
+            CheckPhase::Remote => match result.child::<BaoReadOutput, BaoReadError>()? {
+                Ok(BaoReadOutput::Metadata { .. }) | Ok(BaoReadOutput::Stream { .. }) => {
+                    self.follow_entry(state, check.entry, check.follow_up)
+                }
+                Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
+                Err(BaoReadError::Refused(BaoReadRefusal::ReadDenied)) => self.next_dir_auth(state),
+                Err(BaoReadError::Refused(refusal)) => Self::failed(refusal_error(refusal)),
+                Err(error) => Self::failed(ContractError::internal(error.to_string())),
+            },
+            CheckPhase::LocalAccess(target) => {
+                self.entry_access(state, check.entry, target, result)
+            }
+            CheckPhase::LocalEncrypt(target) => {
+                let row = result.value()?;
+                let settings = BucketEncryption::from_row(row.as_deref())
+                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
+                if settings.is_encrypted() {
+                    self.next_dir_auth(state)
+                } else {
+                    self.head_local(state, check.entry, target)
+                }
+            }
+            CheckPhase::LocalHead => match result.child::<HeadObjectResult, HeadObjectError>()? {
+                Ok(_) => self.accept_entry(state, check.entry),
+                Err(
+                    HeadObjectError::NoSuchKey
+                    | HeadObjectError::NoSuchVersion
+                    | HeadObjectError::DeleteMarker,
+                ) => Self::failed(ContractError::NotFound {
+                    message: "the link target does not exist".into(),
+                }),
+                Err(error) => Err(CatalogError::Storage(error.to_string())),
+            },
+        }
+    }
+
+    /// Checks the link target of an entry next, or accepts an entry without one.
+    fn follow_entry(
+        &mut self,
+        state: AuthDir,
+        entry: Option<ListEntry>,
+        follow_up: Option<Target>,
+    ) -> RemoteNext {
+        match follow_up {
+            Some(target) => self.check_target(state, entry, target),
+            None => self.accept_entry(state, entry),
+        }
+    }
+
+    /// With READ on a local link target, reads its bucket's encryption unless the run is
+    /// protected or owns the target, then heads it. A target the creator may not read is left out.
+    fn entry_access(
+        &mut self,
+        mut state: AuthDir,
+        entry: Option<ListEntry>,
+        target: Target,
+        result: IoResult,
+    ) -> RemoteNext {
+        match bucket_answer(result) {
+            Ok(_) if !self.run.protected && !target.owned => {
+                let key = Key::from(target.bucket.as_bytes().to_vec());
+                state.checking = Some(DirCheck {
+                    entry,
+                    follow_up: None,
+                    phase: CheckPhase::LocalEncrypt(target),
+                });
+                self.step = RemoteStep::AuthList(Box::new(state));
+                Ok(Next::Call(IoCall::Read(vec![(
+                    BUCKET_ENCRYPTION_KEYSPACE,
+                    key,
+                )])))
+            }
+            Ok(_) => self.head_local(state, entry, target),
+            Err(CatalogError::Forbidden) => self.next_dir_auth(state),
+            Err(CatalogError::NotFound) => Self::failed(ContractError::NotFound {
+                message: format!("{} does not exist", target.key),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn accept_entry(&mut self, mut state: AuthDir, entry: Option<ListEntry>) -> RemoteNext {
+        state.any_allowed = true;
+        if state.stat {
+            return Ok(Next::Done(HostRpcResult::StorageStat {
+                entry: Some(super::data::folder_entry()),
+            }));
+        }
+        if let Some(entry) = entry {
+            state
+                .allowed
+                .entry(entry.name)
+                .and_modify(|is_dir| *is_dir |= entry.directory)
+                .or_insert(entry.directory);
+        }
+        self.next_dir_auth(state)
+    }
+
+    fn check_target(
+        &mut self,
+        mut state: AuthDir,
+        entry: Option<ListEntry>,
+        target: Target,
+    ) -> RemoteNext {
+        let holder = target.node.unwrap_or(state.holder);
+        if holder == self.run.node_id {
+            let access = ObjectAccessOperation::new(
+                &creator_auth(&self.run),
+                self.run.node_id,
+                (&target.bucket, &target.key),
+                Permission::READ,
+            )
+            .owned(target.owned);
+            state.checking = Some(DirCheck {
+                entry,
+                follow_up: None,
+                phase: CheckPhase::LocalAccess(target),
+            });
+            self.step = RemoteStep::AuthList(Box::new(state));
+            return Ok(Next::Call(IoCall::child(access)));
+        }
+        let call =
+            exact_read(&self.run, holder, target, (true, None)).ok_or(IoError::Unfinished)?;
+        state.checking = Some(DirCheck {
+            entry,
+            follow_up: None,
+            phase: CheckPhase::Remote,
+        });
+        self.step = RemoteStep::AuthList(Box::new(state));
+        Ok(Next::Call(call))
+    }
+
+    fn head_local(
+        &mut self,
+        mut state: AuthDir,
+        entry: Option<ListEntry>,
+        target: Target,
+    ) -> RemoteNext {
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: target.bucket,
+            key: target.key,
+            version_id: target.version,
+        });
+        state.checking = Some(DirCheck {
+            entry,
+            follow_up: None,
+            phase: CheckPhase::LocalHead,
+        });
+        self.step = RemoteStep::AuthList(Box::new(state));
+        Ok(Next::Call(IoCall::child(head)))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum CheckPhase {
+    LinkPin,
+    Remote,
+    LocalAccess(Target),
+    LocalEncrypt(Target),
+    LocalHead,
+}
+
+#[derive(Debug, PartialEq)]
+struct DirCheck {
+    entry: Option<ListEntry>,
+    follow_up: Option<Target>,
+    phase: CheckPhase,
+}
+
+#[derive(Debug, PartialEq)]
+struct AuthDir {
+    stat: bool,
+    holder: NodeId,
+    bucket: String,
+    pending: VecDeque<(String, Ulid, Option<ListEntry>)>,
+    checking: Option<DirCheck>,
+    allowed: BTreeMap<String, bool>,
+    any_allowed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum PinPhase {
+    Remote,
+    LocalAccess(Target),
+    LocalEncrypt(Target),
+    LocalHead,
+}
+
+#[derive(Debug, PartialEq)]
+enum RemoteStep {
+    PinCheck(PinPhase),
+    Head,
+    Read,
+    Collect,
+    AuthList(Box<AuthDir>),
+}
+
 /// Attaches the admitted version for an unversioned directory child while keeping the original
 /// pin identity so child grant lookup still matches precaptured links.
 pub fn pin_directory_child(run: &WorkflowRunRecord, mut target: Target, local: NodeId) -> Target {
@@ -352,547 +943,6 @@ pub fn read_answer(result: IoResult) -> Result<Result<BaoReadOutput, ContractErr
         Err(BaoReadError::Refused(refusal)) => Err(refusal_error(refusal)),
         Err(error) => Err(ContractError::internal(error.to_string())),
     })
-}
-
-#[derive(Debug, PartialEq)]
-enum CheckPhase {
-    LinkPin,
-    Remote,
-    LocalAccess(Target),
-    LocalEncrypt(Target),
-    LocalHead,
-}
-
-#[derive(Debug, PartialEq)]
-struct DirCheck {
-    entry: Option<ListEntry>,
-    follow_up: Option<Target>,
-    phase: CheckPhase,
-}
-
-#[derive(Debug, PartialEq)]
-struct AuthDir {
-    stat: bool,
-    holder: NodeId,
-    bucket: String,
-    pending: VecDeque<(String, Ulid, Option<ListEntry>)>,
-    checking: Option<DirCheck>,
-    allowed: BTreeMap<String, bool>,
-    any_allowed: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum PinPhase {
-    Remote,
-    LocalAccess(Target),
-    LocalEncrypt(Target),
-    LocalHead,
-}
-
-#[derive(Debug, PartialEq)]
-enum RemoteStep {
-    PinCheck(PinPhase),
-    Head,
-    Read,
-    Collect,
-    AuthList(Box<AuthDir>),
-}
-
-/// Answers a stat or a chunk read of an object another node holds; a listing there is refused.
-#[derive(Debug, PartialEq)]
-pub struct RemoteReadOperation {
-    run: WorkflowRunRecord,
-    target: Target,
-    /// Original link pin that must pass READ before reading a resolved target.
-    link_pin: Option<Target>,
-    /// Requested directory `(holder, bucket, key)` kept before resolving precaptured markers.
-    dir_target: Option<(NodeId, String, String)>,
-    /// Admitted version of the requested address (preserves link version across multi-chunk reads).
-    reported_version: Option<Ulid>,
-    node: NodeId,
-    call: DataCall,
-    size: u64,
-    step: RemoteStep,
-}
-
-type RemoteNext = Result<Next<HostRpcResult>, CatalogError>;
-
-impl RemoteReadOperation {
-    pub fn new(run: WorkflowRunRecord, target: Target, node: NodeId, call: DataCall) -> Self {
-        let pinned = pin_directory_child(&run, target, run.node_id);
-        let (pin, target) = resolve_pin(&run, pinned.clone(), run.node_id);
-        let is_alias = is_link_alias(&pin, &target, run.node_id);
-        // A resolved standalone file or link takes precedence over folder fallback on unversioned
-        // Stat, while explicit trailing-slash directory markers stay on the folder auth path.
-        let dir_target = match &call {
-            DataCall::List { .. } => Some((
-                pinned.node.unwrap_or(node),
-                pinned.bucket.clone(),
-                pinned.key.clone(),
-            )),
-            DataCall::Stat { .. }
-                if pinned.version.is_none()
-                    && (pinned.key.ends_with('/') || pin.version.is_none()) =>
-            {
-                Some((
-                    pinned.node.unwrap_or(node),
-                    pinned.bucket.clone(),
-                    pinned.key.clone(),
-                ))
-            }
-            _ => None,
-        };
-        let reported_version = pin.version;
-        // Keep `link_pin` whenever `is_alias` is true; folder Stat returns early if checks exist.
-        let link_pin = is_alias.then_some(pin);
-        let node = target.node.unwrap_or(node);
-        Self {
-            run,
-            target,
-            link_pin,
-            dir_target,
-            reported_version,
-            node,
-            call,
-            size: 0,
-            step: RemoteStep::Head,
-        }
-    }
-
-    fn start_head(&mut self) -> RemoteNext {
-        let Some(head) = exact_read(&self.run, self.node, self.target.clone(), (true, None)) else {
-            return Self::failed(ContractError::invalid(
-                "an object on another node is read by its exact version",
-            ));
-        };
-        self.step = RemoteStep::Head;
-        Ok(Next::Call(head))
-    }
-
-    fn head_pin(&mut self, pin: Target) -> RemoteNext {
-        let head = HeadObjectOperation::new(HeadObjectInput {
-            bucket: pin.bucket,
-            key: pin.key,
-            version_id: pin.version,
-        });
-        self.step = RemoteStep::PinCheck(PinPhase::LocalHead);
-        Ok(Next::Call(IoCall::child(head)))
-    }
-
-    fn failed(error: ContractError) -> RemoteNext {
-        Ok(Next::Done(HostRpcResult::Failed(error)))
-    }
-
-    fn version(&self) -> Option<String> {
-        self.reported_version
-            .or(self.target.version)
-            .map(|version| version.to_string())
-    }
-
-    fn headed(
-        &mut self,
-        size: u64,
-        hashes: &std::collections::HashMap<String, Vec<u8>>,
-    ) -> RemoteNext {
-        self.size = size;
-        let offset = match self.call {
-            DataCall::Stat { .. } => {
-                let entry = StorageEntry {
-                    directory: false,
-                    size,
-                    modified_ms: None,
-                    version: self.version(),
-                    sha256: hashes.get(HASH_SHA256).map(hex::encode),
-                    aruna_id: None,
-                    endpoints: Vec::new(),
-                };
-                return Ok(Next::Done(HostRpcResult::StorageStat {
-                    entry: Some(entry),
-                }));
-            }
-            DataCall::Download { offset, .. } => offset,
-            DataCall::List { .. } => return Err(IoError::Unfinished.into()),
-        };
-        if offset >= size {
-            return Ok(Next::Done(HostRpcResult::StorageChunk {
-                bytes: Vec::new(),
-                eof: true,
-                version: self.version(),
-            }));
-        }
-        let end = size.min(offset.saturating_add(DATA_CHUNK_BYTES as u64));
-        let read = read_call(
-            &self.run,
-            &self.target,
-            self.node,
-            (false, Some(offset..end)),
-        );
-        self.step = RemoteStep::Read;
-        Ok(Next::Call(read.ok_or(IoError::Unfinished)?))
-    }
-
-    fn next_dir_auth(&mut self, mut state: AuthDir) -> RemoteNext {
-        if let Some((key, version, entry)) = state.pending.pop_front() {
-            let pin = Target {
-                bucket: state.bucket.clone(),
-                key,
-                version: Some(version),
-                owned: false,
-                node: Some(state.holder),
-            };
-            let resolved = resolve_precaptured(&self.run, pin.clone(), self.run.node_id);
-            let is_alias = is_link_alias(&pin, &resolved, self.run.node_id);
-            // Check READ on the original pin at its holder before accepting any link target.
-            let (call, phase) = match is_alias {
-                true => (
-                    link_check(&self.run, state.holder, &pin).ok_or(IoError::Unfinished)?,
-                    CheckPhase::LinkPin,
-                ),
-                false => (
-                    exact_read(&self.run, state.holder, pin, (true, None))
-                        .ok_or(IoError::Unfinished)?,
-                    CheckPhase::Remote,
-                ),
-            };
-            state.checking = Some(DirCheck {
-                entry,
-                follow_up: is_alias.then_some(resolved),
-                phase,
-            });
-            self.step = RemoteStep::AuthList(Box::new(state));
-            return Ok(Next::Call(call));
-        }
-        if state.stat {
-            return Ok(Next::Done(HostRpcResult::StorageStat {
-                entry: state.any_allowed.then(super::data::folder_entry),
-            }));
-        }
-        if !state.any_allowed {
-            return Self::failed(ContractError::Denied {
-                message: "the holder refused access to the folder".into(),
-            });
-        }
-        let entries = state
-            .allowed
-            .into_iter()
-            .map(|(name, directory)| ListEntry { name, directory })
-            .collect();
-        Ok(Next::Done(HostRpcResult::StorageList { entries }))
-    }
-
-    fn accept_entry(&mut self, mut state: AuthDir, entry: Option<ListEntry>) -> RemoteNext {
-        state.any_allowed = true;
-        if state.stat {
-            return Ok(Next::Done(HostRpcResult::StorageStat {
-                entry: Some(super::data::folder_entry()),
-            }));
-        }
-        if let Some(entry) = entry {
-            state
-                .allowed
-                .entry(entry.name)
-                .and_modify(|is_dir| *is_dir |= entry.directory)
-                .or_insert(entry.directory);
-        }
-        self.next_dir_auth(state)
-    }
-
-    fn check_target(
-        &mut self,
-        mut state: AuthDir,
-        entry: Option<ListEntry>,
-        target: Target,
-    ) -> RemoteNext {
-        let holder = target.node.unwrap_or(state.holder);
-        if holder == self.run.node_id {
-            let access = ObjectAccessOperation::new(
-                &creator_auth(&self.run),
-                self.run.node_id,
-                (&target.bucket, &target.key),
-                Permission::READ,
-            )
-            .owned(target.owned);
-            state.checking = Some(DirCheck {
-                entry,
-                follow_up: None,
-                phase: CheckPhase::LocalAccess(target),
-            });
-            self.step = RemoteStep::AuthList(Box::new(state));
-            return Ok(Next::Call(IoCall::child(access)));
-        }
-        let call =
-            exact_read(&self.run, holder, target, (true, None)).ok_or(IoError::Unfinished)?;
-        state.checking = Some(DirCheck {
-            entry,
-            follow_up: None,
-            phase: CheckPhase::Remote,
-        });
-        self.step = RemoteStep::AuthList(Box::new(state));
-        Ok(Next::Call(call))
-    }
-
-    fn head_local(
-        &mut self,
-        mut state: AuthDir,
-        entry: Option<ListEntry>,
-        target: Target,
-    ) -> RemoteNext {
-        let head = HeadObjectOperation::new(HeadObjectInput {
-            bucket: target.bucket,
-            key: target.key,
-            version_id: target.version,
-        });
-        state.checking = Some(DirCheck {
-            entry,
-            follow_up: None,
-            phase: CheckPhase::LocalHead,
-        });
-        self.step = RemoteStep::AuthList(Box::new(state));
-        Ok(Next::Call(IoCall::child(head)))
-    }
-}
-
-impl Operation for RemoteReadOperation {
-    type Output = HostRpcResult;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> RemoteNext {
-        if matches!(self.call, DataCall::List { .. }) {
-            let Some((holder, bucket, key)) = self.dir_target.clone() else {
-                return Err(IoError::Unfinished.into());
-            };
-            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
-            if checks.is_empty() {
-                return Self::failed(ContractError::unsupported(format!(
-                    "a folder on node {holder} is not listed from here"
-                )));
-            }
-            return self.next_dir_auth(AuthDir {
-                stat: false,
-                holder,
-                bucket,
-                pending: checks.into(),
-                checking: None,
-                allowed: BTreeMap::new(),
-                any_allowed: false,
-            });
-        }
-        if matches!(self.call, DataCall::Stat { .. })
-            && let Some((holder, bucket, key)) = self.dir_target.clone()
-        {
-            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
-            if !checks.is_empty() {
-                return self.next_dir_auth(AuthDir {
-                    stat: true,
-                    holder,
-                    bucket,
-                    pending: checks.into(),
-                    checking: None,
-                    allowed: BTreeMap::new(),
-                    any_allowed: false,
-                });
-            }
-        }
-        if let Some(pin) = self.link_pin.clone() {
-            let holder = pin.node.unwrap_or(self.run.node_id);
-            if holder == self.run.node_id {
-                let access = ObjectAccessOperation::new(
-                    &creator_auth(&self.run),
-                    self.run.node_id,
-                    (&pin.bucket, &pin.key),
-                    Permission::READ,
-                )
-                .owned(pin.owned);
-                self.step = RemoteStep::PinCheck(PinPhase::LocalAccess(pin));
-                return Ok(Next::Call(IoCall::child(access)));
-            }
-            let Some(check) = link_check(&self.run, holder, &pin) else {
-                return Self::failed(ContractError::invalid(
-                    "an object on another node is read by its exact version",
-                ));
-            };
-            self.step = RemoteStep::PinCheck(PinPhase::Remote);
-            return Ok(Next::Call(check));
-        }
-        self.start_head()
-    }
-
-    fn next(&mut self, result: IoResult) -> RemoteNext {
-        match std::mem::replace(&mut self.step, RemoteStep::Head) {
-            RemoteStep::PinCheck(phase) => match phase {
-                PinPhase::Remote => match result.child::<BaoReadOutput, BaoReadError>()? {
-                    Ok(BaoReadOutput::Authorized) => self.start_head(),
-                    Ok(_) => Err(IoError::Unfinished.into()),
-                    Err(BaoReadError::Refused(BaoReadRefusal::NotFound))
-                        if matches!(self.call, DataCall::Stat { .. }) =>
-                    {
-                        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
-                    }
-                    Err(BaoReadError::Refused(refusal)) => Self::failed(refusal_error(refusal)),
-                    Err(error) => Self::failed(ContractError::internal(error.to_string())),
-                },
-                PinPhase::LocalAccess(pin) => match bucket_answer(result) {
-                    Ok(_) if !self.run.protected && !pin.owned => {
-                        let key = Key::from(pin.bucket.as_bytes().to_vec());
-                        self.step = RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin));
-                        Ok(Next::Call(IoCall::Read(vec![(
-                            BUCKET_ENCRYPTION_KEYSPACE,
-                            key,
-                        )])))
-                    }
-                    Ok(_) => self.head_pin(pin),
-                    Err(CatalogError::NotFound) if matches!(self.call, DataCall::Stat { .. }) => {
-                        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
-                    }
-                    Err(error) => Self::failed(super::data::refusal(error, self.call.address())?),
-                },
-                PinPhase::LocalEncrypt(pin) => {
-                    let row = result.value()?;
-                    let settings = BucketEncryption::from_row(row.as_deref())
-                        .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                    if settings.is_encrypted() {
-                        Self::failed(ContractError::Denied {
-                            message: "encrypted inputs require a protected workflow run".into(),
-                        })
-                    } else {
-                        self.head_pin(pin)
-                    }
-                }
-                PinPhase::LocalHead => match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(_) => self.start_head(),
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) if matches!(self.call, DataCall::Stat { .. }) => {
-                        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
-                    }
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) => Self::failed(ContractError::NotFound {
-                        message: format!("{} does not exist", self.call.address()),
-                    }),
-                    Err(error) => Err(CatalogError::Storage(error.to_string())),
-                },
-            },
-            RemoteStep::Head => match read_answer(result)? {
-                Ok(BaoReadOutput::Metadata { size, hashes, .. })
-                | Ok(BaoReadOutput::Stream { size, hashes, .. }) => self.headed(size, &hashes),
-                Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
-                Err(error) => Self::failed(error),
-            },
-            RemoteStep::Read => match read_answer(result)? {
-                Ok(BaoReadOutput::Stream { blob, .. }) => {
-                    let collect = JobEffect::CollectUpTo {
-                        stream: blob,
-                        limit: DATA_CHUNK_BYTES as u64,
-                    };
-                    self.step = RemoteStep::Collect;
-                    Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(collect)))))
-                }
-                Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
-                    Err(IoError::Unfinished.into())
-                }
-                Err(error) => Self::failed(error),
-            },
-            RemoteStep::Collect => {
-                let DataCall::Download { offset, .. } = self.call else {
-                    return Err(IoError::Unfinished.into());
-                };
-                let bytes = match result.event()? {
-                    Event::Job(JobEvent::CollectedUpTo(Ok(Some(bytes)))) => bytes,
-                    Event::Job(JobEvent::CollectedUpTo(other)) => {
-                        let message = format!("a remote chunk was not read: {other:?}");
-                        return Err(CatalogError::Storage(message));
-                    }
-                    _ => return Err(crate::workflows::unexpected("JobEvent::CollectedUpTo")),
-                };
-                let eof = offset + bytes.len() as u64 >= self.size;
-                Ok(Next::Done(HostRpcResult::StorageChunk {
-                    bytes,
-                    eof,
-                    version: self.version(),
-                }))
-            }
-            RemoteStep::AuthList(mut state) => {
-                let check = state.checking.take().ok_or(IoError::Unfinished)?;
-                match check.phase {
-                    CheckPhase::LinkPin => match result.child::<BaoReadOutput, BaoReadError>()? {
-                        Ok(BaoReadOutput::Authorized) => match check.follow_up {
-                            Some(target) => self.check_target(*state, check.entry, target),
-                            None => self.accept_entry(*state, check.entry),
-                        },
-                        Ok(_) => Err(IoError::Unfinished.into()),
-                        Err(BaoReadError::Refused(BaoReadRefusal::ReadDenied)) => {
-                            self.next_dir_auth(*state)
-                        }
-                        Err(BaoReadError::Refused(refusal)) => Self::failed(refusal_error(refusal)),
-                        Err(error) => Self::failed(ContractError::internal(error.to_string())),
-                    },
-                    CheckPhase::Remote => match result.child::<BaoReadOutput, BaoReadError>()? {
-                        Ok(BaoReadOutput::Metadata { .. }) | Ok(BaoReadOutput::Stream { .. }) => {
-                            match check.follow_up {
-                                Some(target) => self.check_target(*state, check.entry, target),
-                                None => self.accept_entry(*state, check.entry),
-                            }
-                        }
-                        Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
-                        Err(BaoReadError::Refused(BaoReadRefusal::ReadDenied)) => {
-                            self.next_dir_auth(*state)
-                        }
-                        Err(BaoReadError::Refused(refusal)) => Self::failed(refusal_error(refusal)),
-                        Err(error) => Self::failed(ContractError::internal(error.to_string())),
-                    },
-                    CheckPhase::LocalAccess(target) => match bucket_answer(result) {
-                        Ok(_) if !self.run.protected && !target.owned => {
-                            let key = Key::from(target.bucket.as_bytes().to_vec());
-                            state.checking = Some(DirCheck {
-                                entry: check.entry,
-                                follow_up: None,
-                                phase: CheckPhase::LocalEncrypt(target),
-                            });
-                            self.step = RemoteStep::AuthList(state);
-                            Ok(Next::Call(IoCall::Read(vec![(
-                                BUCKET_ENCRYPTION_KEYSPACE,
-                                key,
-                            )])))
-                        }
-                        Ok(_) => self.head_local(*state, check.entry, target),
-                        Err(CatalogError::Forbidden) => self.next_dir_auth(*state),
-                        Err(CatalogError::NotFound) => Self::failed(ContractError::NotFound {
-                            message: format!("{} does not exist", target.key),
-                        }),
-                        Err(error) => Err(error),
-                    },
-                    CheckPhase::LocalEncrypt(target) => {
-                        let row = result.value()?;
-                        let settings = BucketEncryption::from_row(row.as_deref())
-                            .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                        if settings.is_encrypted() {
-                            self.next_dir_auth(*state)
-                        } else {
-                            self.head_local(*state, check.entry, target)
-                        }
-                    }
-                    CheckPhase::LocalHead => {
-                        match result.child::<HeadObjectResult, HeadObjectError>()? {
-                            Ok(_) => self.accept_entry(*state, check.entry),
-                            Err(
-                                HeadObjectError::NoSuchKey
-                                | HeadObjectError::NoSuchVersion
-                                | HeadObjectError::DeleteMarker,
-                            ) => Self::failed(ContractError::NotFound {
-                                message: "the link target does not exist".into(),
-                            }),
-                            Err(error) => Err(CatalogError::Storage(error.to_string())),
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
