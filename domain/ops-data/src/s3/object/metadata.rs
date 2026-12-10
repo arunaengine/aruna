@@ -27,6 +27,8 @@ const QUEUE_CONFLICT_RETRIES: u32 = 8;
 
 pub const REFRESH_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+type QueueTurn = Result<Next<QueueRefreshResult>, ReferenceRefreshError>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceRefresh {
     pub bucket: String,
@@ -46,6 +48,17 @@ pub struct ReferenceRefreshRecord {
     pub due_at_ms: u64,
     pub attempts: u32,
     pub last_error: Option<String>,
+}
+
+impl ReferenceRefreshRecord {
+    pub fn new(refresh: ReferenceRefresh, due_at_ms: u64) -> Self {
+        Self {
+            refresh,
+            due_at_ms,
+            attempts: 0,
+            last_error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,22 +85,71 @@ impl From<IoError> for ReferenceRefreshError {
     }
 }
 
-type QueueTurn = Result<Next<QueueRefreshResult>, ReferenceRefreshError>;
-
-#[derive(Serialize)]
-struct ReferenceRefreshIdentity<'a> {
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Ulid,
+#[derive(Debug, PartialEq)]
+pub struct QueueRefreshOperation {
+    refresh: ReferenceRefresh,
+    conflicts: u32,
+    scheduling: bool,
 }
 
-impl ReferenceRefreshRecord {
-    pub fn new(refresh: ReferenceRefresh, due_at_ms: u64) -> Self {
+impl Operation for QueueRefreshOperation {
+    type Output = QueueRefreshResult;
+    type Error = ReferenceRefreshError;
+
+    fn first(&mut self) -> QueueTurn {
+        self.write_job()
+    }
+
+    fn next(&mut self, result: IoResult) -> QueueTurn {
+        if !self.scheduling {
+            return self.job_written(result.child::<(), ReferenceRefreshError>()?);
+        }
+        // The job is durable, so a drain timer that cannot be set is only reported.
+        let scheduled = match result.event() {
+            Ok(Event::Task(TaskEvent::TimerScheduled { .. })) => true,
+            Ok(Event::Task(TaskEvent::Error { .. })) => false,
+            other => {
+                warn!(event = ?other, "Reference metadata refresh job persisted but drain scheduling returned an unexpected event");
+                false
+            }
+        };
+        Ok(Next::Done(QueueRefreshResult {
+            queued: true,
+            scheduled,
+        }))
+    }
+}
+
+impl QueueRefreshOperation {
+    pub fn new(refresh: ReferenceRefresh) -> Self {
         Self {
             refresh,
-            due_at_ms,
-            attempts: 0,
-            last_error: None,
+            conflicts: 0,
+            scheduling: false,
+        }
+    }
+
+    fn write_job(&self) -> QueueTurn {
+        Ok(Next::Call(IoCall::child(RefreshJobWrite {
+            refresh: self.refresh.clone(),
+            writing: false,
+            now_ms: 0,
+        })))
+    }
+
+    fn job_written(&mut self, written: Result<(), ReferenceRefreshError>) -> QueueTurn {
+        match written {
+            Ok(()) => {
+                self.scheduling = true;
+                Ok(Next::Call(schedule_drain().into()))
+            }
+            Err(ReferenceRefreshError::Storage(StorageError::TransactionConflict))
+                if self.conflicts < QUEUE_CONFLICT_RETRIES =>
+            {
+                self.conflicts += 1;
+                self.write_job()
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -150,25 +212,6 @@ struct RefreshJobWrite {
     writing: bool,
 }
 
-impl RefreshJobWrite {
-    /// A queued job keeps its due time and attempts; only a newer request replaces its payload.
-    fn merged(&self, existing: Option<&[u8]>) -> Option<ReferenceRefreshRecord> {
-        match existing.map(postcard::from_bytes::<ReferenceRefreshRecord>) {
-            Some(Ok(existing)) if existing.refresh.refreshed_at >= self.refresh.refreshed_at => {
-                None
-            }
-            Some(Ok(existing)) => Some(ReferenceRefreshRecord {
-                refresh: self.refresh.clone(),
-                ..existing
-            }),
-            Some(Err(_)) | None => Some(ReferenceRefreshRecord::new(
-                self.refresh.clone(),
-                self.now_ms,
-            )),
-        }
-    }
-}
-
 impl Operation for RefreshJobWrite {
     type Output = ();
     type Error = ReferenceRefreshError;
@@ -200,73 +243,30 @@ impl Operation for RefreshJobWrite {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub struct QueueRefreshOperation {
-    refresh: ReferenceRefresh,
-    conflicts: u32,
-    scheduling: bool,
-}
-
-impl QueueRefreshOperation {
-    pub fn new(refresh: ReferenceRefresh) -> Self {
-        Self {
-            refresh,
-            conflicts: 0,
-            scheduling: false,
-        }
-    }
-
-    fn write_job(&self) -> QueueTurn {
-        Ok(Next::Call(IoCall::child(RefreshJobWrite {
-            refresh: self.refresh.clone(),
-            writing: false,
-            now_ms: 0,
-        })))
-    }
-
-    fn job_written(&mut self, written: Result<(), ReferenceRefreshError>) -> QueueTurn {
-        match written {
-            Ok(()) => {
-                self.scheduling = true;
-                Ok(Next::Call(schedule_drain().into()))
+impl RefreshJobWrite {
+    /// A queued job keeps its due time and attempts; only a newer request replaces its payload.
+    fn merged(&self, existing: Option<&[u8]>) -> Option<ReferenceRefreshRecord> {
+        match existing.map(postcard::from_bytes::<ReferenceRefreshRecord>) {
+            Some(Ok(existing)) if existing.refresh.refreshed_at >= self.refresh.refreshed_at => {
+                None
             }
-            Err(ReferenceRefreshError::Storage(StorageError::TransactionConflict))
-                if self.conflicts < QUEUE_CONFLICT_RETRIES =>
-            {
-                self.conflicts += 1;
-                self.write_job()
-            }
-            Err(error) => Err(error),
+            Some(Ok(existing)) => Some(ReferenceRefreshRecord {
+                refresh: self.refresh.clone(),
+                ..existing
+            }),
+            Some(Err(_)) | None => Some(ReferenceRefreshRecord::new(
+                self.refresh.clone(),
+                self.now_ms,
+            )),
         }
     }
 }
 
-impl Operation for QueueRefreshOperation {
-    type Output = QueueRefreshResult;
-    type Error = ReferenceRefreshError;
-
-    fn first(&mut self) -> QueueTurn {
-        self.write_job()
-    }
-
-    fn next(&mut self, result: IoResult) -> QueueTurn {
-        if !self.scheduling {
-            return self.job_written(result.child::<(), ReferenceRefreshError>()?);
-        }
-        // The job is durable, so a drain timer that cannot be set is only reported.
-        let scheduled = match result.event() {
-            Ok(Event::Task(TaskEvent::TimerScheduled { .. })) => true,
-            Ok(Event::Task(TaskEvent::Error { .. })) => false,
-            other => {
-                warn!(event = ?other, "Reference metadata refresh job persisted but drain scheduling returned an unexpected event");
-                false
-            }
-        };
-        Ok(Next::Done(QueueRefreshResult {
-            queued: true,
-            scheduled,
-        }))
-    }
+#[derive(Serialize)]
+struct ReferenceRefreshIdentity<'a> {
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Ulid,
 }
 
 #[cfg(test)]
