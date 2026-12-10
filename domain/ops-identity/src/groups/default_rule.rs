@@ -34,15 +34,6 @@ const SCAN_PAGE: usize = 256;
 /// Bucket rows an own-bucket default without a shared bucket checks at most.
 const BUCKET_SCAN: usize = 10_000;
 
-/// What the default rule waits for before its write transaction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DefaultState {
-    LoadInputs,
-    ReadBackend,
-    EnsureBucket,
-    Write,
-}
-
 type DefaultTurn = Result<Next<GroupStorageRouting>, PutGroupError>;
 
 /// The default rule of a group: all buckets go to `backend_id`. A storage without a bucket
@@ -60,6 +51,52 @@ pub struct PutDefaultOperation {
     /// The bucket the record gets, and whether Aruna created it.
     checked: Option<(String, Option<bool>)>,
     state: DefaultState,
+}
+
+/// What the default rule waits for before its write transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DefaultState {
+    LoadInputs,
+    ReadBackend,
+    EnsureBucket,
+    Write,
+}
+
+impl Operation for PutDefaultOperation {
+    type Output = GroupStorageRouting;
+    type Error = PutGroupError;
+
+    fn first(&mut self) -> DefaultTurn {
+        let load = GroupInputsOperation::new(self.group_id);
+        Ok(Next::Call(IoCall::child(load)))
+    }
+
+    fn next(&mut self, result: IoResult) -> DefaultTurn {
+        match self.state {
+            DefaultState::LoadInputs => {
+                let inputs = result
+                    .child::<GroupRoutingInputs, GroupInputsError>()?
+                    .map_err(|error| PutGroupError::InputsUnavailable(error.to_string()))?;
+                if !inputs.backend_ids.contains(&self.backend_id) {
+                    return Err(RoutingError::ForeignBackend(self.backend_id).into());
+                }
+                self.imports = inputs.imports;
+                self.state = DefaultState::ReadBackend;
+                Ok(Next::Call(IoCall::Read(vec![(
+                    STORAGE_BACKEND_KEYSPACE,
+                    backend_key(self.backend_id),
+                )])))
+            }
+            DefaultState::ReadBackend => {
+                let [value] = values::<1>(result)?;
+                self.read_backend(value)
+            }
+            DefaultState::EnsureBucket => self.ensured(result.event()?),
+            DefaultState::Write => result
+                .child::<GroupStorageRouting, PutGroupError>()?
+                .map(Next::Done),
+        }
+    }
 }
 
 impl PutDefaultOperation {
@@ -194,79 +231,6 @@ impl PutDefaultOperation {
     }
 }
 
-/// The stored record of `backend_id` when the group owns it and it can take the default.
-fn owned(
-    group_id: GroupId,
-    backend_id: Ulid,
-    record: Option<GroupStorage>,
-) -> Result<GroupStorage, PutGroupError> {
-    let record = record
-        .filter(|record| record.group_id == group_id)
-        .ok_or(RoutingError::ForeignBackend(backend_id))?;
-    if record.disabled {
-        return Err(PutGroupError::Invalid(
-            "The storage is disabled.".to_string(),
-        ));
-    }
-    if record.kind == GroupBackendKind::Fs {
-        return Err(RoutingError::FolderTarget(backend_id).into());
-    }
-    Ok(record)
-}
-
-fn linked_error(bucket: &str, rule: &BackendImport) -> PutGroupError {
-    PutGroupError::Conflict(format!(
-        "Bucket `{bucket}` is linked to the Aruna bucket `{}`. Pick another bucket.",
-        rule.bucket
-    ))
-}
-
-impl Operation for PutDefaultOperation {
-    type Output = GroupStorageRouting;
-    type Error = PutGroupError;
-
-    fn first(&mut self) -> DefaultTurn {
-        let load = GroupInputsOperation::new(self.group_id);
-        Ok(Next::Call(IoCall::child(load)))
-    }
-
-    fn next(&mut self, result: IoResult) -> DefaultTurn {
-        match self.state {
-            DefaultState::LoadInputs => {
-                let inputs = result
-                    .child::<GroupRoutingInputs, GroupInputsError>()?
-                    .map_err(|error| PutGroupError::InputsUnavailable(error.to_string()))?;
-                if !inputs.backend_ids.contains(&self.backend_id) {
-                    return Err(RoutingError::ForeignBackend(self.backend_id).into());
-                }
-                self.imports = inputs.imports;
-                self.state = DefaultState::ReadBackend;
-                Ok(Next::Call(IoCall::Read(vec![(
-                    STORAGE_BACKEND_KEYSPACE,
-                    backend_key(self.backend_id),
-                )])))
-            }
-            DefaultState::ReadBackend => {
-                let [value] = values::<1>(result)?;
-                self.read_backend(value)
-            }
-            DefaultState::EnsureBucket => self.ensured(result.event()?),
-            DefaultState::Write => result
-                .child::<GroupStorageRouting, PutGroupError>()?
-                .map(Next::Done),
-        }
-    }
-}
-
-/// What the default write transaction waits for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WriteStage {
-    Verify,
-    Scan,
-    ScanBuckets,
-    Write,
-}
-
 /// Reads the storage record again with the group fence, re-checks the links or the group's
 /// buckets, and writes the default and the record in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -283,6 +247,52 @@ struct DefaultWrite {
     verified: Option<GroupStorage>,
     pages: Option<PrefixPages>,
     scanned_buckets: usize,
+}
+
+/// What the default write transaction waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WriteStage {
+    Verify,
+    Scan,
+    ScanBuckets,
+    Write,
+}
+
+impl Operation for DefaultWrite {
+    type Output = GroupStorageRouting;
+    type Error = PutGroupError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> DefaultTurn {
+        Ok(Next::Call(IoCall::Read(vec![
+            (STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id)),
+            group_fence_key(self.group_id),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> DefaultTurn {
+        match self.stage {
+            WriteStage::Verify => {
+                let [record, fence] = values::<2>(result)?;
+                self.verify(record, fence)
+            }
+            WriteStage::Scan => {
+                let rows = self.pages()?.take(result)?;
+                self.scanned(rows)
+            }
+            WriteStage::ScanBuckets => {
+                let rows = self.pages()?.take(result)?;
+                self.buckets_scanned(rows)
+            }
+            WriteStage::Write => {
+                result.done()?;
+                Ok(Next::Done(self.routing()))
+            }
+        }
+    }
 }
 
 impl DefaultWrite {
@@ -415,41 +425,31 @@ impl DefaultWrite {
     }
 }
 
-impl Operation for DefaultWrite {
-    type Output = GroupStorageRouting;
-    type Error = PutGroupError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
+/// The stored record of `backend_id` when the group owns it and it can take the default.
+fn owned(
+    group_id: GroupId,
+    backend_id: Ulid,
+    record: Option<GroupStorage>,
+) -> Result<GroupStorage, PutGroupError> {
+    let record = record
+        .filter(|record| record.group_id == group_id)
+        .ok_or(RoutingError::ForeignBackend(backend_id))?;
+    if record.disabled {
+        return Err(PutGroupError::Invalid(
+            "The storage is disabled.".to_string(),
+        ));
     }
-
-    fn first(&mut self) -> DefaultTurn {
-        Ok(Next::Call(IoCall::Read(vec![
-            (STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id)),
-            group_fence_key(self.group_id),
-        ])))
+    if record.kind == GroupBackendKind::Fs {
+        return Err(RoutingError::FolderTarget(backend_id).into());
     }
+    Ok(record)
+}
 
-    fn next(&mut self, result: IoResult) -> DefaultTurn {
-        match self.stage {
-            WriteStage::Verify => {
-                let [record, fence] = values::<2>(result)?;
-                self.verify(record, fence)
-            }
-            WriteStage::Scan => {
-                let rows = self.pages()?.take(result)?;
-                self.scanned(rows)
-            }
-            WriteStage::ScanBuckets => {
-                let rows = self.pages()?.take(result)?;
-                self.buckets_scanned(rows)
-            }
-            WriteStage::Write => {
-                result.done()?;
-                Ok(Next::Done(self.routing()))
-            }
-        }
-    }
+fn linked_error(bucket: &str, rule: &BackendImport) -> PutGroupError {
+    PutGroupError::Conflict(format!(
+        "Bucket `{bucket}` is linked to the Aruna bucket `{}`. Pick another bucket.",
+        rule.bucket
+    ))
 }
 
 #[cfg(test)]
