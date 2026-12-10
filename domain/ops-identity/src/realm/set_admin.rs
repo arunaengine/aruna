@@ -101,22 +101,6 @@ pub struct SetAdminOperation {
     authorized: bool,
 }
 
-impl SetAdminOperation {
-    pub fn new(config: SetAdminConfig) -> Self {
-        Self {
-            config,
-            authorized: false,
-        }
-    }
-
-    fn change(&self) -> IoCall {
-        let config = self.config.clone();
-        let seed = self.config.user_id.to_bytes();
-        let build = move || SetAdminWrite::new(config.clone());
-        IoCall::retry_with(build, &seed)
-    }
-}
-
 impl Operation for SetAdminOperation {
     type Output = HashSet<UserId>;
     type Error = SetAdminError;
@@ -162,6 +146,22 @@ impl Operation for SetAdminOperation {
     }
 }
 
+impl SetAdminOperation {
+    pub fn new(config: SetAdminConfig) -> Self {
+        Self {
+            config,
+            authorized: false,
+        }
+    }
+
+    fn change(&self) -> IoCall {
+        let config = self.config.clone();
+        let seed = self.config.user_id.to_bytes();
+        let build = move || SetAdminWrite::new(config.clone());
+        IoCall::retry_with(build, &seed)
+    }
+}
+
 /// What the role change transaction waits for.
 #[derive(Debug, PartialEq)]
 enum Stage {
@@ -183,6 +183,64 @@ struct SetAdminWrite {
     marks: DueMarks,
     ids: IdMint,
     now_ms: u64,
+}
+
+impl Operation for SetAdminWrite {
+    type Output = HashSet<UserId>;
+    type Error = SetAdminError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.marks.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        COMMIT_ATTEMPTS as u32 - 1
+    }
+
+    fn first(&mut self) -> Result<Next<HashSet<UserId>>, SetAdminError> {
+        let realm_id = self.config.actor.realm_id;
+        let config = DocumentTarget::RealmConfig { realm_id };
+        let target = AdminDocumentTarget::Realm { realm_id };
+        Ok(Next::Call(IoCall::Read(vec![
+            (config.storage_keyspace(), config.storage_key()),
+            (AUTH_KEYSPACE, (*realm_id.as_bytes()).into()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<HashSet<UserId>>, SetAdminError> {
+        match self.stage {
+            Stage::Read => {
+                let [config, auth, reducer] = aruna_core::rows::values::<3>(result)?;
+                self.emit_write(config.as_ref(), auth.as_ref(), reducer.as_ref())
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.after_writes()
+            }
+            Stage::Marks => match self.marks.next(result, true) {
+                Ok(Some(call)) => Ok(Next::Call(call)),
+                Ok(None) => Ok(self.finish()),
+                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
+            },
+        }
+    }
 }
 
 impl SetAdminWrite {
@@ -322,64 +380,6 @@ impl SetAdminWrite {
         Next::Then {
             output: std::mem::take(&mut self.admins),
             calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
-        }
-    }
-}
-
-impl Operation for SetAdminWrite {
-    type Output = HashSet<UserId>;
-    type Error = SetAdminError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        COMMIT_ATTEMPTS as u32 - 1
-    }
-
-    fn first(&mut self) -> Result<Next<HashSet<UserId>>, SetAdminError> {
-        let realm_id = self.config.actor.realm_id;
-        let config = DocumentTarget::RealmConfig { realm_id };
-        let target = AdminDocumentTarget::Realm { realm_id };
-        Ok(Next::Call(IoCall::Read(vec![
-            (config.storage_keyspace(), config.storage_key()),
-            (AUTH_KEYSPACE, (*realm_id.as_bytes()).into()),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<HashSet<UserId>>, SetAdminError> {
-        match self.stage {
-            Stage::Read => {
-                let [config, auth, reducer] = aruna_core::rows::values::<3>(result)?;
-                self.emit_write(config.as_ref(), auth.as_ref(), reducer.as_ref())
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.after_writes()
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => Ok(self.finish()),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
         }
     }
 }
