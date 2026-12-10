@@ -39,78 +39,6 @@ const OPEN_RETRY: Duration = Duration::from_secs(2);
 /// Frames one slow reader may fall behind before it is told about a gap.
 const BROADCAST_DEPTH: usize = 512;
 
-/// One `cell` frame. Absent optionals are omitted, never sent as null.
-#[derive(Serialize)]
-struct CellFrame<'a> {
-    cell_id: &'a str,
-    state: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    execution_count: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    started_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    finished_at_ms: Option<u64>,
-}
-
-/// One `session` frame: the state object without its cells.
-#[derive(Serialize)]
-struct SessionFrame<'a> {
-    job_id: &'a str,
-    state: &'static str,
-    runtime: &'a str,
-    workspace_bucket: &'a str,
-    executor_node_id: &'a str,
-    started_at_ms: u64,
-    idle_after_ms: u64,
-    idle_deadline_ms: u64,
-    #[serde(rename = "credential_expires_at_ms")]
-    credential_expires_ms: u64,
-    last_event_id: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ended: Option<EndedFrame>,
-}
-
-#[derive(Serialize)]
-struct EndedFrame {
-    reason: &'static str,
-}
-
-/// What one session is opened with.
-#[derive(Clone, Debug)]
-pub struct SessionConfig {
-    pub job_id: String,
-    pub public_job_id: String,
-    pub runtime: String,
-    pub workspace_bucket: String,
-    pub executor_node_id: String,
-    pub idle_after_ms: u64,
-    pub credential_expires_ms: u64,
-}
-
-struct CellRecord {
-    state: CellPhase,
-    execution_count: Option<u32>,
-    started_at_ms: Option<u64>,
-    finished_at_ms: Option<u64>,
-    budget: CellBudget,
-}
-
-struct Inner {
-    phase: SessionPhase,
-    ended: Option<EndReason>,
-    ring: EventRing,
-    order: VecDeque<String>,
-    cells: BTreeMap<String, CellRecord>,
-    queue: VecDeque<String>,
-    submits: VecDeque<Instant>,
-    idle_deadline: Instant,
-    credential_expires_ms: u64,
-    next_request: u64,
-    inventory: Vec<StagedInput>,
-    pending: Vec<PendingInput>,
-    touched: Vec<TouchedObject>,
-}
-
 /// One live session. Everything about it is node local and lost on restart.
 pub struct Session {
     config: SessionConfig,
@@ -602,73 +530,16 @@ impl Session {
     }
 }
 
-/// Removes a pending reply when its `ask` returns, times out or is dropped.
-struct ReplySlot<'a> {
-    replies: &'a Mutex<HashMap<u64, oneshot::Sender<Map<String, Value>>>>,
-    id: u64,
-}
-
-impl Drop for ReplySlot<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut replies) = self.replies.lock() {
-            replies.remove(&self.id);
-        }
-    }
-}
-
-impl Inner {
-    fn next_id(&mut self) -> u64 {
-        self.next_request = self.next_request.saturating_add(1);
-        self.next_request
-    }
-
-    fn bump(&mut self, idle_after_ms: u64) {
-        self.idle_deadline = Instant::now() + Duration::from_millis(idle_after_ms);
-    }
-
-    fn track(&mut self, cell_id: &str) {
-        if self.cells.contains_key(cell_id) {
-            return;
-        }
-        self.order.push_back(cell_id.to_string());
-        while self.order.len() > MAX_TRACKED_CELLS {
-            if let Some(dropped) = self.order.pop_front() {
-                self.cells.remove(&dropped);
-            }
-        }
-    }
-
-    fn set_cell(
-        &mut self,
-        cell_id: &str,
-        phase: CellPhase,
-        execution_count: Option<u32>,
-        now: u64,
-    ) {
-        let record = self.cells.entry(cell_id.to_string()).or_insert(CellRecord {
-            state: phase,
-            execution_count: None,
-            started_at_ms: None,
-            finished_at_ms: None,
-            budget: CellBudget::default(),
-        });
-        record.state = phase;
-        if execution_count.is_some() {
-            record.execution_count = execution_count;
-        }
-        match phase {
-            CellPhase::Running => record.started_at_ms = Some(now),
-            CellPhase::Done | CellPhase::Error | CellPhase::Interrupted => {
-                record.finished_at_ms = Some(now)
-            }
-            CellPhase::Queued => {
-                record.execution_count = None;
-                record.started_at_ms = None;
-                record.finished_at_ms = None;
-                record.budget = CellBudget::default();
-            }
-        }
-    }
+/// What one session is opened with.
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    pub job_id: String,
+    pub public_job_id: String,
+    pub runtime: String,
+    pub workspace_bucket: String,
+    pub executor_node_id: String,
+    pub idle_after_ms: u64,
+    pub credential_expires_ms: u64,
 }
 
 /// Every session this node runs, keyed by job id.
@@ -750,6 +621,135 @@ impl SessionRegistry {
                 _requests: requests,
             },
         )
+    }
+}
+
+/// One `cell` frame. Absent optionals are omitted, never sent as null.
+#[derive(Serialize)]
+struct CellFrame<'a> {
+    cell_id: &'a str,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at_ms: Option<u64>,
+}
+
+/// One `session` frame: the state object without its cells.
+#[derive(Serialize)]
+struct SessionFrame<'a> {
+    job_id: &'a str,
+    state: &'static str,
+    runtime: &'a str,
+    workspace_bucket: &'a str,
+    executor_node_id: &'a str,
+    started_at_ms: u64,
+    idle_after_ms: u64,
+    idle_deadline_ms: u64,
+    #[serde(rename = "credential_expires_at_ms")]
+    credential_expires_ms: u64,
+    last_event_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended: Option<EndedFrame>,
+}
+
+#[derive(Serialize)]
+struct EndedFrame {
+    reason: &'static str,
+}
+
+struct CellRecord {
+    state: CellPhase,
+    execution_count: Option<u32>,
+    started_at_ms: Option<u64>,
+    finished_at_ms: Option<u64>,
+    budget: CellBudget,
+}
+
+struct Inner {
+    phase: SessionPhase,
+    ended: Option<EndReason>,
+    ring: EventRing,
+    order: VecDeque<String>,
+    cells: BTreeMap<String, CellRecord>,
+    queue: VecDeque<String>,
+    submits: VecDeque<Instant>,
+    idle_deadline: Instant,
+    credential_expires_ms: u64,
+    next_request: u64,
+    inventory: Vec<StagedInput>,
+    pending: Vec<PendingInput>,
+    touched: Vec<TouchedObject>,
+}
+
+impl Inner {
+    fn next_id(&mut self) -> u64 {
+        self.next_request = self.next_request.saturating_add(1);
+        self.next_request
+    }
+
+    fn bump(&mut self, idle_after_ms: u64) {
+        self.idle_deadline = Instant::now() + Duration::from_millis(idle_after_ms);
+    }
+
+    fn track(&mut self, cell_id: &str) {
+        if self.cells.contains_key(cell_id) {
+            return;
+        }
+        self.order.push_back(cell_id.to_string());
+        while self.order.len() > MAX_TRACKED_CELLS {
+            if let Some(dropped) = self.order.pop_front() {
+                self.cells.remove(&dropped);
+            }
+        }
+    }
+
+    fn set_cell(
+        &mut self,
+        cell_id: &str,
+        phase: CellPhase,
+        execution_count: Option<u32>,
+        now: u64,
+    ) {
+        let record = self.cells.entry(cell_id.to_string()).or_insert(CellRecord {
+            state: phase,
+            execution_count: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            budget: CellBudget::default(),
+        });
+        record.state = phase;
+        if execution_count.is_some() {
+            record.execution_count = execution_count;
+        }
+        match phase {
+            CellPhase::Running => record.started_at_ms = Some(now),
+            CellPhase::Done | CellPhase::Error | CellPhase::Interrupted => {
+                record.finished_at_ms = Some(now)
+            }
+            CellPhase::Queued => {
+                record.execution_count = None;
+                record.started_at_ms = None;
+                record.finished_at_ms = None;
+                record.budget = CellBudget::default();
+            }
+        }
+    }
+}
+
+/// Removes a pending reply when its `ask` returns, times out or is dropped.
+struct ReplySlot<'a> {
+    replies: &'a Mutex<HashMap<u64, oneshot::Sender<Map<String, Value>>>>,
+    id: u64,
+}
+
+impl Drop for ReplySlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut replies) = self.replies.lock() {
+            replies.remove(&self.id);
+        }
     }
 }
 
