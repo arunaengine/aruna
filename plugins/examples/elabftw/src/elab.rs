@@ -23,58 +23,6 @@ pub enum Order {
     Id,
 }
 
-/// The status of a reply as a result: a missing experiment is `NotFound`, a refused write while
-/// a user holds exclusive edit mode is worth a retry, other refusals are not.
-fn checked(reply: Reply) -> Result<Reply> {
-    let status = reply.status;
-    if (200..300).contains(&status) {
-        return Ok(reply);
-    }
-    let text = String::from_utf8_lossy(&reply.body)
-        .chars()
-        .take(200)
-        .collect::<String>();
-    let kind = match status {
-        404 => Kind::NotFound,
-        // eLabFTW 6.0 refuses with 400 "This entry is being edited by ..." in exclusive edit mode.
-        400 if text.contains("being edited") => Kind::Unavailable,
-        401 | 403 => Kind::Denied,
-        400..=499 => Kind::Invalid,
-        _ => Kind::Unavailable,
-    };
-    Err(Fault::new(
-        kind,
-        format!("eLabFTW answered {status}: {text}"),
-    ))
-}
-
-fn json(reply: &Reply) -> Result<Value> {
-    serde_json::from_slice(&reply.body)
-        .map_err(|error| Fault::new(Kind::Invalid, format!("eLabFTW answer: {error}")))
-}
-
-/// Sends a changing request, refusing one that would not fit the per-call bound.
-fn send(
-    host: &dyn Host,
-    method: Method,
-    path: String,
-    body: Value,
-    key: Option<String>,
-) -> Result<Reply> {
-    let size = serde_json::to_vec(&body).map_or(0, |bytes| bytes.len());
-    if size + HEADROOM > MAX_CALL {
-        return Err(Fault::new(
-            Kind::Limit,
-            format!("eLabFTW write of {size} bytes"),
-        ));
-    }
-    let request = Request {
-        key,
-        ..Request::send(method, path, body)
-    };
-    checked(host.elab(&request)?)
-}
-
 /// One page of tagged experiments. A page that is no list, or an entry without its paging
 /// fields, fails the call, so a pass stays at this page instead of skipping past it.
 pub fn list(host: &dyn Host, tag: &str, order: Order, offset: u64) -> Result<Vec<Listed>> {
@@ -103,19 +51,6 @@ pub fn list(host: &dyn Host, tag: &str, order: Order, offset: u64) -> Result<Vec
             })
         })
         .collect()
-}
-
-fn listed(entry: &Value) -> Option<Listed> {
-    Some(Listed {
-        id: number(entry.get("id")?)?,
-        modified: entry.get("modified_at")?.as_str()?.to_string(),
-        pinned: entry.get("is_pinned").and_then(number).unwrap_or_default() == 1
-            || entry.get("is_pinned").and_then(Value::as_bool) == Some(true),
-        changed_by: entry
-            .get("lastchangeby")
-            .and_then(number)
-            .unwrap_or_default(),
-    })
 }
 
 /// Experiments whose extra field `field` holds `value`, through the extended search.
@@ -174,12 +109,6 @@ pub fn patch(host: &dyn Host, id: u64, body: Value) -> Result<Option<Experiment>
     Ok(answered(&reply))
 }
 
-/// The experiment of a change answer, when it holds one.
-fn answered(reply: &Reply) -> Option<Experiment> {
-    let json: Value = serde_json::from_slice(&reply.body).ok()?;
-    Experiment::parse(&json)
-}
-
 pub fn add_tag(host: &dyn Host, id: u64, tag: &str) -> Result<()> {
     send(
         host,
@@ -194,4 +123,75 @@ pub fn add_tag(host: &dyn Host, id: u64, tag: &str) -> Result<()> {
 pub fn remove_tag(host: &dyn Host, id: u64, tag: u64) -> Result<()> {
     let body = json!({ "action": "unreference" });
     send(host, Method::Patch, format!("{id}/tags/{tag}"), body, None).map(drop)
+}
+
+/// Sends a changing request, refusing one that would not fit the per-call bound.
+fn send(
+    host: &dyn Host,
+    method: Method,
+    path: String,
+    body: Value,
+    key: Option<String>,
+) -> Result<Reply> {
+    let size = serde_json::to_vec(&body).map_or(0, |bytes| bytes.len());
+    if size + HEADROOM > MAX_CALL {
+        return Err(Fault::new(
+            Kind::Limit,
+            format!("eLabFTW write of {size} bytes"),
+        ));
+    }
+    let request = Request {
+        key,
+        ..Request::send(method, path, body)
+    };
+    checked(host.elab(&request)?)
+}
+
+/// The status of a reply as a result: a missing experiment is `NotFound`, a refused write while
+/// a user holds exclusive edit mode is worth a retry, other refusals are not.
+fn checked(reply: Reply) -> Result<Reply> {
+    let status = reply.status;
+    if (200..300).contains(&status) {
+        return Ok(reply);
+    }
+    let text = String::from_utf8_lossy(&reply.body)
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let kind = match status {
+        404 => Kind::NotFound,
+        // eLabFTW 6.0 refuses with 400 "This entry is being edited by ..." in exclusive edit mode.
+        400 if text.contains("being edited") => Kind::Unavailable,
+        401 | 403 => Kind::Denied,
+        400..=499 => Kind::Invalid,
+        _ => Kind::Unavailable,
+    };
+    Err(Fault::new(
+        kind,
+        format!("eLabFTW answered {status}: {text}"),
+    ))
+}
+
+fn json(reply: &Reply) -> Result<Value> {
+    serde_json::from_slice(&reply.body)
+        .map_err(|error| Fault::new(Kind::Invalid, format!("eLabFTW answer: {error}")))
+}
+
+fn listed(entry: &Value) -> Option<Listed> {
+    Some(Listed {
+        id: number(entry.get("id")?)?,
+        modified: entry.get("modified_at")?.as_str()?.to_string(),
+        pinned: entry.get("is_pinned").and_then(number).unwrap_or_default() == 1
+            || entry.get("is_pinned").and_then(Value::as_bool) == Some(true),
+        changed_by: entry
+            .get("lastchangeby")
+            .and_then(number)
+            .unwrap_or_default(),
+    })
+}
+
+/// The experiment of a change answer, when it holds one.
+fn answered(reply: &Reply) -> Option<Experiment> {
+    let json: Value = serde_json::from_slice(&reply.body).ok()?;
+    Experiment::parse(&json)
 }
