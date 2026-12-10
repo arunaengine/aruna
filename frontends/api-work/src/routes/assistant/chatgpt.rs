@@ -29,55 +29,6 @@ const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const LOGIN_TTL_SECONDS: u64 = 15 * 60;
 const REFRESH_AGE_SECONDS: u64 = 8 * 24 * 60 * 60;
 
-#[derive(Debug, Serialize)]
-struct DeviceCodeRequest<'a> {
-    client_id: &'a str,
-}
-
-#[derive(Deserialize)]
-struct DeviceCodeResponse {
-    device_auth_id: String,
-    #[serde(alias = "user_code", alias = "usercode")]
-    user_code: String,
-    #[serde(default, deserialize_with = "deserialize_interval")]
-    interval: u64,
-    #[serde(default = "default_login_ttl")]
-    expires_in: u64,
-}
-
-#[derive(Serialize)]
-struct DevicePollRequest<'a> {
-    device_auth_id: &'a str,
-    user_code: &'a str,
-}
-
-#[derive(Deserialize)]
-struct DevicePollSuccess {
-    authorization_code: String,
-    code_verifier: String,
-}
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    id_token: String,
-    access_token: String,
-    refresh_token: String,
-}
-
-#[derive(Serialize)]
-struct RefreshRequest<'a> {
-    client_id: &'a str,
-    grant_type: &'a str,
-    refresh_token: &'a str,
-}
-
-#[derive(Deserialize)]
-struct RefreshResponse {
-    id_token: Option<String>,
-    access_token: Option<String>,
-    refresh_token: Option<String>,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct ChatgptLoginResponse {
     pub provider_id: String,
@@ -96,91 +47,6 @@ pub struct StartLoginRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct LoginPollResponse {
     pub status: String,
-}
-
-fn default_login_ttl() -> u64 {
-    LOGIN_TTL_SECONDS
-}
-
-fn deserialize_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    match value {
-        serde_json::Value::String(text) => text.parse().map_err(serde::de::Error::custom),
-        serde_json::Value::Number(number) => number
-            .as_u64()
-            .ok_or_else(|| serde::de::Error::custom("invalid interval")),
-        _ => Ok(5),
-    }
-}
-
-fn extract_account_id(id_token: &str) -> Option<String> {
-    let payload = id_token.split('.').nth(1)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    value
-        .get("https://api.openai.com/auth")?
-        .get("chatgpt_account_id")?
-        .as_str()
-        .map(ToOwned::to_owned)
-}
-
-pub(super) fn static_models() -> Vec<ProviderModel> {
-    [
-        "gpt-5.6-sol",
-        "gpt-5.6-luna",
-        "gpt-5.6-terra",
-        "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.3-codex",
-        "gpt-5",
-    ]
-    .into_iter()
-    .map(|id| ProviderModel {
-        reasoning_efforts: super::reasoning_efforts(AssistantProviderKind::Chatgpt, id),
-        id: id.to_string(),
-        display_name: None,
-        static_model: true,
-    })
-    .collect()
-}
-
-async fn exchange_tokens(
-    state: &ServerState,
-    success: DevicePollSuccess,
-) -> ServerResult<TokenResponse> {
-    let redirect_uri = format!("{}/deviceauth/callback", state.chatgpt_issuer());
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("grant_type", "authorization_code")
-        .append_pair("code", &success.authorization_code)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("client_id", CODEX_CLIENT_ID)
-        .append_pair("code_verifier", &success.code_verifier)
-        .finish();
-    let response = state
-        .assistant_client()
-        .ok_or_else(|| {
-            ServerError::InternalError("assistant client unavailable".to_string().into())
-        })?
-        .post(format!("{}/oauth/token", state.chatgpt_issuer()))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| ServerError::BadGatewayReason("ChatGPT login unavailable".to_string()))?;
-    if !response.status().is_success() {
-        return Err(ServerError::BadGatewayReason(
-            "ChatGPT token exchange failed".to_string(),
-        ));
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| ServerError::BadGatewayReason("ChatGPT token response is invalid".to_string()))
 }
 
 #[utoipa::path(
@@ -464,6 +330,147 @@ pub async fn poll_login(
     ))
 }
 
+#[derive(Debug, Serialize)]
+struct DeviceCodeRequest<'a> {
+    client_id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct DeviceCodeResponse {
+    device_auth_id: String,
+    #[serde(alias = "user_code", alias = "usercode")]
+    user_code: String,
+    #[serde(default, deserialize_with = "deserialize_interval")]
+    interval: u64,
+    #[serde(default = "default_login_ttl")]
+    expires_in: u64,
+}
+
+#[derive(Serialize)]
+struct DevicePollRequest<'a> {
+    device_auth_id: &'a str,
+    user_code: &'a str,
+}
+
+#[derive(Deserialize)]
+struct DevicePollSuccess {
+    authorization_code: String,
+    code_verifier: String,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    id_token: String,
+    access_token: String,
+    refresh_token: String,
+}
+
+#[derive(Serialize)]
+struct RefreshRequest<'a> {
+    client_id: &'a str,
+    grant_type: &'a str,
+    refresh_token: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RefreshResponse {
+    id_token: Option<String>,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+}
+
+fn default_login_ttl() -> u64 {
+    LOGIN_TTL_SECONDS
+}
+
+fn deserialize_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::String(text) => text.parse().map_err(serde::de::Error::custom),
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .ok_or_else(|| serde::de::Error::custom("invalid interval")),
+        _ => Ok(5),
+    }
+}
+
+pub(super) fn static_models() -> Vec<ProviderModel> {
+    [
+        "gpt-5.6-sol",
+        "gpt-5.6-luna",
+        "gpt-5.6-terra",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.3-codex",
+        "gpt-5",
+    ]
+    .into_iter()
+    .map(|id| ProviderModel {
+        reasoning_efforts: super::reasoning_efforts(AssistantProviderKind::Chatgpt, id),
+        id: id.to_string(),
+        display_name: None,
+        static_model: true,
+    })
+    .collect()
+}
+
+async fn exchange_tokens(
+    state: &ServerState,
+    success: DevicePollSuccess,
+) -> ServerResult<TokenResponse> {
+    let redirect_uri = format!("{}/deviceauth/callback", state.chatgpt_issuer());
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("code", &success.authorization_code)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("client_id", CODEX_CLIENT_ID)
+        .append_pair("code_verifier", &success.code_verifier)
+        .finish();
+    let response = state
+        .assistant_client()
+        .ok_or_else(|| {
+            ServerError::InternalError("assistant client unavailable".to_string().into())
+        })?
+        .post(format!("{}/oauth/token", state.chatgpt_issuer()))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| ServerError::BadGatewayReason("ChatGPT login unavailable".to_string()))?;
+    if !response.status().is_success() {
+        return Err(ServerError::BadGatewayReason(
+            "ChatGPT token exchange failed".to_string(),
+        ));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| ServerError::BadGatewayReason("ChatGPT token response is invalid".to_string()))
+}
+
+pub(super) async fn fresh_provider(
+    state: &ServerState,
+    provider: AssistantProvider,
+) -> ServerResult<AssistantProvider> {
+    if provider.status != AssistantProviderStatus::Ready {
+        return Err(ServerError::BadRequestReason(
+            "ChatGPT login is not ready".to_string(),
+        ));
+    }
+    let now = unix_timestamp_secs();
+    if provider
+        .token_obtained_at
+        .is_none_or(|obtained| now.saturating_sub(obtained) >= REFRESH_AGE_SECONDS)
+    {
+        refresh_provider(state, provider).await
+    } else {
+        Ok(provider)
+    }
+}
+
 pub(super) async fn refresh_provider(
     state: &ServerState,
     provider: AssistantProvider,
@@ -537,24 +544,17 @@ pub(super) async fn refresh_provider(
     save_provider(state, provider.user_id, expected, provider).await
 }
 
-pub(super) async fn fresh_provider(
-    state: &ServerState,
-    provider: AssistantProvider,
-) -> ServerResult<AssistantProvider> {
-    if provider.status != AssistantProviderStatus::Ready {
-        return Err(ServerError::BadRequestReason(
-            "ChatGPT login is not ready".to_string(),
-        ));
-    }
-    let now = unix_timestamp_secs();
-    if provider
-        .token_obtained_at
-        .is_none_or(|obtained| now.saturating_sub(obtained) >= REFRESH_AGE_SECONDS)
-    {
-        refresh_provider(state, provider).await
-    } else {
-        Ok(provider)
-    }
+fn extract_account_id(id_token: &str) -> Option<String> {
+    let payload = id_token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value
+        .get("https://api.openai.com/auth")?
+        .get("chatgpt_account_id")?
+        .as_str()
+        .map(ToOwned::to_owned)
 }
 
 #[cfg(test)]
