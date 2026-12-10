@@ -29,6 +29,15 @@ use tracing::warn;
 
 use aruna_config::Config;
 
+#[cfg(all(feature = "apptainer", unix))]
+use apptainer::build as build_apptainer;
+#[cfg(feature = "docker")]
+use docker::build as build_docker;
+#[cfg(feature = "kubernetes")]
+use kubernetes::build as build_kubernetes;
+#[cfg(all(feature = "slurm", unix))]
+use slurm::build as build_slurm;
+
 /// Why a selected compute backend could not be built. The categories stay
 /// distinct so an invalid configuration is never silently treated as
 /// unavailable compute.
@@ -269,8 +278,6 @@ fn compute_error_message(error: ComputeBuildError) -> String {
     }
 }
 
-#[cfg(feature = "docker")]
-use docker::build as build_docker;
 #[cfg(not(feature = "docker"))]
 async fn build_docker(
     _settings: &ComputeSettings,
@@ -282,8 +289,6 @@ async fn build_docker(
     ))
 }
 
-#[cfg(all(feature = "apptainer", unix))]
-use apptainer::build as build_apptainer;
 #[cfg(not(all(feature = "apptainer", unix)))]
 async fn build_apptainer(
     _settings: &ComputeSettings,
@@ -295,8 +300,6 @@ async fn build_apptainer(
     ))
 }
 
-#[cfg(feature = "kubernetes")]
-use kubernetes::build as build_kubernetes;
 #[cfg(not(feature = "kubernetes"))]
 async fn build_kubernetes(
     _settings: &ComputeSettings,
@@ -308,8 +311,6 @@ async fn build_kubernetes(
     ))
 }
 
-#[cfg(all(feature = "slurm", unix))]
-use slurm::build as build_slurm;
 #[cfg(not(all(feature = "slurm", unix)))]
 async fn build_slurm(
     _settings: &ComputeSettings,
