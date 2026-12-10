@@ -58,14 +58,6 @@ pub struct SetEmailConfig {
     pub profile: Option<EmailInput>,
 }
 
-/// Checks the caller's config permission, then writes the profile in a write transaction that
-/// reruns after a lost conflict, since a background config write can win its commit.
-#[derive(Debug, PartialEq)]
-pub struct SetEmailOperation {
-    config: Arc<SetEmailConfig>,
-    authorized: bool,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SetEmailError {
     #[error(transparent)]
@@ -113,20 +105,12 @@ impl From<IoError> for SetEmailError {
     }
 }
 
-impl SetEmailOperation {
-    pub fn new(config: SetEmailConfig) -> Self {
-        Self {
-            config: Arc::new(config),
-            authorized: false,
-        }
-    }
-
-    fn change(&self) -> IoCall {
-        let config = Arc::clone(&self.config);
-        let seed = self.config.actor.user_id.to_bytes();
-        let build = move || EmailWrite::new(Arc::clone(&config));
-        IoCall::retry_with(build, &seed)
-    }
+/// Checks the caller's config permission, then writes the profile in a write transaction that
+/// reruns after a lost conflict, since a background config write can win its commit.
+#[derive(Debug, PartialEq)]
+pub struct SetEmailOperation {
+    config: Arc<SetEmailConfig>,
+    authorized: bool,
 }
 
 impl Operation for SetEmailOperation {
@@ -167,6 +151,22 @@ impl Operation for SetEmailOperation {
     }
 }
 
+impl SetEmailOperation {
+    pub fn new(config: SetEmailConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            authorized: false,
+        }
+    }
+
+    fn change(&self) -> IoCall {
+        let config = Arc::clone(&self.config);
+        let seed = self.config.actor.user_id.to_bytes();
+        let build = move || EmailWrite::new(Arc::clone(&config));
+        IoCall::retry_with(build, &seed)
+    }
+}
+
 /// Reads the realm config and its admin state, then stores the profile, its vault entries and the
 /// queued admin events in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -175,6 +175,41 @@ struct EmailWrite {
     write: WriteStage,
     profile: Option<Option<RealmEmailProfile>>,
     entropy: u128,
+}
+
+impl Operation for EmailWrite {
+    type Output = Option<RealmEmailProfile>;
+    type Error = SetEmailError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.write.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.write.ids = IdMint::new(entropy);
+        self.entropy = entropy;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        COMMIT_ATTEMPTS as u32 - 1
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, SetEmailError> {
+        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
+        Ok(Next::Call(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetEmailError> {
+        match self.write.step(result)? {
+            WriteStep::Read([document, reducer]) => self.emit_document_write(document, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
+        }
+    }
 }
 
 impl EmailWrite {
@@ -385,41 +420,6 @@ impl EmailWrite {
         let output = self.profile.take().ok_or(SetEmailError::NotFinished)?;
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for EmailWrite {
-    type Output = Option<RealmEmailProfile>;
-    type Error = SetEmailError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.write.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.write.ids = IdMint::new(entropy);
-        self.entropy = entropy;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        COMMIT_ATTEMPTS as u32 - 1
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, SetEmailError> {
-        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
-        Ok(Next::Call(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetEmailError> {
-        match self.write.step(result)? {
-            WriteStep::Read([document, reducer]) => self.emit_document_write(document, reducer),
-            WriteStep::Call(call) => Ok(Next::Call(call)),
-            WriteStep::Done => self.finish(),
-        }
     }
 }
 
