@@ -40,17 +40,96 @@ use crate::jobs::store::row_calls;
 use crate::jobs::workflow::publish_run::{PublishRunError, local_run_crate};
 use crate::workflows::CatalogError;
 
-pub(super) fn unavailable(error: impl std::fmt::Display) -> PublishRunError {
-    PublishRunError::Unavailable(error.to_string())
+#[derive(Debug, PartialEq)]
+pub struct DeviceCrateOperation {
+    id: Ulid,
+    owner: UserId,
+    step: CrateStep,
 }
 
 #[derive(Debug, PartialEq)]
-enum CrateWriteStep {
-    Registry,
-    Allowed,
-    Build,
-    Create,
-    Record(RunCrateStatus),
+enum CrateStep {
+    Execution(JobId),
+    Job,
+    Workflow,
+    Stored,
+}
+
+impl Operation for DeviceCrateOperation {
+    type Output = Value;
+    type Error = PublishRunError;
+
+    fn first(&mut self) -> Result<Next<Value>, PublishRunError> {
+        match JobId::try_from_bytes(self.id.to_bytes()) {
+            Ok(job_id) => {
+                self.step = CrateStep::Execution(job_id);
+                Ok(Next::Call(IoCall::child(local_run_crate(
+                    job_id, self.owner,
+                ))))
+            }
+            Err(_) => {
+                self.step = CrateStep::Workflow;
+                Ok(Next::Call(read_run(self.id)))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Value>, PublishRunError> {
+        match std::mem::replace(&mut self.step, CrateStep::Stored) {
+            CrateStep::Execution(job_id) => match result.child::<Value, PublishRunError>()? {
+                Ok(jsonld) => Ok(Next::Done(jsonld)),
+                Err(PublishRunError::NotFound) => {
+                    self.step = CrateStep::Job;
+                    Ok(Next::Call(IoCall::child(row_calls::read_job_record(
+                        job_id,
+                    ))))
+                }
+                Err(error) => Err(error),
+            },
+            CrateStep::Job => {
+                let job = result
+                    .child::<Option<JobRecord>, JobMutationError>()?
+                    .map_err(unavailable)?;
+                let run_id = match job {
+                    Some(JobRecord {
+                        payload: JobPayload::WorkflowRun(spec),
+                        ..
+                    }) => spec.run_id,
+                    None => self.id,
+                    Some(_) => return Err(PublishRunError::NotFound),
+                };
+                self.step = CrateStep::Workflow;
+                Ok(Next::Call(read_run(run_id)))
+            }
+            CrateStep::Workflow => {
+                let record = run_answer(result)
+                    .map_err(unavailable)?
+                    .ok_or(PublishRunError::NotFound)?;
+                if !record.local_only || record.created_by != self.owner {
+                    return Err(PublishRunError::NotFound);
+                }
+                self.step = CrateStep::Stored;
+                Ok(Next::Call(read_row(
+                    WORKFLOW_CRATE_KEYSPACE,
+                    run_key(record.run_id),
+                )))
+            }
+            CrateStep::Stored => {
+                let bytes = result.value()?.ok_or(PublishRunError::NotFound)?;
+                let jsonld = serde_json::from_slice(&bytes).map_err(unavailable)?;
+                Ok(Next::Done(jsonld))
+            }
+        }
+    }
+}
+
+/// Reads the local RO-Crate for one of the owner's local execution or workflow runs.
+pub fn local_device_crate(id: Ulid, owner: UserId) -> DeviceCrateOperation {
+    DeviceCrateOperation {
+        id,
+        owner,
+        step: CrateStep::Stored,
+    }
 }
 
 /// Writes one workflow run's RO-Crate under a previously minted document id and records the
@@ -64,6 +143,111 @@ pub(super) struct WriteWorkflowCrate {
     auth: AuthContext,
     doc_id: Ulid,
     step: CrateWriteStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum CrateWriteStep {
+    Registry,
+    Allowed,
+    Build,
+    Create,
+    Record(RunCrateStatus),
+}
+
+impl Operation for WriteWorkflowCrate {
+    type Output = RunCrateStatus;
+    type Error = PublishRunError;
+
+    fn first(&mut self) -> Result<Next<RunCrateStatus>, PublishRunError> {
+        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
+            self.doc_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RunCrateStatus>, PublishRunError> {
+        match std::mem::replace(&mut self.step, CrateWriteStep::Registry) {
+            CrateWriteStep::Registry => {
+                let found = result
+                    .child::<Option<MetadataRegistryRecord>, StorageReadError>()?
+                    .map_err(unavailable)?;
+                match found {
+                    Some(_) => self.record_outcome(
+                        status::WRITTEN,
+                        Some(self.doc_id),
+                        RunCrateStatus::Written {
+                            resource: self.doc_id.to_string(),
+                        },
+                    ),
+                    None => self.check_permission(),
+                }
+            }
+            CrateWriteStep::Allowed => match result.child::<bool, AuthorizationError>()? {
+                Ok(true) => {
+                    let published = self.published_record();
+                    self.step = CrateWriteStep::Build;
+                    Ok(Next::Call(IoCall::child(BuildCrateOperation::new(
+                        published,
+                    ))))
+                }
+                Ok(false)
+                | Err(
+                    AuthorizationError::InvalidRealmId
+                    | AuthorizationError::InvalidGroupId
+                    | AuthorizationError::GroupNotFound
+                    | AuthorizationError::DocNotFound,
+                ) => self.record_outcome(
+                    status::DENIED,
+                    None,
+                    RunCrateStatus::Denied {
+                        message: "metadata write access denied".to_string(),
+                    },
+                ),
+                Err(error) => Err(PublishRunError::Crate(error.to_string())),
+            },
+            CrateWriteStep::Build => {
+                let jsonld = result
+                    .child::<Value, CatalogError>()?
+                    .map_err(|error| PublishRunError::Crate(error.to_string()))?;
+                self.create_crate(jsonld)
+            }
+            CrateWriteStep::Create => {
+                match result.child::<CreateDocumentResult, MetadataWriteError>()? {
+                    Ok(created) => {
+                        let doc_id = created.record.document_id;
+                        self.record_outcome(
+                            status::WRITTEN,
+                            Some(doc_id),
+                            RunCrateStatus::Written {
+                                resource: doc_id.to_string(),
+                            },
+                        )
+                    }
+                    Err(error) if metadata_is_transient(&error) => {
+                        Err(PublishRunError::Crate(error.to_string()))
+                    }
+                    Err(MetadataWriteError::Forbidden | MetadataWriteError::Unauthorized) => self
+                        .record_outcome(
+                            status::DENIED,
+                            None,
+                            RunCrateStatus::Denied {
+                                message: "metadata write access denied".to_string(),
+                            },
+                        ),
+                    Err(error) => self.record_outcome(
+                        status::FAILED,
+                        None,
+                        RunCrateStatus::Failed {
+                            message: error.to_string(),
+                        },
+                    ),
+                }
+            }
+            CrateWriteStep::Record(outcome) => {
+                changed(result).map_err(unavailable)?;
+                Ok(Next::Done(outcome))
+            }
+        }
+    }
 }
 
 impl WriteWorkflowCrate {
@@ -176,102 +360,6 @@ impl WriteWorkflowCrate {
     }
 }
 
-impl Operation for WriteWorkflowCrate {
-    type Output = RunCrateStatus;
-    type Error = PublishRunError;
-
-    fn first(&mut self) -> Result<Next<RunCrateStatus>, PublishRunError> {
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
-            self.doc_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<RunCrateStatus>, PublishRunError> {
-        match std::mem::replace(&mut self.step, CrateWriteStep::Registry) {
-            CrateWriteStep::Registry => {
-                let found = result
-                    .child::<Option<MetadataRegistryRecord>, StorageReadError>()?
-                    .map_err(unavailable)?;
-                match found {
-                    Some(_) => self.record_outcome(
-                        status::WRITTEN,
-                        Some(self.doc_id),
-                        RunCrateStatus::Written {
-                            resource: self.doc_id.to_string(),
-                        },
-                    ),
-                    None => self.check_permission(),
-                }
-            }
-            CrateWriteStep::Allowed => match result.child::<bool, AuthorizationError>()? {
-                Ok(true) => {
-                    let published = self.published_record();
-                    self.step = CrateWriteStep::Build;
-                    Ok(Next::Call(IoCall::child(BuildCrateOperation::new(
-                        published,
-                    ))))
-                }
-                Ok(false)
-                | Err(
-                    AuthorizationError::InvalidRealmId
-                    | AuthorizationError::InvalidGroupId
-                    | AuthorizationError::GroupNotFound
-                    | AuthorizationError::DocNotFound,
-                ) => self.record_outcome(
-                    status::DENIED,
-                    None,
-                    RunCrateStatus::Denied {
-                        message: "metadata write access denied".to_string(),
-                    },
-                ),
-                Err(error) => Err(PublishRunError::Crate(error.to_string())),
-            },
-            CrateWriteStep::Build => {
-                let jsonld = result
-                    .child::<Value, CatalogError>()?
-                    .map_err(|error| PublishRunError::Crate(error.to_string()))?;
-                self.create_crate(jsonld)
-            }
-            CrateWriteStep::Create => {
-                match result.child::<CreateDocumentResult, MetadataWriteError>()? {
-                    Ok(created) => {
-                        let doc_id = created.record.document_id;
-                        self.record_outcome(
-                            status::WRITTEN,
-                            Some(doc_id),
-                            RunCrateStatus::Written {
-                                resource: doc_id.to_string(),
-                            },
-                        )
-                    }
-                    Err(error) if metadata_is_transient(&error) => {
-                        Err(PublishRunError::Crate(error.to_string()))
-                    }
-                    Err(MetadataWriteError::Forbidden | MetadataWriteError::Unauthorized) => self
-                        .record_outcome(
-                            status::DENIED,
-                            None,
-                            RunCrateStatus::Denied {
-                                message: "metadata write access denied".to_string(),
-                            },
-                        ),
-                    Err(error) => self.record_outcome(
-                        status::FAILED,
-                        None,
-                        RunCrateStatus::Failed {
-                            message: error.to_string(),
-                        },
-                    ),
-                }
-            }
-            CrateWriteStep::Record(outcome) => {
-                changed(result).map_err(unavailable)?;
-                Ok(Next::Done(outcome))
-            }
-        }
-    }
-}
-
 pub(super) fn mint_crate_call(actor: Actor, record: &WorkflowRunRecord) -> IoCall {
     IoCall::child(DocumentMintOperation::job(
         actor,
@@ -321,94 +409,6 @@ pub(super) fn workflow_outputs(
         .collect()
 }
 
-#[derive(Debug, PartialEq)]
-enum CrateStep {
-    Execution(JobId),
-    Job,
-    Workflow,
-    Stored,
-}
-
-/// Reads the local RO-Crate for one of the owner's local execution or workflow runs.
-pub fn local_device_crate(id: Ulid, owner: UserId) -> DeviceCrateOperation {
-    DeviceCrateOperation {
-        id,
-        owner,
-        step: CrateStep::Stored,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct DeviceCrateOperation {
-    id: Ulid,
-    owner: UserId,
-    step: CrateStep,
-}
-
-impl Operation for DeviceCrateOperation {
-    type Output = Value;
-    type Error = PublishRunError;
-
-    fn first(&mut self) -> Result<Next<Value>, PublishRunError> {
-        match JobId::try_from_bytes(self.id.to_bytes()) {
-            Ok(job_id) => {
-                self.step = CrateStep::Execution(job_id);
-                Ok(Next::Call(IoCall::child(local_run_crate(
-                    job_id, self.owner,
-                ))))
-            }
-            Err(_) => {
-                self.step = CrateStep::Workflow;
-                Ok(Next::Call(read_run(self.id)))
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Value>, PublishRunError> {
-        match std::mem::replace(&mut self.step, CrateStep::Stored) {
-            CrateStep::Execution(job_id) => match result.child::<Value, PublishRunError>()? {
-                Ok(jsonld) => Ok(Next::Done(jsonld)),
-                Err(PublishRunError::NotFound) => {
-                    self.step = CrateStep::Job;
-                    Ok(Next::Call(IoCall::child(row_calls::read_job_record(
-                        job_id,
-                    ))))
-                }
-                Err(error) => Err(error),
-            },
-            CrateStep::Job => {
-                let job = result
-                    .child::<Option<JobRecord>, JobMutationError>()?
-                    .map_err(unavailable)?;
-                let run_id = match job {
-                    Some(JobRecord {
-                        payload: JobPayload::WorkflowRun(spec),
-                        ..
-                    }) => spec.run_id,
-                    None => self.id,
-                    Some(_) => return Err(PublishRunError::NotFound),
-                };
-                self.step = CrateStep::Workflow;
-                Ok(Next::Call(read_run(run_id)))
-            }
-            CrateStep::Workflow => {
-                let record = run_answer(result)
-                    .map_err(unavailable)?
-                    .ok_or(PublishRunError::NotFound)?;
-                if !record.local_only || record.created_by != self.owner {
-                    return Err(PublishRunError::NotFound);
-                }
-                self.step = CrateStep::Stored;
-                Ok(Next::Call(read_row(
-                    WORKFLOW_CRATE_KEYSPACE,
-                    run_key(record.run_id),
-                )))
-            }
-            CrateStep::Stored => {
-                let bytes = result.value()?.ok_or(PublishRunError::NotFound)?;
-                let jsonld = serde_json::from_slice(&bytes).map_err(unavailable)?;
-                Ok(Next::Done(jsonld))
-            }
-        }
-    }
+pub(super) fn unavailable(error: impl std::fmt::Display) -> PublishRunError {
+    PublishRunError::Unavailable(error.to_string())
 }
