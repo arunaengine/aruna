@@ -8,109 +8,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use thiserror::Error;
 
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
-pub enum EgressError {
-    #[error("address `{0}` is not a public unicast destination")]
-    BlockedAddress(IpAddr),
-    #[error("host `{0}` resolved to no allowed address")]
-    NoAllowedAddress(String),
-    #[error("endpoint `{0}` has no host to screen")]
-    MissingHost(String),
-    #[error("failed to resolve `{host}`: {reason}")]
-    ResolveFailed { host: String, reason: String },
-    #[error("redirect to `{0}` downgrades the connection scheme")]
-    SchemeDowngrade(String),
-}
-
-/// IPv4 ranges that are never a legitimate tenant destination.
-const DENIED_V4: &[Ipv4Net] = &[
-    Ipv4Net::new_assert(Ipv4Addr::new(0, 0, 0, 0), 8),
-    Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
-    Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10),
-    Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8),
-    Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
-    Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
-    Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 0, 0), 24),
-    Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 2, 0), 24),
-    Ipv4Net::new_assert(Ipv4Addr::new(192, 88, 99, 0), 24),
-    Ipv4Net::new_assert(Ipv4Addr::new(192, 168, 0, 0), 16),
-    Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 15),
-    Ipv4Net::new_assert(Ipv4Addr::new(198, 51, 100, 0), 24),
-    Ipv4Net::new_assert(Ipv4Addr::new(203, 0, 113, 0), 24),
-    Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 4),
-    Ipv4Net::new_assert(Ipv4Addr::new(240, 0, 0, 0), 4),
-    Ipv4Net::new_assert(Ipv4Addr::new(255, 255, 255, 255), 32),
-];
-
-/// IPv6 ranges that are never a legitimate tenant destination: every IANA
-/// special-purpose prefix that is not globally reachable, minus [`ALLOWED_V6`].
-/// `::/96` covers the deprecated spellings that embed an arbitrary v4 address.
-const DENIED_V6: &[Ipv6Net] = &[
-    Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 96),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x0100, 0, 0, 0x0001, 0, 0, 0, 0), 64),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0), 16),
-    Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
-    Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
-    Ipv6Net::new_assert(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
-    Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
-];
-
-/// The globally reachable assignments inside `2001::/23`, which is otherwise
-/// denied whole. Checked before the deny table.
-const ALLOWED_V6: &[Ipv6Net] = &[
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 0x0001), 128),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 0x0002), 128),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 0x0003), 128),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0003, 0, 0, 0, 0, 0, 0), 32),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0004, 0x0112, 0, 0, 0, 0, 0), 48),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0020, 0, 0, 0, 0, 0, 0), 28),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0030, 0, 0, 0, 0, 0, 0), 28),
-];
-
-const NAT64_WELL_KNOWN: Ipv6Net =
-    Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96);
-
-/// Unwraps an IPv4 address carried inside an IPv6 address so a v6 spelling of a
-/// blocked v4 destination cannot skip the v4 rows.
-pub fn normalize(address: IpAddr) -> IpAddr {
-    let IpAddr::V6(address) = address else {
-        return address;
-    };
-    match embedded_v4(address) {
-        Some(embedded) => IpAddr::V4(embedded),
-        None => IpAddr::V6(address),
-    }
-}
-
-fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
-    if let Some(mapped) = address.to_ipv4_mapped() {
-        return Some(mapped);
-    }
-    let octets = address.octets();
-    if NAT64_WELL_KNOWN.contains(&address) {
-        return Some(Ipv4Addr::new(
-            octets[12], octets[13], octets[14], octets[15],
-        ));
-    }
-    None
-}
-
-fn denied(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => DENIED_V4.iter().any(|net| net.contains(&address)),
-        IpAddr::V6(address) => {
-            !ALLOWED_V6.iter().any(|net| net.contains(&address))
-                && DENIED_V6.iter().any(|net| net.contains(&address))
-        }
-    }
-}
-
 /// Decides whether the node may open a connection to an address.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EgressPolicy {
@@ -180,6 +77,109 @@ impl EgressPolicy {
             return Err(EgressError::BlockedAddress(normalized));
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum EgressError {
+    #[error("address `{0}` is not a public unicast destination")]
+    BlockedAddress(IpAddr),
+    #[error("host `{0}` resolved to no allowed address")]
+    NoAllowedAddress(String),
+    #[error("endpoint `{0}` has no host to screen")]
+    MissingHost(String),
+    #[error("failed to resolve `{host}`: {reason}")]
+    ResolveFailed { host: String, reason: String },
+    #[error("redirect to `{0}` downgrades the connection scheme")]
+    SchemeDowngrade(String),
+}
+
+/// Unwraps an IPv4 address carried inside an IPv6 address so a v6 spelling of a
+/// blocked v4 destination cannot skip the v4 rows.
+pub fn normalize(address: IpAddr) -> IpAddr {
+    let IpAddr::V6(address) = address else {
+        return address;
+    };
+    match embedded_v4(address) {
+        Some(embedded) => IpAddr::V4(embedded),
+        None => IpAddr::V6(address),
+    }
+}
+
+/// IPv4 ranges that are never a legitimate tenant destination.
+const DENIED_V4: &[Ipv4Net] = &[
+    Ipv4Net::new_assert(Ipv4Addr::new(0, 0, 0, 0), 8),
+    Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
+    Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10),
+    Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8),
+    Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
+    Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
+    Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 0, 0), 24),
+    Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 2, 0), 24),
+    Ipv4Net::new_assert(Ipv4Addr::new(192, 88, 99, 0), 24),
+    Ipv4Net::new_assert(Ipv4Addr::new(192, 168, 0, 0), 16),
+    Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 15),
+    Ipv4Net::new_assert(Ipv4Addr::new(198, 51, 100, 0), 24),
+    Ipv4Net::new_assert(Ipv4Addr::new(203, 0, 113, 0), 24),
+    Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 4),
+    Ipv4Net::new_assert(Ipv4Addr::new(240, 0, 0, 0), 4),
+    Ipv4Net::new_assert(Ipv4Addr::new(255, 255, 255, 255), 32),
+];
+
+/// IPv6 ranges that are never a legitimate tenant destination: every IANA
+/// special-purpose prefix that is not globally reachable, minus [`ALLOWED_V6`].
+/// `::/96` covers the deprecated spellings that embed an arbitrary v4 address.
+const DENIED_V6: &[Ipv6Net] = &[
+    Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 96),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x0100, 0, 0, 0x0001, 0, 0, 0, 0), 64),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0), 16),
+    Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+    Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+    Ipv6Net::new_assert(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
+    Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+];
+
+/// The globally reachable assignments inside `2001::/23`, which is otherwise
+/// denied whole. Checked before the deny table.
+const ALLOWED_V6: &[Ipv6Net] = &[
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 0x0001), 128),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 0x0002), 128),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 0x0003), 128),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0003, 0, 0, 0, 0, 0, 0), 32),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0004, 0x0112, 0, 0, 0, 0, 0), 48),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0020, 0, 0, 0, 0, 0, 0), 28),
+    Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0x0030, 0, 0, 0, 0, 0, 0), 28),
+];
+
+const NAT64_WELL_KNOWN: Ipv6Net =
+    Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96);
+
+fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = address.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let octets = address.octets();
+    if NAT64_WELL_KNOWN.contains(&address) {
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    None
+}
+
+fn denied(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => DENIED_V4.iter().any(|net| net.contains(&address)),
+        IpAddr::V6(address) => {
+            !ALLOWED_V6.iter().any(|net| net.contains(&address))
+                && DENIED_V6.iter().any(|net| net.contains(&address))
+        }
     }
 }
 
