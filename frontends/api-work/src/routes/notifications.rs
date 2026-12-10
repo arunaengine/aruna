@@ -202,370 +202,6 @@ pub struct CreateWatchRequest {
     pub events: Vec<String>,
 }
 
-fn map_dispatch_error(error: NotificationDispatchError, operation: &str) -> ServerError {
-    match error {
-        NotificationDispatchError::Unavailable => ServerError::ServiceUnavailable,
-        NotificationDispatchError::Internal(reason) => ServerError::InternalError(reason.into()),
-        NotificationDispatchError::Remote(reason) => {
-            warn!(operation, reason = %reason, "notification holder proxy failed");
-            ServerError::BadGateway
-        }
-    }
-}
-
-fn map_watch_error(error: WatchDispatchError, operation: &str) -> ServerError {
-    match error {
-        WatchDispatchError::Unavailable => ServerError::ServiceUnavailable,
-        WatchDispatchError::CapExceeded => {
-            ServerError::Conflict("notification watch subscription cap reached".to_string())
-        }
-        // A holder-side denial answers exactly as the create-time check does, so
-        // an unreadable path never separates into a distinct existence signal.
-        WatchDispatchError::Unauthorized(_) => ServerError::Forbidden,
-        WatchDispatchError::Internal(reason) => ServerError::InternalError(reason.into()),
-        WatchDispatchError::Remote(reason) => {
-            warn!(operation, reason = %reason, "notification holder proxy failed");
-            ServerError::BadGateway
-        }
-    }
-}
-
-fn watch_response(subscription: &WatchSubscription) -> WatchResponse {
-    WatchResponse {
-        id: subscription.watch_id.to_string(),
-        path_prefix: subscription.path_prefix.clone(),
-        events: subscription
-            .event_mask
-            .kinds()
-            .iter()
-            .map(|kind| kind.name().to_string())
-            .collect(),
-        created_at_ms: subscription.created_at_ms,
-        authorized: watch_authorized(subscription),
-    }
-}
-
-/// The holder withholds the details of a watch its owner may no longer read but
-/// keeps the row, so an emptied prefix is the "no longer delivering" marker.
-fn watch_authorized(subscription: &WatchSubscription) -> bool {
-    !subscription.path_prefix.is_empty()
-}
-
-/// Receiver half of the inbox wake channel.
-type InboxWakeReceiver = tokio::sync::broadcast::Receiver<UserId>;
-
-/// Subscribes to local inbox-delivery wakes. `Unavailable` when the node runs
-/// without a net handle, matching the other dispatch paths.
-fn subscribe_inbox_wakes(
-    context: &DriverContext,
-) -> Result<InboxWakeReceiver, NotificationDispatchError> {
-    let net_handle = context
-        .net_handle
-        .as_ref()
-        .ok_or(NotificationDispatchError::Unavailable)?;
-    Ok(net_handle.subscribe_notification_wakes())
-}
-
-fn record_watch_denial(state: &ServerState, reason: WatchMetricReason) {
-    if let Some(net_handle) = state.get_ctx().net_handle.as_ref() {
-        net_handle
-            .notification_watch_metrics()
-            .record_creation_denial(reason);
-    }
-    warn!(
-        parent: None,
-        reason = reason.as_str(),
-        "Notification watch creation denied"
-    );
-}
-
-fn notification_response(record: &NotificationRecord) -> NotificationResponse {
-    let mut response = NotificationResponse {
-        id: record.notification_id.to_string(),
-        category: record.kind.category().to_string(),
-        kind: record.kind.name().to_string(),
-        class: match record.class {
-            NotificationClass::Direct => "direct",
-            NotificationClass::Transient => "transient",
-        }
-        .to_string(),
-        created_at_ms: record.created_at_ms,
-        read: record.read_at_ms.is_some(),
-        group_id: None,
-        request_id: None,
-        member_user_id: None,
-        actor_user_id: None,
-        node_id: None,
-        realm_id: None,
-        path: None,
-        document_id: None,
-        bucket: None,
-        key: None,
-        size_bytes: None,
-        relationship_id: None,
-        versions_synced: None,
-        error: None,
-        share_id: None,
-        secret: None,
-        automation_id: None,
-        firing_id: None,
-        stage: None,
-        message: None,
-        run_link: None,
-    };
-    match &record.kind {
-        NotificationKind::GroupJoinRequested {
-            group_id,
-            request_id,
-            actor_user_id,
-        } => {
-            response.group_id = Some(group_id.to_string());
-            response.request_id = Some(request_id.to_string());
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::AddedToGroup {
-            group_id,
-            actor_user_id,
-        }
-        | NotificationKind::RemovedFromGroup {
-            group_id,
-            actor_user_id,
-        } => {
-            response.group_id = Some(group_id.to_string());
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::GroupMemberAdded {
-            group_id,
-            member_user_id,
-            actor_user_id,
-        } => {
-            response.group_id = Some(group_id.to_string());
-            response.member_user_id = Some(member_user_id.to_string());
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::NodeOnboarded { realm_id, node_id } => {
-            response.realm_id = Some(realm_id.to_string());
-            response.node_id = Some(node_id.to_string());
-        }
-        NotificationKind::MetadataCreated {
-            path,
-            group_id,
-            document_id,
-            actor_user_id,
-        } => {
-            response.path = Some(path.clone());
-            response.group_id = Some(group_id.to_string());
-            response.document_id = Some(document_id.to_string());
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::DataUploaded {
-            path,
-            group_id,
-            node_id,
-            bucket,
-            key,
-            size_bytes,
-            actor_user_id,
-        } => {
-            response.path = Some(path.clone());
-            response.group_id = Some(group_id.to_string());
-            response.node_id = Some(node_id.to_string());
-            response.bucket = Some(bucket.clone());
-            response.key = Some(key.clone());
-            response.size_bytes = Some(*size_bytes);
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::SyncCompleted {
-            path,
-            group_id,
-            node_id,
-            bucket,
-            relationship_id,
-            versions_synced,
-            actor_user_id,
-        } => {
-            response.path = Some(path.clone());
-            response.group_id = Some(group_id.to_string());
-            response.node_id = Some(node_id.to_string());
-            response.bucket = Some(bucket.clone());
-            response.relationship_id = Some(relationship_id.to_string());
-            response.versions_synced = Some(*versions_synced);
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::SyncFailed {
-            path,
-            group_id,
-            node_id,
-            bucket,
-            relationship_id,
-            error,
-            actor_user_id,
-        } => {
-            response.path = Some(path.clone());
-            response.group_id = Some(group_id.to_string());
-            response.node_id = Some(node_id.to_string());
-            response.bucket = Some(bucket.clone());
-            response.relationship_id = Some(relationship_id.to_string());
-            response.error = Some(error.clone());
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::BucketRestartLocked {
-            bucket,
-            node_id,
-            group_id,
-        }
-        | NotificationKind::BucketRecoveryDegraded {
-            bucket,
-            node_id,
-            group_id,
-        }
-        | NotificationKind::BucketDeleted {
-            bucket,
-            node_id,
-            group_id,
-        } => {
-            response.bucket = Some(bucket.clone());
-            response.node_id = Some(node_id.to_string());
-            response.group_id = Some(group_id.to_string());
-        }
-        NotificationKind::BucketKeyPending {
-            bucket,
-            node_id,
-            group_id,
-            member_user_id,
-        } => {
-            response.bucket = Some(bucket.clone());
-            response.node_id = Some(node_id.to_string());
-            response.group_id = Some(group_id.to_string());
-            response.member_user_id = Some(member_user_id.to_string());
-        }
-        NotificationKind::ShareUpload {
-            share_id,
-            node_id,
-            group_id,
-            bucket,
-            key,
-            size_bytes,
-        } => {
-            response.share_id = Some(share_id.to_string());
-            response.node_id = Some(node_id.to_string());
-            response.group_id = Some(group_id.to_string());
-            response.bucket = Some(bucket.clone());
-            response.key = Some(key.clone());
-            response.size_bytes = Some(*size_bytes);
-        }
-        NotificationKind::SecretUseWidened {
-            name,
-            group_id,
-            node_id,
-            actor_user_id,
-        } => {
-            response.secret = Some(name.clone());
-            response.group_id = group_id.map(|id| id.to_string());
-            response.node_id = node_id.map(|id| id.to_string());
-            response.actor_user_id = Some(actor_user_id.to_string());
-        }
-        NotificationKind::AutomationNotice {
-            group_id,
-            automation_id,
-            firing_id,
-            stage,
-            message,
-            run_link,
-        } => {
-            response.group_id = Some(group_id.to_string());
-            response.automation_id = Some(automation_id.to_string());
-            response.firing_id = Some(firing_id.to_string());
-            response.stage = Some(stage.clone());
-            response.message = Some(message.clone());
-            response.run_link = Some(run_link.clone());
-        }
-    }
-    response
-}
-
-/// Creation checks the request's current restrictions on the canonical path.
-/// Invalid identities are malformed; unreadable resources answer Forbidden.
-async fn authorize_watch(
-    state: &ServerState,
-    auth: &AuthContext,
-    path_prefix: &str,
-    event_mask: WatchEventMask,
-) -> ServerResult<()> {
-    let Some(permission_path) =
-        watch_permission_path(state.get_realm_id(), path_prefix, event_mask)
-    else {
-        record_watch_denial(state, WatchMetricReason::InvalidResource);
-        return Err(ServerError::BadRequest);
-    };
-    if let Err(error) = ensure_permission_with(
-        state,
-        auth,
-        permission_path,
-        Permission::READ,
-        aruna_core::request_policy::PolicyRequestExtras::operation("notifications.create_watch"),
-    )
-    .await
-    {
-        record_watch_denial(
-            state,
-            match error {
-                ServerError::Forbidden => WatchMetricReason::PermissionDenied,
-                _ => WatchMetricReason::AuthorizationUnavailable,
-            },
-        );
-        return Err(error);
-    }
-    let check = WatchCheckOperation::creation(state.get_realm_id(), auth, path_prefix, event_mask);
-    match drive(check, &state.get_ctx()).await {
-        Ok(WatchAuthorization::Authorized) => Ok(()),
-        Ok(WatchAuthorization::Denied(reason)) => {
-            record_watch_denial(state, reason.metric_reason());
-            Err(ServerError::Forbidden)
-        }
-        Ok(WatchAuthorization::Unavailable(_)) => {
-            record_watch_denial(state, WatchMetricReason::AuthorizationUnavailable);
-            Err(ServerError::Forbidden)
-        }
-        Err(error) => {
-            record_watch_denial(state, WatchMetricReason::AuthorizationUnavailable);
-            Err(ServerError::InternalError(error.to_string().into()))
-        }
-    }
-}
-
-async fn canonicalize_watch_path(
-    state: &ServerState,
-    path_prefix: String,
-    event_mask: WatchEventMask,
-) -> ServerResult<String> {
-    if event_mask.bits() != WatchEventMask::DATA_UPLOADED {
-        return Ok(path_prefix);
-    }
-    let Some((node_id, bucket, key_prefix)) = parse_watch_path(&path_prefix).map(|resource| {
-        (
-            resource.node_id,
-            resource.bucket.to_string(),
-            resource.key_prefix.to_string(),
-        )
-    }) else {
-        return Ok(path_prefix);
-    };
-    if node_id != state.get_node_id() {
-        return Ok(path_prefix);
-    }
-    match drive(GetBucketOperation::new(bucket.clone()), &state.get_ctx()).await {
-        Ok(info) => Ok(watch_resource_path(
-            info.group_id,
-            node_id,
-            &bucket,
-            &key_prefix,
-        )),
-        Err(GetBucketError::NotFound) => Ok(path_prefix),
-        Err(error) => Err(ServerError::InternalError(error.into())),
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/system/notifications",
@@ -709,303 +345,6 @@ pub async fn unread_count(
         .map_err(|error| map_dispatch_error(error, "unread"))?;
 
     Ok((StatusCode::OK, Json(UnreadCountResponse { count, capped })))
-}
-
-/// Transport for the live unread-count stream. The local arm reacts to the
-/// per-node wake bus; the remote arm degrades to polling the holder, keeping the
-/// notification RPC surface unchanged.
-enum UnreadStreamMode {
-    Local(InboxWakeReceiver),
-    Remote,
-}
-
-struct UnreadStreamState {
-    context: Arc<DriverContext>,
-    local_node_id: NodeId,
-    recipient: UserId,
-    mode: UnreadStreamMode,
-    shutdown: CancellationToken,
-    initial_done: bool,
-    last_emitted: Option<u64>,
-    remote_poll: Duration,
-    local_recheck: Duration,
-    next_holder_recheck: Instant,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamStep {
-    /// Unconditional emit: a wake fired (or the wake bus lagged).
-    Emit,
-    /// Emit only if the count changed: remote poll tick or local recheck backstop.
-    EmitOnChange,
-    /// Local recheck tick: re-resolve the holder, maybe degrade, then emit on change.
-    Recheck,
-    Wait,
-    End,
-}
-
-fn drain_pending_wakes(rx: &mut InboxWakeReceiver) {
-    // Collapse any wakes buffered during the coalesce window into the single
-    // refetch that follows; a closed/lagged channel simply stops the drain.
-    while rx.try_recv().is_ok() {}
-}
-
-async fn next_local_step(
-    rx: &mut InboxWakeReceiver,
-    recipient: UserId,
-    recheck_deadline: Instant,
-) -> StreamStep {
-    use tokio::sync::broadcast::error::RecvError;
-
-    // Check elapsed deadlines before select so a ready wake bus cannot starve rechecks.
-    if Instant::now() >= recheck_deadline {
-        return StreamStep::Recheck;
-    }
-
-    tokio::select! {
-        biased;
-        // Once overdue, holder re-resolution must win over a continuously ready
-        // node-wide wake bus carrying traffic for other recipients.
-        _ = tokio::time::sleep_until(recheck_deadline) => StreamStep::Recheck,
-        recv = rx.recv() => match recv {
-            Ok(woken) if woken == recipient => {
-                tokio::time::sleep(NOTIFICATION_STREAM_COALESCE).await;
-                drain_pending_wakes(rx);
-                StreamStep::Emit
-            }
-            Ok(_) => StreamStep::Wait,
-            // Never tear the stream down for lag; refetch instead.
-            Err(RecvError::Lagged(_)) => StreamStep::Emit,
-            Err(RecvError::Closed) => StreamStep::End,
-        },
-    }
-}
-
-async fn fetch_unread_count(state: &UnreadStreamState) -> Option<(u64, bool)> {
-    unread_for_user(state.context.as_ref(), state.local_node_id, state.recipient)
-        .await
-        .ok()
-        .map(|(count, capped)| (count as u64, capped))
-}
-
-/// Yields the recipient's unread count initially and whenever it may have changed.
-/// Ends on shutdown, wake-channel closure, or client disconnect. Transient fetch
-/// failures are skipped so a blip never tears the stream down.
-fn unread_count_stream(
-    context: Arc<DriverContext>,
-    local_node_id: NodeId,
-    recipient: UserId,
-    mode: UnreadStreamMode,
-    shutdown: CancellationToken,
-    remote_poll: Duration,
-    local_recheck: Duration,
-) -> impl Stream<Item = (u64, bool)> + Send {
-    let state = UnreadStreamState {
-        context,
-        local_node_id,
-        recipient,
-        mode,
-        shutdown,
-        initial_done: false,
-        last_emitted: None,
-        remote_poll,
-        local_recheck,
-        next_holder_recheck: Instant::now() + local_recheck,
-    };
-    stream::unfold(state, |mut state| async move {
-        loop {
-            if state.shutdown.is_cancelled() {
-                return None;
-            }
-            if !state.initial_done {
-                state.initial_done = true;
-                let fetched = state
-                    .shutdown
-                    .run_until_cancelled(fetch_unread_count(&state))
-                    .await?;
-                if let Some((count, capped)) = fetched {
-                    state.last_emitted = Some(count);
-                    return Some(((count, capped), state));
-                }
-            }
-
-            let recipient = state.recipient;
-            let remote_poll = state.remote_poll;
-            let recheck_deadline = state.next_holder_recheck;
-            let shutdown = state.shutdown.clone();
-            // Ingress drain waits for this response, so shutdown must end each wait.
-            let step = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => StreamStep::End,
-                step = async {
-                    match &mut state.mode {
-                        UnreadStreamMode::Local(rx) => {
-                            next_local_step(rx, recipient, recheck_deadline).await
-                        }
-                        UnreadStreamMode::Remote => {
-                            tokio::time::sleep(remote_poll).await;
-                            StreamStep::EmitOnChange
-                        }
-                    }
-                } => step,
-            };
-
-            match step {
-                StreamStep::End => return None,
-                StreamStep::Wait => continue,
-                StreamStep::Emit | StreamStep::EmitOnChange | StreamStep::Recheck => {
-                    if matches!(step, StreamStep::Recheck) {
-                        // Re-resolve after wake silence, switching to remote polling if needed.
-                        // Resolution failure skips this cycle; refetch covers a missed wake.
-                        state.next_holder_recheck = Instant::now() + state.local_recheck;
-                        let resolved = state
-                            .shutdown
-                            .run_until_cancelled(resolve_user_holder(
-                                state.context.as_ref(),
-                                state.recipient,
-                            ))
-                            .await?;
-                        match resolved {
-                            Ok(holder) if holder != state.local_node_id => {
-                                state.mode = UnreadStreamMode::Remote;
-                            }
-                            Ok(_) => {}
-                            Err(_) => continue,
-                        }
-                    }
-                    let fetched = state
-                        .shutdown
-                        .run_until_cancelled(fetch_unread_count(&state))
-                        .await?;
-                    let Some((count, capped)) = fetched else {
-                        continue;
-                    };
-                    // Wakes emit unconditionally (the bell refetches the list); the
-                    // poll and recheck backstop emit only when the count changed.
-                    if !matches!(step, StreamStep::Emit) && state.last_emitted == Some(count) {
-                        continue;
-                    }
-                    state.last_emitted = Some(count);
-                    return Some(((count, capped), state));
-                }
-            }
-        }
-    })
-}
-
-struct NotificationStateStream<S> {
-    unread: Pin<Box<S>>,
-    epoch: String,
-    revisions: watch::Receiver<u64>,
-    cadence: tokio::time::Interval,
-    current_unread: Option<UnreadCountResponse>,
-    last_revision: Option<u64>,
-    unread_open: bool,
-    revisions_open: bool,
-}
-
-impl<S> NotificationStateStream<S> {
-    fn state(&mut self) -> Option<NotificationStreamResponse> {
-        let unread = self.current_unread.clone()?;
-        let revision = *self.revisions.borrow_and_update();
-        self.last_revision = Some(revision);
-        Some(NotificationStreamResponse {
-            epoch: self.epoch.clone(),
-            revision,
-            unread,
-        })
-    }
-}
-
-enum NotificationStateStep {
-    Unread(Option<(u64, bool)>),
-    Revision(Result<(), watch::error::RecvError>),
-    Periodic,
-}
-
-fn notification_state_stream<S>(
-    unread: S,
-    epoch: String,
-    revisions: watch::Receiver<u64>,
-    cadence: Duration,
-) -> impl Stream<Item = NotificationStreamResponse> + Send
-where
-    S: Stream<Item = (u64, bool)> + Send,
-{
-    let mut interval = tokio::time::interval_at(Instant::now() + cadence, cadence);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let state = NotificationStateStream {
-        unread: Box::pin(unread),
-        epoch,
-        revisions,
-        cadence: interval,
-        current_unread: None,
-        last_revision: None,
-        unread_open: true,
-        revisions_open: true,
-    };
-    stream::unfold(state, |mut state| async move {
-        loop {
-            if state.current_unread.is_none() {
-                let (count, capped) = state.unread.next().await?;
-                state.current_unread = Some(UnreadCountResponse {
-                    count: count as u32,
-                    capped,
-                });
-                let response = state.state()?;
-                return Some((response, state));
-            }
-
-            let unread_open = state.unread_open;
-            let revisions_open = state.revisions_open;
-            let step = tokio::select! {
-                unread = state.unread.next(), if unread_open => {
-                    NotificationStateStep::Unread(unread)
-                }
-                revision = state.revisions.changed(), if revisions_open => {
-                    NotificationStateStep::Revision(revision)
-                }
-                _ = state.cadence.tick() => NotificationStateStep::Periodic,
-            };
-
-            match step {
-                NotificationStateStep::Unread(Some((count, capped))) => {
-                    // Sources emit only wakes or changes, so repeated totals still trigger refetch.
-                    state.current_unread = Some(UnreadCountResponse {
-                        count: count as u32,
-                        capped,
-                    });
-                }
-                NotificationStateStep::Unread(None) => {
-                    return None;
-                }
-                NotificationStateStep::Revision(Ok(())) => {
-                    let revision = *state.revisions.borrow_and_update();
-                    if state.last_revision == Some(revision) {
-                        continue;
-                    }
-                }
-                NotificationStateStep::Revision(Err(_)) => {
-                    state.revisions_open = false;
-                    continue;
-                }
-                NotificationStateStep::Periodic => {}
-            }
-
-            let response = state.state()?;
-            return Some((response, state));
-        }
-    })
-}
-
-fn state_event(state: NotificationStreamResponse) -> Event {
-    let data = serde_json::to_string(&state).unwrap_or_else(|_| {
-        format!(
-            "{{\"epoch\":\"{}\",\"revision\":{},\"unread\":{{\"count\":{},\"capped\":{}}}}}",
-            state.epoch, state.revision, state.unread.count, state.unread.capped
-        )
-    });
-    Event::default().event("state").data(data)
 }
 
 #[utoipa::path(
@@ -1393,6 +732,667 @@ pub async fn delete_watch(
     .map_err(|error| map_watch_error(error, "delete_watch"))?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Receiver half of the inbox wake channel.
+type InboxWakeReceiver = tokio::sync::broadcast::Receiver<UserId>;
+
+/// Transport for the live unread-count stream. The local arm reacts to the
+/// per-node wake bus; the remote arm degrades to polling the holder, keeping the
+/// notification RPC surface unchanged.
+enum UnreadStreamMode {
+    Local(InboxWakeReceiver),
+    Remote,
+}
+
+struct UnreadStreamState {
+    context: Arc<DriverContext>,
+    local_node_id: NodeId,
+    recipient: UserId,
+    mode: UnreadStreamMode,
+    shutdown: CancellationToken,
+    initial_done: bool,
+    last_emitted: Option<u64>,
+    remote_poll: Duration,
+    local_recheck: Duration,
+    next_holder_recheck: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamStep {
+    /// Unconditional emit: a wake fired (or the wake bus lagged).
+    Emit,
+    /// Emit only if the count changed: remote poll tick or local recheck backstop.
+    EmitOnChange,
+    /// Local recheck tick: re-resolve the holder, maybe degrade, then emit on change.
+    Recheck,
+    Wait,
+    End,
+}
+
+struct NotificationStateStream<S> {
+    unread: Pin<Box<S>>,
+    epoch: String,
+    revisions: watch::Receiver<u64>,
+    cadence: tokio::time::Interval,
+    current_unread: Option<UnreadCountResponse>,
+    last_revision: Option<u64>,
+    unread_open: bool,
+    revisions_open: bool,
+}
+
+impl<S> NotificationStateStream<S> {
+    fn state(&mut self) -> Option<NotificationStreamResponse> {
+        let unread = self.current_unread.clone()?;
+        let revision = *self.revisions.borrow_and_update();
+        self.last_revision = Some(revision);
+        Some(NotificationStreamResponse {
+            epoch: self.epoch.clone(),
+            revision,
+            unread,
+        })
+    }
+}
+
+enum NotificationStateStep {
+    Unread(Option<(u64, bool)>),
+    Revision(Result<(), watch::error::RecvError>),
+    Periodic,
+}
+
+fn map_dispatch_error(error: NotificationDispatchError, operation: &str) -> ServerError {
+    match error {
+        NotificationDispatchError::Unavailable => ServerError::ServiceUnavailable,
+        NotificationDispatchError::Internal(reason) => ServerError::InternalError(reason.into()),
+        NotificationDispatchError::Remote(reason) => {
+            warn!(operation, reason = %reason, "notification holder proxy failed");
+            ServerError::BadGateway
+        }
+    }
+}
+
+fn notification_response(record: &NotificationRecord) -> NotificationResponse {
+    let mut response = NotificationResponse {
+        id: record.notification_id.to_string(),
+        category: record.kind.category().to_string(),
+        kind: record.kind.name().to_string(),
+        class: match record.class {
+            NotificationClass::Direct => "direct",
+            NotificationClass::Transient => "transient",
+        }
+        .to_string(),
+        created_at_ms: record.created_at_ms,
+        read: record.read_at_ms.is_some(),
+        group_id: None,
+        request_id: None,
+        member_user_id: None,
+        actor_user_id: None,
+        node_id: None,
+        realm_id: None,
+        path: None,
+        document_id: None,
+        bucket: None,
+        key: None,
+        size_bytes: None,
+        relationship_id: None,
+        versions_synced: None,
+        error: None,
+        share_id: None,
+        secret: None,
+        automation_id: None,
+        firing_id: None,
+        stage: None,
+        message: None,
+        run_link: None,
+    };
+    match &record.kind {
+        NotificationKind::GroupJoinRequested {
+            group_id,
+            request_id,
+            actor_user_id,
+        } => {
+            response.group_id = Some(group_id.to_string());
+            response.request_id = Some(request_id.to_string());
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::AddedToGroup {
+            group_id,
+            actor_user_id,
+        }
+        | NotificationKind::RemovedFromGroup {
+            group_id,
+            actor_user_id,
+        } => {
+            response.group_id = Some(group_id.to_string());
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::GroupMemberAdded {
+            group_id,
+            member_user_id,
+            actor_user_id,
+        } => {
+            response.group_id = Some(group_id.to_string());
+            response.member_user_id = Some(member_user_id.to_string());
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::NodeOnboarded { realm_id, node_id } => {
+            response.realm_id = Some(realm_id.to_string());
+            response.node_id = Some(node_id.to_string());
+        }
+        NotificationKind::MetadataCreated {
+            path,
+            group_id,
+            document_id,
+            actor_user_id,
+        } => {
+            response.path = Some(path.clone());
+            response.group_id = Some(group_id.to_string());
+            response.document_id = Some(document_id.to_string());
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::DataUploaded {
+            path,
+            group_id,
+            node_id,
+            bucket,
+            key,
+            size_bytes,
+            actor_user_id,
+        } => {
+            response.path = Some(path.clone());
+            response.group_id = Some(group_id.to_string());
+            response.node_id = Some(node_id.to_string());
+            response.bucket = Some(bucket.clone());
+            response.key = Some(key.clone());
+            response.size_bytes = Some(*size_bytes);
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::SyncCompleted {
+            path,
+            group_id,
+            node_id,
+            bucket,
+            relationship_id,
+            versions_synced,
+            actor_user_id,
+        } => {
+            response.path = Some(path.clone());
+            response.group_id = Some(group_id.to_string());
+            response.node_id = Some(node_id.to_string());
+            response.bucket = Some(bucket.clone());
+            response.relationship_id = Some(relationship_id.to_string());
+            response.versions_synced = Some(*versions_synced);
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::SyncFailed {
+            path,
+            group_id,
+            node_id,
+            bucket,
+            relationship_id,
+            error,
+            actor_user_id,
+        } => {
+            response.path = Some(path.clone());
+            response.group_id = Some(group_id.to_string());
+            response.node_id = Some(node_id.to_string());
+            response.bucket = Some(bucket.clone());
+            response.relationship_id = Some(relationship_id.to_string());
+            response.error = Some(error.clone());
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::BucketRestartLocked {
+            bucket,
+            node_id,
+            group_id,
+        }
+        | NotificationKind::BucketRecoveryDegraded {
+            bucket,
+            node_id,
+            group_id,
+        }
+        | NotificationKind::BucketDeleted {
+            bucket,
+            node_id,
+            group_id,
+        } => {
+            response.bucket = Some(bucket.clone());
+            response.node_id = Some(node_id.to_string());
+            response.group_id = Some(group_id.to_string());
+        }
+        NotificationKind::BucketKeyPending {
+            bucket,
+            node_id,
+            group_id,
+            member_user_id,
+        } => {
+            response.bucket = Some(bucket.clone());
+            response.node_id = Some(node_id.to_string());
+            response.group_id = Some(group_id.to_string());
+            response.member_user_id = Some(member_user_id.to_string());
+        }
+        NotificationKind::ShareUpload {
+            share_id,
+            node_id,
+            group_id,
+            bucket,
+            key,
+            size_bytes,
+        } => {
+            response.share_id = Some(share_id.to_string());
+            response.node_id = Some(node_id.to_string());
+            response.group_id = Some(group_id.to_string());
+            response.bucket = Some(bucket.clone());
+            response.key = Some(key.clone());
+            response.size_bytes = Some(*size_bytes);
+        }
+        NotificationKind::SecretUseWidened {
+            name,
+            group_id,
+            node_id,
+            actor_user_id,
+        } => {
+            response.secret = Some(name.clone());
+            response.group_id = group_id.map(|id| id.to_string());
+            response.node_id = node_id.map(|id| id.to_string());
+            response.actor_user_id = Some(actor_user_id.to_string());
+        }
+        NotificationKind::AutomationNotice {
+            group_id,
+            automation_id,
+            firing_id,
+            stage,
+            message,
+            run_link,
+        } => {
+            response.group_id = Some(group_id.to_string());
+            response.automation_id = Some(automation_id.to_string());
+            response.firing_id = Some(firing_id.to_string());
+            response.stage = Some(stage.clone());
+            response.message = Some(message.clone());
+            response.run_link = Some(run_link.clone());
+        }
+    }
+    response
+}
+
+/// Subscribes to local inbox-delivery wakes. `Unavailable` when the node runs
+/// without a net handle, matching the other dispatch paths.
+fn subscribe_inbox_wakes(
+    context: &DriverContext,
+) -> Result<InboxWakeReceiver, NotificationDispatchError> {
+    let net_handle = context
+        .net_handle
+        .as_ref()
+        .ok_or(NotificationDispatchError::Unavailable)?;
+    Ok(net_handle.subscribe_notification_wakes())
+}
+
+/// Yields the recipient's unread count initially and whenever it may have changed.
+/// Ends on shutdown, wake-channel closure, or client disconnect. Transient fetch
+/// failures are skipped so a blip never tears the stream down.
+fn unread_count_stream(
+    context: Arc<DriverContext>,
+    local_node_id: NodeId,
+    recipient: UserId,
+    mode: UnreadStreamMode,
+    shutdown: CancellationToken,
+    remote_poll: Duration,
+    local_recheck: Duration,
+) -> impl Stream<Item = (u64, bool)> + Send {
+    let state = UnreadStreamState {
+        context,
+        local_node_id,
+        recipient,
+        mode,
+        shutdown,
+        initial_done: false,
+        last_emitted: None,
+        remote_poll,
+        local_recheck,
+        next_holder_recheck: Instant::now() + local_recheck,
+    };
+    stream::unfold(state, |mut state| async move {
+        loop {
+            if state.shutdown.is_cancelled() {
+                return None;
+            }
+            if !state.initial_done {
+                state.initial_done = true;
+                let fetched = state
+                    .shutdown
+                    .run_until_cancelled(fetch_unread_count(&state))
+                    .await?;
+                if let Some((count, capped)) = fetched {
+                    state.last_emitted = Some(count);
+                    return Some(((count, capped), state));
+                }
+            }
+
+            let recipient = state.recipient;
+            let remote_poll = state.remote_poll;
+            let recheck_deadline = state.next_holder_recheck;
+            let shutdown = state.shutdown.clone();
+            // Ingress drain waits for this response, so shutdown must end each wait.
+            let step = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => StreamStep::End,
+                step = async {
+                    match &mut state.mode {
+                        UnreadStreamMode::Local(rx) => {
+                            next_local_step(rx, recipient, recheck_deadline).await
+                        }
+                        UnreadStreamMode::Remote => {
+                            tokio::time::sleep(remote_poll).await;
+                            StreamStep::EmitOnChange
+                        }
+                    }
+                } => step,
+            };
+
+            match step {
+                StreamStep::End => return None,
+                StreamStep::Wait => continue,
+                StreamStep::Emit | StreamStep::EmitOnChange | StreamStep::Recheck => {
+                    if matches!(step, StreamStep::Recheck) {
+                        // Re-resolve after wake silence, switching to remote polling if needed.
+                        // Resolution failure skips this cycle; refetch covers a missed wake.
+                        state.next_holder_recheck = Instant::now() + state.local_recheck;
+                        let resolved = state
+                            .shutdown
+                            .run_until_cancelled(resolve_user_holder(
+                                state.context.as_ref(),
+                                state.recipient,
+                            ))
+                            .await?;
+                        match resolved {
+                            Ok(holder) if holder != state.local_node_id => {
+                                state.mode = UnreadStreamMode::Remote;
+                            }
+                            Ok(_) => {}
+                            Err(_) => continue,
+                        }
+                    }
+                    let fetched = state
+                        .shutdown
+                        .run_until_cancelled(fetch_unread_count(&state))
+                        .await?;
+                    let Some((count, capped)) = fetched else {
+                        continue;
+                    };
+                    // Wakes emit unconditionally (the bell refetches the list); the
+                    // poll and recheck backstop emit only when the count changed.
+                    if !matches!(step, StreamStep::Emit) && state.last_emitted == Some(count) {
+                        continue;
+                    }
+                    state.last_emitted = Some(count);
+                    return Some(((count, capped), state));
+                }
+            }
+        }
+    })
+}
+
+async fn fetch_unread_count(state: &UnreadStreamState) -> Option<(u64, bool)> {
+    unread_for_user(state.context.as_ref(), state.local_node_id, state.recipient)
+        .await
+        .ok()
+        .map(|(count, capped)| (count as u64, capped))
+}
+
+async fn next_local_step(
+    rx: &mut InboxWakeReceiver,
+    recipient: UserId,
+    recheck_deadline: Instant,
+) -> StreamStep {
+    use tokio::sync::broadcast::error::RecvError;
+
+    // Check elapsed deadlines before select so a ready wake bus cannot starve rechecks.
+    if Instant::now() >= recheck_deadline {
+        return StreamStep::Recheck;
+    }
+
+    tokio::select! {
+        biased;
+        // Once overdue, holder re-resolution must win over a continuously ready
+        // node-wide wake bus carrying traffic for other recipients.
+        _ = tokio::time::sleep_until(recheck_deadline) => StreamStep::Recheck,
+        recv = rx.recv() => match recv {
+            Ok(woken) if woken == recipient => {
+                tokio::time::sleep(NOTIFICATION_STREAM_COALESCE).await;
+                drain_pending_wakes(rx);
+                StreamStep::Emit
+            }
+            Ok(_) => StreamStep::Wait,
+            // Never tear the stream down for lag; refetch instead.
+            Err(RecvError::Lagged(_)) => StreamStep::Emit,
+            Err(RecvError::Closed) => StreamStep::End,
+        },
+    }
+}
+
+fn drain_pending_wakes(rx: &mut InboxWakeReceiver) {
+    // Collapse any wakes buffered during the coalesce window into the single
+    // refetch that follows; a closed/lagged channel simply stops the drain.
+    while rx.try_recv().is_ok() {}
+}
+
+fn notification_state_stream<S>(
+    unread: S,
+    epoch: String,
+    revisions: watch::Receiver<u64>,
+    cadence: Duration,
+) -> impl Stream<Item = NotificationStreamResponse> + Send
+where
+    S: Stream<Item = (u64, bool)> + Send,
+{
+    let mut interval = tokio::time::interval_at(Instant::now() + cadence, cadence);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let state = NotificationStateStream {
+        unread: Box::pin(unread),
+        epoch,
+        revisions,
+        cadence: interval,
+        current_unread: None,
+        last_revision: None,
+        unread_open: true,
+        revisions_open: true,
+    };
+    stream::unfold(state, |mut state| async move {
+        loop {
+            if state.current_unread.is_none() {
+                let (count, capped) = state.unread.next().await?;
+                state.current_unread = Some(UnreadCountResponse {
+                    count: count as u32,
+                    capped,
+                });
+                let response = state.state()?;
+                return Some((response, state));
+            }
+
+            let unread_open = state.unread_open;
+            let revisions_open = state.revisions_open;
+            let step = tokio::select! {
+                unread = state.unread.next(), if unread_open => {
+                    NotificationStateStep::Unread(unread)
+                }
+                revision = state.revisions.changed(), if revisions_open => {
+                    NotificationStateStep::Revision(revision)
+                }
+                _ = state.cadence.tick() => NotificationStateStep::Periodic,
+            };
+
+            match step {
+                NotificationStateStep::Unread(Some((count, capped))) => {
+                    // Sources emit only wakes or changes, so repeated totals still trigger refetch.
+                    state.current_unread = Some(UnreadCountResponse {
+                        count: count as u32,
+                        capped,
+                    });
+                }
+                NotificationStateStep::Unread(None) => {
+                    return None;
+                }
+                NotificationStateStep::Revision(Ok(())) => {
+                    let revision = *state.revisions.borrow_and_update();
+                    if state.last_revision == Some(revision) {
+                        continue;
+                    }
+                }
+                NotificationStateStep::Revision(Err(_)) => {
+                    state.revisions_open = false;
+                    continue;
+                }
+                NotificationStateStep::Periodic => {}
+            }
+
+            let response = state.state()?;
+            return Some((response, state));
+        }
+    })
+}
+
+fn state_event(state: NotificationStreamResponse) -> Event {
+    let data = serde_json::to_string(&state).unwrap_or_else(|_| {
+        format!(
+            "{{\"epoch\":\"{}\",\"revision\":{},\"unread\":{{\"count\":{},\"capped\":{}}}}}",
+            state.epoch, state.revision, state.unread.count, state.unread.capped
+        )
+    });
+    Event::default().event("state").data(data)
+}
+
+fn map_watch_error(error: WatchDispatchError, operation: &str) -> ServerError {
+    match error {
+        WatchDispatchError::Unavailable => ServerError::ServiceUnavailable,
+        WatchDispatchError::CapExceeded => {
+            ServerError::Conflict("notification watch subscription cap reached".to_string())
+        }
+        // A holder-side denial answers exactly as the create-time check does, so
+        // an unreadable path never separates into a distinct existence signal.
+        WatchDispatchError::Unauthorized(_) => ServerError::Forbidden,
+        WatchDispatchError::Internal(reason) => ServerError::InternalError(reason.into()),
+        WatchDispatchError::Remote(reason) => {
+            warn!(operation, reason = %reason, "notification holder proxy failed");
+            ServerError::BadGateway
+        }
+    }
+}
+
+fn watch_response(subscription: &WatchSubscription) -> WatchResponse {
+    WatchResponse {
+        id: subscription.watch_id.to_string(),
+        path_prefix: subscription.path_prefix.clone(),
+        events: subscription
+            .event_mask
+            .kinds()
+            .iter()
+            .map(|kind| kind.name().to_string())
+            .collect(),
+        created_at_ms: subscription.created_at_ms,
+        authorized: watch_authorized(subscription),
+    }
+}
+
+/// The holder withholds the details of a watch its owner may no longer read but
+/// keeps the row, so an emptied prefix is the "no longer delivering" marker.
+fn watch_authorized(subscription: &WatchSubscription) -> bool {
+    !subscription.path_prefix.is_empty()
+}
+
+async fn canonicalize_watch_path(
+    state: &ServerState,
+    path_prefix: String,
+    event_mask: WatchEventMask,
+) -> ServerResult<String> {
+    if event_mask.bits() != WatchEventMask::DATA_UPLOADED {
+        return Ok(path_prefix);
+    }
+    let Some((node_id, bucket, key_prefix)) = parse_watch_path(&path_prefix).map(|resource| {
+        (
+            resource.node_id,
+            resource.bucket.to_string(),
+            resource.key_prefix.to_string(),
+        )
+    }) else {
+        return Ok(path_prefix);
+    };
+    if node_id != state.get_node_id() {
+        return Ok(path_prefix);
+    }
+    match drive(GetBucketOperation::new(bucket.clone()), &state.get_ctx()).await {
+        Ok(info) => Ok(watch_resource_path(
+            info.group_id,
+            node_id,
+            &bucket,
+            &key_prefix,
+        )),
+        Err(GetBucketError::NotFound) => Ok(path_prefix),
+        Err(error) => Err(ServerError::InternalError(error.into())),
+    }
+}
+
+/// Creation checks the request's current restrictions on the canonical path.
+/// Invalid identities are malformed; unreadable resources answer Forbidden.
+async fn authorize_watch(
+    state: &ServerState,
+    auth: &AuthContext,
+    path_prefix: &str,
+    event_mask: WatchEventMask,
+) -> ServerResult<()> {
+    let Some(permission_path) =
+        watch_permission_path(state.get_realm_id(), path_prefix, event_mask)
+    else {
+        record_watch_denial(state, WatchMetricReason::InvalidResource);
+        return Err(ServerError::BadRequest);
+    };
+    if let Err(error) = ensure_permission_with(
+        state,
+        auth,
+        permission_path,
+        Permission::READ,
+        aruna_core::request_policy::PolicyRequestExtras::operation("notifications.create_watch"),
+    )
+    .await
+    {
+        record_watch_denial(
+            state,
+            match error {
+                ServerError::Forbidden => WatchMetricReason::PermissionDenied,
+                _ => WatchMetricReason::AuthorizationUnavailable,
+            },
+        );
+        return Err(error);
+    }
+    let check = WatchCheckOperation::creation(state.get_realm_id(), auth, path_prefix, event_mask);
+    match drive(check, &state.get_ctx()).await {
+        Ok(WatchAuthorization::Authorized) => Ok(()),
+        Ok(WatchAuthorization::Denied(reason)) => {
+            record_watch_denial(state, reason.metric_reason());
+            Err(ServerError::Forbidden)
+        }
+        Ok(WatchAuthorization::Unavailable(_)) => {
+            record_watch_denial(state, WatchMetricReason::AuthorizationUnavailable);
+            Err(ServerError::Forbidden)
+        }
+        Err(error) => {
+            record_watch_denial(state, WatchMetricReason::AuthorizationUnavailable);
+            Err(ServerError::InternalError(error.to_string().into()))
+        }
+    }
+}
+
+fn record_watch_denial(state: &ServerState, reason: WatchMetricReason) {
+    if let Some(net_handle) = state.get_ctx().net_handle.as_ref() {
+        net_handle
+            .notification_watch_metrics()
+            .record_creation_denial(reason);
+    }
+    warn!(
+        parent: None,
+        reason = reason.as_str(),
+        "Notification watch creation denied"
+    );
 }
 
 #[cfg(test)]
