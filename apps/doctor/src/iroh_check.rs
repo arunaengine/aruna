@@ -17,6 +17,27 @@ use std::time::{Duration, Instant};
 
 const MAX_DHT_SIZE: usize = 1024 * 1024;
 
+pub async fn print_iroh_check(
+    info_url: Option<String>,
+    timeout_secs: u64,
+    token: Option<String>,
+) -> Result<(), CliError> {
+    let _ = dotenvy::dotenv();
+    let info_url = match info_url {
+        Some(info_url) => info_url,
+        None => default_info_url()?,
+    };
+    let output = run_iroh_check(
+        info_url,
+        Duration::from_secs(timeout_secs),
+        resolve_token(token),
+    )
+    .await?;
+
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 struct IrohCheckOutput {
     status: &'static str,
@@ -68,27 +89,6 @@ struct IrohCheckStep {
     name: &'static str,
     status: &'static str,
     duration_ms: u64,
-}
-
-pub async fn print_iroh_check(
-    info_url: Option<String>,
-    timeout_secs: u64,
-    token: Option<String>,
-) -> Result<(), CliError> {
-    let _ = dotenvy::dotenv();
-    let info_url = match info_url {
-        Some(info_url) => info_url,
-        None => default_info_url()?,
-    };
-    let output = run_iroh_check(
-        info_url,
-        Duration::from_secs(timeout_secs),
-        resolve_token(token),
-    )
-    .await?;
-
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
 }
 
 async fn run_iroh_check(

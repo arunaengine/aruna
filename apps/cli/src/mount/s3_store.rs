@@ -17,121 +17,6 @@ use crate::transfer::S3Access;
 /// Header guarding an unversioned S3 delete marker on an exact current head version ID.
 const HEAD_VERSION_HEADER: &str = "x-aruna-if-match-version-id";
 
-/// Result of probing one S3 object key via `HeadObject`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ObjectHead {
-    /// Confirmed 404 / NoSuchKey absence.
-    Missing,
-    /// Object exists with a verified strong ETag.
-    Strong(String),
-    /// Object exists with a weak or absent ETag (for example, an external reference).
-    Other,
-}
-
-/// Strong ETag and byte length returned by `HeadObject` for upload reconciliation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ObjectMeta {
-    /// Confirmed 404 / NoSuchKey absence.
-    Missing,
-    /// Object exists with a verified strong ETag and exact content length.
-    Strong { etag: String, size: u64 },
-    /// Object exists with a weak or absent ETag.
-    Other,
-}
-
-/// Outcome of an ETag-fenced conditional S3 delete.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteMatch {
-    Deleted,
-    Missing,
-    Mismatch,
-}
-
-/// Remote state of a folder prefix inspected before authorizing a local Cloud Files folder delete.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DirState {
-    /// Prefix still holds at least one child object key.
-    NonEmpty,
-    /// Prefix has no child keys and no explicit `/` folder marker object.
-    EmptyNoMarker,
-    /// Prefix has no child keys and an explicit `/` marker with verified strong ETag and version.
-    EmptyWithMarker { etag: String, version_id: String },
-    /// Prefix has an explicit `/` marker whose ETag or version ID is missing or weak.
-    EmptyWeakMarker,
-}
-
-/// S3 conditional write guard enforced on Cloud Files local uploads.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PutPrecondition {
-    /// Only create a new object (`If-None-Match: *`).
-    IfNoneMatch,
-    /// Only update while the current remote ETag still matches (`If-Match: <etag>`).
-    IfMatch(String),
-}
-
-/// Outcome of a conditional Cloud Files S3 upload.
-#[derive(Debug)]
-pub enum UploadOutcome {
-    /// Committed with this verified strong ETag.
-    Uploaded(String),
-    /// Server rejected the precondition (HTTP 412); remote object changed concurrently.
-    Conflict(CliError),
-    /// Transient or other upload failure.
-    Failed(CliError),
-}
-
-/// Outcome of a destination-fenced (`If-None-Match: *`) conditional S3 copy.
-#[derive(Debug)]
-pub enum CopyOutcome {
-    /// Destination was created with this verified strong ETag.
-    Created(String),
-    /// Server definitely refused the copy (HTTP 4xx) without creating the destination.
-    Refused(CliError),
-    /// Network, timeout, or 5xx error where destination creation is uncertain.
-    Uncertain(CliError),
-}
-
-/// Auto-refreshing or static S3 client owned by one Cloud Files sync root.
-pub struct S3Source(SourceInner);
-
-enum SourceInner {
-    /// Short-lived node S3 session refreshed before expiry and revoked on close.
-    Session(Box<S3Access>),
-    /// Static S3 client built from caller-supplied credentials.
-    Static(aws_sdk_s3::Client),
-}
-
-impl S3Source {
-    /// Wraps a static caller-supplied S3 client.
-    pub fn from_client(client: aws_sdk_s3::Client) -> Self {
-        Self(SourceInner::Static(client))
-    }
-
-    /// Wraps an auto-refreshing Aruna CLI S3 session.
-    pub(crate) fn from_session(access: S3Access) -> Self {
-        Self(SourceInner::Session(Box::new(access)))
-    }
-
-    /// Returns a live S3 client, refreshing an expiring session if needed and validating its URL.
-    pub async fn client(&mut self) -> Result<aws_sdk_s3::Client, CliError> {
-        match &mut self.0 {
-            SourceInner::Session(access) => {
-                let client = access.client().await?;
-                validate_mount_url(access.endpoint())?;
-                Ok(client)
-            }
-            SourceInner::Static(client) => Ok(client.clone()),
-        }
-    }
-
-    /// Revokes an owned S3 session when shutting down the mount.
-    pub async fn close(self) {
-        if let SourceInner::Session(access) = self.0 {
-            access.revoke().await;
-        }
-    }
-}
-
 /// Async S3 operations used by Windows Cloud Files callbacks.
 pub struct CloudBackend {
     source: Mutex<S3Source>,
@@ -709,6 +594,114 @@ impl CloudBackend {
     }
 }
 
+/// Auto-refreshing or static S3 client owned by one Cloud Files sync root.
+pub struct S3Source(SourceInner);
+
+impl S3Source {
+    /// Wraps a static caller-supplied S3 client.
+    pub fn from_client(client: aws_sdk_s3::Client) -> Self {
+        Self(SourceInner::Static(client))
+    }
+
+    /// Wraps an auto-refreshing Aruna CLI S3 session.
+    pub(crate) fn from_session(access: S3Access) -> Self {
+        Self(SourceInner::Session(Box::new(access)))
+    }
+
+    /// Returns a live S3 client, refreshing an expiring session if needed and validating its URL.
+    pub async fn client(&mut self) -> Result<aws_sdk_s3::Client, CliError> {
+        match &mut self.0 {
+            SourceInner::Session(access) => {
+                let client = access.client().await?;
+                validate_mount_url(access.endpoint())?;
+                Ok(client)
+            }
+            SourceInner::Static(client) => Ok(client.clone()),
+        }
+    }
+
+    /// Revokes an owned S3 session when shutting down the mount.
+    pub async fn close(self) {
+        if let SourceInner::Session(access) = self.0 {
+            access.revoke().await;
+        }
+    }
+}
+
+/// Result of probing one S3 object key via `HeadObject`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectHead {
+    /// Confirmed 404 / NoSuchKey absence.
+    Missing,
+    /// Object exists with a verified strong ETag.
+    Strong(String),
+    /// Object exists with a weak or absent ETag (for example, an external reference).
+    Other,
+}
+
+/// Strong ETag and byte length returned by `HeadObject` for upload reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectMeta {
+    /// Confirmed 404 / NoSuchKey absence.
+    Missing,
+    /// Object exists with a verified strong ETag and exact content length.
+    Strong { etag: String, size: u64 },
+    /// Object exists with a weak or absent ETag.
+    Other,
+}
+
+/// Outcome of an ETag-fenced conditional S3 delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteMatch {
+    Deleted,
+    Missing,
+    Mismatch,
+}
+
+/// Remote state of a folder prefix inspected before authorizing a local Cloud Files folder delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirState {
+    /// Prefix still holds at least one child object key.
+    NonEmpty,
+    /// Prefix has no child keys and no explicit `/` folder marker object.
+    EmptyNoMarker,
+    /// Prefix has no child keys and an explicit `/` marker with verified strong ETag and version.
+    EmptyWithMarker { etag: String, version_id: String },
+    /// Prefix has an explicit `/` marker whose ETag or version ID is missing or weak.
+    EmptyWeakMarker,
+}
+
+/// S3 conditional write guard enforced on Cloud Files local uploads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PutPrecondition {
+    /// Only create a new object (`If-None-Match: *`).
+    IfNoneMatch,
+    /// Only update while the current remote ETag still matches (`If-Match: <etag>`).
+    IfMatch(String),
+}
+
+/// Outcome of a conditional Cloud Files S3 upload.
+#[derive(Debug)]
+pub enum UploadOutcome {
+    /// Committed with this verified strong ETag.
+    Uploaded(String),
+    /// Server rejected the precondition (HTTP 412); remote object changed concurrently.
+    Conflict(CliError),
+    /// Transient or other upload failure.
+    Failed(CliError),
+}
+
+/// Outcome of a destination-fenced (`If-None-Match: *`) conditional S3 copy.
+#[derive(Debug)]
+pub enum CopyOutcome {
+    /// Destination was created with this verified strong ETag.
+    Created(String),
+    /// Server definitely refused the copy (HTTP 4xx) without creating the destination.
+    Refused(CliError),
+    /// Network, timeout, or 5xx error where destination creation is uncertain.
+    Uncertain(CliError),
+}
+
 /// Extracts the immediate single-component child name below `prefix`.
 pub fn child_name(full_key: &str, prefix: &str) -> Option<String> {
     let rest = full_key.strip_prefix(prefix)?;
@@ -728,6 +721,13 @@ pub fn encode_copy_source(bucket: &str, key: &str) -> String {
         .collect::<Vec<_>>()
         .join("/");
     format!("{bucket}/{encoded_key}")
+}
+
+enum SourceInner {
+    /// Short-lived node S3 session refreshed before expiry and revoked on close.
+    Session(Box<S3Access>),
+    /// Static S3 client built from caller-supplied credentials.
+    Static(aws_sdk_s3::Client),
 }
 
 #[cfg(test)]

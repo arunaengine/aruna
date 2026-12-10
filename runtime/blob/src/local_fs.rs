@@ -34,6 +34,134 @@ const SCHEME: &str = "local-fs";
 /// Names of files a write fills before it renames them into place. Listings leave them out.
 const TEMP_PREFIX: &str = ".aruna-write-";
 
+/// Serves a local folder. See [`LocalFsBuilder`].
+#[derive(Clone)]
+pub struct LocalFs {
+    core: Arc<Core>,
+}
+
+impl fmt::Debug for LocalFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalFs")
+            .field("root", &self.core.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Service for LocalFs {
+    type Reader = oio::PositionReader<FileReader>;
+    type Writer = FileWriter;
+    type Lister = FolderLister;
+    type Deleter = FileDeleter;
+    type Copier = ();
+    type Composer = ();
+
+    fn info(&self) -> ServiceInfo {
+        ServiceInfo::new(SCHEME, self.core.root.to_string_lossy(), "")
+    }
+
+    fn capability(&self) -> Capability {
+        let writable = self.core.writable;
+        Capability {
+            stat: true,
+            read: true,
+            list: true,
+            list_with_recursive: true,
+            list_with_start_after: true,
+            write: writable,
+            write_can_empty: writable,
+            write_can_multi: writable,
+            write_with_if_not_exists: writable,
+            create_dir: writable,
+            delete: writable,
+            shared: true,
+            ..Default::default()
+        }
+    }
+
+    async fn create_dir(
+        &self,
+        _: &OperationContext,
+        path: &str,
+        _: OpCreateDir,
+    ) -> Result<RpCreateDir> {
+        if !self.core.writable {
+            return Err(read_only());
+        }
+        let (core, path) = (self.core.clone(), path.to_string());
+        blocking(move || {
+            let mut above = Vec::new();
+            core.walk(&path_parts(&path)?, true, Some(&mut above))?;
+            sync_folders(above.iter().rev())
+        })
+        .await?;
+        Ok(RpCreateDir::default())
+    }
+
+    async fn stat(&self, _: &OperationContext, path: &str, _: OpStat) -> Result<RpStat> {
+        let (core, path) = (self.core.clone(), path.to_string());
+        blocking(move || core.stat_path(&path))
+            .await
+            .map(RpStat::new)
+    }
+
+    fn read(&self, _: &OperationContext, path: &str, _: OpRead) -> Result<Self::Reader> {
+        Ok(oio::PositionReader::new(FileReader {
+            core: self.core.clone(),
+            path: path.to_string(),
+        }))
+    }
+
+    fn write(&self, _: &OperationContext, path: &str, args: OpWrite) -> Result<Self::Writer> {
+        if !self.core.writable {
+            return Err(read_only());
+        }
+        Ok(FileWriter {
+            core: self.core.clone(),
+            path: path.to_string(),
+            if_not_exists: args.if_not_exists(),
+            state: WriteState::Unopened,
+        })
+    }
+
+    fn delete(&self, _: &OperationContext) -> Result<Self::Deleter> {
+        if !self.core.writable {
+            return Err(read_only());
+        }
+        Ok(FileDeleter {
+            core: self.core.clone(),
+        })
+    }
+
+    fn list(&self, _: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
+        Ok(FolderLister {
+            core: self.core.clone(),
+            path: path.to_string(),
+            recursive: args.recursive(),
+            start_after: args.start_after().map(str::to_string),
+            frames: None,
+        })
+    }
+
+    fn copy(&self, _: &OperationContext, _: &str, _: &str, _: OpCopy) -> Result<Self::Copier> {
+        Err(read_only())
+    }
+
+    async fn rename(
+        &self,
+        _: &OperationContext,
+        _: &str,
+        _: &str,
+        _: OpRename,
+    ) -> Result<RpRename> {
+        Err(read_only())
+    }
+
+    async fn presign(&self, _: &OperationContext, _: &str, _: OpPresign) -> Result<RpPresign> {
+        Err(read_only())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct LocalFsConfig {
@@ -62,15 +190,6 @@ pub struct LocalFsBuilder {
     filter: Option<PathFilter>,
 }
 
-impl fmt::Debug for LocalFsBuilder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalFsBuilder")
-            .field("config", &self.config)
-            .field("filter", &self.filter.is_some())
-            .finish()
-    }
-}
-
 impl LocalFsBuilder {
     pub fn root(mut self, root: &str) -> Self {
         self.config.root = Some(root.to_string());
@@ -90,6 +209,15 @@ impl LocalFsBuilder {
     pub fn writable(mut self, writable: bool) -> Self {
         self.config.writable = writable;
         self
+    }
+}
+
+impl fmt::Debug for LocalFsBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalFsBuilder")
+            .field("config", &self.config)
+            .field("filter", &self.filter.is_some())
+            .finish()
     }
 }
 
@@ -115,6 +243,269 @@ impl Builder for LocalFsBuilder {
             }),
         })
     }
+}
+
+pub struct FileReader {
+    core: Arc<Core>,
+    path: String,
+}
+
+impl oio::PositionRead for FileReader {
+    type Handle = Arc<File>;
+
+    async fn open(&self) -> Result<Self::Handle> {
+        let (core, path) = (self.core.clone(), self.path.clone());
+        blocking(move || core.open_file(&path)).await.map(Arc::new)
+    }
+
+    async fn read_at(handle: &Self::Handle, offset: u64, size: usize) -> Result<Buffer> {
+        if size == 0 {
+            return Ok(Buffer::new());
+        }
+        let file = handle.clone();
+        let bytes = blocking(move || {
+            let mut buffer = vec![0; size];
+            let read = read_at(&file, &mut buffer, offset).map_err(new_std_io_error)?;
+            buffer.truncate(read);
+            Ok(buffer)
+        })
+        .await?;
+        Ok(Buffer::from(Bytes::from(bytes)))
+    }
+}
+
+/// Fills a temporary file and moves it into place on close, so a reader never sees a part.
+pub struct FileWriter {
+    core: Arc<Core>,
+    path: String,
+    if_not_exists: bool,
+    state: WriteState,
+}
+
+impl FileWriter {
+    async fn take_spool(&mut self) -> Result<Spool> {
+        match std::mem::replace(&mut self.state, WriteState::Ended) {
+            WriteState::Open(spool) => Ok(spool),
+            WriteState::Unopened => {
+                let (core, path) = (self.core.clone(), self.path.clone());
+                let opened = blocking(move || Spool::open(&core, &path)).await;
+                // Nothing was written yet, so a failed open may be tried again.
+                if opened.is_err() {
+                    self.state = WriteState::Unopened;
+                }
+                opened
+            }
+            WriteState::Ended => Err(Error::new(
+                ErrorKind::Unexpected,
+                "the write has already ended",
+            )),
+        }
+    }
+}
+
+impl oio::Write for FileWriter {
+    async fn write(&mut self, bs: Buffer) -> Result<()> {
+        let mut spool = self.take_spool().await?;
+        let spool = blocking(move || {
+            for chunk in bs {
+                if let Err(error) = spool.file.write_all(&chunk) {
+                    return Err(spool.discard(new_std_io_error(error)));
+                }
+                spool.size += chunk.len() as u64;
+            }
+            Ok(spool)
+        })
+        .await?;
+        self.state = WriteState::Open(spool);
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<Metadata> {
+        let spool = self.take_spool().await?;
+        let if_not_exists = self.if_not_exists;
+        let size = blocking(move || spool.publish(if_not_exists)).await?;
+        Ok(MetadataBuilder::file(size).build())
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        let WriteState::Open(spool) = std::mem::replace(&mut self.state, WriteState::Ended) else {
+            return Ok(());
+        };
+        blocking(move || {
+            drop(spool.file);
+            remove_temp(&spool.folder, &spool.temp);
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Deletes files and empty folders one by one.
+pub struct FileDeleter {
+    core: Arc<Core>,
+}
+
+impl oio::Delete for FileDeleter {
+    async fn delete(&mut self, path: &str, _: OpDelete) -> Result<()> {
+        let (core, path) = (self.core.clone(), path.to_string());
+        blocking(move || core.remove(&path)).await
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Walks folders depth first. Each folder is sorted by full key, folders with their trailing
+/// `/`, so the whole walk is in key order and a `start_after` can skip whole subtrees.
+pub struct FolderLister {
+    core: Arc<Core>,
+    path: String,
+    recursive: bool,
+    start_after: Option<String>,
+    frames: Option<Vec<Frame>>,
+}
+
+impl FolderLister {
+    fn after(&self, key: &str) -> bool {
+        self.start_after.as_deref().is_none_or(|after| key > after)
+    }
+
+    /// Whether everything below the folder `key` sorts before `start_after`.
+    fn passed(&self, key: &str) -> bool {
+        self.start_after
+            .as_deref()
+            .is_some_and(|after| after > key && !after.starts_with(key))
+    }
+
+    async fn start(&self) -> Result<Vec<Frame>> {
+        let base = self.path.trim_start_matches('/');
+        let folder = base[..base.rfind('/').map_or(0, |end| end + 1)].to_string();
+        let core = self.core.clone();
+        let opened = blocking(move || {
+            let parts = path_parts(&folder)?;
+            let handle = core.open_folder(&parts)?;
+            let children = read_folder(&handle, &folder)?;
+            Ok(Frame {
+                folder: Arc::new(handle),
+                children: children.into_iter(),
+            })
+        })
+        .await;
+        match opened {
+            Ok(frame) => Ok(vec![frame]),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl oio::List for FolderLister {
+    async fn next(&mut self) -> Result<Option<oio::Entry>> {
+        if self.frames.is_none() {
+            let frames = self.start().await?;
+            let listed = !frames.is_empty() && self.path.ends_with('/');
+            self.frames = Some(frames);
+            if listed && self.start_after.is_none() {
+                return Ok(Some(oio::Entry::new(
+                    &self.path,
+                    MetadataBuilder::dir().build(),
+                )));
+            }
+        }
+        let prefix = self.path.trim_start_matches('/').to_string();
+        loop {
+            let frames = self.frames.as_mut().expect("frames are set above");
+            let Some(frame) = frames.last_mut() else {
+                return Ok(None);
+            };
+            let Some(child) = frame.children.next() else {
+                frames.pop();
+                continue;
+            };
+            if !child.key.starts_with(&prefix) || !self.core.allowed(&child.key) {
+                continue;
+            }
+            match child.kind {
+                ChildKind::File(metadata) => {
+                    if self.after(&child.key) {
+                        return Ok(Some(oio::Entry::new(&child.key, metadata)));
+                    }
+                }
+                ChildKind::Folder => {
+                    let parent = frame.folder.clone();
+                    if self.recursive && !self.passed(&child.key) {
+                        let (name, key) = (child.name.clone(), child.key.clone());
+                        if let Some(frame) =
+                            blocking(move || open_frame(&parent, &name, &key)).await?
+                        {
+                            self.frames
+                                .as_mut()
+                                .expect("frames are set above")
+                                .push(frame);
+                        }
+                    }
+                    if self.after(&child.key) {
+                        return Ok(Some(oio::Entry::new(
+                            &child.key,
+                            MetadataBuilder::dir().build(),
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Atomically creates `path` below `root`/`folder` only while no entry already exists there,
+/// returning `BlobError::PathTaken` on `AlreadyExists`.
+pub(crate) async fn create_dir_exclusive(
+    root: String,
+    folder: String,
+    writable: bool,
+    path: String,
+) -> std::result::Result<(), aruna_core::errors::BlobError> {
+    if !writable {
+        return Err(aruna_core::errors::BlobError::WriteError(
+            "this backend is read-only".to_string(),
+        ));
+    }
+    let base = path_parts(&folder)
+        .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let core = Core {
+        root: PathBuf::from(root),
+        base,
+        writable,
+        filter: None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let parts = path_parts(&path)
+            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?;
+        let Some((leaf, parents)) = parts.split_last() else {
+            return Err(aruna_core::errors::BlobError::PathTaken);
+        };
+        let mut above = Vec::new();
+        let parent = core
+            .walk(parents, true, Some(&mut above))
+            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?;
+        match parent.create_dir(leaf) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(aruna_core::errors::BlobError::PathTaken);
+            }
+            Err(error) => {
+                return Err(aruna_core::errors::BlobError::WriteError(error.to_string()));
+            }
+        }
+        above.push(parent);
+        sync_folders(above.iter().rev())
+            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))
+    })
+    .await
+    .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?
 }
 
 struct Core {
@@ -263,214 +654,6 @@ impl Core {
     }
 }
 
-/// Atomically creates `path` below `root`/`folder` only while no entry already exists there,
-/// returning `BlobError::PathTaken` on `AlreadyExists`.
-pub(crate) async fn create_dir_exclusive(
-    root: String,
-    folder: String,
-    writable: bool,
-    path: String,
-) -> std::result::Result<(), aruna_core::errors::BlobError> {
-    if !writable {
-        return Err(aruna_core::errors::BlobError::WriteError(
-            "this backend is read-only".to_string(),
-        ));
-    }
-    let base = path_parts(&folder)
-        .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let core = Core {
-        root: PathBuf::from(root),
-        base,
-        writable,
-        filter: None,
-    };
-    tokio::task::spawn_blocking(move || {
-        let parts = path_parts(&path)
-            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?;
-        let Some((leaf, parents)) = parts.split_last() else {
-            return Err(aruna_core::errors::BlobError::PathTaken);
-        };
-        let mut above = Vec::new();
-        let parent = core
-            .walk(parents, true, Some(&mut above))
-            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?;
-        match parent.create_dir(leaf) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(aruna_core::errors::BlobError::PathTaken);
-            }
-            Err(error) => {
-                return Err(aruna_core::errors::BlobError::WriteError(error.to_string()));
-            }
-        }
-        above.push(parent);
-        sync_folders(above.iter().rev())
-            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))
-    })
-    .await
-    .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?
-}
-
-/// Serves a local folder. See [`LocalFsBuilder`].
-#[derive(Clone)]
-pub struct LocalFs {
-    core: Arc<Core>,
-}
-
-impl fmt::Debug for LocalFs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalFs")
-            .field("root", &self.core.root)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Service for LocalFs {
-    type Reader = oio::PositionReader<FileReader>;
-    type Writer = FileWriter;
-    type Lister = FolderLister;
-    type Deleter = FileDeleter;
-    type Copier = ();
-    type Composer = ();
-
-    fn info(&self) -> ServiceInfo {
-        ServiceInfo::new(SCHEME, self.core.root.to_string_lossy(), "")
-    }
-
-    fn capability(&self) -> Capability {
-        let writable = self.core.writable;
-        Capability {
-            stat: true,
-            read: true,
-            list: true,
-            list_with_recursive: true,
-            list_with_start_after: true,
-            write: writable,
-            write_can_empty: writable,
-            write_can_multi: writable,
-            write_with_if_not_exists: writable,
-            create_dir: writable,
-            delete: writable,
-            shared: true,
-            ..Default::default()
-        }
-    }
-
-    async fn create_dir(
-        &self,
-        _: &OperationContext,
-        path: &str,
-        _: OpCreateDir,
-    ) -> Result<RpCreateDir> {
-        if !self.core.writable {
-            return Err(read_only());
-        }
-        let (core, path) = (self.core.clone(), path.to_string());
-        blocking(move || {
-            let mut above = Vec::new();
-            core.walk(&path_parts(&path)?, true, Some(&mut above))?;
-            sync_folders(above.iter().rev())
-        })
-        .await?;
-        Ok(RpCreateDir::default())
-    }
-
-    async fn stat(&self, _: &OperationContext, path: &str, _: OpStat) -> Result<RpStat> {
-        let (core, path) = (self.core.clone(), path.to_string());
-        blocking(move || core.stat_path(&path))
-            .await
-            .map(RpStat::new)
-    }
-
-    fn read(&self, _: &OperationContext, path: &str, _: OpRead) -> Result<Self::Reader> {
-        Ok(oio::PositionReader::new(FileReader {
-            core: self.core.clone(),
-            path: path.to_string(),
-        }))
-    }
-
-    fn write(&self, _: &OperationContext, path: &str, args: OpWrite) -> Result<Self::Writer> {
-        if !self.core.writable {
-            return Err(read_only());
-        }
-        Ok(FileWriter {
-            core: self.core.clone(),
-            path: path.to_string(),
-            if_not_exists: args.if_not_exists(),
-            state: WriteState::Unopened,
-        })
-    }
-
-    fn delete(&self, _: &OperationContext) -> Result<Self::Deleter> {
-        if !self.core.writable {
-            return Err(read_only());
-        }
-        Ok(FileDeleter {
-            core: self.core.clone(),
-        })
-    }
-
-    fn list(&self, _: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
-        Ok(FolderLister {
-            core: self.core.clone(),
-            path: path.to_string(),
-            recursive: args.recursive(),
-            start_after: args.start_after().map(str::to_string),
-            frames: None,
-        })
-    }
-
-    fn copy(&self, _: &OperationContext, _: &str, _: &str, _: OpCopy) -> Result<Self::Copier> {
-        Err(read_only())
-    }
-
-    async fn rename(
-        &self,
-        _: &OperationContext,
-        _: &str,
-        _: &str,
-        _: OpRename,
-    ) -> Result<RpRename> {
-        Err(read_only())
-    }
-
-    async fn presign(&self, _: &OperationContext, _: &str, _: OpPresign) -> Result<RpPresign> {
-        Err(read_only())
-    }
-}
-
-pub struct FileReader {
-    core: Arc<Core>,
-    path: String,
-}
-
-impl oio::PositionRead for FileReader {
-    type Handle = Arc<File>;
-
-    async fn open(&self) -> Result<Self::Handle> {
-        let (core, path) = (self.core.clone(), self.path.clone());
-        blocking(move || core.open_file(&path)).await.map(Arc::new)
-    }
-
-    async fn read_at(handle: &Self::Handle, offset: u64, size: usize) -> Result<Buffer> {
-        if size == 0 {
-            return Ok(Buffer::new());
-        }
-        let file = handle.clone();
-        let bytes = blocking(move || {
-            let mut buffer = vec![0; size];
-            let read = read_at(&file, &mut buffer, offset).map_err(new_std_io_error)?;
-            buffer.truncate(read);
-            Ok(buffer)
-        })
-        .await?;
-        Ok(Buffer::from(Bytes::from(bytes)))
-    }
-}
-
 /// A file a write fills next to its target, in the target's folder.
 struct Spool {
     folder: Dir,
@@ -542,107 +725,12 @@ impl Spool {
     }
 }
 
-/// Syncs each folder in turn, deepest first, so a new entry and the folders made for it last.
-fn sync_folders<'a>(folders: impl IntoIterator<Item = &'a Dir>) -> Result<()> {
-    folders
-        .into_iter()
-        .try_for_each(|folder| sync_dir(folder).map_err(unsynced))
-}
-
-fn remove_temp(folder: &Dir, temp: &str) {
-    if let Err(error) = folder.remove_file(temp) {
-        tracing::warn!(%error, "a temporary file of a write stays");
-    }
-}
-
-/// Fills a temporary file and moves it into place on close, so a reader never sees a part.
-pub struct FileWriter {
-    core: Arc<Core>,
-    path: String,
-    if_not_exists: bool,
-    state: WriteState,
-}
-
 /// Where a write stands. Taking the spool out ends the write until a step puts it back, so a
 /// retried call after a failure never starts a new, empty spool that could replace the target.
 enum WriteState {
     Unopened,
     Open(Spool),
     Ended,
-}
-
-impl FileWriter {
-    async fn take_spool(&mut self) -> Result<Spool> {
-        match std::mem::replace(&mut self.state, WriteState::Ended) {
-            WriteState::Open(spool) => Ok(spool),
-            WriteState::Unopened => {
-                let (core, path) = (self.core.clone(), self.path.clone());
-                let opened = blocking(move || Spool::open(&core, &path)).await;
-                // Nothing was written yet, so a failed open may be tried again.
-                if opened.is_err() {
-                    self.state = WriteState::Unopened;
-                }
-                opened
-            }
-            WriteState::Ended => Err(Error::new(
-                ErrorKind::Unexpected,
-                "the write has already ended",
-            )),
-        }
-    }
-}
-
-impl oio::Write for FileWriter {
-    async fn write(&mut self, bs: Buffer) -> Result<()> {
-        let mut spool = self.take_spool().await?;
-        let spool = blocking(move || {
-            for chunk in bs {
-                if let Err(error) = spool.file.write_all(&chunk) {
-                    return Err(spool.discard(new_std_io_error(error)));
-                }
-                spool.size += chunk.len() as u64;
-            }
-            Ok(spool)
-        })
-        .await?;
-        self.state = WriteState::Open(spool);
-        Ok(())
-    }
-
-    async fn close(&mut self) -> Result<Metadata> {
-        let spool = self.take_spool().await?;
-        let if_not_exists = self.if_not_exists;
-        let size = blocking(move || spool.publish(if_not_exists)).await?;
-        Ok(MetadataBuilder::file(size).build())
-    }
-
-    async fn abort(&mut self) -> Result<()> {
-        let WriteState::Open(spool) = std::mem::replace(&mut self.state, WriteState::Ended) else {
-            return Ok(());
-        };
-        blocking(move || {
-            drop(spool.file);
-            remove_temp(&spool.folder, &spool.temp);
-            Ok(())
-        })
-        .await
-    }
-}
-
-/// Deletes files and empty folders one by one.
-pub struct FileDeleter {
-    core: Arc<Core>,
-}
-
-impl oio::Delete for FileDeleter {
-    async fn delete(&mut self, path: &str, _: OpDelete) -> Result<()> {
-        let (core, path) = (self.core.clone(), path.to_string());
-        blocking(move || core.remove(&path)).await
-    }
-
-    async fn close(&mut self) -> Result<()> {
-        Ok(())
-    }
 }
 
 enum ChildKind {
@@ -661,104 +749,16 @@ struct Frame {
     children: std::vec::IntoIter<Child>,
 }
 
-/// Walks folders depth first. Each folder is sorted by full key, folders with their trailing
-/// `/`, so the whole walk is in key order and a `start_after` can skip whole subtrees.
-pub struct FolderLister {
-    core: Arc<Core>,
-    path: String,
-    recursive: bool,
-    start_after: Option<String>,
-    frames: Option<Vec<Frame>>,
+/// Syncs each folder in turn, deepest first, so a new entry and the folders made for it last.
+fn sync_folders<'a>(folders: impl IntoIterator<Item = &'a Dir>) -> Result<()> {
+    folders
+        .into_iter()
+        .try_for_each(|folder| sync_dir(folder).map_err(unsynced))
 }
 
-impl FolderLister {
-    fn after(&self, key: &str) -> bool {
-        self.start_after.as_deref().is_none_or(|after| key > after)
-    }
-
-    /// Whether everything below the folder `key` sorts before `start_after`.
-    fn passed(&self, key: &str) -> bool {
-        self.start_after
-            .as_deref()
-            .is_some_and(|after| after > key && !after.starts_with(key))
-    }
-
-    async fn start(&self) -> Result<Vec<Frame>> {
-        let base = self.path.trim_start_matches('/');
-        let folder = base[..base.rfind('/').map_or(0, |end| end + 1)].to_string();
-        let core = self.core.clone();
-        let opened = blocking(move || {
-            let parts = path_parts(&folder)?;
-            let handle = core.open_folder(&parts)?;
-            let children = read_folder(&handle, &folder)?;
-            Ok(Frame {
-                folder: Arc::new(handle),
-                children: children.into_iter(),
-            })
-        })
-        .await;
-        match opened {
-            Ok(frame) => Ok(vec![frame]),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-impl oio::List for FolderLister {
-    async fn next(&mut self) -> Result<Option<oio::Entry>> {
-        if self.frames.is_none() {
-            let frames = self.start().await?;
-            let listed = !frames.is_empty() && self.path.ends_with('/');
-            self.frames = Some(frames);
-            if listed && self.start_after.is_none() {
-                return Ok(Some(oio::Entry::new(
-                    &self.path,
-                    MetadataBuilder::dir().build(),
-                )));
-            }
-        }
-        let prefix = self.path.trim_start_matches('/').to_string();
-        loop {
-            let frames = self.frames.as_mut().expect("frames are set above");
-            let Some(frame) = frames.last_mut() else {
-                return Ok(None);
-            };
-            let Some(child) = frame.children.next() else {
-                frames.pop();
-                continue;
-            };
-            if !child.key.starts_with(&prefix) || !self.core.allowed(&child.key) {
-                continue;
-            }
-            match child.kind {
-                ChildKind::File(metadata) => {
-                    if self.after(&child.key) {
-                        return Ok(Some(oio::Entry::new(&child.key, metadata)));
-                    }
-                }
-                ChildKind::Folder => {
-                    let parent = frame.folder.clone();
-                    if self.recursive && !self.passed(&child.key) {
-                        let (name, key) = (child.name.clone(), child.key.clone());
-                        if let Some(frame) =
-                            blocking(move || open_frame(&parent, &name, &key)).await?
-                        {
-                            self.frames
-                                .as_mut()
-                                .expect("frames are set above")
-                                .push(frame);
-                        }
-                    }
-                    if self.after(&child.key) {
-                        return Ok(Some(oio::Entry::new(
-                            &child.key,
-                            MetadataBuilder::dir().build(),
-                        )));
-                    }
-                }
-            }
-        }
+fn remove_temp(folder: &Dir, temp: &str) {
+    if let Err(error) = folder.remove_file(temp) {
+        tracing::warn!(%error, "a temporary file of a write stays");
     }
 }
 

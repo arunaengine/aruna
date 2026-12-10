@@ -126,318 +126,6 @@ pub fn windows_build() -> u32 {
     }
 }
 
-enum RootProbe {
-    Owned,
-    Foreign,
-    Unregistered,
-}
-
-enum PlaceholderKind {
-    InSync(Option<FileIdentity>),
-    Dirty(Option<FileIdentity>),
-    Regular,
-    Missing,
-}
-
-enum RebindState {
-    Done { dirty: Option<PathBuf> },
-    Retry,
-}
-
-struct ProviderState {
-    backend: CloudBackend,
-    runtime: tokio::runtime::Handle,
-    sync_root: PathBuf,
-    state_dir: PathBuf,
-    root_id: Vec<u8>,
-    rebind_path: PathBuf,
-    delete_path: PathBuf,
-    upload_path: PathBuf,
-    refresh_path: PathBuf,
-    cancelled: Mutex<HashSet<i64>>,
-    pending_renames: Mutex<HashMap<String, PendingRebind>>,
-    pending_deletes: Mutex<HashMap<String, PendingDelete>>,
-    pending_uploads: Mutex<HashMap<String, PendingUpload>>,
-    pending_refreshes: Mutex<HashMap<String, PendingRefresh>>,
-    populated_dirs: Mutex<HashSet<PathBuf>>,
-    internal_deletes: Mutex<HashSet<i64>>,
-    path_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-    retry_sender: mpsc::UnboundedSender<PathBuf>,
-}
-
-struct WritableAttrGuard {
-    wide: Vec<u16>,
-    restore_readonly: bool,
-    target_readonly: Option<bool>,
-}
-
-impl WritableAttrGuard {
-    fn clear_readonly(path: &Path) -> Self {
-        let wide = encode_wide(path.as_os_str());
-        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-        let had_readonly =
-            attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
-        if had_readonly {
-            let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
-            let _ = unsafe {
-                SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared))
-            };
-        }
-        Self {
-            wide,
-            restore_readonly: had_readonly,
-            target_readonly: None,
-        }
-    }
-
-    fn for_update(path: &Path, read_only: bool) -> Self {
-        let mut guard = Self::clear_readonly(path);
-        guard.target_readonly = Some(read_only);
-        guard
-    }
-
-    fn commit(mut self) {
-        self.restore_readonly = false;
-        if let Some(read_only) = self.target_readonly.take() {
-            set_readonly_wide(&self.wide, read_only);
-        }
-    }
-}
-
-impl Drop for WritableAttrGuard {
-    fn drop(&mut self) {
-        if !self.restore_readonly {
-            return;
-        }
-        set_readonly_wide(&self.wide, true);
-    }
-}
-
-fn set_readonly_wide(wide: &[u16], read_only: bool) {
-    let current = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-    if current == INVALID_FILE_ATTRIBUTES || (current & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-        return;
-    }
-    let has_ro = (current & FILE_ATTRIBUTE_READONLY.0) != 0;
-    if read_only == has_ro {
-        return;
-    }
-    let next = if read_only {
-        current | FILE_ATTRIBUTE_READONLY.0
-    } else {
-        current & !FILE_ATTRIBUTE_READONLY.0
-    };
-    let _ = unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(next)) };
-}
-
-fn reconcile_readonly(path: &Path, read_only: bool) {
-    let wide = encode_wide(path.as_os_str());
-    set_readonly_wide(&wide, read_only);
-}
-
-fn reconcile_readonly_tree(root: &Path, read_only: bool) {
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        let Ok(listing) = enumerate_on_disk(&dir) else {
-            continue;
-        };
-        for child in listing.children {
-            if child.is_dir {
-                if child.populated_dir || child.is_regular_dir {
-                    dirs.push(child.path);
-                }
-            } else {
-                reconcile_readonly(&child.path, read_only);
-            }
-        }
-    }
-}
-
-struct DiskChild {
-    path: PathBuf,
-    is_dir: bool,
-    populated_dir: bool,
-    is_regular_dir: bool,
-}
-
-struct DiskListing {
-    children: Vec<DiskChild>,
-    has_links: bool,
-}
-
-struct InternalDeleteGuard<'a> {
-    state: &'a ProviderState,
-    file_id: i64,
-}
-
-impl<'a> InternalDeleteGuard<'a> {
-    fn new(state: &'a ProviderState, file_id: i64) -> Self {
-        state
-            .internal_deletes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(file_id);
-        Self { state, file_id }
-    }
-}
-
-impl Drop for InternalDeleteGuard<'_> {
-    fn drop(&mut self) {
-        self.state
-            .internal_deletes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.file_id);
-    }
-}
-
-struct DirWatcher {
-    raw_handle: isize,
-    stop_event: isize,
-    io_event: isize,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl DirWatcher {
-    fn stop(mut self) {
-        self.shutdown_inner();
-    }
-
-    fn shutdown_inner(&mut self) {
-        if self.stop_event != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.stop_event as *mut c_void));
-            }
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        for slot in [
-            &mut self.raw_handle,
-            &mut self.io_event,
-            &mut self.stop_event,
-        ] {
-            if *slot != 0 {
-                let handle = HANDLE(*slot as *mut c_void);
-                *slot = 0;
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for DirWatcher {
-    fn drop(&mut self) {
-        self.shutdown_inner();
-    }
-}
-
-fn path_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
-}
-
-fn path_lock(state: &ProviderState, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    let key = path_key(path);
-    let mut guard = state
-        .path_locks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-        return existing;
-    }
-    guard.retain(|_, weak| weak.strong_count() > 0);
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    guard.insert(key, Arc::downgrade(&lock));
-    lock
-}
-
-async fn lock_paths(
-    state: &ProviderState,
-    first: &Path,
-    second: &Path,
-) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
-    let first_key = path_key(first);
-    let second_key = path_key(second);
-    if first_key == second_key {
-        return vec![path_lock(state, first).lock_owned().await];
-    }
-    let (first, second) = if first_key < second_key {
-        (first, second)
-    } else {
-        (second, first)
-    };
-    let first_lock = path_lock(state, first).lock_owned().await;
-    let second_lock = path_lock(state, second).lock_owned().await;
-    vec![first_lock, second_lock]
-}
-
-struct SyncRootGuard {
-    connection: Option<CF_CONNECTION_KEY>,
-    context: Option<*const ProviderState>,
-}
-
-impl SyncRootGuard {
-    /// Disconnects callbacks explicitly and reclaims `ProviderState` only if disconnect succeeds.
-    fn disconnect(mut self) -> Result<(), CliError> {
-        let Some(connection) = self.connection.take() else {
-            return Ok(());
-        };
-        let result = unsafe { CfDisconnectSyncRoot(connection) };
-        match result {
-            Ok(()) => {
-                if let Some(raw) = self.context.take() {
-                    unsafe {
-                        drop(Arc::from_raw(raw));
-                    }
-                }
-                Ok(())
-            }
-            Err(error) => {
-                // Keep the callback context Arc alive until process exit if disconnect fails.
-                self.context.take();
-                Err(CliError::Io(std::io::Error::other(format!(
-                    "CfDisconnectSyncRoot failed: {error}"
-                ))))
-            }
-        }
-    }
-}
-
-impl Drop for SyncRootGuard {
-    fn drop(&mut self) {
-        if let Some(connection) = self.connection.take() {
-            let disconnected = unsafe { CfDisconnectSyncRoot(connection) }.is_ok();
-            if let Some(raw) = self.context.take()
-                && disconnected
-            {
-                unsafe {
-                    drop(Arc::from_raw(raw));
-                }
-            }
-        }
-    }
-}
-
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-struct LocalSnapshot {
-    file_id: i64,
-    usn: i64,
-    size: u64,
-    modified: Option<SystemTime>,
-    md5_etag: String,
-}
-
 /// Registers or reconnects a Windows Cloud Files sync root and serves callbacks until `shutdown`.
 pub async fn run_sync_root(
     config: CloudMountConfig,
@@ -803,6 +491,282 @@ pub async fn run_sync_root(
         ))));
     }
     Ok(())
+}
+
+enum RootProbe {
+    Owned,
+    Foreign,
+    Unregistered,
+}
+
+enum PlaceholderKind {
+    InSync(Option<FileIdentity>),
+    Dirty(Option<FileIdentity>),
+    Regular,
+    Missing,
+}
+
+enum RebindState {
+    Done { dirty: Option<PathBuf> },
+    Retry,
+}
+
+struct ProviderState {
+    backend: CloudBackend,
+    runtime: tokio::runtime::Handle,
+    sync_root: PathBuf,
+    state_dir: PathBuf,
+    root_id: Vec<u8>,
+    rebind_path: PathBuf,
+    delete_path: PathBuf,
+    upload_path: PathBuf,
+    refresh_path: PathBuf,
+    cancelled: Mutex<HashSet<i64>>,
+    pending_renames: Mutex<HashMap<String, PendingRebind>>,
+    pending_deletes: Mutex<HashMap<String, PendingDelete>>,
+    pending_uploads: Mutex<HashMap<String, PendingUpload>>,
+    pending_refreshes: Mutex<HashMap<String, PendingRefresh>>,
+    populated_dirs: Mutex<HashSet<PathBuf>>,
+    internal_deletes: Mutex<HashSet<i64>>,
+    path_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    retry_sender: mpsc::UnboundedSender<PathBuf>,
+}
+
+struct WritableAttrGuard {
+    wide: Vec<u16>,
+    restore_readonly: bool,
+    target_readonly: Option<bool>,
+}
+
+impl WritableAttrGuard {
+    fn clear_readonly(path: &Path) -> Self {
+        let wide = encode_wide(path.as_os_str());
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        let had_readonly =
+            attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
+        if had_readonly {
+            let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+            let _ = unsafe {
+                SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared))
+            };
+        }
+        Self {
+            wide,
+            restore_readonly: had_readonly,
+            target_readonly: None,
+        }
+    }
+
+    fn for_update(path: &Path, read_only: bool) -> Self {
+        let mut guard = Self::clear_readonly(path);
+        guard.target_readonly = Some(read_only);
+        guard
+    }
+
+    fn commit(mut self) {
+        self.restore_readonly = false;
+        if let Some(read_only) = self.target_readonly.take() {
+            set_readonly_wide(&self.wide, read_only);
+        }
+    }
+}
+
+impl Drop for WritableAttrGuard {
+    fn drop(&mut self) {
+        if !self.restore_readonly {
+            return;
+        }
+        set_readonly_wide(&self.wide, true);
+    }
+}
+
+struct DiskChild {
+    path: PathBuf,
+    is_dir: bool,
+    populated_dir: bool,
+    is_regular_dir: bool,
+}
+
+struct DiskListing {
+    children: Vec<DiskChild>,
+    has_links: bool,
+}
+
+struct InternalDeleteGuard<'a> {
+    state: &'a ProviderState,
+    file_id: i64,
+}
+
+impl<'a> InternalDeleteGuard<'a> {
+    fn new(state: &'a ProviderState, file_id: i64) -> Self {
+        state
+            .internal_deletes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(file_id);
+        Self { state, file_id }
+    }
+}
+
+impl Drop for InternalDeleteGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .internal_deletes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.file_id);
+    }
+}
+
+struct DirWatcher {
+    raw_handle: isize,
+    stop_event: isize,
+    io_event: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DirWatcher {
+    fn stop(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if self.stop_event != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.stop_event as *mut c_void));
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        for slot in [
+            &mut self.raw_handle,
+            &mut self.io_event,
+            &mut self.stop_event,
+        ] {
+            if *slot != 0 {
+                let handle = HANDLE(*slot as *mut c_void);
+                *slot = 0;
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+struct SyncRootGuard {
+    connection: Option<CF_CONNECTION_KEY>,
+    context: Option<*const ProviderState>,
+}
+
+impl SyncRootGuard {
+    /// Disconnects callbacks explicitly and reclaims `ProviderState` only if disconnect succeeds.
+    fn disconnect(mut self) -> Result<(), CliError> {
+        let Some(connection) = self.connection.take() else {
+            return Ok(());
+        };
+        let result = unsafe { CfDisconnectSyncRoot(connection) };
+        match result {
+            Ok(()) => {
+                if let Some(raw) = self.context.take() {
+                    unsafe {
+                        drop(Arc::from_raw(raw));
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                // Keep the callback context Arc alive until process exit if disconnect fails.
+                self.context.take();
+                Err(CliError::Io(std::io::Error::other(format!(
+                    "CfDisconnectSyncRoot failed: {error}"
+                ))))
+            }
+        }
+    }
+}
+
+impl Drop for SyncRootGuard {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            let disconnected = unsafe { CfDisconnectSyncRoot(connection) }.is_ok();
+            if let Some(raw) = self.context.take()
+                && disconnected
+            {
+                unsafe {
+                    drop(Arc::from_raw(raw));
+                }
+            }
+        }
+    }
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct LocalSnapshot {
+    file_id: i64,
+    usn: i64,
+    size: u64,
+    modified: Option<SystemTime>,
+    md5_etag: String,
+}
+
+enum StageApply {
+    Applied,
+    Untouched,
+    Interrupted,
+}
+
+enum RefreshStep {
+    Done,
+    NeedsStage,
+}
+
+struct FindGuard(HANDLE);
+
+impl Drop for FindGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FindClose(self.0);
+        }
+    }
+}
+
+enum InFlightCheck {
+    Continue(Option<String>),
+    Synced,
+    Retry,
+}
+
+struct InFlightSpec<'a> {
+    entry_key: &'a str,
+    local_path: &'a Path,
+    key: &'a str,
+    file_id: i64,
+    base_etag: Option<&'a str>,
+    expected_etag: &'a str,
+    size: u64,
+    stage_path: Option<&'a Path>,
+}
+
+enum AckKind {
+    Delete,
+    Rename,
 }
 
 async fn run_retry_loop(
@@ -1309,12 +1273,6 @@ async fn update_remote_placeholder(state: &ProviderState, path: &Path, item: &Pr
     readonly.commit();
 }
 
-enum StageApply {
-    Applied,
-    Untouched,
-    Interrupted,
-}
-
 fn pending_refresh_count(state: &ProviderState) -> usize {
     state
         .pending_refreshes
@@ -1669,11 +1627,6 @@ async fn replay_pending_refreshes(state: &ProviderState) {
         let _lock = path_lock(state, &path).lock_owned().await;
         reconcile_pending_refresh(state, &entry_key).await;
     }
-}
-
-enum RefreshStep {
-    Done,
-    NeedsStage,
 }
 
 fn try_apply_refresh(
@@ -2059,16 +2012,6 @@ fn scan_dirty_files(root: &Path) -> (HashSet<PathBuf>, Vec<PathBuf>, bool) {
         }
     }
     (dirty, discovered_dirs, scan_failed)
-}
-
-struct FindGuard(HANDLE);
-
-impl Drop for FindGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = FindClose(self.0);
-        }
-    }
 }
 
 /// Lists only on-disk directory children using `FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY` so unpopulated
@@ -3858,23 +3801,6 @@ fn drop_pending_upload(state: &ProviderState, key: &str, file_id: i64) -> bool {
     )
 }
 
-enum InFlightCheck {
-    Continue(Option<String>),
-    Synced,
-    Retry,
-}
-
-struct InFlightSpec<'a> {
-    entry_key: &'a str,
-    local_path: &'a Path,
-    key: &'a str,
-    file_id: i64,
-    base_etag: Option<&'a str>,
-    expected_etag: &'a str,
-    size: u64,
-    stage_path: Option<&'a Path>,
-}
-
 fn finish_upload_entry(
     state: &ProviderState,
     entry_key: &str,
@@ -4659,11 +4585,6 @@ unsafe fn transfer_chunk(
     true
 }
 
-enum AckKind {
-    Delete,
-    Rename,
-}
-
 unsafe fn ack_operation(info: &CF_CALLBACK_INFO, kind: AckKind, status: NTSTATUS) -> bool {
     let (op_type, size, anonymous, label) = match kind {
         AckKind::Delete => (
@@ -4891,4 +4812,83 @@ fn provider_guid(remote_id: &str, sync_root: &Path) -> GUID {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest.as_bytes()[..16]);
     GUID::from_u128(u128::from_be_bytes(bytes))
+}
+
+fn set_readonly_wide(wide: &[u16], read_only: bool) {
+    let current = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if current == INVALID_FILE_ATTRIBUTES || (current & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return;
+    }
+    let has_ro = (current & FILE_ATTRIBUTE_READONLY.0) != 0;
+    if read_only == has_ro {
+        return;
+    }
+    let next = if read_only {
+        current | FILE_ATTRIBUTE_READONLY.0
+    } else {
+        current & !FILE_ATTRIBUTE_READONLY.0
+    };
+    let _ = unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(next)) };
+}
+
+fn reconcile_readonly(path: &Path, read_only: bool) {
+    let wide = encode_wide(path.as_os_str());
+    set_readonly_wide(&wide, read_only);
+}
+
+fn reconcile_readonly_tree(root: &Path, read_only: bool) {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(listing) = enumerate_on_disk(&dir) else {
+            continue;
+        };
+        for child in listing.children {
+            if child.is_dir {
+                if child.populated_dir || child.is_regular_dir {
+                    dirs.push(child.path);
+                }
+            } else {
+                reconcile_readonly(&child.path, read_only);
+            }
+        }
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn path_lock(state: &ProviderState, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let key = path_key(path);
+    let mut guard = state
+        .path_locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+async fn lock_paths(
+    state: &ProviderState,
+    first: &Path,
+    second: &Path,
+) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    let first_key = path_key(first);
+    let second_key = path_key(second);
+    if first_key == second_key {
+        return vec![path_lock(state, first).lock_owned().await];
+    }
+    let (first, second) = if first_key < second_key {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let first_lock = path_lock(state, first).lock_owned().await;
+    let second_lock = path_lock(state, second).lock_owned().await;
+    vec![first_lock, second_lock]
 }

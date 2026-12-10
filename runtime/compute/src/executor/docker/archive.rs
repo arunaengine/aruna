@@ -17,47 +17,15 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 
 use super::super::staging::StageLayout;
 
-pub(super) fn container_path(path: &str) -> Result<PathBuf, BackendError> {
-    let Some(relative) = path.strip_prefix('/') else {
-        return Err(BackendError::InvalidSpec(format!(
-            "container path `{path}` is not absolute"
-        )));
-    };
-    if relative.is_empty()
-        || relative
-            .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | "..") || part.contains('\0'))
-    {
-        return Err(BackendError::InvalidSpec(format!(
-            "container path `{path}` is not a safe file path"
-        )));
-    }
-    Ok(PathBuf::from(relative))
-}
-
-fn add_parents(path: &Path, mode: u32, directories: &mut BTreeMap<PathBuf, u32>) {
-    let mut parent = path.parent();
-    while let Some(path) = parent {
-        if path.as_os_str().is_empty() {
-            break;
-        }
-        directories
-            .entry(path.to_path_buf())
-            .and_modify(|current| *current = (*current).max(mode))
-            .or_insert(mode);
-        parent = path.parent();
-    }
-}
+/// The bound on a staged upload's tar stream. The plan bounds the payload by the disk request
+/// and each entry streams its exact size, so headers and padding never count against it.
+pub(super) const UPLOAD_LIMIT: u64 = u64::MAX;
 
 pub(super) struct ArchivePlan<'a> {
     pub(super) inputs: BTreeMap<PathBuf, &'a TaskInput>,
     pub(super) outputs: BTreeSet<PathBuf>,
     pub(super) directories: BTreeMap<PathBuf, u32>,
 }
-
-/// The bound on a staged upload's tar stream. The plan bounds the payload by the disk request
-/// and each entry streams its exact size, so headers and padding never count against it.
-pub(super) const UPLOAD_LIMIT: u64 = u64::MAX;
 
 impl<'a> ArchivePlan<'a> {
     pub(super) fn new(spec: &'a TaskSpec) -> Result<Self, BackendError> {
@@ -130,101 +98,10 @@ impl<'a> ArchivePlan<'a> {
     }
 }
 
-/// Marker smuggled through `io::Error` when a streaming transfer passes the
-/// aggregate byte guard.
-#[derive(Debug)]
-struct TransferLimitError;
-
-impl std::fmt::Display for TransferLimitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "task file transfer exceeds the run's disk request")
-    }
-}
-
-impl std::error::Error for TransferLimitError {}
-
-fn transfer_error() -> BackendError {
-    BackendError::InvalidSpec(TransferLimitError.to_string())
-}
-
-/// Byte-counting tar sink feeding the upload body channel.
-struct ChannelWriter {
-    tx: mpsc::Sender<io::Result<Bytes>>,
-    sent: u64,
-    limit: u64,
-}
-
-impl Write for ChannelWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.sent = self
-            .sent
-            .checked_add(bytes.len() as u64)
-            .filter(|total| *total <= self.limit)
-            .ok_or_else(|| io::Error::other(TransferLimitError))?;
-        self.tx
-            .blocking_send(Ok(Bytes::copy_from_slice(bytes)))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Guards a tar entry body: the stream must yield exactly the declared size or
-/// the archive would be silently corrupt.
-struct ExactReader<R> {
-    inner: R,
-    remaining: u64,
-}
-
-impl<R: Read> Read for ExactReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 {
-            let mut probe = [0u8; 1];
-            if self.inner.read(&mut probe)? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "input is larger than its declared size",
-                ));
-            }
-            return Ok(0);
-        }
-        let cap = buffer
-            .len()
-            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
-        let read = self.inner.read(&mut buffer[..cap])?;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "input ended before its declared size",
-            ));
-        }
-        self.remaining -= read as u64;
-        Ok(read)
-    }
-}
-
 pub(super) enum BuildError {
     /// The body receiver went away; the upload error is authoritative.
     Aborted,
     Failed(BackendError),
-}
-
-fn input_error(error: io::Error) -> BuildError {
-    if error.kind() == io::ErrorKind::BrokenPipe {
-        return BuildError::Aborted;
-    }
-    if error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<TransferLimitError>())
-    {
-        return BuildError::Failed(transfer_error());
-    }
-    BuildError::Failed(BackendError::Unavailable(format!(
-        "task input transfer failed: {error}"
-    )))
 }
 
 pub(super) fn build_archive(
@@ -246,116 +123,6 @@ pub(super) fn build_archive(
         let _ = tx.blocking_send(Err(io::Error::other("task archive build failed")));
     }
     built
-}
-
-fn write_entries(
-    writer: ChannelWriter,
-    handle: Handle,
-    directories: &BTreeMap<PathBuf, u32>,
-    files: Vec<(PathBuf, u64, InputStream)>,
-) -> Result<(), BuildError> {
-    let mut builder = tar::Builder::new(writer);
-    for (path, mode) in directories {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_mode(*mode);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_size(0);
-        builder
-            .append_data(&mut header, path, io::empty())
-            .map_err(input_error)?;
-    }
-    for (path, size, stream) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_mode(0o444);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_size(size);
-        let reader = ExactReader {
-            inner: SyncIoBridge::new_with_handle(StreamReader::new(stream), handle.clone()),
-            remaining: size,
-        };
-        builder
-            .append_data(&mut header, path, reader)
-            .map_err(input_error)?;
-    }
-    builder.finish().map_err(input_error)
-}
-
-fn archive_api(error: impl std::fmt::Display) -> BackendError {
-    BackendError::InvalidSpec(format!("invalid Docker output archive: {error}"))
-}
-
-pub(super) fn output_spec(message: impl Into<String>) -> BackendError {
-    BackendError::InvalidSpec(format!("invalid Docker output: {}", message.into()))
-}
-
-/// Recover the classification smuggled through the archive reader: transport
-/// faults keep their classified form, everything else is a malformed archive.
-fn archive_error(error: io::Error) -> BackendError {
-    if error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<TransferLimitError>())
-    {
-        return transfer_error();
-    }
-    match error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<BackendError>())
-    {
-        Some(backend) => backend.clone(),
-        None => archive_api(error),
-    }
-}
-
-/// Enforce the aggregate byte guard on raw archive bytes as they stream.
-pub(super) fn count_limited<S>(stream: S, limit: u64) -> impl Stream<Item = io::Result<Bytes>>
-where
-    S: Stream<Item = io::Result<Bytes>>,
-{
-    let mut total = 0u64;
-    stream.map(move |chunk| {
-        let chunk = chunk?;
-        total = total
-            .checked_add(chunk.len() as u64)
-            .filter(|total| *total <= limit)
-            .ok_or_else(|| io::Error::other(TransferLimitError))?;
-        Ok(chunk)
-    })
-}
-
-fn first_entry<'a, R: Read>(
-    entries: &mut tar::Entries<'a, R>,
-    expected: &Path,
-) -> Result<tar::Entry<'a, R>, BackendError> {
-    let entry = entries
-        .next()
-        .ok_or_else(|| output_spec("archive is empty"))?
-        .map_err(archive_error)?;
-    {
-        let path = entry.path().map_err(archive_api)?;
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|part| !matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(output_spec("archive entry path is unsafe"));
-        }
-        if path != expected {
-            return Err(output_spec(format!(
-                "archive contains unexpected entry `{}`",
-                path.display()
-            )));
-        }
-    }
-    if !entry.header().entry_type().is_file() || entry.link_name().map_err(archive_api)?.is_some() {
-        return Err(output_spec("declared output is not a regular file"));
-    }
-    Ok(entry)
 }
 
 /// Blocking tar parse: validate the single expected entry, hand its size to the
@@ -460,4 +227,237 @@ pub(super) fn list_archive(
     }
     matched.sort();
     Ok(matched)
+}
+
+/// Enforce the aggregate byte guard on raw archive bytes as they stream.
+pub(super) fn count_limited<S>(stream: S, limit: u64) -> impl Stream<Item = io::Result<Bytes>>
+where
+    S: Stream<Item = io::Result<Bytes>>,
+{
+    let mut total = 0u64;
+    stream.map(move |chunk| {
+        let chunk = chunk?;
+        total = total
+            .checked_add(chunk.len() as u64)
+            .filter(|total| *total <= limit)
+            .ok_or_else(|| io::Error::other(TransferLimitError))?;
+        Ok(chunk)
+    })
+}
+
+pub(super) fn container_path(path: &str) -> Result<PathBuf, BackendError> {
+    let Some(relative) = path.strip_prefix('/') else {
+        return Err(BackendError::InvalidSpec(format!(
+            "container path `{path}` is not absolute"
+        )));
+    };
+    if relative.is_empty()
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | "..") || part.contains('\0'))
+    {
+        return Err(BackendError::InvalidSpec(format!(
+            "container path `{path}` is not a safe file path"
+        )));
+    }
+    Ok(PathBuf::from(relative))
+}
+
+pub(super) fn output_spec(message: impl Into<String>) -> BackendError {
+    BackendError::InvalidSpec(format!("invalid Docker output: {}", message.into()))
+}
+
+/// Marker smuggled through `io::Error` when a streaming transfer passes the
+/// aggregate byte guard.
+#[derive(Debug)]
+struct TransferLimitError;
+
+impl std::fmt::Display for TransferLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task file transfer exceeds the run's disk request")
+    }
+}
+
+impl std::error::Error for TransferLimitError {}
+
+/// Byte-counting tar sink feeding the upload body channel.
+struct ChannelWriter {
+    tx: mpsc::Sender<io::Result<Bytes>>,
+    sent: u64,
+    limit: u64,
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.sent = self
+            .sent
+            .checked_add(bytes.len() as u64)
+            .filter(|total| *total <= self.limit)
+            .ok_or_else(|| io::Error::other(TransferLimitError))?;
+        self.tx
+            .blocking_send(Ok(Bytes::copy_from_slice(bytes)))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Guards a tar entry body: the stream must yield exactly the declared size or
+/// the archive would be silently corrupt.
+struct ExactReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "input is larger than its declared size",
+                ));
+            }
+            return Ok(0);
+        }
+        let cap = buffer
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buffer[..cap])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "input ended before its declared size",
+            ));
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+fn write_entries(
+    writer: ChannelWriter,
+    handle: Handle,
+    directories: &BTreeMap<PathBuf, u32>,
+    files: Vec<(PathBuf, u64, InputStream)>,
+) -> Result<(), BuildError> {
+    let mut builder = tar::Builder::new(writer);
+    for (path, mode) in directories {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(*mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_size(0);
+        builder
+            .append_data(&mut header, path, io::empty())
+            .map_err(input_error)?;
+    }
+    for (path, size, stream) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o444);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_size(size);
+        let reader = ExactReader {
+            inner: SyncIoBridge::new_with_handle(StreamReader::new(stream), handle.clone()),
+            remaining: size,
+        };
+        builder
+            .append_data(&mut header, path, reader)
+            .map_err(input_error)?;
+    }
+    builder.finish().map_err(input_error)
+}
+
+fn input_error(error: io::Error) -> BuildError {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        return BuildError::Aborted;
+    }
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<TransferLimitError>())
+    {
+        return BuildError::Failed(transfer_error());
+    }
+    BuildError::Failed(BackendError::Unavailable(format!(
+        "task input transfer failed: {error}"
+    )))
+}
+
+fn add_parents(path: &Path, mode: u32, directories: &mut BTreeMap<PathBuf, u32>) {
+    let mut parent = path.parent();
+    while let Some(path) = parent {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        directories
+            .entry(path.to_path_buf())
+            .and_modify(|current| *current = (*current).max(mode))
+            .or_insert(mode);
+        parent = path.parent();
+    }
+}
+
+fn first_entry<'a, R: Read>(
+    entries: &mut tar::Entries<'a, R>,
+    expected: &Path,
+) -> Result<tar::Entry<'a, R>, BackendError> {
+    let entry = entries
+        .next()
+        .ok_or_else(|| output_spec("archive is empty"))?
+        .map_err(archive_error)?;
+    {
+        let path = entry.path().map_err(archive_api)?;
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(output_spec("archive entry path is unsafe"));
+        }
+        if path != expected {
+            return Err(output_spec(format!(
+                "archive contains unexpected entry `{}`",
+                path.display()
+            )));
+        }
+    }
+    if !entry.header().entry_type().is_file() || entry.link_name().map_err(archive_api)?.is_some() {
+        return Err(output_spec("declared output is not a regular file"));
+    }
+    Ok(entry)
+}
+
+fn archive_api(error: impl std::fmt::Display) -> BackendError {
+    BackendError::InvalidSpec(format!("invalid Docker output archive: {error}"))
+}
+
+/// Recover the classification smuggled through the archive reader: transport
+/// faults keep their classified form, everything else is a malformed archive.
+fn archive_error(error: io::Error) -> BackendError {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<TransferLimitError>())
+    {
+        return transfer_error();
+    }
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<BackendError>())
+    {
+        Some(backend) => backend.clone(),
+        None => archive_api(error),
+    }
+}
+
+fn transfer_error() -> BackendError {
+    BackendError::InvalidSpec(TransferLimitError.to_string())
 }

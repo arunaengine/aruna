@@ -88,11 +88,12 @@ const BUCKET: &str = "measure";
 const RUNNER_RUNS: usize = 20_000;
 const RUNNER_READS: usize = 16;
 
-/// The single node of the storage and object workloads, kept alive with its folder.
-struct Node {
-    _dir: TempDir,
-    net: NetHandle,
-    context: Arc<DriverContext>,
+fn main() -> Result<(), BoxError> {
+    init_logging();
+    match std::env::args().nth(1) {
+        Some(workload) => run_child(&workload),
+        None => run_each(),
+    }
 }
 
 /// Workloads in run order; each runs in its own child process, so the nodes, stores and
@@ -110,11 +111,59 @@ const WORKLOADS: [&str; 10] = [
     "runner",
 ];
 
-fn main() -> Result<(), BoxError> {
-    init_logging();
-    match std::env::args().nth(1) {
-        Some(workload) => run_child(&workload),
-        None => run_each(),
+/// The single node of the storage and object workloads, kept alive with its folder.
+struct Node {
+    _dir: TempDir,
+    net: NetHandle,
+    context: Arc<DriverContext>,
+}
+
+/// Reads `reads` stored rows, one after another or as one effect group.
+#[derive(Debug, PartialEq)]
+struct ReadRows {
+    reads: usize,
+    grouped: bool,
+    answered: usize,
+}
+
+impl Operation for ReadRows {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(Next::Call(match self.grouped {
+            true => IoCall::Group(EffectGroup {
+                members: (0..self.reads).map(runner_read).collect(),
+                limit: self.reads,
+                form: GroupForm::All { deadline: None },
+            }),
+            false => IoCall::from(runner_read(0)),
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        match result {
+            IoResult::Group(GroupEvent::Finished { results }) if self.grouped => {
+                let done = (results.iter())
+                    .filter(|result| matches!(result, GroupResult::Done(_)))
+                    .count();
+                match done >= self.reads {
+                    true => Ok(Next::Done(())),
+                    false => Err(read_failed()),
+                }
+            }
+            IoResult::Event(event) if !self.grouped => match *event {
+                Event::Storage(StorageEvent::ReadResult { value: Some(_), .. }) => {
+                    self.answered += 1;
+                    match self.answered >= self.reads {
+                        true => Ok(Next::Done(())),
+                        false => Ok(Next::Call(IoCall::from(runner_read(self.answered)))),
+                    }
+                }
+                _ => Err(read_failed()),
+            },
+            _ => Err(read_failed()),
+        }
     }
 }
 
@@ -733,14 +782,6 @@ async fn spawn_single() -> Result<Node, BoxError> {
     })
 }
 
-/// Reads `reads` stored rows, one after another or as one effect group.
-#[derive(Debug, PartialEq)]
-struct ReadRows {
-    reads: usize,
-    grouped: bool,
-    answered: usize,
-}
-
 fn runner_read(index: usize) -> Effect {
     Effect::Storage(StorageEffect::Read {
         key_space: API_STATE_KEYSPACE,
@@ -754,47 +795,6 @@ fn read_failed() -> IoError {
     IoError::Unexpected {
         expected: "a stored row",
         got: "another answer",
-    }
-}
-
-impl Operation for ReadRows {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(Next::Call(match self.grouped {
-            true => IoCall::Group(EffectGroup {
-                members: (0..self.reads).map(runner_read).collect(),
-                limit: self.reads,
-                form: GroupForm::All { deadline: None },
-            }),
-            false => IoCall::from(runner_read(0)),
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        match result {
-            IoResult::Group(GroupEvent::Finished { results }) if self.grouped => {
-                let done = (results.iter())
-                    .filter(|result| matches!(result, GroupResult::Done(_)))
-                    .count();
-                match done >= self.reads {
-                    true => Ok(Next::Done(())),
-                    false => Err(read_failed()),
-                }
-            }
-            IoResult::Event(event) if !self.grouped => match *event {
-                Event::Storage(StorageEvent::ReadResult { value: Some(_), .. }) => {
-                    self.answered += 1;
-                    match self.answered >= self.reads {
-                        true => Ok(Next::Done(())),
-                        false => Ok(Next::Call(IoCall::from(runner_read(self.answered)))),
-                    }
-                }
-                _ => Err(read_failed()),
-            },
-            _ => Err(read_failed()),
-        }
     }
 }
 

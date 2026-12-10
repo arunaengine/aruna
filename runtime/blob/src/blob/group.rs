@@ -29,270 +29,6 @@ use ulid::Ulid;
 /// one they emit a block per stream chunk against a 50,000-block ceiling.
 pub(super) const GROUP_WRITE_CHUNK: usize = 8 * 1024 * 1024;
 
-/// Synthesizes the registry entry a stored `BackendRef::Group` resolves to.
-/// `multipart_bucket` names the tenant's container or default bucket, which also keeps the
-/// backend out of the minted-bucket stats accounting.
-pub(super) fn group_entry(
-    record: &GroupStorage,
-    secret: &GroupStorageSecret,
-    roots: &BTreeMap<String, ImportRoot>,
-    timeouts: aruna_core::structs::storage::blob::BlobTimeoutConfig,
-) -> Result<NodeBackend, BlobError> {
-    if record.kind == GroupBackendKind::Fs {
-        return folder_entry(record, roots, timeouts);
-    }
-    let mut service_config: HashMap<String, String> = record.public_config.clone();
-    // The default bucket stays for bucket selection; `operator_for` drops it.
-    service_config.retain(|key, _| {
-        !key.starts_with(BUCKET_STATE)
-            && !key.starts_with(LAYOUT_BUCKET)
-            && ![BUCKET_PREFIX, BUCKET_TEMPLATE, BUCKET_DELETE].contains(&key.as_str())
-    });
-    service_config.extend(secret.secret_config.clone());
-    let root = service_config.remove("root").unwrap_or_default();
-    // Without a container each path names its bucket; Aruna's layout goes to the default
-    // bucket and parts to the bucket `parts_bucket` names.
-    let container = match record.container() {
-        Some(container) => Some(container.to_string()),
-        None if record.splits() => None,
-        None => {
-            return Err(BlobError::OperatorCreationFailed(format!(
-                "group backend {} is missing its container",
-                record.backend_id
-            )));
-        }
-    };
-    // Bucket selection reads this key for every kind; opendal drops it where the
-    // service does not know it.
-    if let Some(container) = &container {
-        service_config.insert("bucket".to_string(), container.clone());
-    }
-    let multipart_bucket = container.or_else(|| record.parts_bucket().map(str::to_string));
-
-    // Invariant: the kind stays `Backend::Group`; `Backend::S3` would build
-    // through the unguarded operator and bypass the egress guard.
-    Ok(NodeBackend::new(
-        BackendConfig {
-            backend_type: Backend::Group(record.kind),
-            root,
-            service_config,
-            bucket_prefix: None,
-            max_bucket_size: None,
-            multipart_bucket,
-            timeouts,
-        },
-        None,
-    ))
-}
-
-/// A folder storage serves its folder below an import root that lists its group on this node.
-/// Its upload parts wait in Aruna's parts folder at the top of the folder.
-fn folder_entry(
-    record: &GroupStorage,
-    roots: &BTreeMap<String, ImportRoot>,
-    timeouts: aruna_core::structs::storage::blob::BlobTimeoutConfig,
-) -> Result<NodeBackend, BlobError> {
-    let root = record.public_config.get("root");
-    let Some(root) = root.and_then(|name| roots.get(name)) else {
-        return Err(BlobError::OperatorCreationFailed(format!(
-            "group backend {} names an import root this node does not offer",
-            record.backend_id
-        )));
-    };
-    if !root.allows(record.group_id) {
-        return Err(BlobError::OperatorCreationFailed(format!(
-            "the import root of group backend {} does not list its group",
-            record.backend_id
-        )));
-    }
-    let service_config = HashMap::from([
-        ("path".to_string(), root.path.clone()),
-        ("writable".to_string(), root.writable.to_string()),
-    ]);
-    Ok(NodeBackend::new(
-        BackendConfig {
-            backend_type: Backend::Group(GroupBackendKind::Fs),
-            root: record
-                .public_config
-                .get("folder")
-                .cloned()
-                .unwrap_or_default(),
-            service_config,
-            bucket_prefix: None,
-            max_bucket_size: None,
-            multipart_bucket: Some(PARTS_PREFIX.to_string()),
-            timeouts,
-        },
-        None,
-    ))
-}
-
-/// Group ids an effect can reach. Hidden and job blobs never route to a tenant
-/// backend, but their stamped refs are read here all the same.
-fn group_ids(effect: &BlobEffect) -> Vec<Ulid> {
-    fn push(ids: &mut Vec<Ulid>, backend: &BackendRef) {
-        if let BackendRef::Group(backend_id) = backend {
-            ids.push(*backend_id);
-        }
-    }
-
-    let mut ids = Vec::new();
-    match effect {
-        BlobEffect::Abe(effect) => {
-            if let aruna_core::structs::storage::abe::AbeEffect::Write { resolved, .. } = effect.as_ref() {
-                push(&mut ids, &resolved.backend);
-            }
-        }
-        BlobEffect::Write { resolved, .. }
-        | BlobEffect::WritePart { resolved, .. }
-        | BlobEffect::OpenUpload { resolved, .. }
-        | BlobEffect::HandleReplication { resolved, .. } => push(&mut ids, &resolved.backend),
-        BlobEffect::CompleteUpload { backend_upload, .. }
-        | BlobEffect::AbortUpload { backend_upload } => {
-            push(&mut ids, &backend_upload.location.backend);
-        }
-        BlobEffect::Compose {
-            resolved, parts, ..
-        } => {
-            push(&mut ids, &resolved.backend);
-            for part in parts {
-                push(&mut ids, &part.backend);
-            }
-        }
-        BlobEffect::Read { location }
-        | BlobEffect::ReadRange { location, .. }
-        | BlobEffect::Delete { location }
-        | BlobEffect::ReconcileReservation { location }
-        | BlobEffect::DiscardTarget { location }
-        | BlobEffect::AbortTarget { location }
-        | BlobEffect::ReadHiddenRange { location, .. }
-        | BlobEffect::Replicate { location, .. }
-        | BlobEffect::ServeRead { location, .. } => push(&mut ids, &location.backend),
-        BlobEffect::ReleaseReservation { .. } => {}
-        BlobEffect::DeleteHidden { key } => push(&mut ids, &key.backend),
-        // An observation is served straight from the owner's filesystem, so it
-        // claims no tenant backend at all.
-        BlobEffect::ServeSourceRead { .. }
-        | BlobEffect::CollectStream { .. }
-        | BlobEffect::PinRead { .. }
-        | BlobEffect::ReadHeld { .. }
-        | BlobEffect::SpoolHidden { .. }
-        | BlobEffect::SpoolLocal { .. }
-        | BlobEffect::Remote(_)
-        | BlobEffect::ListHidden { .. }
-        | BlobEffect::OpenConnection { .. }
-        | BlobEffect::SendMessage { .. }
-        | BlobEffect::ReadMessage { .. }
-        | BlobEffect::CloseConnection { .. }
-        | BlobEffect::ReceiveRead { .. }
-        | BlobEffect::CheckGroupBackend { .. }
-        // Key effects touch no backend; the read that uses a lease claims its own.
-        | BlobEffect::GenerateBucketKey
-        | BlobEffect::SealHolderCopies { .. }
-        | BlobEffect::SealUnlocked { .. }
-        | BlobEffect::PrepareKey { .. }
-        | BlobEffect::ActivateKey { .. }
-        | BlobEffect::DiscardKey { .. }
-        | BlobEffect::ReadKeyStatus { .. }
-        | BlobEffect::ExtendKey { .. }
-        | BlobEffect::LockKey { .. }
-        | BlobEffect::AdmitRead { .. } => {}
-        BlobEffect::ReadUnlockedKey { .. } => {}
-        BlobEffect::RewriteCopy { source, target, .. } => {
-            push(&mut ids, &source.backend);
-            push(&mut ids, &target.backend);
-        }
-        BlobEffect::WritePiece { resolved, .. } => push(&mut ids, &resolved.backend),
-        BlobEffect::ComposePieces {
-            resolved, parts, ..
-        } => {
-            push(&mut ids, &resolved.backend);
-            for part in parts {
-                push(&mut ids, &part.location.backend);
-            }
-        }
-        BlobEffect::HashArchive { location, .. } => push(&mut ids, &location.backend),
-        BlobEffect::ReadSealed { location, .. } => push(&mut ids, &location.backend),
-        BlobEffect::ServeSealedRead { location, .. } => push(&mut ids, &location.backend),
-        BlobEffect::ReserveCompose { .. } => {}
-        BlobEffect::ReplicateLeased { location, .. } => push(&mut ids, &location.backend),
-        BlobEffect::ListExternal { backend, .. } => push(&mut ids, backend),
-        BlobEffect::HashExternal { resolved, .. } => push(&mut ids, &resolved.backend),
-        BlobEffect::WritePlain { resolved, .. } => push(&mut ids, &resolved.backend),
-        BlobEffect::CopyPlain {
-            resolved, source, ..
-        } => {
-            push(&mut ids, &resolved.backend);
-            push(&mut ids, &source.backend);
-        }
-        BlobEffect::StatPlain { backend, .. } | BlobEffect::DropReservation { backend, .. } => {
-            push(&mut ids, backend)
-        }
-        BlobEffect::StatExternal { resolved, .. } => push(&mut ids, &resolved.backend),
-        BlobEffect::SettleCopy { upload, .. } => {
-            if let Some((location, _)) = upload {
-                push(&mut ids, &location.backend);
-            }
-        }
-        BlobEffect::StatCopy { location } | BlobEffect::DeletePlain { location, .. } => {
-            push(&mut ids, &location.backend)
-        }
-        BlobEffect::EnsureBucket { backend, .. }
-        | BlobEffect::HeadBucket { backend, .. }
-        | BlobEffect::DeleteEmptyBucket { backend, .. } => push(&mut ids, backend),
-    }
-    ids
-}
-
-/// Tenant backend use: hold count, claim flag and hold generation.
-/// Holds and claims are mutually exclusive, which keeps credentials alive
-/// while anything can still need them; entries are never dropped.
-#[derive(Debug, Default)]
-pub(super) struct GroupBackendUse {
-    held: usize,
-    claimed: bool,
-    generation: u64,
-}
-
-/// Keeps every tenant backend an operation named off the removable list. The
-/// driver holds it for the whole operation, so it also covers the metadata
-/// transaction that commits after the effect returns and that commit's rollback.
-pub struct GroupHold {
-    counts: Arc<Mutex<HashMap<Ulid, GroupBackendUse>>>,
-    ids: Vec<Ulid>,
-}
-
-impl Drop for GroupHold {
-    fn drop(&mut self) {
-        let Ok(mut counts) = self.counts.lock() else {
-            return;
-        };
-        for backend_id in &self.ids {
-            if let Entry::Occupied(mut entry) = counts.entry(*backend_id) {
-                let usage = entry.get_mut();
-                usage.held = usage.held.saturating_sub(1);
-            }
-        }
-    }
-}
-
-/// Removal's exclusive reservation on one tenant backend.
-pub struct BackendClaim {
-    counts: Arc<Mutex<HashMap<Ulid, GroupBackendUse>>>,
-    backend_id: Ulid,
-}
-
-impl Drop for BackendClaim {
-    fn drop(&mut self) {
-        let Ok(mut counts) = self.counts.lock() else {
-            return;
-        };
-        if let Entry::Occupied(mut entry) = counts.entry(self.backend_id) {
-            entry.get_mut().claimed = false;
-        }
-    }
-}
-
 impl BlobHandler {
     /// Taken before the credentials are read, so a claimed backend is refused
     /// before any bytes exist and a held one cannot be claimed.
@@ -543,37 +279,268 @@ impl BlobHandler {
     }
 }
 
-/// The answer of a bucket check: no probe for a missing bucket, and a refused probe write or
-/// delete makes an existing bucket not writable.
-fn bucket_answer(probed: Option<Result<(), BlobError>>) -> BlobEvent {
-    BlobEvent::BucketExists {
-        exists: probed.is_some(),
-        writable: probed.map(|result| result.is_ok()),
+/// Synthesizes the registry entry a stored `BackendRef::Group` resolves to.
+/// `multipart_bucket` names the tenant's container or default bucket, which also keeps the
+/// backend out of the minted-bucket stats accounting.
+pub(super) fn group_entry(
+    record: &GroupStorage,
+    secret: &GroupStorageSecret,
+    roots: &BTreeMap<String, ImportRoot>,
+    timeouts: aruna_core::structs::storage::blob::BlobTimeoutConfig,
+) -> Result<NodeBackend, BlobError> {
+    if record.kind == GroupBackendKind::Fs {
+        return folder_entry(record, roots, timeouts);
+    }
+    let mut service_config: HashMap<String, String> = record.public_config.clone();
+    // The default bucket stays for bucket selection; `operator_for` drops it.
+    service_config.retain(|key, _| {
+        !key.starts_with(BUCKET_STATE)
+            && !key.starts_with(LAYOUT_BUCKET)
+            && ![BUCKET_PREFIX, BUCKET_TEMPLATE, BUCKET_DELETE].contains(&key.as_str())
+    });
+    service_config.extend(secret.secret_config.clone());
+    let root = service_config.remove("root").unwrap_or_default();
+    // Without a container each path names its bucket; Aruna's layout goes to the default
+    // bucket and parts to the bucket `parts_bucket` names.
+    let container = match record.container() {
+        Some(container) => Some(container.to_string()),
+        None if record.splits() => None,
+        None => {
+            return Err(BlobError::OperatorCreationFailed(format!(
+                "group backend {} is missing its container",
+                record.backend_id
+            )));
+        }
+    };
+    // Bucket selection reads this key for every kind; opendal drops it where the
+    // service does not know it.
+    if let Some(container) = &container {
+        service_config.insert("bucket".to_string(), container.clone());
+    }
+    let multipart_bucket = container.or_else(|| record.parts_bucket().map(str::to_string));
+
+    // Invariant: the kind stays `Backend::Group`; `Backend::S3` would build
+    // through the unguarded operator and bypass the egress guard.
+    Ok(NodeBackend::new(
+        BackendConfig {
+            backend_type: Backend::Group(record.kind),
+            root,
+            service_config,
+            bucket_prefix: None,
+            max_bucket_size: None,
+            multipart_bucket,
+            timeouts,
+        },
+        None,
+    ))
+}
+
+/// Keeps every tenant backend an operation named off the removable list. The
+/// driver holds it for the whole operation, so it also covers the metadata
+/// transaction that commits after the effect returns and that commit's rollback.
+pub struct GroupHold {
+    counts: Arc<Mutex<HashMap<Ulid, GroupBackendUse>>>,
+    ids: Vec<Ulid>,
+}
+
+impl Drop for GroupHold {
+    fn drop(&mut self) {
+        let Ok(mut counts) = self.counts.lock() else {
+            return;
+        };
+        for backend_id in &self.ids {
+            if let Entry::Occupied(mut entry) = counts.entry(*backend_id) {
+                let usage = entry.get_mut();
+                usage.held = usage.held.saturating_sub(1);
+            }
+        }
     }
 }
 
-/// Writes and removes a sentinel object. Credentials that cannot delete break object
-/// deletion, multipart abort and cleanup later, and leak the probe object now.
-async fn probe(
-    operator: &opendal::Operator,
+/// Removal's exclusive reservation on one tenant backend.
+pub struct BackendClaim {
+    counts: Arc<Mutex<HashMap<Ulid, GroupBackendUse>>>,
     backend_id: Ulid,
-    label: &str,
-    name: &str,
-) -> Result<(), BlobError> {
-    let probe = format!("{PROBE_PREFIX}/{}", Ulid::generate());
-    if let Err(error) = operator.write(&probe, b"aruna".to_vec()).await {
-        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
-        return Err(BlobError::WriteError(probe_message(
-            label, name, &error, false,
+}
+
+impl Drop for BackendClaim {
+    fn drop(&mut self) {
+        let Ok(mut counts) = self.counts.lock() else {
+            return;
+        };
+        if let Entry::Occupied(mut entry) = counts.entry(self.backend_id) {
+            entry.get_mut().claimed = false;
+        }
+    }
+}
+
+/// Tenant backend use: hold count, claim flag and hold generation.
+/// Holds and claims are mutually exclusive, which keeps credentials alive
+/// while anything can still need them; entries are never dropped.
+#[derive(Debug, Default)]
+pub(super) struct GroupBackendUse {
+    held: usize,
+    claimed: bool,
+    generation: u64,
+}
+
+/// A folder storage serves its folder below an import root that lists its group on this node.
+/// Its upload parts wait in Aruna's parts folder at the top of the folder.
+fn folder_entry(
+    record: &GroupStorage,
+    roots: &BTreeMap<String, ImportRoot>,
+    timeouts: aruna_core::structs::storage::blob::BlobTimeoutConfig,
+) -> Result<NodeBackend, BlobError> {
+    let root = record.public_config.get("root");
+    let Some(root) = root.and_then(|name| roots.get(name)) else {
+        return Err(BlobError::OperatorCreationFailed(format!(
+            "group backend {} names an import root this node does not offer",
+            record.backend_id
+        )));
+    };
+    if !root.allows(record.group_id) {
+        return Err(BlobError::OperatorCreationFailed(format!(
+            "the import root of group backend {} does not list its group",
+            record.backend_id
         )));
     }
-    if let Err(error) = operator.delete(&probe).await {
-        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test delete failed");
-        return Err(BlobError::DeleteError(probe_message(
-            label, name, &error, true,
-        )));
+    let service_config = HashMap::from([
+        ("path".to_string(), root.path.clone()),
+        ("writable".to_string(), root.writable.to_string()),
+    ]);
+    Ok(NodeBackend::new(
+        BackendConfig {
+            backend_type: Backend::Group(GroupBackendKind::Fs),
+            root: record
+                .public_config
+                .get("folder")
+                .cloned()
+                .unwrap_or_default(),
+            service_config,
+            bucket_prefix: None,
+            max_bucket_size: None,
+            multipart_bucket: Some(PARTS_PREFIX.to_string()),
+            timeouts,
+        },
+        None,
+    ))
+}
+
+/// Group ids an effect can reach. Hidden and job blobs never route to a tenant
+/// backend, but their stamped refs are read here all the same.
+fn group_ids(effect: &BlobEffect) -> Vec<Ulid> {
+    fn push(ids: &mut Vec<Ulid>, backend: &BackendRef) {
+        if let BackendRef::Group(backend_id) = backend {
+            ids.push(*backend_id);
+        }
     }
-    Ok(())
+
+    let mut ids = Vec::new();
+    match effect {
+        BlobEffect::Abe(effect) => {
+            if let aruna_core::structs::storage::abe::AbeEffect::Write { resolved, .. } = effect.as_ref() {
+                push(&mut ids, &resolved.backend);
+            }
+        }
+        BlobEffect::Write { resolved, .. }
+        | BlobEffect::WritePart { resolved, .. }
+        | BlobEffect::OpenUpload { resolved, .. }
+        | BlobEffect::HandleReplication { resolved, .. } => push(&mut ids, &resolved.backend),
+        BlobEffect::CompleteUpload { backend_upload, .. }
+        | BlobEffect::AbortUpload { backend_upload } => {
+            push(&mut ids, &backend_upload.location.backend);
+        }
+        BlobEffect::Compose {
+            resolved, parts, ..
+        } => {
+            push(&mut ids, &resolved.backend);
+            for part in parts {
+                push(&mut ids, &part.backend);
+            }
+        }
+        BlobEffect::Read { location }
+        | BlobEffect::ReadRange { location, .. }
+        | BlobEffect::Delete { location }
+        | BlobEffect::ReconcileReservation { location }
+        | BlobEffect::DiscardTarget { location }
+        | BlobEffect::AbortTarget { location }
+        | BlobEffect::ReadHiddenRange { location, .. }
+        | BlobEffect::Replicate { location, .. }
+        | BlobEffect::ServeRead { location, .. } => push(&mut ids, &location.backend),
+        BlobEffect::ReleaseReservation { .. } => {}
+        BlobEffect::DeleteHidden { key } => push(&mut ids, &key.backend),
+        // An observation is served straight from the owner's filesystem, so it
+        // claims no tenant backend at all.
+        BlobEffect::ServeSourceRead { .. }
+        | BlobEffect::CollectStream { .. }
+        | BlobEffect::PinRead { .. }
+        | BlobEffect::ReadHeld { .. }
+        | BlobEffect::SpoolHidden { .. }
+        | BlobEffect::SpoolLocal { .. }
+        | BlobEffect::Remote(_)
+        | BlobEffect::ListHidden { .. }
+        | BlobEffect::OpenConnection { .. }
+        | BlobEffect::SendMessage { .. }
+        | BlobEffect::ReadMessage { .. }
+        | BlobEffect::CloseConnection { .. }
+        | BlobEffect::ReceiveRead { .. }
+        | BlobEffect::CheckGroupBackend { .. }
+        // Key effects touch no backend; the read that uses a lease claims its own.
+        | BlobEffect::GenerateBucketKey
+        | BlobEffect::SealHolderCopies { .. }
+        | BlobEffect::SealUnlocked { .. }
+        | BlobEffect::PrepareKey { .. }
+        | BlobEffect::ActivateKey { .. }
+        | BlobEffect::DiscardKey { .. }
+        | BlobEffect::ReadKeyStatus { .. }
+        | BlobEffect::ExtendKey { .. }
+        | BlobEffect::LockKey { .. }
+        | BlobEffect::AdmitRead { .. } => {}
+        BlobEffect::ReadUnlockedKey { .. } => {}
+        BlobEffect::RewriteCopy { source, target, .. } => {
+            push(&mut ids, &source.backend);
+            push(&mut ids, &target.backend);
+        }
+        BlobEffect::WritePiece { resolved, .. } => push(&mut ids, &resolved.backend),
+        BlobEffect::ComposePieces {
+            resolved, parts, ..
+        } => {
+            push(&mut ids, &resolved.backend);
+            for part in parts {
+                push(&mut ids, &part.location.backend);
+            }
+        }
+        BlobEffect::HashArchive { location, .. } => push(&mut ids, &location.backend),
+        BlobEffect::ReadSealed { location, .. } => push(&mut ids, &location.backend),
+        BlobEffect::ServeSealedRead { location, .. } => push(&mut ids, &location.backend),
+        BlobEffect::ReserveCompose { .. } => {}
+        BlobEffect::ReplicateLeased { location, .. } => push(&mut ids, &location.backend),
+        BlobEffect::ListExternal { backend, .. } => push(&mut ids, backend),
+        BlobEffect::HashExternal { resolved, .. } => push(&mut ids, &resolved.backend),
+        BlobEffect::WritePlain { resolved, .. } => push(&mut ids, &resolved.backend),
+        BlobEffect::CopyPlain {
+            resolved, source, ..
+        } => {
+            push(&mut ids, &resolved.backend);
+            push(&mut ids, &source.backend);
+        }
+        BlobEffect::StatPlain { backend, .. } | BlobEffect::DropReservation { backend, .. } => {
+            push(&mut ids, backend)
+        }
+        BlobEffect::StatExternal { resolved, .. } => push(&mut ids, &resolved.backend),
+        BlobEffect::SettleCopy { upload, .. } => {
+            if let Some((location, _)) = upload {
+                push(&mut ids, &location.backend);
+            }
+        }
+        BlobEffect::StatCopy { location } | BlobEffect::DeletePlain { location, .. } => {
+            push(&mut ids, &location.backend)
+        }
+        BlobEffect::EnsureBucket { backend, .. }
+        | BlobEffect::HeadBucket { backend, .. }
+        | BlobEffect::DeleteEmptyBucket { backend, .. } => push(&mut ids, backend),
+    }
+    ids
 }
 
 /// Proves a folder storage can be read: its folder exists and lists. A writable one also takes
@@ -616,6 +583,39 @@ fn container_label(record: &GroupStorage) -> (&'static str, &str) {
                 .map(|name| (key, name.as_str()))
         })
         .unwrap_or(("bucket", ""))
+}
+
+/// The answer of a bucket check: no probe for a missing bucket, and a refused probe write or
+/// delete makes an existing bucket not writable.
+fn bucket_answer(probed: Option<Result<(), BlobError>>) -> BlobEvent {
+    BlobEvent::BucketExists {
+        exists: probed.is_some(),
+        writable: probed.map(|result| result.is_ok()),
+    }
+}
+
+/// Writes and removes a sentinel object. Credentials that cannot delete break object
+/// deletion, multipart abort and cleanup later, and leak the probe object now.
+async fn probe(
+    operator: &opendal::Operator,
+    backend_id: Ulid,
+    label: &str,
+    name: &str,
+) -> Result<(), BlobError> {
+    let probe = format!("{PROBE_PREFIX}/{}", Ulid::generate());
+    if let Err(error) = operator.write(&probe, b"aruna".to_vec()).await {
+        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
+        return Err(BlobError::WriteError(probe_message(
+            label, name, &error, false,
+        )));
+    }
+    if let Err(error) = operator.delete(&probe).await {
+        tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test delete failed");
+        return Err(BlobError::DeleteError(probe_message(
+            label, name, &error, true,
+        )));
+    }
+    Ok(())
 }
 
 /// A short user-facing reason for a failed probe; the full error goes to the node log.

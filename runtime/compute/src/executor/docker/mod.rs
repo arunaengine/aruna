@@ -75,12 +75,6 @@ pub struct DockerBackend {
     local: bool,
 }
 
-enum RemoveOutcome {
-    Removed,
-    Gone,
-    Foreign,
-}
-
 impl DockerBackend {
     /// Connect using the environment's default transport (unix socket / npipe / DOCKER_HOST).
     pub fn connect() -> Result<Self, BackendError> {
@@ -528,199 +522,6 @@ impl DockerBackend {
         }
         Ok(())
     }
-}
-
-fn validate_spec(config: &DockerConfig, spec: &TaskSpec) -> Result<(), BackendError> {
-    StageLayout::from_spec(spec)?;
-    let security = &spec.security;
-    if security.run_as.uid == 0 {
-        return Err(BackendError::InvalidSpec(
-            "Docker tasks must not run as uid 0".to_string(),
-        ));
-    }
-    if !security.drop_all_caps || !security.no_new_privileges || !security.seccomp_default {
-        return Err(BackendError::InvalidSpec(
-            "Docker security hardening cannot be disabled".to_string(),
-        ));
-    }
-    match (spec.staging_mode, security.network) {
-        (StagingMode::Files, NetworkAccess::Isolated | NetworkAccess::Open)
-        | (StagingMode::DirectS3, NetworkAccess::Open) => {}
-        (StagingMode::DirectS3, NetworkAccess::S3Only) => {
-            return Err(BackendError::InvalidSpec(
-                "S3-only networking is supported only by Kubernetes".to_string(),
-            ));
-        }
-        _ => {
-            return Err(BackendError::InvalidSpec(
-                "staging mode and network access are incompatible".to_string(),
-            ));
-        }
-    }
-    let pids = security
-        .pids_limit
-        .map(i64::try_from)
-        .transpose()
-        .map_err(|_| BackendError::InvalidSpec("PID limit exceeds i64".to_string()))?
-        .unwrap_or(config.pids_limit);
-    if pids <= 0
-        || spec.resources.cpu_cores == Some(0)
-        || spec.resources.ram_bytes == Some(0)
-        || spec
-            .resources
-            .ram_bytes
-            .is_some_and(|bytes| i64::try_from(bytes).is_err())
-        || spec.resources.disk_bytes == Some(0)
-        || spec.resources.max_walltime == Some(Duration::ZERO)
-    {
-        return Err(BackendError::InvalidSpec(
-            "resource ceilings must be greater than zero".to_string(),
-        ));
-    }
-    // The container is created with these two ceilings, so an attempt neither
-    // the stored spec nor the backend bounds must never start.
-    enforced_limit(
-        spec.resources.ram_bytes,
-        config
-            .default_mem_bytes
-            .and_then(|bytes| u64::try_from(bytes).ok()),
-        "memory",
-    )?;
-    enforced_limit(
-        spec.resources.cpu_cores.map(u64::from),
-        config
-            .default_nano_cpus
-            .and_then(|cpus| u64::try_from(cpus).ok()),
-        "cpu",
-    )?;
-    Ok(())
-}
-
-/// The limits a container of `spec` is created with; disk only when the backend sets a default.
-fn granted_resources(config: &DockerConfig, spec: &TaskSpec) -> GrantedResources {
-    let positive = |value: i64| u64::try_from(value).ok();
-    GrantedResources {
-        nano_cpus: spec
-            .resources
-            .cpu_cores
-            .map(|cores| u64::from(cores) * 1_000_000_000)
-            .or(config.default_nano_cpus.and_then(positive)),
-        ram_bytes: spec
-            .resources
-            .ram_bytes
-            .or(config.default_mem_bytes.and_then(positive)),
-        disk_bytes: config
-            .default_disk_bytes
-            .map(|default| spec.resources.disk_bytes.unwrap_or(default)),
-        workspace_bytes: None,
-        walltime_ms: spec
-            .resources
-            .max_walltime
-            .or(config.default_max_walltime)
-            .map(aruna_core::telemetry::duration_ms),
-    }
-}
-
-fn build_config(
-    config: &DockerConfig,
-    context: &FenceContext,
-    spec: &TaskSpec,
-) -> ContainerCreateBody {
-    let env: Vec<String> = spec
-        .effective_env()
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
-    let mut labels: HashMap<String, String> = spec.attempt.labels().into_iter().collect();
-    labels.insert(EPOCH_LABEL.to_string(), context.attempt_epoch.to_string());
-    labels.insert(
-        GENERATION_LABEL.to_string(),
-        context.controller_generation.to_string(),
-    );
-    let granted = granted_resources(config, spec);
-    if let Some(walltime) = granted.walltime_ms {
-        labels.insert(WALLTIME_LABEL.to_string(), walltime.to_string());
-    }
-
-    let memory = granted.ram_bytes.map(|bytes| bytes as i64);
-    let nano_cpus = granted.nano_cpus.map(|nanos| nanos as i64);
-    let storage_opt = granted
-        .disk_bytes
-        .map(|bytes| HashMap::from([("size".to_string(), bytes.to_string())]));
-
-    let host_config = HostConfig {
-        memory,
-        memory_swap: memory,
-        nano_cpus,
-        storage_opt,
-        log_config: Some(HostConfigLogConfig {
-            typ: Some("json-file".to_string()),
-            config: Some(HashMap::from([
-                ("max-size".to_string(), "10m".to_string()),
-                ("max-file".to_string(), "3".to_string()),
-            ])),
-        }),
-        pids_limit: Some(
-            spec.security
-                .pids_limit
-                .and_then(|limit| i64::try_from(limit).ok())
-                .unwrap_or(config.pids_limit),
-        ),
-        cap_drop: Some(vec!["ALL".to_string()]),
-        security_opt: Some(vec!["no-new-privileges".to_string()]),
-        network_mode: match spec.security.network {
-            // A task reaching its bucket uses the node's S3 plane over the internal bridge and
-            // nothing else, so it is isolated from everything external.
-            _ if spec.reaches_s3() && spec.security.network != NetworkAccess::Open => {
-                Some(SESSION_NETWORK.to_string())
-            }
-            NetworkAccess::Isolated => Some("none".to_string()),
-            NetworkAccess::Open => None,
-            // Docker enforces no S3-only egress, so the mode fails closed here
-            // as well as in validation instead of opening the network.
-            NetworkAccess::S3Only => Some("none".to_string()),
-        },
-        readonly_rootfs: Some(spec.security.read_only_rootfs),
-        auto_remove: Some(false),
-        ..Default::default()
-    };
-
-    ContainerCreateBody {
-        image: Some(spec.image.clone()),
-        entrypoint: spec.entrypoint.clone(),
-        cmd: if spec.entrypoint.is_some() || !spec.command.is_empty() {
-            Some(spec.command.clone())
-        } else {
-            None
-        },
-        env: Some(env),
-        working_dir: spec.workdir.clone(),
-        user: Some(format!(
-            "{}:{}",
-            spec.security.run_as.uid, spec.security.run_as.gid
-        )),
-        labels: Some(labels),
-        host_config: Some(host_config),
-        ..Default::default()
-    }
-}
-
-fn validate_image_volumes(
-    config: &DockerConfig,
-    inspect: &ImageInspect,
-) -> Result<(), BackendError> {
-    if config.default_disk_bytes.is_some()
-        && inspect
-            .config
-            .as_ref()
-            .and_then(|config| config.volumes.as_ref())
-            .is_some_and(|volumes| !volumes.is_empty())
-    {
-        return Err(BackendError::InvalidSpec(
-            "image-declared volumes are incompatible with Docker disk limits".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 #[async_trait]
@@ -1329,6 +1130,205 @@ impl ExecutorBackend for DockerBackend {
             ))),
         }
     }
+}
+
+enum RemoveOutcome {
+    Removed,
+    Gone,
+    Foreign,
+}
+
+fn validate_spec(config: &DockerConfig, spec: &TaskSpec) -> Result<(), BackendError> {
+    StageLayout::from_spec(spec)?;
+    let security = &spec.security;
+    if security.run_as.uid == 0 {
+        return Err(BackendError::InvalidSpec(
+            "Docker tasks must not run as uid 0".to_string(),
+        ));
+    }
+    if !security.drop_all_caps || !security.no_new_privileges || !security.seccomp_default {
+        return Err(BackendError::InvalidSpec(
+            "Docker security hardening cannot be disabled".to_string(),
+        ));
+    }
+    match (spec.staging_mode, security.network) {
+        (StagingMode::Files, NetworkAccess::Isolated | NetworkAccess::Open)
+        | (StagingMode::DirectS3, NetworkAccess::Open) => {}
+        (StagingMode::DirectS3, NetworkAccess::S3Only) => {
+            return Err(BackendError::InvalidSpec(
+                "S3-only networking is supported only by Kubernetes".to_string(),
+            ));
+        }
+        _ => {
+            return Err(BackendError::InvalidSpec(
+                "staging mode and network access are incompatible".to_string(),
+            ));
+        }
+    }
+    let pids = security
+        .pids_limit
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| BackendError::InvalidSpec("PID limit exceeds i64".to_string()))?
+        .unwrap_or(config.pids_limit);
+    if pids <= 0
+        || spec.resources.cpu_cores == Some(0)
+        || spec.resources.ram_bytes == Some(0)
+        || spec
+            .resources
+            .ram_bytes
+            .is_some_and(|bytes| i64::try_from(bytes).is_err())
+        || spec.resources.disk_bytes == Some(0)
+        || spec.resources.max_walltime == Some(Duration::ZERO)
+    {
+        return Err(BackendError::InvalidSpec(
+            "resource ceilings must be greater than zero".to_string(),
+        ));
+    }
+    // The container is created with these two ceilings, so an attempt neither
+    // the stored spec nor the backend bounds must never start.
+    enforced_limit(
+        spec.resources.ram_bytes,
+        config
+            .default_mem_bytes
+            .and_then(|bytes| u64::try_from(bytes).ok()),
+        "memory",
+    )?;
+    enforced_limit(
+        spec.resources.cpu_cores.map(u64::from),
+        config
+            .default_nano_cpus
+            .and_then(|cpus| u64::try_from(cpus).ok()),
+        "cpu",
+    )?;
+    Ok(())
+}
+
+/// The limits a container of `spec` is created with; disk only when the backend sets a default.
+fn granted_resources(config: &DockerConfig, spec: &TaskSpec) -> GrantedResources {
+    let positive = |value: i64| u64::try_from(value).ok();
+    GrantedResources {
+        nano_cpus: spec
+            .resources
+            .cpu_cores
+            .map(|cores| u64::from(cores) * 1_000_000_000)
+            .or(config.default_nano_cpus.and_then(positive)),
+        ram_bytes: spec
+            .resources
+            .ram_bytes
+            .or(config.default_mem_bytes.and_then(positive)),
+        disk_bytes: config
+            .default_disk_bytes
+            .map(|default| spec.resources.disk_bytes.unwrap_or(default)),
+        workspace_bytes: None,
+        walltime_ms: spec
+            .resources
+            .max_walltime
+            .or(config.default_max_walltime)
+            .map(aruna_core::telemetry::duration_ms),
+    }
+}
+
+fn build_config(
+    config: &DockerConfig,
+    context: &FenceContext,
+    spec: &TaskSpec,
+) -> ContainerCreateBody {
+    let env: Vec<String> = spec
+        .effective_env()
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let mut labels: HashMap<String, String> = spec.attempt.labels().into_iter().collect();
+    labels.insert(EPOCH_LABEL.to_string(), context.attempt_epoch.to_string());
+    labels.insert(
+        GENERATION_LABEL.to_string(),
+        context.controller_generation.to_string(),
+    );
+    let granted = granted_resources(config, spec);
+    if let Some(walltime) = granted.walltime_ms {
+        labels.insert(WALLTIME_LABEL.to_string(), walltime.to_string());
+    }
+
+    let memory = granted.ram_bytes.map(|bytes| bytes as i64);
+    let nano_cpus = granted.nano_cpus.map(|nanos| nanos as i64);
+    let storage_opt = granted
+        .disk_bytes
+        .map(|bytes| HashMap::from([("size".to_string(), bytes.to_string())]));
+
+    let host_config = HostConfig {
+        memory,
+        memory_swap: memory,
+        nano_cpus,
+        storage_opt,
+        log_config: Some(HostConfigLogConfig {
+            typ: Some("json-file".to_string()),
+            config: Some(HashMap::from([
+                ("max-size".to_string(), "10m".to_string()),
+                ("max-file".to_string(), "3".to_string()),
+            ])),
+        }),
+        pids_limit: Some(
+            spec.security
+                .pids_limit
+                .and_then(|limit| i64::try_from(limit).ok())
+                .unwrap_or(config.pids_limit),
+        ),
+        cap_drop: Some(vec!["ALL".to_string()]),
+        security_opt: Some(vec!["no-new-privileges".to_string()]),
+        network_mode: match spec.security.network {
+            // A task reaching its bucket uses the node's S3 plane over the internal bridge and
+            // nothing else, so it is isolated from everything external.
+            _ if spec.reaches_s3() && spec.security.network != NetworkAccess::Open => {
+                Some(SESSION_NETWORK.to_string())
+            }
+            NetworkAccess::Isolated => Some("none".to_string()),
+            NetworkAccess::Open => None,
+            // Docker enforces no S3-only egress, so the mode fails closed here
+            // as well as in validation instead of opening the network.
+            NetworkAccess::S3Only => Some("none".to_string()),
+        },
+        readonly_rootfs: Some(spec.security.read_only_rootfs),
+        auto_remove: Some(false),
+        ..Default::default()
+    };
+
+    ContainerCreateBody {
+        image: Some(spec.image.clone()),
+        entrypoint: spec.entrypoint.clone(),
+        cmd: if spec.entrypoint.is_some() || !spec.command.is_empty() {
+            Some(spec.command.clone())
+        } else {
+            None
+        },
+        env: Some(env),
+        working_dir: spec.workdir.clone(),
+        user: Some(format!(
+            "{}:{}",
+            spec.security.run_as.uid, spec.security.run_as.gid
+        )),
+        labels: Some(labels),
+        host_config: Some(host_config),
+        ..Default::default()
+    }
+}
+
+fn validate_image_volumes(
+    config: &DockerConfig,
+    inspect: &ImageInspect,
+) -> Result<(), BackendError> {
+    if config.default_disk_bytes.is_some()
+        && inspect
+            .config
+            .as_ref()
+            .and_then(|config| config.volumes.as_ref())
+            .is_some_and(|volumes| !volumes.is_empty())
+    {
+        return Err(BackendError::InvalidSpec(
+            "image-declared volumes are incompatible with Docker disk limits".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<(), BackendError> {

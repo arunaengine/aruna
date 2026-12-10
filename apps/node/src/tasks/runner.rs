@@ -307,24 +307,6 @@ pub async fn recover_until_stopped(
     Ok(recovered)
 }
 
-/// A supervised job's outcome, or none when its run lost the job; the outcome stays inline like
-/// `JobRunOutcome` itself.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the outcome stays inline like `JobRunOutcome` itself"
-)]
-enum SuperviseResult {
-    Outcome(JobRunOutcome),
-    Zombie,
-}
-
-/// Writes `Cancelled` for a job that never ran its payload.
-async fn cancel_unstarted(context: &DriverContext, job_id: JobId, token: ulid::Ulid) {
-    let write = TerminalWrite::Cancel;
-    let cancel = TerminalWriteOperation::new(job_id, token, write, unix_timestamp_millis());
-    log_terminal(&drive(cancel, context).await, job_id);
-}
-
 pub(crate) async fn run_job(
     context: Arc<DriverContext>,
     record: JobRecord,
@@ -411,137 +393,9 @@ pub(crate) async fn run_job(
     }
 }
 
-async fn supervise(
-    context: &DriverContext,
-    job_id: JobId,
-    token: ulid::Ulid,
-    record: &JobRecord,
-    ctx: &JobContext,
-    runtime: Option<Arc<JobsRuntime>>,
-) -> SuperviseResult {
-    // Renew the lease and flush progress on a separate task so a non-yielding
-    // payload cannot starve its renewals and be swept into a second execution.
-    let stop = CancellationToken::new();
-    let heartbeat = tokio::spawn(heartbeat_loop(
-        context.clone(),
-        job_id,
-        token,
-        ctx.progress.clone(),
-        ctx.cancel.clone(),
-        stop.clone(),
-    ));
-    tokio::pin!(heartbeat);
-
-    let payload = async {
-        match AssertUnwindSafe(dispatch_payload(ctx, &record.payload, runtime))
-            .catch_unwind()
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(_panic) => handle_panic(ctx),
-        }
-    };
-    tokio::pin!(payload);
-
-    tokio::select! {
-        outcome = &mut payload => {
-            stop.cancel();
-            let _ = (&mut heartbeat).await;
-            SuperviseResult::Outcome(outcome)
-        }
-        // The heartbeat only returns before the payload when it loses the claim: another
-        // execution has taken over, so abandon this one without writing a terminal state.
-        _ = &mut heartbeat => SuperviseResult::Zombie,
-    }
-}
-
 pub(crate) fn handle_panic(ctx: &JobContext) -> JobRunOutcome {
     warn!(job_id = %ctx.job_id, "Job payload panicked; failing the attempt");
     JobRunOutcome::Failed(JobError::retryable("job payload panicked"))
-}
-
-/// Returns only when `stop` fires (payload finished) or the claim is lost. A lost claim
-/// ends the task, which `supervise` reads as this execution having been superseded.
-async fn heartbeat_loop(
-    context: DriverContext,
-    job_id: JobId,
-    token: ulid::Ulid,
-    progress: ProgressReporter,
-    cancel: CancellationToken,
-    stop: CancellationToken,
-) {
-    let mut heartbeat = interval(Duration::from_millis(JOB_HEARTBEAT_MS));
-    heartbeat.tick().await;
-    let mut flush = interval(Duration::from_millis(FLUSH_INTERVAL_MS));
-    flush.tick().await;
-
-    loop {
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = heartbeat.tick() => {
-                let snapshot = Some(progress.snapshot());
-                let renew = renew_lease(job_id, token, unix_timestamp_millis(), snapshot);
-                match drive(renew, &context).await {
-                    Ok(renew) => if renew.cancel_requested { cancel.cancel(); }
-                    Err(JobMutationError::TokenMismatch) => return,
-                    Err(error) => warn!(job_id = %job_id, error = %error, "Lease renew failed"),
-                }
-            }
-            // A committed checkpoint is persisted at once, so the record keeps up with its rows.
-            _ = futures_util::future::select(
-                Box::pin(flush.tick()),
-                Box::pin(progress.flush_requested()),
-            ) => {
-                let write =
-                    flush_progress(job_id, token, progress.snapshot(), unix_timestamp_millis());
-                match drive(write, &context).await {
-                    Ok(renew) => if renew.cancel_requested { cancel.cancel(); }
-                    Err(JobMutationError::TokenMismatch) => return,
-                    Err(error) => warn!(job_id = %job_id, error = %error, "Progress flush failed"),
-                }
-            }
-        }
-    }
-}
-
-/// The stop signal of an execution run: only a cancel stops it. A node shutdown leaves the
-/// container running and hands the attempt back for adoption.
-struct ExecutionHost {
-    cancel: CancellationToken,
-    session: Mutex<Option<Arc<Session>>>,
-}
-
-impl JobHost for ExecutionHost {
-    fn stops(&self) -> JobStops {
-        JobStops {
-            cancelled: self.cancel.is_cancelled(),
-            shutdown: false,
-        }
-    }
-
-    fn report(&self, _report: JobReport) {}
-
-    fn stopped(&self) -> BoxFuture<'_, ()> {
-        Box::pin(self.cancel.cancelled())
-    }
-
-    fn take_turns<'a>(
-        &'a self,
-        _turns: &'a BTreeSet<(Ulid, Ulid)>,
-    ) -> BoxFuture<'a, Box<dyn Any + Send>> {
-        Box::pin(std::future::ready(Box::new(()) as Box<dyn Any + Send>))
-    }
-
-    fn keep_session(&self, session: Arc<Session>) {
-        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
-    }
-
-    fn kept_session(&self, job_id: &str) -> Option<Arc<Session>> {
-        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        (session.as_ref())
-            .filter(|session| session.job_id() == job_id)
-            .cloned()
-    }
 }
 
 /// The host of an execution run with this cancel signal.
@@ -593,54 +447,6 @@ where
             abandon_session(context, job_id, host).await;
             None
         }
-    }
-}
-
-/// This node no longer owns the attempt, so the session its run opened stops here even though
-/// nothing else delivered an end for it. A session another run registered stays.
-async fn abandon_session(context: &DriverContext, job_id: JobId, host: Arc<dyn JobHost>) {
-    if host.kept_session(&job_id.to_string()).is_none() {
-        return;
-    }
-    let abandon = drive(AbandonSessionOperation::new(job_id), context);
-    if let Err(error) = with_job_host(host, abandon).await {
-        warn!(job_id = %job_id, %error, "Abandoned session did not close");
-    }
-}
-
-/// Renews the lease and surfaces a cancel request. Returns on a lost token, which the run reads
-/// as a takeover.
-async fn execution_heartbeat(
-    context: DriverContext,
-    (job_id, token): (JobId, Ulid),
-    cancel: CancellationToken,
-    stop: CancellationToken,
-) {
-    let mut interval = interval(Duration::from_millis(JOB_HEARTBEAT_MS));
-    interval.tick().await;
-    loop {
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = interval.tick() => {
-                let renew = renew_lease(job_id, token, unix_timestamp_millis(), None);
-                match drive(renew, &context).await {
-                    Ok(renew) => if renew.cancel_requested { cancel.cancel(); }
-                    Err(JobMutationError::TokenMismatch) => return,
-                    Err(error) => {
-                        warn!(job_id = %job_id, error = %error, "Execution lease renew failed")
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Ends the bookkeeping of a run driven under its lease.
-fn finish_run<E: std::fmt::Display>(job_id: JobId, finished: Option<Result<(), E>>) {
-    match finished {
-        Some(Ok(())) => {}
-        Some(Err(error)) => warn!(job_id = %job_id, %error, "Execution run failed"),
-        None => info!(job_id = %job_id, "Execution supervisor superseded; abandoned"),
     }
 }
 
@@ -708,6 +514,200 @@ pub async fn reconcile_lost_attempt(
         Some(Ok(AdoptedEnd::Settled)) => {}
         Some(Err(error)) => warn!(job_id = %job_id, %error, "Adopted attempt failed"),
         None => info!(job_id = %job_id, "Reconcile finalizer superseded; abandoning"),
+    }
+}
+
+/// A supervised job's outcome, or none when its run lost the job; the outcome stays inline like
+/// `JobRunOutcome` itself.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the outcome stays inline like `JobRunOutcome` itself"
+)]
+enum SuperviseResult {
+    Outcome(JobRunOutcome),
+    Zombie,
+}
+
+/// The stop signal of an execution run: only a cancel stops it. A node shutdown leaves the
+/// container running and hands the attempt back for adoption.
+struct ExecutionHost {
+    cancel: CancellationToken,
+    session: Mutex<Option<Arc<Session>>>,
+}
+
+impl JobHost for ExecutionHost {
+    fn stops(&self) -> JobStops {
+        JobStops {
+            cancelled: self.cancel.is_cancelled(),
+            shutdown: false,
+        }
+    }
+
+    fn report(&self, _report: JobReport) {}
+
+    fn stopped(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.cancel.cancelled())
+    }
+
+    fn take_turns<'a>(
+        &'a self,
+        _turns: &'a BTreeSet<(Ulid, Ulid)>,
+    ) -> BoxFuture<'a, Box<dyn Any + Send>> {
+        Box::pin(std::future::ready(Box::new(()) as Box<dyn Any + Send>))
+    }
+
+    fn keep_session(&self, session: Arc<Session>) {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
+    }
+
+    fn kept_session(&self, job_id: &str) -> Option<Arc<Session>> {
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        (session.as_ref())
+            .filter(|session| session.job_id() == job_id)
+            .cloned()
+    }
+}
+
+/// Writes `Cancelled` for a job that never ran its payload.
+async fn cancel_unstarted(context: &DriverContext, job_id: JobId, token: ulid::Ulid) {
+    let write = TerminalWrite::Cancel;
+    let cancel = TerminalWriteOperation::new(job_id, token, write, unix_timestamp_millis());
+    log_terminal(&drive(cancel, context).await, job_id);
+}
+
+async fn supervise(
+    context: &DriverContext,
+    job_id: JobId,
+    token: ulid::Ulid,
+    record: &JobRecord,
+    ctx: &JobContext,
+    runtime: Option<Arc<JobsRuntime>>,
+) -> SuperviseResult {
+    // Renew the lease and flush progress on a separate task so a non-yielding
+    // payload cannot starve its renewals and be swept into a second execution.
+    let stop = CancellationToken::new();
+    let heartbeat = tokio::spawn(heartbeat_loop(
+        context.clone(),
+        job_id,
+        token,
+        ctx.progress.clone(),
+        ctx.cancel.clone(),
+        stop.clone(),
+    ));
+    tokio::pin!(heartbeat);
+
+    let payload = async {
+        match AssertUnwindSafe(dispatch_payload(ctx, &record.payload, runtime))
+            .catch_unwind()
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(_panic) => handle_panic(ctx),
+        }
+    };
+    tokio::pin!(payload);
+
+    tokio::select! {
+        outcome = &mut payload => {
+            stop.cancel();
+            let _ = (&mut heartbeat).await;
+            SuperviseResult::Outcome(outcome)
+        }
+        // The heartbeat only returns before the payload when it loses the claim: another
+        // execution has taken over, so abandon this one without writing a terminal state.
+        _ = &mut heartbeat => SuperviseResult::Zombie,
+    }
+}
+
+/// Returns only when `stop` fires (payload finished) or the claim is lost. A lost claim
+/// ends the task, which `supervise` reads as this execution having been superseded.
+async fn heartbeat_loop(
+    context: DriverContext,
+    job_id: JobId,
+    token: ulid::Ulid,
+    progress: ProgressReporter,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+) {
+    let mut heartbeat = interval(Duration::from_millis(JOB_HEARTBEAT_MS));
+    heartbeat.tick().await;
+    let mut flush = interval(Duration::from_millis(FLUSH_INTERVAL_MS));
+    flush.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = heartbeat.tick() => {
+                let snapshot = Some(progress.snapshot());
+                let renew = renew_lease(job_id, token, unix_timestamp_millis(), snapshot);
+                match drive(renew, &context).await {
+                    Ok(renew) => if renew.cancel_requested { cancel.cancel(); }
+                    Err(JobMutationError::TokenMismatch) => return,
+                    Err(error) => warn!(job_id = %job_id, error = %error, "Lease renew failed"),
+                }
+            }
+            // A committed checkpoint is persisted at once, so the record keeps up with its rows.
+            _ = futures_util::future::select(
+                Box::pin(flush.tick()),
+                Box::pin(progress.flush_requested()),
+            ) => {
+                let write =
+                    flush_progress(job_id, token, progress.snapshot(), unix_timestamp_millis());
+                match drive(write, &context).await {
+                    Ok(renew) => if renew.cancel_requested { cancel.cancel(); }
+                    Err(JobMutationError::TokenMismatch) => return,
+                    Err(error) => warn!(job_id = %job_id, error = %error, "Progress flush failed"),
+                }
+            }
+        }
+    }
+}
+
+/// This node no longer owns the attempt, so the session its run opened stops here even though
+/// nothing else delivered an end for it. A session another run registered stays.
+async fn abandon_session(context: &DriverContext, job_id: JobId, host: Arc<dyn JobHost>) {
+    if host.kept_session(&job_id.to_string()).is_none() {
+        return;
+    }
+    let abandon = drive(AbandonSessionOperation::new(job_id), context);
+    if let Err(error) = with_job_host(host, abandon).await {
+        warn!(job_id = %job_id, %error, "Abandoned session did not close");
+    }
+}
+
+/// Renews the lease and surfaces a cancel request. Returns on a lost token, which the run reads
+/// as a takeover.
+async fn execution_heartbeat(
+    context: DriverContext,
+    (job_id, token): (JobId, Ulid),
+    cancel: CancellationToken,
+    stop: CancellationToken,
+) {
+    let mut interval = interval(Duration::from_millis(JOB_HEARTBEAT_MS));
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = interval.tick() => {
+                let renew = renew_lease(job_id, token, unix_timestamp_millis(), None);
+                match drive(renew, &context).await {
+                    Ok(renew) => if renew.cancel_requested { cancel.cancel(); }
+                    Err(JobMutationError::TokenMismatch) => return,
+                    Err(error) => {
+                        warn!(job_id = %job_id, error = %error, "Execution lease renew failed")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ends the bookkeeping of a run driven under its lease.
+fn finish_run<E: std::fmt::Display>(job_id: JobId, finished: Option<Result<(), E>>) {
+    match finished {
+        Some(Ok(())) => {}
+        Some(Err(error)) => warn!(job_id = %job_id, %error, "Execution run failed"),
+        None => info!(job_id = %job_id, "Execution supervisor superseded; abandoned"),
     }
 }
 

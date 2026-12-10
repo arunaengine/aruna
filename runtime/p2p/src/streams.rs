@@ -39,532 +39,8 @@ const INBOUND_CONNECTION_LIFETIME: Duration = Duration::from_secs(6 * 60 * 60);
 /// apply the ALPN x kind matrix. One writer: the realm-config refresh.
 pub type PeerKinds = Arc<RwLock<BTreeMap<NodeId, RealmNodeKind>>>;
 
-#[derive(Clone, Debug)]
-pub struct InboundAdmission {
-    realm_peers: Arc<RwLock<Vec<NodeId>>>,
-    admitted_peers: Arc<RwLock<Vec<NodeId>>>,
-    bootstrap_peers: Arc<RwLock<BTreeSet<NodeId>>>,
-    peer_kinds: PeerKinds,
-    local_kind: Arc<RwLock<Option<RealmNodeKind>>>,
-    device_limiter: Arc<DeviceLimiter>,
-    realm_config_materialized: Arc<AtomicBool>,
-    materialized_signal: watch::Sender<bool>,
-    membership_signal: watch::Sender<u64>,
-}
-
-impl InboundAdmission {
-    pub fn new(
-        realm_peers: Arc<RwLock<Vec<NodeId>>>,
-        bootstrap_peers: impl IntoIterator<Item = NodeId>,
-    ) -> Self {
-        let (materialized_signal, _) = watch::channel(false);
-        let (membership_signal, _) = watch::channel(0);
-        Self {
-            realm_peers,
-            admitted_peers: Arc::new(RwLock::new(Vec::new())),
-            bootstrap_peers: Arc::new(RwLock::new(bootstrap_peers.into_iter().collect())),
-            peer_kinds: Arc::new(RwLock::new(BTreeMap::new())),
-            local_kind: Arc::new(RwLock::new(None)),
-            device_limiter: Arc::new(DeviceLimiter::default()),
-            realm_config_materialized: Arc::new(AtomicBool::new(false)),
-            materialized_signal,
-            membership_signal,
-        }
-    }
-
-    /// Every registered realm node, User kind included: user nodes forward
-    /// metadata and job-control requests. Sync trust stays with `realm_peers`.
-    pub(crate) fn set_admitted(&self, peers: Vec<NodeId>) {
-        *self.admitted_peers.write() = peers;
-    }
-
-    /// Configured kind of every other realm node plus this node's own kind.
-    /// Both halves come from the same realm-config refresh that publishes the
-    /// membership bump, so a kind change re-runs the live connection check.
-    pub(crate) fn set_kinds(
-        &self,
-        local: Option<RealmNodeKind>,
-        peers: BTreeMap<NodeId, RealmNodeKind>,
-    ) {
-        *self.peer_kinds.write() = peers;
-        *self.local_kind.write() = local;
-    }
-
-    /// Shared handle for subsystems outside the accept loop that apply the same
-    /// node-kind boundary.
-    pub(crate) fn peer_kinds(&self) -> PeerKinds {
-        self.peer_kinds.clone()
-    }
-
-    /// Publishes the realm's per-device limits, which come from the same config
-    /// refresh as the kinds they are keyed by.
-    pub(crate) fn set_device_limits(&self, limits: DeviceLimits) {
-        self.device_limiter.configure(limits);
-    }
-
-    /// Charges one inbound stream from a user device against its configured
-    /// budget. A realm node is never charged: its volume is bounded by the
-    /// responsibilities its kind carries.
-    pub(crate) fn admit_stream(
-        &self,
-        peer: NodeId,
-    ) -> std::result::Result<Option<DevicePermit>, DeviceRefusal> {
-        if self
-            .peer_kinds
-            .read()
-            .get(&peer)
-            .is_none_or(RealmNodeKind::is_sync_eligible)
-        {
-            return Ok(None);
-        }
-        self.device_limiter.admit(peer).map(Some)
-    }
-
-    fn allows_peer(&self, peer: NodeId) -> bool {
-        if self.realm_peers.read().contains(&peer) || self.admitted_peers.read().contains(&peer) {
-            return true;
-        }
-        !self.realm_config_materialized.load(Ordering::Acquire)
-            && self.bootstrap_peers.read().contains(&peer)
-    }
-
-    /// Both endpoints must be allowed to speak `alpn`: this node must serve it
-    /// and the dialing key's kind must be allowed to open it here.
-    fn allows_alpn(&self, peer: NodeId, alpn: Alpn) -> bool {
-        if !self.local_serves(alpn) {
-            return false;
-        }
-        alpn.permits(self.peer_kinds.read().get(&peer), AlpnRole::PeerInbound)
-    }
-
-    /// What this node's own kind accepts for itself.
-    pub(crate) fn local_serves(&self, alpn: Alpn) -> bool {
-        alpn.permits(self.local_kind.read().as_ref(), AlpnRole::LocalServe)
-    }
-
-    /// The outbound half of the matrix: what this node's own kind may dial.
-    pub(crate) fn local_dials(&self, alpn: Alpn) -> bool {
-        alpn.permits(self.local_kind.read().as_ref(), AlpnRole::LocalDial)
-    }
-
-    fn admits(&self, peer: NodeId, alpn: Alpn) -> bool {
-        self.allows_peer(peer) && self.allows_alpn(peer, alpn)
-    }
-
-    pub(crate) fn add_bootstrap(&self, peer: NodeId) {
-        let mut bootstrap_peers = self.bootstrap_peers.write();
-        if !self.realm_config_materialized.load(Ordering::Acquire) {
-            bootstrap_peers.insert(peer);
-        }
-    }
-
-    pub(crate) fn mark_materialized(&self) {
-        self.bootstrap_peers.write().clear();
-        self.realm_config_materialized
-            .store(true, Ordering::Release);
-        self.materialized_signal.send_replace(true);
-        self.membership_signal
-            .send_modify(|generation| *generation = generation.saturating_add(1));
-    }
-
-    fn materialized(&self) -> bool {
-        self.realm_config_materialized.load(Ordering::Acquire)
-    }
-
-    fn materialized_watch(&self) -> watch::Receiver<bool> {
-        self.materialized_signal.subscribe()
-    }
-
-    fn membership_watch(&self) -> watch::Receiver<u64> {
-        self.membership_signal.subscribe()
-    }
-}
-
-struct ConnectionTimers {
-    idle: Pin<Box<tokio::time::Sleep>>,
-    lifetime: Pin<Box<tokio::time::Sleep>>,
-}
-
-impl ConnectionTimers {
-    fn new() -> Self {
-        Self {
-            idle: Box::pin(tokio::time::sleep(INBOUND_IDLE_TIMEOUT)),
-            lifetime: Box::pin(tokio::time::sleep(INBOUND_CONNECTION_LIFETIME)),
-        }
-    }
-
-    fn activity(&mut self) {
-        self.idle
-            .as_mut()
-            .reset(tokio::time::Instant::now() + INBOUND_IDLE_TIMEOUT);
-    }
-}
-
-#[derive(Debug, Default)]
-struct InboundConnectionBudget {
-    state: Mutex<InboundConnectionState>,
-}
-
-#[derive(Debug, Default)]
-struct InboundConnectionState {
-    global: usize,
-    per_peer: BTreeMap<NodeId, usize>,
-}
-
-impl InboundConnectionBudget {
-    fn acquire(self: &Arc<Self>) -> Option<InboundConnectionPermit> {
-        let mut state = self.state.lock();
-        if state.global >= INBOUND_CONNECTION_LIMIT {
-            return None;
-        }
-        state.global += 1;
-        Some(InboundConnectionPermit {
-            budget: self.clone(),
-            peer: None,
-        })
-    }
-}
-
-struct InboundConnectionPermit {
-    budget: Arc<InboundConnectionBudget>,
-    peer: Option<NodeId>,
-}
-
-impl InboundConnectionPermit {
-    fn admit(&mut self, peer: NodeId) -> bool {
-        let mut state = self.budget.state.lock();
-        let held = state.per_peer.get(&peer).copied().unwrap_or(0);
-        if held >= CONNECTION_PEER_LIMIT {
-            return false;
-        }
-        *state.per_peer.entry(peer).or_insert(0) += 1;
-        self.peer = Some(peer);
-        true
-    }
-}
-
-impl Drop for InboundConnectionPermit {
-    fn drop(&mut self) {
-        let mut state = self.budget.state.lock();
-        state.global = state.global.saturating_sub(1);
-        if let Some(peer) = self.peer.take()
-            && let Some(held) = state.per_peer.get_mut(&peer)
-        {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                state.per_peer.remove(&peer);
-            }
-        }
-    }
-}
-
 /// Pipe capacity per direction of an in-process stream.
 const LOOPBACK_PIPE_SIZE: usize = 64 * 1024;
-
-/// Cancellation flag shared by every half of one in-process stream. Closing
-/// the loopback wakes every task parked on a local read or write, so those
-/// futures fail instead of waiting on a pipe whose peer will never run again.
-#[derive(Debug, Default)]
-pub struct StreamCancellation {
-    cancelled: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
-}
-
-impl StreamCancellation {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        let wakers = std::mem::take(&mut *self.wakers.lock());
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    /// True when already cancelled; otherwise registers the poll's waker so
-    /// the next cancel wakes it. The check after the push closes the race with
-    /// a cancel that lands between the first check and the registration.
-    fn register(&self, waker: &Waker) -> bool {
-        if self.cancelled() {
-            return true;
-        }
-        {
-            let mut wakers = self.wakers.lock();
-            if !wakers.iter().any(|registered| registered.will_wake(waker)) {
-                wakers.push(waker.clone());
-            }
-        }
-        self.cancelled()
-    }
-}
-
-/// Lifetime owner of the loopback admission. One cancellation per dial is
-/// shared by all four halves, so closing the service wakes every parked
-/// stream; new dials are refused once it is closed.
-#[derive(Debug, Default)]
-pub(crate) struct LoopbackService {
-    state: Mutex<LoopbackState>,
-}
-
-#[derive(Debug, Default)]
-struct LoopbackState {
-    closed: bool,
-    live: Vec<Weak<StreamCancellation>>,
-}
-
-impl LoopbackService {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn open(
-        &self,
-        alpn: Alpn,
-        node_id: NodeId,
-        stream_handler: &mpsc::Sender<(Alpn, BiStream, NodeId)>,
-    ) -> Result<BiStream> {
-        let cancellation = {
-            let mut state = self.state.lock();
-            if state.closed {
-                return Err(NetError::Stream("loopback admission is closed".to_string()));
-            }
-            state.live.retain(|live| live.strong_count() > 0);
-            let cancellation = Arc::new(StreamCancellation::new());
-            state.live.push(Arc::downgrade(&cancellation));
-            cancellation
-        };
-        open_loopback(alpn, node_id, stream_handler, &cancellation)
-    }
-
-    /// Idempotent: closing again only re-asserts the closed state, so a
-    /// resumed shutdown may repeat it.
-    pub(crate) fn close(&self) {
-        let live = {
-            let mut state = self.state.lock();
-            state.closed = true;
-            std::mem::take(&mut state.live)
-        };
-        for weak in live {
-            if let Some(cancellation) = weak.upgrade() {
-                cancellation.cancel();
-            }
-        }
-    }
-}
-
-/// Send half of a stream: an iroh stream to a peer, or one end of an
-/// in-process pipe when the node dials itself. `finish` drops the pipe end,
-/// which the reading side observes as end of stream.
-#[derive(Debug)]
-pub enum SendStream {
-    Remote(iroh::endpoint::SendStream),
-    Local(Option<DuplexStream>, Arc<StreamCancellation>),
-}
-
-impl SendStream {
-    pub fn finish(&mut self) -> std::result::Result<(), ClosedStream> {
-        match self {
-            Self::Remote(stream) => stream.finish(),
-            Self::Local(pipe, _) => {
-                pipe.take();
-                Ok(())
-            }
-        }
-    }
-
-    pub fn reset(&mut self, error_code: VarInt) -> std::result::Result<(), ClosedStream> {
-        match self {
-            Self::Remote(stream) => stream.reset(error_code),
-            Self::Local(pipe, _) => {
-                pipe.take();
-                Ok(())
-            }
-        }
-    }
-}
-
-impl AsyncWrite for SendStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Remote(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
-            Self::Local(Some(pipe), cancellation) => {
-                if cancellation.cancelled() {
-                    return Poll::Ready(Err(cancelled_pipe()));
-                }
-                match Pin::new(pipe).poll_write(cx, buf) {
-                    Poll::Pending if cancellation.register(cx.waker()) => {
-                        Poll::Ready(Err(cancelled_pipe()))
-                    }
-                    poll => poll,
-                }
-            }
-            Self::Local(None, _) => Poll::Ready(Err(finished_pipe())),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Remote(stream) => AsyncWrite::poll_flush(Pin::new(stream), cx),
-            Self::Local(Some(pipe), _) => Pin::new(pipe).poll_flush(cx),
-            Self::Local(None, _) => Poll::Ready(Err(finished_pipe())),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Remote(stream) => AsyncWrite::poll_shutdown(Pin::new(stream), cx),
-            Self::Local(Some(pipe), _) => Pin::new(pipe).poll_shutdown(cx),
-            Self::Local(None, _) => Poll::Ready(Ok(())),
-        }
-    }
-}
-
-fn finished_pipe() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "local stream finished")
-}
-
-fn cancelled_pipe() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "local stream cancelled")
-}
-
-/// Receive half of a stream; `stop` drops a pipe end so the writer sees a
-/// broken pipe, like a stopped iroh stream.
-#[derive(Debug)]
-pub enum RecvStream {
-    Remote(iroh::endpoint::RecvStream),
-    Local(Option<DuplexStream>, Arc<StreamCancellation>),
-}
-
-impl RecvStream {
-    pub fn stop(&mut self, error_code: VarInt) -> std::result::Result<(), ClosedStream> {
-        match self {
-            Self::Remote(stream) => stream.stop(error_code),
-            Self::Local(pipe, _) => {
-                pipe.take();
-                Ok(())
-            }
-        }
-    }
-
-    /// Reads until end of stream; fails once more than `size_limit` bytes arrive.
-    pub async fn read_to_end(
-        &mut self,
-        size_limit: usize,
-    ) -> std::result::Result<Vec<u8>, ReadToEndError> {
-        if let Self::Remote(stream) = self {
-            return stream.read_to_end(size_limit).await;
-        }
-        let mut bytes = Vec::new();
-        AsyncReadExt::take(&mut *self, size_limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| ReadToEndError::Read(ReadError::ClosedStream))?;
-        if bytes.len() > size_limit {
-            return Err(ReadToEndError::TooLong);
-        }
-        Ok(bytes)
-    }
-}
-
-impl AsyncRead for RecvStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Remote(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
-            Self::Local(Some(pipe), cancellation) => {
-                if cancellation.cancelled() {
-                    return Poll::Ready(Err(cancelled_pipe()));
-                }
-                match Pin::new(pipe).poll_read(cx, buf) {
-                    Poll::Pending if cancellation.register(cx.waker()) => {
-                        Poll::Ready(Err(cancelled_pipe()))
-                    }
-                    poll => poll,
-                }
-            }
-            Self::Local(None, _) => Poll::Ready(Ok(())),
-        }
-    }
-}
-
-/// Opens a stream to this node itself: one pipe per direction, and the far
-/// end is queued to the inbound stream handler like an accepted stream. Both
-/// ends share `cancellation`, so closing the loopback wakes parked halves.
-pub(crate) fn open_loopback(
-    alpn: Alpn,
-    node_id: NodeId,
-    stream_handler: &mpsc::Sender<(Alpn, BiStream, NodeId)>,
-    cancellation: &Arc<StreamCancellation>,
-) -> Result<BiStream> {
-    let (outbound_send, inbound_recv) = tokio::io::duplex(LOOPBACK_PIPE_SIZE);
-    let (inbound_send, outbound_recv) = tokio::io::duplex(LOOPBACK_PIPE_SIZE);
-    let inbound = BiStream(
-        SendStream::Local(Some(inbound_send), cancellation.clone()),
-        RecvStream::Local(Some(inbound_recv), cancellation.clone()),
-        None,
-    );
-    stream_handler
-        .try_send((alpn, inbound, node_id))
-        .map_err(|error| NetError::Stream(format!("loopback {alpn} stream not queued: {error}")))?;
-    Ok(BiStream(
-        SendStream::Local(Some(outbound_send), cancellation.clone()),
-        RecvStream::Local(Some(outbound_recv), cancellation.clone()),
-        None,
-    ))
-}
-
-#[derive(Debug)]
-pub struct BiStream(
-    pub SendStream,
-    pub RecvStream,
-    #[allow(dead_code)] pub(crate) Option<ConnectionLease>,
-);
-
-impl BiStream {
-    /// Why the peer closed this stream's connection, once it has. A lost stream reports only
-    /// that it was lost; the reason stays on the connection.
-    pub fn close_reason(&self) -> Option<String> {
-        self.2
-            .as_ref()?
-            .close_reason()
-            .map(|reason| reason.to_string())
-    }
-
-    pub fn into_recv(self) -> impl AsyncRead + Send + Sync + Unpin + 'static {
-        LeasedRecvStream {
-            recv: self.1,
-            _lease: self.2,
-        }
-    }
-}
-
-struct LeasedRecvStream {
-    recv: RecvStream,
-    _lease: Option<ConnectionLease>,
-}
-
-impl AsyncRead for LeasedRecvStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().recv).poll_read(cx, buf)
-    }
-}
 
 pub struct StreamsService {
     connection_pool: ConnectionPool,
@@ -942,6 +418,522 @@ pub async fn run_accept_loop(
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct InboundAdmission {
+    realm_peers: Arc<RwLock<Vec<NodeId>>>,
+    admitted_peers: Arc<RwLock<Vec<NodeId>>>,
+    bootstrap_peers: Arc<RwLock<BTreeSet<NodeId>>>,
+    peer_kinds: PeerKinds,
+    local_kind: Arc<RwLock<Option<RealmNodeKind>>>,
+    device_limiter: Arc<DeviceLimiter>,
+    realm_config_materialized: Arc<AtomicBool>,
+    materialized_signal: watch::Sender<bool>,
+    membership_signal: watch::Sender<u64>,
+}
+
+impl InboundAdmission {
+    pub fn new(
+        realm_peers: Arc<RwLock<Vec<NodeId>>>,
+        bootstrap_peers: impl IntoIterator<Item = NodeId>,
+    ) -> Self {
+        let (materialized_signal, _) = watch::channel(false);
+        let (membership_signal, _) = watch::channel(0);
+        Self {
+            realm_peers,
+            admitted_peers: Arc::new(RwLock::new(Vec::new())),
+            bootstrap_peers: Arc::new(RwLock::new(bootstrap_peers.into_iter().collect())),
+            peer_kinds: Arc::new(RwLock::new(BTreeMap::new())),
+            local_kind: Arc::new(RwLock::new(None)),
+            device_limiter: Arc::new(DeviceLimiter::default()),
+            realm_config_materialized: Arc::new(AtomicBool::new(false)),
+            materialized_signal,
+            membership_signal,
+        }
+    }
+
+    /// Every registered realm node, User kind included: user nodes forward
+    /// metadata and job-control requests. Sync trust stays with `realm_peers`.
+    pub(crate) fn set_admitted(&self, peers: Vec<NodeId>) {
+        *self.admitted_peers.write() = peers;
+    }
+
+    /// Configured kind of every other realm node plus this node's own kind.
+    /// Both halves come from the same realm-config refresh that publishes the
+    /// membership bump, so a kind change re-runs the live connection check.
+    pub(crate) fn set_kinds(
+        &self,
+        local: Option<RealmNodeKind>,
+        peers: BTreeMap<NodeId, RealmNodeKind>,
+    ) {
+        *self.peer_kinds.write() = peers;
+        *self.local_kind.write() = local;
+    }
+
+    /// Shared handle for subsystems outside the accept loop that apply the same
+    /// node-kind boundary.
+    pub(crate) fn peer_kinds(&self) -> PeerKinds {
+        self.peer_kinds.clone()
+    }
+
+    /// Publishes the realm's per-device limits, which come from the same config
+    /// refresh as the kinds they are keyed by.
+    pub(crate) fn set_device_limits(&self, limits: DeviceLimits) {
+        self.device_limiter.configure(limits);
+    }
+
+    /// Charges one inbound stream from a user device against its configured
+    /// budget. A realm node is never charged: its volume is bounded by the
+    /// responsibilities its kind carries.
+    pub(crate) fn admit_stream(
+        &self,
+        peer: NodeId,
+    ) -> std::result::Result<Option<DevicePermit>, DeviceRefusal> {
+        if self
+            .peer_kinds
+            .read()
+            .get(&peer)
+            .is_none_or(RealmNodeKind::is_sync_eligible)
+        {
+            return Ok(None);
+        }
+        self.device_limiter.admit(peer).map(Some)
+    }
+
+    fn allows_peer(&self, peer: NodeId) -> bool {
+        if self.realm_peers.read().contains(&peer) || self.admitted_peers.read().contains(&peer) {
+            return true;
+        }
+        !self.realm_config_materialized.load(Ordering::Acquire)
+            && self.bootstrap_peers.read().contains(&peer)
+    }
+
+    /// Both endpoints must be allowed to speak `alpn`: this node must serve it
+    /// and the dialing key's kind must be allowed to open it here.
+    fn allows_alpn(&self, peer: NodeId, alpn: Alpn) -> bool {
+        if !self.local_serves(alpn) {
+            return false;
+        }
+        alpn.permits(self.peer_kinds.read().get(&peer), AlpnRole::PeerInbound)
+    }
+
+    /// What this node's own kind accepts for itself.
+    pub(crate) fn local_serves(&self, alpn: Alpn) -> bool {
+        alpn.permits(self.local_kind.read().as_ref(), AlpnRole::LocalServe)
+    }
+
+    /// The outbound half of the matrix: what this node's own kind may dial.
+    pub(crate) fn local_dials(&self, alpn: Alpn) -> bool {
+        alpn.permits(self.local_kind.read().as_ref(), AlpnRole::LocalDial)
+    }
+
+    fn admits(&self, peer: NodeId, alpn: Alpn) -> bool {
+        self.allows_peer(peer) && self.allows_alpn(peer, alpn)
+    }
+
+    pub(crate) fn add_bootstrap(&self, peer: NodeId) {
+        let mut bootstrap_peers = self.bootstrap_peers.write();
+        if !self.realm_config_materialized.load(Ordering::Acquire) {
+            bootstrap_peers.insert(peer);
+        }
+    }
+
+    pub(crate) fn mark_materialized(&self) {
+        self.bootstrap_peers.write().clear();
+        self.realm_config_materialized
+            .store(true, Ordering::Release);
+        self.materialized_signal.send_replace(true);
+        self.membership_signal
+            .send_modify(|generation| *generation = generation.saturating_add(1));
+    }
+
+    fn materialized(&self) -> bool {
+        self.realm_config_materialized.load(Ordering::Acquire)
+    }
+
+    fn materialized_watch(&self) -> watch::Receiver<bool> {
+        self.materialized_signal.subscribe()
+    }
+
+    fn membership_watch(&self) -> watch::Receiver<u64> {
+        self.membership_signal.subscribe()
+    }
+}
+
+/// Cancellation flag shared by every half of one in-process stream. Closing
+/// the loopback wakes every task parked on a local read or write, so those
+/// futures fail instead of waiting on a pipe whose peer will never run again.
+#[derive(Debug, Default)]
+pub struct StreamCancellation {
+    cancelled: AtomicBool,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl StreamCancellation {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let wakers = std::mem::take(&mut *self.wakers.lock());
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// True when already cancelled; otherwise registers the poll's waker so
+    /// the next cancel wakes it. The check after the push closes the race with
+    /// a cancel that lands between the first check and the registration.
+    fn register(&self, waker: &Waker) -> bool {
+        if self.cancelled() {
+            return true;
+        }
+        {
+            let mut wakers = self.wakers.lock();
+            if !wakers.iter().any(|registered| registered.will_wake(waker)) {
+                wakers.push(waker.clone());
+            }
+        }
+        self.cancelled()
+    }
+}
+
+/// Send half of a stream: an iroh stream to a peer, or one end of an
+/// in-process pipe when the node dials itself. `finish` drops the pipe end,
+/// which the reading side observes as end of stream.
+#[derive(Debug)]
+pub enum SendStream {
+    Remote(iroh::endpoint::SendStream),
+    Local(Option<DuplexStream>, Arc<StreamCancellation>),
+}
+
+impl SendStream {
+    pub fn finish(&mut self) -> std::result::Result<(), ClosedStream> {
+        match self {
+            Self::Remote(stream) => stream.finish(),
+            Self::Local(pipe, _) => {
+                pipe.take();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn reset(&mut self, error_code: VarInt) -> std::result::Result<(), ClosedStream> {
+        match self {
+            Self::Remote(stream) => stream.reset(error_code),
+            Self::Local(pipe, _) => {
+                pipe.take();
+                Ok(())
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Remote(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
+            Self::Local(Some(pipe), cancellation) => {
+                if cancellation.cancelled() {
+                    return Poll::Ready(Err(cancelled_pipe()));
+                }
+                match Pin::new(pipe).poll_write(cx, buf) {
+                    Poll::Pending if cancellation.register(cx.waker()) => {
+                        Poll::Ready(Err(cancelled_pipe()))
+                    }
+                    poll => poll,
+                }
+            }
+            Self::Local(None, _) => Poll::Ready(Err(finished_pipe())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Remote(stream) => AsyncWrite::poll_flush(Pin::new(stream), cx),
+            Self::Local(Some(pipe), _) => Pin::new(pipe).poll_flush(cx),
+            Self::Local(None, _) => Poll::Ready(Err(finished_pipe())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Remote(stream) => AsyncWrite::poll_shutdown(Pin::new(stream), cx),
+            Self::Local(Some(pipe), _) => Pin::new(pipe).poll_shutdown(cx),
+            Self::Local(None, _) => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+/// Receive half of a stream; `stop` drops a pipe end so the writer sees a
+/// broken pipe, like a stopped iroh stream.
+#[derive(Debug)]
+pub enum RecvStream {
+    Remote(iroh::endpoint::RecvStream),
+    Local(Option<DuplexStream>, Arc<StreamCancellation>),
+}
+
+impl RecvStream {
+    pub fn stop(&mut self, error_code: VarInt) -> std::result::Result<(), ClosedStream> {
+        match self {
+            Self::Remote(stream) => stream.stop(error_code),
+            Self::Local(pipe, _) => {
+                pipe.take();
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads until end of stream; fails once more than `size_limit` bytes arrive.
+    pub async fn read_to_end(
+        &mut self,
+        size_limit: usize,
+    ) -> std::result::Result<Vec<u8>, ReadToEndError> {
+        if let Self::Remote(stream) = self {
+            return stream.read_to_end(size_limit).await;
+        }
+        let mut bytes = Vec::new();
+        AsyncReadExt::take(&mut *self, size_limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| ReadToEndError::Read(ReadError::ClosedStream))?;
+        if bytes.len() > size_limit {
+            return Err(ReadToEndError::TooLong);
+        }
+        Ok(bytes)
+    }
+}
+
+impl AsyncRead for RecvStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Remote(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
+            Self::Local(Some(pipe), cancellation) => {
+                if cancellation.cancelled() {
+                    return Poll::Ready(Err(cancelled_pipe()));
+                }
+                match Pin::new(pipe).poll_read(cx, buf) {
+                    Poll::Pending if cancellation.register(cx.waker()) => {
+                        Poll::Ready(Err(cancelled_pipe()))
+                    }
+                    poll => poll,
+                }
+            }
+            Self::Local(None, _) => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BiStream(
+    pub SendStream,
+    pub RecvStream,
+    #[allow(dead_code)] pub(crate) Option<ConnectionLease>,
+);
+
+impl BiStream {
+    /// Why the peer closed this stream's connection, once it has. A lost stream reports only
+    /// that it was lost; the reason stays on the connection.
+    pub fn close_reason(&self) -> Option<String> {
+        self.2
+            .as_ref()?
+            .close_reason()
+            .map(|reason| reason.to_string())
+    }
+
+    pub fn into_recv(self) -> impl AsyncRead + Send + Sync + Unpin + 'static {
+        LeasedRecvStream {
+            recv: self.1,
+            _lease: self.2,
+        }
+    }
+}
+
+/// Lifetime owner of the loopback admission. One cancellation per dial is
+/// shared by all four halves, so closing the service wakes every parked
+/// stream; new dials are refused once it is closed.
+#[derive(Debug, Default)]
+pub(crate) struct LoopbackService {
+    state: Mutex<LoopbackState>,
+}
+
+impl LoopbackService {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn open(
+        &self,
+        alpn: Alpn,
+        node_id: NodeId,
+        stream_handler: &mpsc::Sender<(Alpn, BiStream, NodeId)>,
+    ) -> Result<BiStream> {
+        let cancellation = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err(NetError::Stream("loopback admission is closed".to_string()));
+            }
+            state.live.retain(|live| live.strong_count() > 0);
+            let cancellation = Arc::new(StreamCancellation::new());
+            state.live.push(Arc::downgrade(&cancellation));
+            cancellation
+        };
+        open_loopback(alpn, node_id, stream_handler, &cancellation)
+    }
+
+    /// Idempotent: closing again only re-asserts the closed state, so a
+    /// resumed shutdown may repeat it.
+    pub(crate) fn close(&self) {
+        let live = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            std::mem::take(&mut state.live)
+        };
+        for weak in live {
+            if let Some(cancellation) = weak.upgrade() {
+                cancellation.cancel();
+            }
+        }
+    }
+}
+
+/// Opens a stream to this node itself: one pipe per direction, and the far
+/// end is queued to the inbound stream handler like an accepted stream. Both
+/// ends share `cancellation`, so closing the loopback wakes parked halves.
+pub(crate) fn open_loopback(
+    alpn: Alpn,
+    node_id: NodeId,
+    stream_handler: &mpsc::Sender<(Alpn, BiStream, NodeId)>,
+    cancellation: &Arc<StreamCancellation>,
+) -> Result<BiStream> {
+    let (outbound_send, inbound_recv) = tokio::io::duplex(LOOPBACK_PIPE_SIZE);
+    let (inbound_send, outbound_recv) = tokio::io::duplex(LOOPBACK_PIPE_SIZE);
+    let inbound = BiStream(
+        SendStream::Local(Some(inbound_send), cancellation.clone()),
+        RecvStream::Local(Some(inbound_recv), cancellation.clone()),
+        None,
+    );
+    stream_handler
+        .try_send((alpn, inbound, node_id))
+        .map_err(|error| NetError::Stream(format!("loopback {alpn} stream not queued: {error}")))?;
+    Ok(BiStream(
+        SendStream::Local(Some(outbound_send), cancellation.clone()),
+        RecvStream::Local(Some(outbound_recv), cancellation.clone()),
+        None,
+    ))
+}
+
+struct ConnectionTimers {
+    idle: Pin<Box<tokio::time::Sleep>>,
+    lifetime: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl ConnectionTimers {
+    fn new() -> Self {
+        Self {
+            idle: Box::pin(tokio::time::sleep(INBOUND_IDLE_TIMEOUT)),
+            lifetime: Box::pin(tokio::time::sleep(INBOUND_CONNECTION_LIFETIME)),
+        }
+    }
+
+    fn activity(&mut self) {
+        self.idle
+            .as_mut()
+            .reset(tokio::time::Instant::now() + INBOUND_IDLE_TIMEOUT);
+    }
+}
+
+#[derive(Debug, Default)]
+struct InboundConnectionBudget {
+    state: Mutex<InboundConnectionState>,
+}
+
+impl InboundConnectionBudget {
+    fn acquire(self: &Arc<Self>) -> Option<InboundConnectionPermit> {
+        let mut state = self.state.lock();
+        if state.global >= INBOUND_CONNECTION_LIMIT {
+            return None;
+        }
+        state.global += 1;
+        Some(InboundConnectionPermit {
+            budget: self.clone(),
+            peer: None,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct InboundConnectionState {
+    global: usize,
+    per_peer: BTreeMap<NodeId, usize>,
+}
+
+struct InboundConnectionPermit {
+    budget: Arc<InboundConnectionBudget>,
+    peer: Option<NodeId>,
+}
+
+impl InboundConnectionPermit {
+    fn admit(&mut self, peer: NodeId) -> bool {
+        let mut state = self.budget.state.lock();
+        let held = state.per_peer.get(&peer).copied().unwrap_or(0);
+        if held >= CONNECTION_PEER_LIMIT {
+            return false;
+        }
+        *state.per_peer.entry(peer).or_insert(0) += 1;
+        self.peer = Some(peer);
+        true
+    }
+}
+
+impl Drop for InboundConnectionPermit {
+    fn drop(&mut self) {
+        let mut state = self.budget.state.lock();
+        state.global = state.global.saturating_sub(1);
+        if let Some(peer) = self.peer.take()
+            && let Some(held) = state.per_peer.get_mut(&peer)
+        {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                state.per_peer.remove(&peer);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LoopbackState {
+    closed: bool,
+    live: Vec<Weak<StreamCancellation>>,
+}
+
+struct LeasedRecvStream {
+    recv: RecvStream,
+    _lease: Option<ConnectionLease>,
+}
+
+impl AsyncRead for LeasedRecvStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().recv).poll_read(cx, buf)
+    }
+}
+
 /// Waits until this node serves inbound streams; `false` when an unknown peer, which holds a
 /// connection slot while it waits, waited `STREAM_IO_TIMEOUT` in vain.
 async fn wait_ready(ready: &SetOnce<()>, known_peer: bool) -> bool {
@@ -996,12 +988,34 @@ async fn run_admitted(
     }
 }
 
-/// Application stream frames in both directions. QUIC keepalive keeps arriving
-/// on an idle connection, so counting raw datagrams would pin it for its whole
-/// lifetime and hold an inbound permit with it.
-fn stream_frames(conn: &Connection) -> u64 {
-    let stats = conn.stats();
-    stats.frame_rx.stream.saturating_add(stats.frame_tx.stream)
+async fn run_connection(
+    conn: Connection,
+    alpn: Alpn,
+    dht_handler: mpsc::Sender<(
+        iroh::endpoint::SendStream,
+        iroh::endpoint::RecvStream,
+        NodeId,
+    )>,
+    stream_handler: mpsc::Sender<(Alpn, BiStream, NodeId)>,
+    document_sync: std::sync::Arc<DocumentSyncService>,
+    peer_id: NodeId,
+) {
+    match alpn {
+        Alpn::Dht => run_dht_connection(conn, dht_handler, peer_id).await,
+        alpn @ (Alpn::Bao
+        | Alpn::DocumentSync
+        | Alpn::Metadata
+        | Alpn::NativeReference
+        | Alpn::Notification
+        | Alpn::Shard
+        | Alpn::JobControl
+        | Alpn::Heartbeat) => {
+            if alpn == Alpn::DocumentSync {
+                document_sync.register_inbound_connection(&conn);
+            }
+            run_app_connection(conn, alpn, stream_handler, peer_id).await;
+        }
+    }
 }
 
 async fn run_dht_connection(
@@ -1057,36 +1071,6 @@ async fn run_dht_connection(
                     return;
                 }
             }
-        }
-    }
-}
-
-async fn run_connection(
-    conn: Connection,
-    alpn: Alpn,
-    dht_handler: mpsc::Sender<(
-        iroh::endpoint::SendStream,
-        iroh::endpoint::RecvStream,
-        NodeId,
-    )>,
-    stream_handler: mpsc::Sender<(Alpn, BiStream, NodeId)>,
-    document_sync: std::sync::Arc<DocumentSyncService>,
-    peer_id: NodeId,
-) {
-    match alpn {
-        Alpn::Dht => run_dht_connection(conn, dht_handler, peer_id).await,
-        alpn @ (Alpn::Bao
-        | Alpn::DocumentSync
-        | Alpn::Metadata
-        | Alpn::NativeReference
-        | Alpn::Notification
-        | Alpn::Shard
-        | Alpn::JobControl
-        | Alpn::Heartbeat) => {
-            if alpn == Alpn::DocumentSync {
-                document_sync.register_inbound_connection(&conn);
-            }
-            run_app_connection(conn, alpn, stream_handler, peer_id).await;
         }
     }
 }
@@ -1150,6 +1134,22 @@ async fn run_app_connection(
             }
         }
     }
+}
+
+/// Application stream frames in both directions. QUIC keepalive keeps arriving
+/// on an idle connection, so counting raw datagrams would pin it for its whole
+/// lifetime and hold an inbound permit with it.
+fn stream_frames(conn: &Connection) -> u64 {
+    let stats = conn.stats();
+    stats.frame_rx.stream.saturating_add(stats.frame_tx.stream)
+}
+
+fn finished_pipe() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "local stream finished")
+}
+
+fn cancelled_pipe() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "local stream cancelled")
 }
 
 #[cfg(test)]

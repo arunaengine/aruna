@@ -11,92 +11,6 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-#[derive(Debug, Serialize)]
-struct DoctorInfoOutput {
-    config: ConfigView,
-    endpoint_info: InfoResponse,
-}
-
-#[derive(Debug, Serialize)]
-struct ConfigView {
-    storage_path: String,
-    metadata_storage_path: String,
-    blob_root: String,
-    /// Backends declared in `BLOB_BACKENDS_PATH`; empty means the implicit
-    /// single filesystem backend rooted at `blob_root`.
-    blob_backends: Vec<BackendView>,
-    blob_bucket_prefix: Option<String>,
-    #[serde(rename = "blob_max_bucket_size")]
-    blob_bucket_size: Option<u64>,
-    blob_multipart_bucket: Option<String>,
-    #[serde(rename = "blob_control_plane_connect_timeout_secs")]
-    connect_timeout_secs: u64,
-    #[serde(rename = "blob_control_plane_io_timeout_secs")]
-    io_timeout_secs: u64,
-    #[serde(rename = "blob_transfer_idle_timeout_secs")]
-    transfer_idle_secs: u64,
-    http_socket_addr: String,
-    http_base_url: String,
-    #[serde(rename = "p2p_socket_addr")]
-    p2p_addr: String,
-    #[serde(rename = "max_concurrent_uni_streams")]
-    max_uni_streams: Option<u64>,
-    #[serde(rename = "max_concurrent_bidi_streams")]
-    max_bidi_streams: Option<u64>,
-    #[serde(rename = "p2p_additional_relay_urls")]
-    additional_urls: Vec<String>,
-    #[serde(rename = "default_metadata_replication_factor")]
-    metadata_replication_factor: u32,
-    s3_host: String,
-    api_public_url: Option<String>,
-    s3_public_url: Option<String>,
-    s3_address: String,
-    onboarding_secret_present: bool,
-    oidc_providers: Vec<OidcProviderView>,
-}
-
-#[derive(Debug, Serialize)]
-struct BackendView {
-    name: String,
-    backend: String,
-    class: Option<String>,
-    allow_tenants: bool,
-    /// Advisory only; never enforced against writes.
-    quota_bytes: Option<u64>,
-    default: bool,
-}
-
-/// Reads the operator's backends file through the shared core parser, so the
-/// doctor never re-implements the node's schema.
-fn backend_views() -> Result<Vec<BackendView>, CliError> {
-    let Ok(path) = dotenvy::var("BLOB_BACKENDS_PATH") else {
-        return Ok(Vec::new());
-    };
-    let text = std::fs::read_to_string(&path)?;
-    let file =
-        BackendsFile::parse(&text).map_err(|error| CliError::BackendsFile(error.to_string()))?;
-    Ok(file
-        .backend
-        .into_iter()
-        .map(|(name, entry)| BackendView {
-            name,
-            backend: entry.kind,
-            class: entry.class,
-            allow_tenants: entry.allow_tenants,
-            quota_bytes: entry.quota_bytes,
-            default: entry.default,
-        })
-        .collect())
-}
-
-#[derive(Debug, Serialize)]
-struct OidcProviderView {
-    id: String,
-    issuer: String,
-    audience: String,
-    discovery_url: String,
-}
-
 pub async fn print_info(token: Option<String>) -> Result<(), CliError> {
     let _ = dotenvy::dotenv();
     let http_socket_addr: SocketAddr = dotenvy::var("SOCKET_ADDRESS")?.parse()?;
@@ -168,20 +82,48 @@ pub(crate) async fn fetch_info_url(
         })
 }
 
-fn http_base_url(addr: SocketAddr) -> String {
-    client_bind_url(addr)
+#[derive(Debug, Serialize)]
+struct DoctorInfoOutput {
+    config: ConfigView,
+    endpoint_info: InfoResponse,
 }
 
-fn info_url(addr: SocketAddr) -> String {
-    format!("{}/api/v1/system/info", http_base_url(addr))
-}
-
-fn nonzero_timeout(timeout: Duration) -> Duration {
-    if timeout.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        timeout
-    }
+#[derive(Debug, Serialize)]
+struct ConfigView {
+    storage_path: String,
+    metadata_storage_path: String,
+    blob_root: String,
+    /// Backends declared in `BLOB_BACKENDS_PATH`; empty means the implicit
+    /// single filesystem backend rooted at `blob_root`.
+    blob_backends: Vec<BackendView>,
+    blob_bucket_prefix: Option<String>,
+    #[serde(rename = "blob_max_bucket_size")]
+    blob_bucket_size: Option<u64>,
+    blob_multipart_bucket: Option<String>,
+    #[serde(rename = "blob_control_plane_connect_timeout_secs")]
+    connect_timeout_secs: u64,
+    #[serde(rename = "blob_control_plane_io_timeout_secs")]
+    io_timeout_secs: u64,
+    #[serde(rename = "blob_transfer_idle_timeout_secs")]
+    transfer_idle_secs: u64,
+    http_socket_addr: String,
+    http_base_url: String,
+    #[serde(rename = "p2p_socket_addr")]
+    p2p_addr: String,
+    #[serde(rename = "max_concurrent_uni_streams")]
+    max_uni_streams: Option<u64>,
+    #[serde(rename = "max_concurrent_bidi_streams")]
+    max_bidi_streams: Option<u64>,
+    #[serde(rename = "p2p_additional_relay_urls")]
+    additional_urls: Vec<String>,
+    #[serde(rename = "default_metadata_replication_factor")]
+    metadata_replication_factor: u32,
+    s3_host: String,
+    api_public_url: Option<String>,
+    s3_public_url: Option<String>,
+    s3_address: String,
+    onboarding_secret_present: bool,
+    oidc_providers: Vec<OidcProviderView>,
 }
 
 impl ConfigView {
@@ -246,6 +188,64 @@ impl ConfigView {
                 })
                 .collect(),
         })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct BackendView {
+    name: String,
+    backend: String,
+    class: Option<String>,
+    allow_tenants: bool,
+    /// Advisory only; never enforced against writes.
+    quota_bytes: Option<u64>,
+    default: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct OidcProviderView {
+    id: String,
+    issuer: String,
+    audience: String,
+    discovery_url: String,
+}
+
+/// Reads the operator's backends file through the shared core parser, so the
+/// doctor never re-implements the node's schema.
+fn backend_views() -> Result<Vec<BackendView>, CliError> {
+    let Ok(path) = dotenvy::var("BLOB_BACKENDS_PATH") else {
+        return Ok(Vec::new());
+    };
+    let text = std::fs::read_to_string(&path)?;
+    let file =
+        BackendsFile::parse(&text).map_err(|error| CliError::BackendsFile(error.to_string()))?;
+    Ok(file
+        .backend
+        .into_iter()
+        .map(|(name, entry)| BackendView {
+            name,
+            backend: entry.kind,
+            class: entry.class,
+            allow_tenants: entry.allow_tenants,
+            quota_bytes: entry.quota_bytes,
+            default: entry.default,
+        })
+        .collect())
+}
+
+fn http_base_url(addr: SocketAddr) -> String {
+    client_bind_url(addr)
+}
+
+fn info_url(addr: SocketAddr) -> String {
+    format!("{}/api/v1/system/info", http_base_url(addr))
+}
+
+fn nonzero_timeout(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        timeout
     }
 }
 

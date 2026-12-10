@@ -42,179 +42,6 @@ pub(super) enum Finished {
     Composed(Box<BackendLocation>),
 }
 
-/// One staged part of a run: its frames from the first framing and its padding.
-struct Staged<'a> {
-    part: &'a MultipartPart,
-    frames: Vec<PartFrame>,
-    padding: u32,
-}
-
-/// Staged parts listed one after another. They are sent again as provider parts of at most
-/// 5 GiB, cut at frame boundaries and numbered from the run's first part number.
-struct Run<'a> {
-    parts: Vec<Staged<'a>>,
-    first: u16,
-    /// Stored length of each frame, padding and table, in order.
-    units: Vec<u64>,
-    /// Units in each provider part.
-    counts: Vec<usize>,
-    /// The seek table, when the run holds the last listed part.
-    table: Option<Bytes>,
-}
-
-impl<'a> Run<'a> {
-    fn new(staged: Staged<'a>) -> Self {
-        Self {
-            first: staged.part.part_number,
-            parts: vec![staged],
-            units: Vec::new(),
-            counts: Vec::new(),
-            table: None,
-        }
-    }
-}
-
-/// A completion step in part order: a streamed part, or a run of staged parts.
-enum Step<'a> {
-    Direct(u16, String),
-    Run(Run<'a>),
-}
-
-/// Sends stored bytes to the provider parts of a run in turn, each for its number of units.
-struct Router {
-    pieces: VecDeque<(usize, mpsc::Sender<Result<Bytes, StreamError>>)>,
-    /// Set once a provider part stopped taking bytes.
-    stopped: bool,
-}
-
-impl Router {
-    /// Returns `false` once the provider part being written stopped taking bytes.
-    async fn send(&mut self, bytes: Bytes) -> bool {
-        let Some((left, sink)) = self.pieces.front_mut() else {
-            self.stopped = true;
-            return false;
-        };
-        if sink.send(Ok(bytes)).await.is_err() {
-            self.stopped = true;
-            return false;
-        }
-        *left -= 1;
-        if *left == 0 {
-            self.pieces.pop_front();
-        }
-        true
-    }
-}
-
-fn stopped() -> BlobError {
-    BlobError::WriteError("the part upload stopped".to_string())
-}
-
-/// Cuts each run into provider parts. A run may use the part numbers before the next streamed
-/// part, listed or not, or up to 10000. Returns `false` when a run needs more numbers.
-fn plan_runs(steps: &mut [Step<'_>], table: &Bytes, streamed: &BTreeSet<u16>) -> bool {
-    let ends = steps.len();
-    for (index, step) in steps.iter_mut().enumerate() {
-        let Step::Run(run) = step else {
-            continue;
-        };
-        for staged in &run.parts {
-            run.units
-                .extend(staged.frames.iter().map(|frame| u64::from(frame.stored)));
-            if staged.padding > 0 {
-                run.units.push(u64::from(staged.padding));
-            }
-        }
-        if index + 1 == ends {
-            run.units.push(table.len() as u64);
-            run.table = Some(table.clone());
-        }
-        run.counts = cut_pieces(&run.units, PART_MAX, PART_MIN);
-        let free = run_limit(run.first, streamed) - run.first;
-        if run.counts.len() > usize::from(free) + 1 {
-            return false;
-        }
-    }
-    true
-}
-
-/// The last part number a run from `first` may write: the one before the next streamed part.
-fn run_limit(first: u16, streamed: &BTreeSet<u16>) -> u16 {
-    streamed
-        .range(first + 1..)
-        .next()
-        .map_or(TABLE_PART, |next| next - 1)
-}
-
-/// Cuts units into pieces of at most `max` bytes, filling each in turn. A short last piece takes
-/// units from the piece before until it holds `min`. Returns the units in each piece.
-fn cut_pieces(units: &[u64], max: u64, min: u64) -> Vec<usize> {
-    let mut pieces: Vec<(usize, u64)> = Vec::new();
-    for unit in units {
-        match pieces.last_mut() {
-            Some((count, bytes)) if *bytes + unit <= max => {
-                *count += 1;
-                *bytes += unit;
-            }
-            _ => pieces.push((1, *unit)),
-        }
-    }
-    if let [.., before, last] = pieces.as_mut_slice() {
-        while last.1 < min && before.0 > 1 {
-            let unit = units[units.len() - last.0 - 1];
-            if last.1 + unit > max {
-                break;
-            }
-            (before.0, before.1) = (before.0 - 1, before.1 - unit);
-            (last.0, last.1) = (last.0 + 1, last.1 + unit);
-        }
-    }
-    pieces.into_iter().map(|(count, _)| count).collect()
-}
-
-/// The zstd level of a compressed provider upload; `None` for an upload of raw parts.
-pub(super) fn part_level(upload: &BackendUpload) -> Option<u8> {
-    match &upload.location.format.layout {
-        StoredLayout::FramedPart(layout) => Some(layout.level),
-        _ => None,
-    }
-}
-
-/// Whether a compressed part streams into the provider now. A part below 5 MiB and part 10000
-/// can only be last, so they wait in a blob for the seek table, as do parts too large to buffer.
-pub(super) fn streams_now(part_number: u16, size: Option<u64>) -> bool {
-    part_number < TABLE_PART && size.is_some_and(|size| (PART_MIN..=BUFFER_MAX).contains(&size))
-}
-
-/// Memory one seek table entry takes while completing: as a staged frame, a table entry, its
-/// table bytes and a cut unit, with room for vector growth.
-const ENTRY_MEMORY: u64 = 160;
-
-/// Working set of one compressed completion, held through a fallback: entries and the seek
-/// table, framing and composer buffers, both compressors, a frame reader and a writer chunk.
-fn completion_charge(sizes: &[u64], level: u8, compression: Compression, backend: &Backend) -> u64 {
-    let entries: u64 = sizes.iter().map(|size| size.div_ceil(FRAME_SIZE) + 2).sum();
-    let current = match compression {
-        Compression::Off => 0,
-        Compression::Zstd { level } => compressor_memory(level),
-    };
-    let total = sizes.iter().sum();
-    let chunk = compose_chunk(backend, total, true).map_or(0, |chunk| chunk as u64);
-    entries * ENTRY_MEMORY
-        + compressor_memory(level)
-        + current
-        + 16 * FRAME_SIZE
-        + READ_MEMORY
-        + chunk
-}
-
-/// Memory one framed part may hold: its frames or padding, a received chunk of up to the part
-/// size, the frame being encoded with its buffers, and the compressor workspace.
-fn framed_charge(size: u64, level: u8) -> u64 {
-    let stored = (size + size / 1024 + FRAME_SIZE).max(PART_MIN);
-    stored + size + 4 * FRAME_SIZE + compressor_memory(level)
-}
-
 impl BlobHandler {
     /// Frames one part in memory, pads it to the part minimum and sends it as one provider part.
     pub(super) async fn upload_framed(
@@ -617,6 +444,179 @@ impl BlobHandler {
             .await
             .is_ok_and(|tail| tail == *table)
     }
+}
+
+/// The zstd level of a compressed provider upload; `None` for an upload of raw parts.
+pub(super) fn part_level(upload: &BackendUpload) -> Option<u8> {
+    match &upload.location.format.layout {
+        StoredLayout::FramedPart(layout) => Some(layout.level),
+        _ => None,
+    }
+}
+
+/// Whether a compressed part streams into the provider now. A part below 5 MiB and part 10000
+/// can only be last, so they wait in a blob for the seek table, as do parts too large to buffer.
+pub(super) fn streams_now(part_number: u16, size: Option<u64>) -> bool {
+    part_number < TABLE_PART && size.is_some_and(|size| (PART_MIN..=BUFFER_MAX).contains(&size))
+}
+
+/// One staged part of a run: its frames from the first framing and its padding.
+struct Staged<'a> {
+    part: &'a MultipartPart,
+    frames: Vec<PartFrame>,
+    padding: u32,
+}
+
+/// Staged parts listed one after another. They are sent again as provider parts of at most
+/// 5 GiB, cut at frame boundaries and numbered from the run's first part number.
+struct Run<'a> {
+    parts: Vec<Staged<'a>>,
+    first: u16,
+    /// Stored length of each frame, padding and table, in order.
+    units: Vec<u64>,
+    /// Units in each provider part.
+    counts: Vec<usize>,
+    /// The seek table, when the run holds the last listed part.
+    table: Option<Bytes>,
+}
+
+impl<'a> Run<'a> {
+    fn new(staged: Staged<'a>) -> Self {
+        Self {
+            first: staged.part.part_number,
+            parts: vec![staged],
+            units: Vec::new(),
+            counts: Vec::new(),
+            table: None,
+        }
+    }
+}
+
+/// A completion step in part order: a streamed part, or a run of staged parts.
+enum Step<'a> {
+    Direct(u16, String),
+    Run(Run<'a>),
+}
+
+/// Sends stored bytes to the provider parts of a run in turn, each for its number of units.
+struct Router {
+    pieces: VecDeque<(usize, mpsc::Sender<Result<Bytes, StreamError>>)>,
+    /// Set once a provider part stopped taking bytes.
+    stopped: bool,
+}
+
+impl Router {
+    /// Returns `false` once the provider part being written stopped taking bytes.
+    async fn send(&mut self, bytes: Bytes) -> bool {
+        let Some((left, sink)) = self.pieces.front_mut() else {
+            self.stopped = true;
+            return false;
+        };
+        if sink.send(Ok(bytes)).await.is_err() {
+            self.stopped = true;
+            return false;
+        }
+        *left -= 1;
+        if *left == 0 {
+            self.pieces.pop_front();
+        }
+        true
+    }
+}
+
+fn stopped() -> BlobError {
+    BlobError::WriteError("the part upload stopped".to_string())
+}
+
+/// Cuts each run into provider parts. A run may use the part numbers before the next streamed
+/// part, listed or not, or up to 10000. Returns `false` when a run needs more numbers.
+fn plan_runs(steps: &mut [Step<'_>], table: &Bytes, streamed: &BTreeSet<u16>) -> bool {
+    let ends = steps.len();
+    for (index, step) in steps.iter_mut().enumerate() {
+        let Step::Run(run) = step else {
+            continue;
+        };
+        for staged in &run.parts {
+            run.units
+                .extend(staged.frames.iter().map(|frame| u64::from(frame.stored)));
+            if staged.padding > 0 {
+                run.units.push(u64::from(staged.padding));
+            }
+        }
+        if index + 1 == ends {
+            run.units.push(table.len() as u64);
+            run.table = Some(table.clone());
+        }
+        run.counts = cut_pieces(&run.units, PART_MAX, PART_MIN);
+        let free = run_limit(run.first, streamed) - run.first;
+        if run.counts.len() > usize::from(free) + 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The last part number a run from `first` may write: the one before the next streamed part.
+fn run_limit(first: u16, streamed: &BTreeSet<u16>) -> u16 {
+    streamed
+        .range(first + 1..)
+        .next()
+        .map_or(TABLE_PART, |next| next - 1)
+}
+
+/// Cuts units into pieces of at most `max` bytes, filling each in turn. A short last piece takes
+/// units from the piece before until it holds `min`. Returns the units in each piece.
+fn cut_pieces(units: &[u64], max: u64, min: u64) -> Vec<usize> {
+    let mut pieces: Vec<(usize, u64)> = Vec::new();
+    for unit in units {
+        match pieces.last_mut() {
+            Some((count, bytes)) if *bytes + unit <= max => {
+                *count += 1;
+                *bytes += unit;
+            }
+            _ => pieces.push((1, *unit)),
+        }
+    }
+    if let [.., before, last] = pieces.as_mut_slice() {
+        while last.1 < min && before.0 > 1 {
+            let unit = units[units.len() - last.0 - 1];
+            if last.1 + unit > max {
+                break;
+            }
+            (before.0, before.1) = (before.0 - 1, before.1 - unit);
+            (last.0, last.1) = (last.0 + 1, last.1 + unit);
+        }
+    }
+    pieces.into_iter().map(|(count, _)| count).collect()
+}
+
+/// Memory one seek table entry takes while completing: as a staged frame, a table entry, its
+/// table bytes and a cut unit, with room for vector growth.
+const ENTRY_MEMORY: u64 = 160;
+
+/// Working set of one compressed completion, held through a fallback: entries and the seek
+/// table, framing and composer buffers, both compressors, a frame reader and a writer chunk.
+fn completion_charge(sizes: &[u64], level: u8, compression: Compression, backend: &Backend) -> u64 {
+    let entries: u64 = sizes.iter().map(|size| size.div_ceil(FRAME_SIZE) + 2).sum();
+    let current = match compression {
+        Compression::Off => 0,
+        Compression::Zstd { level } => compressor_memory(level),
+    };
+    let total = sizes.iter().sum();
+    let chunk = compose_chunk(backend, total, true).map_or(0, |chunk| chunk as u64);
+    entries * ENTRY_MEMORY
+        + compressor_memory(level)
+        + current
+        + 16 * FRAME_SIZE
+        + READ_MEMORY
+        + chunk
+}
+
+/// Memory one framed part may hold: its frames or padding, a received chunk of up to the part
+/// size, the frame being encoded with its buffers, and the compressor workspace.
+fn framed_charge(size: u64, level: u8) -> u64 {
+    let stored = (size + size / 1024 + FRAME_SIZE).max(PART_MIN);
+    stored + size + 4 * FRAME_SIZE + compressor_memory(level)
 }
 
 #[cfg(test)]

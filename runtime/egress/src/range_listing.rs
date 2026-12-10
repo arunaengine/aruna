@@ -30,6 +30,63 @@ const UPPER_PARAM: &str = "aruna-upper";
 const COPY_PARAM: &str = "aruna-copy";
 const ACCEPT_ANY: &str = "*/*";
 
+/// Lists one range at its member.
+pub async fn list_range(listing: RangeListing, signer: &dyn ListingSigner) -> RangeAnswer {
+    {
+        let client = &*MEMBERS;
+        let request = match &listing.access {
+            RangeAccess::Bearer(token) => {
+                let Some(url) = rest_url(&listing) else {
+                    return RangeAnswer::Silent;
+                };
+                let mut request = client
+                    .get(url)
+                    .header(RELAY_HOP_HEADER, listing.local_node.to_string())
+                    .header(RELAY_SET_HEADER, listing.set_id.to_string());
+                if let Some(token) = token {
+                    let Ok(token) = std::str::from_utf8(token.bytes().expose()) else {
+                        return RangeAnswer::Silent;
+                    };
+                    request = request.bearer_auth(token);
+                }
+                request
+            }
+            RangeAccess::Delegated(delegation) => {
+                let Some(url) = s3_url(&listing) else {
+                    return RangeAnswer::Silent;
+                };
+                let header = signed_header(&listing, delegation, url.query(), signer);
+                let Some(header) = header else {
+                    return RangeAnswer::Silent;
+                };
+                client
+                    .get(url)
+                    .header(reqwest::header::ACCEPT, ACCEPT_ANY)
+                    .header(DELEGATION_HEADER, header)
+            }
+        };
+        let response = match tokio::time::timeout(ANSWER_TIMEOUT, request.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                let connect = error.is_connect();
+                let error = error.without_url();
+                warn!(node_id = %listing.node_id, connect, error = %error, "A member did not take a range listing");
+                return RangeAnswer::Silent;
+            }
+            Err(_) => {
+                warn!(node_id = %listing.node_id, "A member did not start answering a range listing in time");
+                return RangeAnswer::Silent;
+            }
+        };
+        let status = response.status();
+        let body = capped_body(response).await;
+        match listing.access {
+            RangeAccess::Bearer(_) => rest_answer(&listing, status, body),
+            RangeAccess::Delegated(_) => s3_answer(&listing, status, body),
+        }
+    }
+}
+
 /// Signs a delegation with this node's key; `None` when this node cannot.
 pub trait ListingSigner: Send + Sync {
     fn sign(&self, delegation: Delegation) -> Option<SignedDelegation>;
@@ -140,63 +197,6 @@ fn signed_header(
     signer.sign(bound)?.encode().ok()
 }
 
-/// Lists one range at its member.
-pub async fn list_range(listing: RangeListing, signer: &dyn ListingSigner) -> RangeAnswer {
-    {
-        let client = &*MEMBERS;
-        let request = match &listing.access {
-            RangeAccess::Bearer(token) => {
-                let Some(url) = rest_url(&listing) else {
-                    return RangeAnswer::Silent;
-                };
-                let mut request = client
-                    .get(url)
-                    .header(RELAY_HOP_HEADER, listing.local_node.to_string())
-                    .header(RELAY_SET_HEADER, listing.set_id.to_string());
-                if let Some(token) = token {
-                    let Ok(token) = std::str::from_utf8(token.bytes().expose()) else {
-                        return RangeAnswer::Silent;
-                    };
-                    request = request.bearer_auth(token);
-                }
-                request
-            }
-            RangeAccess::Delegated(delegation) => {
-                let Some(url) = s3_url(&listing) else {
-                    return RangeAnswer::Silent;
-                };
-                let header = signed_header(&listing, delegation, url.query(), signer);
-                let Some(header) = header else {
-                    return RangeAnswer::Silent;
-                };
-                client
-                    .get(url)
-                    .header(reqwest::header::ACCEPT, ACCEPT_ANY)
-                    .header(DELEGATION_HEADER, header)
-            }
-        };
-        let response = match tokio::time::timeout(ANSWER_TIMEOUT, request.send()).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                let connect = error.is_connect();
-                let error = error.without_url();
-                warn!(node_id = %listing.node_id, connect, error = %error, "A member did not take a range listing");
-                return RangeAnswer::Silent;
-            }
-            Err(_) => {
-                warn!(node_id = %listing.node_id, "A member did not start answering a range listing in time");
-                return RangeAnswer::Silent;
-            }
-        };
-        let status = response.status();
-        let body = capped_body(response).await;
-        match listing.access {
-            RangeAccess::Bearer(_) => rest_answer(&listing, status, body),
-            RangeAccess::Delegated(_) => s3_answer(&listing, status, body),
-        }
-    }
-}
-
 /// The body of an answer, at most [`MAX_ANSWER_BYTES`]; a broken body is an error.
 async fn capped_body(mut response: Response) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
@@ -211,20 +211,6 @@ async fn capped_body(mut response: Response) -> Result<Vec<u8>, String> {
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-fn refused(
-    listing: &RangeListing,
-    status: u16,
-    code: Option<String>,
-    message: String,
-) -> RangeAnswer {
-    RangeAnswer::Refused(RangeRefusal {
-        node_id: listing.node_id,
-        status,
-        code,
-        message,
-    })
 }
 
 fn rest_answer(
@@ -312,6 +298,20 @@ fn s3_page(body: &str) -> RangePage {
         next: xml_field(body, "NextContinuationToken"),
         stale_ranges: Vec::new(),
     }
+}
+
+fn refused(
+    listing: &RangeListing,
+    status: u16,
+    code: Option<String>,
+    message: String,
+) -> RangeAnswer {
+    RangeAnswer::Refused(RangeRefusal {
+        node_id: listing.node_id,
+        status,
+        code,
+        message,
+    })
 }
 
 #[cfg(test)]

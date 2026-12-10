@@ -17,60 +17,8 @@ use aruna_core::workflow::WorkflowHost;
 use crate::executor::ExecutorBackend;
 use crate::session::SessionRegistry;
 
-/// Container-facing S3 endpoint the workspace credential targets. Injected into
-/// the attempt env so unconfigured tooling reaches the node's S3 plane.
-#[derive(Clone, Debug)]
-pub struct WorkspaceEndpoint {
-    pub endpoint: Option<String>,
-    pub region: String,
-    /// Endpoint an interactive session reaches instead: the bridge gateway of
-    /// the session network, which has no external route.
-    pub session_endpoint: Option<String>,
-}
-
-impl Default for WorkspaceEndpoint {
-    fn default() -> Self {
-        Self {
-            endpoint: None,
-            region: "eu-central-1".to_string(),
-            session_endpoint: None,
-        }
-    }
-}
-
-/// What the operator wrote for one backend in the backends file. These values replace the
-/// adapter's defaults wherever the registry reads the backend's capabilities.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct OperatorSettings {
-    pub max_walltime_ms: Option<u64>,
-    pub declared: DeclaredCapabilities,
-    pub suitability: Option<WorkloadSuitability>,
-    pub groups: Vec<aruna_core::types::GroupId>,
-}
-
-/// One enabled backend with the S3 endpoints its containers reach.
-struct Registered {
-    backend: Arc<dyn ExecutorBackend>,
-    workspace: WorkspaceEndpoint,
-    settings: Option<OperatorSettings>,
-}
-
-impl Registered {
-    /// The adapter's capabilities with the operator's settings, when written, in place.
-    fn caps(&self) -> BackendCaps {
-        let caps = self.backend.capabilities();
-        match &self.settings {
-            Some(settings) => BackendCaps {
-                max_walltime_ms: settings.max_walltime_ms,
-                declared: settings.declared.clone(),
-                suitability: settings.suitability,
-                groups: settings.groups.clone(),
-                ..caps
-            },
-            None => caps,
-        }
-    }
-}
+/// Wakes one stream may fall behind by before it rereads from its last event.
+const RUN_WAKES: usize = 256;
 
 /// Enabled executor backends keyed by their node-local name. The driver selects
 /// a backend per execution job; advertisement reads `capabilities()`.
@@ -82,19 +30,6 @@ pub struct ExecutorRegistry {
     workflow: Option<Arc<dyn WorkflowHost>>,
     run_wakes: RunWakes,
 }
-
-/// Wakes the event streams of workflow runs on this node when a run stored new events. A wake
-/// carries the run id; a missed one only delays a stream until its next read.
-pub struct RunWakes(tokio::sync::broadcast::Sender<String>);
-
-impl Default for RunWakes {
-    fn default() -> Self {
-        Self(tokio::sync::broadcast::channel(RUN_WAKES).0)
-    }
-}
-
-/// Wakes one stream may fall behind by before it rereads from its last event.
-const RUN_WAKES: usize = 256;
 
 impl ExecutorRegistry {
     pub fn new() -> Self {
@@ -335,6 +270,71 @@ impl ExecutorRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.backends.is_empty()
+    }
+}
+
+/// Container-facing S3 endpoint the workspace credential targets. Injected into
+/// the attempt env so unconfigured tooling reaches the node's S3 plane.
+#[derive(Clone, Debug)]
+pub struct WorkspaceEndpoint {
+    pub endpoint: Option<String>,
+    pub region: String,
+    /// Endpoint an interactive session reaches instead: the bridge gateway of
+    /// the session network, which has no external route.
+    pub session_endpoint: Option<String>,
+}
+
+impl Default for WorkspaceEndpoint {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            region: "eu-central-1".to_string(),
+            session_endpoint: None,
+        }
+    }
+}
+
+/// What the operator wrote for one backend in the backends file. These values replace the
+/// adapter's defaults wherever the registry reads the backend's capabilities.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OperatorSettings {
+    pub max_walltime_ms: Option<u64>,
+    pub declared: DeclaredCapabilities,
+    pub suitability: Option<WorkloadSuitability>,
+    pub groups: Vec<aruna_core::types::GroupId>,
+}
+
+/// Wakes the event streams of workflow runs on this node when a run stored new events. A wake
+/// carries the run id; a missed one only delays a stream until its next read.
+pub struct RunWakes(tokio::sync::broadcast::Sender<String>);
+
+impl Default for RunWakes {
+    fn default() -> Self {
+        Self(tokio::sync::broadcast::channel(RUN_WAKES).0)
+    }
+}
+
+/// One enabled backend with the S3 endpoints its containers reach.
+struct Registered {
+    backend: Arc<dyn ExecutorBackend>,
+    workspace: WorkspaceEndpoint,
+    settings: Option<OperatorSettings>,
+}
+
+impl Registered {
+    /// The adapter's capabilities with the operator's settings, when written, in place.
+    fn caps(&self) -> BackendCaps {
+        let caps = self.backend.capabilities();
+        match &self.settings {
+            Some(settings) => BackendCaps {
+                max_walltime_ms: settings.max_walltime_ms,
+                declared: settings.declared.clone(),
+                suitability: settings.suitability,
+                groups: settings.groups.clone(),
+                ..caps
+            },
+            None => caps,
+        }
     }
 }
 

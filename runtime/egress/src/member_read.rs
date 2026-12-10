@@ -42,71 +42,17 @@ static NO_REDIRECT: LazyLock<Option<Client>> = LazyLock::new(|| {
         .ok()
 });
 
+/// Sends `request` to a member; `seal` signs the trailer of a framed body.
+pub async fn fetch_member(request: MemberFetch, seal: Arc<dyn TrailerSeal>) -> MemberAnswer {
+    within_limit(request.answer_limit, send_fetch(request, seal)).await
+}
+
 /// A seal for a backend run without a node key.
 pub(crate) struct NoSeal;
 
 impl TrailerSeal for NoSeal {
     fn seal(&self, _: &BodyTrailer, _: &[u8; 16]) -> Option<Vec<u8>> {
         None
-    }
-}
-
-/// The start of a refusal; a broken body leaves what arrived.
-async fn refusal_text(mut response: Response) -> String {
-    let mut body = Vec::new();
-    while body.len() < MAX_REFUSAL_BYTES {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                let room = MAX_REFUSAL_BYTES - body.len();
-                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
-    String::from_utf8_lossy(&body).into_owned()
-}
-
-fn body_stream(response: Response) -> ByteStream {
-    // The lock only lends the stream `Sync`; one task polls it.
-    let body = (response.bytes_stream()).map(|item| item.map_err(io::Error::other));
-    let body = Mutex::new(Box::pin(body));
-    BackendStream::new(stream::poll_fn(move |cx| {
-        let mut body = body.lock().unwrap_or_else(PoisonError::into_inner);
-        body.as_mut().poll_next(cx)
-    }))
-}
-
-fn answered(response: Response) -> MemberBody {
-    let headers = (response.headers().iter())
-        .filter_map(|(name, value)| {
-            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
-        })
-        .collect();
-    MemberBody {
-        status: response.status().as_u16(),
-        headers,
-        stream: body_stream(response),
-    }
-}
-
-fn method_of(method: MemberMethod) -> Method {
-    match method {
-        MemberMethod::Get => Method::GET,
-        MemberMethod::Head => Method::HEAD,
-        MemberMethod::Put => Method::PUT,
-        MemberMethod::Post => Method::POST,
-        MemberMethod::Patch => Method::PATCH,
-        MemberMethod::Delete => Method::DELETE,
-    }
-}
-
-/// What a failed send means: a failed connect never reached the member, and a connect timeout
-/// counts as one.
-fn failed_answer(connect: bool, timeout: bool) -> MemberAnswer {
-    match (connect, timeout) {
-        (true, _) => MemberAnswer::Silent,
-        (false, true) => MemberAnswer::Late,
-        (false, false) => MemberAnswer::Lost,
     }
 }
 
@@ -172,9 +118,63 @@ async fn within_limit(
     }
 }
 
-/// Sends `request` to a member; `seal` signs the trailer of a framed body.
-pub async fn fetch_member(request: MemberFetch, seal: Arc<dyn TrailerSeal>) -> MemberAnswer {
-    within_limit(request.answer_limit, send_fetch(request, seal)).await
+fn method_of(method: MemberMethod) -> Method {
+    match method {
+        MemberMethod::Get => Method::GET,
+        MemberMethod::Head => Method::HEAD,
+        MemberMethod::Put => Method::PUT,
+        MemberMethod::Post => Method::POST,
+        MemberMethod::Patch => Method::PATCH,
+        MemberMethod::Delete => Method::DELETE,
+    }
+}
+
+/// What a failed send means: a failed connect never reached the member, and a connect timeout
+/// counts as one.
+fn failed_answer(connect: bool, timeout: bool) -> MemberAnswer {
+    match (connect, timeout) {
+        (true, _) => MemberAnswer::Silent,
+        (false, true) => MemberAnswer::Late,
+        (false, false) => MemberAnswer::Lost,
+    }
+}
+
+fn answered(response: Response) -> MemberBody {
+    let headers = (response.headers().iter())
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+        })
+        .collect();
+    MemberBody {
+        status: response.status().as_u16(),
+        headers,
+        stream: body_stream(response),
+    }
+}
+
+fn body_stream(response: Response) -> ByteStream {
+    // The lock only lends the stream `Sync`; one task polls it.
+    let body = (response.bytes_stream()).map(|item| item.map_err(io::Error::other));
+    let body = Mutex::new(Box::pin(body));
+    BackendStream::new(stream::poll_fn(move |cx| {
+        let mut body = body.lock().unwrap_or_else(PoisonError::into_inner);
+        body.as_mut().poll_next(cx)
+    }))
+}
+
+/// The start of a refusal; a broken body leaves what arrived.
+async fn refusal_text(mut response: Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_REFUSAL_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_REFUSAL_BYTES - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 #[cfg(test)]

@@ -20,6 +20,66 @@ use crate::{Answer, Reservation, VfsHandle};
 /// The largest file offset the stage files can hold.
 const OFFSET_LIMIT: u64 = i64::MAX as u64;
 
+/// Sparse stage state: reads take the overlay, then the checkpoint, then the base, then zeros.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Stage {
+    pub(crate) logical_size: u64,
+    pub(crate) base_limit: u64,
+    pub(crate) extents: Extents,
+    pub(crate) sealed: Option<Sealed>,
+    /// Counts writes and resizes, so a promotion knows whether the overlay changed since seal.
+    pub(crate) edits: u64,
+    /// The smallest size since the last seal began.
+    pub(crate) low_water: u64,
+}
+
+impl Stage {
+    pub(crate) fn over(base_size: u64) -> Self {
+        Self {
+            logical_size: base_size,
+            base_limit: base_size,
+            low_water: base_size,
+            ..Self::default()
+        }
+    }
+
+    /// The source of every byte of `[start, end)`, in order.
+    fn plan(&self, start: u64, end: u64) -> Vec<(u64, u64, Source)> {
+        let mut pieces: Vec<(u64, u64, Source)> = (self.extents.ranges().iter())
+            .filter(|(from, to)| *from < end && *to > start)
+            .map(|(from, to)| ((*from).max(start), (*to).min(end), Source::Volatile))
+            .collect();
+        for (from, to) in self.extents.gaps(start, end) {
+            let mut cursor = from;
+            if let Some(sealed) = self.sealed
+                && cursor < sealed.limit
+            {
+                let stop = to.min(sealed.limit);
+                pieces.push((cursor, stop, Source::Checkpoint(sealed)));
+                cursor = stop;
+            }
+            if cursor < to && cursor < self.base_limit {
+                let stop = to.min(self.base_limit);
+                pieces.push((cursor, stop, Source::Base));
+                cursor = stop;
+            }
+            if cursor < to {
+                pieces.push((cursor, to, Source::Zero));
+            }
+        }
+        pieces.sort_unstable_by_key(|(from, _, _)| *from);
+        pieces
+    }
+
+    /// Untouched base ranges a new checkpoint must fetch: below the base limit and covered by
+    /// neither the overlay nor the previous checkpoint.
+    pub(crate) fn missing_base(&self) -> Vec<(u64, u64)> {
+        let limit = self.base_limit.min(self.logical_size);
+        let start = self.sealed.map_or(0, |sealed| sealed.limit.min(limit));
+        self.extents.gaps(start, limit)
+    }
+}
+
 /// The volatile file of an instance; it never outlives the boot that wrote it.
 pub(crate) fn volatile_name(instance_id: u64) -> String {
     format!("vol-{instance_id}.tmp")
@@ -32,6 +92,24 @@ pub(crate) fn is_volatile(name: &str) -> bool {
 pub(crate) fn volatile_id(name: &str) -> Option<u64> {
     let id = name.strip_prefix("vol-")?.strip_suffix(".tmp")?;
     id.parse().ok()
+}
+
+pub(crate) fn read_range(file: &mut File, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    let size = usize::try_from(length).map_err(std::io::Error::other)?;
+    let mut data = vec![0; size];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut data)?;
+    Ok(data)
+}
+
+pub(crate) fn write_range(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(data)
 }
 
 /// Sorted, disjoint and non-adjacent written ranges `[start, end)`.
@@ -124,74 +202,6 @@ pub(crate) struct Sealed {
     pub(crate) edits: u64,
 }
 
-/// Sparse stage state: reads take the overlay, then the checkpoint, then the base, then zeros.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Stage {
-    pub(crate) logical_size: u64,
-    pub(crate) base_limit: u64,
-    pub(crate) extents: Extents,
-    pub(crate) sealed: Option<Sealed>,
-    /// Counts writes and resizes, so a promotion knows whether the overlay changed since seal.
-    pub(crate) edits: u64,
-    /// The smallest size since the last seal began.
-    pub(crate) low_water: u64,
-}
-
-impl Stage {
-    pub(crate) fn over(base_size: u64) -> Self {
-        Self {
-            logical_size: base_size,
-            base_limit: base_size,
-            low_water: base_size,
-            ..Self::default()
-        }
-    }
-
-    /// The source of every byte of `[start, end)`, in order.
-    fn plan(&self, start: u64, end: u64) -> Vec<(u64, u64, Source)> {
-        let mut pieces: Vec<(u64, u64, Source)> = (self.extents.ranges().iter())
-            .filter(|(from, to)| *from < end && *to > start)
-            .map(|(from, to)| ((*from).max(start), (*to).min(end), Source::Volatile))
-            .collect();
-        for (from, to) in self.extents.gaps(start, end) {
-            let mut cursor = from;
-            if let Some(sealed) = self.sealed
-                && cursor < sealed.limit
-            {
-                let stop = to.min(sealed.limit);
-                pieces.push((cursor, stop, Source::Checkpoint(sealed)));
-                cursor = stop;
-            }
-            if cursor < to && cursor < self.base_limit {
-                let stop = to.min(self.base_limit);
-                pieces.push((cursor, stop, Source::Base));
-                cursor = stop;
-            }
-            if cursor < to {
-                pieces.push((cursor, to, Source::Zero));
-            }
-        }
-        pieces.sort_unstable_by_key(|(from, _, _)| *from);
-        pieces
-    }
-
-    /// Untouched base ranges a new checkpoint must fetch: below the base limit and covered by
-    /// neither the overlay nor the previous checkpoint.
-    pub(crate) fn missing_base(&self) -> Vec<(u64, u64)> {
-        let limit = self.base_limit.min(self.logical_size);
-        let start = self.sealed.map_or(0, |sealed| sealed.limit.min(limit));
-        self.extents.gaps(start, limit)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
-    Volatile,
-    Checkpoint(Sealed),
-    Base,
-    Zero,
-}
-
 /// Actual scratch bytes charged to this node and each group.
 pub(crate) struct Budget {
     node_limit: u64,
@@ -251,24 +261,6 @@ pub(crate) struct StageWrite {
     pub(crate) offset: u64,
     pub(crate) data: Vec<u8>,
     pub(crate) append: bool,
-}
-
-pub(crate) fn read_range(file: &mut File, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
-    let size = usize::try_from(length).map_err(std::io::Error::other)?;
-    let mut data = vec![0; size];
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(&mut data)?;
-    Ok(data)
-}
-
-pub(crate) fn write_range(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(data)
 }
 
 impl VfsHandle {
@@ -445,6 +437,14 @@ impl VfsHandle {
             change,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Volatile,
+    Checkpoint(Sealed),
+    Base,
+    Zero,
 }
 
 /// Shortens a volatile file so trimmed bytes leave the disk; a missing file is already short.

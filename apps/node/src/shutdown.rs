@@ -52,52 +52,6 @@ const TASK_ABORT_MARGIN: Duration = Duration::from_secs(2);
 /// Exit code when the watchdog has to kill a shutdown that would not finish.
 const FORCED_EXIT_CODE: i32 = 75;
 
-pub fn shutdown_grace_env() -> Duration {
-    match dotenvy::var("ARUNA_SHUTDOWN_GRACE_SECS") {
-        Ok(value) => parse_grace(&value),
-        Err(_) => DEFAULT_SHUTDOWN_GRACE,
-    }
-}
-
-/// A grace below `MIN_SHUTDOWN_GRACE` cannot fund the protected tail, so it is
-/// rejected like any other invalid value and the default applies.
-fn parse_grace(value: &str) -> Duration {
-    match value.trim().parse::<u64>().map(Duration::from_secs) {
-        Ok(grace) if grace >= MIN_SHUTDOWN_GRACE => grace,
-        _ => {
-            warn!(
-                value = %value,
-                minimum_secs = MIN_SHUTDOWN_GRACE.as_secs(),
-                "Ignoring invalid ARUNA_SHUTDOWN_GRACE_SECS; using the default"
-            );
-            DEFAULT_SHUTDOWN_GRACE
-        }
-    }
-}
-
-/// Kills the process if the graceful sequence itself wedges. Runs on its own OS
-/// thread so a blocked runtime worker or a stuck storage thread cannot silence
-/// it. Dropping the guard cancels it.
-pub struct ForceExitWatchdog {
-    _cancel: SyncSender<()>,
-}
-
-impl ForceExitWatchdog {
-    pub fn arm(deadline: Duration) -> Self {
-        let (cancel, cancelled) = sync_channel::<()>(1);
-        thread::spawn(move || {
-            if let Err(RecvTimeoutError::Timeout) = cancelled.recv_timeout(deadline) {
-                eprintln!(
-                    "graceful shutdown exceeded its hard deadline of {}s; exiting",
-                    deadline.as_secs()
-                );
-                std::process::exit(FORCED_EXIT_CODE);
-            }
-        });
-        Self { _cancel: cancel }
-    }
-}
-
 /// What the node has to stop, in the order it has to stop in.
 pub struct NodeShutdown {
     pub shutdown: Shutdown,
@@ -137,56 +91,6 @@ pub struct NodeShutdown {
     /// answer through the whole sequence and the kubelet never SIGKILLs mid-drain.
     pub ops: Option<JoinHandle<()>>,
     pub grace: Duration,
-}
-
-/// What the ordered sequence accomplished. A `false` phase flag or a retained
-/// persistence failure means an owner or an uncertain commit remains: the
-/// process result must not report a clean stop, and no wipe may claim success.
-#[derive(Debug, Default)]
-pub struct ShutdownOutcome {
-    /// Ingress had to be aborted instead of finishing within its slice; every
-    /// server and connection child was still released before the sequence
-    /// continued.
-    pub ingress_forced: bool,
-    /// Timer handlers finished without a forced stop or lost acknowledgement.
-    pub tasks_drained: bool,
-    /// Every job attempt wound down on its own; no lease was handed back.
-    pub jobs_drained: bool,
-    /// Tracked background children completed before their drain deadline.
-    pub background_drained: bool,
-    /// The last network attempt's details, when the phase returned a result.
-    pub net: Option<NetShutdownOutcome>,
-    /// The network phase returned within its slice and joined every child; a
-    /// phase dropped by its budget leaves this false without a result.
-    pub net_complete: bool,
-    /// Metadata persistence flushed successfully.
-    pub metadata_flushed: bool,
-    /// Blob writes drained before their deadline.
-    pub blob_drained: bool,
-    /// Accepted storage mutations drained; `false` means they were fenced
-    /// before the final sync, so their commit is uncertain.
-    pub storage_drained: bool,
-    /// The final storage sync succeeded.
-    pub storage_synced: bool,
-    /// Writes rejected after the storage close.
-    pub rejected_writes: u64,
-    /// Blob writes rejected after the blob close.
-    pub blob_rejected_writes: u64,
-}
-
-impl ShutdownOutcome {
-    /// True only when every phase released its owners and every persistence
-    /// step reported success. This is the admission gate for a wipe.
-    pub fn complete(&self) -> bool {
-        self.tasks_drained
-            && self.jobs_drained
-            && self.background_drained
-            && self.net_complete
-            && self.metadata_flushed
-            && self.blob_drained
-            && self.storage_drained
-            && self.storage_synced
-    }
 }
 
 impl NodeShutdown {
@@ -505,6 +409,131 @@ impl NodeShutdown {
     }
 }
 
+/// What the ordered sequence accomplished. A `false` phase flag or a retained
+/// persistence failure means an owner or an uncertain commit remains: the
+/// process result must not report a clean stop, and no wipe may claim success.
+#[derive(Debug, Default)]
+pub struct ShutdownOutcome {
+    /// Ingress had to be aborted instead of finishing within its slice; every
+    /// server and connection child was still released before the sequence
+    /// continued.
+    pub ingress_forced: bool,
+    /// Timer handlers finished without a forced stop or lost acknowledgement.
+    pub tasks_drained: bool,
+    /// Every job attempt wound down on its own; no lease was handed back.
+    pub jobs_drained: bool,
+    /// Tracked background children completed before their drain deadline.
+    pub background_drained: bool,
+    /// The last network attempt's details, when the phase returned a result.
+    pub net: Option<NetShutdownOutcome>,
+    /// The network phase returned within its slice and joined every child; a
+    /// phase dropped by its budget leaves this false without a result.
+    pub net_complete: bool,
+    /// Metadata persistence flushed successfully.
+    pub metadata_flushed: bool,
+    /// Blob writes drained before their deadline.
+    pub blob_drained: bool,
+    /// Accepted storage mutations drained; `false` means they were fenced
+    /// before the final sync, so their commit is uncertain.
+    pub storage_drained: bool,
+    /// The final storage sync succeeded.
+    pub storage_synced: bool,
+    /// Writes rejected after the storage close.
+    pub rejected_writes: u64,
+    /// Blob writes rejected after the blob close.
+    pub blob_rejected_writes: u64,
+}
+
+impl ShutdownOutcome {
+    /// True only when every phase released its owners and every persistence
+    /// step reported success. This is the admission gate for a wipe.
+    pub fn complete(&self) -> bool {
+        self.tasks_drained
+            && self.jobs_drained
+            && self.background_drained
+            && self.net_complete
+            && self.metadata_flushed
+            && self.blob_drained
+            && self.storage_drained
+            && self.storage_synced
+    }
+}
+
+/// Kills the process if the graceful sequence itself wedges. Runs on its own OS
+/// thread so a blocked runtime worker or a stuck storage thread cannot silence
+/// it. Dropping the guard cancels it.
+pub struct ForceExitWatchdog {
+    _cancel: SyncSender<()>,
+}
+
+impl ForceExitWatchdog {
+    pub fn arm(deadline: Duration) -> Self {
+        let (cancel, cancelled) = sync_channel::<()>(1);
+        thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = cancelled.recv_timeout(deadline) {
+                eprintln!(
+                    "graceful shutdown exceeded its hard deadline of {}s; exiting",
+                    deadline.as_secs()
+                );
+                std::process::exit(FORCED_EXIT_CODE);
+            }
+        });
+        Self { _cancel: cancel }
+    }
+}
+
+pub fn shutdown_grace_env() -> Duration {
+    match dotenvy::var("ARUNA_SHUTDOWN_GRACE_SECS") {
+        Ok(value) => parse_grace(&value),
+        Err(_) => DEFAULT_SHUTDOWN_GRACE,
+    }
+}
+
+/// The conventional fast exit: once the drain is already running, a second
+/// SIGTERM or SIGINT means "stop now", not "wait out the grace". Exits with
+/// 128 + the signal number; the caller owns the returned future.
+pub async fn arm_signal_exit() {
+    let Some(code) = second_signal_code().await else {
+        return;
+    };
+    eprintln!("received a second termination signal during shutdown; exiting immediately");
+    std::process::exit(code);
+}
+
+/// Installs the handlers now; the returned future resolves on SIGTERM (what
+/// Kubernetes sends) or SIGINT. Installing before startup work is the point:
+/// a signal with no handler kills the process outright, skipping the drain.
+#[cfg(unix)]
+pub fn wait_for_signal() -> impl Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let installed = signal(SignalKind::terminate())
+        .and_then(|term| signal(SignalKind::interrupt()).map(|interrupt| (term, interrupt)));
+    async move {
+        let (mut terminate, mut interrupt) = match installed {
+            Ok(handlers) => handlers,
+            Err(error) => {
+                error!(error = %error, "Failed to install termination handlers");
+                return;
+            }
+        };
+        let signal_name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        };
+        info!(signal = signal_name, "Received termination signal");
+    }
+}
+
+#[cfg(not(unix))]
+pub fn wait_for_signal() -> impl Future<Output = ()> {
+    async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!(signal = "CTRL_C", "Received termination signal");
+        }
+    }
+}
+
 /// Remaining slice of the total grace budget.
 #[derive(Clone, Copy)]
 struct Budget {
@@ -519,6 +548,22 @@ impl Budget {
 
     fn remaining(&self) -> Duration {
         self.grace.saturating_sub(self.started.elapsed())
+    }
+}
+
+/// A grace below `MIN_SHUTDOWN_GRACE` cannot fund the protected tail, so it is
+/// rejected like any other invalid value and the default applies.
+fn parse_grace(value: &str) -> Duration {
+    match value.trim().parse::<u64>().map(Duration::from_secs) {
+        Ok(grace) if grace >= MIN_SHUTDOWN_GRACE => grace,
+        _ => {
+            warn!(
+                value = %value,
+                minimum_secs = MIN_SHUTDOWN_GRACE.as_secs(),
+                "Ignoring invalid ARUNA_SHUTDOWN_GRACE_SECS; using the default"
+            );
+            DEFAULT_SHUTDOWN_GRACE
+        }
     }
 }
 
@@ -570,17 +615,6 @@ where
     );
 }
 
-/// The conventional fast exit: once the drain is already running, a second
-/// SIGTERM or SIGINT means "stop now", not "wait out the grace". Exits with
-/// 128 + the signal number; the caller owns the returned future.
-pub async fn arm_signal_exit() {
-    let Some(code) = second_signal_code().await else {
-        return;
-    };
-    eprintln!("received a second termination signal during shutdown; exiting immediately");
-    std::process::exit(code);
-}
-
 #[cfg(unix)]
 async fn second_signal_code() -> Option<i32> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -596,40 +630,6 @@ async fn second_signal_code() -> Option<i32> {
 #[cfg(not(unix))]
 async fn second_signal_code() -> Option<i32> {
     tokio::signal::ctrl_c().await.ok().map(|_| 130)
-}
-
-/// Installs the handlers now; the returned future resolves on SIGTERM (what
-/// Kubernetes sends) or SIGINT. Installing before startup work is the point:
-/// a signal with no handler kills the process outright, skipping the drain.
-#[cfg(unix)]
-pub fn wait_for_signal() -> impl Future<Output = ()> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let installed = signal(SignalKind::terminate())
-        .and_then(|term| signal(SignalKind::interrupt()).map(|interrupt| (term, interrupt)));
-    async move {
-        let (mut terminate, mut interrupt) = match installed {
-            Ok(handlers) => handlers,
-            Err(error) => {
-                error!(error = %error, "Failed to install termination handlers");
-                return;
-            }
-        };
-        let signal_name = tokio::select! {
-            _ = terminate.recv() => "SIGTERM",
-            _ = interrupt.recv() => "SIGINT",
-        };
-        info!(signal = signal_name, "Received termination signal");
-    }
-}
-
-#[cfg(not(unix))]
-pub fn wait_for_signal() -> impl Future<Output = ()> {
-    async {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            info!(signal = "CTRL_C", "Received termination signal");
-        }
-    }
 }
 
 #[cfg(test)]

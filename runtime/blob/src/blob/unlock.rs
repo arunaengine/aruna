@@ -20,126 +20,21 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use ulid::{Generator, Ulid};
 
-/// Event ids of this process in issue order, so the records of one bucket sort as they happened
-/// even within one millisecond.
-static EVENT_IDS: StdMutex<Generator> = StdMutex::new(Generator::new());
-
-/// The next audit event id at `at_ms`; it sorts after every id issued before it.
-fn next_event_id(at_ms: u64) -> Ulid {
-    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms);
-    let Ok(mut ids) = EVENT_IDS.lock() else {
-        return Ulid::from_datetime(at);
-    };
-    match ids.generate_from_datetime(at) {
-        Ok(id) => id,
-        Err(overflow) => overflow.commit_overflow_increment(),
-    }
-}
-
 /// Buckets that may be unlocked at once on one node.
 pub(super) const UNLOCKED_BUCKETS: usize = 1024;
+
 /// Generations of one bucket that may be unlocked at once: the active one and a transition source.
 const BUCKET_GENERATIONS: usize = 2;
+
 /// A prepared key that is neither activated nor discarded in this time is dropped.
 const PREPARED_TTL: Duration = Duration::from_secs(300);
+
 /// Plaintext reads that may hold a lease at once; further admissions wait for a free slot.
 const LEASE_SLOTS: usize = 256;
 
-/// Archives pinned by leases with their pin counts, and archives claimed for deletion.
-#[derive(Default)]
-struct ArchiveUse {
-    pins: HashMap<ArchiveKey, usize>,
-    deleting: HashSet<ArchiveKey>,
-}
-
-type Pins = Arc<StdMutex<ArchiveUse>>;
-
-/// One unlock session of a key generation.
-struct Session {
-    session_id: Ulid,
-    sequence: Ulid,
-    deadline_ms: Option<u64>,
-    secret: SharedSecret,
-    public_key: [u8; 32],
-    active: bool,
-    unlocked_at: SystemTime,
-    prepared_at: Instant,
-    /// The requested duration and maximum; they start counting at activation.
-    bounds: (Option<Duration>, Option<Duration>),
-    deadline: Option<Instant>,
-    max_deadline: Option<Instant>,
-}
-
-impl Session {
-    fn expired(&self, now: Instant) -> bool {
-        self.deadline.is_some_and(|deadline| deadline <= now)
-            || (!self.active && now.duration_since(self.prepared_at) >= PREPARED_TTL)
-    }
-
-    fn status(&self, key: BucketKeyRef, now: Instant) -> UnlockStatus {
-        let left = |deadline: Option<Instant>| deadline.map(|at| at.saturating_duration_since(now));
-        UnlockStatus {
-            key,
-            session_id: self.session_id,
-            sequence: self.sequence,
-            deadline_ms: self.deadline_ms,
-            active: self.active,
-            unlocked_at: self.unlocked_at,
-            remaining: left(self.deadline),
-            max_remaining: left(self.max_deadline),
-        }
-    }
-}
-
-/// Keeps an archive pinned while the lease that holds it lives. A pin without a key is the copy
-/// lease of keyless work on an archive; cleanup never deletes a pinned archive.
-pub struct ArchivePin {
-    archive: ArchiveKey,
-    pins: Pins,
-}
-
-impl Drop for ArchivePin {
-    fn drop(&mut self) {
-        let Ok(mut uses) = self.pins.lock() else {
-            return;
-        };
-        if let Some(count) = uses.pins.get_mut(&self.archive) {
-            *count -= 1;
-            if *count == 0 {
-                uses.pins.remove(&self.archive);
-            }
-        }
-    }
-}
-
-/// Keeps an archive from being admitted or pinned while its backend copy is deleted.
-pub(super) struct DeleteClaim {
-    archive: ArchiveKey,
-    pins: Pins,
-}
-
-impl Drop for DeleteClaim {
-    fn drop(&mut self) {
-        if let Ok(mut uses) = self.pins.lock() {
-            uses.deleting.remove(&self.archive);
-        }
-    }
-}
-
-/// The adapter state behind a `ReadLease`: the shared key, the archive pin and the lease slot.
-pub(super) struct LeaseGuard {
-    secret: SharedSecret,
-    _pin: ArchivePin,
-    _slot: OwnedSemaphorePermit,
-}
-
-impl LeaseGuard {
-    /// The key `lease` admitted. It stays usable after a lock until the lease ends.
-    pub(super) fn secret(lease: &ReadLease) -> Option<&SharedSecret> {
-        let guard = lease.guard().downcast_ref::<LeaseGuard>()?;
-        Some(&guard.secret)
-    }
-}
+/// Event ids of this process in issue order, so the records of one bucket sort as they happened
+/// even within one millisecond.
+static EVENT_IDS: StdMutex<Generator> = StdMutex::new(Generator::new());
 
 /// Unlocked key generations, keyed by bucket id and generation. It never evicts an unlocked
 /// key to make room; a full registry refuses the new unlock instead.
@@ -150,16 +45,6 @@ pub(super) struct UnlockRegistry {
     expired: HashMap<(BucketKeyRef, Ulid), Ulid>,
     pins: Pins,
     leases: Arc<Semaphore>,
-}
-
-/// Shows counts only, so no formatted handler carries a key.
-impl std::fmt::Debug for UnlockRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UnlockRegistry")
-            .field("capacity", &self.capacity)
-            .field("generations", &self.sessions.len())
-            .finish_non_exhaustive()
-    }
 }
 
 impl UnlockRegistry {
@@ -527,20 +412,14 @@ impl UnlockRegistry {
     }
 }
 
-fn poisoned() -> BlobError {
-    BlobError::ReadError("unlock registry poisoned".to_string())
-}
-
-/// Drops a prepared key that is still not activated when it can no longer activate.
-fn expire_prepared(registry: Weak<StdMutex<UnlockRegistry>>, ticket: KeyTicket) {
-    tokio::spawn(async move {
-        tokio::time::sleep(PREPARED_TTL).await;
-        if let Some(registry) = registry.upgrade()
-            && let Ok(mut registry) = registry.lock()
-        {
-            registry.drop_prepared(ticket);
-        }
-    });
+/// Shows counts only, so no formatted handler carries a key.
+impl std::fmt::Debug for UnlockRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnlockRegistry")
+            .field("capacity", &self.capacity)
+            .field("generations", &self.sessions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl super::BlobHandle {
@@ -673,6 +552,130 @@ impl super::BlobHandler {
             Ok(copies) => BlobEvent::CopiesSealed { copies },
             Err(error) => BlobEvent::Error(error.into()),
         }
+    }
+}
+
+/// Keeps an archive pinned while the lease that holds it lives. A pin without a key is the copy
+/// lease of keyless work on an archive; cleanup never deletes a pinned archive.
+pub struct ArchivePin {
+    archive: ArchiveKey,
+    pins: Pins,
+}
+
+impl Drop for ArchivePin {
+    fn drop(&mut self) {
+        let Ok(mut uses) = self.pins.lock() else {
+            return;
+        };
+        if let Some(count) = uses.pins.get_mut(&self.archive) {
+            *count -= 1;
+            if *count == 0 {
+                uses.pins.remove(&self.archive);
+            }
+        }
+    }
+}
+
+/// Keeps an archive from being admitted or pinned while its backend copy is deleted.
+pub(super) struct DeleteClaim {
+    archive: ArchiveKey,
+    pins: Pins,
+}
+
+impl Drop for DeleteClaim {
+    fn drop(&mut self) {
+        if let Ok(mut uses) = self.pins.lock() {
+            uses.deleting.remove(&self.archive);
+        }
+    }
+}
+
+/// The adapter state behind a `ReadLease`: the shared key, the archive pin and the lease slot.
+pub(super) struct LeaseGuard {
+    secret: SharedSecret,
+    _pin: ArchivePin,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl LeaseGuard {
+    /// The key `lease` admitted. It stays usable after a lock until the lease ends.
+    pub(super) fn secret(lease: &ReadLease) -> Option<&SharedSecret> {
+        let guard = lease.guard().downcast_ref::<LeaseGuard>()?;
+        Some(&guard.secret)
+    }
+}
+
+/// Archives pinned by leases with their pin counts, and archives claimed for deletion.
+#[derive(Default)]
+struct ArchiveUse {
+    pins: HashMap<ArchiveKey, usize>,
+    deleting: HashSet<ArchiveKey>,
+}
+
+type Pins = Arc<StdMutex<ArchiveUse>>;
+
+/// One unlock session of a key generation.
+struct Session {
+    session_id: Ulid,
+    sequence: Ulid,
+    deadline_ms: Option<u64>,
+    secret: SharedSecret,
+    public_key: [u8; 32],
+    active: bool,
+    unlocked_at: SystemTime,
+    prepared_at: Instant,
+    /// The requested duration and maximum; they start counting at activation.
+    bounds: (Option<Duration>, Option<Duration>),
+    deadline: Option<Instant>,
+    max_deadline: Option<Instant>,
+}
+
+impl Session {
+    fn expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| deadline <= now)
+            || (!self.active && now.duration_since(self.prepared_at) >= PREPARED_TTL)
+    }
+
+    fn status(&self, key: BucketKeyRef, now: Instant) -> UnlockStatus {
+        let left = |deadline: Option<Instant>| deadline.map(|at| at.saturating_duration_since(now));
+        UnlockStatus {
+            key,
+            session_id: self.session_id,
+            sequence: self.sequence,
+            deadline_ms: self.deadline_ms,
+            active: self.active,
+            unlocked_at: self.unlocked_at,
+            remaining: left(self.deadline),
+            max_remaining: left(self.max_deadline),
+        }
+    }
+}
+
+fn poisoned() -> BlobError {
+    BlobError::ReadError("unlock registry poisoned".to_string())
+}
+
+/// Drops a prepared key that is still not activated when it can no longer activate.
+fn expire_prepared(registry: Weak<StdMutex<UnlockRegistry>>, ticket: KeyTicket) {
+    tokio::spawn(async move {
+        tokio::time::sleep(PREPARED_TTL).await;
+        if let Some(registry) = registry.upgrade()
+            && let Ok(mut registry) = registry.lock()
+        {
+            registry.drop_prepared(ticket);
+        }
+    });
+}
+
+/// The next audit event id at `at_ms`; it sorts after every id issued before it.
+fn next_event_id(at_ms: u64) -> Ulid {
+    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms);
+    let Ok(mut ids) = EVENT_IDS.lock() else {
+        return Ulid::from_datetime(at);
+    };
+    match ids.generate_from_datetime(at) {
+        Ok(id) => id,
+        Err(overflow) => overflow.commit_overflow_increment(),
     }
 }
 

@@ -12,53 +12,6 @@ use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, PrimitiveType, Schema, Type,
 };
 
-fn failed(error: impl std::fmt::Display) -> QueryError {
-    QueryError::Failed(format!("the data file entry could not be built: {error}"))
-}
-
-/// The bound of `statistics` as a value of `kind`, the minimum or the maximum; `None` where the
-/// statistics carry none or the types do not meet.
-fn bound(statistics: &Statistics, kind: &PrimitiveType, min: bool) -> Option<Datum> {
-    fn pick<T>(min: bool, low: Option<T>, high: Option<T>) -> Option<T> {
-        if min { low } else { high }
-    }
-    match (statistics, kind) {
-        (Statistics::Boolean(s), PrimitiveType::Boolean) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::bool(*v))
-        }
-        (Statistics::Int32(s), PrimitiveType::Int) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::int(*v))
-        }
-        (Statistics::Int32(s), PrimitiveType::Date) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::date(*v))
-        }
-        (Statistics::Int64(s), PrimitiveType::Long) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::long(*v))
-        }
-        (Statistics::Int64(s), PrimitiveType::Timestamp) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::timestamp_micros(*v))
-        }
-        (Statistics::Int64(s), PrimitiveType::Timestamptz) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::timestamptz_micros(*v))
-        }
-        (Statistics::Float(s), PrimitiveType::Float) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::float(*v))
-        }
-        (Statistics::Double(s), PrimitiveType::Double) => {
-            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::double(*v))
-        }
-        (Statistics::ByteArray(s), PrimitiveType::String) => {
-            let value = pick(min, s.min_opt(), s.max_opt())?;
-            value.as_utf8().ok().map(Datum::string)
-        }
-        (Statistics::ByteArray(s), PrimitiveType::Binary) => {
-            let value = pick(min, s.min_opt(), s.max_opt())?;
-            Some(Datum::binary(value.data().to_vec()))
-        }
-        _ => None,
-    }
-}
-
 /// The data file at `location`, `size` bytes, from its Parquet footer and the table `schema`.
 /// Columns carry their Iceberg field id as `PARQUET:field_id`; a column without one has no
 /// metrics, and a bound is kept only from row groups that all have statistics.
@@ -136,6 +89,53 @@ pub fn parquet_data_file(
         .upper_bounds(upper)
         .split_offsets(Some(offsets));
     builder.build().map_err(failed)
+}
+
+fn failed(error: impl std::fmt::Display) -> QueryError {
+    QueryError::Failed(format!("the data file entry could not be built: {error}"))
+}
+
+/// The bound of `statistics` as a value of `kind`, the minimum or the maximum; `None` where the
+/// statistics carry none or the types do not meet.
+fn bound(statistics: &Statistics, kind: &PrimitiveType, min: bool) -> Option<Datum> {
+    fn pick<T>(min: bool, low: Option<T>, high: Option<T>) -> Option<T> {
+        if min { low } else { high }
+    }
+    match (statistics, kind) {
+        (Statistics::Boolean(s), PrimitiveType::Boolean) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::bool(*v))
+        }
+        (Statistics::Int32(s), PrimitiveType::Int) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::int(*v))
+        }
+        (Statistics::Int32(s), PrimitiveType::Date) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::date(*v))
+        }
+        (Statistics::Int64(s), PrimitiveType::Long) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::long(*v))
+        }
+        (Statistics::Int64(s), PrimitiveType::Timestamp) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::timestamp_micros(*v))
+        }
+        (Statistics::Int64(s), PrimitiveType::Timestamptz) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::timestamptz_micros(*v))
+        }
+        (Statistics::Float(s), PrimitiveType::Float) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::float(*v))
+        }
+        (Statistics::Double(s), PrimitiveType::Double) => {
+            pick(min, s.min_opt(), s.max_opt()).map(|v| Datum::double(*v))
+        }
+        (Statistics::ByteArray(s), PrimitiveType::String) => {
+            let value = pick(min, s.min_opt(), s.max_opt())?;
+            value.as_utf8().ok().map(Datum::string)
+        }
+        (Statistics::ByteArray(s), PrimitiveType::Binary) => {
+            let value = pick(min, s.min_opt(), s.max_opt())?;
+            Some(Datum::binary(value.data().to_vec()))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

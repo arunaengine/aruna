@@ -18,6 +18,13 @@ use aruna_plugin_contract::trigger::{Trigger, TriggerKind};
 /// The secret slot of the webhook's verifying secret.
 const WEBHOOK_SLOT: &str = "webhook";
 
+/// Reads plugin.toml text into a manifest; [`Manifest::check`] checks it afterwards.
+pub fn parse(text: &str) -> Result<Manifest, ManifestError> {
+    let authored: Authored =
+        toml::from_str(text).map_err(|err| ManifestError::Malformed(err.to_string()))?;
+    authored.manifest()
+}
+
 /// plugin.toml as an author writes it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,18 +137,6 @@ struct Task {
     secrets: Option<toml::Value>,
 }
 
-fn one() -> u32 {
-    1
-}
-
-fn two_gib() -> String {
-    "2 GiB".to_string()
-}
-
-fn one_hour() -> String {
-    "1h".to_string()
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Timer {
@@ -154,13 +149,6 @@ struct Webhook {
     secret: Secret,
     #[serde(default)]
     delivery_id: Option<String>,
-}
-
-/// Reads plugin.toml text into a manifest; [`Manifest::check`] checks it afterwards.
-pub fn parse(text: &str) -> Result<Manifest, ManifestError> {
-    let authored: Authored =
-        toml::from_str(text).map_err(|err| ManifestError::Malformed(err.to_string()))?;
-    authored.manifest()
 }
 
 impl Authored {
@@ -257,6 +245,57 @@ impl Authored {
     }
 }
 
+impl Task {
+    /// The task with its defaults filled in: every `{name}` without a pattern gets the default.
+    fn recipe(self, name: &str) -> Result<Recipe, ManifestError> {
+        let invalid = |why: &str| malformed(format!("task `{name}`: {why}"));
+        if self.secrets.is_some() {
+            return Err(invalid(
+                "secrets in the container need a later Aruna version",
+            ));
+        }
+        let used = placeholders(self.command.as_deref().unwrap_or_default());
+        let used = used.map_err(invalid)?;
+        if let Some(unused) = self.parameters.keys().find(|key| !used.contains(*key)) {
+            return Err(invalid(&format!(
+                "`{unused}` is no `{{name}}` in the command"
+            )));
+        }
+        let mut parameters = self.parameters;
+        for name in used {
+            parameters
+                .entry(name)
+                .or_insert_with(|| DEFAULT_PATTERN.to_string());
+        }
+        let memory = bytes(&self.memory)
+            .ok_or_else(|| invalid("memory is a whole number of MiB or GiB, such as \"2 GiB\""))?;
+        let time = seconds(&self.time)
+            .ok_or_else(|| invalid("time is a whole number of m, h or d, such as \"1h\""))?;
+        Ok(Recipe {
+            image: self.image,
+            command: self.command,
+            cpu: self.cpu,
+            memory,
+            time,
+            network: self.network,
+            parameters,
+            report: self.report,
+        })
+    }
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn two_gib() -> String {
+    "2 GiB".to_string()
+}
+
+fn one_hour() -> String {
+    "1h".to_string()
+}
+
 /// Adds the secret slot `name`, refusing a second slot of the same name.
 fn slot(
     slots: &mut BTreeMap<String, SecretSlot>,
@@ -301,45 +340,6 @@ fn fields(fields: BTreeMap<String, Field>) -> BTreeMap<String, Setting> {
             (name, setting)
         })
         .collect()
-}
-
-impl Task {
-    /// The task with its defaults filled in: every `{name}` without a pattern gets the default.
-    fn recipe(self, name: &str) -> Result<Recipe, ManifestError> {
-        let invalid = |why: &str| malformed(format!("task `{name}`: {why}"));
-        if self.secrets.is_some() {
-            return Err(invalid(
-                "secrets in the container need a later Aruna version",
-            ));
-        }
-        let used = placeholders(self.command.as_deref().unwrap_or_default());
-        let used = used.map_err(invalid)?;
-        if let Some(unused) = self.parameters.keys().find(|key| !used.contains(*key)) {
-            return Err(invalid(&format!(
-                "`{unused}` is no `{{name}}` in the command"
-            )));
-        }
-        let mut parameters = self.parameters;
-        for name in used {
-            parameters
-                .entry(name)
-                .or_insert_with(|| DEFAULT_PATTERN.to_string());
-        }
-        let memory = bytes(&self.memory)
-            .ok_or_else(|| invalid("memory is a whole number of MiB or GiB, such as \"2 GiB\""))?;
-        let time = seconds(&self.time)
-            .ok_or_else(|| invalid("time is a whole number of m, h or d, such as \"1h\""))?;
-        Ok(Recipe {
-            image: self.image,
-            command: self.command,
-            cpu: self.cpu,
-            memory,
-            time,
-            network: self.network,
-            parameters,
-            report: self.report,
-        })
-    }
 }
 
 /// `512 MiB` or `2 GiB` in bytes.

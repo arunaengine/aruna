@@ -17,6 +17,10 @@ use std::path::Path;
 use tokio::process::Command;
 use ulid::Ulid;
 
+pub(crate) type Files = BTreeMap<String, (String, Vec<u8>)>;
+
+pub(crate) type Pointers = std::collections::BTreeSet<String>;
+
 pub async fn convert(request: Value) -> std::io::Result<Value> {
     let mut process = Command::new("python3");
     process.args(["-c", include_str!("arc.py")]);
@@ -73,11 +77,261 @@ pub async fn export(directory: &Path, revision: &str) -> std::io::Result<Value> 
     Ok(result)
 }
 
+/// Builds the `aruna` commit for `source` and, when main must follow, the main commit.
+/// No ref moves: refs change only through replicated records. Unrepresentable metadata is an
+/// `Err` value, never a fabricated commit.
+pub async fn generate(
+    directory: &Path,
+    source: GitSnapshot,
+    refs: &Refs,
+) -> std::io::Result<Result<(String, Option<String>), String>> {
+    let main = refs.get("refs/heads/main").cloned();
+    let converted = (
+        source.document_id,
+        source.jsonld.as_str(),
+        source.objects.as_slice(),
+    );
+    let (files, pointers) = match snapshot_files(directory, converted, main.as_deref()).await? {
+        Ok(converted) => converted,
+        Err(error) => return Ok(Err(error)),
+    };
+    snapshot_commit(directory, &source, refs, (files, pointers))
+        .await
+        .map(Ok)
+}
+
+/// Commits `files` on `aruna` and, when main must follow, merges them into main.
+pub(crate) async fn snapshot_commit(
+    directory: &Path,
+    source: &GitSnapshot,
+    refs: &Refs,
+    (files, pointers): (Files, Pointers),
+) -> std::io::Result<(String, Option<String>)> {
+    let previous = refs.get("refs/heads/aruna").cloned();
+    let main = refs.get("refs/heads/main").cloned();
+    let trailer = format!("\n\nAruna-Revision: {}\n", source.event_id);
+    let tree = write_tree(directory, None, &files, &[]).await?;
+    if let Some(previous) = &previous {
+        let unchanged = command(directory, &["rev-parse", &format!("{previous}^{{tree}}")]).await?;
+        if std::str::from_utf8(&unchanged)
+            .map_err(std::io::Error::other)?
+            .trim()
+            == tree
+        {
+            return Ok((previous.clone(), None));
+        }
+    }
+    let parents: Vec<&str> = previous.iter().map(String::as_str).collect();
+    let message = snapshot_message(source.message.as_deref(), &trailer);
+    let commit = commit_tree(directory, &tree, &parents, message, source.occurred_at_ms).await?;
+    let main = match main.as_deref() {
+        None => Some(commit.clone()),
+        Some(main) if previous.as_deref() == Some(main) => Some(commit.clone()),
+        Some(main) => match reconcile(directory, main, &files, &pointers).await? {
+            Some(tree) => {
+                let message = format!("Merge Aruna metadata into main{trailer}");
+                let parents = [main, commit.as_str()];
+                Some(commit_tree(directory, &tree, &parents, message, source.occurred_at_ms).await?)
+            }
+            None => None,
+        },
+    };
+    Ok((commit, main))
+}
+
+/// Commits the snapshot's metadata on top of `head`, keeping client files and equivalent
+/// workbooks. Returns `head` itself when nothing changes.
+pub async fn edit(
+    directory: &Path,
+    head: &str,
+    source: GitSnapshot,
+    message: String,
+) -> std::io::Result<Result<String, String>> {
+    let converted = (
+        source.document_id,
+        source.jsonld.as_str(),
+        source.objects.as_slice(),
+    );
+    let (files, pointers) = match snapshot_files(directory, converted, Some(head)).await? {
+        Ok(converted) => converted,
+        Err(error) => return Ok(Err(error)),
+    };
+    Ok(Ok(
+        match reconcile(directory, head, &files, &pointers).await? {
+            Some(tree) => {
+                commit_tree(directory, &tree, &[head], message, source.occurred_at_ms).await?
+            }
+            None => head.to_string(),
+        },
+    ))
+}
+
+/// Commits `files` on top of `head`: each path gets its bytes as a regular file, `None` removes
+/// it. An unchanged tree answers `head` itself; an invalid path is an `Err` value.
+pub async fn commit_files(
+    directory: &Path,
+    head: &str,
+    files: Vec<(String, Option<Bytes>)>,
+    (message, occurred_at_ms): (String, u64),
+) -> std::io::Result<Result<String, String>> {
+    let mut overlay = Files::new();
+    let mut removed = Vec::new();
+    for (path, content) in files {
+        if !aruna_core::git::valid_path(&path) {
+            return Ok(Err(format!("{path} is not a valid repository path")));
+        }
+        match content {
+            Some(bytes) => {
+                overlay.insert(path, ("100644".into(), bytes.to_vec()));
+            }
+            None => removed.push(path),
+        }
+    }
+    let tree = write_tree(directory, Some(head), &overlay, &removed).await?;
+    let current = command(directory, &["rev-parse", &format!("{head}^{{tree}}")]).await?;
+    if std::str::from_utf8(&current)
+        .map_err(std::io::Error::other)?
+        .trim()
+        == tree
+    {
+        return Ok(Ok(head.to_string()));
+    }
+    Ok(Ok(commit_tree(
+        directory,
+        &tree,
+        &[head],
+        message,
+        occurred_at_ms,
+    )
+    .await?))
+}
+
+/// Applies the ISA and `aruna-metadata.json` values changed from `old` to `new` onto the
+/// `graph` JSON-LD. Returns the merged JSON-LD, or `None` when the graph stays the same.
+pub async fn merge_metadata(
+    directory: &Path,
+    (old, new): (Option<&str>, &str),
+    graph: &str,
+    location: Option<&DatasetLocation>,
+) -> std::io::Result<Result<Option<String>, String>> {
+    if crate::rocrate::layout(directory, new).await? == Layout::RoCrate {
+        return crate::rocrate::merge_metadata(directory, (old, new), graph, location).await;
+    }
+    let derived = export(directory, new).await?;
+    if let Some(error) = derived["error"].as_str() {
+        return Ok(Err(error.into()));
+    }
+    let (mut base, mut json_base) = (Value::Null, None);
+    if let Some(old) = old {
+        base = export(directory, old)
+            .await
+            .ok()
+            .and_then(|value| value.get("rocrate").cloned())
+            .unwrap_or(Value::Null);
+        json_base = metadata_file(directory, old).await;
+    }
+    let merged = convert(json!({"mode": "merge", "graph": graph, "base": base,
+        "new": derived["rocrate"], "json_base": json_base,
+        "json_new": metadata_file(directory, new).await}))
+    .await?;
+    if let Some(error) = merged["error"].as_str() {
+        return Ok(Err(error.into()));
+    }
+    Ok(Ok(merged["jsonld"].as_str().map(str::to_owned)))
+}
+
+/// Merges `source` into `target`. Conflicting metadata files are
+/// resolved by merging the metadata and regenerating them; other conflicts are returned.
+pub async fn merge(
+    directory: &Path,
+    document_id: Ulid,
+    target: &str,
+    source: &str,
+    message: String,
+    occurred_at_ms: u64,
+) -> std::io::Result<MergeOutcome> {
+    let ancestor = async |first: &str, second: &str| {
+        command(directory, &["merge-base", "--is-ancestor", first, second])
+            .await
+            .is_ok()
+    };
+    if ancestor(source, target).await {
+        return Ok(MergeOutcome::UpToDate);
+    }
+    if ancestor(target, source).await {
+        return Ok(MergeOutcome::FastForward);
+    }
+    let mut process = Command::new("git");
+    process
+        .current_dir(directory)
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--no-messages",
+        ])
+        .args([target, source])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(300), process.output())
+        .await
+        .map_err(std::io::Error::other)??;
+    // Exit status 1 reports conflicts; anything else is a failure.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(failed("Git merge failed"));
+    }
+    let mut fields = output.stdout.split(|byte| *byte == 0);
+    let mut tree = std::str::from_utf8(fields.next().unwrap_or_default())
+        .map_err(std::io::Error::other)?
+        .trim()
+        .to_string();
+    let mut conflicts = std::collections::BTreeSet::new();
+    for path in fields.take_while(|path| !path.is_empty()) {
+        conflicts.insert(String::from_utf8(path.to_vec()).map_err(std::io::Error::other)?);
+    }
+    let (resolvable, other): (Vec<String>, Vec<String>) =
+        conflicts.into_iter().partition(|path| metadata(path));
+    if !other.is_empty() {
+        return Ok(MergeOutcome::Conflicts(other));
+    }
+    if !resolvable.is_empty() {
+        // A plain RO-Crate keeps its whole graph in its RO-Crate file.
+        let graph = match crate::rocrate::layout(directory, target).await? {
+            Layout::Arc => metadata_file(directory, target).await,
+            Layout::RoCrate => command(directory, &["show", &format!("{target}:{CRATE_FILE}")])
+                .await
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()),
+        };
+        let (Some(base), Some(graph)) = (
+            crate::repo::merge_base(directory, target, source).await,
+            graph,
+        ) else {
+            return Ok(MergeOutcome::Conflicts(resolvable));
+        };
+        let merged = match merge_metadata(directory, (Some(&base), source), &graph, None).await? {
+            Ok(merged) => merged.unwrap_or(graph),
+            Err(error) => return Ok(MergeOutcome::Failed(error)),
+        };
+        let converted = (document_id, merged.as_str(), &[][..]);
+        let (files, pointers) = match snapshot_files(directory, converted, Some(target)).await? {
+            Ok(converted) => converted,
+            Err(error) => return Ok(MergeOutcome::Failed(error)),
+        };
+        if let Some(resolved) = reconcile(directory, &tree, &files, &pointers).await? {
+            tree = resolved;
+        }
+    }
+    let parents = [target, source];
+    let commit = commit_tree(directory, &tree, &parents, message, occurred_at_ms).await?;
+    Ok(MergeOutcome::Merged(commit))
+}
+
 fn failed(error: &str) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }
-
-pub(crate) type Files = BTreeMap<String, (String, Vec<u8>)>;
 
 /// Writes `base` (or an empty tree) with `files` replaced and `removed` paths dropped.
 async fn write_tree(
@@ -280,8 +534,6 @@ async fn reconcile(
         .map(Some)
 }
 
-pub(crate) type Pointers = std::collections::BTreeSet<String>;
-
 /// Converts the snapshot's metadata into ARC files. Data files the metadata needs come
 /// from `base`. Unrepresentable metadata is an `Err` value.
 async fn arc_files(
@@ -397,135 +649,6 @@ fn snapshot_message(message: Option<&str>, trailer: &str) -> String {
     format!("{subject}{trailer}")
 }
 
-/// Builds the `aruna` commit for `source` and, when main must follow, the main commit.
-/// No ref moves: refs change only through replicated records. Unrepresentable metadata is an
-/// `Err` value, never a fabricated commit.
-pub async fn generate(
-    directory: &Path,
-    source: GitSnapshot,
-    refs: &Refs,
-) -> std::io::Result<Result<(String, Option<String>), String>> {
-    let main = refs.get("refs/heads/main").cloned();
-    let converted = (
-        source.document_id,
-        source.jsonld.as_str(),
-        source.objects.as_slice(),
-    );
-    let (files, pointers) = match snapshot_files(directory, converted, main.as_deref()).await? {
-        Ok(converted) => converted,
-        Err(error) => return Ok(Err(error)),
-    };
-    snapshot_commit(directory, &source, refs, (files, pointers))
-        .await
-        .map(Ok)
-}
-
-/// Commits `files` on `aruna` and, when main must follow, merges them into main.
-pub(crate) async fn snapshot_commit(
-    directory: &Path,
-    source: &GitSnapshot,
-    refs: &Refs,
-    (files, pointers): (Files, Pointers),
-) -> std::io::Result<(String, Option<String>)> {
-    let previous = refs.get("refs/heads/aruna").cloned();
-    let main = refs.get("refs/heads/main").cloned();
-    let trailer = format!("\n\nAruna-Revision: {}\n", source.event_id);
-    let tree = write_tree(directory, None, &files, &[]).await?;
-    if let Some(previous) = &previous {
-        let unchanged = command(directory, &["rev-parse", &format!("{previous}^{{tree}}")]).await?;
-        if std::str::from_utf8(&unchanged)
-            .map_err(std::io::Error::other)?
-            .trim()
-            == tree
-        {
-            return Ok((previous.clone(), None));
-        }
-    }
-    let parents: Vec<&str> = previous.iter().map(String::as_str).collect();
-    let message = snapshot_message(source.message.as_deref(), &trailer);
-    let commit = commit_tree(directory, &tree, &parents, message, source.occurred_at_ms).await?;
-    let main = match main.as_deref() {
-        None => Some(commit.clone()),
-        Some(main) if previous.as_deref() == Some(main) => Some(commit.clone()),
-        Some(main) => match reconcile(directory, main, &files, &pointers).await? {
-            Some(tree) => {
-                let message = format!("Merge Aruna metadata into main{trailer}");
-                let parents = [main, commit.as_str()];
-                Some(commit_tree(directory, &tree, &parents, message, source.occurred_at_ms).await?)
-            }
-            None => None,
-        },
-    };
-    Ok((commit, main))
-}
-
-/// Commits the snapshot's metadata on top of `head`, keeping client files and equivalent
-/// workbooks. Returns `head` itself when nothing changes.
-pub async fn edit(
-    directory: &Path,
-    head: &str,
-    source: GitSnapshot,
-    message: String,
-) -> std::io::Result<Result<String, String>> {
-    let converted = (
-        source.document_id,
-        source.jsonld.as_str(),
-        source.objects.as_slice(),
-    );
-    let (files, pointers) = match snapshot_files(directory, converted, Some(head)).await? {
-        Ok(converted) => converted,
-        Err(error) => return Ok(Err(error)),
-    };
-    Ok(Ok(
-        match reconcile(directory, head, &files, &pointers).await? {
-            Some(tree) => {
-                commit_tree(directory, &tree, &[head], message, source.occurred_at_ms).await?
-            }
-            None => head.to_string(),
-        },
-    ))
-}
-
-/// Commits `files` on top of `head`: each path gets its bytes as a regular file, `None` removes
-/// it. An unchanged tree answers `head` itself; an invalid path is an `Err` value.
-pub async fn commit_files(
-    directory: &Path,
-    head: &str,
-    files: Vec<(String, Option<Bytes>)>,
-    (message, occurred_at_ms): (String, u64),
-) -> std::io::Result<Result<String, String>> {
-    let mut overlay = Files::new();
-    let mut removed = Vec::new();
-    for (path, content) in files {
-        if !aruna_core::git::valid_path(&path) {
-            return Ok(Err(format!("{path} is not a valid repository path")));
-        }
-        match content {
-            Some(bytes) => {
-                overlay.insert(path, ("100644".into(), bytes.to_vec()));
-            }
-            None => removed.push(path),
-        }
-    }
-    let tree = write_tree(directory, Some(head), &overlay, &removed).await?;
-    let current = command(directory, &["rev-parse", &format!("{head}^{{tree}}")]).await?;
-    if std::str::from_utf8(&current)
-        .map_err(std::io::Error::other)?
-        .trim()
-        == tree
-    {
-        return Ok(Ok(head.to_string()));
-    }
-    Ok(Ok(commit_tree(
-        directory,
-        &tree,
-        &[head],
-        message,
-        occurred_at_ms,
-    )
-    .await?))
-}
-
 async fn metadata_file(directory: &Path, revision: &str) -> Option<String> {
     let bytes = command(
         directory,
@@ -536,131 +659,8 @@ async fn metadata_file(directory: &Path, revision: &str) -> Option<String> {
     String::from_utf8(bytes.to_vec()).ok()
 }
 
-/// Applies the ISA and `aruna-metadata.json` values changed from `old` to `new` onto the
-/// `graph` JSON-LD. Returns the merged JSON-LD, or `None` when the graph stays the same.
-pub async fn merge_metadata(
-    directory: &Path,
-    (old, new): (Option<&str>, &str),
-    graph: &str,
-    location: Option<&DatasetLocation>,
-) -> std::io::Result<Result<Option<String>, String>> {
-    if crate::rocrate::layout(directory, new).await? == Layout::RoCrate {
-        return crate::rocrate::merge_metadata(directory, (old, new), graph, location).await;
-    }
-    let derived = export(directory, new).await?;
-    if let Some(error) = derived["error"].as_str() {
-        return Ok(Err(error.into()));
-    }
-    let (mut base, mut json_base) = (Value::Null, None);
-    if let Some(old) = old {
-        base = export(directory, old)
-            .await
-            .ok()
-            .and_then(|value| value.get("rocrate").cloned())
-            .unwrap_or(Value::Null);
-        json_base = metadata_file(directory, old).await;
-    }
-    let merged = convert(json!({"mode": "merge", "graph": graph, "base": base,
-        "new": derived["rocrate"], "json_base": json_base,
-        "json_new": metadata_file(directory, new).await}))
-    .await?;
-    if let Some(error) = merged["error"].as_str() {
-        return Ok(Err(error.into()));
-    }
-    Ok(Ok(merged["jsonld"].as_str().map(str::to_owned)))
-}
-
 fn metadata(path: &str) -> bool {
     workbook(path) || matches!(path, "ro-crate-metadata.json" | "aruna-metadata.json")
-}
-
-/// Merges `source` into `target`. Conflicting metadata files are
-/// resolved by merging the metadata and regenerating them; other conflicts are returned.
-pub async fn merge(
-    directory: &Path,
-    document_id: Ulid,
-    target: &str,
-    source: &str,
-    message: String,
-    occurred_at_ms: u64,
-) -> std::io::Result<MergeOutcome> {
-    let ancestor = async |first: &str, second: &str| {
-        command(directory, &["merge-base", "--is-ancestor", first, second])
-            .await
-            .is_ok()
-    };
-    if ancestor(source, target).await {
-        return Ok(MergeOutcome::UpToDate);
-    }
-    if ancestor(target, source).await {
-        return Ok(MergeOutcome::FastForward);
-    }
-    let mut process = Command::new("git");
-    process
-        .current_dir(directory)
-        .args([
-            "merge-tree",
-            "--write-tree",
-            "-z",
-            "--name-only",
-            "--no-messages",
-        ])
-        .args([target, source])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(300), process.output())
-        .await
-        .map_err(std::io::Error::other)??;
-    // Exit status 1 reports conflicts; anything else is a failure.
-    if !matches!(output.status.code(), Some(0 | 1)) {
-        return Err(failed("Git merge failed"));
-    }
-    let mut fields = output.stdout.split(|byte| *byte == 0);
-    let mut tree = std::str::from_utf8(fields.next().unwrap_or_default())
-        .map_err(std::io::Error::other)?
-        .trim()
-        .to_string();
-    let mut conflicts = std::collections::BTreeSet::new();
-    for path in fields.take_while(|path| !path.is_empty()) {
-        conflicts.insert(String::from_utf8(path.to_vec()).map_err(std::io::Error::other)?);
-    }
-    let (resolvable, other): (Vec<String>, Vec<String>) =
-        conflicts.into_iter().partition(|path| metadata(path));
-    if !other.is_empty() {
-        return Ok(MergeOutcome::Conflicts(other));
-    }
-    if !resolvable.is_empty() {
-        // A plain RO-Crate keeps its whole graph in its RO-Crate file.
-        let graph = match crate::rocrate::layout(directory, target).await? {
-            Layout::Arc => metadata_file(directory, target).await,
-            Layout::RoCrate => command(directory, &["show", &format!("{target}:{CRATE_FILE}")])
-                .await
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()),
-        };
-        let (Some(base), Some(graph)) = (
-            crate::repo::merge_base(directory, target, source).await,
-            graph,
-        ) else {
-            return Ok(MergeOutcome::Conflicts(resolvable));
-        };
-        let merged = match merge_metadata(directory, (Some(&base), source), &graph, None).await? {
-            Ok(merged) => merged.unwrap_or(graph),
-            Err(error) => return Ok(MergeOutcome::Failed(error)),
-        };
-        let converted = (document_id, merged.as_str(), &[][..]);
-        let (files, pointers) = match snapshot_files(directory, converted, Some(target)).await? {
-            Ok(converted) => converted,
-            Err(error) => return Ok(MergeOutcome::Failed(error)),
-        };
-        if let Some(resolved) = reconcile(directory, &tree, &files, &pointers).await? {
-            tree = resolved;
-        }
-    }
-    let parents = [target, source];
-    let commit = commit_tree(directory, &tree, &parents, message, occurred_at_ms).await?;
-    Ok(MergeOutcome::Merged(commit))
 }
 
 #[cfg(test)]

@@ -94,42 +94,6 @@ pub(super) enum TransactionFailure {
     Failed(DhtIoError),
 }
 
-enum TxnOutcome {
-    Done,
-    NeedCountLock,
-}
-
-struct ReclaimRow {
-    index: DeadlineIndex,
-    entry: DeadlineEntry,
-    entries: Vec<StoredEntry>,
-}
-
-async fn start_storage_txn(
-    storage: &dyn StoragePort,
-    op_id: OpId,
-    stage: StorageStage,
-) -> Result<TransactionOwner, TransactionFailure> {
-    let started = Instant::now();
-    match tokio::time::timeout(STORAGE_TIMEOUT, storage.start_transaction(false)).await {
-        Ok(Ok(owner)) => Ok(owner),
-        Ok(Err(error)) => Err(storage_transaction_error(error)),
-        Err(error) => {
-            warn!(
-                event = "dht.storage.timeout",
-                op_id,
-                stage = ?stage,
-                operation = "start",
-                duration_ms = duration_ms(started.elapsed()),
-                timeout_ms = duration_ms(STORAGE_TIMEOUT),
-                error = %error,
-                "DHT storage operation timed out"
-            );
-            Err(TransactionFailure::Failed(DhtIoError::Timeout))
-        }
-    }
-}
-
 pub(super) async fn run_revision_allocator(
     storage: impl Into<Arc<dyn StoragePort>>,
     io_tx: IoSender,
@@ -211,6 +175,31 @@ async fn reserve_revision_block(
     ))
 }
 
+async fn start_storage_txn(
+    storage: &dyn StoragePort,
+    op_id: OpId,
+    stage: StorageStage,
+) -> Result<TransactionOwner, TransactionFailure> {
+    let started = Instant::now();
+    match tokio::time::timeout(STORAGE_TIMEOUT, storage.start_transaction(false)).await {
+        Ok(Ok(owner)) => Ok(owner),
+        Ok(Err(error)) => Err(storage_transaction_error(error)),
+        Err(error) => {
+            warn!(
+                event = "dht.storage.timeout",
+                op_id,
+                stage = ?stage,
+                operation = "start",
+                duration_ms = duration_ms(started.elapsed()),
+                timeout_ms = duration_ms(STORAGE_TIMEOUT),
+                error = %error,
+                "DHT storage operation timed out"
+            );
+            Err(TransactionFailure::Failed(DhtIoError::Timeout))
+        }
+    }
+}
+
 async fn reserve_revision_txn(
     storage: &dyn StoragePort,
     op_id: OpId,
@@ -287,18 +276,6 @@ pub(super) async fn mutate_storage_checked(
     mutate_storage_with(storage, op_id, stage, key, mutation, Some(clock), locks).await
 }
 
-fn conflict_backoff(op_id: OpId, key: DhtKeyId, attempt: usize) -> Duration {
-    let attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
-    let base = capped_backoff(
-        Duration::from_millis(2),
-        Duration::from_millis(64),
-        attempt,
-        0,
-    );
-    let jitter = (op_id ^ u64::from(key.as_bytes()[0])).wrapping_mul(17) % 7;
-    base + Duration::from_millis(jitter)
-}
-
 pub(super) async fn mutate_storage_with(
     storage: &dyn StoragePort,
     op_id: OpId,
@@ -363,6 +340,23 @@ pub(super) async fn mutate_storage_with(
     Err(DhtIoError::storage(
         "DHT storage mutation exceeded conflict retry limit",
     ))
+}
+
+enum TxnOutcome {
+    Done,
+    NeedCountLock,
+}
+
+fn conflict_backoff(op_id: OpId, key: DhtKeyId, attempt: usize) -> Duration {
+    let attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
+    let base = capped_backoff(
+        Duration::from_millis(2),
+        Duration::from_millis(64),
+        attempt,
+        0,
+    );
+    let jitter = (op_id ^ u64::from(key.as_bytes()[0])).wrapping_mul(17) % 7;
+    base + Duration::from_millis(jitter)
 }
 
 pub(super) async fn iter_deadlines(
@@ -433,152 +427,6 @@ pub(super) async fn iter_deadlines(
             return Ok(entries);
         }
     }
-}
-
-async fn delete_deadline(
-    storage: &dyn StoragePort,
-    op_id: OpId,
-    stage: StorageStage,
-    txn_id: TxnId,
-    index: DeadlineIndex,
-    entry: DeadlineEntry,
-) -> Result<(), TransactionFailure> {
-    apply_batch_delete(
-        storage,
-        op_id,
-        stage,
-        txn_id,
-        vec![(
-            DHT_META_KEYSPACE,
-            ByteView::from(deadline_key(index, entry)),
-        )],
-    )
-    .await
-}
-
-async fn find_reclaimable(
-    storage: &dyn StoragePort,
-    op_id: OpId,
-    stage: StorageStage,
-    txn_id: TxnId,
-    now_secs: u64,
-) -> Result<Option<ReclaimRow>, TransactionFailure> {
-    let mut remaining = CLEANUP_PAGE_SIZE;
-    for index in [DeadlineIndex::Floor, DeadlineIndex::Active] {
-        loop {
-            if remaining == 0 {
-                return Ok(None);
-            }
-            let Some(entry) = iter_deadlines(storage, op_id, stage, index, 1, Some(txn_id))
-                .await?
-                .into_iter()
-                .next()
-            else {
-                break;
-            };
-            if entry.deadline > now_secs {
-                break;
-            }
-            remaining -= 1;
-
-            let read = Effect::Storage(StorageEffect::Read {
-                key_space: DHT_KEYSPACE,
-                key: ByteView::from(entry.key.as_bytes().as_slice()),
-                txn_id: Some(txn_id),
-            });
-            let value = match send_storage_effect(storage, read, op_id, stage, "reclaim_read").await
-            {
-                Ok(Event::Storage(StorageEvent::ReadResult { value, .. })) => value,
-                Ok(Event::Storage(StorageEvent::Error { error })) => {
-                    return Err(storage_transaction_error(error));
-                }
-                Ok(other) => {
-                    return Err(TransactionFailure::Failed(DhtIoError::storage(format!(
-                        "unexpected reclaim read event: {other:?}"
-                    ))));
-                }
-                Err(error) => return Err(TransactionFailure::Failed(error)),
-            };
-            let Some(value) = value else {
-                delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
-                continue;
-            };
-            let entries = match decode_entries(&value) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    warn!(key = %entry.key, error = %error, "Preserving corrupt DHT row during capacity reclaim");
-                    delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
-                    continue;
-                }
-            };
-            if let Err(error) = validate_entries(&entry.key, &entries, now_secs) {
-                warn!(key = %entry.key, error = %error, "Preserving invalid DHT row during capacity reclaim");
-                delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
-                continue;
-            }
-            let Some((current_index, current_entry)) = row_deadline(entry.key, &entries, now_secs)
-            else {
-                return Ok(Some(ReclaimRow {
-                    index,
-                    entry,
-                    entries,
-                }));
-            };
-            if current_index == DeadlineIndex::Floor && current_entry.deadline <= now_secs {
-                return Ok(Some(ReclaimRow {
-                    index,
-                    entry,
-                    entries,
-                }));
-            }
-            delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
-            apply_batch_write(
-                storage,
-                op_id,
-                stage,
-                txn_id,
-                vec![(
-                    DHT_META_KEYSPACE,
-                    ByteView::from(deadline_key(current_index, current_entry)),
-                    ByteView::from(Vec::new()),
-                )],
-            )
-            .await?;
-        }
-    }
-    Ok(None)
-}
-
-async fn reserve_key_slot(
-    storage: &dyn StoragePort,
-    op_id: OpId,
-    stage: StorageStage,
-    txn_id: TxnId,
-    index: DeadlineIndex,
-    now_secs: u64,
-) -> Result<Option<ReclaimRow>, TransactionFailure> {
-    let count = read_key_count(storage, op_id, stage, txn_id).await?;
-    if count < MAX_STORED_KEYS {
-        write_counter(
-            storage,
-            op_id,
-            stage,
-            txn_id,
-            KEY_COUNT_KEY,
-            count + 1,
-            "count_write",
-        )
-        .await?;
-        return Ok(None);
-    }
-    if index == DeadlineIndex::Floor {
-        return Err(TransactionFailure::Failed(DhtIoError::StorageFull));
-    }
-
-    find_reclaimable(storage, op_id, stage, txn_id, now_secs)
-        .await?
-        .ok_or(TransactionFailure::Failed(DhtIoError::StorageFull))
-        .map(Some)
 }
 
 /// One storage mutation of a DHT operation stage, applied in its own transaction.
@@ -817,6 +665,158 @@ async fn run_storage_txn(
 
     commit_storage_txn(storage, op_id, stage, owner).await?;
     Ok(TxnOutcome::Done)
+}
+
+async fn reserve_key_slot(
+    storage: &dyn StoragePort,
+    op_id: OpId,
+    stage: StorageStage,
+    txn_id: TxnId,
+    index: DeadlineIndex,
+    now_secs: u64,
+) -> Result<Option<ReclaimRow>, TransactionFailure> {
+    let count = read_key_count(storage, op_id, stage, txn_id).await?;
+    if count < MAX_STORED_KEYS {
+        write_counter(
+            storage,
+            op_id,
+            stage,
+            txn_id,
+            KEY_COUNT_KEY,
+            count + 1,
+            "count_write",
+        )
+        .await?;
+        return Ok(None);
+    }
+    if index == DeadlineIndex::Floor {
+        return Err(TransactionFailure::Failed(DhtIoError::StorageFull));
+    }
+
+    find_reclaimable(storage, op_id, stage, txn_id, now_secs)
+        .await?
+        .ok_or(TransactionFailure::Failed(DhtIoError::StorageFull))
+        .map(Some)
+}
+
+async fn find_reclaimable(
+    storage: &dyn StoragePort,
+    op_id: OpId,
+    stage: StorageStage,
+    txn_id: TxnId,
+    now_secs: u64,
+) -> Result<Option<ReclaimRow>, TransactionFailure> {
+    let mut remaining = CLEANUP_PAGE_SIZE;
+    for index in [DeadlineIndex::Floor, DeadlineIndex::Active] {
+        loop {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let Some(entry) = iter_deadlines(storage, op_id, stage, index, 1, Some(txn_id))
+                .await?
+                .into_iter()
+                .next()
+            else {
+                break;
+            };
+            if entry.deadline > now_secs {
+                break;
+            }
+            remaining -= 1;
+
+            let read = Effect::Storage(StorageEffect::Read {
+                key_space: DHT_KEYSPACE,
+                key: ByteView::from(entry.key.as_bytes().as_slice()),
+                txn_id: Some(txn_id),
+            });
+            let value = match send_storage_effect(storage, read, op_id, stage, "reclaim_read").await
+            {
+                Ok(Event::Storage(StorageEvent::ReadResult { value, .. })) => value,
+                Ok(Event::Storage(StorageEvent::Error { error })) => {
+                    return Err(storage_transaction_error(error));
+                }
+                Ok(other) => {
+                    return Err(TransactionFailure::Failed(DhtIoError::storage(format!(
+                        "unexpected reclaim read event: {other:?}"
+                    ))));
+                }
+                Err(error) => return Err(TransactionFailure::Failed(error)),
+            };
+            let Some(value) = value else {
+                delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
+                continue;
+            };
+            let entries = match decode_entries(&value) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    warn!(key = %entry.key, error = %error, "Preserving corrupt DHT row during capacity reclaim");
+                    delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
+                    continue;
+                }
+            };
+            if let Err(error) = validate_entries(&entry.key, &entries, now_secs) {
+                warn!(key = %entry.key, error = %error, "Preserving invalid DHT row during capacity reclaim");
+                delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
+                continue;
+            }
+            let Some((current_index, current_entry)) = row_deadline(entry.key, &entries, now_secs)
+            else {
+                return Ok(Some(ReclaimRow {
+                    index,
+                    entry,
+                    entries,
+                }));
+            };
+            if current_index == DeadlineIndex::Floor && current_entry.deadline <= now_secs {
+                return Ok(Some(ReclaimRow {
+                    index,
+                    entry,
+                    entries,
+                }));
+            }
+            delete_deadline(storage, op_id, stage, txn_id, index, entry).await?;
+            apply_batch_write(
+                storage,
+                op_id,
+                stage,
+                txn_id,
+                vec![(
+                    DHT_META_KEYSPACE,
+                    ByteView::from(deadline_key(current_index, current_entry)),
+                    ByteView::from(Vec::new()),
+                )],
+            )
+            .await?;
+        }
+    }
+    Ok(None)
+}
+
+struct ReclaimRow {
+    index: DeadlineIndex,
+    entry: DeadlineEntry,
+    entries: Vec<StoredEntry>,
+}
+
+async fn delete_deadline(
+    storage: &dyn StoragePort,
+    op_id: OpId,
+    stage: StorageStage,
+    txn_id: TxnId,
+    index: DeadlineIndex,
+    entry: DeadlineEntry,
+) -> Result<(), TransactionFailure> {
+    apply_batch_delete(
+        storage,
+        op_id,
+        stage,
+        txn_id,
+        vec![(
+            DHT_META_KEYSPACE,
+            ByteView::from(deadline_key(index, entry)),
+        )],
+    )
+    .await
 }
 
 async fn apply_batch_delete(

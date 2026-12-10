@@ -20,6 +20,11 @@ tokio::task_local! {
 /// Told the end of a pause a request waits for, and `None` once the wait is over.
 pub type PauseNotice = Arc<dyn Fn(Option<SystemTime>) + Send + Sync>;
 
+static BUCKETS: LazyLock<Mutex<Buckets>> = LazyLock::new(Default::default);
+
+/// How often a lookup drops idle buckets, so keys no task uses any more do not stay forever.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 /// Requests per second for every source request sent under `key`; any of `stops` ends a wait.
 #[derive(Clone)]
 pub struct Pace {
@@ -48,140 +53,9 @@ pub enum PaceError {
     Unrepresentable,
 }
 
-static BUCKETS: LazyLock<Mutex<Buckets>> = LazyLock::new(Default::default);
-
-/// How often a lookup drops idle buckets, so keys no task uses any more do not stay forever.
-const SWEEP_EVERY: Duration = Duration::from_secs(60);
-
-/// The bucket of every key in use, and when idle ones were last dropped.
-#[derive(Default)]
-struct Buckets {
-    keys: HashMap<Ulid, Bucket>,
-    swept: Option<Instant>,
-}
-
-impl Buckets {
-    /// The key's bucket at `now`, after dropping idle buckets once per sweep period.
-    fn bucket(&mut self, key: Ulid, now: Instant) -> &mut Bucket {
-        let due =
-            (self.swept).is_none_or(|swept| now.saturating_duration_since(swept) >= SWEEP_EVERY);
-        if due {
-            self.keys.retain(|_, bucket| !idle(bucket, now));
-            self.swept = Some(now);
-        }
-        self.keys.entry(key).or_insert(Bucket {
-            tokens: 1.0,
-            at: now,
-            until: None,
-        })
-    }
-}
-
-/// Tokens refill at the rate up to one; a request may borrow ahead and waits for it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Bucket {
-    tokens: f64,
-    at: Instant,
-    /// No request is sent before this, as a `Retry-After` answer asked.
-    until: Option<Instant>,
-}
-
-/// How long the bucket's pause still lasts at `now`.
-fn paused(bucket: &Bucket, now: Instant) -> Option<Duration> {
-    bucket
-        .until
-        .filter(|until| *until > now)
-        .map(|until| until - now)
-}
-
-/// Whether the bucket acts as a fresh one at `now` for every rate: its pause is over, and even
-/// the slowest rate of one token a second has refilled every token reserved ahead.
-fn idle(bucket: &Bucket, now: Instant) -> bool {
-    let refill = Duration::try_from_secs_f64((1.0 - bucket.tokens).max(0.0));
-    let elapsed = now.saturating_duration_since(bucket.at);
-    paused(bucket, now).is_none() && refill.is_ok_and(|refill| elapsed >= refill)
-}
-
-/// Takes one token at `now` and returns how long the request waits for it.
-fn take(bucket: &mut Bucket, rate: u32, now: Instant) -> Duration {
-    let rate = f64::from(rate.max(1));
-    let elapsed = now.saturating_duration_since(bucket.at).as_secs_f64();
-    bucket.tokens = (bucket.tokens + elapsed * rate).min(1.0);
-    bucket.at = now;
-    bucket.tokens -= 1.0;
-    match bucket.tokens < 0.0 {
-        true => Duration::from_secs_f64(-bucket.tokens / rate),
-        false => Duration::ZERO,
-    }
-}
-
-/// The delay a `Retry-After` value asks for: seconds, or an HTTP date after `now`.
-fn retry_after(value: &str, now: SystemTime) -> Result<Option<Duration>, PaceError> {
-    let value = value.trim();
-    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-        let seconds = value.parse().map_err(|_| PaceError::Unrepresentable)?;
-        return Ok(Some(Duration::from_secs(seconds)));
-    }
-    let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) else {
-        return Ok(None);
-    };
-    let date = SystemTime::from(date);
-    Ok(Some(date.duration_since(now).unwrap_or_default()))
-}
-
-/// Pauses the running task's key when an answer is throttled with `Retry-After`; a pause this
-/// node cannot represent fails the request instead of pausing the key for good.
-pub(crate) fn answered(status: StatusCode, headers: &HeaderMap) -> Result<(), PaceError> {
-    let throttled = matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    );
-    let Ok(key) = PACE.try_with(|pace| pace.key) else {
-        return Ok(());
-    };
-    let value = headers.get(http::header::RETRY_AFTER).filter(|_| throttled);
-    let Some(value) = value.and_then(|value| value.to_str().ok()) else {
-        return Ok(());
-    };
-    let Some(delay) = retry_after(value, SystemTime::now())? else {
-        return Ok(());
-    };
-    // Job status shows the pause's end as a calendar date, so it must have one.
-    let end = SystemTime::now().checked_add(delay);
-    if !end.is_some_and(dated) {
-        return Err(PaceError::Unrepresentable);
-    }
-    let mut buckets = BUCKETS.lock().unwrap_or_else(|poison| poison.into_inner());
-    let now = Instant::now();
-    let until = now.checked_add(delay).ok_or(PaceError::Unrepresentable)?;
-    let bucket = buckets.bucket(key, now);
-    bucket.until = Some(bucket.until.map_or(until, |known| known.max(until)));
-    Ok(())
-}
-
-/// Whether `at` has a calendar date, as job status reports it.
-fn dated(at: SystemTime) -> bool {
-    let seconds = at.duration_since(SystemTime::UNIX_EPOCH).ok();
-    let seconds = seconds.and_then(|since| i64::try_from(since.as_secs()).ok());
-    seconds.is_some_and(|seconds| chrono::DateTime::from_timestamp(seconds, 0).is_some())
-}
-
 /// Runs `future` with every source request it sends paced by `pace`.
 pub async fn paced<F: Future>(pace: Pace, future: F) -> F::Output {
     PACE.scope(pace, future).await
-}
-
-/// Sleeps for `wait` unless a stop token fires first.
-async fn sleep_unless(wait: Duration, stops: &[CancellationToken]) -> Result<(), PaceError> {
-    if stops.is_empty() {
-        tokio::time::sleep(wait).await;
-        return Ok(());
-    }
-    let stopped = futures::future::select_all(stops.iter().map(|stop| Box::pin(stop.cancelled())));
-    tokio::select! {
-        _ = tokio::time::sleep(wait) => Ok(()),
-        _ = stopped => Err(PaceError::Stopped),
-    }
 }
 
 /// Waits for the next request's token when the running task is paced. A pause found before
@@ -231,6 +105,132 @@ pub(crate) async fn turn() -> Result<(), PaceError> {
             return Err(stopped);
         }
     }
+}
+
+/// Pauses the running task's key when an answer is throttled with `Retry-After`; a pause this
+/// node cannot represent fails the request instead of pausing the key for good.
+pub(crate) fn answered(status: StatusCode, headers: &HeaderMap) -> Result<(), PaceError> {
+    let throttled = matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    );
+    let Ok(key) = PACE.try_with(|pace| pace.key) else {
+        return Ok(());
+    };
+    let value = headers.get(http::header::RETRY_AFTER).filter(|_| throttled);
+    let Some(value) = value.and_then(|value| value.to_str().ok()) else {
+        return Ok(());
+    };
+    let Some(delay) = retry_after(value, SystemTime::now())? else {
+        return Ok(());
+    };
+    // Job status shows the pause's end as a calendar date, so it must have one.
+    let end = SystemTime::now().checked_add(delay);
+    if !end.is_some_and(dated) {
+        return Err(PaceError::Unrepresentable);
+    }
+    let mut buckets = BUCKETS.lock().unwrap_or_else(|poison| poison.into_inner());
+    let now = Instant::now();
+    let until = now.checked_add(delay).ok_or(PaceError::Unrepresentable)?;
+    let bucket = buckets.bucket(key, now);
+    bucket.until = Some(bucket.until.map_or(until, |known| known.max(until)));
+    Ok(())
+}
+
+/// The bucket of every key in use, and when idle ones were last dropped.
+#[derive(Default)]
+struct Buckets {
+    keys: HashMap<Ulid, Bucket>,
+    swept: Option<Instant>,
+}
+
+impl Buckets {
+    /// The key's bucket at `now`, after dropping idle buckets once per sweep period.
+    fn bucket(&mut self, key: Ulid, now: Instant) -> &mut Bucket {
+        let due =
+            (self.swept).is_none_or(|swept| now.saturating_duration_since(swept) >= SWEEP_EVERY);
+        if due {
+            self.keys.retain(|_, bucket| !idle(bucket, now));
+            self.swept = Some(now);
+        }
+        self.keys.entry(key).or_insert(Bucket {
+            tokens: 1.0,
+            at: now,
+            until: None,
+        })
+    }
+}
+
+/// Tokens refill at the rate up to one; a request may borrow ahead and waits for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+    /// No request is sent before this, as a `Retry-After` answer asked.
+    until: Option<Instant>,
+}
+
+/// Sleeps for `wait` unless a stop token fires first.
+async fn sleep_unless(wait: Duration, stops: &[CancellationToken]) -> Result<(), PaceError> {
+    if stops.is_empty() {
+        tokio::time::sleep(wait).await;
+        return Ok(());
+    }
+    let stopped = futures::future::select_all(stops.iter().map(|stop| Box::pin(stop.cancelled())));
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => Ok(()),
+        _ = stopped => Err(PaceError::Stopped),
+    }
+}
+
+/// Takes one token at `now` and returns how long the request waits for it.
+fn take(bucket: &mut Bucket, rate: u32, now: Instant) -> Duration {
+    let rate = f64::from(rate.max(1));
+    let elapsed = now.saturating_duration_since(bucket.at).as_secs_f64();
+    bucket.tokens = (bucket.tokens + elapsed * rate).min(1.0);
+    bucket.at = now;
+    bucket.tokens -= 1.0;
+    match bucket.tokens < 0.0 {
+        true => Duration::from_secs_f64(-bucket.tokens / rate),
+        false => Duration::ZERO,
+    }
+}
+
+/// How long the bucket's pause still lasts at `now`.
+fn paused(bucket: &Bucket, now: Instant) -> Option<Duration> {
+    bucket
+        .until
+        .filter(|until| *until > now)
+        .map(|until| until - now)
+}
+
+/// Whether the bucket acts as a fresh one at `now` for every rate: its pause is over, and even
+/// the slowest rate of one token a second has refilled every token reserved ahead.
+fn idle(bucket: &Bucket, now: Instant) -> bool {
+    let refill = Duration::try_from_secs_f64((1.0 - bucket.tokens).max(0.0));
+    let elapsed = now.saturating_duration_since(bucket.at);
+    paused(bucket, now).is_none() && refill.is_ok_and(|refill| elapsed >= refill)
+}
+
+/// The delay a `Retry-After` value asks for: seconds, or an HTTP date after `now`.
+fn retry_after(value: &str, now: SystemTime) -> Result<Option<Duration>, PaceError> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let seconds = value.parse().map_err(|_| PaceError::Unrepresentable)?;
+        return Ok(Some(Duration::from_secs(seconds)));
+    }
+    let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) else {
+        return Ok(None);
+    };
+    let date = SystemTime::from(date);
+    Ok(Some(date.duration_since(now).unwrap_or_default()))
+}
+
+/// Whether `at` has a calendar date, as job status reports it.
+fn dated(at: SystemTime) -> bool {
+    let seconds = at.duration_since(SystemTime::UNIX_EPOCH).ok();
+    let seconds = seconds.and_then(|since| i64::try_from(since.as_secs()).ok());
+    seconds.is_some_and(|seconds| chrono::DateTime::from_timestamp(seconds, 0).is_some())
 }
 
 #[cfg(test)]

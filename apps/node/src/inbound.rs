@@ -51,6 +51,99 @@ const AUDIT_INBOUND_LIMIT: usize = 16;
 const SYNC_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 const MAINTENANCE_JITTER_SECS: u64 = 15;
 
+const INBOUND_BAO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Installs the node's peer handler; `disabled` are the features its operator turned off.
+pub fn initialize_net_holder(
+    context: Arc<DriverContext>,
+    rocrate_limits: RoCrateLimits,
+    disabled: BTreeSet<Feature>,
+    jobs_runtime: Arc<JobsRuntime>,
+    shutdown: &Shutdown,
+) {
+    install_inbound_handler(context, rocrate_limits, disabled, jobs_runtime, shutdown);
+}
+
+/// Installs a handler under fixture-owned lifecycle owners; bind the fixture
+/// and call [`IncomingFixture::stop`] to deregister and drain before dropping
+/// test storage. Startup uses [`initialize_net_holder`] with the node owners.
+#[must_use = "dropping the fixture deregisters its handler"]
+pub fn initialize_incoming_fixture(context: Arc<DriverContext>) -> Option<IncomingFixture> {
+    let net_handle = context.net_handle.clone()?;
+    let shutdown = Shutdown::new();
+    let jobs_runtime = JobsRuntime::new();
+    let handler = install_inbound_handler(
+        context,
+        RoCrateLimits::default(),
+        BTreeSet::new(),
+        jobs_runtime.clone(),
+        &shutdown,
+    )?;
+    Some(IncomingFixture {
+        shutdown,
+        jobs_runtime,
+        net_handle,
+        handler: Arc::downgrade(&handler),
+    })
+}
+
+/// Lifecycle owner for a test-installed inbound handler: it holds the job
+/// runtime and shutdown the handler runs under, so cleanup can deregister the
+/// handler and drain its maintenance children before storage closes.
+pub struct IncomingFixture {
+    shutdown: Shutdown,
+    jobs_runtime: Arc<JobsRuntime>,
+    net_handle: aruna_p2p::NetHandle,
+    handler: Weak<OperationsInboundHandler>,
+}
+
+impl IncomingFixture {
+    /// Returns the job runtime the installed handler was given.
+    pub fn jobs_runtime(&self) -> Arc<JobsRuntime> {
+        self.jobs_runtime.clone()
+    }
+
+    /// Returns the shutdown tracking the handler's background children.
+    pub fn shutdown(&self) -> &Shutdown {
+        &self.shutdown
+    }
+
+    /// Whether the handler is still registered on its net handle.
+    pub fn installed(&self) -> bool {
+        self.handler.strong_count() > 0
+    }
+
+    /// Deregisters the handler, stops job admission, and drains the tracked
+    /// children; reports whether every child stopped within `timeout`.
+    pub async fn stop(&self, timeout: Duration) -> bool {
+        self.net_handle.clear_inbound_handler();
+        self.jobs_runtime.close_admission();
+        self.shutdown.drain(timeout).await
+    }
+}
+
+/// A fixture dropped without `stop` still deregisters its handler: the handler holds the context
+/// that holds the net handle, so a registered one keeps both and their sync folder alive.
+impl Drop for IncomingFixture {
+    fn drop(&mut self) {
+        if self.installed() {
+            self.net_handle.clear_inbound_handler();
+        }
+    }
+}
+
+/// Runs the follow-ups the applies stored, which the applied drain owns. A pass whose leftover
+/// work the drain's timer did not take fails, so it runs again and arms it then.
+pub(crate) async fn settle_followups(context: &DriverContext) -> bool {
+    match drive(SettleAppliedOperation::new(), context).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            warn!(%error, "Queued follow-ups of a document sync were not settled");
+            false
+        }
+    }
+}
+
 #[derive(Debug)]
 struct OperationsInboundHandler {
     context: Arc<DriverContext>,
@@ -225,6 +318,51 @@ impl OperationsInboundHandler {
     }
 }
 
+#[async_trait]
+impl InboundEventHandler for OperationsInboundHandler {
+    #[tracing::instrument(
+        name = "operations.inbound.stream",
+        level = "debug",
+        skip(self, stream),
+        fields(peer = %node_id, alpn = ?alpn)
+    )]
+    async fn handle_incoming_stream(&self, alpn: Alpn, stream: BiStream, node_id: NodeId) {
+        let span = info_span!("net.incoming_stream", peer = %node_id, alpn = ?alpn);
+
+        async move {
+            trace!(event = "stream.received", peer = %node_id, alpn = ?alpn, "Received inbound stream");
+            // Debug poll frames reserve stack for every branch at once, so each
+            // protocol branch is boxed to keep only the active one on the stack.
+            let serve: BoxFuture<'_, ()> = match alpn {
+                Alpn::Bao => Box::pin(async move {
+                    let limits = &self.rocrate_limits;
+                    handle_bao_stream(self.context.as_ref(), limits, stream, node_id).await;
+                }),
+                Alpn::DocumentSync => Box::pin(async move {
+                    self.accept_document_sync(stream, node_id).await;
+                }),
+                Alpn::Metadata
+                | Alpn::Notification
+                | Alpn::Shard
+                | Alpn::Heartbeat
+                | Alpn::JobControl
+                | Alpn::NativeReference => Box::pin(self.serve_peer(alpn, stream, node_id)),
+                Alpn::Dht => {
+                    warn!(peer = %node_id, "Ignoring inbound stream for non-stream ALPN");
+                    return;
+                }
+            };
+            serve.await;
+        }
+        .instrument(span)
+        .await;
+    }
+
+    async fn handle_evicted_documents(&self, documents: Vec<DocumentEvictedDocument>) -> bool {
+        reemit_evicted_documents(self.context.as_ref(), documents).await
+    }
+}
+
 // Coalesces concurrent inbound reconcile triggers: one run in flight, all
 // further triggers fold their topic sets into a single queued re-run.
 #[derive(Debug, Default)]
@@ -315,6 +453,37 @@ impl DocumentReconcileCoalescer {
             .unwrap_or(0);
         (state.queued.len(), state.running, oldest_age_ms)
     }
+}
+
+fn install_inbound_handler(
+    context: Arc<DriverContext>,
+    rocrate_limits: RoCrateLimits,
+    disabled: BTreeSet<Feature>,
+    jobs_runtime: Arc<JobsRuntime>,
+    shutdown: &Shutdown,
+) -> Option<Arc<OperationsInboundHandler>> {
+    let Some(net_handle) = context.net_handle.clone() else {
+        warn!("Cannot initialize inbound handling without net handle");
+        return None;
+    };
+    let has_metadata = context.graph_handle.is_some();
+    let inbound_handler = Arc::new(OperationsInboundHandler::new(
+        context.clone(),
+        rocrate_limits,
+        disabled,
+        jobs_runtime,
+        shutdown.clone(),
+    ));
+
+    net_handle.set_inbound_handler(inbound_handler.clone());
+    if has_metadata {
+        schedule_sync_maintenance(
+            context,
+            Arc::downgrade(&inbound_handler.document_sync_reconcile),
+            shutdown,
+        );
+    }
+    Some(inbound_handler)
 }
 
 // Emits a `queue.lag` line every tick while the coalescer holds queued topics
@@ -434,145 +603,6 @@ async fn reconcile_inbound_topics(
     settled
 }
 
-/// Runs the follow-ups the applies stored, which the applied drain owns. A pass whose leftover
-/// work the drain's timer did not take fails, so it runs again and arms it then.
-pub(crate) async fn settle_followups(context: &DriverContext) -> bool {
-    match drive(SettleAppliedOperation::new(), context).await {
-        Ok(settled) => settled,
-        Err(error) => {
-            warn!(%error, "Queued follow-ups of a document sync were not settled");
-            false
-        }
-    }
-}
-
-/// Lifecycle owner for a test-installed inbound handler: it holds the job
-/// runtime and shutdown the handler runs under, so cleanup can deregister the
-/// handler and drain its maintenance children before storage closes.
-pub struct IncomingFixture {
-    shutdown: Shutdown,
-    jobs_runtime: Arc<JobsRuntime>,
-    net_handle: aruna_p2p::NetHandle,
-    handler: Weak<OperationsInboundHandler>,
-}
-
-impl IncomingFixture {
-    /// Returns the job runtime the installed handler was given.
-    pub fn jobs_runtime(&self) -> Arc<JobsRuntime> {
-        self.jobs_runtime.clone()
-    }
-
-    /// Returns the shutdown tracking the handler's background children.
-    pub fn shutdown(&self) -> &Shutdown {
-        &self.shutdown
-    }
-
-    /// Whether the handler is still registered on its net handle.
-    pub fn installed(&self) -> bool {
-        self.handler.strong_count() > 0
-    }
-
-    /// Deregisters the handler, stops job admission, and drains the tracked
-    /// children; reports whether every child stopped within `timeout`.
-    pub async fn stop(&self, timeout: Duration) -> bool {
-        self.net_handle.clear_inbound_handler();
-        self.jobs_runtime.close_admission();
-        self.shutdown.drain(timeout).await
-    }
-}
-
-/// A fixture dropped without `stop` still deregisters its handler: the handler holds the context
-/// that holds the net handle, so a registered one keeps both and their sync folder alive.
-impl Drop for IncomingFixture {
-    fn drop(&mut self) {
-        if self.installed() {
-            self.net_handle.clear_inbound_handler();
-        }
-    }
-}
-
-/// Installs a handler under fixture-owned lifecycle owners; bind the fixture
-/// and call [`IncomingFixture::stop`] to deregister and drain before dropping
-/// test storage. Startup uses [`initialize_net_holder`] with the node owners.
-#[must_use = "dropping the fixture deregisters its handler"]
-pub fn initialize_incoming_fixture(context: Arc<DriverContext>) -> Option<IncomingFixture> {
-    let net_handle = context.net_handle.clone()?;
-    let shutdown = Shutdown::new();
-    let jobs_runtime = JobsRuntime::new();
-    let handler = install_inbound_handler(
-        context,
-        RoCrateLimits::default(),
-        BTreeSet::new(),
-        jobs_runtime.clone(),
-        &shutdown,
-    )?;
-    Some(IncomingFixture {
-        shutdown,
-        jobs_runtime,
-        net_handle,
-        handler: Arc::downgrade(&handler),
-    })
-}
-
-/// Installs the node's peer handler; `disabled` are the features its operator turned off.
-pub fn initialize_net_holder(
-    context: Arc<DriverContext>,
-    rocrate_limits: RoCrateLimits,
-    disabled: BTreeSet<Feature>,
-    jobs_runtime: Arc<JobsRuntime>,
-    shutdown: &Shutdown,
-) {
-    install_inbound_handler(context, rocrate_limits, disabled, jobs_runtime, shutdown);
-}
-
-fn install_inbound_handler(
-    context: Arc<DriverContext>,
-    rocrate_limits: RoCrateLimits,
-    disabled: BTreeSet<Feature>,
-    jobs_runtime: Arc<JobsRuntime>,
-    shutdown: &Shutdown,
-) -> Option<Arc<OperationsInboundHandler>> {
-    let Some(net_handle) = context.net_handle.clone() else {
-        warn!("Cannot initialize inbound handling without net handle");
-        return None;
-    };
-    let has_metadata = context.graph_handle.is_some();
-    let inbound_handler = Arc::new(OperationsInboundHandler::new(
-        context.clone(),
-        rocrate_limits,
-        disabled,
-        jobs_runtime,
-        shutdown.clone(),
-    ));
-
-    net_handle.set_inbound_handler(inbound_handler.clone());
-    if has_metadata {
-        schedule_sync_maintenance(
-            context,
-            Arc::downgrade(&inbound_handler.document_sync_reconcile),
-            shutdown,
-        );
-    }
-    Some(inbound_handler)
-}
-
-const INBOUND_BAO_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Bounded admission read: a slow store read must not hold the stream open.
-async fn bao_admission(
-    context: &DriverContext,
-    realm_id: RealmId,
-    local: NodeId,
-    peer: NodeId,
-) -> Option<BaoAdmission> {
-    let admission = BaoAdmissionOperation::new(realm_id, local, peer);
-    tokio::time::timeout(INBOUND_BAO_TIMEOUT, drive(admission, context))
-        .await
-        .ok()?
-        .ok()
-        .flatten()
-}
-
 /// The bao plane input: admits the peer, registers the stream, reads its first frame within
 /// bounds and hands the frame to its operation.
 async fn handle_bao_stream(
@@ -646,49 +676,19 @@ async fn handle_bao_stream(
     }
 }
 
-#[async_trait]
-impl InboundEventHandler for OperationsInboundHandler {
-    #[tracing::instrument(
-        name = "operations.inbound.stream",
-        level = "debug",
-        skip(self, stream),
-        fields(peer = %node_id, alpn = ?alpn)
-    )]
-    async fn handle_incoming_stream(&self, alpn: Alpn, stream: BiStream, node_id: NodeId) {
-        let span = info_span!("net.incoming_stream", peer = %node_id, alpn = ?alpn);
-
-        async move {
-            trace!(event = "stream.received", peer = %node_id, alpn = ?alpn, "Received inbound stream");
-            // Debug poll frames reserve stack for every branch at once, so each
-            // protocol branch is boxed to keep only the active one on the stack.
-            let serve: BoxFuture<'_, ()> = match alpn {
-                Alpn::Bao => Box::pin(async move {
-                    let limits = &self.rocrate_limits;
-                    handle_bao_stream(self.context.as_ref(), limits, stream, node_id).await;
-                }),
-                Alpn::DocumentSync => Box::pin(async move {
-                    self.accept_document_sync(stream, node_id).await;
-                }),
-                Alpn::Metadata
-                | Alpn::Notification
-                | Alpn::Shard
-                | Alpn::Heartbeat
-                | Alpn::JobControl
-                | Alpn::NativeReference => Box::pin(self.serve_peer(alpn, stream, node_id)),
-                Alpn::Dht => {
-                    warn!(peer = %node_id, "Ignoring inbound stream for non-stream ALPN");
-                    return;
-                }
-            };
-            serve.await;
-        }
-        .instrument(span)
-        .await;
-    }
-
-    async fn handle_evicted_documents(&self, documents: Vec<DocumentEvictedDocument>) -> bool {
-        reemit_evicted_documents(self.context.as_ref(), documents).await
-    }
+/// Bounded admission read: a slow store read must not hold the stream open.
+async fn bao_admission(
+    context: &DriverContext,
+    realm_id: RealmId,
+    local: NodeId,
+    peer: NodeId,
+) -> Option<BaoAdmission> {
+    let admission = BaoAdmissionOperation::new(realm_id, local, peer);
+    tokio::time::timeout(INBOUND_BAO_TIMEOUT, drive(admission, context))
+        .await
+        .ok()?
+        .ok()
+        .flatten()
 }
 
 /// Re-enqueues payloads from a genesis tie-break eviction as outbox records replaying

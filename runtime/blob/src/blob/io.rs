@@ -48,432 +48,9 @@ use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout, timeout_at};
 use ulid::Ulid;
 
-/// Size and time limits of a hidden spool; other writes have none.
-#[derive(Default)]
-struct WriteLimits {
-    max_bytes: Option<u64>,
-    deadline: Option<StdInstant>,
-    /// Writer chunk that keeps a large object within its provider's part limit.
-    chunk: Option<usize>,
-    /// Fails the write with `PathTaken` when a file is already at the path.
-    if_not_exists: bool,
-    /// The reservation of the path, which must still be the write's own as it completes.
-    held: Option<Held>,
-}
-
-/// How a composed object is written: its chunk size, its compression, whether its path must be
-/// free or still held by this write, and the memory reservation its compression keeps.
-struct ComposeWrite<'a> {
-    chunk: Option<usize>,
-    compression: Compression,
-    if_not_exists: bool,
-    held: Option<&'a Held>,
-    guard: Option<Guard>,
-}
-
-/// Turns original bytes into stored bytes: zstd frames, or one Pithos archive of a bucket key.
-enum Encoder {
-    Frames(FrameEncoder),
-    Pithos(Box<ArchiveEncoder>, BucketKeyRef),
-}
-
-impl Encoder {
-    async fn push(&mut self, bytes: &[u8]) -> Result<Vec<Bytes>, BlobError> {
-        match self {
-            Self::Frames(encoder) => encoder.push(bytes).await,
-            Self::Pithos(encoder, _) => encoder.push(bytes).await,
-        }
-    }
-
-    /// The closing bytes and the stored format; a Pithos content hash must equal `blake3`.
-    /// The share, if any, covers the closing bytes until the writer is closed.
-    async fn finish(self, blake3: &[u8]) -> Result<Closing, BlobError> {
-        match self {
-            Self::Frames(encoder) => {
-                let (pieces, layout) = encoder.finish().await?;
-                let format = StoredFormat {
-                    layout: StoredLayout::Frames(Box::new(layout)),
-                    ..StoredFormat::default()
-                };
-                Ok((pieces, format, None))
-            }
-            Self::Pithos(encoder, key) => {
-                let (pieces, layout, content_hash, share) = encoder.finish().await?;
-                if content_hash != blake3 {
-                    let message = "the Pithos content hash differs from the original bytes";
-                    return Err(BlobError::IntegrityCheckFailed(message.to_string()));
-                }
-                Ok((pieces, StoredFormat::pithos(layout, key), share))
-            }
-        }
-    }
-}
-
-/// Closing bytes of an encoder, the stored format and the reservation covering those bytes.
-type Closing = (Vec<Bytes>, StoredFormat, Option<Share>);
-
 const HIDDEN_LIST_PAGE: usize = 128;
 const HIDDEN_BACKEND_LIMIT: usize = 256;
 const HIDDEN_SOURCE_HOPS: usize = 32;
-
-#[derive(Debug, Deserialize, Serialize)]
-enum HiddenCursor {
-    Objects {
-        backend: BackendRef,
-        bucket: Option<String>,
-        start_after: Option<String>,
-    },
-    Reservations {
-        start_after: Option<Vec<u8>>,
-    },
-}
-
-/// Resolves the requested bounds against the stored size so a range read can
-/// report how many bytes its stream yields.
-fn range_length(range: &impl RangeBounds<u64>, blob_size: u64) -> u64 {
-    let range = clamped_range(range, blob_size);
-    range.end - range.start
-}
-
-/// The requested bounds as a range inside `0..blob_size`.
-fn clamped_range(range: &impl RangeBounds<u64>, blob_size: u64) -> Range<u64> {
-    let start = match range.start_bound() {
-        Bound::Included(start) => *start,
-        Bound::Excluded(start) => start.saturating_add(1),
-        Bound::Unbounded => 0,
-    };
-    let end = match range.end_bound() {
-        Bound::Included(end) => end.saturating_add(1),
-        Bound::Excluded(end) => *end,
-        Bound::Unbounded => blob_size,
-    };
-    let end = end.min(blob_size);
-    start.min(end)..end
-}
-
-/// Tenant writers open with an explicit chunk so a small-chunk stream cannot
-/// exhaust a provider's per-object block ceiling.
-async fn open_writer(
-    operator: &Operator,
-    path: &str,
-    backend: &BackendRef,
-    (chunk, if_not_exists): (Option<usize>, bool),
-) -> Result<opendal::Writer, opendal::Error> {
-    let writer = |chunk| {
-        operator
-            .writer_with(path)
-            .chunk(chunk)
-            .if_not_exists(if_not_exists)
-    };
-    match (backend, chunk) {
-        (_, Some(chunk)) => writer(chunk).await,
-        (BackendRef::Group(_), None) => writer(GROUP_WRITE_CHUNK).await,
-        (BackendRef::Node(_), None) => {
-            let writer = operator.writer_with(path);
-            writer.if_not_exists(if_not_exists).await
-        }
-    }
-}
-
-/// A version id only counts when the backend can read it back; S3 names a suspended one `null`.
-/// GCS generation ids exist without bucket versioning, so they never count.
-pub(super) fn backend_version(operator: &Operator, metadata: &opendal::Metadata) -> Option<String> {
-    if !operator.info().capability().read_with_version {
-        return None;
-    }
-    metadata
-        .version()
-        .filter(|version| *version != "null")
-        .map(str::to_string)
-}
-
-/// Opens `path` at `version` when one is given, else at its newest bytes.
-pub(super) fn reader_at<'a>(
-    operator: &'a Operator,
-    path: &'a str,
-    version: Option<&'a str>,
-) -> impl Future<Output = Result<opendal::Reader, opendal::Error>> + 'a {
-    let reader = operator.reader_with(path);
-    match version.filter(|_| operator.info().capability().read_with_version) {
-        Some(version) => reader.version(version),
-        None => reader,
-    }
-    .into_future()
-}
-
-fn taken(error: &opendal::Error) -> bool {
-    error.kind() == opendal::ErrorKind::ConditionNotMatch
-}
-
-/// Writer chunk for a composition. `None` keeps each input part as one S3 part; other kinds
-/// stream in chunks only as large as their provider's part limit requires. Frames do not
-/// follow the input parts, so on S3 they stream in chunks sized for its 10,000 part limit.
-pub(super) fn compose_chunk(backend: &Backend, total: u64, framed: bool) -> Option<usize> {
-    const MIB: u64 = 1024 * 1024;
-    let limit: u64 = match backend {
-        Backend::S3 | Backend::Group(GroupBackendKind::S3) if !framed => return None,
-        Backend::S3 | Backend::Group(GroupBackendKind::S3) => 10_000,
-        Backend::Group(GroupBackendKind::Azblob | GroupBackendKind::Azdls) => 50_000,
-        Backend::FileSystem
-        | Backend::Group(GroupBackendKind::Gcs | GroupBackendKind::B2 | GroupBackendKind::Fs) => {
-            10_000
-        }
-    };
-    // Raw frames and the frame entries can store a little more than the input.
-    let total = if framed {
-        total.saturating_add(total / 1024).saturating_add(MIB)
-    } else {
-        total
-    };
-    let needed = total.div_ceil(limit).div_ceil(MIB) * MIB;
-    Some(
-        usize::try_from(needed)
-            .unwrap_or(usize::MAX)
-            .max(GROUP_WRITE_CHUNK),
-    )
-}
-
-async fn with_deadline<F, T>(deadline: Option<StdInstant>, future: F) -> Result<T, ()>
-where
-    F: Future<Output = T>,
-{
-    match deadline {
-        Some(deadline) => timeout_at(Instant::from_std(deadline), future)
-            .await
-            .map_err(|_| ()),
-        None => Ok(future.await),
-    }
-}
-
-async fn next_chunk(
-    stream: &mut BackendStream<Result<Bytes, StreamError>>,
-    idle_timeout: Duration,
-) -> Result<Option<Result<Bytes, StreamError>>, BlobError> {
-    timeout(idle_timeout, stream.next())
-        .await
-        .map_err(|_| BlobError::ReadError("blob read idle timeout".to_string()))
-}
-
-struct HiddenReservation {
-    handler: BlobHandler,
-    key: Arc<StdMutex<Option<HiddenBlobKey>>>,
-    location: Option<BackendLocation>,
-    operator: Option<Operator>,
-    storage_path: Option<String>,
-    writer: Option<opendal::Writer>,
-    uncertain: bool,
-    /// A writer future dropped mid-poll by a timeout or cancellation leaves
-    /// opendal's retry layer in a bad state, so the writer must never be polled again.
-    abandoned: bool,
-}
-
-impl HiddenReservation {
-    fn new(handler: BlobHandler) -> Self {
-        Self {
-            handler,
-            key: Arc::new(StdMutex::new(None)),
-            location: None,
-            operator: None,
-            storage_path: None,
-            writer: None,
-            uncertain: false,
-            abandoned: false,
-        }
-    }
-
-    fn set_operator(&mut self, operator: Operator, storage_path: String) {
-        self.operator = Some(operator);
-        self.storage_path = Some(storage_path);
-    }
-
-    fn set_location(&mut self, location: BackendLocation) {
-        self.location = Some(location);
-    }
-
-    fn set_writer(&mut self, writer: opendal::Writer) {
-        self.writer = Some(writer);
-    }
-
-    fn writer_mut(&mut self) -> Option<&mut opendal::Writer> {
-        self.writer.as_mut()
-    }
-
-    fn commit(&mut self) {
-        self.writer = None;
-        if let Ok(mut key) = self.key.lock() {
-            *key = None;
-        }
-    }
-
-    fn finish(&mut self) {
-        self.writer = None;
-    }
-
-    fn mark_uncertain(&mut self) {
-        self.uncertain = true;
-    }
-
-    fn mark_abandoned(&mut self) {
-        self.abandoned = true;
-    }
-
-    fn mark_settled(&mut self) {
-        self.abandoned = false;
-    }
-
-    /// The backend refused a conditional write; the file at the path is not ours to delete.
-    async fn path_taken(&mut self) -> BlobEvent {
-        let (abandoned, limit) = (self.abandoned, self.handler.io_timeout());
-        if let Some(writer) = self.writer.as_mut().filter(|_| !abandoned) {
-            let _ = abort_partial_writer(writer, limit).await;
-        }
-        self.writer = None;
-        BlobEvent::Error(BlobError::PathTaken)
-    }
-
-    /// Boxed, so each failure exit of a write keeps only a pointer in the caller's stack frame.
-    fn fail(&mut self, error: BlobError) -> BoxFuture<'_, BlobEvent> {
-        Box::pin(async move {
-            match self.abort().await {
-                Ok(()) => BlobEvent::Error(error),
-                Err(cleanup) => {
-                    let plain = self.key.lock().map_or(true, |key| key.is_none());
-                    match (plain, self.location.clone()) {
-                        (true, Some(location)) => BlobEvent::Error(BlobError::WriteCleanup {
-                            location,
-                            message: cleanup.to_string(),
-                        }),
-                        _ => BlobEvent::Error(cleanup),
-                    }
-                }
-            }
-        })
-    }
-
-    fn fail_close(&mut self, error: BlobError) -> BoxFuture<'_, BlobEvent> {
-        Box::pin(async move {
-            self.mark_uncertain();
-            let cleanup = self.abort().await;
-            let Some(location) = self.location.clone() else {
-                return match cleanup {
-                    Ok(()) => BlobEvent::Error(error),
-                    Err(cleanup) => BlobEvent::Error(cleanup),
-                };
-            };
-            BlobEvent::Error(BlobError::WriteCleanup {
-                location,
-                message: match cleanup {
-                    Ok(()) => error.to_string(),
-                    Err(cleanup) => format!("{error}; {cleanup}"),
-                },
-            })
-        })
-    }
-
-    async fn abort(&mut self) -> Result<(), BlobError> {
-        let handler = self.handler.clone();
-        let operator = self.operator.clone();
-        let storage_path = self.storage_path.clone();
-        let abandoned = self.abandoned;
-        let cleanup = if self.writer.is_some() {
-            let cleanup = handler
-                .clean_partial(
-                    self.writer.as_mut(),
-                    abandoned,
-                    operator.as_ref(),
-                    storage_path.as_deref(),
-                    self.location.as_ref(),
-                )
-                .await;
-            if cleanup.is_ok() {
-                self.writer = None;
-            }
-            cleanup
-        } else if !self.uncertain {
-            handler
-                .clean_partial(
-                    None,
-                    abandoned,
-                    operator.as_ref(),
-                    storage_path.as_deref(),
-                    self.location.as_ref(),
-                )
-                .await
-        } else {
-            Ok(())
-        };
-        // Capacity is released even if cleanup fails; the reclaim sweep
-        // collects the leftover object.
-        let released = match self.key.lock().ok().and_then(|key| key.clone()) {
-            Some(key) if !self.uncertain => {
-                let released = handler.release_hidden(&key).await;
-                if released.is_ok()
-                    && let Ok(mut current) = self.key.lock()
-                {
-                    *current = None;
-                }
-                released
-            }
-            _ => Ok(()),
-        };
-        cleanup.and(released)
-    }
-
-    fn key_slot(&self) -> Arc<StdMutex<Option<HiddenBlobKey>>> {
-        Arc::clone(&self.key)
-    }
-}
-
-impl Drop for HiddenReservation {
-    fn drop(&mut self) {
-        if self.key.lock().map_or(true, |key| key.is_none()) && self.writer.is_none() {
-            return;
-        }
-        if self.writer.is_none() {
-            tracing::warn!("hidden blob cleanup deferred to the orphan sweep");
-            return;
-        }
-        let handler = self.handler.clone();
-        let Ok(permit) = handler.spool_slots.clone().try_acquire_owned() else {
-            tracing::warn!("hidden blob cleanup deferred to the orphan sweep");
-            return;
-        };
-        let Ok(runtime) = Handle::try_current() else {
-            tracing::error!("cannot schedule hidden blob cleanup without a runtime");
-            return;
-        };
-        let key = self.key.lock().ok().and_then(|key| key.clone());
-        let mut writer = self.writer.take();
-        let operator = self.operator.clone();
-        let storage_path = self.storage_path.clone();
-        let location = self.location.clone();
-        let abandoned = self.abandoned;
-        let uncertain = self.uncertain;
-        runtime.spawn(async move {
-            // A failed cleanup must not strand the reservation, so the release
-            // below runs either way and the reclaim sweep collects the object.
-            if let Err(error) = handler
-                .clean_partial(
-                    writer.as_mut(),
-                    abandoned,
-                    operator.as_ref(),
-                    storage_path.as_deref(),
-                    location.as_ref(),
-                )
-                .await
-            {
-                tracing::error!(%error, "failed to clean cancelled hidden blob");
-            }
-            if !uncertain
-                && let Some(key) = key
-                && let Err(error) = handler.release_hidden(&key).await
-            {
-                tracing::error!(%error, "failed to release cancelled hidden blob");
-            }
-            drop(permit);
-        });
-    }
-}
 
 impl BlobHandler {
     pub(super) async fn write_stream(
@@ -2347,6 +1924,429 @@ impl BlobHandler {
         }
         BlobEvent::DeleteFinished
     }
+}
+
+/// A version id only counts when the backend can read it back; S3 names a suspended one `null`.
+/// GCS generation ids exist without bucket versioning, so they never count.
+pub(super) fn backend_version(operator: &Operator, metadata: &opendal::Metadata) -> Option<String> {
+    if !operator.info().capability().read_with_version {
+        return None;
+    }
+    metadata
+        .version()
+        .filter(|version| *version != "null")
+        .map(str::to_string)
+}
+
+/// Opens `path` at `version` when one is given, else at its newest bytes.
+pub(super) fn reader_at<'a>(
+    operator: &'a Operator,
+    path: &'a str,
+    version: Option<&'a str>,
+) -> impl Future<Output = Result<opendal::Reader, opendal::Error>> + 'a {
+    let reader = operator.reader_with(path);
+    match version.filter(|_| operator.info().capability().read_with_version) {
+        Some(version) => reader.version(version),
+        None => reader,
+    }
+    .into_future()
+}
+
+/// Writer chunk for a composition. `None` keeps each input part as one S3 part; other kinds
+/// stream in chunks only as large as their provider's part limit requires. Frames do not
+/// follow the input parts, so on S3 they stream in chunks sized for its 10,000 part limit.
+pub(super) fn compose_chunk(backend: &Backend, total: u64, framed: bool) -> Option<usize> {
+    const MIB: u64 = 1024 * 1024;
+    let limit: u64 = match backend {
+        Backend::S3 | Backend::Group(GroupBackendKind::S3) if !framed => return None,
+        Backend::S3 | Backend::Group(GroupBackendKind::S3) => 10_000,
+        Backend::Group(GroupBackendKind::Azblob | GroupBackendKind::Azdls) => 50_000,
+        Backend::FileSystem
+        | Backend::Group(GroupBackendKind::Gcs | GroupBackendKind::B2 | GroupBackendKind::Fs) => {
+            10_000
+        }
+    };
+    // Raw frames and the frame entries can store a little more than the input.
+    let total = if framed {
+        total.saturating_add(total / 1024).saturating_add(MIB)
+    } else {
+        total
+    };
+    let needed = total.div_ceil(limit).div_ceil(MIB) * MIB;
+    Some(
+        usize::try_from(needed)
+            .unwrap_or(usize::MAX)
+            .max(GROUP_WRITE_CHUNK),
+    )
+}
+
+/// Size and time limits of a hidden spool; other writes have none.
+#[derive(Default)]
+struct WriteLimits {
+    max_bytes: Option<u64>,
+    deadline: Option<StdInstant>,
+    /// Writer chunk that keeps a large object within its provider's part limit.
+    chunk: Option<usize>,
+    /// Fails the write with `PathTaken` when a file is already at the path.
+    if_not_exists: bool,
+    /// The reservation of the path, which must still be the write's own as it completes.
+    held: Option<Held>,
+}
+
+/// How a composed object is written: its chunk size, its compression, whether its path must be
+/// free or still held by this write, and the memory reservation its compression keeps.
+struct ComposeWrite<'a> {
+    chunk: Option<usize>,
+    compression: Compression,
+    if_not_exists: bool,
+    held: Option<&'a Held>,
+    guard: Option<Guard>,
+}
+
+/// Turns original bytes into stored bytes: zstd frames, or one Pithos archive of a bucket key.
+enum Encoder {
+    Frames(FrameEncoder),
+    Pithos(Box<ArchiveEncoder>, BucketKeyRef),
+}
+
+impl Encoder {
+    async fn push(&mut self, bytes: &[u8]) -> Result<Vec<Bytes>, BlobError> {
+        match self {
+            Self::Frames(encoder) => encoder.push(bytes).await,
+            Self::Pithos(encoder, _) => encoder.push(bytes).await,
+        }
+    }
+
+    /// The closing bytes and the stored format; a Pithos content hash must equal `blake3`.
+    /// The share, if any, covers the closing bytes until the writer is closed.
+    async fn finish(self, blake3: &[u8]) -> Result<Closing, BlobError> {
+        match self {
+            Self::Frames(encoder) => {
+                let (pieces, layout) = encoder.finish().await?;
+                let format = StoredFormat {
+                    layout: StoredLayout::Frames(Box::new(layout)),
+                    ..StoredFormat::default()
+                };
+                Ok((pieces, format, None))
+            }
+            Self::Pithos(encoder, key) => {
+                let (pieces, layout, content_hash, share) = encoder.finish().await?;
+                if content_hash != blake3 {
+                    let message = "the Pithos content hash differs from the original bytes";
+                    return Err(BlobError::IntegrityCheckFailed(message.to_string()));
+                }
+                Ok((pieces, StoredFormat::pithos(layout, key), share))
+            }
+        }
+    }
+}
+
+/// Closing bytes of an encoder, the stored format and the reservation covering those bytes.
+type Closing = (Vec<Bytes>, StoredFormat, Option<Share>);
+
+#[derive(Debug, Deserialize, Serialize)]
+enum HiddenCursor {
+    Objects {
+        backend: BackendRef,
+        bucket: Option<String>,
+        start_after: Option<String>,
+    },
+    Reservations {
+        start_after: Option<Vec<u8>>,
+    },
+}
+
+struct HiddenReservation {
+    handler: BlobHandler,
+    key: Arc<StdMutex<Option<HiddenBlobKey>>>,
+    location: Option<BackendLocation>,
+    operator: Option<Operator>,
+    storage_path: Option<String>,
+    writer: Option<opendal::Writer>,
+    uncertain: bool,
+    /// A writer future dropped mid-poll by a timeout or cancellation leaves
+    /// opendal's retry layer in a bad state, so the writer must never be polled again.
+    abandoned: bool,
+}
+
+impl HiddenReservation {
+    fn new(handler: BlobHandler) -> Self {
+        Self {
+            handler,
+            key: Arc::new(StdMutex::new(None)),
+            location: None,
+            operator: None,
+            storage_path: None,
+            writer: None,
+            uncertain: false,
+            abandoned: false,
+        }
+    }
+
+    fn set_operator(&mut self, operator: Operator, storage_path: String) {
+        self.operator = Some(operator);
+        self.storage_path = Some(storage_path);
+    }
+
+    fn set_location(&mut self, location: BackendLocation) {
+        self.location = Some(location);
+    }
+
+    fn set_writer(&mut self, writer: opendal::Writer) {
+        self.writer = Some(writer);
+    }
+
+    fn writer_mut(&mut self) -> Option<&mut opendal::Writer> {
+        self.writer.as_mut()
+    }
+
+    fn commit(&mut self) {
+        self.writer = None;
+        if let Ok(mut key) = self.key.lock() {
+            *key = None;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.writer = None;
+    }
+
+    fn mark_uncertain(&mut self) {
+        self.uncertain = true;
+    }
+
+    fn mark_abandoned(&mut self) {
+        self.abandoned = true;
+    }
+
+    fn mark_settled(&mut self) {
+        self.abandoned = false;
+    }
+
+    /// The backend refused a conditional write; the file at the path is not ours to delete.
+    async fn path_taken(&mut self) -> BlobEvent {
+        let (abandoned, limit) = (self.abandoned, self.handler.io_timeout());
+        if let Some(writer) = self.writer.as_mut().filter(|_| !abandoned) {
+            let _ = abort_partial_writer(writer, limit).await;
+        }
+        self.writer = None;
+        BlobEvent::Error(BlobError::PathTaken)
+    }
+
+    /// Boxed, so each failure exit of a write keeps only a pointer in the caller's stack frame.
+    fn fail(&mut self, error: BlobError) -> BoxFuture<'_, BlobEvent> {
+        Box::pin(async move {
+            match self.abort().await {
+                Ok(()) => BlobEvent::Error(error),
+                Err(cleanup) => {
+                    let plain = self.key.lock().map_or(true, |key| key.is_none());
+                    match (plain, self.location.clone()) {
+                        (true, Some(location)) => BlobEvent::Error(BlobError::WriteCleanup {
+                            location,
+                            message: cleanup.to_string(),
+                        }),
+                        _ => BlobEvent::Error(cleanup),
+                    }
+                }
+            }
+        })
+    }
+
+    fn fail_close(&mut self, error: BlobError) -> BoxFuture<'_, BlobEvent> {
+        Box::pin(async move {
+            self.mark_uncertain();
+            let cleanup = self.abort().await;
+            let Some(location) = self.location.clone() else {
+                return match cleanup {
+                    Ok(()) => BlobEvent::Error(error),
+                    Err(cleanup) => BlobEvent::Error(cleanup),
+                };
+            };
+            BlobEvent::Error(BlobError::WriteCleanup {
+                location,
+                message: match cleanup {
+                    Ok(()) => error.to_string(),
+                    Err(cleanup) => format!("{error}; {cleanup}"),
+                },
+            })
+        })
+    }
+
+    async fn abort(&mut self) -> Result<(), BlobError> {
+        let handler = self.handler.clone();
+        let operator = self.operator.clone();
+        let storage_path = self.storage_path.clone();
+        let abandoned = self.abandoned;
+        let cleanup = if self.writer.is_some() {
+            let cleanup = handler
+                .clean_partial(
+                    self.writer.as_mut(),
+                    abandoned,
+                    operator.as_ref(),
+                    storage_path.as_deref(),
+                    self.location.as_ref(),
+                )
+                .await;
+            if cleanup.is_ok() {
+                self.writer = None;
+            }
+            cleanup
+        } else if !self.uncertain {
+            handler
+                .clean_partial(
+                    None,
+                    abandoned,
+                    operator.as_ref(),
+                    storage_path.as_deref(),
+                    self.location.as_ref(),
+                )
+                .await
+        } else {
+            Ok(())
+        };
+        // Capacity is released even if cleanup fails; the reclaim sweep
+        // collects the leftover object.
+        let released = match self.key.lock().ok().and_then(|key| key.clone()) {
+            Some(key) if !self.uncertain => {
+                let released = handler.release_hidden(&key).await;
+                if released.is_ok()
+                    && let Ok(mut current) = self.key.lock()
+                {
+                    *current = None;
+                }
+                released
+            }
+            _ => Ok(()),
+        };
+        cleanup.and(released)
+    }
+
+    fn key_slot(&self) -> Arc<StdMutex<Option<HiddenBlobKey>>> {
+        Arc::clone(&self.key)
+    }
+}
+
+impl Drop for HiddenReservation {
+    fn drop(&mut self) {
+        if self.key.lock().map_or(true, |key| key.is_none()) && self.writer.is_none() {
+            return;
+        }
+        if self.writer.is_none() {
+            tracing::warn!("hidden blob cleanup deferred to the orphan sweep");
+            return;
+        }
+        let handler = self.handler.clone();
+        let Ok(permit) = handler.spool_slots.clone().try_acquire_owned() else {
+            tracing::warn!("hidden blob cleanup deferred to the orphan sweep");
+            return;
+        };
+        let Ok(runtime) = Handle::try_current() else {
+            tracing::error!("cannot schedule hidden blob cleanup without a runtime");
+            return;
+        };
+        let key = self.key.lock().ok().and_then(|key| key.clone());
+        let mut writer = self.writer.take();
+        let operator = self.operator.clone();
+        let storage_path = self.storage_path.clone();
+        let location = self.location.clone();
+        let abandoned = self.abandoned;
+        let uncertain = self.uncertain;
+        runtime.spawn(async move {
+            // A failed cleanup must not strand the reservation, so the release
+            // below runs either way and the reclaim sweep collects the object.
+            if let Err(error) = handler
+                .clean_partial(
+                    writer.as_mut(),
+                    abandoned,
+                    operator.as_ref(),
+                    storage_path.as_deref(),
+                    location.as_ref(),
+                )
+                .await
+            {
+                tracing::error!(%error, "failed to clean cancelled hidden blob");
+            }
+            if !uncertain
+                && let Some(key) = key
+                && let Err(error) = handler.release_hidden(&key).await
+            {
+                tracing::error!(%error, "failed to release cancelled hidden blob");
+            }
+            drop(permit);
+        });
+    }
+}
+
+/// Resolves the requested bounds against the stored size so a range read can
+/// report how many bytes its stream yields.
+fn range_length(range: &impl RangeBounds<u64>, blob_size: u64) -> u64 {
+    let range = clamped_range(range, blob_size);
+    range.end - range.start
+}
+
+/// The requested bounds as a range inside `0..blob_size`.
+fn clamped_range(range: &impl RangeBounds<u64>, blob_size: u64) -> Range<u64> {
+    let start = match range.start_bound() {
+        Bound::Included(start) => *start,
+        Bound::Excluded(start) => start.saturating_add(1),
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(end) => end.saturating_add(1),
+        Bound::Excluded(end) => *end,
+        Bound::Unbounded => blob_size,
+    };
+    let end = end.min(blob_size);
+    start.min(end)..end
+}
+
+/// Tenant writers open with an explicit chunk so a small-chunk stream cannot
+/// exhaust a provider's per-object block ceiling.
+async fn open_writer(
+    operator: &Operator,
+    path: &str,
+    backend: &BackendRef,
+    (chunk, if_not_exists): (Option<usize>, bool),
+) -> Result<opendal::Writer, opendal::Error> {
+    let writer = |chunk| {
+        operator
+            .writer_with(path)
+            .chunk(chunk)
+            .if_not_exists(if_not_exists)
+    };
+    match (backend, chunk) {
+        (_, Some(chunk)) => writer(chunk).await,
+        (BackendRef::Group(_), None) => writer(GROUP_WRITE_CHUNK).await,
+        (BackendRef::Node(_), None) => {
+            let writer = operator.writer_with(path);
+            writer.if_not_exists(if_not_exists).await
+        }
+    }
+}
+
+fn taken(error: &opendal::Error) -> bool {
+    error.kind() == opendal::ErrorKind::ConditionNotMatch
+}
+
+async fn with_deadline<F, T>(deadline: Option<StdInstant>, future: F) -> Result<T, ()>
+where
+    F: Future<Output = T>,
+{
+    match deadline {
+        Some(deadline) => timeout_at(Instant::from_std(deadline), future)
+            .await
+            .map_err(|_| ()),
+        None => Ok(future.await),
+    }
+}
+
+async fn next_chunk(
+    stream: &mut BackendStream<Result<Bytes, StreamError>>,
+    idle_timeout: Duration,
+) -> Result<Option<Result<Bytes, StreamError>>, BlobError> {
+    timeout(idle_timeout, stream.next())
+        .await
+        .map_err(|_| BlobError::ReadError("blob read idle timeout".to_string()))
 }
 
 /// OpenDAL's list limit is only a per-request hint, so one page is bounded

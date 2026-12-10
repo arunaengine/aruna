@@ -19,81 +19,6 @@ use crate::xlsx::{MAX_ROWS, SheetWriter};
 /// Arrow bytes a whole-file inline format holds per byte of its cap before it stops reading.
 const HELD_FACTOR: u64 = 4;
 
-pub(crate) fn failed(error: impl std::fmt::Display) -> QueryError {
-    QueryError::Failed(error.to_string())
-}
-
-pub(crate) fn columns(schema: &Schema) -> Vec<ColumnInfo> {
-    (schema.fields().iter())
-        .map(|field| ColumnInfo {
-            name: field.name().clone(),
-            data_type: field.data_type().to_string(),
-            nullable: field.is_nullable(),
-        })
-        .collect()
-}
-
-/// One JSON object per row of `batch`.
-pub(crate) fn json_lines(batch: &RecordBatch) -> Result<Vec<Vec<u8>>, QueryError> {
-    let mut buffer = Vec::new();
-    let mut writer = datafusion::arrow::json::LineDelimitedWriter::new(&mut buffer);
-    writer.write(batch).map_err(failed)?;
-    writer.finish().map_err(failed)?;
-    drop(writer);
-    Ok((buffer.split(|byte| *byte == b'\n'))
-        .filter(|line| !line.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect())
-}
-
-/// Encodes whole batches in a stored result format.
-pub(crate) fn encode_all(
-    schema: &Arc<Schema>,
-    batches: &[RecordBatch],
-    format: ResultFormat,
-) -> Result<Vec<u8>, QueryError> {
-    let mut encoder = StreamEncoder::new(schema, format)?;
-    let mut bytes = Vec::new();
-    for batch in batches {
-        bytes.extend(encoder.write(batch)?);
-    }
-    bytes.extend(encoder.finish()?);
-    Ok(bytes)
-}
-
-/// The bytes a format writer produced since they were last taken.
-#[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Shared {
-    fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-}
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let mut buffer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        buffer.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-enum Sink {
-    Parquet(datafusion::parquet::arrow::ArrowWriter<Shared>),
-    Csv(datafusion::arrow::csv::Writer<Shared>),
-    Ipc(datafusion::arrow::ipc::writer::FileWriter<Shared>),
-    Json {
-        rows: u64,
-    },
-    /// A workbook is written whole once the rows end.
-    Xlsx(Box<SheetWriter>),
-}
-
 /// Encodes a stored result one batch at a time, so only a batch and the format's own buffer
 /// are in memory while the bytes go out.
 pub(crate) struct StreamEncoder {
@@ -163,16 +88,46 @@ impl StreamEncoder {
     }
 }
 
-fn json_array<'b>(lines: impl Iterator<Item = &'b Vec<u8>>) -> Vec<u8> {
-    let mut array = vec![b'['];
-    for (index, line) in lines.enumerate() {
-        if index > 0 {
-            array.push(b',');
-        }
-        array.extend_from_slice(line);
+pub(crate) fn failed(error: impl std::fmt::Display) -> QueryError {
+    QueryError::Failed(error.to_string())
+}
+
+pub(crate) fn columns(schema: &Schema) -> Vec<ColumnInfo> {
+    (schema.fields().iter())
+        .map(|field| ColumnInfo {
+            name: field.name().clone(),
+            data_type: field.data_type().to_string(),
+            nullable: field.is_nullable(),
+        })
+        .collect()
+}
+
+/// One JSON object per row of `batch`.
+pub(crate) fn json_lines(batch: &RecordBatch) -> Result<Vec<Vec<u8>>, QueryError> {
+    let mut buffer = Vec::new();
+    let mut writer = datafusion::arrow::json::LineDelimitedWriter::new(&mut buffer);
+    writer.write(batch).map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    drop(writer);
+    Ok((buffer.split(|byte| *byte == b'\n'))
+        .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Encodes whole batches in a stored result format.
+pub(crate) fn encode_all(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    format: ResultFormat,
+) -> Result<Vec<u8>, QueryError> {
+    let mut encoder = StreamEncoder::new(schema, format)?;
+    let mut bytes = Vec::new();
+    for batch in batches {
+        bytes.extend(encoder.write(batch)?);
     }
-    array.push(b']');
-    array
+    bytes.extend(encoder.finish()?);
+    Ok(bytes)
 }
 
 /// Streams the rows and keeps as many as fit `cap` encoded bytes, stopping at the first row
@@ -196,6 +151,39 @@ pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> 
         row_count,
         truncated,
     })
+}
+
+/// The bytes a format writer produced since they were last taken.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Shared {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut buffer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        buffer.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum Sink {
+    Parquet(datafusion::parquet::arrow::ArrowWriter<Shared>),
+    Csv(datafusion::arrow::csv::Writer<Shared>),
+    Ipc(datafusion::arrow::ipc::writer::FileWriter<Shared>),
+    Json {
+        rows: u64,
+    },
+    /// A workbook is written whole once the rows end.
+    Xlsx(Box<SheetWriter>),
 }
 
 /// Rows accepted under a byte cap, in the inline format.
@@ -356,6 +344,18 @@ impl InlineFit {
             rows /= 2;
         }
     }
+}
+
+fn json_array<'b>(lines: impl Iterator<Item = &'b Vec<u8>>) -> Vec<u8> {
+    let mut array = vec![b'['];
+    for (index, line) in lines.enumerate() {
+        if index > 0 {
+            array.push(b',');
+        }
+        array.extend_from_slice(line);
+    }
+    array.push(b']');
+    array
 }
 
 /// The first `rows` rows of `batches`.

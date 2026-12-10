@@ -18,12 +18,78 @@ use crate::wire::WireTask;
 /// The store of one bucket the worker may read.
 pub type Stores<'a> = &'a dyn Fn(&str) -> Result<Arc<dyn ObjectStore>, QueryError>;
 
-fn refused(reason: impl Into<String>) -> QueryError {
-    QueryError::Refused(reason.into())
-}
-
-fn broken(error: impl std::fmt::Display) -> QueryError {
-    QueryError::Failed(error.to_string())
+/// The planned job of `plan`, reading each bucket through `stores`.
+pub async fn plan_job(
+    stores: Stores<'_>,
+    node_id: NodeId,
+    plan: &JobPlan,
+) -> Result<QueryOutput, QueryError> {
+    let mut planner = Planner {
+        node_id,
+        staged: Vec::new(),
+        planned: Vec::new(),
+    };
+    let (mut base_snapshot_id, mut replaced) = (None, Vec::new());
+    let task = match plan {
+        JobPlan::Sql { sql, tables } => {
+            let mut planned = Vec::with_capacity(tables.len());
+            for table in tables {
+                planned.push(planner.table(stores, table).await?);
+            }
+            JobTask::Sql {
+                sql: sql.clone(),
+                tables: planned,
+            }
+        }
+        JobPlan::Ingest {
+            source,
+            target,
+            sort_by,
+            lookup,
+            target_bytes,
+        } => {
+            let table = open_table(stores(&target.bucket)?, target).await?;
+            check_job_target(table.metadata())?;
+            let schema = table.metadata().current_schema();
+            let named = sort_by.iter().chain(lookup);
+            if let Some(missing) = named
+                .into_iter()
+                .find(|c| schema.field_by_name(c).is_none())
+            {
+                return Err(refused(format!("the table has no column {missing}")));
+            }
+            JobTask::Ingest {
+                source: planner.table(stores, source).await?,
+                sort_by: sort_by.clone(),
+                lookup: lookup.clone(),
+                target_bytes: *target_bytes,
+                schema: Some(serde_json::to_string(schema.as_ref()).map_err(broken)?),
+            }
+        }
+        JobPlan::Compact {
+            table,
+            target_bytes,
+        } => {
+            let (tasks, files, base, data) = scan_plan(stores, table, &mut planner).await?;
+            (base_snapshot_id, replaced) = (Some(base), data);
+            JobTask::Compact {
+                tasks,
+                files,
+                target_bytes: *target_bytes,
+            }
+        }
+    };
+    let spec = JobSpec {
+        protocol: JOB_PROTOCOL,
+        inputs: planner.staged,
+        task,
+    };
+    Ok(QueryOutput::Planned {
+        spec: serde_json::to_string(&spec).map_err(broken)?,
+        inputs: planner.planned,
+        base_snapshot_id,
+        replaced,
+    })
 }
 
 /// The inputs a job stages, in index order.
@@ -111,78 +177,12 @@ impl Planner {
     }
 }
 
-/// The planned job of `plan`, reading each bucket through `stores`.
-pub async fn plan_job(
-    stores: Stores<'_>,
-    node_id: NodeId,
-    plan: &JobPlan,
-) -> Result<QueryOutput, QueryError> {
-    let mut planner = Planner {
-        node_id,
-        staged: Vec::new(),
-        planned: Vec::new(),
-    };
-    let (mut base_snapshot_id, mut replaced) = (None, Vec::new());
-    let task = match plan {
-        JobPlan::Sql { sql, tables } => {
-            let mut planned = Vec::with_capacity(tables.len());
-            for table in tables {
-                planned.push(planner.table(stores, table).await?);
-            }
-            JobTask::Sql {
-                sql: sql.clone(),
-                tables: planned,
-            }
-        }
-        JobPlan::Ingest {
-            source,
-            target,
-            sort_by,
-            lookup,
-            target_bytes,
-        } => {
-            let table = open_table(stores(&target.bucket)?, target).await?;
-            check_job_target(table.metadata())?;
-            let schema = table.metadata().current_schema();
-            let named = sort_by.iter().chain(lookup);
-            if let Some(missing) = named
-                .into_iter()
-                .find(|c| schema.field_by_name(c).is_none())
-            {
-                return Err(refused(format!("the table has no column {missing}")));
-            }
-            JobTask::Ingest {
-                source: planner.table(stores, source).await?,
-                sort_by: sort_by.clone(),
-                lookup: lookup.clone(),
-                target_bytes: *target_bytes,
-                schema: Some(serde_json::to_string(schema.as_ref()).map_err(broken)?),
-            }
-        }
-        JobPlan::Compact {
-            table,
-            target_bytes,
-        } => {
-            let (tasks, files, base, data) = scan_plan(stores, table, &mut planner).await?;
-            (base_snapshot_id, replaced) = (Some(base), data);
-            JobTask::Compact {
-                tasks,
-                files,
-                target_bytes: *target_bytes,
-            }
-        }
-    };
-    let spec = JobSpec {
-        protocol: JOB_PROTOCOL,
-        inputs: planner.staged,
-        task,
-    };
-    Ok(QueryOutput::Planned {
-        spec: serde_json::to_string(&spec).map_err(broken)?,
-        inputs: planner.planned,
-        base_snapshot_id,
-        replaced,
-    })
+fn refused(reason: impl Into<String>) -> QueryError {
+    QueryError::Refused(reason.into())
+}
+
+fn broken(error: impl std::fmt::Display) -> QueryError {
+    QueryError::Failed(error.to_string())
 }
 
 type ScanPlan = (Vec<WireTask>, HashMap<String, usize>, i64, Vec<String>);

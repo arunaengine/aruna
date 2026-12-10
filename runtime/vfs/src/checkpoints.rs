@@ -44,113 +44,6 @@ pub(crate) struct Promotion {
     pub(crate) old_generation: Option<u64>,
 }
 
-pub(crate) fn sealed_name(stage_id: Ulid, generation: u64) -> String {
-    format!("chk-{stage_id}-{generation}.bin")
-}
-
-fn draft_name(stage_id: Ulid, generation: u64) -> String {
-    format!("chk-{stage_id}-{generation}.tmp")
-}
-
-/// Parses a checkpoint file name into its stage, generation and whether it is sealed.
-pub(crate) fn parse_name(name: &str) -> Option<(Ulid, u64, bool)> {
-    let rest = name.strip_prefix("chk-")?;
-    let (rest, sealed) = match rest.strip_suffix(".bin") {
-        Some(rest) => (rest, true),
-        None => (rest.strip_suffix(".tmp")?, false),
-    };
-    let (stage_id, generation) = rest.split_once('-')?;
-    Some((
-        Ulid::from_string(stage_id).ok()?,
-        generation.parse().ok()?,
-        sealed,
-    ))
-}
-
-/// Copies `[start, end)` of `source` to the same offsets of `target`, one chunk at a time.
-fn copy_range(source: &mut File, target: &mut File, start: u64, end: u64) -> std::io::Result<()> {
-    let mut offset = start;
-    while offset < end {
-        let length = COPY_CHUNK.min(end - offset);
-        let data = read_range(source, offset, length)?;
-        target.seek(SeekFrom::Start(offset))?;
-        target.write_all(&data)?;
-        offset += length;
-    }
-    Ok(())
-}
-
-/// What sealing writes on top of the base chunks already filled in.
-struct SealPlan {
-    draft: PathBuf,
-    sealed: PathBuf,
-    root: PathBuf,
-    prior: Option<(PathBuf, u64)>,
-    volatile: PathBuf,
-    extents: Extents,
-    size: u64,
-}
-
-/// A draft claim from begin until its file exists; dropping it armed ends the claim.
-struct DraftClaim {
-    shared: Arc<Shared>,
-    scope: BucketScope,
-    instance_id: u64,
-    key: (Ulid, u64),
-    armed: bool,
-}
-
-impl Drop for DraftClaim {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut state = self.shared.state.lock();
-            end_claim(&mut state, &self.scope, self.instance_id, self.key);
-        }
-    }
-}
-
-/// Ends the claim of an instance on draft `key` and gives back its charge; false if not held.
-fn end_claim(state: &mut State, scope: &BucketScope, instance_id: u64, key: (Ulid, u64)) -> bool {
-    let Ok(instance) = instance_mut(state, scope, instance_id) else {
-        return false;
-    };
-    if instance.draft != Some(key) {
-        return false;
-    }
-    instance.draft = None;
-    if let Some(checkpoint) = state.checkpoints.remove(&key) {
-        state.budget.release(checkpoint.group_id, checkpoint.bytes);
-    }
-    true
-}
-
-/// Whether `instance` reads, names or claims the generation `key`.
-pub(crate) fn references(instance: &Instance, key: (Ulid, u64)) -> bool {
-    let sealed = (instance.stage.sealed)
-        .is_some_and(|sealed| sealed.stage_id == key.0 && sealed.generation == key.1);
-    let named = instance.stage_id == Some(key.0) && instance.generation == key.1;
-    sealed || named || instance.draft == Some(key)
-}
-
-fn seal_file(plan: &SealPlan) -> std::io::Result<()> {
-    let mut target = OpenOptions::new().write(true).open(&plan.draft)?;
-    if let Some((prior, limit)) = &plan.prior {
-        let mut source = File::open(prior)?;
-        copy_range(&mut source, &mut target, 0, (*limit).min(plan.size))?;
-    }
-    if !plan.extents.is_empty() {
-        let mut source = File::open(&plan.volatile)?;
-        for (start, end) in plan.extents.ranges() {
-            copy_range(&mut source, &mut target, *start, (*end).min(plan.size))?;
-        }
-    }
-    target.set_len(plan.size)?;
-    target.sync_data()?;
-    drop(target);
-    std::fs::rename(&plan.draft, &plan.sealed)?;
-    crate::sync_folder(&plan.root)
-}
-
 impl VfsHandle {
     /// Claims the one draft of the instance and charges its full size before creating its file,
     /// so a concurrent begin conflicts and the previous generation stays intact on no space.
@@ -633,6 +526,82 @@ impl VfsHandle {
     }
 }
 
+pub(crate) fn sealed_name(stage_id: Ulid, generation: u64) -> String {
+    format!("chk-{stage_id}-{generation}.bin")
+}
+
+/// Parses a checkpoint file name into its stage, generation and whether it is sealed.
+pub(crate) fn parse_name(name: &str) -> Option<(Ulid, u64, bool)> {
+    let rest = name.strip_prefix("chk-")?;
+    let (rest, sealed) = match rest.strip_suffix(".bin") {
+        Some(rest) => (rest, true),
+        None => (rest.strip_suffix(".tmp")?, false),
+    };
+    let (stage_id, generation) = rest.split_once('-')?;
+    Some((
+        Ulid::from_string(stage_id).ok()?,
+        generation.parse().ok()?,
+        sealed,
+    ))
+}
+
+/// Whether `instance` reads, names or claims the generation `key`.
+pub(crate) fn references(instance: &Instance, key: (Ulid, u64)) -> bool {
+    let sealed = (instance.stage.sealed)
+        .is_some_and(|sealed| sealed.stage_id == key.0 && sealed.generation == key.1);
+    let named = instance.stage_id == Some(key.0) && instance.generation == key.1;
+    sealed || named || instance.draft == Some(key)
+}
+
+/// Every checkpoint file in the stage folder; an unsealed draft counts as corrupt.
+pub(crate) fn inventory(root: &Path) -> std::io::Result<Vec<DiskStage>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((stage_id, generation, sealed)) = parse_name(&name.to_string_lossy()) else {
+            continue;
+        };
+        files.push(DiskStage {
+            stage_id,
+            generation,
+            bytes: entry.metadata()?.len(),
+            corrupt: !sealed,
+        });
+    }
+    files.sort_by_key(|file| (file.stage_id, file.generation));
+    Ok(files)
+}
+
+/// What sealing writes on top of the base chunks already filled in.
+struct SealPlan {
+    draft: PathBuf,
+    sealed: PathBuf,
+    root: PathBuf,
+    prior: Option<(PathBuf, u64)>,
+    volatile: PathBuf,
+    extents: Extents,
+    size: u64,
+}
+
+/// A draft claim from begin until its file exists; dropping it armed ends the claim.
+struct DraftClaim {
+    shared: Arc<Shared>,
+    scope: BucketScope,
+    instance_id: u64,
+    key: (Ulid, u64),
+    armed: bool,
+}
+
+impl Drop for DraftClaim {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.shared.state.lock();
+            end_claim(&mut state, &self.scope, self.instance_id, self.key);
+        }
+    }
+}
+
 /// Owned reader handle whose background read loop is aborted when the stream drops.
 struct StreamReader {
     receiver: mpsc::Receiver<std::io::Result<Bytes>>,
@@ -643,6 +612,57 @@ impl Drop for StreamReader {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+fn draft_name(stage_id: Ulid, generation: u64) -> String {
+    format!("chk-{stage_id}-{generation}.tmp")
+}
+
+/// Copies `[start, end)` of `source` to the same offsets of `target`, one chunk at a time.
+fn copy_range(source: &mut File, target: &mut File, start: u64, end: u64) -> std::io::Result<()> {
+    let mut offset = start;
+    while offset < end {
+        let length = COPY_CHUNK.min(end - offset);
+        let data = read_range(source, offset, length)?;
+        target.seek(SeekFrom::Start(offset))?;
+        target.write_all(&data)?;
+        offset += length;
+    }
+    Ok(())
+}
+
+/// Ends the claim of an instance on draft `key` and gives back its charge; false if not held.
+fn end_claim(state: &mut State, scope: &BucketScope, instance_id: u64, key: (Ulid, u64)) -> bool {
+    let Ok(instance) = instance_mut(state, scope, instance_id) else {
+        return false;
+    };
+    if instance.draft != Some(key) {
+        return false;
+    }
+    instance.draft = None;
+    if let Some(checkpoint) = state.checkpoints.remove(&key) {
+        state.budget.release(checkpoint.group_id, checkpoint.bytes);
+    }
+    true
+}
+
+fn seal_file(plan: &SealPlan) -> std::io::Result<()> {
+    let mut target = OpenOptions::new().write(true).open(&plan.draft)?;
+    if let Some((prior, limit)) = &plan.prior {
+        let mut source = File::open(prior)?;
+        copy_range(&mut source, &mut target, 0, (*limit).min(plan.size))?;
+    }
+    if !plan.extents.is_empty() {
+        let mut source = File::open(&plan.volatile)?;
+        for (start, end) in plan.extents.ranges() {
+            copy_range(&mut source, &mut target, *start, (*end).min(plan.size))?;
+        }
+    }
+    target.set_len(plan.size)?;
+    target.sync_data()?;
+    drop(target);
+    std::fs::rename(&plan.draft, &plan.sealed)?;
+    crate::sync_folder(&plan.root)
 }
 
 fn checkpoint_stream(file: tokio::fs::File, expected_size: u64) -> aruna_core::stream::ByteStream {
@@ -730,24 +750,4 @@ fn released_files(
         names.extend(generation_files(handle, stage_id, Some(generation)));
     }
     names
-}
-
-/// Every checkpoint file in the stage folder; an unsealed draft counts as corrupt.
-pub(crate) fn inventory(root: &Path) -> std::io::Result<Vec<DiskStage>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some((stage_id, generation, sealed)) = parse_name(&name.to_string_lossy()) else {
-            continue;
-        };
-        files.push(DiskStage {
-            stage_id,
-            generation,
-            bytes: entry.metadata()?.len(),
-            corrupt: !sealed,
-        });
-    }
-    files.sort_by_key(|file| (file.stage_id, file.generation));
-    Ok(files)
 }

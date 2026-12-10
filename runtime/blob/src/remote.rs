@@ -38,78 +38,14 @@ use crate::invenio::InvenioClient;
 
 /// Hard cap on one decoded OAI-PMH response body.
 const OAI_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Total wall clock one OAI-PMH fetch may take, connect through last byte.
 const OAI_FETCH_DEADLINE: Duration = Duration::from_secs(120);
+
 /// How long removing a failed archive may take.
 const ARCHIVE_DELETE_BUDGET: Duration = Duration::from_secs(30);
 
 type Answer = Result<RemoteAnswer, RemoteFailure>;
-
-/// A job's cancel and shutdown tokens as its stop signal.
-struct TokenStop {
-    cancel: CancellationToken,
-    shutdown: CancellationToken,
-}
-
-impl StopSignal for TokenStop {
-    fn reason(&self) -> Option<StopReason> {
-        if self.cancel.is_cancelled() {
-            return Some(StopReason::Cancelled);
-        }
-        self.shutdown
-            .is_cancelled()
-            .then_some(StopReason::Interrupted)
-    }
-
-    fn stopped(&self) -> BoxFuture<'_, StopReason> {
-        Box::pin(async {
-            tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => StopReason::Cancelled,
-                () = self.shutdown.cancelled() => StopReason::Interrupted,
-            }
-        })
-    }
-}
-
-/// The stop signal of a job with these tokens.
-pub fn job_stop(cancel: CancellationToken, shutdown: CancellationToken) -> JobStop {
-    JobStop::new(TokenStop { cancel, shutdown })
-}
-
-/// Runs `work`, unless the job must stop first; a stop ends it at once.
-async fn until_stop<T>(
-    stop: Option<&JobStop>,
-    work: impl Future<Output = Result<T, RemoteFailure>>,
-) -> Result<T, RemoteFailure> {
-    let Some(stop) = stop else {
-        return work.await;
-    };
-    if let Some(reason) = stop.reason() {
-        return Err(RemoteFailure::Stopped(reason));
-    }
-    tokio::select! {
-        biased;
-        reason = stop.stopped() => Err(RemoteFailure::Stopped(reason)),
-        result = work => result,
-    }
-}
-
-fn permanent(message: &str) -> RemoteFailure {
-    RemoteFailure::Permanent(message.to_string())
-}
-
-fn retryable(message: impl Into<String>) -> RemoteFailure {
-    RemoteFailure::Retryable(message.into())
-}
-
-fn zip_failure(error: ZipError) -> RemoteFailure {
-    retryable(error.to_string())
-}
-
-fn write_failure(error: std::io::Error) -> RemoteFailure {
-    retryable(error.to_string())
-}
 
 impl BlobHandle {
     /// A blob effect of a call; boxed because the call itself runs as a blob effect.
@@ -363,6 +299,56 @@ impl BlobHandle {
     }
 }
 
+/// The stop signal of a job with these tokens.
+pub fn job_stop(cancel: CancellationToken, shutdown: CancellationToken) -> JobStop {
+    JobStop::new(TokenStop { cancel, shutdown })
+}
+
+/// A job's cancel and shutdown tokens as its stop signal.
+struct TokenStop {
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+}
+
+impl StopSignal for TokenStop {
+    fn reason(&self) -> Option<StopReason> {
+        if self.cancel.is_cancelled() {
+            return Some(StopReason::Cancelled);
+        }
+        self.shutdown
+            .is_cancelled()
+            .then_some(StopReason::Interrupted)
+    }
+
+    fn stopped(&self) -> BoxFuture<'_, StopReason> {
+        Box::pin(async {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => StopReason::Cancelled,
+                () = self.shutdown.cancelled() => StopReason::Interrupted,
+            }
+        })
+    }
+}
+
+/// Runs `work`, unless the job must stop first; a stop ends it at once.
+async fn until_stop<T>(
+    stop: Option<&JobStop>,
+    work: impl Future<Output = Result<T, RemoteFailure>>,
+) -> Result<T, RemoteFailure> {
+    let Some(stop) = stop else {
+        return work.await;
+    };
+    if let Some(reason) = stop.reason() {
+        return Err(RemoteFailure::Stopped(reason));
+    }
+    tokio::select! {
+        biased;
+        reason = stop.stopped() => Err(RemoteFailure::Stopped(reason)),
+        result = work => result,
+    }
+}
+
 fn http_method(method: InvenioMethod) -> Method {
     match method {
         InvenioMethod::Get => Method::GET,
@@ -471,6 +457,22 @@ fn checked_size(size: u64, added: u64, limit: u64) -> Result<u64, RemoteFailure>
     size.checked_add(added)
         .filter(|size| *size <= limit)
         .ok_or_else(|| permanent("repository data exceeds size limit"))
+}
+
+fn permanent(message: &str) -> RemoteFailure {
+    RemoteFailure::Permanent(message.to_string())
+}
+
+fn retryable(message: impl Into<String>) -> RemoteFailure {
+    RemoteFailure::Retryable(message.into())
+}
+
+fn zip_failure(error: ZipError) -> RemoteFailure {
+    retryable(error.to_string())
+}
+
+fn write_failure(error: std::io::Error) -> RemoteFailure {
+    retryable(error.to_string())
 }
 
 #[cfg(test)]
