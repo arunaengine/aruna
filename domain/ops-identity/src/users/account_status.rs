@@ -102,6 +102,45 @@ pub struct AccountStatusOperation {
     audit_id: ulid::Ulid,
 }
 
+impl Operation for AccountStatusOperation {
+    type Output = ();
+    type Error = AccountStatusError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Turn {
+        self.audit_id = self.ids.mint(self.now_ms);
+        // Federated callers never change account status; local admins may cut them off.
+        if self.config.auth_context.user_id.realm_id != self.config.actor.realm_id {
+            return Err(AccountStatusError::Unauthorized);
+        }
+        let realm_id = self.config.actor.realm_id;
+        let realm_auth = DocumentTarget::RealmAuthorization { realm_id };
+        Ok(Next::Call(IoCall::Read(vec![
+            Self::user_read(&self.config.target),
+            Self::user_read(&self.config.auth_context.user_id),
+            (realm_auth.storage_keyspace(), realm_auth.storage_key()),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match result {
+            IoResult::Values(values) if self.administrator.is_none() => self.authorize(values),
+            IoResult::Event(event) => self.answered(*event),
+            result => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
+
 impl AccountStatusOperation {
     pub fn new(config: AccountStatusConfig) -> Self {
         Self {
@@ -294,45 +333,6 @@ fn holds_admin_role(realm_auth: Option<&RealmAuthorizationDocument>, target: &Us
             .values()
             .any(|role| role.name == REALM_ADMIN_ROLE && role.assigned_users.contains(target))
     })
-}
-
-impl Operation for AccountStatusOperation {
-    type Output = ();
-    type Error = AccountStatusError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Turn {
-        self.audit_id = self.ids.mint(self.now_ms);
-        // Federated callers never change account status; local admins may cut them off.
-        if self.config.auth_context.user_id.realm_id != self.config.actor.realm_id {
-            return Err(AccountStatusError::Unauthorized);
-        }
-        let realm_id = self.config.actor.realm_id;
-        let realm_auth = DocumentTarget::RealmAuthorization { realm_id };
-        Ok(Next::Call(IoCall::Read(vec![
-            Self::user_read(&self.config.target),
-            Self::user_read(&self.config.auth_context.user_id),
-            (realm_auth.storage_keyspace(), realm_auth.storage_key()),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match result {
-            IoResult::Values(values) if self.administrator.is_none() => self.authorize(values),
-            IoResult::Event(event) => self.answered(*event),
-            result => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
 }
 
 #[cfg(test)]
