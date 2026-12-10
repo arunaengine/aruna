@@ -18,123 +18,6 @@ const ADMIT_DOMAIN: &[u8] = b"aruna-distribution-admit-v1";
 const CAUGHT_DOMAIN: &[u8] = b"aruna-distribution-caught-up-v1";
 const COPY_ADMIT_DOMAIN: &[u8] = b"aruna-distribution-copy-admitted-v1";
 
-/// The preimage of a set id: whoever creates the set carries it, every receiver recomputes it.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub struct SetRoot {
-    /// The only node that signs revisions of the set.
-    pub publisher: NodeId,
-    pub owner_group: GroupId,
-    pub nonce: [u8; 16],
-}
-
-impl SetRoot {
-    /// The first 128 bits of BLAKE3 over the domain, publisher, owner group and nonce. Its
-    /// ULID time part carries no creation order.
-    pub fn set_id(&self) -> Ulid {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(SET_DOMAIN);
-        hasher.update(self.publisher.as_bytes());
-        hasher.update(&self.owner_group.to_bytes());
-        hasher.update(&self.nonce);
-        let mut bytes = [0; 16];
-        bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        Ulid::from_bytes(bytes)
-    }
-}
-
-/// What a statement asserts; ranges and epochs are part of the signed payload.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum StatementKind {
-    /// The member's node bound its local bucket incarnation to the set.
-    Admit,
-    /// The former coordinator fenced the range; bounded descriptors only.
-    TransferFenced {
-        transfer_id: Ulid,
-        range_id: Ulid,
-        epoch: u64,
-        next_epoch: u64,
-        watermark: Vec<u8>,
-        import_cursor: Option<Vec<u8>>,
-        refresh_cursor: Option<Vec<u8>>,
-        open_uploads: u64,
-    },
-    /// The new coordinator applied everything up to the fenced watermark.
-    TransferComplete {
-        transfer_id: Ulid,
-        range_id: Ulid,
-        /// The digest of the exact `transfer fenced` statement this completes.
-        fenced: [u8; 32],
-        watermark: Vec<u8>,
-    },
-    /// A coordinator fenced all its ranges for the named deletion identity.
-    DeleteFenced { deletion: [u8; 32] },
-    /// An automatic split by the range's coordinator.
-    Split {
-        /// The revision number the coordinator decided on.
-        basis: u64,
-        range_id: Ulid,
-        epoch: u64,
-        split_key: String,
-        lower_id: Ulid,
-        upper_id: Ulid,
-    },
-    /// A coordinator delivered every range it coordinates that a catching-up member holds,
-    /// everything up to the watermark (milliseconds) its bootstrap started at included.
-    CaughtUp {
-        member_id: Ulid,
-        /// The intent of the catching-up member, so a later join catches up again.
-        intent: [u8; 32],
-        /// The id and epoch of each range it delivered; a changed range voids the statement.
-        ranges: Vec<(Ulid, u64)>,
-        watermark: u64,
-    },
-    /// The coordinator walked a range for its new copy, everything up to the watermark
-    /// (milliseconds) its walk started at included.
-    CopyFilled {
-        fill_id: Ulid,
-        range_id: Ulid,
-        epoch: u64,
-        member_id: Ulid,
-        watermark: u64,
-    },
-    /// The member's node opened and reserved the ranges of these new copies of it.
-    CopyAdmitted { fill_ids: Vec<Ulid> },
-    /// An automatic balancing transfer proposed by the range's coordinator.
-    TransferPrepare {
-        /// The revision number the coordinator decided on.
-        basis: u64,
-        transfer_id: Ulid,
-        range_id: Ulid,
-        to: Ulid,
-        epoch: u64,
-        role: TransferRole,
-    },
-}
-
-impl StatementKind {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Admit => "admit",
-            Self::TransferFenced { .. } => "transfer fenced",
-            Self::TransferComplete { .. } => "transfer complete",
-            Self::DeleteFenced { .. } => "delete fenced",
-            Self::Split { .. } => "split",
-            Self::TransferPrepare { .. } => "transfer prepare",
-            Self::CaughtUp { .. } => "caught up",
-            Self::CopyFilled { .. } => "copy filled",
-            Self::CopyAdmitted { .. } => "copy admitted",
-        }
-    }
-
-    /// The revision an automatic request was decided on; it yields to a newer admin revision.
-    pub fn basis(&self) -> Option<u64> {
-        match self {
-            Self::Split { basis, .. } | Self::TransferPrepare { basis, .. } => Some(*basis),
-            _ => None,
-        }
-    }
-}
-
 /// A member's or coordinator's assertion. It names the intent it answers, never the head it
 /// is published on, so statements signed against one head do not invalidate each other.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -262,6 +145,123 @@ impl Statement {
             signature: secret.sign(&bytes),
             signer: secret.public(),
             statement: self,
+        }
+    }
+}
+
+/// The preimage of a set id: whoever creates the set carries it, every receiver recomputes it.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct SetRoot {
+    /// The only node that signs revisions of the set.
+    pub publisher: NodeId,
+    pub owner_group: GroupId,
+    pub nonce: [u8; 16],
+}
+
+impl SetRoot {
+    /// The first 128 bits of BLAKE3 over the domain, publisher, owner group and nonce. Its
+    /// ULID time part carries no creation order.
+    pub fn set_id(&self) -> Ulid {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(SET_DOMAIN);
+        hasher.update(self.publisher.as_bytes());
+        hasher.update(&self.owner_group.to_bytes());
+        hasher.update(&self.nonce);
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        Ulid::from_bytes(bytes)
+    }
+}
+
+/// What a statement asserts; ranges and epochs are part of the signed payload.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StatementKind {
+    /// The member's node bound its local bucket incarnation to the set.
+    Admit,
+    /// The former coordinator fenced the range; bounded descriptors only.
+    TransferFenced {
+        transfer_id: Ulid,
+        range_id: Ulid,
+        epoch: u64,
+        next_epoch: u64,
+        watermark: Vec<u8>,
+        import_cursor: Option<Vec<u8>>,
+        refresh_cursor: Option<Vec<u8>>,
+        open_uploads: u64,
+    },
+    /// The new coordinator applied everything up to the fenced watermark.
+    TransferComplete {
+        transfer_id: Ulid,
+        range_id: Ulid,
+        /// The digest of the exact `transfer fenced` statement this completes.
+        fenced: [u8; 32],
+        watermark: Vec<u8>,
+    },
+    /// A coordinator fenced all its ranges for the named deletion identity.
+    DeleteFenced { deletion: [u8; 32] },
+    /// An automatic split by the range's coordinator.
+    Split {
+        /// The revision number the coordinator decided on.
+        basis: u64,
+        range_id: Ulid,
+        epoch: u64,
+        split_key: String,
+        lower_id: Ulid,
+        upper_id: Ulid,
+    },
+    /// A coordinator delivered every range it coordinates that a catching-up member holds,
+    /// everything up to the watermark (milliseconds) its bootstrap started at included.
+    CaughtUp {
+        member_id: Ulid,
+        /// The intent of the catching-up member, so a later join catches up again.
+        intent: [u8; 32],
+        /// The id and epoch of each range it delivered; a changed range voids the statement.
+        ranges: Vec<(Ulid, u64)>,
+        watermark: u64,
+    },
+    /// The coordinator walked a range for its new copy, everything up to the watermark
+    /// (milliseconds) its walk started at included.
+    CopyFilled {
+        fill_id: Ulid,
+        range_id: Ulid,
+        epoch: u64,
+        member_id: Ulid,
+        watermark: u64,
+    },
+    /// The member's node opened and reserved the ranges of these new copies of it.
+    CopyAdmitted { fill_ids: Vec<Ulid> },
+    /// An automatic balancing transfer proposed by the range's coordinator.
+    TransferPrepare {
+        /// The revision number the coordinator decided on.
+        basis: u64,
+        transfer_id: Ulid,
+        range_id: Ulid,
+        to: Ulid,
+        epoch: u64,
+        role: TransferRole,
+    },
+}
+
+impl StatementKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Admit => "admit",
+            Self::TransferFenced { .. } => "transfer fenced",
+            Self::TransferComplete { .. } => "transfer complete",
+            Self::DeleteFenced { .. } => "delete fenced",
+            Self::Split { .. } => "split",
+            Self::TransferPrepare { .. } => "transfer prepare",
+            Self::CaughtUp { .. } => "caught up",
+            Self::CopyFilled { .. } => "copy filled",
+            Self::CopyAdmitted { .. } => "copy admitted",
+        }
+    }
+
+    /// The revision an automatic request was decided on; it yields to a newer admin revision.
+    pub fn basis(&self) -> Option<u64> {
+        match self {
+            Self::Split { basis, .. } | Self::TransferPrepare { basis, .. } => Some(*basis),
+            _ => None,
         }
     }
 }
