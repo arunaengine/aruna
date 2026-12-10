@@ -31,6 +31,9 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+/// Default and largest page of the token listing.
+pub(crate) const TOKEN_PAGE: (u32, u32) = (100, 1_000);
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_group_tokens))
@@ -69,90 +72,12 @@ pub struct TokenPageQuery {
     pub limit: Option<u32>,
 }
 
-/// Default and largest page of the token listing.
-pub(crate) const TOKEN_PAGE: (u32, u32) = (100, 1_000);
-
-fn parse_cursor(cursor: Option<&str>) -> ServerResult<Option<TokenCursor>> {
-    cursor
-        .map(|cursor| {
-            aruna_core::cursor::decode(cursor)
-                .ok()
-                .and_then(|bytes| TokenCursor::from_bytes(&bytes))
-                .ok_or_else(|| ServerError::BadRequestReason("invalid cursor".to_string()))
-        })
-        .transpose()
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct RevocationResponse {
     /// Active tokens this node held that were revoked.
     pub revoked: usize,
     /// The member is a service account of the group and lost every token on every node.
     pub all_tokens: bool,
-}
-
-fn kind_name(kind: TokenKind) -> &'static str {
-    match kind {
-        TokenKind::Session => "session",
-        TokenKind::S3Credential => "s3_credential",
-        TokenKind::S3Session => "s3_session",
-    }
-}
-
-fn parse_kind(kind: &str) -> ServerResult<TokenKind> {
-    match kind {
-        "session" => Ok(TokenKind::Session),
-        "s3_credential" => Ok(TokenKind::S3Credential),
-        "s3_session" => Ok(TokenKind::S3Session),
-        _ => Err(ServerError::BadRequestReason(
-            "kind must be session, s3_credential or s3_session".to_string(),
-        )),
-    }
-}
-
-fn token_response(token: GroupToken) -> GroupTokenResponse {
-    GroupTokenResponse {
-        kind: kind_name(token.kind).to_string(),
-        id: token.id,
-        owner: token.owner.to_string(),
-        created_at: token.created_at.map(unix_rfc3339),
-        expires_at: (token.expires_at < NEVER_EXPIRES_SECS).then(|| unix_rfc3339(token.expires_at)),
-        last_used_at: token.last_used_at.map(unix_rfc3339),
-        status: match token.status {
-            TokenStatus::Active => "active",
-            TokenStatus::Expired => "expired",
-            TokenStatus::Revoked => "revoked",
-        }
-        .to_string(),
-    }
-}
-
-async fn run_revocation(
-    state: &ServerState,
-    auth: AuthContext,
-    group_id: ulid::Ulid,
-    target: RevokeTarget,
-) -> ServerResult<RevocationResponse> {
-    ensure_group_admin(state, &auth, group_id).await?;
-    let revocation = drive(
-        RevokeTokensOperation::new(RevokeTokensConfig {
-            actor: actor(state, &auth),
-            auth_context: auth.clone(),
-            group_id,
-            target,
-            now: unix_timestamp_secs(),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    if revocation.credentials > 0 {
-        crate::routes::storage::abe::records::epoch_due(state, &auth, Some(group_id)).await;
-    }
-    Ok(RevocationResponse {
-        revoked: revocation.revoked,
-        all_tokens: revocation.all_tokens,
-    })
 }
 
 #[utoipa::path(
@@ -385,4 +310,79 @@ pub async fn revoke_user_tokens(
         error => ServerError::InternalError(error.into()),
     })?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn parse_cursor(cursor: Option<&str>) -> ServerResult<Option<TokenCursor>> {
+    cursor
+        .map(|cursor| {
+            aruna_core::cursor::decode(cursor)
+                .ok()
+                .and_then(|bytes| TokenCursor::from_bytes(&bytes))
+                .ok_or_else(|| ServerError::BadRequestReason("invalid cursor".to_string()))
+        })
+        .transpose()
+}
+
+fn token_response(token: GroupToken) -> GroupTokenResponse {
+    GroupTokenResponse {
+        kind: kind_name(token.kind).to_string(),
+        id: token.id,
+        owner: token.owner.to_string(),
+        created_at: token.created_at.map(unix_rfc3339),
+        expires_at: (token.expires_at < NEVER_EXPIRES_SECS).then(|| unix_rfc3339(token.expires_at)),
+        last_used_at: token.last_used_at.map(unix_rfc3339),
+        status: match token.status {
+            TokenStatus::Active => "active",
+            TokenStatus::Expired => "expired",
+            TokenStatus::Revoked => "revoked",
+        }
+        .to_string(),
+    }
+}
+
+fn kind_name(kind: TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Session => "session",
+        TokenKind::S3Credential => "s3_credential",
+        TokenKind::S3Session => "s3_session",
+    }
+}
+
+fn parse_kind(kind: &str) -> ServerResult<TokenKind> {
+    match kind {
+        "session" => Ok(TokenKind::Session),
+        "s3_credential" => Ok(TokenKind::S3Credential),
+        "s3_session" => Ok(TokenKind::S3Session),
+        _ => Err(ServerError::BadRequestReason(
+            "kind must be session, s3_credential or s3_session".to_string(),
+        )),
+    }
+}
+
+async fn run_revocation(
+    state: &ServerState,
+    auth: AuthContext,
+    group_id: ulid::Ulid,
+    target: RevokeTarget,
+) -> ServerResult<RevocationResponse> {
+    ensure_group_admin(state, &auth, group_id).await?;
+    let revocation = drive(
+        RevokeTokensOperation::new(RevokeTokensConfig {
+            actor: actor(state, &auth),
+            auth_context: auth.clone(),
+            group_id,
+            target,
+            now: unix_timestamp_secs(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+    if revocation.credentials > 0 {
+        crate::routes::storage::abe::records::epoch_due(state, &auth, Some(group_id)).await;
+    }
+    Ok(RevocationResponse {
+        revoked: revocation.revoked,
+        all_tokens: revocation.all_tokens,
+    })
 }
