@@ -63,6 +63,14 @@ const COPY_PARAM: &str = "aruna-copy";
 
 type Ids = Option<(NodeId, RealmId)>;
 
+type AskTurn = Result<Next<(String, NodeId)>, MergeError>;
+
+type ObjectsTurn = Result<Next<MergedObjects>, MergeError>;
+
+type MarkerTurn<P> = Result<Next<MergedMarkers<P>>, MergeError>;
+
+type LocalUploads = (Box<ListUploadsResult>, Vec<String>);
+
 /// Why a merged page could not be built.
 #[derive(Debug, Error, PartialEq)]
 pub enum MergeError {
@@ -102,123 +110,12 @@ impl From<IoError> for MergeError {
     }
 }
 
-/// The query of a listing a holder answers for one range.
-fn range_query(base: &[(&str, String)], range: &KeyRange) -> String {
-    let mut query = url::form_urlencoded::Serializer::new(String::new());
-    for (name, value) in base {
-        query.append_pair(name, value);
-    }
-    query.append_pair(LOWER_PARAM, &range.lower);
-    if let Some(upper) = &range.upper {
-        query.append_pair(UPPER_PARAM, upper);
-    }
-    query.finish()
-}
-
-fn listing_request(operation: &'static str, bucket: &str, query: String) -> MemberRequest {
-    MemberRequest {
-        method: MemberMethod::Get,
-        operation,
-        bucket: bucket.to_string(),
-        key: String::new(),
-        query: Some(query),
-        headers: Vec::new(),
-        body: MemberPayload::Empty,
-    }
-}
-
 /// Who a member listing is delegated for, and in which distributed bucket.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeCaller {
     pub ids: Ids,
     pub caller: DelegatedCaller,
     pub binding: DistributionBinding,
-}
-
-/// One range's listing, asked of the members named in turn; one that cannot answer gives way.
-#[derive(Debug, PartialEq)]
-struct AskMembersOperation {
-    from: MergeCaller,
-    range_id: Ulid,
-    members: VecDeque<NodeId>,
-    operation: &'static str,
-    bucket: String,
-    query: String,
-    asked: Option<NodeId>,
-}
-
-type AskTurn = Result<Next<(String, NodeId)>, MergeError>;
-
-impl AskMembersOperation {
-    /// Asks the member that lists `range`, or with `copies` its ready copies; `only` narrows
-    /// the members to one.
-    fn new(
-        from: &MergeCaller,
-        snapshot: &DistributionSnapshot,
-        (range, copies, only): (&KeyRange, bool, Option<NodeId>),
-        (operation, bucket, query): (&'static str, &str, String),
-    ) -> Self {
-        let (holders, query) = match copies {
-            true => (
-                snapshot.copy_holders(range),
-                format!("{query}&{COPY_PARAM}=1"),
-            ),
-            false => (snapshot.list_holder(range).into_iter().collect(), query),
-        };
-        let members = (holders.into_iter())
-            .filter(|member| member.member_id != from.binding.member_id)
-            .filter(|member| only.is_none_or(|node| member.node_id == node))
-            .map(|member| member.node_id)
-            .collect();
-        Self {
-            from: from.clone(),
-            range_id: range.range_id,
-            members,
-            operation,
-            bucket: bucket.to_string(),
-            query,
-            asked: None,
-        }
-    }
-
-    fn ask_next(&mut self) -> AskTurn {
-        let from = &self.from;
-        let Some(node_id) = self.members.pop_front() else {
-            return Err(MergeError::Incomplete {
-                set_id: from.binding.set_id,
-                range_id: self.range_id,
-            });
-        };
-        let target = MemberTarget {
-            set_id: from.binding.set_id,
-            range_id: self.range_id,
-            node_id,
-        };
-        let request = listing_request(self.operation, &self.bucket, self.query.clone());
-        let call = MemberCallOperation::read(from.ids, from.caller.clone(), target, request);
-        self.asked = Some(node_id);
-        Ok(Next::Call(IoCall::child(MemberTextOperation::of_call(
-            call,
-        ))))
-    }
-}
-
-impl Operation for AskMembersOperation {
-    type Output = (String, NodeId);
-    type Error = MergeError;
-
-    fn first(&mut self) -> AskTurn {
-        self.ask_next()
-    }
-
-    fn next(&mut self, result: IoResult) -> AskTurn {
-        let node_id = self.asked.ok_or(IoError::Unfinished)?;
-        match result.child::<String, MemberRefusal>()? {
-            Ok(body) => Ok(Next::Done((body, node_id))),
-            Err(refusal) if refusal.unreachable() => self.ask_next(),
-            Err(refusal) => Err(MergeError::Member(refusal)),
-        }
-    }
 }
 
 /// Where a merged listing continues: after a listed entry, at the first key of a range when a
@@ -271,83 +168,6 @@ pub struct MergedObjects {
     pub stale: Vec<Ulid>,
 }
 
-/// One range's page before it joins the merged one.
-struct ObjectsPart {
-    objects: Vec<MergedObject>,
-    prefixes: Vec<String>,
-    token: Option<ListContinuationToken>,
-    sealed: Option<String>,
-}
-
-/// One range's objects from a member's listing body.
-fn remote_objects(body: &str) -> Result<ObjectsPart, MergeError> {
-    let objects = (xml_elements(body, "Contents").into_iter())
-        .filter_map(|entry| {
-            Some(MergedObject::Remote(RemoteObject {
-                key: xml_field(entry, "Key")?,
-                last_modified: xml_field(entry, "LastModified"),
-                etag: xml_field(entry, "ETag"),
-                size: xml_field(entry, "Size").and_then(|size| size.parse().ok()),
-            }))
-        })
-        .collect();
-    let prefixes = (xml_elements(body, "CommonPrefixes").into_iter())
-        .filter_map(|entry| xml_field(entry, "Prefix"))
-        .collect();
-    // A member that stopped among hidden entries answers with its own sealed cursor.
-    let (token, sealed) = match xml_field(body, "NextContinuationToken") {
-        Some(token) if is_sealed(&token) => (None, Some(token)),
-        Some(token) => (
-            Some(decode_list_token(&token).ok_or(MergeError::Token)?),
-            None,
-        ),
-        None => (None, None),
-    };
-    Ok(ObjectsPart {
-        objects,
-        prefixes,
-        token,
-        sealed,
-    })
-}
-
-/// The position after a page's last key and common prefix, whichever sorts later.
-pub fn merged_marker(
-    bucket: &str,
-    last_key: Option<&str>,
-    last_prefix: Option<&str>,
-) -> Result<Option<ListContinuationToken>, ConversionError> {
-    let group = last_prefix.filter(|prefix| last_key.is_none_or(|key| *prefix > key));
-    let Some(entry) = group.or(last_key) else {
-        return Ok(None);
-    };
-    Ok(Some(ListContinuationToken {
-        last_key: BlobHeadKey::object_prefix(bucket, entry)?,
-        last_common_prefix: group.map(str::to_string),
-    }))
-}
-
-/// The range being listed.
-#[derive(Debug, PartialEq)]
-struct ObjectsRange {
-    range: KeyRange,
-    remaining: usize,
-    resumed: Option<(NodeId, bool, String)>,
-    local: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum ObjectsStep {
-    View,
-    Fence,
-    Local,
-    /// The range's lister; when it cannot answer, this member's copy or another lists.
-    Primary(Option<(&'static str, String)>),
-    Asked(bool),
-}
-
-type ObjectsTurn = Result<Next<MergedObjects>, MergeError>;
-
 /// What decides which local entries a merged object listing shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeShows<K> {
@@ -379,6 +199,67 @@ pub struct MergedObjectsOperation<K> {
     visited: usize,
     current: Option<ObjectsRange>,
     step: ObjectsStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ObjectsStep {
+    View,
+    Fence,
+    Local,
+    /// The range's lister; when it cannot answer, this member's copy or another lists.
+    Primary(Option<(&'static str, String)>),
+    Asked(bool),
+}
+
+/// The range being listed.
+#[derive(Debug, PartialEq)]
+struct ObjectsRange {
+    range: KeyRange,
+    remaining: usize,
+    resumed: Option<(NodeId, bool, String)>,
+    local: bool,
+}
+
+impl<K> Operation for MergedObjectsOperation<K>
+where
+    K: ListingKeys + Clone + 'static,
+{
+    type Output = MergedObjects;
+    type Error = MergeError;
+
+    fn first(&mut self) -> ObjectsTurn {
+        Ok(Next::Call(IoCall::child(bound_view(&self.from.binding))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ObjectsTurn {
+        match std::mem::replace(&mut self.step, ObjectsStep::Local) {
+            ObjectsStep::View => {
+                self.view = Some(result.child::<DistributionView, GuardError>()??);
+                self.step = ObjectsStep::Fence;
+                let fence = local_fence(self.from.binding.set_id);
+                Ok(Next::Call(IoCall::child(fence)))
+            }
+            ObjectsStep::Fence => {
+                self.fence = Some(result.child::<LocalFence, GuardError>()??);
+                self.plan()
+            }
+            ObjectsStep::Local => {
+                let page = result
+                    .child::<VisiblePage<ListedObject>, VisibleError<LinkError, ListBucketError>>(
+                    )?;
+                self.local_listed(page.map_err(MergeError::Listing)?)
+            }
+            ObjectsStep::Primary(start) => match result.child::<(String, NodeId), MergeError>()? {
+                Ok((body, lister)) => self.remote_listed(&body, lister, false),
+                Err(error) if error.unreachable() => self.lister_failed(start),
+                Err(error) => Err(error),
+            },
+            ObjectsStep::Asked(copy) => {
+                let (body, lister) = result.child::<(String, NodeId), MergeError>()??;
+                self.remote_listed(&body, lister, copy)
+            }
+        }
+    }
 }
 
 impl<K> MergedObjectsOperation<K>
@@ -672,46 +553,20 @@ where
     }
 }
 
-impl<K> Operation for MergedObjectsOperation<K>
-where
-    K: ListingKeys + Clone + 'static,
-{
-    type Output = MergedObjects;
-    type Error = MergeError;
-
-    fn first(&mut self) -> ObjectsTurn {
-        Ok(Next::Call(IoCall::child(bound_view(&self.from.binding))))
-    }
-
-    fn next(&mut self, result: IoResult) -> ObjectsTurn {
-        match std::mem::replace(&mut self.step, ObjectsStep::Local) {
-            ObjectsStep::View => {
-                self.view = Some(result.child::<DistributionView, GuardError>()??);
-                self.step = ObjectsStep::Fence;
-                let fence = local_fence(self.from.binding.set_id);
-                Ok(Next::Call(IoCall::child(fence)))
-            }
-            ObjectsStep::Fence => {
-                self.fence = Some(result.child::<LocalFence, GuardError>()??);
-                self.plan()
-            }
-            ObjectsStep::Local => {
-                let page = result
-                    .child::<VisiblePage<ListedObject>, VisibleError<LinkError, ListBucketError>>(
-                    )?;
-                self.local_listed(page.map_err(MergeError::Listing)?)
-            }
-            ObjectsStep::Primary(start) => match result.child::<(String, NodeId), MergeError>()? {
-                Ok((body, lister)) => self.remote_listed(&body, lister, false),
-                Err(error) if error.unreachable() => self.lister_failed(start),
-                Err(error) => Err(error),
-            },
-            ObjectsStep::Asked(copy) => {
-                let (body, lister) = result.child::<(String, NodeId), MergeError>()??;
-                self.remote_listed(&body, lister, copy)
-            }
-        }
-    }
+/// The position after a page's last key and common prefix, whichever sorts later.
+pub fn merged_marker(
+    bucket: &str,
+    last_key: Option<&str>,
+    last_prefix: Option<&str>,
+) -> Result<Option<ListContinuationToken>, ConversionError> {
+    let group = last_prefix.filter(|prefix| last_key.is_none_or(|key| *prefix > key));
+    let Some(entry) = group.or(last_key) else {
+        return Ok(None);
+    };
+    Ok(Some(ListContinuationToken {
+        last_key: BlobHeadKey::object_prefix(bucket, entry)?,
+        last_common_prefix: group.map(str::to_string),
+    }))
 }
 
 /// One range's entries of a marker listing, with the keys the merge orders them by.
@@ -755,14 +610,32 @@ pub trait MarkerSource: Send + Debug + PartialEq {
     fn take(&self, local: bool, result: IoResult) -> Result<MarkerPart<Self::Part>, MergeError>;
 }
 
-#[derive(Debug, PartialEq)]
-enum MarkerStep {
-    View,
-    Fence,
-    Part(bool),
+/// What a marker listing filters by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkerQuery {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub key_marker: Option<String>,
+    pub id_marker: Option<String>,
 }
 
-type MarkerTurn<P> = Result<Next<MergedMarkers<P>>, MergeError>;
+impl MarkerQuery {
+    /// The query parameters a member's listing of this query takes.
+    fn base(
+        &self,
+        (kind, limit_name, id_name): (&'static str, &'static str, &'static str),
+        (key, id): (Option<String>, Option<String>),
+        remaining: usize,
+    ) -> Vec<(&'static str, String)> {
+        let mut base = vec![(kind, String::new()), (limit_name, remaining.to_string())];
+        base.extend(self.prefix.clone().map(|prefix| ("prefix", prefix)));
+        base.extend(self.delimiter.clone().map(|group| ("delimiter", group)));
+        base.extend(key.map(|key| ("key-marker", key)));
+        base.extend(id.map(|id| (id_name, id)));
+        base
+    }
+}
 
 /// One merged marker listing page over every range under the prefix.
 #[derive(Debug, PartialEq)]
@@ -781,6 +654,44 @@ pub struct MergedMarkersOperation<S: MarkerSource> {
     bytes: usize,
     visited: usize,
     step: MarkerStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum MarkerStep {
+    View,
+    Fence,
+    Part(bool),
+}
+
+impl<S: MarkerSource> Operation for MergedMarkersOperation<S> {
+    type Output = MergedMarkers<S::Part>;
+    type Error = MergeError;
+
+    fn first(&mut self) -> MarkerTurn<S::Part> {
+        Ok(Next::Call(IoCall::child(bound_view(self.source.binding()))))
+    }
+
+    fn next(&mut self, result: IoResult) -> MarkerTurn<S::Part> {
+        match self.step {
+            MarkerStep::View => {
+                self.view = Some(result.child::<DistributionView, GuardError>()??);
+                if !self.source.needs_fence() {
+                    return self.plan();
+                }
+                self.step = MarkerStep::Fence;
+                let fence = local_fence(self.source.binding().set_id);
+                Ok(Next::Call(IoCall::child(fence)))
+            }
+            MarkerStep::Fence => {
+                self.fence = Some(result.child::<LocalFence, GuardError>()??);
+                self.plan()
+            }
+            MarkerStep::Part(local) => {
+                let listed = self.source.take(local, result)?;
+                self.part_listed(listed)
+            }
+        }
+    }
 }
 
 impl<S: MarkerSource> MergedMarkersOperation<S> {
@@ -880,76 +791,6 @@ impl<S: MarkerSource> MergedMarkersOperation<S> {
     }
 }
 
-impl<S: MarkerSource> Operation for MergedMarkersOperation<S> {
-    type Output = MergedMarkers<S::Part>;
-    type Error = MergeError;
-
-    fn first(&mut self) -> MarkerTurn<S::Part> {
-        Ok(Next::Call(IoCall::child(bound_view(self.source.binding()))))
-    }
-
-    fn next(&mut self, result: IoResult) -> MarkerTurn<S::Part> {
-        match self.step {
-            MarkerStep::View => {
-                self.view = Some(result.child::<DistributionView, GuardError>()??);
-                if !self.source.needs_fence() {
-                    return self.plan();
-                }
-                self.step = MarkerStep::Fence;
-                let fence = local_fence(self.source.binding().set_id);
-                Ok(Next::Call(IoCall::child(fence)))
-            }
-            MarkerStep::Fence => {
-                self.fence = Some(result.child::<LocalFence, GuardError>()??);
-                self.plan()
-            }
-            MarkerStep::Part(local) => {
-                let listed = self.source.take(local, result)?;
-                self.part_listed(listed)
-            }
-        }
-    }
-}
-
-/// What a marker listing filters by.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MarkerQuery {
-    pub bucket: String,
-    pub prefix: Option<String>,
-    pub delimiter: Option<String>,
-    pub key_marker: Option<String>,
-    pub id_marker: Option<String>,
-}
-
-impl MarkerQuery {
-    /// The query parameters a member's listing of this query takes.
-    fn base(
-        &self,
-        (kind, limit_name, id_name): (&'static str, &'static str, &'static str),
-        (key, id): (Option<String>, Option<String>),
-        remaining: usize,
-    ) -> Vec<(&'static str, String)> {
-        let mut base = vec![(kind, String::new()), (limit_name, remaining.to_string())];
-        base.extend(self.prefix.clone().map(|prefix| ("prefix", prefix)));
-        base.extend(self.delimiter.clone().map(|group| ("delimiter", group)));
-        base.extend(key.map(|key| ("key-marker", key)));
-        base.extend(id.map(|id| (id_name, id)));
-        base
-    }
-}
-
-/// The common prefixes and next markers of a member's marker listing.
-fn listed_rest(body: &str, id_tag: &str) -> (Vec<String>, Option<(String, Option<String>)>) {
-    let prefixes = (xml_elements(body, "CommonPrefixes").into_iter())
-        .filter_map(|entry| xml_field(entry, "Prefix"))
-        .collect();
-    let next = (xml_field(body, "IsTruncated").as_deref() == Some("true")).then(|| {
-        let key = xml_field(body, "NextKeyMarker").unwrap_or_default();
-        (key, xml_field(body, id_tag))
-    });
-    (prefixes, next)
-}
-
 /// A version entry another member listed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteVersion {
@@ -968,17 +809,6 @@ pub enum VersionsPart {
         versions: Vec<RemoteVersion>,
         markers: Vec<RemoteVersion>,
     },
-}
-
-fn remote_version(entry: &str) -> Option<RemoteVersion> {
-    Some(RemoteVersion {
-        key: xml_field(entry, "Key")?,
-        version_id: xml_field(entry, "VersionId"),
-        is_latest: xml_field(entry, "IsLatest").map(|value| value == "true"),
-        last_modified: xml_field(entry, "LastModified"),
-        etag: xml_field(entry, "ETag"),
-        size: xml_field(entry, "Size").and_then(|size| size.parse().ok()),
-    })
 }
 
 /// The ranges of a version listing: this member's ordered inventory, or a holder.
@@ -1118,56 +948,6 @@ pub enum UploadsPart {
     Remote(Vec<RemoteUpload>),
 }
 
-#[derive(Debug, PartialEq)]
-enum LocalUploadsStep {
-    List,
-    Tags(Box<ListUploadsResult>),
-}
-
-/// One range's uploads from this member's inventory, ids as clients see them.
-#[derive(Debug, PartialEq)]
-struct LocalUploadsOperation {
-    input: Option<InventoryUploadsInput>,
-    binding: DistributionBinding,
-    step: LocalUploadsStep,
-}
-
-type LocalUploads = (Box<ListUploadsResult>, Vec<String>);
-
-impl Operation for LocalUploadsOperation {
-    type Output = LocalUploads;
-    type Error = MergeError;
-
-    fn first(&mut self) -> Result<Next<LocalUploads>, MergeError> {
-        let input = self.input.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(InventoryUploadsOperation::new(
-            input,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LocalUploads>, MergeError> {
-        match std::mem::replace(&mut self.step, LocalUploadsStep::List) {
-            LocalUploadsStep::List => {
-                let listed = result.child::<ListUploadsResult, InventoryUploadsError>()?;
-                let listed = listed.map_err(|error| {
-                    MergeError::Failed(format!("The upload listing failed: {error}"))
-                })?;
-                let uploads: Vec<(String, Ulid)> = (listed.uploads.iter())
-                    .map(|upload| (upload.key.clone(), upload.upload_id))
-                    .collect();
-                self.step = LocalUploadsStep::Tags(Box::new(listed));
-                let tags = upload_tags(&self.binding, &uploads);
-                Ok(Next::Call(IoCall::child(tags)))
-            }
-            LocalUploadsStep::Tags(listed) => {
-                let tags = result.child::<Vec<UploadTag>, GuardError>()??;
-                let tags = tags.iter().map(UploadTag::encode).collect();
-                Ok(Next::Done((listed, tags)))
-            }
-        }
-    }
-}
-
 /// The ranges of an upload listing: uploads live only on the coordinator of their key's range.
 #[derive(Debug, PartialEq)]
 pub struct UploadSource {
@@ -1297,6 +1077,138 @@ impl MarkerSource for UploadSource {
     }
 }
 
+/// One range's listing, asked of the members named in turn; one that cannot answer gives way.
+#[derive(Debug, PartialEq)]
+struct AskMembersOperation {
+    from: MergeCaller,
+    range_id: Ulid,
+    members: VecDeque<NodeId>,
+    operation: &'static str,
+    bucket: String,
+    query: String,
+    asked: Option<NodeId>,
+}
+
+impl Operation for AskMembersOperation {
+    type Output = (String, NodeId);
+    type Error = MergeError;
+
+    fn first(&mut self) -> AskTurn {
+        self.ask_next()
+    }
+
+    fn next(&mut self, result: IoResult) -> AskTurn {
+        let node_id = self.asked.ok_or(IoError::Unfinished)?;
+        match result.child::<String, MemberRefusal>()? {
+            Ok(body) => Ok(Next::Done((body, node_id))),
+            Err(refusal) if refusal.unreachable() => self.ask_next(),
+            Err(refusal) => Err(MergeError::Member(refusal)),
+        }
+    }
+}
+
+impl AskMembersOperation {
+    /// Asks the member that lists `range`, or with `copies` its ready copies; `only` narrows
+    /// the members to one.
+    fn new(
+        from: &MergeCaller,
+        snapshot: &DistributionSnapshot,
+        (range, copies, only): (&KeyRange, bool, Option<NodeId>),
+        (operation, bucket, query): (&'static str, &str, String),
+    ) -> Self {
+        let (holders, query) = match copies {
+            true => (
+                snapshot.copy_holders(range),
+                format!("{query}&{COPY_PARAM}=1"),
+            ),
+            false => (snapshot.list_holder(range).into_iter().collect(), query),
+        };
+        let members = (holders.into_iter())
+            .filter(|member| member.member_id != from.binding.member_id)
+            .filter(|member| only.is_none_or(|node| member.node_id == node))
+            .map(|member| member.node_id)
+            .collect();
+        Self {
+            from: from.clone(),
+            range_id: range.range_id,
+            members,
+            operation,
+            bucket: bucket.to_string(),
+            query,
+            asked: None,
+        }
+    }
+
+    fn ask_next(&mut self) -> AskTurn {
+        let from = &self.from;
+        let Some(node_id) = self.members.pop_front() else {
+            return Err(MergeError::Incomplete {
+                set_id: from.binding.set_id,
+                range_id: self.range_id,
+            });
+        };
+        let target = MemberTarget {
+            set_id: from.binding.set_id,
+            range_id: self.range_id,
+            node_id,
+        };
+        let request = listing_request(self.operation, &self.bucket, self.query.clone());
+        let call = MemberCallOperation::read(from.ids, from.caller.clone(), target, request);
+        self.asked = Some(node_id);
+        Ok(Next::Call(IoCall::child(MemberTextOperation::of_call(
+            call,
+        ))))
+    }
+}
+
+/// One range's uploads from this member's inventory, ids as clients see them.
+#[derive(Debug, PartialEq)]
+struct LocalUploadsOperation {
+    input: Option<InventoryUploadsInput>,
+    binding: DistributionBinding,
+    step: LocalUploadsStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalUploadsStep {
+    List,
+    Tags(Box<ListUploadsResult>),
+}
+
+impl Operation for LocalUploadsOperation {
+    type Output = LocalUploads;
+    type Error = MergeError;
+
+    fn first(&mut self) -> Result<Next<LocalUploads>, MergeError> {
+        let input = self.input.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(InventoryUploadsOperation::new(
+            input,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LocalUploads>, MergeError> {
+        match std::mem::replace(&mut self.step, LocalUploadsStep::List) {
+            LocalUploadsStep::List => {
+                let listed = result.child::<ListUploadsResult, InventoryUploadsError>()?;
+                let listed = listed.map_err(|error| {
+                    MergeError::Failed(format!("The upload listing failed: {error}"))
+                })?;
+                let uploads: Vec<(String, Ulid)> = (listed.uploads.iter())
+                    .map(|upload| (upload.key.clone(), upload.upload_id))
+                    .collect();
+                self.step = LocalUploadsStep::Tags(Box::new(listed));
+                let tags = upload_tags(&self.binding, &uploads);
+                Ok(Next::Call(IoCall::child(tags)))
+            }
+            LocalUploadsStep::Tags(listed) => {
+                let tags = result.child::<Vec<UploadTag>, GuardError>()??;
+                let tags = tags.iter().map(UploadTag::encode).collect();
+                Ok(Next::Done((listed, tags)))
+            }
+        }
+    }
+}
+
 /// A range's uploads at its coordinator; a silent coordinator leaves the listing incomplete.
 #[derive(Debug, PartialEq)]
 struct RemoteUploadsOperation {
@@ -1328,6 +1240,94 @@ impl Operation for RemoteUploadsOperation {
             Err(refusal) => Err(MergeError::Member(refusal)),
         }
     }
+}
+
+/// One range's page before it joins the merged one.
+struct ObjectsPart {
+    objects: Vec<MergedObject>,
+    prefixes: Vec<String>,
+    token: Option<ListContinuationToken>,
+    sealed: Option<String>,
+}
+
+/// The query of a listing a holder answers for one range.
+fn range_query(base: &[(&str, String)], range: &KeyRange) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in base {
+        query.append_pair(name, value);
+    }
+    query.append_pair(LOWER_PARAM, &range.lower);
+    if let Some(upper) = &range.upper {
+        query.append_pair(UPPER_PARAM, upper);
+    }
+    query.finish()
+}
+
+fn listing_request(operation: &'static str, bucket: &str, query: String) -> MemberRequest {
+    MemberRequest {
+        method: MemberMethod::Get,
+        operation,
+        bucket: bucket.to_string(),
+        key: String::new(),
+        query: Some(query),
+        headers: Vec::new(),
+        body: MemberPayload::Empty,
+    }
+}
+
+/// One range's objects from a member's listing body.
+fn remote_objects(body: &str) -> Result<ObjectsPart, MergeError> {
+    let objects = (xml_elements(body, "Contents").into_iter())
+        .filter_map(|entry| {
+            Some(MergedObject::Remote(RemoteObject {
+                key: xml_field(entry, "Key")?,
+                last_modified: xml_field(entry, "LastModified"),
+                etag: xml_field(entry, "ETag"),
+                size: xml_field(entry, "Size").and_then(|size| size.parse().ok()),
+            }))
+        })
+        .collect();
+    let prefixes = (xml_elements(body, "CommonPrefixes").into_iter())
+        .filter_map(|entry| xml_field(entry, "Prefix"))
+        .collect();
+    // A member that stopped among hidden entries answers with its own sealed cursor.
+    let (token, sealed) = match xml_field(body, "NextContinuationToken") {
+        Some(token) if is_sealed(&token) => (None, Some(token)),
+        Some(token) => (
+            Some(decode_list_token(&token).ok_or(MergeError::Token)?),
+            None,
+        ),
+        None => (None, None),
+    };
+    Ok(ObjectsPart {
+        objects,
+        prefixes,
+        token,
+        sealed,
+    })
+}
+
+/// The common prefixes and next markers of a member's marker listing.
+fn listed_rest(body: &str, id_tag: &str) -> (Vec<String>, Option<(String, Option<String>)>) {
+    let prefixes = (xml_elements(body, "CommonPrefixes").into_iter())
+        .filter_map(|entry| xml_field(entry, "Prefix"))
+        .collect();
+    let next = (xml_field(body, "IsTruncated").as_deref() == Some("true")).then(|| {
+        let key = xml_field(body, "NextKeyMarker").unwrap_or_default();
+        (key, xml_field(body, id_tag))
+    });
+    (prefixes, next)
+}
+
+fn remote_version(entry: &str) -> Option<RemoteVersion> {
+    Some(RemoteVersion {
+        key: xml_field(entry, "Key")?,
+        version_id: xml_field(entry, "VersionId"),
+        is_latest: xml_field(entry, "IsLatest").map(|value| value == "true"),
+        last_modified: xml_field(entry, "LastModified"),
+        etag: xml_field(entry, "ETag"),
+        size: xml_field(entry, "Size").and_then(|size| size.parse().ok()),
+    })
 }
 
 #[cfg(test)]
