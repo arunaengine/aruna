@@ -48,6 +48,51 @@ pub struct CreateGroupConfig {
 /// The created group and its authorization document.
 pub type CreatedGroup = (Group, GroupAuthorizationDocument);
 
+#[derive(Debug, Error, PartialEq)]
+pub enum CreateGroupError {
+    #[error(transparent)]
+    StorageError(#[from] StorageError),
+    #[error(transparent)]
+    ConversionError(#[from] ConversionError),
+    #[error(transparent)]
+    AdminDocumentError(#[from] AdminDocumentError),
+    #[error("No auth doc found")]
+    DocNotFound,
+    #[error("No admin role found")]
+    AdminNotFound,
+    #[error("No group found")]
+    GroupNotFound,
+    #[error("the group's bucket cut over to a new holder set; retry the create")]
+    PlacementFenced,
+    #[error("owned group limit reached ({limit})")]
+    GroupLimitReached { limit: u32 },
+    #[error("group name must be non-empty and at most {MAX_NAME_LEN} bytes")]
+    InvalidDisplayName,
+    #[error("Creating Group did not finish")]
+    NotFinished,
+    #[error("Unexpected event in state {state:?}: expected {expected}, got {got}")]
+    UnexpectedEvent {
+        state: String,
+        expected: &'static str,
+        got: &'static str,
+    },
+}
+
+impl From<IoError> for CreateGroupError {
+    fn from(error: IoError) -> Self {
+        match error {
+            IoError::Conflict => Self::StorageError(StorageError::TransactionConflict),
+            IoError::Storage(error) => Self::StorageError(error),
+            IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
+                state: "CreateGroup".to_string(),
+                expected,
+                got,
+            },
+            _ => Self::NotFinished,
+        }
+    }
+}
+
 type CreateTurn = Result<Next<CreatedGroup>, CreateGroupError>;
 
 /// Checks the name, then creates the group in a write transaction that reruns after a lost
@@ -55,12 +100,6 @@ type CreateTurn = Result<Next<CreatedGroup>, CreateGroupError>;
 #[derive(Debug, PartialEq)]
 pub struct CreateGroupOperation {
     config: CreateGroupConfig,
-}
-
-impl CreateGroupOperation {
-    pub fn new(config: CreateGroupConfig) -> Self {
-        CreateGroupOperation { config }
-    }
 }
 
 impl Operation for CreateGroupOperation {
@@ -84,13 +123,10 @@ impl Operation for CreateGroupOperation {
     }
 }
 
-/// What the create transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Config,
-    CountOwned,
-    Write,
-    Fence,
+impl CreateGroupOperation {
+    pub fn new(config: CreateGroupConfig) -> Self {
+        CreateGroupOperation { config }
+    }
 }
 
 /// Reads the realm config and the owner's groups against the cap, then writes the group, its
@@ -107,6 +143,73 @@ struct GroupCreate {
     stage: Stage,
     now_ms: u64,
     ids: IdMint,
+}
+
+/// What the create transaction waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Config,
+    CountOwned,
+    Write,
+    Fence,
+}
+
+impl Operation for GroupCreate {
+    type Output = CreatedGroup;
+    type Error = CreateGroupError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        CONFLICT_RETRIES as u32
+    }
+
+    fn first(&mut self) -> CreateTurn {
+        Ok(Next::Call(IoCall::Read(vec![(
+            REALM_CONFIG_KEYSPACE,
+            ByteView::from(*self.config.actor.realm_id.as_bytes()),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> CreateTurn {
+        match self.stage {
+            Stage::Config => {
+                let [value] = values::<1>(result)?;
+                self.handle_config(value)
+            }
+            Stage::CountOwned => {
+                let (rows, _) = result.page()?;
+                let cap = self.config.owner_cap.unwrap_or(u32::MAX);
+                if rows.len() >= cap as usize {
+                    return Err(CreateGroupError::GroupLimitReached { limit: cap });
+                }
+                self.write()
+            }
+            Stage::Write => {
+                result.done()?;
+                self.fence_or_finish()
+            }
+            Stage::Fence => {
+                let values = result.values()?;
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(CreateGroupError::PlacementFenced);
+                }
+                self.finish()
+            }
+        }
+    }
 }
 
 impl GroupCreate {
@@ -331,64 +434,6 @@ impl GroupCreate {
     }
 }
 
-impl Operation for GroupCreate {
-    type Output = CreatedGroup;
-    type Error = CreateGroupError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        CONFLICT_RETRIES as u32
-    }
-
-    fn first(&mut self) -> CreateTurn {
-        Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE,
-            ByteView::from(*self.config.actor.realm_id.as_bytes()),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> CreateTurn {
-        match self.stage {
-            Stage::Config => {
-                let [value] = values::<1>(result)?;
-                self.handle_config(value)
-            }
-            Stage::CountOwned => {
-                let (rows, _) = result.page()?;
-                let cap = self.config.owner_cap.unwrap_or(u32::MAX);
-                if rows.len() >= cap as usize {
-                    return Err(CreateGroupError::GroupLimitReached { limit: cap });
-                }
-                self.write()
-            }
-            Stage::Write => {
-                result.done()?;
-                self.fence_or_finish()
-            }
-            Stage::Fence => {
-                let values = result.values()?;
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(CreateGroupError::PlacementFenced);
-                }
-                self.finish()
-            }
-        }
-    }
-}
-
 fn sorted_roles(auth_doc: &GroupAuthorizationDocument) -> Vec<&Role> {
     let mut roles: Vec<_> = auth_doc.roles.values().collect();
     roles.sort_by(|left, right| {
@@ -397,51 +442,6 @@ fn sorted_roles(auth_doc: &GroupAuthorizationDocument) -> Vec<&Role> {
             .then_with(|| left.role_id.cmp(&right.role_id))
     });
     roles
-}
-
-#[derive(Debug, Error, PartialEq)]
-pub enum CreateGroupError {
-    #[error(transparent)]
-    StorageError(#[from] StorageError),
-    #[error(transparent)]
-    ConversionError(#[from] ConversionError),
-    #[error(transparent)]
-    AdminDocumentError(#[from] AdminDocumentError),
-    #[error("No auth doc found")]
-    DocNotFound,
-    #[error("No admin role found")]
-    AdminNotFound,
-    #[error("No group found")]
-    GroupNotFound,
-    #[error("the group's bucket cut over to a new holder set; retry the create")]
-    PlacementFenced,
-    #[error("owned group limit reached ({limit})")]
-    GroupLimitReached { limit: u32 },
-    #[error("group name must be non-empty and at most {MAX_NAME_LEN} bytes")]
-    InvalidDisplayName,
-    #[error("Creating Group did not finish")]
-    NotFinished,
-    #[error("Unexpected event in state {state:?}: expected {expected}, got {got}")]
-    UnexpectedEvent {
-        state: String,
-        expected: &'static str,
-        got: &'static str,
-    },
-}
-
-impl From<IoError> for CreateGroupError {
-    fn from(error: IoError) -> Self {
-        match error {
-            IoError::Conflict => Self::StorageError(StorageError::TransactionConflict),
-            IoError::Storage(error) => Self::StorageError(error),
-            IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
-                state: "CreateGroup".to_string(),
-                expected,
-                got,
-            },
-            _ => Self::NotFinished,
-        }
-    }
 }
 
 #[cfg(test)]
