@@ -32,64 +32,6 @@ const PREVIEW_FRAME_JS: &str = include_str!("preview_frame.js");
 const POPUP_JS: &str = include_str!("popup.js");
 const POPUP_DONE_JS: &str = include_str!("popup_done.js");
 
-#[derive(Deserialize)]
-struct Redeemed {
-    applet_id: String,
-    visitor_token: String,
-    expires_at: u64,
-    preview: bool,
-}
-
-fn escape_attr(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn html_page(body: String, frame: Frame<'_>, opener: bool) -> Response {
-    let mut response = (StatusCode::OK, Html(body)).into_response();
-    let headers = response.headers_mut();
-    policy::secure(headers, frame);
-    policy::no_referrer(headers);
-    if opener {
-        policy::allow_opener(headers);
-    }
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-fn script_page(source: &'static str, frame: Frame<'_>, opener: bool) -> Response {
-    let mut response = Response::new(Body::from(source));
-    let headers = response.headers_mut();
-    let kind = HeaderValue::from_static("text/javascript; charset=utf-8");
-    headers.insert(CONTENT_TYPE, kind);
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    policy::secure(headers, frame);
-    if opener {
-        policy::allow_opener(headers);
-    }
-    response
-}
-
-fn clear_state(headers: &mut HeaderMap) {
-    for clear in [Site::Lax, Site::Framed] {
-        if let Some(cookie) = set_cookie(STATE, "", 0, clear) {
-            headers.append(SET_COOKIE, cookie);
-        }
-    }
-}
-
-fn unavailable_signin(frame: Frame<'_>) -> Response {
-    let message = "Open this applet at its own Aruna address to sign in.";
-    page(
-        StatusCode::NOT_FOUND,
-        "Sign-in is not available here",
-        message,
-        frame,
-    )
-}
-
 /// Portal builder preview iframe handshake: sets a partitioned state cookie and posts it to the
 /// portal so the portal mints the preview code without framing `/applets/signin`.
 pub fn preview_frame(visit: &Visit) -> Response {
@@ -130,38 +72,6 @@ pub fn popup_script(visit: &Visit) -> Response {
 
 pub fn done_script(visit: &Visit) -> Response {
     script_page(POPUP_DONE_JS, visit.frame(), true)
-}
-
-fn popup_launcher(visit: &Visit, back: &str) -> Response {
-    let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
-    let mut query = url::form_urlencoded::Serializer::new(String::new());
-    query
-        .append_pair("popup", "1")
-        .append_pair("state", &state)
-        .append_pair("return", back);
-    let popup_url = format!("/_aruna/auth/start?{}", query.finish());
-    let body = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Sign in</title><style>:root{{color-scheme:light dark;font-family:system-ui,sans-serif;}}\
-         body{{margin:0;min-height:100vh;display:grid;place-items:center;background:Canvas;color:CanvasText;}}\
-         main{{max-width:26rem;padding:2rem 1.5rem;text-align:center;}}\
-         button{{font:inherit;padding:0.6rem 1.2rem;border-radius:0.5rem;cursor:pointer;}}</style>\
-         <script src=\"/_aruna/auth/popup.js\" data-popup-url=\"{}\" data-state=\"{}\" \
-         data-return-path=\"{}\" defer></script></head><body><main>\
-         <h1>Sign in to continue</h1><p>Sign-in opens in a new window so this embedded applet \
-         can keep your session inside this frame.</p>\
-         <button id=\"aruna-signin\" type=\"button\">Sign in with Aruna</button>\
-         </main></body></html>",
-        escape_attr(&popup_url),
-        escape_attr(&state),
-        escape_attr(back),
-    );
-    let mut response = html_page(body, visit.frame(), false);
-    if let Some(cookie) = set_cookie(STATE, &state, STATE_SECONDS, Site::Framed) {
-        response.headers_mut().append(SET_COOKIE, cookie);
-    }
-    response
 }
 
 /// Remembers a fresh state in a cookie and sends the browser to the portal's sign-in page, or
@@ -213,19 +123,6 @@ pub fn start(visit: &Visit, headers: &HeaderMap, query: Option<&str>) -> Respons
     if let Some(cookie) = set_cookie(STATE, &cookie_value, STATE_SECONDS, site) {
         response.headers_mut().append(SET_COOKIE, cookie);
     }
-    response
-}
-
-fn popup_handoff(code: &str, state: &str) -> Response {
-    let body = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Signed in</title>\
-         <script src=\"/_aruna/auth/popup-done.js\" data-code=\"{}\" data-state=\"{}\" defer>\
-         </script></head><body><p>Sign-in complete. You can close this window.</p></body></html>",
-        escape_attr(code),
-        escape_attr(state),
-    );
-    let mut response = html_page(body, Frame::Embed(&[]), true);
-    clear_state(response.headers_mut());
     response
 }
 
@@ -327,4 +224,107 @@ pub fn logout(visit: &Visit) -> Response {
         }
     }
     response
+}
+
+#[derive(Deserialize)]
+struct Redeemed {
+    applet_id: String,
+    visitor_token: String,
+    expires_at: u64,
+    preview: bool,
+}
+
+fn popup_launcher(visit: &Visit, back: &str) -> Response {
+    let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query
+        .append_pair("popup", "1")
+        .append_pair("state", &state)
+        .append_pair("return", back);
+    let popup_url = format!("/_aruna/auth/start?{}", query.finish());
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Sign in</title><style>:root{{color-scheme:light dark;font-family:system-ui,sans-serif;}}\
+         body{{margin:0;min-height:100vh;display:grid;place-items:center;background:Canvas;color:CanvasText;}}\
+         main{{max-width:26rem;padding:2rem 1.5rem;text-align:center;}}\
+         button{{font:inherit;padding:0.6rem 1.2rem;border-radius:0.5rem;cursor:pointer;}}</style>\
+         <script src=\"/_aruna/auth/popup.js\" data-popup-url=\"{}\" data-state=\"{}\" \
+         data-return-path=\"{}\" defer></script></head><body><main>\
+         <h1>Sign in to continue</h1><p>Sign-in opens in a new window so this embedded applet \
+         can keep your session inside this frame.</p>\
+         <button id=\"aruna-signin\" type=\"button\">Sign in with Aruna</button>\
+         </main></body></html>",
+        escape_attr(&popup_url),
+        escape_attr(&state),
+        escape_attr(back),
+    );
+    let mut response = html_page(body, visit.frame(), false);
+    if let Some(cookie) = set_cookie(STATE, &state, STATE_SECONDS, Site::Framed) {
+        response.headers_mut().append(SET_COOKIE, cookie);
+    }
+    response
+}
+
+fn popup_handoff(code: &str, state: &str) -> Response {
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Signed in</title>\
+         <script src=\"/_aruna/auth/popup-done.js\" data-code=\"{}\" data-state=\"{}\" defer>\
+         </script></head><body><p>Sign-in complete. You can close this window.</p></body></html>",
+        escape_attr(code),
+        escape_attr(state),
+    );
+    let mut response = html_page(body, Frame::Embed(&[]), true);
+    clear_state(response.headers_mut());
+    response
+}
+
+fn unavailable_signin(frame: Frame<'_>) -> Response {
+    let message = "Open this applet at its own Aruna address to sign in.";
+    page(
+        StatusCode::NOT_FOUND,
+        "Sign-in is not available here",
+        message,
+        frame,
+    )
+}
+
+fn script_page(source: &'static str, frame: Frame<'_>, opener: bool) -> Response {
+    let mut response = Response::new(Body::from(source));
+    let headers = response.headers_mut();
+    let kind = HeaderValue::from_static("text/javascript; charset=utf-8");
+    headers.insert(CONTENT_TYPE, kind);
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    policy::secure(headers, frame);
+    if opener {
+        policy::allow_opener(headers);
+    }
+    response
+}
+
+fn html_page(body: String, frame: Frame<'_>, opener: bool) -> Response {
+    let mut response = (StatusCode::OK, Html(body)).into_response();
+    let headers = response.headers_mut();
+    policy::secure(headers, frame);
+    policy::no_referrer(headers);
+    if opener {
+        policy::allow_opener(headers);
+    }
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn escape_attr(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn clear_state(headers: &mut HeaderMap) {
+    for clear in [Site::Lax, Site::Framed] {
+        if let Some(cookie) = set_cookie(STATE, "", 0, clear) {
+            headers.append(SET_COOKIE, cookie);
+        }
+    }
 }
