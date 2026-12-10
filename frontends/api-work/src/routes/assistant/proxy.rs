@@ -21,222 +21,6 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use std::sync::Arc;
 
-fn normalized_path(path: &str) -> String {
-    format!("/{}", path.trim_start_matches('/'))
-}
-
-pub(super) fn allowed_path(kind: AssistantProviderKind, method: &Method, path: &str) -> bool {
-    let path = normalized_path(path);
-    if method == Method::GET {
-        return match kind {
-            AssistantProviderKind::Chatgpt => path == "/models",
-            _ => path == "/v1/models",
-        };
-    }
-    if method != Method::POST {
-        return false;
-    }
-    match kind {
-        AssistantProviderKind::Anthropic => path == "/v1/messages",
-        AssistantProviderKind::Openai
-        | AssistantProviderKind::Openrouter
-        | AssistantProviderKind::OpenaiCompatible => {
-            matches!(path.as_str(), "/v1/chat/completions" | "/v1/responses")
-        }
-        AssistantProviderKind::Chatgpt => path == "/responses",
-    }
-}
-
-fn sanitize_headers(headers: &HeaderMap) -> HeaderMap {
-    let nominated = headers
-        .get_all("connection")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(|value| value.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    headers
-        .iter()
-        .filter(|(name, _)| {
-            !forbidden_header(name) && !nominated.iter().any(|value| value == name.as_str())
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
-}
-
-fn force_chatgpt(body: &[u8]) -> ServerResult<Vec<u8>> {
-    let mut value: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
-        ServerError::BadRequestReason("ChatGPT proxy body must be JSON".to_string())
-    })?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        ServerError::BadRequestReason("ChatGPT proxy body must be a JSON object".to_string())
-    })?;
-    object.insert("store".to_string(), serde_json::Value::Bool(false));
-    serde_json::to_vec(&value)
-        .map_err(|_| ServerError::InternalError("proxy JSON encoding failed".to_string().into()))
-}
-
-fn target_url(provider: &AssistantProvider, path: &str) -> String {
-    format!(
-        "{}{}",
-        provider.base_url.trim_end_matches('/'),
-        normalized_path(path)
-    )
-}
-
-fn sensitive_header(value: &str) -> ServerResult<HeaderValue> {
-    let mut value = HeaderValue::try_from(value).map_err(|_| {
-        ServerError::InternalError("stored provider credential is invalid".to_string().into())
-    })?;
-    value.set_sensitive(true);
-    Ok(value)
-}
-
-pub(super) async fn send_upstream(
-    state: &ServerState,
-    provider: &AssistantProvider,
-    method: Method,
-    path: &str,
-    inbound_headers: &HeaderMap,
-    body: Vec<u8>,
-) -> ServerResult<reqwest::Response> {
-    validate_base_url(state, &provider.base_url)?;
-    if !allowed_path(provider.kind, &method, path) {
-        return Err(ServerError::NotFound);
-    }
-    let secret = provider
-        .open_secret(state.credential_encryption_key())
-        .map_err(|_| {
-            ServerError::InternalError("provider secret unavailable".to_string().into())
-        })?;
-    let custom_headers = provider
-        .open_headers(state.credential_encryption_key())
-        .map_err(|_| {
-            ServerError::InternalError("provider headers unavailable".to_string().into())
-        })?;
-    let body = if provider.kind == AssistantProviderKind::Chatgpt && method == Method::POST {
-        force_chatgpt(&body)?
-    } else {
-        body
-    };
-    let mut request = state
-        .assistant_client()
-        .ok_or_else(|| {
-            ServerError::InternalError("assistant client unavailable".to_string().into())
-        })?
-        .request(method, target_url(provider, path))
-        .body(body);
-    let sanitized = sanitize_headers(inbound_headers);
-    for (name, value) in &sanitized {
-        request = request.header(name, value);
-    }
-    for (name, value) in custom_headers.0 {
-        let name = HeaderName::try_from(name.as_str()).map_err(|_| {
-            ServerError::InternalError("stored provider header is invalid".to_string().into())
-        })?;
-        let mut value = HeaderValue::try_from(value.expose()).map_err(|_| {
-            ServerError::InternalError("stored provider header is invalid".to_string().into())
-        })?;
-        if !forbidden_header(&name) {
-            value.set_sensitive(true);
-            request = request.header(name, value);
-        }
-    }
-    match provider.kind {
-        AssistantProviderKind::Anthropic => {
-            let api_key = secret.api_key.as_ref().ok_or_else(|| {
-                ServerError::BadRequestReason("provider credentials are incomplete".to_string())
-            })?;
-            request = request
-                .header("x-api-key", sensitive_header(api_key.expose())?)
-                .header("anthropic-version", "2023-06-01");
-        }
-        AssistantProviderKind::Openai
-        | AssistantProviderKind::Openrouter
-        | AssistantProviderKind::OpenaiCompatible => {
-            if let Some(api_key) = secret.api_key.as_ref() {
-                request = request.bearer_auth(api_key.expose());
-            }
-        }
-        AssistantProviderKind::Chatgpt => {
-            let access_token = secret.access_token.as_ref().ok_or_else(|| {
-                ServerError::BadRequestReason("ChatGPT login is not ready".to_string())
-            })?;
-            let account_id = secret.account_id.as_ref().ok_or_else(|| {
-                ServerError::BadRequestReason("ChatGPT login is not ready".to_string())
-            })?;
-            request = request
-                .bearer_auth(access_token.expose())
-                .header("chatgpt-account-id", sensitive_header(account_id.expose())?)
-                .header("session_id", uuid::Uuid::new_v4().to_string());
-        }
-    }
-    request
-        .send()
-        .await
-        .map_err(|_| ServerError::BadGatewayReason("assistant upstream unavailable".to_string()))
-}
-
-fn response_headers(headers: &HeaderMap) -> HeaderMap {
-    sanitize_headers(headers)
-}
-
-pub(super) fn stream_response(response: reqwest::Response) -> ServerResult<Response> {
-    let status = response.status();
-    let headers = response_headers(response.headers());
-    let stream = response
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(std::io::Error::other));
-    let mut output = Response::new(Body::from_stream(stream));
-    *output.status_mut() = status;
-    *output.headers_mut() = headers;
-    Ok(output)
-}
-
-async fn proxy_request(
-    state: Arc<ServerState>,
-    auth: Option<AuthContext>,
-    provider_id: String,
-    path: String,
-    request: Request,
-) -> ServerResult<Response> {
-    ensure_enabled(&state)?;
-    let auth = require_unrestricted_auth(&state, auth)?;
-    if provider_id == CENTRAL_PROVIDER_ID {
-        return super::central::central_proxy(&state, &auth, &path, request).await;
-    }
-    let mut provider = load_provider(&state, auth.user_id, provider_id).await?;
-    if !allowed_path(provider.kind, request.method(), &path) {
-        return Err(ServerError::NotFound);
-    }
-    if provider.kind == AssistantProviderKind::Chatgpt {
-        provider = super::chatgpt::fresh_provider(&state, provider).await?;
-    }
-    let method = request.method().clone();
-    let headers = request.headers().clone();
-    let body = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
-        .await
-        .map_err(|_| ServerError::PayloadTooLarge("proxy body exceeds 4 MiB".to_string()))?
-        .to_vec();
-    let response = send_upstream(
-        &state,
-        &provider,
-        method.clone(),
-        &path,
-        &headers,
-        body.clone(),
-    )
-    .await?;
-    if provider.kind == AssistantProviderKind::Chatgpt
-        && response.status() == StatusCode::UNAUTHORIZED
-    {
-        let provider = super::chatgpt::refresh_provider(&state, provider).await?;
-        let retry = send_upstream(&state, &provider, method, &path, &headers, body).await?;
-        return stream_response(retry);
-    }
-    stream_response(response)
-}
-
 #[utoipa::path(
     post,
     path = "/system/assistant/providers/{id}/proxy/{path}",
@@ -365,44 +149,48 @@ struct ModelItem {
     supported_parameters: Vec<String>,
 }
 
-/// OpenRouter advertises reasoning support per model; the Off/Low/Medium/High
-/// set maps to a thinking budget. Other kinds keep the family catalog.
-fn model_efforts(kind: AssistantProviderKind, model: &ModelItem) -> Vec<String> {
-    if kind == AssistantProviderKind::Openrouter
-        && model
-            .supported_parameters
-            .iter()
-            .any(|param| param == "reasoning")
+async fn proxy_request(
+    state: Arc<ServerState>,
+    auth: Option<AuthContext>,
+    provider_id: String,
+    path: String,
+    request: Request,
+) -> ServerResult<Response> {
+    ensure_enabled(&state)?;
+    let auth = require_unrestricted_auth(&state, auth)?;
+    if provider_id == CENTRAL_PROVIDER_ID {
+        return super::central::central_proxy(&state, &auth, &path, request).await;
+    }
+    let mut provider = load_provider(&state, auth.user_id, provider_id).await?;
+    if !allowed_path(provider.kind, request.method(), &path) {
+        return Err(ServerError::NotFound);
+    }
+    if provider.kind == AssistantProviderKind::Chatgpt {
+        provider = super::chatgpt::fresh_provider(&state, provider).await?;
+    }
+    let method = request.method().clone();
+    let headers = request.headers().clone();
+    let body = to_bytes(request.into_body(), PROXY_BODY_LIMIT)
+        .await
+        .map_err(|_| ServerError::PayloadTooLarge("proxy body exceeds 4 MiB".to_string()))?
+        .to_vec();
+    let response = send_upstream(
+        &state,
+        &provider,
+        method.clone(),
+        &path,
+        &headers,
+        body.clone(),
+    )
+    .await?;
+    if provider.kind == AssistantProviderKind::Chatgpt
+        && response.status() == StatusCode::UNAUTHORIZED
     {
-        return ["off", "low", "medium", "high"]
-            .iter()
-            .map(|level| level.to_string())
-            .collect();
+        let provider = super::chatgpt::refresh_provider(&state, provider).await?;
+        let retry = send_upstream(&state, &provider, method, &path, &headers, body).await?;
+        return stream_response(retry);
     }
-    super::reasoning_efforts(kind, &model.id)
-}
-
-fn models_path(kind: AssistantProviderKind) -> &'static str {
-    match kind {
-        AssistantProviderKind::Chatgpt => "/models",
-        _ => "/v1/models",
-    }
-}
-
-fn text_model(id: &str) -> bool {
-    let id = id.to_ascii_lowercase();
-    ![
-        "embed",
-        "whisper",
-        "tts",
-        "image",
-        "dall-e",
-        "audio",
-        "moderation",
-        "realtime",
-    ]
-    .iter()
-    .any(|term| id.contains(term))
+    stream_response(response)
 }
 
 pub(super) async fn fetch_models(
@@ -451,6 +239,218 @@ pub(super) async fn fetch_models(
             static_model: false,
         })
         .collect())
+}
+
+pub(super) async fn send_upstream(
+    state: &ServerState,
+    provider: &AssistantProvider,
+    method: Method,
+    path: &str,
+    inbound_headers: &HeaderMap,
+    body: Vec<u8>,
+) -> ServerResult<reqwest::Response> {
+    validate_base_url(state, &provider.base_url)?;
+    if !allowed_path(provider.kind, &method, path) {
+        return Err(ServerError::NotFound);
+    }
+    let secret = provider
+        .open_secret(state.credential_encryption_key())
+        .map_err(|_| {
+            ServerError::InternalError("provider secret unavailable".to_string().into())
+        })?;
+    let custom_headers = provider
+        .open_headers(state.credential_encryption_key())
+        .map_err(|_| {
+            ServerError::InternalError("provider headers unavailable".to_string().into())
+        })?;
+    let body = if provider.kind == AssistantProviderKind::Chatgpt && method == Method::POST {
+        force_chatgpt(&body)?
+    } else {
+        body
+    };
+    let mut request = state
+        .assistant_client()
+        .ok_or_else(|| {
+            ServerError::InternalError("assistant client unavailable".to_string().into())
+        })?
+        .request(method, target_url(provider, path))
+        .body(body);
+    let sanitized = sanitize_headers(inbound_headers);
+    for (name, value) in &sanitized {
+        request = request.header(name, value);
+    }
+    for (name, value) in custom_headers.0 {
+        let name = HeaderName::try_from(name.as_str()).map_err(|_| {
+            ServerError::InternalError("stored provider header is invalid".to_string().into())
+        })?;
+        let mut value = HeaderValue::try_from(value.expose()).map_err(|_| {
+            ServerError::InternalError("stored provider header is invalid".to_string().into())
+        })?;
+        if !forbidden_header(&name) {
+            value.set_sensitive(true);
+            request = request.header(name, value);
+        }
+    }
+    match provider.kind {
+        AssistantProviderKind::Anthropic => {
+            let api_key = secret.api_key.as_ref().ok_or_else(|| {
+                ServerError::BadRequestReason("provider credentials are incomplete".to_string())
+            })?;
+            request = request
+                .header("x-api-key", sensitive_header(api_key.expose())?)
+                .header("anthropic-version", "2023-06-01");
+        }
+        AssistantProviderKind::Openai
+        | AssistantProviderKind::Openrouter
+        | AssistantProviderKind::OpenaiCompatible => {
+            if let Some(api_key) = secret.api_key.as_ref() {
+                request = request.bearer_auth(api_key.expose());
+            }
+        }
+        AssistantProviderKind::Chatgpt => {
+            let access_token = secret.access_token.as_ref().ok_or_else(|| {
+                ServerError::BadRequestReason("ChatGPT login is not ready".to_string())
+            })?;
+            let account_id = secret.account_id.as_ref().ok_or_else(|| {
+                ServerError::BadRequestReason("ChatGPT login is not ready".to_string())
+            })?;
+            request = request
+                .bearer_auth(access_token.expose())
+                .header("chatgpt-account-id", sensitive_header(account_id.expose())?)
+                .header("session_id", uuid::Uuid::new_v4().to_string());
+        }
+    }
+    request
+        .send()
+        .await
+        .map_err(|_| ServerError::BadGatewayReason("assistant upstream unavailable".to_string()))
+}
+
+pub(super) fn allowed_path(kind: AssistantProviderKind, method: &Method, path: &str) -> bool {
+    let path = normalized_path(path);
+    if method == Method::GET {
+        return match kind {
+            AssistantProviderKind::Chatgpt => path == "/models",
+            _ => path == "/v1/models",
+        };
+    }
+    if method != Method::POST {
+        return false;
+    }
+    match kind {
+        AssistantProviderKind::Anthropic => path == "/v1/messages",
+        AssistantProviderKind::Openai
+        | AssistantProviderKind::Openrouter
+        | AssistantProviderKind::OpenaiCompatible => {
+            matches!(path.as_str(), "/v1/chat/completions" | "/v1/responses")
+        }
+        AssistantProviderKind::Chatgpt => path == "/responses",
+    }
+}
+
+fn force_chatgpt(body: &[u8]) -> ServerResult<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+        ServerError::BadRequestReason("ChatGPT proxy body must be JSON".to_string())
+    })?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        ServerError::BadRequestReason("ChatGPT proxy body must be a JSON object".to_string())
+    })?;
+    object.insert("store".to_string(), serde_json::Value::Bool(false));
+    serde_json::to_vec(&value)
+        .map_err(|_| ServerError::InternalError("proxy JSON encoding failed".to_string().into()))
+}
+
+fn target_url(provider: &AssistantProvider, path: &str) -> String {
+    format!(
+        "{}{}",
+        provider.base_url.trim_end_matches('/'),
+        normalized_path(path)
+    )
+}
+
+fn normalized_path(path: &str) -> String {
+    format!("/{}", path.trim_start_matches('/'))
+}
+
+fn sensitive_header(value: &str) -> ServerResult<HeaderValue> {
+    let mut value = HeaderValue::try_from(value).map_err(|_| {
+        ServerError::InternalError("stored provider credential is invalid".to_string().into())
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+pub(super) fn stream_response(response: reqwest::Response) -> ServerResult<Response> {
+    let status = response.status();
+    let headers = response_headers(response.headers());
+    let stream = response
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(std::io::Error::other));
+    let mut output = Response::new(Body::from_stream(stream));
+    *output.status_mut() = status;
+    *output.headers_mut() = headers;
+    Ok(output)
+}
+
+fn response_headers(headers: &HeaderMap) -> HeaderMap {
+    sanitize_headers(headers)
+}
+
+fn sanitize_headers(headers: &HeaderMap) -> HeaderMap {
+    let nominated = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|value| value.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !forbidden_header(name) && !nominated.iter().any(|value| value == name.as_str())
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn models_path(kind: AssistantProviderKind) -> &'static str {
+    match kind {
+        AssistantProviderKind::Chatgpt => "/models",
+        _ => "/v1/models",
+    }
+}
+
+fn text_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ![
+        "embed",
+        "whisper",
+        "tts",
+        "image",
+        "dall-e",
+        "audio",
+        "moderation",
+        "realtime",
+    ]
+    .iter()
+    .any(|term| id.contains(term))
+}
+
+/// OpenRouter advertises reasoning support per model; the Off/Low/Medium/High
+/// set maps to a thinking budget. Other kinds keep the family catalog.
+fn model_efforts(kind: AssistantProviderKind, model: &ModelItem) -> Vec<String> {
+    if kind == AssistantProviderKind::Openrouter
+        && model
+            .supported_parameters
+            .iter()
+            .any(|param| param == "reasoning")
+    {
+        return ["off", "low", "medium", "high"]
+            .iter()
+            .map(|level| level.to_string())
+            .collect();
+    }
+    super::reasoning_efforts(kind, &model.id)
 }
 
 #[cfg(test)]
