@@ -41,85 +41,18 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use aruna_ops_identity::forward::write_peer::WritePeerOperation;
 use aruna_ops_identity::realm::peer_trust::peer_acts_for;
 
-/// Whether the caller may write in a group: its grants, then the request policies.
+/// Admits one submission another node forwarded here.
 #[derive(Debug, PartialEq)]
-pub(in crate::jobs::lifecycle) struct GroupWriteOperation {
-    check: CheckPermissionsConfig,
-    group_id: GroupId,
-    compiling: bool,
-}
-
-impl GroupWriteOperation {
-    pub(in crate::jobs::lifecycle) fn new(
-        auth: &AuthContext,
-        group_id: GroupId,
-        local: NodeId,
-    ) -> Self {
-        let check = CheckPermissionsConfig {
-            auth_context: auth.clone(),
-            path: group_permission_path(auth.realm_id, group_id, local),
-            required_permission: Permission::WRITE,
-        };
-        Self {
-            check,
-            group_id,
-            compiling: false,
-        }
-    }
-}
-
-impl Operation for GroupWriteOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        let Ok(mut reads) = self.check.reads() else {
-            return Ok(Next::Done(false));
-        };
-        let realm_id = self.check.auth_context.realm_id;
-        reads.extend(policy_reads(realm_id, Some(self.group_id)));
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        if self.compiling {
-            return Ok(Next::Done(self.policies_allow(result)));
-        }
-        let IoResult::Values(mut rows) = result else {
-            let got = result.label();
-            let expected = "IoResult::Values";
-            return Err(IoError::Unexpected { expected, got });
-        };
-        let Ok(split) = self.check.reads().map(|reads| reads.len()) else {
-            return Ok(Next::Done(false));
-        };
-        let policies = rows.split_off(split.min(rows.len()));
-        if !self.check.allowed(rows).unwrap_or(false) {
-            return Ok(Next::Done(false));
-        }
-        let realm_id = self.check.auth_context.realm_id;
-        let Ok(sets) = read_policies(realm_id, Some(self.group_id), policies) else {
-            return Ok(Next::Done(false));
-        };
-        self.compiling = true;
-        Ok(Next::Call(sets.compile()))
-    }
-}
-
-impl GroupWriteOperation {
-    /// Whether the compiled request policies allow the write.
-    fn policies_allow(&self, result: IoResult) -> bool {
-        let Ok(evaluator) = compiled_policies(result) else {
-            return false;
-        };
-        let request = policy_request_with(
-            &self.check.path,
-            &Permission::WRITE,
-            Some(&self.check.auth_context),
-            PolicyRequestExtras::rest(),
-        );
-        evaluator.evaluate(&request).is_ok()
-    }
+pub struct AdmitForwardedOperation {
+    peer: NodeId,
+    token: AuthToken,
+    submission_id: SubmissionId,
+    request: SubmissionRequest,
+    node: Option<IngressNode>,
+    /// The features this node's operator turned off.
+    disabled: BTreeSet<Feature>,
+    ids: IdMint,
+    step: ForwardedStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -140,21 +73,84 @@ enum ForwardedStep {
     Admit,
 }
 
-/// Admits one submission another node forwarded here.
-#[derive(Debug, PartialEq)]
-pub struct AdmitForwardedOperation {
-    peer: NodeId,
-    token: AuthToken,
-    submission_id: SubmissionId,
-    request: SubmissionRequest,
-    node: Option<IngressNode>,
-    /// The features this node's operator turned off.
-    disabled: BTreeSet<Feature>,
-    ids: IdMint,
-    step: ForwardedStep,
-}
-
 type ForwardedNext = Result<Next<SubmissionAck>, SubmissionRefusal>;
+
+impl Operation for AdmitForwardedOperation {
+    type Output = SubmissionAck;
+    type Error = SubmissionRefusal;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> ForwardedNext {
+        let check = WritePeerOperation::new(self.peer, self.token.clone());
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ForwardedNext {
+        match std::mem::replace(&mut self.step, ForwardedStep::Admit) {
+            ForwardedStep::Token => {
+                let auth = result.child::<AuthContext, PeerAuthRefusal>()?;
+                self.authorized(auth.map_err(peer_refusal)?)
+            }
+            ForwardedStep::Config(auth) => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|_| SubmissionRefusal::Unavailable)?;
+                self.configured(&auth, config)
+            }
+            ForwardedStep::Screen(config) => {
+                let install = result.child::<PluginInstall, ScreenError>()?;
+                self.screened(*config, install.map_err(screen_refusal)?)
+            }
+            ForwardedStep::Rescreen(config) => {
+                let install = result.child::<PluginInstall, ScreenError>()?;
+                install.map_err(screen_refusal)?;
+                self.normalize(*config)
+            }
+            ForwardedStep::Group(config) => match result.child::<bool, IoError>()? {
+                Ok(true) => self.load_pages(*config),
+                Ok(false) | Err(_) => Err(SubmissionRefusal::Unauthorized),
+            },
+            ForwardedStep::Pages(config) => {
+                let pages = result.child::<Vec<InputPage>, PageReadError>()?;
+                let pages = pages.map_err(|_| SubmissionRefusal::Unavailable)?;
+                self.with_pages(*config, pages)
+            }
+            ForwardedStep::Device(config) => {
+                let resolved = result.child::<ResolvedInputs, SubmitJobError>()?;
+                let resolved = resolved.map_err(|error| refusal_of(placement_failure(error)))?;
+                self.device_resolved(*config, resolved)
+            }
+            ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
+                // Offered directories keep the write rules of their own paths.
+                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(state, buckets),
+                Err(BucketGuardError::TableBucket(bucket)) => {
+                    Err(refused(SubmitJobError::TableBucket(bucket)))
+                }
+                Err(BucketGuardError::Storage(_) | BucketGuardError::Conversion(_)) => {
+                    Err(SubmissionRefusal::Unavailable)
+                }
+            },
+            ForwardedStep::Store(state) => {
+                let stored = result.child::<Option<PageManifest>, PageReadError>()?;
+                let manifest = stored.map_err(|_| SubmissionRefusal::Unavailable)?;
+                let (config, identity) = *state;
+                self.admit(&config, &identity, manifest)
+            }
+            ForwardedStep::Admit => {
+                let accepted = result.child::<AcceptedSubmission, SubmitJobError>()?;
+                let plugin_task = plugin_tag(&self.request.spec.tags).is_some();
+                let accepted = accepted.map_err(|error| admission_refusal(error, plugin_task))?;
+                Ok(Next::Done(SubmissionAck {
+                    job_id: accepted.job_id,
+                    created: accepted.created,
+                    state: accepted.state,
+                }))
+            }
+        }
+    }
+}
 
 impl AdmitForwardedOperation {
     pub fn new(
@@ -392,9 +388,84 @@ impl AdmitForwardedOperation {
     }
 }
 
-fn refused(error: SubmitJobError) -> SubmissionRefusal {
-    SubmissionRefusal::Invalid {
-        reason: error.to_string(),
+/// Whether the caller may write in a group: its grants, then the request policies.
+#[derive(Debug, PartialEq)]
+pub(in crate::jobs::lifecycle) struct GroupWriteOperation {
+    check: CheckPermissionsConfig,
+    group_id: GroupId,
+    compiling: bool,
+}
+
+impl Operation for GroupWriteOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        let Ok(mut reads) = self.check.reads() else {
+            return Ok(Next::Done(false));
+        };
+        let realm_id = self.check.auth_context.realm_id;
+        reads.extend(policy_reads(realm_id, Some(self.group_id)));
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        if self.compiling {
+            return Ok(Next::Done(self.policies_allow(result)));
+        }
+        let IoResult::Values(mut rows) = result else {
+            let got = result.label();
+            let expected = "IoResult::Values";
+            return Err(IoError::Unexpected { expected, got });
+        };
+        let Ok(split) = self.check.reads().map(|reads| reads.len()) else {
+            return Ok(Next::Done(false));
+        };
+        let policies = rows.split_off(split.min(rows.len()));
+        if !self.check.allowed(rows).unwrap_or(false) {
+            return Ok(Next::Done(false));
+        }
+        let realm_id = self.check.auth_context.realm_id;
+        let Ok(sets) = read_policies(realm_id, Some(self.group_id), policies) else {
+            return Ok(Next::Done(false));
+        };
+        self.compiling = true;
+        Ok(Next::Call(sets.compile()))
+    }
+}
+
+impl GroupWriteOperation {
+    pub(in crate::jobs::lifecycle) fn new(
+        auth: &AuthContext,
+        group_id: GroupId,
+        local: NodeId,
+    ) -> Self {
+        let check = CheckPermissionsConfig {
+            auth_context: auth.clone(),
+            path: group_permission_path(auth.realm_id, group_id, local),
+            required_permission: Permission::WRITE,
+        };
+        Self {
+            check,
+            group_id,
+            compiling: false,
+        }
+    }
+}
+
+impl GroupWriteOperation {
+    /// Whether the compiled request policies allow the write.
+    fn policies_allow(&self, result: IoResult) -> bool {
+        let Ok(evaluator) = compiled_policies(result) else {
+            return false;
+        };
+        let request = policy_request_with(
+            &self.check.path,
+            &Permission::WRITE,
+            Some(&self.check.auth_context),
+            PolicyRequestExtras::rest(),
+        );
+        evaluator.evaluate(&request).is_ok()
     }
 }
 
@@ -405,6 +476,12 @@ fn screen_refusal(error: ScreenError) -> SubmissionRefusal {
         refused => SubmissionRefusal::Invalid {
             reason: refused.to_string(),
         },
+    }
+}
+
+fn refused(error: SubmitJobError) -> SubmissionRefusal {
+    SubmissionRefusal::Invalid {
+        reason: error.to_string(),
     }
 }
 
@@ -424,83 +501,6 @@ fn admission_refusal(error: SubmitJobError, plugin_task: bool) -> SubmissionRefu
         error => {
             warn!(error = %error, "Forwarded submission could not be admitted");
             SubmissionRefusal::Unavailable
-        }
-    }
-}
-
-impl Operation for AdmitForwardedOperation {
-    type Output = SubmissionAck;
-    type Error = SubmissionRefusal;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> ForwardedNext {
-        let check = WritePeerOperation::new(self.peer, self.token.clone());
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> ForwardedNext {
-        match std::mem::replace(&mut self.step, ForwardedStep::Admit) {
-            ForwardedStep::Token => {
-                let auth = result.child::<AuthContext, PeerAuthRefusal>()?;
-                self.authorized(auth.map_err(peer_refusal)?)
-            }
-            ForwardedStep::Config(auth) => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|_| SubmissionRefusal::Unavailable)?;
-                self.configured(&auth, config)
-            }
-            ForwardedStep::Screen(config) => {
-                let install = result.child::<PluginInstall, ScreenError>()?;
-                self.screened(*config, install.map_err(screen_refusal)?)
-            }
-            ForwardedStep::Rescreen(config) => {
-                let install = result.child::<PluginInstall, ScreenError>()?;
-                install.map_err(screen_refusal)?;
-                self.normalize(*config)
-            }
-            ForwardedStep::Group(config) => match result.child::<bool, IoError>()? {
-                Ok(true) => self.load_pages(*config),
-                Ok(false) | Err(_) => Err(SubmissionRefusal::Unauthorized),
-            },
-            ForwardedStep::Pages(config) => {
-                let pages = result.child::<Vec<InputPage>, PageReadError>()?;
-                let pages = pages.map_err(|_| SubmissionRefusal::Unavailable)?;
-                self.with_pages(*config, pages)
-            }
-            ForwardedStep::Device(config) => {
-                let resolved = result.child::<ResolvedInputs, SubmitJobError>()?;
-                let resolved = resolved.map_err(|error| refusal_of(placement_failure(error)))?;
-                self.device_resolved(*config, resolved)
-            }
-            ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
-                // Offered directories keep the write rules of their own paths.
-                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(state, buckets),
-                Err(BucketGuardError::TableBucket(bucket)) => {
-                    Err(refused(SubmitJobError::TableBucket(bucket)))
-                }
-                Err(BucketGuardError::Storage(_) | BucketGuardError::Conversion(_)) => {
-                    Err(SubmissionRefusal::Unavailable)
-                }
-            },
-            ForwardedStep::Store(state) => {
-                let stored = result.child::<Option<PageManifest>, PageReadError>()?;
-                let manifest = stored.map_err(|_| SubmissionRefusal::Unavailable)?;
-                let (config, identity) = *state;
-                self.admit(&config, &identity, manifest)
-            }
-            ForwardedStep::Admit => {
-                let accepted = result.child::<AcceptedSubmission, SubmitJobError>()?;
-                let plugin_task = plugin_tag(&self.request.spec.tags).is_some();
-                let accepted = accepted.map_err(|error| admission_refusal(error, plugin_task))?;
-                Ok(Next::Done(SubmissionAck {
-                    job_id: accepted.job_id,
-                    created: accepted.created,
-                    state: accepted.state,
-                }))
-            }
         }
     }
 }
