@@ -753,13 +753,6 @@ impl SessionRegistry {
     }
 }
 
-/// Keeps the request channel of a detached test session open, so a submit is
-/// not refused for a dropped receiver.
-#[cfg(test)]
-struct TestChannel {
-    _requests: mpsc::Receiver<HelperRequest>,
-}
-
 fn build_session(config: SessionConfig) -> (Arc<Session>, mpsc::Receiver<HelperRequest>) {
     let (events, _) = broadcast::channel(BROADCAST_DEPTH);
     let (sender, receiver) = mpsc::channel(MAX_QUEUED_CELLS * 2);
@@ -998,6 +991,13 @@ fn deadline_ms(deadline: Instant) -> u64 {
     let now = Instant::now();
     let left = deadline.saturating_duration_since(now);
     unix_timestamp_millis().saturating_add(left.as_millis().try_into().unwrap_or(u64::MAX))
+}
+
+/// Keeps the request channel of a detached test session open, so a submit is
+/// not refused for a dropped receiver.
+#[cfg(test)]
+struct TestChannel {
+    _requests: mpsc::Receiver<HelperRequest>,
 }
 
 #[cfg(test)]
