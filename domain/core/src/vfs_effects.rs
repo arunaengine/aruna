@@ -9,201 +9,6 @@ use crate::structs::storage::vfs::{
 use crate::types::GroupId;
 use ulid::Ulid;
 
-/// Which embedded file protocol owns a handle open or byte-range lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum VfsProtocol {
-    Smb,
-    Nfs,
-}
-
-/// Half-open byte range `[offset, offset + length)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ByteRange {
-    pub offset: u64,
-    pub length: u64,
-}
-
-/// One byte-range lock held or tested on an open file instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ByteLock {
-    pub owner: u64,
-    pub offset: u64,
-    pub length: u64,
-    pub exclusive: bool,
-    pub protocol: VfsProtocol,
-}
-
-/// Symmetric share access and deny flags checked across SMB and NFS opens.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ShareMode {
-    pub read_access: bool,
-    pub write_access: bool,
-    pub delete_access: bool,
-    pub share_read: bool,
-    pub share_write: bool,
-    pub share_delete: bool,
-}
-
-/// How a staged read checks exclusive byte-range locks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReadLockCheck {
-    /// Internal publication or checkpoint read; never blocked by client byte locks.
-    #[default]
-    Bypass,
-    /// Anonymous client read with no lock owner; conflicts with any held exclusive lock.
-    Anonymous,
-    /// Client read on behalf of one owner; conflicts with any other owner's exclusive lock.
-    Owner(u64),
-}
-
-/// One contiguous slice of a staged file read image.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StageSlice {
-    /// Bytes stored in the volatile stage or immutable checkpoint.
-    Written { offset: u64, data: Vec<u8> },
-    /// Untouched bytes that must be read from the pinned base object version.
-    Base { offset: u64, length: u64 },
-    /// Zero-filled hole created by truncating past or extending beyond written data.
-    Zero { offset: u64, length: u64 },
-}
-
-/// Summary of one staged or unpublished entry visible under a prefix.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StagedEntry {
-    pub key: String,
-    pub instance_id: u64,
-    pub handle_id: Option<u64>,
-    pub kind: HandleKind,
-    pub size: u64,
-    pub dirty: bool,
-    pub delete_pending: bool,
-    pub unpublished_token: Option<Ulid>,
-    pub change: u64,
-}
-
-/// Live in-memory state of one shared file or directory open instance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstanceSummary {
-    pub instance_id: u64,
-    pub key: String,
-    pub kind: HandleKind,
-    pub handle_id: Option<u64>,
-    pub identity: HandleIdentity,
-    pub logical_size: u64,
-    pub base_limit: u64,
-    pub dirty: bool,
-    pub delete_pending: bool,
-    pub disposition_owner: Option<StageOwner>,
-    pub open_count: usize,
-    pub writer_count: usize,
-    pub detached: Option<DetachReason>,
-    pub stage_id: Option<Ulid>,
-    pub generation: u64,
-    pub change: u64,
-    /// The committed object version the base bytes come from; `None` for an unpublished name.
-    pub base_version: Option<Ulid>,
-    /// Counts every staged write and resize; it never goes back, even across a rebind.
-    pub edit_generation: u64,
-    /// Whether every open of this instance shares delete access.
-    pub allows_delete: bool,
-    /// The `edit_generation` captured when the current promoted checkpoint was sealed, if any.
-    pub sealed_edit: Option<u64>,
-    /// The in-progress checkpoint `(stage_id, generation)` this instance claims, if any.
-    pub draft: Option<(Ulid, u64)>,
-}
-
-/// One directory witness update applied to open directory instances after a mutation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WitnessUpdate {
-    pub key: String,
-    pub handle_id: Option<u64>,
-    pub witness: DirectoryWitness,
-}
-
-/// One checkpoint file discovered on disk during cold-start inventory.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiskStage {
-    pub stage_id: Ulid,
-    pub generation: u64,
-    pub bytes: u64,
-    pub corrupt: bool,
-}
-
-/// Inputs for opening or joining a shared VFS instance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenRequest {
-    pub scope: BucketScope,
-    pub key: String,
-    pub kind: HandleKind,
-    pub handle_id: Option<u64>,
-    pub identity: HandleIdentity,
-    pub open_id: Ulid,
-    pub protocol: VfsProtocol,
-    pub share: ShareMode,
-    pub delete_on_close: bool,
-    pub owner: Option<StageOwner>,
-    pub base_size: u64,
-    pub group_id: GroupId,
-    pub base_version: Option<Ulid>,
-}
-
-/// Inputs for rebinding a shared instance after a committed publish or rename.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RebindRequest {
-    pub scope: BucketScope,
-    pub instance_id: u64,
-    pub key: String,
-    pub handle_id: Option<u64>,
-    pub identity: HandleIdentity,
-    pub base_size: Option<u64>,
-    pub clear_dirty: bool,
-    pub stage_id: Option<Ulid>,
-    pub generation: Option<u64>,
-    /// Replaces the base version of the instance, like `identity`.
-    pub base_version: Option<Ulid>,
-    /// With `clear_dirty`, the overlay clears only if no edit followed this edit generation.
-    pub expected_edit: Option<u64>,
-}
-
-/// State returned when an open handle closes so the operation can decide final cleanup.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CloseSummary {
-    pub instance_id: u64,
-    pub key: String,
-    pub kind: HandleKind,
-    pub remaining_opens: usize,
-    pub remaining_writers: usize,
-    pub delete_pending: bool,
-    pub dirty: bool,
-    pub detached: Option<DetachReason>,
-    pub disposition_owner: Option<StageOwner>,
-    pub stage_id: Option<Ulid>,
-    pub generation: u64,
-    pub logical_size: u64,
-    pub handle_id: Option<u64>,
-    pub identity: HandleIdentity,
-    pub base_version: Option<Ulid>,
-    pub edit_generation: u64,
-    /// The owner of the earliest remaining writer open that has one, to take over the stage.
-    pub successor_owner: Option<StageOwner>,
-}
-
-/// Inputs for restoring a durable stage row into memory during cold-start reconciliation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RestoreRequest {
-    pub scope: BucketScope,
-    pub handle_id: u64,
-    pub key: String,
-    pub stage_id: Ulid,
-    pub generation: u64,
-    pub logical_size: u64,
-    pub group_id: GroupId,
-    pub identity: HandleIdentity,
-    pub detached: Option<DetachReason>,
-    pub owner: Option<StageOwner>,
-    pub base_version: Option<Ulid>,
-}
-
 /// One call to the file server adapter of this node; never persisted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VfsEffect {
@@ -563,4 +368,199 @@ pub enum VfsFailure {
     /// Another request claimed this checkpoint generation, or an instance still references it.
     Conflict,
     Io(String),
+}
+
+/// Which embedded file protocol owns a handle open or byte-range lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VfsProtocol {
+    Smb,
+    Nfs,
+}
+
+/// Half-open byte range `[offset, offset + length)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteRange {
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// One byte-range lock held or tested on an open file instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteLock {
+    pub owner: u64,
+    pub offset: u64,
+    pub length: u64,
+    pub exclusive: bool,
+    pub protocol: VfsProtocol,
+}
+
+/// Symmetric share access and deny flags checked across SMB and NFS opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareMode {
+    pub read_access: bool,
+    pub write_access: bool,
+    pub delete_access: bool,
+    pub share_read: bool,
+    pub share_write: bool,
+    pub share_delete: bool,
+}
+
+/// How a staged read checks exclusive byte-range locks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadLockCheck {
+    /// Internal publication or checkpoint read; never blocked by client byte locks.
+    #[default]
+    Bypass,
+    /// Anonymous client read with no lock owner; conflicts with any held exclusive lock.
+    Anonymous,
+    /// Client read on behalf of one owner; conflicts with any other owner's exclusive lock.
+    Owner(u64),
+}
+
+/// One contiguous slice of a staged file read image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StageSlice {
+    /// Bytes stored in the volatile stage or immutable checkpoint.
+    Written { offset: u64, data: Vec<u8> },
+    /// Untouched bytes that must be read from the pinned base object version.
+    Base { offset: u64, length: u64 },
+    /// Zero-filled hole created by truncating past or extending beyond written data.
+    Zero { offset: u64, length: u64 },
+}
+
+/// Summary of one staged or unpublished entry visible under a prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedEntry {
+    pub key: String,
+    pub instance_id: u64,
+    pub handle_id: Option<u64>,
+    pub kind: HandleKind,
+    pub size: u64,
+    pub dirty: bool,
+    pub delete_pending: bool,
+    pub unpublished_token: Option<Ulid>,
+    pub change: u64,
+}
+
+/// Live in-memory state of one shared file or directory open instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceSummary {
+    pub instance_id: u64,
+    pub key: String,
+    pub kind: HandleKind,
+    pub handle_id: Option<u64>,
+    pub identity: HandleIdentity,
+    pub logical_size: u64,
+    pub base_limit: u64,
+    pub dirty: bool,
+    pub delete_pending: bool,
+    pub disposition_owner: Option<StageOwner>,
+    pub open_count: usize,
+    pub writer_count: usize,
+    pub detached: Option<DetachReason>,
+    pub stage_id: Option<Ulid>,
+    pub generation: u64,
+    pub change: u64,
+    /// The committed object version the base bytes come from; `None` for an unpublished name.
+    pub base_version: Option<Ulid>,
+    /// Counts every staged write and resize; it never goes back, even across a rebind.
+    pub edit_generation: u64,
+    /// Whether every open of this instance shares delete access.
+    pub allows_delete: bool,
+    /// The `edit_generation` captured when the current promoted checkpoint was sealed, if any.
+    pub sealed_edit: Option<u64>,
+    /// The in-progress checkpoint `(stage_id, generation)` this instance claims, if any.
+    pub draft: Option<(Ulid, u64)>,
+}
+
+/// One directory witness update applied to open directory instances after a mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessUpdate {
+    pub key: String,
+    pub handle_id: Option<u64>,
+    pub witness: DirectoryWitness,
+}
+
+/// One checkpoint file discovered on disk during cold-start inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskStage {
+    pub stage_id: Ulid,
+    pub generation: u64,
+    pub bytes: u64,
+    pub corrupt: bool,
+}
+
+/// Inputs for opening or joining a shared VFS instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenRequest {
+    pub scope: BucketScope,
+    pub key: String,
+    pub kind: HandleKind,
+    pub handle_id: Option<u64>,
+    pub identity: HandleIdentity,
+    pub open_id: Ulid,
+    pub protocol: VfsProtocol,
+    pub share: ShareMode,
+    pub delete_on_close: bool,
+    pub owner: Option<StageOwner>,
+    pub base_size: u64,
+    pub group_id: GroupId,
+    pub base_version: Option<Ulid>,
+}
+
+/// Inputs for rebinding a shared instance after a committed publish or rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebindRequest {
+    pub scope: BucketScope,
+    pub instance_id: u64,
+    pub key: String,
+    pub handle_id: Option<u64>,
+    pub identity: HandleIdentity,
+    pub base_size: Option<u64>,
+    pub clear_dirty: bool,
+    pub stage_id: Option<Ulid>,
+    pub generation: Option<u64>,
+    /// Replaces the base version of the instance, like `identity`.
+    pub base_version: Option<Ulid>,
+    /// With `clear_dirty`, the overlay clears only if no edit followed this edit generation.
+    pub expected_edit: Option<u64>,
+}
+
+/// State returned when an open handle closes so the operation can decide final cleanup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseSummary {
+    pub instance_id: u64,
+    pub key: String,
+    pub kind: HandleKind,
+    pub remaining_opens: usize,
+    pub remaining_writers: usize,
+    pub delete_pending: bool,
+    pub dirty: bool,
+    pub detached: Option<DetachReason>,
+    pub disposition_owner: Option<StageOwner>,
+    pub stage_id: Option<Ulid>,
+    pub generation: u64,
+    pub logical_size: u64,
+    pub handle_id: Option<u64>,
+    pub identity: HandleIdentity,
+    pub base_version: Option<Ulid>,
+    pub edit_generation: u64,
+    /// The owner of the earliest remaining writer open that has one, to take over the stage.
+    pub successor_owner: Option<StageOwner>,
+}
+
+/// Inputs for restoring a durable stage row into memory during cold-start reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreRequest {
+    pub scope: BucketScope,
+    pub handle_id: u64,
+    pub key: String,
+    pub stage_id: Ulid,
+    pub generation: u64,
+    pub logical_size: u64,
+    pub group_id: GroupId,
+    pub identity: HandleIdentity,
+    pub detached: Option<DetachReason>,
+    pub owner: Option<StageOwner>,
+    pub base_version: Option<Ulid>,
 }
