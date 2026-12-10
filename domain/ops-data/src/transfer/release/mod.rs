@@ -38,6 +38,11 @@ use ulid::Ulid;
 use self::holder::{AskHolderError, AskHolderOperation, ReadCrateOperation};
 use aruna_ops_identity::auth::request_authorization::BucketAccess;
 
+pub mod access;
+pub mod holder;
+pub mod publish;
+pub mod view;
+
 /// Rows read per storage page while looking for a bucket's releases.
 const ROW_PAGE: usize = 256;
 
@@ -590,11 +595,6 @@ pub fn upstream_of(crate_json: &Value) -> Vec<Identifier> {
         })
         .collect()
 }
-
-pub mod access;
-pub mod holder;
-pub mod publish;
-pub mod view;
 
 #[cfg(test)]
 mod tests;
