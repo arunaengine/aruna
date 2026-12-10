@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Style checks for folders, shared prefixes, names, comments and file headers.
-EXTERNAL_NAMES, SMALL_DOMAINS, HEADER_EXCEPTIONS and HEADER_FOLDERS hold the reviewed exceptions."""
+"""Style checks for folders, shared prefixes, names, comments, file headers and item order.
+EXTERNAL_NAMES, SMALL_DOMAINS and the HEADER_* and ORDER_* tables hold the reviewed exceptions."""
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 import argparse
 import bisect
 import io
+import json
 import keyword
 import os
 import re
@@ -128,6 +129,28 @@ HEADER_EXCEPTIONS = {
 HEADER_FOLDERS = {
     "plugins/templates": "scaffold copied into plugin authors' own projects; no Aruna copyright",
 }
+
+# Files that keep a different top-level item order, each with its reason.
+ORDER_EXCEPTIONS = {
+    "domain/kpabe/src/adversarial.rs": "test-only module included under #[cfg(test)] in lib.rs",
+    "domain/ops-data/src/metadata/queue_calls.rs": "test-only module included under #[cfg(test)] in materialization_queue.rs",
+}
+ORDER_PENDING = "scripts/dev/order_pending.json"
+ORDER_RULES = (
+    "declarations_first",
+    "tests_last",
+    "main_first",
+    "router_first",
+    "operation_overview",
+    "public_operation_first",
+    "single_inherent_impl",
+)
+OVERVIEW_MAX = 80
+ITEM_MODIFIERS = frozenset({"default", "unsafe", "async", "extern", "const"})
+TYPE_ITEMS = frozenset({"struct", "enum", "union"})
+MAIN_PRELUDE = frozenset({"use", "mod", "macro_rules", "const", "static", "type"})
+CONSTRUCTOR_TERMS = frozenset({"new", "with", "from", "for", "open", "build", "default"})
+TEST_ITEM_RE = re.compile(r"#\[(?:cfg\((?:all\()?test\b|(?:\w+::)*test\b|rstest\b)")
 
 WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 CHAR_RE = re.compile(r"'(?:\\.|\\u\{[0-9A-Fa-f_]+\}|[^'\\])'")
@@ -671,6 +694,161 @@ def iter_declarations(tokens, masked, attrs):
         yield (category, name, word, name_start)
 
 
+def top_items(tokens, masked, attrs, lo=0, hi=None):
+    """Yield one record per item between tokens lo and hi at one brace depth.
+    A record holds kind, name, visibility, attributes, offsets, token span and impl parts."""
+    hi = len(tokens) if hi is None else hi
+    index = lo
+    while index < hi:
+        first = index
+        vis = "private"
+        if tokens[index][:2] == ("ident", "pub"):
+            vis, index = "pub", index + 1
+            if index < hi and tokens[index][1] == "(":
+                close = matching_punct(tokens, index)
+                vis = "pub(" + " ".join(token[1] for token in tokens[index + 1 : close]) + ")"
+                index = close + 1
+        while index + 1 < hi and tokens[index][1] in ITEM_MODIFIERS and tokens[index + 1][0] == "ident":
+            following = tokens[index + 1][1]
+            if (tokens[index][1], following) == ("extern", "crate"):
+                break
+            if tokens[index][1] == "const" and following not in ("fn", "unsafe", "async", "extern"):
+                break
+            index += 1
+        if index >= hi:
+            break
+        kind, word, _start, _end = tokens[index]
+        nxt = tokens[index + 1][1] if index + 1 < hi else ""
+        record = {"kind": word, "name": "", "vis": vis, "key": index, "trait": None, "target": None}
+        if kind != "ident":
+            stop = item_stop(tokens, index, hi, ";")
+            record["kind"] = "other"
+        elif word == "use" or (word == "extern" and nxt == "crate"):
+            stop = item_stop(tokens, index, hi, ";")
+            record["kind"] = "use"
+        elif word in ("mod", "fn", "struct", "enum", "union", "trait", "impl", "extern"):
+            body = item_stop(tokens, index + 1, hi, "{;")
+            stop = matching_punct(tokens, body) if tokens[body][1] == "{" else body
+            named = index + 1 < hi and tokens[index + 1][0] == "ident"
+            record.update(name=nxt if named else "", body=body, inline=tokens[body][1] == "{")
+            if word == "impl":
+                trait, target = impl_parts(tokens, index, body)
+                header = " ".join(masked[tokens[index][2] : tokens[body][2]].split())
+                members = list(top_items(tokens, masked, attrs, body + 1, stop))
+                record.update(name=target, trait=trait, target=target, header=header, members=members)
+        elif word in ("type", "const", "static"):
+            stop = item_stop(tokens, index, hi, ";")
+            names = [token[1] for token in tokens[index + 1 : stop] if token[1] not in ("mut", "ref")]
+            record["name"] = names[0] if names else ""
+        elif word == "macro_rules":
+            stop = min(index + 1, hi - 1)
+            if stop + 1 < hi and tokens[stop + 1][1] == ";":
+                stop += 1
+            record["name"] = nxt
+        else:
+            stop = macro_stop(tokens, index, hi)
+            record.update(kind="macro" if stop is not None else "other", name=word)
+            if stop is None:
+                stop = item_stop(tokens, index, hi, ";")
+        stop = max(stop, index)
+        chain = [attr for attr in attrs_before(attrs, tokens[first][2], masked) if attr["body"][:2] != "#!"]
+        bodies = [re.sub(r"\s+", "", attr["body"]) for attr in reversed(chain)]
+        record.update(
+            attrs=bodies,
+            test=any(TEST_ITEM_RE.match(body) for body in bodies),
+            offset=tokens[first][2],
+            start=min([tokens[first][2]] + [attr["start"] for attr in chain]),
+            end=tokens[stop][3],
+        )
+        yield record
+        index = stop + 1
+
+
+def item_stop(tokens, start, hi, stops):
+    """Index of the first punct in stops at bracket depth zero, or the last token of the range."""
+    depth = 0
+    for index in range(start, hi):
+        kind, word, _start, _end = tokens[index]
+        if kind != "punct":
+            continue
+        if depth == 0 and word in stops:
+            return index
+        if word in PAIR_OPEN:
+            depth += 1
+        elif word in ")]}":
+            if depth == 0:
+                return max(start, index - 1)
+            depth -= 1
+    return hi - 1
+
+
+def macro_stop(tokens, index, hi):
+    """Last token index of a macro call item such as `path::name! { ... }`, or None."""
+    while index + 3 < hi and tokens[index + 1][1] == ":" and tokens[index + 2][1] == ":":
+        index += 3
+    if index + 2 >= hi or tokens[index + 1][1] != "!":
+        return None
+    opener = index + 2
+    if tokens[opener][0] == "ident" and opener + 1 < hi:
+        opener += 1
+    if tokens[opener][1] not in PAIR_OPEN:
+        return None
+    close = matching_punct(tokens, opener)
+    if tokens[opener][1] != "{" and close + 1 < hi and tokens[close + 1][1] == ";":
+        close += 1
+    return close
+
+
+def impl_parts(tokens, start, body):
+    """(trait, target) names of the impl whose keyword is at start; trait is None when inherent."""
+    index = start + 1
+    if index < body and tokens[index][1] == "<":
+        depth = 0
+        while index < body:
+            word = tokens[index][1]
+            if word == "<":
+                depth += 1
+            elif word == ">" and tokens[index - 1][1] != "-":
+                depth -= 1
+                if depth == 0:
+                    break
+            index += 1
+        index += 1
+    depth, split, cut = 0, None, body
+    for position in range(index, body):
+        kind, word, _start, _end = tokens[position]
+        if kind == "punct":
+            if word in "<([":
+                depth += 1
+            elif word in ")]" or (word == ">" and tokens[position - 1][1] != "-"):
+                depth -= 1
+        elif depth == 0 and word == "where":
+            cut = position
+            break
+        elif depth == 0 and word == "for" and split is None and tokens[position + 1][1] != "<":
+            split = position
+    if split is None:
+        return None, last_name(tokens, index, cut)
+    return last_name(tokens, index, split), last_name(tokens, split + 1, cut)
+
+
+def last_name(tokens, start, stop):
+    """The last path segment of a type at angle depth zero, such as `Foo` in `a::Foo<T>`."""
+    depth, name = 0, None
+    for index in range(start, stop):
+        kind, word, _start, _end = tokens[index]
+        if kind == "punct":
+            if word == "<" and depth == 0 and name:
+                return name
+            if word in "<([":
+                depth += 1
+            elif word in ")]" or (word == ">" and tokens[index - 1][1] != "-"):
+                depth -= 1
+        elif depth == 0 and word not in PATTERN_SKIP:
+            name = word
+    return name
+
+
 def read_source(path):
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         return handle.read()
@@ -912,12 +1090,27 @@ def check_orphans(root):
 
 
 def check_sources(root):
+    pending = read_pending(root)
+    failing, checked, seen = set(), set(), set()
     for path in iter_rust_files(root):
         rel = os.path.relpath(path, root)
         text = read_source(path)
         masked, comments, attrs, tokens = mask_source(text)
         yield from name_findings(rel, path, text, masked, attrs, tokens)
         yield from comment_findings(rel, text, masked, comments, tokens)
+        key = rel.replace(os.sep, "/")
+        seen.add(key)
+        if test_source(key) or key in ORDER_EXCEPTIONS:
+            continue
+        checked.add(key)
+        for finding in order_findings(rel, text, masked, attrs, tokens):
+            rule = finding[3].split(":", 1)[0]
+            failing.add((rule, key))
+            if key not in pending.get(rule, ()):
+                yield finding
+    yield from pending_findings(pending, failing, checked)
+    for key in sorted(set(ORDER_EXCEPTIONS) - seen):
+        yield ("order", key, 0, "ORDER_EXCEPTIONS entry does not exist; remove it")
 
 
 def name_findings(rel, path, text, masked, attrs, tokens):
@@ -1000,6 +1193,218 @@ def comment_findings(rel, text, masked, comments, tokens):
         name = decls.get(row + 1)
         if name and clean_comment(group["body"]) == re.sub(r"[^a-z0-9]", "", name.lower()):
             yield ("restates", rel, group["start_line"], f"comment repeats '{name}'")
+
+
+def test_source(rel):
+    """True for integration tests, test modules and test support files, by path."""
+    parts = rel.split("/")
+    stem = parts[-1][:-3]
+    if any(part == "tests" or part.endswith("_tests") for part in parts[:-1]):
+        return True
+    if stem in ("tests", "testing", "fixtures") or stem.endswith("_tests"):
+        return True
+    return stem.startswith(("test_", "tests_"))
+
+
+def order_findings(rel, text, masked, attrs, tokens):
+    """Yield top-level order findings of one Rust source; each message starts with its rule."""
+    items = list(top_items(tokens, masked, attrs))
+    line_starts = [0] + [match.end() for match in re.finditer("\n", text)]
+    rows = text.split("\n")
+
+    def span(item):
+        first = bisect.bisect_right(line_starts, item["start"])
+        last = bisect.bisect_right(line_starts, max(item["start"], item["end"] - 1))
+        while first > 1 and rows[first - 2].lstrip().startswith("///"):
+            first -= 1
+        return last - first + 1
+
+    checks = (
+        declaration_order(items),
+        test_order(items),
+        main_order(items),
+        router_order(items),
+        overview_order(items, tokens, span),
+        operation_order(items),
+        impl_order(items),
+    )
+    for check in checks:
+        for rule, item, message in check:
+            yield ("order", rel, bisect.bisect_right(line_starts, item["offset"]), f"{rule}: {message}")
+
+
+def declaration_order(items):
+    other = False
+    for item in items:
+        if item["test"] and item["kind"] in ("use", "mod"):
+            continue
+        declared = item["kind"] == "use" or (item["kind"] == "mod" and not item["inline"])
+        if declared and other:
+            yield ("declarations_first", item, f"'{item['kind']}' below other items; move it to the top")
+            return
+        if not declared and item["kind"] != "macro_rules":
+            other = True
+
+
+def test_order(items):
+    """A test `mod x;` among the leading declarations may stay there, like a test `use`.
+    A test twin of a production item, such as a `#[cfg(test)]` constant, stays beside it."""
+    found, body = False, False
+    twins = {item["name"] for item in items if not item["test"] and item["name"]}
+    for item in items:
+        declared = item["kind"] in ("use", "macro_rules") or (item["kind"] == "mod" and not item["inline"])
+        if item["test"] and item["name"] in twins and item["kind"] not in ("impl", "mod"):
+            continue
+        if item["test"]:
+            found = found or not (item["kind"] == "use" or (declared and not body))
+        elif found:
+            yield ("tests_last", item, f"{item_label(item)} below test code; move the tests last")
+            return
+        else:
+            body = body or not declared
+
+
+def main_order(items):
+    for index, item in enumerate(items):
+        if item["kind"] != "fn" or item["name"] != "main" or item["test"]:
+            continue
+        for earlier in items[:index]:
+            if earlier["kind"] in MAIN_PRELUDE and not earlier.get("inline"):
+                continue
+            yield ("main_first", item, f"{item_label(earlier)} stands above main")
+            return
+        return
+
+
+def router_order(items):
+    for item in items:
+        if item["kind"] != "fn" or item["test"]:
+            continue
+        if item["name"] == "router":
+            return
+        if any(body.startswith("#[utoipa::path") for body in item["attrs"]):
+            if any(other["kind"] == "fn" and other["name"] == "router" for other in items):
+                yield ("router_first", item, f"handler '{item['name']}' stands above router")
+            return
+
+
+def overview_order(items, tokens, span):
+    """Helper lines between an operation struct and its `impl Operation`."""
+    private = {item["name"] for item in items if item["kind"] in TYPE_ITEMS and item["vis"] == "private"}
+    for index, item in enumerate(items):
+        if item["kind"] not in TYPE_ITEMS or item["test"]:
+            continue
+        name = item["name"]
+        trait = next((j for j in range(index + 1, len(items)) if operation_impl(items[j], name)), None)
+        if trait is None:
+            continue
+        lines = 0
+        for between in items[index + 1 : trait]:
+            if between["test"]:
+                continue
+            if between["kind"] == "impl" and between["target"] == name and between["trait"] is None:
+                methods = [m for m in between["members"] if m["kind"] == "fn" and not constructor(tokens, m)]
+                lines += sum(span(method) for method in methods)
+            elif between["kind"] == "fn" and between["vis"] == "private":
+                lines += span(between)
+            elif between["kind"] == "impl" and between["target"] in private and between["target"] != name:
+                lines += span(between)
+        if lines >= OVERVIEW_MAX:
+            message = f"{lines} helper lines between '{name}' and its impl Operation; move them below it"
+            yield ("operation_overview", item, message)
+
+
+def operation_order(items):
+    targets = {item["target"] for item in items if item["kind"] == "impl" and item["trait"] == "Operation"}
+    operations = [
+        item for item in items if item["kind"] in TYPE_ITEMS and item["name"] in targets and not item["test"]
+    ]
+    if not operations:
+        return
+    widest = max(visibility_rank(item["vis"]) for item in operations)
+    for item in operations:
+        if visibility_rank(item["vis"]) == widest:
+            return
+        yield ("public_operation_first", item, f"operation '{item['name']}' stands above a wider one")
+        return
+
+
+def impl_order(items):
+    last = {}
+    for index, item in enumerate(items):
+        if item["kind"] != "impl" or item["trait"] is not None:
+            continue
+        key = (item["header"], tuple(item["attrs"]))
+        if key in last:
+            between = items[last[key] + 1 : index]
+            if any(other["kind"] != "impl" or other["target"] != item["target"] for other in between):
+                message = f"second inherent impl of '{item['target']}' apart from the first; join them"
+                yield ("single_inherent_impl", item, message)
+                return
+        last[key] = index
+
+
+def item_label(item):
+    return f"{item['kind']} '{item['name']}'" if item["name"] else item["kind"]
+
+
+def operation_impl(item, name):
+    return item["kind"] == "impl" and item["trait"] == "Operation" and item["target"] == name
+
+
+def visibility_rank(vis):
+    if vis == "pub":
+        return 3
+    if vis == "pub(crate)":
+        return 2
+    return 0 if vis in ("private", "pub(self)") else 1
+
+
+def constructor(tokens, item):
+    """True for a constructor name or an associated function without receiver returning Self."""
+    terms = split_terms(item["name"])
+    if terms and terms[0].lower() in CONSTRUCTOR_TERMS:
+        return True
+    open_index = param_open(tokens, item["key"] + 2)
+    if open_index is None or open_index > item["body"]:
+        return False
+    close = matching_punct(tokens, open_index)
+    depth = 0
+    for index in range(open_index + 1, close):
+        word = tokens[index][1]
+        if tokens[index][0] == "punct":
+            depth += 1 if word in PAIR_OPEN else -1 if word in ")]}" else 0
+        elif depth == 0 and word == "self" and [t[1] for t in tokens[index + 1 : index + 3]] != [":", ":"]:
+            return False
+    for index in range(close + 1, item["body"]):
+        if tokens[index][1] == "where":
+            break
+        if tokens[index][1] == "Self" and tokens[index + 1][1] != ":":
+            return True
+    return False
+
+
+def read_pending(root):
+    path = os.path.join(root, ORDER_PENDING)
+    if not os.path.isfile(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def pending_findings(pending, failing, checked):
+    """Keep the pending list shrink-only: every entry must still fail its rule."""
+    for rule, paths in sorted(pending.items()):
+        if rule not in ORDER_RULES:
+            yield ("order", ORDER_PENDING, 0, f"{rule}: unknown rule; remove the key")
+            continue
+        if not paths or paths != sorted(set(paths)):
+            yield ("order", ORDER_PENDING, 0, f"{rule}: the list must be non-empty, sorted and unique")
+        for key in paths:
+            if key not in checked:
+                yield ("order", key, 0, f"{rule}: not checked for order; remove it from {ORDER_PENDING}")
+            elif (rule, key) not in failing:
+                yield ("order", key, 0, f"{rule}: passes now; remove it from {ORDER_PENDING}")
 
 
 def header_marks(kind):
@@ -1503,6 +1908,7 @@ def report(findings, limit):
         "pylet",
         "pyconst",
         "pycomment",
+        "order",
         "restates",
     ]
     labels = {
@@ -1530,6 +1936,7 @@ def report(findings, limit):
         "pylet": "python binding",
         "pyconst": "python const",
         "pycomment": "python comment",
+        "order": "order",
         "restates": "warning",
     }
     counts = {key: 0 for key in order}
@@ -1577,6 +1984,10 @@ def main(argv):
     missing = without_reason(HEADER_FOLDERS)
     if missing:
         print(f"HEADER_FOLDERS needs a reason for: {', '.join(sorted(missing))}", file=sys.stderr)
+        return 2
+    missing = without_reason(ORDER_EXCEPTIONS)
+    if missing:
+        print(f"ORDER_EXCEPTIONS needs a reason for: {', '.join(sorted(missing))}", file=sys.stderr)
         return 2
     findings = []
     findings.extend(check_folders(root))
