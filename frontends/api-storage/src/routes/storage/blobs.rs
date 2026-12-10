@@ -43,12 +43,6 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-pub fn router() -> OpenApiRouter<Arc<ServerState>> {
-    OpenApiRouter::new()
-        .routes(routes!(replicate_blob))
-        .routes(routes!(blob_locations))
-}
-
 /// Replication targets are few and operator-controlled, so the fan-out stays
 /// small; the deadline keeps an offline target from holding the answer.
 const LOCATION_FANOUT_LIMIT: usize = 8;
@@ -62,6 +56,12 @@ const LOCATION_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 /// One place a copy can be: the node, and the bucket and key it stores it
 /// under. A sync relationship maps the key, so one node can be several.
 type Destination = (NodeId, String, String);
+
+pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(replicate_blob))
+        .routes(routes!(blob_locations))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReplicateBlobRequest {
@@ -85,173 +85,6 @@ pub struct ReplicateBlobResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
     pub target_node_id: String,
-}
-
-#[utoipa::path(
-    post,
-    path = "/data/blobs/replicate",
-    tag = "data/blobs",
-    summary = "Queue a replication copy onto another node",
-    description = r#"Durably queues replication of a bucket, object or version onto another node.
-
-**Authentication**: realm bearer token with WRITE on the object when `path` is given, and WRITE on
-the whole bucket when it is not.
-
-**Behavior**
-- The 202 means the job is durable on this node and nothing more: no bytes are copied yet, and the
-  copy may still fail or be retried in the background.
-- Progress is observed through `GET /data/blobs/locations`; the response only echoes the accepted
-  scope.
-- No `path` replicates the whole bucket, a `path` replicates that object, and a `path` with
-  `version_id` replicates exactly that version.
-- Delete markers are included in the queued work.
-- Submitting the same scope again queues the work again, so the request is not idempotent.
-- An encrypting target receives each copy sealed to its own key; a locked source key leaves the
-  copy waiting until the next unlock of the source bucket, without retries or errors.
-- An encrypted source refuses a target bucket that does not encrypt unless `plaintext` is true and
-  the caller is a current key holder of the source bucket, checked here and before each run.
-- With encryption off and no retained encrypted archives, `plaintext` has no effect."#,
-    request_body(
-        content = ReplicateBlobRequest,
-        description = "Replication scope and the hex id of the destination node",
-        example = json!({
-            "bucket": "lab-raw",
-            "path": "runs/2026-04-09/reads.fastq.gz",
-            "version_id": "01JABCDEF0123456789ABCDEFG",
-            "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
-            "plaintext": false
-        })
-    ),
-    responses(
-        (
-            status = 202,
-            description = "Replication work was durably queued; no bytes have been copied yet",
-            body = ReplicateBlobResponse,
-            example = json!({
-                "bucket": "lab-raw",
-                "path": "runs/2026-04-09/reads.fastq.gz",
-                "version_id": "01JABCDEF0123456789ABCDEFG",
-                "target_node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
-            })
-        ),
-        (status = 400, description = "Malformed destination node id or version id, or a version_id sent without a path", body = ErrorResponse),
-        (
-            status = 403,
-            description = "Token belongs to another realm, the caller lacks WRITE on the bucket or object, or `not_holder` when `plaintext` is set and the caller is no current key holder of the encrypted source bucket",
-            body = ErrorResponse,
-            example = json!({"error": "the caller holds no key of bucket lab-raw", "code": "not_holder"})
-        ),
-        (status = 404, description = "Bucket unknown to this node", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn replicate_blob(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Json(request): Json<ReplicateBlobRequest>,
-) -> ServerResult<(StatusCode, Json<ReplicateBlobResponse>)> {
-    let bucket_info = bucket_info(&state, &request.bucket).await?;
-
-    let permission_path = match request.path.as_deref() {
-        Some(path) => object_permission_path(
-            state.get_realm_id(),
-            bucket_info.group_id,
-            state.get_node_id(),
-            &request.bucket,
-            path,
-        ),
-        None => bucket_permission_path(
-            state.get_realm_id(),
-            bucket_info.group_id,
-            state.get_node_id(),
-            &request.bucket,
-        ),
-    };
-
-    crate::auth::ensure_permission(&state, &auth, permission_path, Permission::WRITE).await?;
-    let plaintext = match request.plaintext {
-        true => plaintext_holder(&state, &request.bucket, auth.user_id).await?,
-        false => false,
-    };
-
-    let node_id = NodeId::from_str(&request.node_id).map_err(|_| ServerError::BadRequest)?;
-    let target = match (request.path.as_deref(), request.version_id.as_deref()) {
-        (None, None) => ReplicateScopeTarget::Bucket,
-        (None, Some(_)) => return Err(ServerError::BadRequest),
-        (Some(path), None) => ReplicateScopeTarget::Object {
-            key: path.to_string(),
-        },
-        (Some(path), Some(version_id)) => ReplicateScopeTarget::Version {
-            key: path.to_string(),
-            version_id: ulid::Ulid::from_string(version_id).map_err(|_| ServerError::BadRequest)?,
-        },
-    };
-
-    let path = match &target {
-        ReplicateScopeTarget::Bucket => None,
-        ReplicateScopeTarget::Prefix(prefix) => Some(prefix.clone()),
-        ReplicateScopeTarget::Object { key } | ReplicateScopeTarget::Version { key, .. } => {
-            Some(key.clone())
-        }
-    };
-    let version_id = match &target {
-        ReplicateScopeTarget::Version { version_id, .. } => Some(version_id.to_string()),
-        _ => None,
-    };
-    let input = ReplicateScopeInput {
-        bucket: request.bucket,
-        target,
-        target_node_id: node_id,
-        auth_context: auth,
-        replicate_delete_markers: true,
-        mode: ReplicationMode::OnDemand,
-    };
-    let response = ReplicateBlobResponse {
-        bucket: input.bucket.clone(),
-        path: path.clone(),
-        version_id: version_id.clone(),
-        target_node_id: input.target_node_id.to_string(),
-    };
-    let operation = QueueBlobOperation::new(input, None).with_plaintext(plaintext);
-    let queue_result = drive(operation, &state.get_ctx())
-        .await
-        .map_err(|err| ServerError::InternalError(err.into()))?;
-    if !queue_result.scheduled {
-        warn!(
-            bucket = %response.bucket,
-            path = ?response.path,
-            version_id = ?response.version_id,
-            target_node = %response.target_node_id,
-            "On-demand replication job persisted but drain scheduling was not acknowledged"
-        );
-    }
-
-    Ok((StatusCode::ACCEPTED, Json(response)))
-}
-
-/// Encrypted sources, including retained archives, need a current holder, else `not_holder`.
-pub(crate) async fn plaintext_holder(
-    state: &ServerState,
-    bucket: &str,
-    user: aruna_core::user::id::UserId,
-) -> ServerResult<bool> {
-    let context = state.get_ctx();
-    let encrypted = drive(EncryptionCheckOperation::new(bucket, true), &context)
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    if !encrypted {
-        return Ok(false);
-    }
-    let holder = HolderCheckOperation::new(state.get_realm_id(), bucket, user);
-    match drive(holder, &context).await {
-        Ok(true) => Ok(true),
-        Ok(false) => Err(ServerError::Refused(
-            StatusCode::FORBIDDEN,
-            "not_holder",
-            format!("the caller holds no key of bucket {bucket}"),
-        )),
-        Err(error) => Err(ServerError::InternalError(error.into())),
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -398,60 +231,146 @@ pub struct BlobLocationsResponse {
     pub limits: Vec<LocationScanLimit>,
 }
 
-fn pending_copy(destination: &Destination, state: BlobCopyState) -> BlobCopyResponse {
-    let (node_id, bucket, key) = destination;
-    BlobCopyResponse {
-        node_id: node_id.to_string(),
-        local: false,
-        bucket: bucket.clone(),
-        key: key.clone(),
-        state,
-        storage: None,
-        storage_class: None,
-        group_backend_id: None,
-        group_backend_name: None,
-        origin: BlobCopyOrigin::Unknown,
-        sync_relationship_id: None,
-        compliance: BlobCopyCompliance::Unknown,
-    }
-}
+#[utoipa::path(
+    post,
+    path = "/data/blobs/replicate",
+    tag = "data/blobs",
+    summary = "Queue a replication copy onto another node",
+    description = r#"Durably queues replication of a bucket, object or version onto another node.
 
-fn copy_response(
-    destination: &Destination,
-    local: bool,
-    summary: LocationSummary,
-) -> BlobCopyResponse {
-    let base = BlobCopyResponse {
-        local,
-        origin: summary.origin.into(),
-        sync_relationship_id: match summary.origin {
-            CopyOrigin::Sync { relationship_id } => Some(relationship_id.to_string()),
-            _ => None,
-        },
-        compliance: summary.compliance.into(),
-        ..pending_copy(destination, BlobCopyState::Pending)
+**Authentication**: realm bearer token with WRITE on the object when `path` is given, and WRITE on
+the whole bucket when it is not.
+
+**Behavior**
+- The 202 means the job is durable on this node and nothing more: no bytes are copied yet, and the
+  copy may still fail or be retried in the background.
+- Progress is observed through `GET /data/blobs/locations`; the response only echoes the accepted
+  scope.
+- No `path` replicates the whole bucket, a `path` replicates that object, and a `path` with
+  `version_id` replicates exactly that version.
+- Delete markers are included in the queued work.
+- Submitting the same scope again queues the work again, so the request is not idempotent.
+- An encrypting target receives each copy sealed to its own key; a locked source key leaves the
+  copy waiting until the next unlock of the source bucket, without retries or errors.
+- An encrypted source refuses a target bucket that does not encrypt unless `plaintext` is true and
+  the caller is a current key holder of the source bucket, checked here and before each run.
+- With encryption off and no retained encrypted archives, `plaintext` has no effect."#,
+    request_body(
+        content = ReplicateBlobRequest,
+        description = "Replication scope and the hex id of the destination node",
+        example = json!({
+            "bucket": "lab-raw",
+            "path": "runs/2026-04-09/reads.fastq.gz",
+            "version_id": "01JABCDEF0123456789ABCDEFG",
+            "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978",
+            "plaintext": false
+        })
+    ),
+    responses(
+        (
+            status = 202,
+            description = "Replication work was durably queued; no bytes have been copied yet",
+            body = ReplicateBlobResponse,
+            example = json!({
+                "bucket": "lab-raw",
+                "path": "runs/2026-04-09/reads.fastq.gz",
+                "version_id": "01JABCDEF0123456789ABCDEFG",
+                "target_node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
+            })
+        ),
+        (status = 400, description = "Malformed destination node id or version id, or a version_id sent without a path", body = ErrorResponse),
+        (
+            status = 403,
+            description = "Token belongs to another realm, the caller lacks WRITE on the bucket or object, or `not_holder` when `plaintext` is set and the caller is no current key holder of the encrypted source bucket",
+            body = ErrorResponse,
+            example = json!({"error": "the caller holds no key of bucket lab-raw", "code": "not_holder"})
+        ),
+        (status = 404, description = "Bucket unknown to this node", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn replicate_blob(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Json(request): Json<ReplicateBlobRequest>,
+) -> ServerResult<(StatusCode, Json<ReplicateBlobResponse>)> {
+    let bucket_info = bucket_info(&state, &request.bucket).await?;
+
+    let permission_path = match request.path.as_deref() {
+        Some(path) => object_permission_path(
+            state.get_realm_id(),
+            bucket_info.group_id,
+            state.get_node_id(),
+            &request.bucket,
+            path,
+        ),
+        None => bucket_permission_path(
+            state.get_realm_id(),
+            bucket_info.group_id,
+            state.get_node_id(),
+            &request.bucket,
+        ),
     };
-    let unstored = summary.version_id.is_some() && !summary.materialized;
-    match summary.storage.filter(|_| summary.held) {
-        Some(LocationCopyStorage::NodeManaged { storage_class }) => BlobCopyResponse {
-            state: BlobCopyState::Present,
-            storage: Some(BlobCopyStorage::NodeManaged),
-            storage_class,
-            ..base
+
+    crate::auth::ensure_permission(&state, &auth, permission_path, Permission::WRITE).await?;
+    let plaintext = match request.plaintext {
+        true => plaintext_holder(&state, &request.bucket, auth.user_id).await?,
+        false => false,
+    };
+
+    let node_id = NodeId::from_str(&request.node_id).map_err(|_| ServerError::BadRequest)?;
+    let target = match (request.path.as_deref(), request.version_id.as_deref()) {
+        (None, None) => ReplicateScopeTarget::Bucket,
+        (None, Some(_)) => return Err(ServerError::BadRequest),
+        (Some(path), None) => ReplicateScopeTarget::Object {
+            key: path.to_string(),
         },
-        Some(LocationCopyStorage::GroupBackend { backend_id, name }) => BlobCopyResponse {
-            state: BlobCopyState::Present,
-            storage: Some(BlobCopyStorage::GroupBackend),
-            group_backend_id: Some(backend_id.to_string()),
-            group_backend_name: name,
-            ..base
+        (Some(path), Some(version_id)) => ReplicateScopeTarget::Version {
+            key: path.to_string(),
+            version_id: ulid::Ulid::from_string(version_id).map_err(|_| ServerError::BadRequest)?,
         },
-        None if unstored => BlobCopyResponse {
-            state: BlobCopyState::NotStored,
-            ..base
-        },
-        None => base,
+    };
+
+    let path = match &target {
+        ReplicateScopeTarget::Bucket => None,
+        ReplicateScopeTarget::Prefix(prefix) => Some(prefix.clone()),
+        ReplicateScopeTarget::Object { key } | ReplicateScopeTarget::Version { key, .. } => {
+            Some(key.clone())
+        }
+    };
+    let version_id = match &target {
+        ReplicateScopeTarget::Version { version_id, .. } => Some(version_id.to_string()),
+        _ => None,
+    };
+    let input = ReplicateScopeInput {
+        bucket: request.bucket,
+        target,
+        target_node_id: node_id,
+        auth_context: auth,
+        replicate_delete_markers: true,
+        mode: ReplicationMode::OnDemand,
+    };
+    let response = ReplicateBlobResponse {
+        bucket: input.bucket.clone(),
+        path: path.clone(),
+        version_id: version_id.clone(),
+        target_node_id: input.target_node_id.to_string(),
+    };
+    let operation = QueueBlobOperation::new(input, None).with_plaintext(plaintext);
+    let queue_result = drive(operation, &state.get_ctx())
+        .await
+        .map_err(|err| ServerError::InternalError(err.into()))?;
+    if !queue_result.scheduled {
+        warn!(
+            bucket = %response.bucket,
+            path = ?response.path,
+            version_id = ?response.version_id,
+            target_node = %response.target_node_id,
+            "On-demand replication job persisted but drain scheduling was not acknowledged"
+        );
     }
+
+    Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
 #[utoipa::path(
@@ -802,6 +721,31 @@ pub async fn blob_locations(
     }))
 }
 
+/// Encrypted sources, including retained archives, need a current holder, else `not_holder`.
+pub(crate) async fn plaintext_holder(
+    state: &ServerState,
+    bucket: &str,
+    user: aruna_core::user::id::UserId,
+) -> ServerResult<bool> {
+    let context = state.get_ctx();
+    let encrypted = drive(EncryptionCheckOperation::new(bucket, true), &context)
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    if !encrypted {
+        return Ok(false);
+    }
+    let holder = HolderCheckOperation::new(state.get_realm_id(), bucket, user);
+    match drive(holder, &context).await {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(ServerError::Refused(
+            StatusCode::FORBIDDEN,
+            "not_holder",
+            format!("the caller holds no key of bucket {bucket}"),
+        )),
+        Err(error) => Err(ServerError::InternalError(error.into())),
+    }
+}
+
 /// The copy to report for one peer's answer. `None` drops a holder-index
 /// candidate that does not hold this version under the path it was asked
 /// about, which the answer admits as `HolderPathUnknown`.
@@ -821,6 +765,76 @@ fn peer_copy(
     }
 }
 
+fn copy_response(
+    destination: &Destination,
+    local: bool,
+    summary: LocationSummary,
+) -> BlobCopyResponse {
+    let base = BlobCopyResponse {
+        local,
+        origin: summary.origin.into(),
+        sync_relationship_id: match summary.origin {
+            CopyOrigin::Sync { relationship_id } => Some(relationship_id.to_string()),
+            _ => None,
+        },
+        compliance: summary.compliance.into(),
+        ..pending_copy(destination, BlobCopyState::Pending)
+    };
+    let unstored = summary.version_id.is_some() && !summary.materialized;
+    match summary.storage.filter(|_| summary.held) {
+        Some(LocationCopyStorage::NodeManaged { storage_class }) => BlobCopyResponse {
+            state: BlobCopyState::Present,
+            storage: Some(BlobCopyStorage::NodeManaged),
+            storage_class,
+            ..base
+        },
+        Some(LocationCopyStorage::GroupBackend { backend_id, name }) => BlobCopyResponse {
+            state: BlobCopyState::Present,
+            storage: Some(BlobCopyStorage::GroupBackend),
+            group_backend_id: Some(backend_id.to_string()),
+            group_backend_name: name,
+            ..base
+        },
+        None if unstored => BlobCopyResponse {
+            state: BlobCopyState::NotStored,
+            ..base
+        },
+        None => base,
+    }
+}
+
+fn pending_copy(destination: &Destination, state: BlobCopyState) -> BlobCopyResponse {
+    let (node_id, bucket, key) = destination;
+    BlobCopyResponse {
+        node_id: node_id.to_string(),
+        local: false,
+        bucket: bucket.clone(),
+        key: key.clone(),
+        state,
+        storage: None,
+        storage_class: None,
+        group_backend_id: None,
+        group_backend_name: None,
+        origin: BlobCopyOrigin::Unknown,
+        sync_relationship_id: None,
+        compliance: BlobCopyCompliance::Unknown,
+    }
+}
+
+/// Adds one destination unless the request is already at its cap, which counts
+/// destinations rather than nodes because each one is a separate question.
+/// `false` means the destination was dropped, which the answer has to admit.
+fn add_candidate(candidates: &mut BTreeSet<Destination>, destination: Destination) -> bool {
+    if candidates.contains(&destination) {
+        return true;
+    }
+    if candidates.len() >= LOCATION_CANDIDATE_LIMIT {
+        return false;
+    }
+    candidates.insert(destination);
+    true
+}
+
 /// Nodes the durable holder index says store these bytes. A version with no
 /// materialized content has no hash and therefore no holders.
 async fn holder_nodes(
@@ -838,20 +852,6 @@ async fn holder_nodes(
         Instant::now() + LOCATION_SUMMARY_TIMEOUT,
     )
     .await
-}
-
-/// Adds one destination unless the request is already at its cap, which counts
-/// destinations rather than nodes because each one is a separate question.
-/// `false` means the destination was dropped, which the answer has to admit.
-fn add_candidate(candidates: &mut BTreeSet<Destination>, destination: Destination) -> bool {
-    if candidates.contains(&destination) {
-        return true;
-    }
-    if candidates.len() >= LOCATION_CANDIDATE_LIMIT {
-        return false;
-    }
-    candidates.insert(destination);
-    true
 }
 
 #[cfg(test)]
