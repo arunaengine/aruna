@@ -37,16 +37,14 @@ use aruna_ops_identity::sync::replicate_documents::{
 const SCAN_PAGE: usize = 1_000;
 const GROUP_COUNTER_PREFIX: &[u8] = b"group/";
 
+type PublishTurn = Result<Next<PublishedUsage>, UsagePublishError>;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum UsagePublishError {
     #[error(transparent)]
     Io(#[from] IoError),
     #[error("{0}")]
     Failed(String),
-}
-
-fn failed(error: impl std::fmt::Display) -> UsagePublishError {
-    UsagePublishError::Failed(error.to_string())
 }
 
 /// Groups/global scope touched by a publish run, so callers can refresh exactly
@@ -82,202 +80,6 @@ impl PublishedUsage {
     }
 }
 
-/// The groups and global scope one publish reports.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct UsageScope {
-    global: bool,
-    groups: BTreeSet<GroupId>,
-}
-
-impl UsageScope {
-    fn add_markers(&mut self, rows: &[(Key, Value)]) {
-        for (key, _) in rows {
-            if key.as_ref() == DIRTY_GLOBAL_KEY {
-                self.global = true;
-            } else if let Some(group_id) = dirty_group_id(key.as_ref()) {
-                self.groups.insert(group_id);
-            } else if let Some(group_id) = dirty_share_id(key.as_ref()) {
-                // A share marker the scan saw without its group's marker still needs a publish.
-                self.groups.insert(group_id);
-            }
-        }
-    }
-
-    fn add_counters(&mut self, rows: &[(Key, Value)]) {
-        for (key, _) in rows {
-            if let Some(rest) = key.as_ref().strip_prefix(GROUP_COUNTER_PREFIX)
-                && let Ok(bytes) = <[u8; 16]>::try_from(rest)
-            {
-                self.groups.insert(GroupId::from_bytes(bytes));
-            }
-        }
-    }
-
-    /// Snapshots missing a live counter republish as zero so peers stop summing stale data.
-    fn add_snapshots(&mut self, rows: &[(Key, Value)], node_id: NodeId) {
-        for (key, _) in rows {
-            if usage_node_id(key.as_ref()) == Some(node_id)
-                && let Some(group_id) = usage_group_id(key.as_ref())
-            {
-                self.groups.insert(group_id);
-            }
-        }
-    }
-}
-
-/// The live counters and replica shares of one publish.
-#[derive(Debug, PartialEq)]
-struct UsageRead {
-    shares: BTreeMap<GroupId, GroupShare>,
-    global: UsageCounters,
-    groups: Vec<UsageCounters>,
-}
-
-/// Reads counters and replica shares from one snapshot, as a purge debits both together.
-#[derive(Debug, PartialEq)]
-struct UsageReadOperation {
-    global: bool,
-    groups: Vec<GroupId>,
-    shares: ReplicaSharesOperation,
-    read: Option<BTreeMap<GroupId, GroupShare>>,
-}
-
-impl UsageReadOperation {
-    fn new(global: bool, groups: Vec<GroupId>) -> Self {
-        Self {
-            global,
-            groups,
-            shares: ReplicaSharesOperation::new(),
-            read: None,
-        }
-    }
-
-    fn share_turn(
-        &mut self,
-        turn: Next<BTreeMap<GroupId, GroupShare>>,
-    ) -> Result<Next<UsageRead>, UsagePublishError> {
-        match turn {
-            Next::Call(call) => Ok(Next::Call(call)),
-            Next::Done(shares) => {
-                self.read = Some(shares);
-                let mut rows = Vec::with_capacity(self.groups.len());
-                if self.global {
-                    rows.extend(global_shard_rows());
-                }
-                rows.extend(self.groups.iter().map(|group_id| {
-                    let key = Key::from(usage_group_key(*group_id));
-                    (USAGE_STATS_KEYSPACE, key)
-                }));
-                Ok(Next::Call(IoCall::Read(rows)))
-            }
-            Next::Wait | Next::Then { .. } => Err(IoError::Unfinished.into()),
-        }
-    }
-
-    fn counters(&mut self, values: Vec<Option<Value>>) -> Result<UsageRead, UsagePublishError> {
-        let shares = self.read.take().ok_or(IoError::Unfinished)?;
-        let split = values.len().saturating_sub(self.groups.len());
-        let mut values = values;
-        let group_values = values.split_off(split);
-        let global = match self.global {
-            true => global_sum::<LoadCountersError>(values).map_err(failed)?,
-            false => UsageCounters::default(),
-        };
-        let groups = (group_values.into_iter())
-            .map(|value| match value {
-                Some(bytes) => UsageCounters::from_bytes(bytes.as_ref()).map_err(failed),
-                None => Ok(UsageCounters::default()),
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(UsageRead {
-            shares,
-            global,
-            groups,
-        })
-    }
-}
-
-impl Operation for UsageReadOperation {
-    type Output = UsageRead;
-    type Error = UsagePublishError;
-
-    fn first(&mut self) -> Result<Next<UsageRead>, UsagePublishError> {
-        let turn = self.shares.first().map_err(failed)?;
-        self.share_turn(turn)
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<UsageRead>, UsagePublishError> {
-        if self.read.is_some() {
-            return Ok(Next::Done(self.counters(result.values()?)?));
-        }
-        let turn = self.shares.next(result).map_err(failed)?;
-        self.share_turn(turn)
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
-}
-
-/// The snapshot rows of one publish. Each key has a single writer, this node.
-fn snapshot_rows(
-    node_id: NodeId,
-    scope: &PublishedUsage,
-    read: UsageRead,
-) -> Result<Vec<(&'static str, Key, Value)>, UsagePublishError> {
-    let row = |key: Vec<u8>, snapshot: NodeUsageSnapshot| {
-        let bytes = snapshot.to_bytes().map_err(failed)?;
-        Ok::<_, UsagePublishError>((NODE_STATS_KEYSPACE, Key::from(key), Value::from(bytes)))
-    };
-    let UsageRead {
-        shares,
-        global,
-        groups,
-    } = read;
-    let mut writes = Vec::with_capacity(scope.groups.len() + 1);
-    if scope.global {
-        let (mut replicas, mut revisions) = (UsageCounters::default(), BTreeMap::new());
-        for share in shares.values() {
-            replicas.add(&share.replicas).map_err(failed)?;
-            revisions.extend(&share.revisions);
-        }
-        let snapshot = NodeUsageSnapshot {
-            node_id,
-            counters: global,
-            replicas,
-            revisions,
-        };
-        writes.push(row(usage_global_key(node_id), snapshot)?);
-    }
-    for (group_id, counters) in scope.groups.iter().zip(groups) {
-        let share = shares.get(group_id).cloned().unwrap_or_default();
-        let snapshot = NodeUsageSnapshot {
-            node_id,
-            counters,
-            replicas: share.replicas,
-            revisions: share.revisions,
-        };
-        writes.push(row(usage_snapshot_key(*group_id, node_id), snapshot)?);
-    }
-    Ok(writes)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum PublishStep {
-    Markers,
-    Counters,
-    Snapshots,
-    Read,
-    Write,
-    Replicate,
-    Summary,
-    Clear,
-    /// The retry signal runs; the run then fails with this error.
-    Retry(String),
-}
-
-type PublishTurn = Result<Next<PublishedUsage>, UsagePublishError>;
-
 /// Rebuilds this node's snapshots from live counters and replicates them: dirty mode refreshes
 /// marked groups, full mode all groups plus the global. Markers clear only after replication (and
 /// with `refresh` the realm summary), never if re-dirtied; a later failure marks a retry.
@@ -299,103 +101,18 @@ pub struct PublishUsageOperation {
     ids: IdMint,
 }
 
-impl PublishUsageOperation {
-    /// A publish for a node that serves `serving_realm`, when it runs a net transport.
-    pub fn new(
-        keys: (NodeId, RealmId),
-        serving_realm: Option<RealmId>,
-        full: bool,
-        refresh: bool,
-    ) -> Self {
-        let (node_id, realm_id) = keys;
-        Self {
-            node_id,
-            realm_id,
-            serving_realm,
-            full,
-            refresh,
-            retry_generation: Ulid::nil(),
-            pages: marker_pages(),
-            observed: Vec::new(),
-            scope: UsageScope::default(),
-            published: PublishedUsage::default(),
-            step: PublishStep::Markers,
-            now_ms: 0,
-            ids: IdMint::default(),
-        }
-    }
-
-    fn scan(&mut self, step: PublishStep, pages: PrefixPages) -> PublishTurn {
-        self.step = step;
-        self.pages = pages;
-        Ok(Next::Call(self.pages.call()))
-    }
-
-    /// Reads the live values once the scope is known; nothing to report ends the run.
-    fn read_scope(&mut self) -> PublishTurn {
-        let scope = std::mem::take(&mut self.scope);
-        self.published = PublishedUsage {
-            global: scope.global,
-            groups: scope.groups.into_iter().collect(),
-        };
-        if self.published.is_empty() {
-            self.observed.clear();
-            return Ok(Next::Done(PublishedUsage::default()));
-        }
-        self.step = PublishStep::Read;
-        let read = UsageReadOperation::new(self.published.global, self.published.groups.clone());
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn replicate(&mut self) -> PublishTurn {
-        self.step = PublishStep::Replicate;
-        let replicate = ReplicateDocumentsOperation::new(ReplicateDocumentsConfig {
-            realm_id: self.realm_id,
-            local_node_id: self.node_id,
-            excluded_peers: Vec::new(),
-            documents: self.published.targets(self.realm_id, self.node_id),
-            // Steady-state publishers must not mint the shared node-usage
-            // genesis; bootstrap/placement-origin paths do that authoritatively.
-            allow_genesis: false,
-        });
-        Ok(Next::Call(IoCall::child(replicate)))
-    }
-
-    fn after_replication(&mut self) -> PublishTurn {
-        if !self.refresh {
-            return self.clear();
-        }
-        self.step = PublishStep::Summary;
-        let summary = RealmUsageOperation::summary(
-            self.node_id,
-            self.serving_realm,
-            self.published.global,
-            self.published.groups.clone(),
-        );
-        Ok(Next::Call(IoCall::child(summary)))
-    }
-
-    /// Replication, and a refresh's summary, succeeded: only now the markers are consumed.
-    fn clear(&mut self) -> PublishTurn {
-        self.step = PublishStep::Clear;
-        let observed = std::mem::take(&mut self.observed);
-        Ok(Next::Call(IoCall::child(ClearMarkersOperation::new(
-            observed,
-        ))))
-    }
-
-    fn retry(&mut self, error: String) -> PublishTurn {
-        let generation = Value::from(self.retry_generation.to_bytes().to_vec());
-        let markers = retry_markers(&self.published, &self.observed, generation);
-        self.step = PublishStep::Retry(error);
-        Ok(Next::Call(IoCall::child(RetrySignalOperation::new(
-            markers,
-        ))))
-    }
-}
-
-fn marker_pages() -> PrefixPages {
-    PrefixPages::new(NODE_STATS_KEYSPACE, DIRTY_PREFIX.to_vec(), SCAN_PAGE)
+#[derive(Clone, Debug, PartialEq)]
+enum PublishStep {
+    Markers,
+    Counters,
+    Snapshots,
+    Read,
+    Write,
+    Replicate,
+    Summary,
+    Clear,
+    /// The retry signal runs; the run then fails with this error.
+    Retry(String),
 }
 
 impl Operation for PublishUsageOperation {
@@ -497,83 +214,98 @@ impl Operation for PublishUsageOperation {
     }
 }
 
-/// Marker rows for the published scopes a concurrent write did not mark already, so the next
-/// publish retries them; none when nothing was published.
-fn retry_markers(
-    published: &PublishedUsage,
-    observed_markers: &[(Key, Value)],
-    generation: Value,
-) -> Vec<(&'static str, Key, Value)> {
-    let observed_keys: HashSet<&[u8]> = (observed_markers.iter())
-        .map(|(key, _)| key.as_ref())
-        .collect();
-    let mut keys = Vec::with_capacity(published.groups.len() + usize::from(published.global));
-    if published.global {
-        keys.push(DIRTY_GLOBAL_KEY.to_vec());
-    }
-    keys.extend(
-        published
-            .groups
-            .iter()
-            .map(|group_id| dirty_group_key(*group_id)),
-    );
-    (keys.into_iter())
-        .filter(|key| !observed_keys.contains(key.as_slice()))
-        .map(|key| (NODE_STATS_KEYSPACE, Key::from(key), generation.clone()))
-        .collect()
-}
-
-/// Writes the retry markers, then moves the debounced publish timer up. A refused timer is only
-/// logged: the markers alone keep the retry for the next run.
-#[derive(Debug, PartialEq)]
-struct RetrySignalOperation {
-    markers: Vec<(&'static str, Key, Value)>,
-    scheduling: bool,
-}
-
-impl RetrySignalOperation {
-    fn new(markers: Vec<(&'static str, Key, Value)>) -> Self {
+impl PublishUsageOperation {
+    /// A publish for a node that serves `serving_realm`, when it runs a net transport.
+    pub fn new(
+        keys: (NodeId, RealmId),
+        serving_realm: Option<RealmId>,
+        full: bool,
+        refresh: bool,
+    ) -> Self {
+        let (node_id, realm_id) = keys;
         Self {
-            markers,
-            scheduling: false,
+            node_id,
+            realm_id,
+            serving_realm,
+            full,
+            refresh,
+            retry_generation: Ulid::nil(),
+            pages: marker_pages(),
+            observed: Vec::new(),
+            scope: UsageScope::default(),
+            published: PublishedUsage::default(),
+            step: PublishStep::Markers,
+            now_ms: 0,
+            ids: IdMint::default(),
         }
     }
 
-    fn schedule(&mut self) -> Result<Next<()>, IoError> {
-        self.scheduling = true;
-        Ok(Next::Call(IoCall::Effect(Box::new(
-            schedule_snapshot_publish(),
+    fn scan(&mut self, step: PublishStep, pages: PrefixPages) -> PublishTurn {
+        self.step = step;
+        self.pages = pages;
+        Ok(Next::Call(self.pages.call()))
+    }
+
+    /// Reads the live values once the scope is known; nothing to report ends the run.
+    fn read_scope(&mut self) -> PublishTurn {
+        let scope = std::mem::take(&mut self.scope);
+        self.published = PublishedUsage {
+            global: scope.global,
+            groups: scope.groups.into_iter().collect(),
+        };
+        if self.published.is_empty() {
+            self.observed.clear();
+            return Ok(Next::Done(PublishedUsage::default()));
+        }
+        self.step = PublishStep::Read;
+        let read = UsageReadOperation::new(self.published.global, self.published.groups.clone());
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn replicate(&mut self) -> PublishTurn {
+        self.step = PublishStep::Replicate;
+        let replicate = ReplicateDocumentsOperation::new(ReplicateDocumentsConfig {
+            realm_id: self.realm_id,
+            local_node_id: self.node_id,
+            excluded_peers: Vec::new(),
+            documents: self.published.targets(self.realm_id, self.node_id),
+            // Steady-state publishers must not mint the shared node-usage
+            // genesis; bootstrap/placement-origin paths do that authoritatively.
+            allow_genesis: false,
+        });
+        Ok(Next::Call(IoCall::child(replicate)))
+    }
+
+    fn after_replication(&mut self) -> PublishTurn {
+        if !self.refresh {
+            return self.clear();
+        }
+        self.step = PublishStep::Summary;
+        let summary = RealmUsageOperation::summary(
+            self.node_id,
+            self.serving_realm,
+            self.published.global,
+            self.published.groups.clone(),
+        );
+        Ok(Next::Call(IoCall::child(summary)))
+    }
+
+    /// Replication, and a refresh's summary, succeeded: only now the markers are consumed.
+    fn clear(&mut self) -> PublishTurn {
+        self.step = PublishStep::Clear;
+        let observed = std::mem::take(&mut self.observed);
+        Ok(Next::Call(IoCall::child(ClearMarkersOperation::new(
+            observed,
         ))))
     }
-}
 
-impl Operation for RetrySignalOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        if self.markers.is_empty() {
-            return self.schedule();
-        }
-        Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.markers))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if !self.scheduling {
-            result.done()?;
-            return self.schedule();
-        }
-        match result.event()? {
-            Event::Task(TaskEvent::TimerScheduled { .. }) => {}
-            Event::Task(TaskEvent::Error { message, .. }) => {
-                warn!(message = %message, "Failed to schedule usage snapshot retry");
-            }
-            other => warn!(
-                event = other.label(),
-                "Unexpected usage snapshot retry schedule result"
-            ),
-        }
-        Ok(Next::Done(()))
+    fn retry(&mut self, error: String) -> PublishTurn {
+        let generation = Value::from(self.retry_generation.to_bytes().to_vec());
+        let markers = retry_markers(&self.published, &self.observed, generation);
+        self.step = PublishStep::Retry(error);
+        Ok(Next::Call(IoCall::child(RetrySignalOperation::new(
+            markers,
+        ))))
     }
 }
 
@@ -584,15 +316,6 @@ impl Operation for RetrySignalOperation {
 pub struct ClearMarkersOperation {
     observed: Vec<(Key, Value)>,
     deleting: bool,
-}
-
-impl ClearMarkersOperation {
-    pub fn new(observed: Vec<(Key, Value)>) -> Self {
-        Self {
-            observed,
-            deleting: false,
-        }
-    }
 }
 
 impl Operation for ClearMarkersOperation {
@@ -628,6 +351,283 @@ impl Operation for ClearMarkersOperation {
     fn transaction(&self) -> aruna_core::operation::TransactionMode {
         aruna_core::operation::TransactionMode::Write
     }
+}
+
+impl ClearMarkersOperation {
+    pub fn new(observed: Vec<(Key, Value)>) -> Self {
+        Self {
+            observed,
+            deleting: false,
+        }
+    }
+}
+
+/// The live counters and replica shares of one publish.
+#[derive(Debug, PartialEq)]
+struct UsageRead {
+    shares: BTreeMap<GroupId, GroupShare>,
+    global: UsageCounters,
+    groups: Vec<UsageCounters>,
+}
+
+/// Reads counters and replica shares from one snapshot, as a purge debits both together.
+#[derive(Debug, PartialEq)]
+struct UsageReadOperation {
+    global: bool,
+    groups: Vec<GroupId>,
+    shares: ReplicaSharesOperation,
+    read: Option<BTreeMap<GroupId, GroupShare>>,
+}
+
+impl Operation for UsageReadOperation {
+    type Output = UsageRead;
+    type Error = UsagePublishError;
+
+    fn first(&mut self) -> Result<Next<UsageRead>, UsagePublishError> {
+        let turn = self.shares.first().map_err(failed)?;
+        self.share_turn(turn)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<UsageRead>, UsagePublishError> {
+        if self.read.is_some() {
+            return Ok(Next::Done(self.counters(result.values()?)?));
+        }
+        let turn = self.shares.next(result).map_err(failed)?;
+        self.share_turn(turn)
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+}
+
+impl UsageReadOperation {
+    fn new(global: bool, groups: Vec<GroupId>) -> Self {
+        Self {
+            global,
+            groups,
+            shares: ReplicaSharesOperation::new(),
+            read: None,
+        }
+    }
+
+    fn share_turn(
+        &mut self,
+        turn: Next<BTreeMap<GroupId, GroupShare>>,
+    ) -> Result<Next<UsageRead>, UsagePublishError> {
+        match turn {
+            Next::Call(call) => Ok(Next::Call(call)),
+            Next::Done(shares) => {
+                self.read = Some(shares);
+                let mut rows = Vec::with_capacity(self.groups.len());
+                if self.global {
+                    rows.extend(global_shard_rows());
+                }
+                rows.extend(self.groups.iter().map(|group_id| {
+                    let key = Key::from(usage_group_key(*group_id));
+                    (USAGE_STATS_KEYSPACE, key)
+                }));
+                Ok(Next::Call(IoCall::Read(rows)))
+            }
+            Next::Wait | Next::Then { .. } => Err(IoError::Unfinished.into()),
+        }
+    }
+
+    fn counters(&mut self, values: Vec<Option<Value>>) -> Result<UsageRead, UsagePublishError> {
+        let shares = self.read.take().ok_or(IoError::Unfinished)?;
+        let split = values.len().saturating_sub(self.groups.len());
+        let mut values = values;
+        let group_values = values.split_off(split);
+        let global = match self.global {
+            true => global_sum::<LoadCountersError>(values).map_err(failed)?,
+            false => UsageCounters::default(),
+        };
+        let groups = (group_values.into_iter())
+            .map(|value| match value {
+                Some(bytes) => UsageCounters::from_bytes(bytes.as_ref()).map_err(failed),
+                None => Ok(UsageCounters::default()),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(UsageRead {
+            shares,
+            global,
+            groups,
+        })
+    }
+}
+
+/// Writes the retry markers, then moves the debounced publish timer up. A refused timer is only
+/// logged: the markers alone keep the retry for the next run.
+#[derive(Debug, PartialEq)]
+struct RetrySignalOperation {
+    markers: Vec<(&'static str, Key, Value)>,
+    scheduling: bool,
+}
+
+impl Operation for RetrySignalOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        if self.markers.is_empty() {
+            return self.schedule();
+        }
+        Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.markers))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        if !self.scheduling {
+            result.done()?;
+            return self.schedule();
+        }
+        match result.event()? {
+            Event::Task(TaskEvent::TimerScheduled { .. }) => {}
+            Event::Task(TaskEvent::Error { message, .. }) => {
+                warn!(message = %message, "Failed to schedule usage snapshot retry");
+            }
+            other => warn!(
+                event = other.label(),
+                "Unexpected usage snapshot retry schedule result"
+            ),
+        }
+        Ok(Next::Done(()))
+    }
+}
+
+impl RetrySignalOperation {
+    fn new(markers: Vec<(&'static str, Key, Value)>) -> Self {
+        Self {
+            markers,
+            scheduling: false,
+        }
+    }
+
+    fn schedule(&mut self) -> Result<Next<()>, IoError> {
+        self.scheduling = true;
+        Ok(Next::Call(IoCall::Effect(Box::new(
+            schedule_snapshot_publish(),
+        ))))
+    }
+}
+
+/// The groups and global scope one publish reports.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct UsageScope {
+    global: bool,
+    groups: BTreeSet<GroupId>,
+}
+
+impl UsageScope {
+    fn add_markers(&mut self, rows: &[(Key, Value)]) {
+        for (key, _) in rows {
+            if key.as_ref() == DIRTY_GLOBAL_KEY {
+                self.global = true;
+            } else if let Some(group_id) = dirty_group_id(key.as_ref()) {
+                self.groups.insert(group_id);
+            } else if let Some(group_id) = dirty_share_id(key.as_ref()) {
+                // A share marker the scan saw without its group's marker still needs a publish.
+                self.groups.insert(group_id);
+            }
+        }
+    }
+
+    fn add_counters(&mut self, rows: &[(Key, Value)]) {
+        for (key, _) in rows {
+            if let Some(rest) = key.as_ref().strip_prefix(GROUP_COUNTER_PREFIX)
+                && let Ok(bytes) = <[u8; 16]>::try_from(rest)
+            {
+                self.groups.insert(GroupId::from_bytes(bytes));
+            }
+        }
+    }
+
+    /// Snapshots missing a live counter republish as zero so peers stop summing stale data.
+    fn add_snapshots(&mut self, rows: &[(Key, Value)], node_id: NodeId) {
+        for (key, _) in rows {
+            if usage_node_id(key.as_ref()) == Some(node_id)
+                && let Some(group_id) = usage_group_id(key.as_ref())
+            {
+                self.groups.insert(group_id);
+            }
+        }
+    }
+}
+
+fn marker_pages() -> PrefixPages {
+    PrefixPages::new(NODE_STATS_KEYSPACE, DIRTY_PREFIX.to_vec(), SCAN_PAGE)
+}
+
+/// The snapshot rows of one publish. Each key has a single writer, this node.
+fn snapshot_rows(
+    node_id: NodeId,
+    scope: &PublishedUsage,
+    read: UsageRead,
+) -> Result<Vec<(&'static str, Key, Value)>, UsagePublishError> {
+    let row = |key: Vec<u8>, snapshot: NodeUsageSnapshot| {
+        let bytes = snapshot.to_bytes().map_err(failed)?;
+        Ok::<_, UsagePublishError>((NODE_STATS_KEYSPACE, Key::from(key), Value::from(bytes)))
+    };
+    let UsageRead {
+        shares,
+        global,
+        groups,
+    } = read;
+    let mut writes = Vec::with_capacity(scope.groups.len() + 1);
+    if scope.global {
+        let (mut replicas, mut revisions) = (UsageCounters::default(), BTreeMap::new());
+        for share in shares.values() {
+            replicas.add(&share.replicas).map_err(failed)?;
+            revisions.extend(&share.revisions);
+        }
+        let snapshot = NodeUsageSnapshot {
+            node_id,
+            counters: global,
+            replicas,
+            revisions,
+        };
+        writes.push(row(usage_global_key(node_id), snapshot)?);
+    }
+    for (group_id, counters) in scope.groups.iter().zip(groups) {
+        let share = shares.get(group_id).cloned().unwrap_or_default();
+        let snapshot = NodeUsageSnapshot {
+            node_id,
+            counters,
+            replicas: share.replicas,
+            revisions: share.revisions,
+        };
+        writes.push(row(usage_snapshot_key(*group_id, node_id), snapshot)?);
+    }
+    Ok(writes)
+}
+
+/// Marker rows for the published scopes a concurrent write did not mark already, so the next
+/// publish retries them; none when nothing was published.
+fn retry_markers(
+    published: &PublishedUsage,
+    observed_markers: &[(Key, Value)],
+    generation: Value,
+) -> Vec<(&'static str, Key, Value)> {
+    let observed_keys: HashSet<&[u8]> = (observed_markers.iter())
+        .map(|(key, _)| key.as_ref())
+        .collect();
+    let mut keys = Vec::with_capacity(published.groups.len() + usize::from(published.global));
+    if published.global {
+        keys.push(DIRTY_GLOBAL_KEY.to_vec());
+    }
+    keys.extend(
+        published
+            .groups
+            .iter()
+            .map(|group_id| dirty_group_key(*group_id)),
+    );
+    (keys.into_iter())
+        .filter(|key| !observed_keys.contains(key.as_slice()))
+        .map(|key| (NODE_STATS_KEYSPACE, Key::from(key), generation.clone()))
+        .collect()
+}
+
+fn failed(error: impl std::fmt::Display) -> UsagePublishError {
+    UsagePublishError::Failed(error.to_string())
 }
 
 #[cfg(test)]
