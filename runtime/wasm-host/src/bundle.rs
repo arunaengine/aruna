@@ -31,7 +31,7 @@ const RUST: [(&str, &str); 10] = library!("src":
 );
 
 /// The versions the Rust library depends on; a test checks them against the workspace's.
-const SERDE: &str = "1.0.229";
+const SERDE: &str = "1.0.230";
 const SERDE_JSON: &str = "1.0.154";
 const WIT_BINDGEN: &str = "0.63.0";
 
