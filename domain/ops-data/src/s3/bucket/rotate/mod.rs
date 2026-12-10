@@ -42,6 +42,9 @@ use std::time::Duration;
 use thiserror::Error;
 use ulid::Ulid;
 
+#[path = "rows.rs"]
+mod rows;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChangeState {
     /// Reads the bucket incarnation outside the transaction for the `vault_locked` fence.
@@ -617,9 +620,6 @@ impl Operation for ChangeEncryptionOperation {
         self.ids = IdMint::new(entropy);
     }
 }
-
-#[path = "rows.rs"]
-mod rows;
 
 #[cfg(test)]
 #[path = "tests.rs"]
