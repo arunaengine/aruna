@@ -40,40 +40,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use ulid::Ulid;
 
-fn url_encode_component(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char)
-            }
-            b' ' => encoded.push('+'),
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
-}
-
-fn password_grant_body(client_id: &str, username: &str, password: &str, scope: &str) -> String {
-    [
-        ("grant_type", "password"),
-        ("client_id", client_id),
-        ("username", username),
-        ("password", password),
-        ("scope", scope),
-    ]
-    .into_iter()
-    .map(|(key, value)| {
-        format!(
-            "{}={}",
-            url_encode_component(key),
-            url_encode_component(value)
-        )
-    })
-    .collect::<Vec<_>>()
-    .join("&")
-}
-
 pub async fn create_bootstrap_token(
     oidc_username: String,
     oidc_password: String,
@@ -94,6 +60,158 @@ pub async fn create_bootstrap_token(
         bootstrap_secret,
     )
     .await
+}
+
+/// Mint a fresh initial-administrator onboarding secret on this node's storage
+/// so an operator can recover admin access when the original secret is lost.
+pub async fn recover_initial_admin() -> Result<String, CliError> {
+    let (config, storage_handle) = load().await?;
+    let driver_ctx = DriverContext::storage_and_tasks(storage_handle);
+
+    let mut secret_bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut secret_bytes);
+    let onboarding_secret = OnboardingSecret {
+        seed_url: format!("http://{}", config.http_socket_addr),
+        enrollment_id: Ulid::generate(),
+        secret: secret_bytes,
+        mode: OnboardingMode::Server,
+        realm_id: config.realm_id,
+        purpose: OnboardingPurpose::InitialAdministrator,
+    };
+    let record = OnboardingSecretRecord {
+        enrollment_id: onboarding_secret.enrollment_id,
+        secret_hash: onboarding_secret.secret_hash(),
+        mode: OnboardingMode::Server,
+        purpose: OnboardingPurpose::InitialAdministrator,
+        expires_at: u64::MAX,
+        claimed_node_id: None,
+    };
+    drive(
+        RecoverInitialOperation::new(RecoverInitialInput { record }),
+        &driver_ctx,
+    )
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?;
+
+    Ok(onboarding_secret.encode()?)
+}
+
+pub async fn create_oidc_token(
+    username: String,
+    password: String,
+    scope: String,
+    oidc_only: bool,
+) -> Result<String, CliError> {
+    let provider = load_oidc_providers()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CliError::OidcNotFound("No OIDC configured".to_string()))?;
+
+    let client = Client::builder().build()?;
+    let oidc_token = request_oidc_token(&client, &provider, &username, &password, &scope).await?;
+    if !oidc_only {
+        let aruna_base_url = format!("http://{}", load_http_addr()?);
+        exchange_oidc_token(&client, &aruna_base_url, &oidc_token).await
+    } else {
+        Ok(oidc_token)
+    }
+}
+
+pub async fn view_token(token: String) -> Result<String, CliError> {
+    let (_, storage_handle) = load().await?;
+
+    let driver_ctx = Arc::new(DriverContext::storage_only(storage_handle));
+    let validation_state = DoctorValidationState::load(driver_ctx.as_ref()).await;
+    let token_view = build_token_view(&token, &validation_state).await?;
+
+    Ok(serde_json::to_string_pretty(&token_view)?)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TokenView {
+    pub claims: TokenClaims,
+    pub is_blacklisted: bool,
+    pub valid: Valid,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Valid {
+    True,
+    False { reason: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcDiscoveryDocument {
+    token_endpoint: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    id_token: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct DoctorValidationState {
+    revoked_token_hashes: HashSet<String, ahash::RandomState>,
+    trusted_realms: HashSet<RealmId, ahash::RandomState>,
+}
+
+impl DoctorValidationState {
+    async fn load(driver_ctx: &DriverContext) -> Self {
+        let mut revoked_token_hashes = HashSet::<String, ahash::RandomState>::default();
+        let realms =
+            LoadStateOperation::<HashSet<RealmId, ahash::RandomState>>::new(REALMS_LIST_KEY);
+        let trusted_realms = drive(realms, driver_ctx)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // The replicated realm config is the only revocation authority.
+        for realm_id in &trusted_realms {
+            if let Ok(config) = drive(GetConfigOperation::new(*realm_id), driver_ctx).await {
+                let now = aruna_clock::unix_timestamp_secs();
+                revoked_token_hashes.extend(
+                    config
+                        .revoked_tokens
+                        .into_iter()
+                        .filter(|entry| entry.expires_at >= now)
+                        .map(|entry| entry.token_hash),
+                );
+            }
+        }
+
+        Self {
+            revoked_token_hashes,
+            trusted_realms,
+        }
+    }
+
+    fn is_token_blacklisted(&self, token: &str) -> bool {
+        self.revoked_token_hashes
+            .contains(&bearer_token_hash(token))
+    }
+}
+
+impl DoctorValidationState {
+    /// Verifies `token` against the loaded realm state. The checks need no further reads.
+    fn decode(&self, token: &str) -> Result<TokenClaims, ArunaBearerError> {
+        let checks = TokenChecks {
+            trust: IssuerTrust::Listed(self.trusted_realms.iter().copied().collect()),
+            revocation: RevocationCheck::Listed(
+                self.revoked_token_hashes.iter().cloned().collect(),
+            ),
+            linked_realm: None,
+            keys: IssuerKeys::Uncached,
+        };
+        let mut decode = DecodeTokenOperation::new(token, checks);
+        decode.stamp(unix_timestamp_millis());
+        match decode.first()? {
+            Next::Done(claims) => Ok(claims),
+            _ => Err(ArunaBearerError::RevocationUnavailable),
+        }
+    }
 }
 
 async fn create_direct_token(bootstrap_secret: String) -> Result<String, CliError> {
@@ -194,61 +312,6 @@ async fn create_direct_token(bootstrap_secret: String) -> Result<String, CliErro
     .to_string();
 
     Ok(token)
-}
-
-/// Mint a fresh initial-administrator onboarding secret on this node's storage
-/// so an operator can recover admin access when the original secret is lost.
-pub async fn recover_initial_admin() -> Result<String, CliError> {
-    let (config, storage_handle) = load().await?;
-    let driver_ctx = DriverContext::storage_and_tasks(storage_handle);
-
-    let mut secret_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut secret_bytes);
-    let onboarding_secret = OnboardingSecret {
-        seed_url: format!("http://{}", config.http_socket_addr),
-        enrollment_id: Ulid::generate(),
-        secret: secret_bytes,
-        mode: OnboardingMode::Server,
-        realm_id: config.realm_id,
-        purpose: OnboardingPurpose::InitialAdministrator,
-    };
-    let record = OnboardingSecretRecord {
-        enrollment_id: onboarding_secret.enrollment_id,
-        secret_hash: onboarding_secret.secret_hash(),
-        mode: OnboardingMode::Server,
-        purpose: OnboardingPurpose::InitialAdministrator,
-        expires_at: u64::MAX,
-        claimed_node_id: None,
-    };
-    drive(
-        RecoverInitialOperation::new(RecoverInitialInput { record }),
-        &driver_ctx,
-    )
-    .await
-    .map_err(|err| std::io::Error::other(err.to_string()))?;
-
-    Ok(onboarding_secret.encode()?)
-}
-
-pub async fn create_oidc_token(
-    username: String,
-    password: String,
-    scope: String,
-    oidc_only: bool,
-) -> Result<String, CliError> {
-    let provider = load_oidc_providers()?
-        .into_iter()
-        .next()
-        .ok_or_else(|| CliError::OidcNotFound("No OIDC configured".to_string()))?;
-
-    let client = Client::builder().build()?;
-    let oidc_token = request_oidc_token(&client, &provider, &username, &password, &scope).await?;
-    if !oidc_only {
-        let aruna_base_url = format!("http://{}", load_http_addr()?);
-        exchange_oidc_token(&client, &aruna_base_url, &oidc_token).await
-    } else {
-        Ok(oidc_token)
-    }
 }
 
 fn load_http_addr() -> Result<SocketAddr, CliError> {
@@ -377,103 +440,6 @@ async fn exchange_bootstrap_token(
     Ok(response.token)
 }
 
-#[derive(Debug, Deserialize)]
-struct OidcDiscoveryDocument {
-    token_endpoint: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct OidcTokenResponse {
-    access_token: String,
-    #[serde(default)]
-    id_token: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TokenView {
-    pub claims: TokenClaims,
-    pub is_blacklisted: bool,
-    pub valid: Valid,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum Valid {
-    True,
-    False { reason: String },
-}
-
-#[derive(Debug, Default)]
-struct DoctorValidationState {
-    revoked_token_hashes: HashSet<String, ahash::RandomState>,
-    trusted_realms: HashSet<RealmId, ahash::RandomState>,
-}
-
-impl DoctorValidationState {
-    async fn load(driver_ctx: &DriverContext) -> Self {
-        let mut revoked_token_hashes = HashSet::<String, ahash::RandomState>::default();
-        let realms =
-            LoadStateOperation::<HashSet<RealmId, ahash::RandomState>>::new(REALMS_LIST_KEY);
-        let trusted_realms = drive(realms, driver_ctx)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        // The replicated realm config is the only revocation authority.
-        for realm_id in &trusted_realms {
-            if let Ok(config) = drive(GetConfigOperation::new(*realm_id), driver_ctx).await {
-                let now = aruna_clock::unix_timestamp_secs();
-                revoked_token_hashes.extend(
-                    config
-                        .revoked_tokens
-                        .into_iter()
-                        .filter(|entry| entry.expires_at >= now)
-                        .map(|entry| entry.token_hash),
-                );
-            }
-        }
-
-        Self {
-            revoked_token_hashes,
-            trusted_realms,
-        }
-    }
-
-    fn is_token_blacklisted(&self, token: &str) -> bool {
-        self.revoked_token_hashes
-            .contains(&bearer_token_hash(token))
-    }
-}
-
-impl DoctorValidationState {
-    /// Verifies `token` against the loaded realm state. The checks need no further reads.
-    fn decode(&self, token: &str) -> Result<TokenClaims, ArunaBearerError> {
-        let checks = TokenChecks {
-            trust: IssuerTrust::Listed(self.trusted_realms.iter().copied().collect()),
-            revocation: RevocationCheck::Listed(
-                self.revoked_token_hashes.iter().cloned().collect(),
-            ),
-            linked_realm: None,
-            keys: IssuerKeys::Uncached,
-        };
-        let mut decode = DecodeTokenOperation::new(token, checks);
-        decode.stamp(unix_timestamp_millis());
-        match decode.first()? {
-            Next::Done(claims) => Ok(claims),
-            _ => Err(ArunaBearerError::RevocationUnavailable),
-        }
-    }
-}
-
-pub async fn view_token(token: String) -> Result<String, CliError> {
-    let (_, storage_handle) = load().await?;
-
-    let driver_ctx = Arc::new(DriverContext::storage_only(storage_handle));
-    let validation_state = DoctorValidationState::load(driver_ctx.as_ref()).await;
-    let token_view = build_token_view(&token, &validation_state).await?;
-
-    Ok(serde_json::to_string_pretty(&token_view)?)
-}
-
 async fn build_token_view(
     token: &str,
     validation_state: &DoctorValidationState,
@@ -491,6 +457,40 @@ async fn build_token_view(
         is_blacklisted: validation_state.is_token_blacklisted(token),
         valid,
     })
+}
+
+fn url_encode_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            b' ' => encoded.push('+'),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+fn password_grant_body(client_id: &str, username: &str, password: &str, scope: &str) -> String {
+    [
+        ("grant_type", "password"),
+        ("client_id", client_id),
+        ("username", username),
+        ("password", password),
+        ("scope", scope),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        format!(
+            "{}={}",
+            url_encode_component(key),
+            url_encode_component(value)
+        )
+    })
+    .collect::<Vec<_>>()
+    .join("&")
 }
 
 #[cfg(test)]
