@@ -21,89 +21,6 @@ use aruna_core::structs::storage::replication::W3idIdentifier;
 use serde_json::{Map, Value, json};
 use ulid::Ulid;
 
-const CRATE_CONTEXT: &str = "https://w3id.org/ro/crate/1.2/context";
-const CRATE_SPEC: &str = "https://w3id.org/ro/crate/1.2";
-/// Marks a folder as a nested crate (RO-Crate 1.2).
-const NESTED_CRATE: &str = "https://w3id.org/ro/crate";
-
-/// What a hop reads next.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Target {
-    /// An exact version id: a global id URL or a versioned object w3id.
-    Version(String),
-    Run(String),
-    /// A release crate's exact version, read as a nested crate.
-    Release(String),
-}
-
-/// One link to follow: the entity that refers to it, by which property, and the digest it
-/// used, which names the hop if the caller may not read it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Hop {
-    pub target: Target,
-    pub from: String,
-    pub property: &'static str,
-    pub digest: Option<String>,
-}
-
-/// A file written into the crate next to its metadata, such as a nested run crate.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CrateFile {
-    pub path: String,
-    pub bytes: Vec<u8>,
-}
-
-/// What an export keeps between its steps besides its rows: the export's row prefix, what it
-/// is about, and how far it got.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ExportState {
-    pub(super) export: Ulid,
-    start: String,
-    published: String,
-    hidden: usize,
-    stopped: Option<String>,
-    /// Links queued so far, which numbers the next one.
-    pushed: u64,
-    /// What the export asked its caller to read last.
-    awaiting: Option<Awaiting>,
-}
-
-/// What an export waits for its caller to read.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Awaiting {
-    Dataset,
-    Hop(Hop),
-    /// The crate document of a run that answered.
-    RunCrate(Hop),
-}
-
-impl ExportState {
-    /// An export about `start`, published at `published` (an ISO 8601 date-time), whose rows
-    /// are kept under `export`.
-    pub fn new(export: Ulid, start: &str, published: &str) -> Self {
-        Self {
-            export,
-            start: start.to_string(),
-            published: published.to_string(),
-            hidden: 0,
-            stopped: None,
-            pushed: 0,
-            awaiting: None,
-        }
-    }
-
-    /// The id the export's rows are kept under.
-    pub fn export(&self) -> Ulid {
-        self.export
-    }
-
-    /// Ends the walk when a step could not keep its rows; the first reason is kept.
-    pub fn lost(&mut self) {
-        let reason = "the export could not keep its working state";
-        self.stopped.get_or_insert_with(|| reason.to_string());
-    }
-}
-
 /// One crate being assembled: the export's state and the rows the current step sees.
 #[derive(Debug, PartialEq)]
 pub struct ProvenanceCrate {
@@ -582,6 +499,89 @@ impl ProvenanceCrate {
 
     fn add_part(&mut self, id: &str) {
         self.rows.put(PART, id.as_bytes(), Vec::new());
+    }
+}
+
+const CRATE_CONTEXT: &str = "https://w3id.org/ro/crate/1.2/context";
+const CRATE_SPEC: &str = "https://w3id.org/ro/crate/1.2";
+/// Marks a folder as a nested crate (RO-Crate 1.2).
+const NESTED_CRATE: &str = "https://w3id.org/ro/crate";
+
+/// What a hop reads next.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Target {
+    /// An exact version id: a global id URL or a versioned object w3id.
+    Version(String),
+    Run(String),
+    /// A release crate's exact version, read as a nested crate.
+    Release(String),
+}
+
+/// One link to follow: the entity that refers to it, by which property, and the digest it
+/// used, which names the hop if the caller may not read it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hop {
+    pub target: Target,
+    pub from: String,
+    pub property: &'static str,
+    pub digest: Option<String>,
+}
+
+/// A file written into the crate next to its metadata, such as a nested run crate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrateFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What an export keeps between its steps besides its rows: the export's row prefix, what it
+/// is about, and how far it got.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportState {
+    pub(super) export: Ulid,
+    start: String,
+    published: String,
+    hidden: usize,
+    stopped: Option<String>,
+    /// Links queued so far, which numbers the next one.
+    pushed: u64,
+    /// What the export asked its caller to read last.
+    awaiting: Option<Awaiting>,
+}
+
+/// What an export waits for its caller to read.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Awaiting {
+    Dataset,
+    Hop(Hop),
+    /// The crate document of a run that answered.
+    RunCrate(Hop),
+}
+
+impl ExportState {
+    /// An export about `start`, published at `published` (an ISO 8601 date-time), whose rows
+    /// are kept under `export`.
+    pub fn new(export: Ulid, start: &str, published: &str) -> Self {
+        Self {
+            export,
+            start: start.to_string(),
+            published: published.to_string(),
+            hidden: 0,
+            stopped: None,
+            pushed: 0,
+            awaiting: None,
+        }
+    }
+
+    /// The id the export's rows are kept under.
+    pub fn export(&self) -> Ulid {
+        self.export
+    }
+
+    /// Ends the walk when a step could not keep its rows; the first reason is kept.
+    pub fn lost(&mut self) {
+        let reason = "the export could not keep its working state";
+        self.stopped.get_or_insert_with(|| reason.to_string());
     }
 }
 
