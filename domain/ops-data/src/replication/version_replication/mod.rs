@@ -86,46 +86,7 @@ use ulid::Ulid;
 
 const ITER_PAGE_SIZE: usize = 512;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ReplicationVersion {
-    Materialized {
-        created_at: SystemTime,
-        created_by: aruna_core::user::id::UserId,
-        location: BackendLocation,
-        source: Option<VersionSourceBinding>,
-        metadata: HashMap<String, String>,
-    },
-    Reference {
-        created_at: SystemTime,
-        created_by: aruna_core::user::id::UserId,
-        source: VersionSourceBinding,
-        cached_metadata: SourceMetadata,
-        last_refresh: SystemTime,
-        metadata: HashMap<String, String>,
-        advance_count: u16,
-    },
-    Deleted {
-        created_at: SystemTime,
-        created_by: aruna_core::user::id::UserId,
-        /// The marker's tags, such as the device version a sync delete came from.
-        metadata: HashMap<String, String>,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PendingMaterializedVersion {
-    created_at: SystemTime,
-    created_by: aruna_core::user::id::UserId,
-    blob_hash: [u8; 32],
-    source: Option<VersionSourceBinding>,
-    metadata: HashMap<String, String>,
-}
-
 type ObjectTurn = Result<Next<ReplicationSuboperationResult>, ReplicateObjectError>;
-
-fn blob_next<T>(effect: BlobEffect) -> Next<T> {
-    Next::Call(Effect::blob(effect).into())
-}
 
 #[derive(Debug, Error, PartialEq)]
 pub enum ReplicateObjectError {
@@ -190,49 +151,10 @@ impl ReplicateObjectError {
     }
 }
 
-/// One outbound version push per target node: every accepted event advances
-/// exactly one state, and `step` dispatches each state to the handler named after
-/// its protocol phase (prepare manifest, connect, negotiate, transfer, close).
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ReplicateObjectState {
-    Init,
-    ReadVersion,
-    /// Reads the root record a stored compact binding names: a version leaves with its root's
-    /// settings, since another node reads the source through its own connector of the root.
-    ReadSourceRoot,
-    ReadBlobLocation,
-    CheckManagedCopy,
-    ResolveReferenceAccess,
-    /// Reads the source bucket's encryption before reference content is read or materialized.
-    CheckReferenceEncryption,
-    HeadReferenceSource,
-    ReadReferenceState,
-    LoadRouting,
-    ReadBucketRules,
-    ReadReferenceSource,
-    ReferencePolicyGate,
-    WriteReferenceBlob,
-    CleanupReferenceBlob,
-    ReadMultipartSummary,
-    ReadMultipartParts,
-    ReadCurrentLookup,
-    /// Reads the location of a pending source version, then admits its key.
-    ReadPendingSource,
-    AdmitPendingSource,
-    /// An unlocked pending source is promoted first; this item fails and retries.
-    SchedulePromotion,
-    OpenConnection,
-    SendManifest,
-    AwaitNegotiation,
-    /// Rereads the source bucket's encryption before any content leaves this node.
-    CheckSourceEncryption,
-    /// Admits the source key; the lease covers the transfer.
-    AdmitSourceKey,
-    TransferBlob,
-    SendApproval,
-    AwaitApplyComplete,
-    WriteReferenceState,
-    CloseConnection,
+impl From<IoError> for ReplicateObjectError {
+    fn from(error: IoError) -> Self {
+        Self::StorageError(error.into())
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -289,14 +211,127 @@ pub struct ReplicateObjectOperation {
     admit_key: Option<BucketKeyRef>,
 }
 
-struct ManifestVersionParts {
-    kind: ReplicationItemKind,
-    created_at: SystemTime,
-    created_by: UserId,
-    blob: Option<MaterializedBlobInfo>,
-    source: Option<VersionSourceBinding>,
-    reference: Option<SourceMetadata>,
-    metadata: HashMap<String, String>,
+/// One outbound version push per target node: every accepted event advances
+/// exactly one state, and `step` dispatches each state to the handler named after
+/// its protocol phase (prepare manifest, connect, negotiate, transfer, close).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ReplicateObjectState {
+    Init,
+    ReadVersion,
+    /// Reads the root record a stored compact binding names: a version leaves with its root's
+    /// settings, since another node reads the source through its own connector of the root.
+    ReadSourceRoot,
+    ReadBlobLocation,
+    CheckManagedCopy,
+    ResolveReferenceAccess,
+    /// Reads the source bucket's encryption before reference content is read or materialized.
+    CheckReferenceEncryption,
+    HeadReferenceSource,
+    ReadReferenceState,
+    LoadRouting,
+    ReadBucketRules,
+    ReadReferenceSource,
+    ReferencePolicyGate,
+    WriteReferenceBlob,
+    CleanupReferenceBlob,
+    ReadMultipartSummary,
+    ReadMultipartParts,
+    ReadCurrentLookup,
+    /// Reads the location of a pending source version, then admits its key.
+    ReadPendingSource,
+    AdmitPendingSource,
+    /// An unlocked pending source is promoted first; this item fails and retries.
+    SchedulePromotion,
+    OpenConnection,
+    SendManifest,
+    AwaitNegotiation,
+    /// Rereads the source bucket's encryption before any content leaves this node.
+    CheckSourceEncryption,
+    /// Admits the source key; the lease covers the transfer.
+    AdmitSourceKey,
+    TransferBlob,
+    SendApproval,
+    AwaitApplyComplete,
+    WriteReferenceState,
+    CloseConnection,
+}
+
+// The phase order is documented on [`ReplicateObjectState`].
+impl Operation for ReplicateObjectOperation {
+    type Output = ReplicationSuboperationResult;
+    type Error = ReplicateObjectError;
+
+    fn first(&mut self) -> ObjectTurn {
+        self.read_version()
+    }
+
+    fn next(&mut self, result: IoResult) -> ObjectTurn {
+        use ReplicateObjectState as State;
+        match self.state {
+            // Manifest preparation: read the version and materialize references.
+            State::Init => self.read_version(),
+            State::ReadVersion => self.accept_version_read(result.value()?),
+            State::ReadSourceRoot => self.accept_root_read(result.event()?),
+            State::ReadBlobLocation => self.accept_blob_location(result.value()?),
+            State::CheckManagedCopy => self.accept_managed_copy(result.values()?),
+            State::ResolveReferenceAccess => self.accept_reference_access(result.event()?),
+            State::CheckReferenceEncryption => self.accept_reference_encryption(result.value()?),
+            State::HeadReferenceSource => self.accept_reference_head(result.event()?),
+            State::ReadReferenceState => self.accept_reference_state(result.value()?),
+            State::LoadRouting => self.accept_routing_loaded(result.event()?),
+            State::ReadBucketRules => self.accept_bucket_rules(result.value()?),
+            State::ReadReferenceSource => self.accept_reference_read(result.event()?),
+            State::ReferencePolicyGate => {
+                self.accept_reference_gate(result.child::<PolicyGateOutcome, ReadPolicyError>()?)
+            }
+            State::WriteReferenceBlob => self.accept_reference_write(result.event()?),
+            State::ReadMultipartSummary => self.accept_multipart_summary(result.value()?),
+            State::ReadMultipartParts => self.accept_multipart_parts(result.page()?),
+            State::ReadCurrentLookup => self.accept_current_lookup(result.value()?),
+            State::ReadPendingSource => self.accept_pending_source(result.value()?),
+            State::AdmitPendingSource => self.accept_pending_admission(result.event()?),
+            State::SchedulePromotion => self.accept_promotion_scheduled(result.event()?),
+            State::AdmitSourceKey => self.accept_source_admission(result.event()?),
+            // Connection: open the stream to the target node.
+            State::OpenConnection => self.accept_connection_established(result.event()?),
+            // Negotiation: send the manifest and accept the target's decision.
+            State::SendManifest => self.accept_manifest_sent(result.event()?),
+            State::AwaitNegotiation => self.accept_negotiation_response(result.event()?),
+            // Transfer: push the blob the target requested.
+            State::CheckSourceEncryption => self.accept_source_encryption(result.value()?),
+            State::TransferBlob => self.accept_blob_transfer(result.event()?),
+            State::SendApproval => self.accept_approval_sent(result.event()?),
+            // Apply acknowledgement: the target reports the replica applied.
+            State::AwaitApplyComplete => self.accept_apply_response(result.event()?),
+            // Close/cleanup: drop local reference bytes and close the stream.
+            State::CleanupReferenceBlob => self.accept_blob_cleanup(result.event()?),
+            State::WriteReferenceState => {
+                result.done()?;
+                self.cleanup_reference_blob()
+            }
+            State::CloseConnection => self.accept_connection_closed(result.event()?),
+        }
+    }
+
+    /// A failed push drops its local reference bytes and closes its stream.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let mut calls = Vec::new();
+        if let Some(location) = self.cleanup_reference_blob.take() {
+            calls.push(Effect::blob(BlobEffect::Delete { location }).into());
+        }
+        if let Some(stream_id) = self.stream_id {
+            calls.push(Effect::blob(BlobEffect::CloseConnection { stream_id }).into());
+        }
+        calls
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl ReplicateObjectOperation {
@@ -1337,90 +1372,6 @@ impl ReplicateObjectOperation {
     }
 }
 
-impl From<IoError> for ReplicateObjectError {
-    fn from(error: IoError) -> Self {
-        Self::StorageError(error.into())
-    }
-}
-
-// The phase order is documented on [`ReplicateObjectState`].
-impl Operation for ReplicateObjectOperation {
-    type Output = ReplicationSuboperationResult;
-    type Error = ReplicateObjectError;
-
-    fn first(&mut self) -> ObjectTurn {
-        self.read_version()
-    }
-
-    fn next(&mut self, result: IoResult) -> ObjectTurn {
-        use ReplicateObjectState as State;
-        match self.state {
-            // Manifest preparation: read the version and materialize references.
-            State::Init => self.read_version(),
-            State::ReadVersion => self.accept_version_read(result.value()?),
-            State::ReadSourceRoot => self.accept_root_read(result.event()?),
-            State::ReadBlobLocation => self.accept_blob_location(result.value()?),
-            State::CheckManagedCopy => self.accept_managed_copy(result.values()?),
-            State::ResolveReferenceAccess => self.accept_reference_access(result.event()?),
-            State::CheckReferenceEncryption => self.accept_reference_encryption(result.value()?),
-            State::HeadReferenceSource => self.accept_reference_head(result.event()?),
-            State::ReadReferenceState => self.accept_reference_state(result.value()?),
-            State::LoadRouting => self.accept_routing_loaded(result.event()?),
-            State::ReadBucketRules => self.accept_bucket_rules(result.value()?),
-            State::ReadReferenceSource => self.accept_reference_read(result.event()?),
-            State::ReferencePolicyGate => {
-                self.accept_reference_gate(result.child::<PolicyGateOutcome, ReadPolicyError>()?)
-            }
-            State::WriteReferenceBlob => self.accept_reference_write(result.event()?),
-            State::ReadMultipartSummary => self.accept_multipart_summary(result.value()?),
-            State::ReadMultipartParts => self.accept_multipart_parts(result.page()?),
-            State::ReadCurrentLookup => self.accept_current_lookup(result.value()?),
-            State::ReadPendingSource => self.accept_pending_source(result.value()?),
-            State::AdmitPendingSource => self.accept_pending_admission(result.event()?),
-            State::SchedulePromotion => self.accept_promotion_scheduled(result.event()?),
-            State::AdmitSourceKey => self.accept_source_admission(result.event()?),
-            // Connection: open the stream to the target node.
-            State::OpenConnection => self.accept_connection_established(result.event()?),
-            // Negotiation: send the manifest and accept the target's decision.
-            State::SendManifest => self.accept_manifest_sent(result.event()?),
-            State::AwaitNegotiation => self.accept_negotiation_response(result.event()?),
-            // Transfer: push the blob the target requested.
-            State::CheckSourceEncryption => self.accept_source_encryption(result.value()?),
-            State::TransferBlob => self.accept_blob_transfer(result.event()?),
-            State::SendApproval => self.accept_approval_sent(result.event()?),
-            // Apply acknowledgement: the target reports the replica applied.
-            State::AwaitApplyComplete => self.accept_apply_response(result.event()?),
-            // Close/cleanup: drop local reference bytes and close the stream.
-            State::CleanupReferenceBlob => self.accept_blob_cleanup(result.event()?),
-            State::WriteReferenceState => {
-                result.done()?;
-                self.cleanup_reference_blob()
-            }
-            State::CloseConnection => self.accept_connection_closed(result.event()?),
-        }
-    }
-
-    /// A failed push drops its local reference bytes and closes its stream.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let mut calls = Vec::new();
-        if let Some(location) = self.cleanup_reference_blob.take() {
-            calls.push(Effect::blob(BlobEffect::Delete { location }).into());
-        }
-        if let Some(stream_id) = self.stream_id {
-            calls.push(Effect::blob(BlobEffect::CloseConnection { stream_id }).into());
-        }
-        calls
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
 impl ReplicateObjectOperation {
     fn accept_version_read(&mut self, value: Option<Value>) -> ObjectTurn {
         let Some(value) = value else {
@@ -2089,6 +2040,55 @@ impl ReplicateObjectOperation {
         };
         Ok(Next::Done(self.result.clone()))
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ReplicationVersion {
+    Materialized {
+        created_at: SystemTime,
+        created_by: aruna_core::user::id::UserId,
+        location: BackendLocation,
+        source: Option<VersionSourceBinding>,
+        metadata: HashMap<String, String>,
+    },
+    Reference {
+        created_at: SystemTime,
+        created_by: aruna_core::user::id::UserId,
+        source: VersionSourceBinding,
+        cached_metadata: SourceMetadata,
+        last_refresh: SystemTime,
+        metadata: HashMap<String, String>,
+        advance_count: u16,
+    },
+    Deleted {
+        created_at: SystemTime,
+        created_by: aruna_core::user::id::UserId,
+        /// The marker's tags, such as the device version a sync delete came from.
+        metadata: HashMap<String, String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingMaterializedVersion {
+    created_at: SystemTime,
+    created_by: aruna_core::user::id::UserId,
+    blob_hash: [u8; 32],
+    source: Option<VersionSourceBinding>,
+    metadata: HashMap<String, String>,
+}
+
+struct ManifestVersionParts {
+    kind: ReplicationItemKind,
+    created_at: SystemTime,
+    created_by: UserId,
+    blob: Option<MaterializedBlobInfo>,
+    source: Option<VersionSourceBinding>,
+    reference: Option<SourceMetadata>,
+    metadata: HashMap<String, String>,
+}
+
+fn blob_next<T>(effect: BlobEffect) -> Next<T> {
+    Next::Call(Effect::blob(effect).into())
 }
 
 #[cfg(test)]
