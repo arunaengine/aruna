@@ -51,33 +51,6 @@ use ulid::Ulid;
 /// Versions read per page while checking copy sizes before encryption is enabled.
 const SIZE_PAGE: usize = 256;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EnableState {
-    /// A `vault_locked` change first reads the table registration, which refuses it.
-    ReadTable,
-    /// Reads the bucket incarnation outside the transaction for the `vault_locked` fence.
-    ReadCreation,
-    /// Waits for the file servers to fence stage admission of the bucket.
-    FenceVault,
-    ReadBucket,
-    CheckLinks,
-    CheckUploads,
-    /// Pages through the bucket's versions and reads their copies' sizes.
-    ScanVersions,
-    ReadSizes,
-    /// Reads the bucket incarnation whose file server stages a `vault_locked` change checks.
-    ReadIncarnation,
-    /// Looks for any live or retained plaintext stage of the bucket.
-    CheckStages,
-    ReadTransition,
-    ReadGrants,
-    GenerateKey,
-    PrepareAbe,
-    SealCopies,
-    WriteSettings,
-    WriteVault,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum EnableError {
     #[error(transparent)]
@@ -185,6 +158,130 @@ pub struct EnableEncryptionOperation {
     /// Set once the outcome went to the commit; an unknown commit keeps the fence closed.
     committing: bool,
     rolled_back: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EnableState {
+    /// A `vault_locked` change first reads the table registration, which refuses it.
+    ReadTable,
+    /// Reads the bucket incarnation outside the transaction for the `vault_locked` fence.
+    ReadCreation,
+    /// Waits for the file servers to fence stage admission of the bucket.
+    FenceVault,
+    ReadBucket,
+    CheckLinks,
+    CheckUploads,
+    /// Pages through the bucket's versions and reads their copies' sizes.
+    ScanVersions,
+    ReadSizes,
+    /// Reads the bucket incarnation whose file server stages a `vault_locked` change checks.
+    ReadIncarnation,
+    /// Looks for any live or retained plaintext stage of the bucket.
+    CheckStages,
+    ReadTransition,
+    ReadGrants,
+    GenerateKey,
+    PrepareAbe,
+    SealCopies,
+    WriteSettings,
+    WriteVault,
+}
+
+impl Operation for EnableEncryptionOperation {
+    type Output = EnableResult;
+    type Error = EnableError;
+
+    fn first(&mut self) -> EnableTurn {
+        if self.input.mode == EncryptionMode::Off || self.input.max_unlock_ms == Some(0) {
+            return Err(EnableError::InvalidMode);
+        }
+        if self.input.mode == EncryptionMode::NodeManaged && self.input.max_unlock_ms.is_some() {
+            return Err(BucketKeyError::ManagedLimit.into());
+        }
+        // The table registration and the fence are read before the transaction, which never
+        // waits on the file servers.
+        if self.input.mode == EncryptionMode::VaultLocked {
+            let key = bucket_key(&self.input.bucket);
+            let read = outside_call(read_row(TABLE_BUCKET_KEYSPACE, key));
+            return self.call(EnableState::ReadTable, read);
+        }
+        self.read_authority()
+    }
+
+    fn next(&mut self, result: IoResult) -> EnableTurn {
+        match self.state {
+            EnableState::ReadTable => match outside_answer(result)?.value()? {
+                Some(_) => Err(EnableError::TableBucket),
+                None => {
+                    let bucket = self.input.bucket.as_bytes().to_vec();
+                    let read = outside_call(read_row(BUCKET_CREATION_KEYSPACE, bucket));
+                    self.call(EnableState::ReadCreation, read)
+                }
+            },
+            EnableState::ReadCreation => self.creation_read(result),
+            EnableState::FenceVault => self.vault_fenced(result),
+            EnableState::ReadBucket => self.read_bucket(result.values()?),
+            EnableState::CheckLinks => {
+                let (rows, next) = result.page()?;
+                self.links_scanned(rows, next)
+            }
+            EnableState::CheckUploads => self.check_uploads(&result.page()?.0),
+            EnableState::ScanVersions => self.versions_scanned(result.page()?.0),
+            EnableState::ReadSizes => self.sizes_read(result.values()?),
+            EnableState::ReadIncarnation => self.read_stages(result.value()?),
+            EnableState::CheckStages => self.stages_read(&result.page()?.0),
+            EnableState::ReadTransition => self.check_transition(result.value()?),
+            EnableState::ReadGrants => self.grants_read(result.page()?.0),
+            EnableState::GenerateKey => match (result.event()?).into_blob() {
+                Ok(BlobEvent::BucketKeyGenerated {
+                    public_key,
+                    private_key,
+                }) => self.seal(public_key, private_key),
+                Ok(other) => {
+                    let other = Event::blob(other);
+                    self.refused(other)
+                }
+                Err(other) => self.refused(other),
+            },
+            EnableState::PrepareAbe => self.prepare_abe(result),
+            EnableState::SealCopies => match (result.event()?).into_blob() {
+                Ok(BlobEvent::CopiesSealed { copies }) => self.write_settings(copies),
+                Ok(other) => {
+                    let other = Event::blob(other);
+                    self.refused(other)
+                }
+                Err(other) => self.refused(other),
+            },
+            EnableState::WriteSettings => {
+                result.done()?;
+                self.write_vault()
+            }
+            EnableState::WriteVault => match result.event()? {
+                Event::Storage(StorageEvent::WriteResult { .. }) => self.finish(),
+                other => self.refused(other),
+            },
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// A failed enable keeps no key. Its fence opens again unless the commit outcome is unknown.
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.private_key = None;
+        let keep_closed = self.committing && !self.rolled_back;
+        let fence = self.fence.take();
+        fence.map_or_else(Vec::new, |id| vec![release_call(id, keep_closed)])
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl EnableEncryptionOperation {
@@ -582,103 +679,6 @@ impl EnableEncryptionOperation {
     }
 }
 
-impl Operation for EnableEncryptionOperation {
-    type Output = EnableResult;
-    type Error = EnableError;
-
-    fn first(&mut self) -> EnableTurn {
-        if self.input.mode == EncryptionMode::Off || self.input.max_unlock_ms == Some(0) {
-            return Err(EnableError::InvalidMode);
-        }
-        if self.input.mode == EncryptionMode::NodeManaged && self.input.max_unlock_ms.is_some() {
-            return Err(BucketKeyError::ManagedLimit.into());
-        }
-        // The table registration and the fence are read before the transaction, which never
-        // waits on the file servers.
-        if self.input.mode == EncryptionMode::VaultLocked {
-            let key = bucket_key(&self.input.bucket);
-            let read = outside_call(read_row(TABLE_BUCKET_KEYSPACE, key));
-            return self.call(EnableState::ReadTable, read);
-        }
-        self.read_authority()
-    }
-
-    fn next(&mut self, result: IoResult) -> EnableTurn {
-        match self.state {
-            EnableState::ReadTable => match outside_answer(result)?.value()? {
-                Some(_) => Err(EnableError::TableBucket),
-                None => {
-                    let bucket = self.input.bucket.as_bytes().to_vec();
-                    let read = outside_call(read_row(BUCKET_CREATION_KEYSPACE, bucket));
-                    self.call(EnableState::ReadCreation, read)
-                }
-            },
-            EnableState::ReadCreation => self.creation_read(result),
-            EnableState::FenceVault => self.vault_fenced(result),
-            EnableState::ReadBucket => self.read_bucket(result.values()?),
-            EnableState::CheckLinks => {
-                let (rows, next) = result.page()?;
-                self.links_scanned(rows, next)
-            }
-            EnableState::CheckUploads => self.check_uploads(&result.page()?.0),
-            EnableState::ScanVersions => self.versions_scanned(result.page()?.0),
-            EnableState::ReadSizes => self.sizes_read(result.values()?),
-            EnableState::ReadIncarnation => self.read_stages(result.value()?),
-            EnableState::CheckStages => self.stages_read(&result.page()?.0),
-            EnableState::ReadTransition => self.check_transition(result.value()?),
-            EnableState::ReadGrants => self.grants_read(result.page()?.0),
-            EnableState::GenerateKey => match (result.event()?).into_blob() {
-                Ok(BlobEvent::BucketKeyGenerated {
-                    public_key,
-                    private_key,
-                }) => self.seal(public_key, private_key),
-                Ok(other) => {
-                    let other = Event::blob(other);
-                    self.refused(other)
-                }
-                Err(other) => self.refused(other),
-            },
-            EnableState::PrepareAbe => self.prepare_abe(result),
-            EnableState::SealCopies => match (result.event()?).into_blob() {
-                Ok(BlobEvent::CopiesSealed { copies }) => self.write_settings(copies),
-                Ok(other) => {
-                    let other = Event::blob(other);
-                    self.refused(other)
-                }
-                Err(other) => self.refused(other),
-            },
-            EnableState::WriteSettings => {
-                result.done()?;
-                self.write_vault()
-            }
-            EnableState::WriteVault => match result.event()? {
-                Event::Storage(StorageEvent::WriteResult { .. }) => self.finish(),
-                other => self.refused(other),
-            },
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// A failed enable keeps no key. Its fence opens again unless the commit outcome is unknown.
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.private_key = None;
-        let keep_closed = self.committing && !self.rolled_back;
-        let fence = self.fence.take();
-        fence.map_or_else(Vec::new, |id| vec![release_call(id, keep_closed)])
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
 /// The file servers' answer to a `vault_locked` fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FenceAnswer {
@@ -772,14 +772,6 @@ pub struct ReadModeOperation {
     bucket: String,
 }
 
-impl ReadModeOperation {
-    pub fn new(bucket: impl Into<String>) -> Self {
-        Self {
-            bucket: bucket.into(),
-        }
-    }
-}
-
 impl Operation for ReadModeOperation {
     type Output = aruna_core::structs::storage::encryption::EncryptionMode;
     type Error = ModeReadError;
@@ -793,6 +785,14 @@ impl Operation for ReadModeOperation {
         let row = result.value()?;
         let settings = BucketEncryption::from_row(row.as_deref())?;
         Ok(Next::Done(settings.mode))
+    }
+}
+
+impl ReadModeOperation {
+    pub fn new(bucket: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+        }
     }
 }
 
