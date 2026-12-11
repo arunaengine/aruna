@@ -97,26 +97,6 @@ impl Watermark {
     }
 }
 
-/// What one set left to do on this node.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Left {
-    Settled,
-    Waiting,
-}
-
-impl Left {
-    fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Settled, Self::Settled) => Self::Settled,
-            _ => Self::Waiting,
-        }
-    }
-}
-
-fn failed(error: impl std::fmt::Display) -> PurgeError {
-    PurgeError(error.to_string())
-}
-
 /// What lifecycle passes keep between them: the set marker after which the next continues, and
 /// where the open source root sweep of each transfer goes on.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -132,13 +112,12 @@ pub(super) struct LifecyclePass {
     pub(super) cursors: LifecycleCursors,
 }
 
-/// What the pending call of a lifecycle pass answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PassStep {
-    Scan,
-    DropMarker,
-    Set,
-    Settle,
+/// What working on one set left: its state, the purge budget, and changed transfer sweeps.
+#[derive(Debug, PartialEq)]
+pub(super) struct Worked {
+    left: Left,
+    budget: usize,
+    sweeps: Vec<(Ulid, Option<Sweep>)>,
 }
 
 /// One bounded pass over the sets with open lifecycle work. It reads the next batch of sets
@@ -156,7 +135,49 @@ pub(super) struct TendLifecycleOperation {
     waiting: bool,
 }
 
+/// What the pending call of a lifecycle pass answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassStep {
+    Scan,
+    DropMarker,
+    Set,
+    Settle,
+}
+
 type Passing = Result<Next<LifecyclePass>, IoError>;
+
+impl Operation for TendLifecycleOperation {
+    type Output = LifecyclePass;
+    type Error = IoError;
+
+    fn first(&mut self) -> Passing {
+        let page = IoCall::Page {
+            space: DISTRIBUTION_LIFECYCLE_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: self.cursors.marker.clone().map(Key::from),
+            limit: SET_BATCH,
+        };
+        Ok(Next::Call(outside_call(page)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Passing {
+        match self.step {
+            PassStep::Scan => self.scanned(result),
+            PassStep::DropMarker => {
+                result.child::<(), PurgeError>()?.ok();
+                self.next_set()
+            }
+            PassStep::Set => self.set_worked(result.child::<Worked, PurgeError>()?),
+            PassStep::Settle => {
+                let (.., set_id) = self.current.take().ok_or(IoError::Unfinished)?;
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(%set_id, %error, "A settled lifecycle row stays until the next pass");
+                }
+                self.next_set()
+            }
+        }
+    }
+}
 
 impl TendLifecycleOperation {
     pub(super) fn new(realm_id: RealmId, local: NodeId, cursors: LifecycleCursors) -> Self {
@@ -245,151 +266,70 @@ impl TendLifecycleOperation {
     }
 }
 
-impl Operation for TendLifecycleOperation {
-    type Output = LifecyclePass;
-    type Error = IoError;
-
-    fn first(&mut self) -> Passing {
-        let page = IoCall::Page {
-            space: DISTRIBUTION_LIFECYCLE_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: self.cursors.marker.clone().map(Key::from),
-            limit: SET_BATCH,
-        };
-        Ok(Next::Call(outside_call(page)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Passing {
-        match self.step {
-            PassStep::Scan => self.scanned(result),
-            PassStep::DropMarker => {
-                result.child::<(), PurgeError>()?.ok();
-                self.next_set()
-            }
-            PassStep::Set => self.set_worked(result.child::<Worked, PurgeError>()?),
-            PassStep::Settle => {
-                let (.., set_id) = self.current.take().ok_or(IoError::Unfinished)?;
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(%set_id, %error, "A settled lifecycle row stays until the next pass");
-                }
-                self.next_set()
-            }
-        }
-    }
-}
-
-fn marker(key: &[u8]) -> (&'static str, Key) {
-    (DISTRIBUTION_LIFECYCLE_KEYSPACE, key.to_vec().into())
-}
-
-/// What working on one set left: its state, the purge budget, and changed transfer sweeps.
+/// The active counters this node keeps for a range, while its account is not split or rebuilt.
 #[derive(Debug, PartialEq)]
-pub(super) struct Worked {
-    left: Left,
-    budget: usize,
-    sweeps: Vec<(Ulid, Option<Sweep>)>,
-}
-
-/// This node's view of one set it works on.
-#[derive(Clone, Debug, PartialEq)]
-struct SetScope {
-    realm_id: RealmId,
-    local: NodeId,
+pub(super) struct RangeCountersOperation {
     set_id: Ulid,
-    snapshot: DistributionSnapshot,
-    member: DistributionMember,
-    /// The local bucket's binding, while the bucket is this member's.
-    binding: Option<DistributionBinding>,
+    range_id: Ulid,
+    reading_counters: bool,
 }
 
-impl SetScope {
-    fn bucket(&self) -> &str {
-        &self.snapshot.config.bucket
+impl Operation for RangeCountersOperation {
+    type Output = Option<RangeCounters>;
+    type Error = PurgeError;
+
+    fn first(&mut self) -> Result<Next<Option<RangeCounters>>, PurgeError> {
+        let key = account_key(self.set_id, self.range_id);
+        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, key)))
     }
 
-    fn target(&self, binding: &DistributionBinding, range: &KeyRange) -> PurgeTarget {
-        PurgeTarget {
-            realm_id: self.realm_id,
-            node_id: self.local,
-            bucket: self.bucket().to_string(),
-            group_id: self.snapshot.config.owner_group,
-            binding: binding.clone(),
-            range_id: range.range_id,
-            lower: range.lower.clone(),
-            upper: range.upper.clone(),
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<RangeCounters>>, PurgeError> {
+        let stored = result.value()?;
+        if self.reading_counters {
+            let counters = stored.map(|value| RangeCounters::from_bytes(&value));
+            let counters = counters.transpose().map_err(failed)?;
+            return Ok(Next::Done(Some(counters.unwrap_or_default())));
         }
-    }
-
-    /// Changes the set's fence row; a lost conflict runs it again.
-    fn fence(&self, change: FenceChange) -> IoCall {
-        let set_id = self.set_id;
-        let build = move || UpdateFenceOperation::new(set_id, change.clone());
-        IoCall::retry_with(build, &set_id.to_bytes())
-    }
-
-    /// Clears what this node keeps of the set besides its bucket, within `pages`.
-    fn clear(
-        &self,
-        keep_fence: bool,
-        clearing: Option<DistributionBinding>,
-        pages: usize,
-    ) -> IoCall {
-        let rows = (self.set_id, self.bucket().to_string(), clearing);
-        IoCall::child(ClearSetOperation::new(rows, keep_fence, pages))
-    }
-
-    /// Signs a lifecycle statement with this node's key and hands it to the publisher.
-    fn state(&self, subject: &[u8], kind: StatementKind) -> IoCall {
-        let statement =
-            Statement::lifecycle(self.realm_id, self.set_id, &self.member, subject, kind);
-        let claim = StatementClaim {
-            signer: self.local,
-            statement,
+        let Some(account) = stored else {
+            return Ok(Next::Done(None));
         };
-        let ids = Some((self.local, self.realm_id));
-        IoCall::child(StateOperation::new(
-            ids,
-            self.snapshot.root.publisher,
-            claim,
-        ))
+        let account = RangeAccount::from_bytes(&account).map_err(failed)?;
+        let (Charge::Active(generation), None) = (account.charge, account.rebuild) else {
+            return Ok(Next::Done(None));
+        };
+        self.reading_counters = true;
+        let row = generation_key(self.set_id, self.range_id, generation);
+        Ok(Next::Call(read_row(RANGE_COUNTER_KEYSPACE, row)))
     }
+}
 
-    /// An unreachable publisher keeps the fence; the statement is sent again next pass.
-    fn stated(&self, result: IoResult) -> Result<(), PurgeError> {
-        match result.child::<Stated, IoError>()?? {
-            Stated::Taken => Ok(()),
-            Stated::Unsigned(reason) => Err(PurgeError(reason)),
-            Stated::Refused(refusal) => {
-                let set_id = self.set_id;
-                debug!(%set_id, %refusal, "A lifecycle statement was not taken yet");
-                Ok(())
-            }
+impl RangeCountersOperation {
+    pub(super) fn new(set_id: Ulid, range_id: Ulid) -> Self {
+        Self {
+            set_id,
+            range_id,
+            reading_counters: false,
         }
     }
-}
-
-fn fence_of(result: IoResult) -> Result<LocalFence, PurgeError> {
-    result.child::<LocalFence, FenceError>()?.map_err(failed)
-}
-
-fn cleared(result: IoResult) -> Result<(Left, usize), PurgeError> {
-    let (purged, budget) = result.child::<(Purged, usize), PurgeError>()??;
-    let left = match purged {
-        Purged::Done => Left::Settled,
-        Purged::More => Left::Waiting,
-    };
-    Ok((left, budget))
-}
-
-fn worked(left: Left, budget: usize) -> Next<Worked> {
-    Next::Done(Worked {
-        left,
-        budget,
-        sweeps: Vec::new(),
-    })
 }
 
 type Working = Result<Next<Worked>, PurgeError>;
+
+/// One set's lifecycle work on this node.
+#[derive(Debug, PartialEq)]
+struct SetWorkOperation {
+    realm_id: RealmId,
+    local: NodeId,
+    set_id: Ulid,
+    budget: usize,
+    sweeps: BTreeMap<Ulid, Sweep>,
+    step: SetStep,
+    view: Option<DistributionView>,
+    scope: Option<SetScope>,
+    parts: VecDeque<Part>,
+    left: Left,
+    changed: Vec<(Ulid, Option<Sweep>)>,
+}
 
 /// What the pending call of one set's work answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -408,20 +348,37 @@ enum Part {
     Reclaim,
 }
 
-/// One set's lifecycle work on this node.
-#[derive(Debug, PartialEq)]
-struct SetWorkOperation {
-    realm_id: RealmId,
-    local: NodeId,
-    set_id: Ulid,
-    budget: usize,
-    sweeps: BTreeMap<Ulid, Sweep>,
-    step: SetStep,
-    view: Option<DistributionView>,
-    scope: Option<SetScope>,
-    parts: VecDeque<Part>,
-    left: Left,
-    changed: Vec<(Ulid, Option<Sweep>)>,
+impl Operation for SetWorkOperation {
+    type Output = Worked;
+    type Error = PurgeError;
+
+    fn first(&mut self) -> Working {
+        let read = ReadViewOperation {
+            set_id: self.set_id,
+        };
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Working {
+        match self.step {
+            SetStep::View => {
+                let view = result.child::<Option<DistributionView>, StatusError>()?;
+                self.viewed(view.map_err(failed)?)
+            }
+            SetStep::Bucket => {
+                let info = result.child::<BucketInfo, GetBucketError>()?;
+                let binding = set_binding(self.set_id, info).map_err(PurgeError)?;
+                self.bound(binding)
+            }
+            SetStep::Part => {
+                let done = result.child::<Worked, PurgeError>()??;
+                self.left = self.left.and(done.left);
+                self.budget = done.budget;
+                self.changed.extend(done.sweeps);
+                self.next_part()
+            }
+        }
+    }
 }
 
 impl SetWorkOperation {
@@ -532,47 +489,6 @@ impl SetWorkOperation {
     }
 }
 
-impl Operation for SetWorkOperation {
-    type Output = Worked;
-    type Error = PurgeError;
-
-    fn first(&mut self) -> Working {
-        let read = ReadViewOperation {
-            set_id: self.set_id,
-        };
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Working {
-        match self.step {
-            SetStep::View => {
-                let view = result.child::<Option<DistributionView>, StatusError>()?;
-                self.viewed(view.map_err(failed)?)
-            }
-            SetStep::Bucket => {
-                let info = result.child::<BucketInfo, GetBucketError>()?;
-                let binding = set_binding(self.set_id, info).map_err(PurgeError)?;
-                self.bound(binding)
-            }
-            SetStep::Part => {
-                let done = result.child::<Worked, PurgeError>()??;
-                self.left = self.left.and(done.left);
-                self.budget = done.budget;
-                self.changed.extend(done.sweeps);
-                self.next_part()
-            }
-        }
-    }
-}
-
-/// What the pending call of a departure answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DepartStep {
-    Fence,
-    Clear,
-    Unbind,
-}
-
 /// Releases the bucket of a member a join replaced: fences it and clears the set's rows, then
 /// unbinds it and drops the fence in one transaction.
 #[derive(Debug, PartialEq)]
@@ -583,15 +499,12 @@ struct DepartOperation {
     step: DepartStep,
 }
 
-impl DepartOperation {
-    fn new(scope: SetScope, left: DistributionBinding, budget: usize) -> Self {
-        Self {
-            scope,
-            left,
-            budget,
-            step: DepartStep::Fence,
-        }
-    }
+/// What the pending call of a departure answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DepartStep {
+    Fence,
+    Clear,
+    Unbind,
 }
 
 impl Operation for DepartOperation {
@@ -629,15 +542,15 @@ impl Operation for DepartOperation {
     }
 }
 
-/// What the pending call of a set deletion answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DeleteStep {
-    Fence,
-    State,
-    Purge,
-    Bucket,
-    Clear,
-    Rest,
+impl DepartOperation {
+    fn new(scope: SetScope, left: DistributionBinding, budget: usize) -> Self {
+        Self {
+            scope,
+            left,
+            budget,
+            step: DepartStep::Fence,
+        }
+    }
 }
 
 /// Fences the whole set, states it as a coordinator, and purges once it is committed.
@@ -649,59 +562,15 @@ struct SetDeleteOperation {
     next_range: usize,
 }
 
-impl SetDeleteOperation {
-    fn new(scope: SetScope, budget: usize) -> Self {
-        Self {
-            scope,
-            budget,
-            step: DeleteStep::Fence,
-            next_range: 0,
-        }
-    }
-
-    fn clear(&mut self) -> Working {
-        // The member bucket is gone or replaced: nothing of the set is left here.
-        self.step = DeleteStep::Clear;
-        Ok(Next::Call(self.scope.clear(true, None, self.budget)))
-    }
-
-    fn fenced(&mut self) -> Working {
-        let snapshot = &self.scope.snapshot;
-        let deletion = (snapshot.lifecycle.deletion.as_ref()).ok_or(IoError::Unfinished)?;
-        let member_id = self.scope.member.member_id;
-        if deletion.committed {
-            return match self.scope.binding.is_some() {
-                true => self.purge_next(),
-                false => self.clear(),
-            };
-        }
-        let coordinates = (snapshot.config.ranges.iter()).any(|r| r.coordinator == member_id);
-        if !coordinates || deletion.fenced.contains(&member_id) {
-            return Ok(worked(Left::Waiting, self.budget));
-        }
-        let identity = deletion.identity(self.scope.set_id);
-        let kind = StatementKind::DeleteFenced { deletion: identity };
-        self.step = DeleteStep::State;
-        Ok(Next::Call(self.scope.state(&identity, kind)))
-    }
-
-    fn purge_next(&mut self) -> Working {
-        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
-        let snapshot = &self.scope.snapshot;
-        if let Some(range) = snapshot.config.ranges.get(self.next_range) {
-            let target = self.scope.target(&binding, range);
-            self.next_range += 1;
-            self.step = DeleteStep::Purge;
-            let purge = PurgeRangeOperation::new(target, self.budget);
-            return Ok(Next::Call(IoCall::child(purge)));
-        }
-        let origin = Some((self.scope.local, self.scope.realm_id));
-        let delete = DeleteBucketOperation::new(self.scope.bucket().to_string())
-            .bound_to(binding)
-            .purge_notices(origin);
-        self.step = DeleteStep::Bucket;
-        Ok(Next::Call(IoCall::child(delete)))
-    }
+/// What the pending call of a set deletion answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeleteStep {
+    Fence,
+    State,
+    Purge,
+    Bucket,
+    Clear,
+    Rest,
 }
 
 impl Operation for SetDeleteOperation {
@@ -760,12 +629,59 @@ impl Operation for SetDeleteOperation {
     }
 }
 
-/// What the pending call of a member's leave answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LeaveStep {
-    Fence,
-    Unbind,
-    Clear,
+impl SetDeleteOperation {
+    fn new(scope: SetScope, budget: usize) -> Self {
+        Self {
+            scope,
+            budget,
+            step: DeleteStep::Fence,
+            next_range: 0,
+        }
+    }
+
+    fn clear(&mut self) -> Working {
+        // The member bucket is gone or replaced: nothing of the set is left here.
+        self.step = DeleteStep::Clear;
+        Ok(Next::Call(self.scope.clear(true, None, self.budget)))
+    }
+
+    fn fenced(&mut self) -> Working {
+        let snapshot = &self.scope.snapshot;
+        let deletion = (snapshot.lifecycle.deletion.as_ref()).ok_or(IoError::Unfinished)?;
+        let member_id = self.scope.member.member_id;
+        if deletion.committed {
+            return match self.scope.binding.is_some() {
+                true => self.purge_next(),
+                false => self.clear(),
+            };
+        }
+        let coordinates = (snapshot.config.ranges.iter()).any(|r| r.coordinator == member_id);
+        if !coordinates || deletion.fenced.contains(&member_id) {
+            return Ok(worked(Left::Waiting, self.budget));
+        }
+        let identity = deletion.identity(self.scope.set_id);
+        let kind = StatementKind::DeleteFenced { deletion: identity };
+        self.step = DeleteStep::State;
+        Ok(Next::Call(self.scope.state(&identity, kind)))
+    }
+
+    fn purge_next(&mut self) -> Working {
+        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
+        let snapshot = &self.scope.snapshot;
+        if let Some(range) = snapshot.config.ranges.get(self.next_range) {
+            let target = self.scope.target(&binding, range);
+            self.next_range += 1;
+            self.step = DeleteStep::Purge;
+            let purge = PurgeRangeOperation::new(target, self.budget);
+            return Ok(Next::Call(IoCall::child(purge)));
+        }
+        let origin = Some((self.scope.local, self.scope.realm_id));
+        let delete = DeleteBucketOperation::new(self.scope.bucket().to_string())
+            .bound_to(binding)
+            .purge_notices(origin);
+        self.step = DeleteStep::Bucket;
+        Ok(Next::Call(IoCall::child(delete)))
+    }
 }
 
 /// A leaving member refuses publications, then releases its bucket as an ordinary one.
@@ -776,20 +692,12 @@ struct LeaveOperation {
     step: LeaveStep,
 }
 
-impl LeaveOperation {
-    fn new(scope: SetScope, budget: usize) -> Self {
-        Self {
-            scope,
-            budget,
-            step: LeaveStep::Fence,
-        }
-    }
-
-    /// The released bucket checks no fence; a later join of this node starts afresh.
-    fn clear(&mut self) -> Working {
-        self.step = LeaveStep::Clear;
-        Ok(Next::Call(self.scope.clear(false, None, self.budget)))
-    }
+/// What the pending call of a member's leave answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LeaveStep {
+    Fence,
+    Unbind,
+    Clear,
 }
 
 impl Operation for LeaveOperation {
@@ -824,6 +732,35 @@ impl Operation for LeaveOperation {
     }
 }
 
+impl LeaveOperation {
+    fn new(scope: SetScope, budget: usize) -> Self {
+        Self {
+            scope,
+            budget,
+            step: LeaveStep::Fence,
+        }
+    }
+
+    /// The released bucket checks no fence; a later join of this node starts afresh.
+    fn clear(&mut self) -> Working {
+        self.step = LeaveStep::Clear;
+        Ok(Next::Call(self.scope.clear(false, None, self.budget)))
+    }
+}
+
+/// The former coordinator's side: fence the range, let its open uploads complete for a bounded
+/// grace period, abort the rest, then state the fence.
+#[derive(Debug, PartialEq)]
+struct HandOverOperation {
+    scope: SetScope,
+    open: OpenTransfer,
+    budget: usize,
+    range: Option<KeyRange>,
+    step: HandStep,
+    watermark: Vec<u8>,
+    now_ms: u64,
+}
+
 /// What the pending call of a transfer hand-over answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HandStep {
@@ -839,17 +776,89 @@ enum HandStep {
     State,
 }
 
-/// The former coordinator's side: fence the range, let its open uploads complete for a bounded
-/// grace period, abort the rest, then state the fence.
-#[derive(Debug, PartialEq)]
-struct HandOverOperation {
-    scope: SetScope,
-    open: OpenTransfer,
-    budget: usize,
-    range: Option<KeyRange>,
-    step: HandStep,
-    watermark: Vec<u8>,
-    now_ms: u64,
+impl Operation for HandOverOperation {
+    type Output = Worked;
+    type Error = PurgeError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Working {
+        if self.range.is_none() {
+            return Ok(worked(Left::Settled, self.budget));
+        }
+        let key = LocalFence::key(self.scope.set_id);
+        let read = ReadRowOperation {
+            key_space: DISTRIBUTION_FENCE_KEYSPACE,
+            key,
+        };
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Working {
+        match self.step {
+            HandStep::FenceRow => {
+                let stored = result.child::<Option<Value>, PurgeError>()??;
+                let fence = LocalFence::decode(stored.as_deref()).map_err(failed)?;
+                let fenced = fence.range(self.range()?.range_id);
+                // Where each open import stands is kept before the fence, for the new
+                // coordinator.
+                if fenced.is_none_or(|fenced| fenced.transfer_id != self.open.transfer_id) {
+                    let keep = KeepResumeOperation::new(self.scope.bucket(), self.open.transfer_id);
+                    self.step = HandStep::Keep;
+                    return Ok(Next::Call(IoCall::child(keep)));
+                }
+                self.fence()
+            }
+            HandStep::Keep => {
+                result.child::<(), ImportError>()?.map_err(failed)?;
+                self.fence()
+            }
+            HandStep::Fence => self.fenced(fence_of(result)?),
+            HandStep::Uploads => match result.child::<bool, PurgeError>()?? {
+                true => self.waiting(),
+                false => self.close(),
+            },
+            HandStep::Close => {
+                fence_of(result)?;
+                let target = self.target()?.ok_or(IoError::Unfinished)?;
+                self.abort(target)
+            }
+            HandStep::Abort => match result.child::<bool, PurgeError>()?? {
+                true => self.waiting(),
+                false => self.owes(),
+            },
+            HandStep::Owes => match result.child::<bool, RecordError>()?.map_err(failed)? {
+                true => self.waiting(),
+                false => {
+                    let read =
+                        RangeCountersOperation::new(self.scope.set_id, self.range()?.range_id);
+                    self.step = HandStep::Counters;
+                    Ok(Next::Call(IoCall::child(read)))
+                }
+            },
+            HandStep::Counters => {
+                let Some(counters) = result.child::<Option<RangeCounters>, PurgeError>()?? else {
+                    return self.waiting();
+                };
+                self.watermark =
+                    postcard::to_allocvec(&Watermark::of(&counters)).map_err(failed)?;
+                let imports =
+                    FencedImportsOperation::new(self.scope.bucket(), self.open.transfer_id);
+                self.step = HandStep::Imports;
+                Ok(Next::Call(IoCall::child(imports)))
+            }
+            HandStep::Imports => {
+                let jobs = result.child::<Vec<JobId>, ImportError>()?.map_err(failed)?;
+                self.state(jobs)
+            }
+            HandStep::State => {
+                self.scope.stated(result)?;
+                self.waiting()
+            }
+        }
+    }
 }
 
 impl HandOverOperation {
@@ -973,100 +982,6 @@ impl HandOverOperation {
     }
 }
 
-impl Operation for HandOverOperation {
-    type Output = Worked;
-    type Error = PurgeError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Working {
-        if self.range.is_none() {
-            return Ok(worked(Left::Settled, self.budget));
-        }
-        let key = LocalFence::key(self.scope.set_id);
-        let read = ReadRowOperation {
-            key_space: DISTRIBUTION_FENCE_KEYSPACE,
-            key,
-        };
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Working {
-        match self.step {
-            HandStep::FenceRow => {
-                let stored = result.child::<Option<Value>, PurgeError>()??;
-                let fence = LocalFence::decode(stored.as_deref()).map_err(failed)?;
-                let fenced = fence.range(self.range()?.range_id);
-                // Where each open import stands is kept before the fence, for the new
-                // coordinator.
-                if fenced.is_none_or(|fenced| fenced.transfer_id != self.open.transfer_id) {
-                    let keep = KeepResumeOperation::new(self.scope.bucket(), self.open.transfer_id);
-                    self.step = HandStep::Keep;
-                    return Ok(Next::Call(IoCall::child(keep)));
-                }
-                self.fence()
-            }
-            HandStep::Keep => {
-                result.child::<(), ImportError>()?.map_err(failed)?;
-                self.fence()
-            }
-            HandStep::Fence => self.fenced(fence_of(result)?),
-            HandStep::Uploads => match result.child::<bool, PurgeError>()?? {
-                true => self.waiting(),
-                false => self.close(),
-            },
-            HandStep::Close => {
-                fence_of(result)?;
-                let target = self.target()?.ok_or(IoError::Unfinished)?;
-                self.abort(target)
-            }
-            HandStep::Abort => match result.child::<bool, PurgeError>()?? {
-                true => self.waiting(),
-                false => self.owes(),
-            },
-            HandStep::Owes => match result.child::<bool, RecordError>()?.map_err(failed)? {
-                true => self.waiting(),
-                false => {
-                    let read =
-                        RangeCountersOperation::new(self.scope.set_id, self.range()?.range_id);
-                    self.step = HandStep::Counters;
-                    Ok(Next::Call(IoCall::child(read)))
-                }
-            },
-            HandStep::Counters => {
-                let Some(counters) = result.child::<Option<RangeCounters>, PurgeError>()?? else {
-                    return self.waiting();
-                };
-                self.watermark =
-                    postcard::to_allocvec(&Watermark::of(&counters)).map_err(failed)?;
-                let imports =
-                    FencedImportsOperation::new(self.scope.bucket(), self.open.transfer_id);
-                self.step = HandStep::Imports;
-                Ok(Next::Call(IoCall::child(imports)))
-            }
-            HandStep::Imports => {
-                let jobs = result.child::<Vec<JobId>, ImportError>()?.map_err(failed)?;
-                self.state(jobs)
-            }
-            HandStep::State => {
-                self.scope.stated(result)?;
-                self.waiting()
-            }
-        }
-    }
-}
-
-/// What the pending call of a transfer take-over answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TakeStep {
-    Counters,
-    Roots,
-    Imports,
-    State,
-}
-
 /// The watermark, the imports and the optional completion a former coordinator's fence names.
 type FenceParts = ([u8; 32], Vec<u8>, Option<Vec<u8>>);
 
@@ -1081,6 +996,49 @@ struct TakeOverOperation {
     step: TakeStep,
     fenced: Option<FenceParts>,
     changed: Vec<(Ulid, Option<Sweep>)>,
+}
+
+/// What the pending call of a transfer take-over answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TakeStep {
+    Counters,
+    Roots,
+    Imports,
+    State,
+}
+
+impl Operation for TakeOverOperation {
+    type Output = Worked;
+    type Error = PurgeError;
+
+    fn first(&mut self) -> Working {
+        self.fenced = self.fenced_parts();
+        if self.fenced.is_none() {
+            return self.waiting();
+        }
+        let read = RangeCountersOperation::new(self.scope.set_id, self.open.range_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Working {
+        match self.step {
+            TakeStep::Counters => {
+                self.counted(result.child::<Option<RangeCounters>, PurgeError>()??)
+            }
+            TakeStep::Roots => {
+                let outcome = result.child::<RootsOutcome, RootsError>()?;
+                self.checked(outcome.map_err(failed)?)
+            }
+            TakeStep::Imports => match result.child::<bool, ImportError>()?.map_err(failed)? {
+                true => self.complete(),
+                false => self.waiting(),
+            },
+            TakeStep::State => {
+                self.scope.stated(result)?;
+                self.waiting()
+            }
+        }
+    }
 }
 
 impl TakeOverOperation {
@@ -1187,48 +1145,6 @@ impl TakeOverOperation {
     }
 }
 
-impl Operation for TakeOverOperation {
-    type Output = Worked;
-    type Error = PurgeError;
-
-    fn first(&mut self) -> Working {
-        self.fenced = self.fenced_parts();
-        if self.fenced.is_none() {
-            return self.waiting();
-        }
-        let read = RangeCountersOperation::new(self.scope.set_id, self.open.range_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Working {
-        match self.step {
-            TakeStep::Counters => {
-                self.counted(result.child::<Option<RangeCounters>, PurgeError>()??)
-            }
-            TakeStep::Roots => {
-                let outcome = result.child::<RootsOutcome, RootsError>()?;
-                self.checked(outcome.map_err(failed)?)
-            }
-            TakeStep::Imports => match result.child::<bool, ImportError>()?.map_err(failed)? {
-                true => self.complete(),
-                false => self.waiting(),
-            },
-            TakeStep::State => {
-                self.scope.stated(result)?;
-                self.waiting()
-            }
-        }
-    }
-}
-
-/// What the pending call of a reclaim answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReclaimStep {
-    Fence,
-    Drop,
-    Purge,
-}
-
 /// Purges a range this node fenced for a transfer, or each range split from it, once the record
 /// no longer lists it as a byte holder, the range is ready and has at least as many ready byte
 /// copies without this node as it had at the fence.
@@ -1242,44 +1158,12 @@ struct ReclaimOperation {
     left: Left,
 }
 
-impl ReclaimOperation {
-    fn new(scope: SetScope, budget: usize) -> Self {
-        Self {
-            scope,
-            budget,
-            step: ReclaimStep::Fence,
-            closed: VecDeque::new(),
-            ranges: VecDeque::new(),
-            left: Left::Settled,
-        }
-    }
-
-    /// Imports kept for a transfer away are dropped once it is no longer open.
-    fn next_drop(&mut self) -> Working {
-        match self.closed.pop_front() {
-            Some(transfer_id) => {
-                self.step = ReclaimStep::Drop;
-                let drop = DropResumeOperation::new(transfer_id);
-                Ok(Next::Call(IoCall::child(drop)))
-            }
-            None => self.next_range(),
-        }
-    }
-
-    fn next_range(&mut self) -> Working {
-        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
-        while let Some((range, ready)) = self.ranges.pop_front() {
-            if !ready {
-                self.left = Left::Waiting;
-                continue;
-            }
-            let target = self.scope.target(&binding, &range);
-            self.step = ReclaimStep::Purge;
-            let purge = PurgeRangeOperation::new(target, self.budget);
-            return Ok(Next::Call(IoCall::child(purge)));
-        }
-        Ok(worked(self.left, self.budget))
-    }
+/// What the pending call of a reclaim answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReclaimStep {
+    Fence,
+    Drop,
+    Purge,
 }
 
 impl Operation for ReclaimOperation {
@@ -1326,6 +1210,268 @@ impl Operation for ReclaimOperation {
             }
         }
     }
+}
+
+impl ReclaimOperation {
+    fn new(scope: SetScope, budget: usize) -> Self {
+        Self {
+            scope,
+            budget,
+            step: ReclaimStep::Fence,
+            closed: VecDeque::new(),
+            ranges: VecDeque::new(),
+            left: Left::Settled,
+        }
+    }
+
+    /// Imports kept for a transfer away are dropped once it is no longer open.
+    fn next_drop(&mut self) -> Working {
+        match self.closed.pop_front() {
+            Some(transfer_id) => {
+                self.step = ReclaimStep::Drop;
+                let drop = DropResumeOperation::new(transfer_id);
+                Ok(Next::Call(IoCall::child(drop)))
+            }
+            None => self.next_range(),
+        }
+    }
+
+    fn next_range(&mut self) -> Working {
+        let binding = self.scope.binding.clone().ok_or(IoError::Unfinished)?;
+        while let Some((range, ready)) = self.ranges.pop_front() {
+            if !ready {
+                self.left = Left::Waiting;
+                continue;
+            }
+            let target = self.scope.target(&binding, &range);
+            self.step = ReclaimStep::Purge;
+            let purge = PurgeRangeOperation::new(target, self.budget);
+            return Ok(Next::Call(IoCall::child(purge)));
+        }
+        Ok(worked(self.left, self.budget))
+    }
+}
+
+/// Releases the member bucket as an ordinary bucket, only while it carries `binding`; with
+/// `drop_fence` the set's fence row goes in the same transaction.
+#[derive(Debug, PartialEq)]
+struct UnbindOperation {
+    bucket: String,
+    binding: DistributionBinding,
+    drop_fence: bool,
+    writes: usize,
+    now_ms: u64,
+    mint: IdMint,
+}
+
+impl Operation for UnbindOperation {
+    type Output = ();
+    type Error = PurgeError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<()>, PurgeError> {
+        let row = (S3_BUCKET_KEYSPACE, self.key());
+        Ok(Next::Call(IoCall::Read(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        // Scheduling the publish is best effort; the committed markers wait for it.
+        let wake = || Next::Then {
+            output: (),
+            calls: vec![IoCall::child(MarkDirtyOperation::wake())],
+        };
+        match self.writes {
+            0 => {
+                let stored = result.value()?;
+                let info = stored.and_then(|value| BucketInfo::from_bytes(&value).ok());
+                match info.filter(|info| self.same(info)) {
+                    Some(info) => self.release(info),
+                    None => Ok(Next::Done(())),
+                }
+            }
+            1 if self.drop_fence => {
+                result.done()?;
+                self.writes = 2;
+                let key = LocalFence::key(self.binding.set_id).into();
+                let row = (DISTRIBUTION_FENCE_KEYSPACE, key);
+                Ok(Next::Call(IoCall::Delete(vec![row])))
+            }
+            _ => {
+                result.done()?;
+                Ok(wake())
+            }
+        }
+    }
+}
+
+impl UnbindOperation {
+    fn new(bucket: &str, binding: DistributionBinding, drop_fence: bool) -> Self {
+        Self {
+            now_ms: 0,
+            mint: IdMint::default(),
+            bucket: bucket.to_string(),
+            binding,
+            drop_fence,
+            writes: 0,
+        }
+    }
+
+    fn key(&self) -> Key {
+        self.bucket.as_bytes().to_vec().into()
+    }
+
+    /// Whether the stored bucket still carries this binding.
+    fn same(&self, info: &BucketInfo) -> bool {
+        let wanted = &self.binding;
+        info.distribution.as_ref().is_some_and(|bound| {
+            (bound.set_id, bound.member_id, bound.incarnation)
+                == (wanted.set_id, wanted.member_id, wanted.incarnation)
+        })
+    }
+
+    /// The bucket without its binding; its group's published replica share must go too.
+    fn release(&mut self, mut info: BucketInfo) -> Result<Next<()>, PurgeError> {
+        info.distribution = None;
+        let bucket = info.to_bytes().map_err(failed)?;
+        let mut writes = vec![(S3_BUCKET_KEYSPACE, self.key(), bucket.into())];
+        writes.extend(dirty_rows([info.group_id], self.mint.mint(self.now_ms)));
+        self.writes = 1;
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+}
+
+/// What one set left to do on this node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Left {
+    Settled,
+    Waiting,
+}
+
+impl Left {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Settled, Self::Settled) => Self::Settled,
+            _ => Self::Waiting,
+        }
+    }
+}
+
+/// This node's view of one set it works on.
+#[derive(Clone, Debug, PartialEq)]
+struct SetScope {
+    realm_id: RealmId,
+    local: NodeId,
+    set_id: Ulid,
+    snapshot: DistributionSnapshot,
+    member: DistributionMember,
+    /// The local bucket's binding, while the bucket is this member's.
+    binding: Option<DistributionBinding>,
+}
+
+impl SetScope {
+    fn bucket(&self) -> &str {
+        &self.snapshot.config.bucket
+    }
+
+    fn target(&self, binding: &DistributionBinding, range: &KeyRange) -> PurgeTarget {
+        PurgeTarget {
+            realm_id: self.realm_id,
+            node_id: self.local,
+            bucket: self.bucket().to_string(),
+            group_id: self.snapshot.config.owner_group,
+            binding: binding.clone(),
+            range_id: range.range_id,
+            lower: range.lower.clone(),
+            upper: range.upper.clone(),
+        }
+    }
+
+    /// Changes the set's fence row; a lost conflict runs it again.
+    fn fence(&self, change: FenceChange) -> IoCall {
+        let set_id = self.set_id;
+        let build = move || UpdateFenceOperation::new(set_id, change.clone());
+        IoCall::retry_with(build, &set_id.to_bytes())
+    }
+
+    /// Clears what this node keeps of the set besides its bucket, within `pages`.
+    fn clear(
+        &self,
+        keep_fence: bool,
+        clearing: Option<DistributionBinding>,
+        pages: usize,
+    ) -> IoCall {
+        let rows = (self.set_id, self.bucket().to_string(), clearing);
+        IoCall::child(ClearSetOperation::new(rows, keep_fence, pages))
+    }
+
+    /// Signs a lifecycle statement with this node's key and hands it to the publisher.
+    fn state(&self, subject: &[u8], kind: StatementKind) -> IoCall {
+        let statement =
+            Statement::lifecycle(self.realm_id, self.set_id, &self.member, subject, kind);
+        let claim = StatementClaim {
+            signer: self.local,
+            statement,
+        };
+        let ids = Some((self.local, self.realm_id));
+        IoCall::child(StateOperation::new(
+            ids,
+            self.snapshot.root.publisher,
+            claim,
+        ))
+    }
+
+    /// An unreachable publisher keeps the fence; the statement is sent again next pass.
+    fn stated(&self, result: IoResult) -> Result<(), PurgeError> {
+        match result.child::<Stated, IoError>()?? {
+            Stated::Taken => Ok(()),
+            Stated::Unsigned(reason) => Err(PurgeError(reason)),
+            Stated::Refused(refusal) => {
+                let set_id = self.set_id;
+                debug!(%set_id, %refusal, "A lifecycle statement was not taken yet");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn failed(error: impl std::fmt::Display) -> PurgeError {
+    PurgeError(error.to_string())
+}
+
+fn marker(key: &[u8]) -> (&'static str, Key) {
+    (DISTRIBUTION_LIFECYCLE_KEYSPACE, key.to_vec().into())
+}
+
+fn fence_of(result: IoResult) -> Result<LocalFence, PurgeError> {
+    result.child::<LocalFence, FenceError>()?.map_err(failed)
+}
+
+fn cleared(result: IoResult) -> Result<(Left, usize), PurgeError> {
+    let (purged, budget) = result.child::<(Purged, usize), PurgeError>()??;
+    let left = match purged {
+        Purged::Done => Left::Settled,
+        Purged::More => Left::Waiting,
+    };
+    Ok((left, budget))
+}
+
+fn worked(left: Left, budget: usize) -> Next<Worked> {
+    Next::Done(Worked {
+        left,
+        budget,
+        sweeps: Vec::new(),
+    })
 }
 
 /// The ranges `member` fenced and gave away, split children included, and whether each keeps
@@ -1392,152 +1538,6 @@ fn set_binding(
         Ok(info) => Ok(info.distribution.filter(|bound| bound.set_id == set_id)),
         Err(GetBucketError::NotFound) => Ok(None),
         Err(error) => Err(error.to_string()),
-    }
-}
-
-/// The active counters this node keeps for a range, while its account is not split or rebuilt.
-#[derive(Debug, PartialEq)]
-pub(super) struct RangeCountersOperation {
-    set_id: Ulid,
-    range_id: Ulid,
-    reading_counters: bool,
-}
-
-impl RangeCountersOperation {
-    pub(super) fn new(set_id: Ulid, range_id: Ulid) -> Self {
-        Self {
-            set_id,
-            range_id,
-            reading_counters: false,
-        }
-    }
-}
-
-impl Operation for RangeCountersOperation {
-    type Output = Option<RangeCounters>;
-    type Error = PurgeError;
-
-    fn first(&mut self) -> Result<Next<Option<RangeCounters>>, PurgeError> {
-        let key = account_key(self.set_id, self.range_id);
-        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<RangeCounters>>, PurgeError> {
-        let stored = result.value()?;
-        if self.reading_counters {
-            let counters = stored.map(|value| RangeCounters::from_bytes(&value));
-            let counters = counters.transpose().map_err(failed)?;
-            return Ok(Next::Done(Some(counters.unwrap_or_default())));
-        }
-        let Some(account) = stored else {
-            return Ok(Next::Done(None));
-        };
-        let account = RangeAccount::from_bytes(&account).map_err(failed)?;
-        let (Charge::Active(generation), None) = (account.charge, account.rebuild) else {
-            return Ok(Next::Done(None));
-        };
-        self.reading_counters = true;
-        let row = generation_key(self.set_id, self.range_id, generation);
-        Ok(Next::Call(read_row(RANGE_COUNTER_KEYSPACE, row)))
-    }
-}
-
-/// Releases the member bucket as an ordinary bucket, only while it carries `binding`; with
-/// `drop_fence` the set's fence row goes in the same transaction.
-#[derive(Debug, PartialEq)]
-struct UnbindOperation {
-    bucket: String,
-    binding: DistributionBinding,
-    drop_fence: bool,
-    writes: usize,
-    now_ms: u64,
-    mint: IdMint,
-}
-
-impl UnbindOperation {
-    fn new(bucket: &str, binding: DistributionBinding, drop_fence: bool) -> Self {
-        Self {
-            now_ms: 0,
-            mint: IdMint::default(),
-            bucket: bucket.to_string(),
-            binding,
-            drop_fence,
-            writes: 0,
-        }
-    }
-
-    fn key(&self) -> Key {
-        self.bucket.as_bytes().to_vec().into()
-    }
-
-    /// Whether the stored bucket still carries this binding.
-    fn same(&self, info: &BucketInfo) -> bool {
-        let wanted = &self.binding;
-        info.distribution.as_ref().is_some_and(|bound| {
-            (bound.set_id, bound.member_id, bound.incarnation)
-                == (wanted.set_id, wanted.member_id, wanted.incarnation)
-        })
-    }
-
-    /// The bucket without its binding; its group's published replica share must go too.
-    fn release(&mut self, mut info: BucketInfo) -> Result<Next<()>, PurgeError> {
-        info.distribution = None;
-        let bucket = info.to_bytes().map_err(failed)?;
-        let mut writes = vec![(S3_BUCKET_KEYSPACE, self.key(), bucket.into())];
-        writes.extend(dirty_rows([info.group_id], self.mint.mint(self.now_ms)));
-        self.writes = 1;
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for UnbindOperation {
-    type Output = ();
-    type Error = PurgeError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        let row = (S3_BUCKET_KEYSPACE, self.key());
-        Ok(Next::Call(IoCall::Read(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        // Scheduling the publish is best effort; the committed markers wait for it.
-        let wake = || Next::Then {
-            output: (),
-            calls: vec![IoCall::child(MarkDirtyOperation::wake())],
-        };
-        match self.writes {
-            0 => {
-                let stored = result.value()?;
-                let info = stored.and_then(|value| BucketInfo::from_bytes(&value).ok());
-                match info.filter(|info| self.same(info)) {
-                    Some(info) => self.release(info),
-                    None => Ok(Next::Done(())),
-                }
-            }
-            1 if self.drop_fence => {
-                result.done()?;
-                self.writes = 2;
-                let key = LocalFence::key(self.binding.set_id).into();
-                let row = (DISTRIBUTION_FENCE_KEYSPACE, key);
-                Ok(Next::Call(IoCall::Delete(vec![row])))
-            }
-            _ => {
-                result.done()?;
-                Ok(wake())
-            }
-        }
     }
 }
 
