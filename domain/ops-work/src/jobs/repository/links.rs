@@ -115,16 +115,6 @@ impl From<IoError> for LinkError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum State {
-    Read,
-    Fence,
-    Write,
-    Delete,
-}
-
-type Step = Result<Next<Option<RepositoryLink>>, LinkError>;
-
 /// Applies one change to a link and its rows in a single transaction, then wakes the link
 /// drain and the sync outbox drain when the change queued work for them.
 #[derive(Debug, PartialEq)]
@@ -142,6 +132,62 @@ pub struct ChangeLinkOperation {
     /// The link as the change leaves it, `None` once deleted.
     changed: Option<Option<RepositoryLink>>,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    Read,
+    Fence,
+    Write,
+    Delete,
+}
+
+type Step = Result<Next<Option<RepositoryLink>>, LinkError>;
+
+impl Operation for ChangeLinkOperation {
+    type Output = Option<RepositoryLink>;
+    type Error = LinkError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Step {
+        Ok(Next::Call(IoCall::Read(vec![
+            (
+                REPOSITORY_LINK_KEYSPACE,
+                ByteView::from(link_key(self.document_id, self.link_id)),
+            ),
+            (LINK_QUEUE_KEYSPACE, id_key(self.link_id)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match (self.state, result) {
+            (State::Read, result) => self.keep_rows(result),
+            (State::Fence, result) => {
+                let [value] = values::<1>(result)?;
+                let generation = self.route.as_ref().map_or(0, |route| route.generation);
+                if !fence::admits(value.as_ref(), generation) {
+                    return Err(LinkError::Fenced);
+                }
+                let stored = self.stored.take();
+                self.plan(stored)
+            }
+            (State::Write, IoResult::Done) => {
+                self.state = State::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            (State::Delete, IoResult::Done) => self.finish(),
+            (_, other) => Err(LinkError::Unexpected(other.label().to_string())),
+        }
+    }
 }
 
 impl ChangeLinkOperation {
@@ -408,49 +454,70 @@ impl ChangeLinkOperation {
     }
 }
 
-impl Operation for ChangeLinkOperation {
-    type Output = Option<RepositoryLink>;
+/// Deletes the queued push check of `link_id`, or with `retry_at` moves it there, in one write
+/// transaction. A change written since `queued` was read stays, due no later than `retry_at`;
+/// a removed check stays removed.
+#[derive(Debug, PartialEq)]
+pub(super) struct SettleCheckOperation {
+    link_id: Ulid,
+    queued: Value,
+    retry_at: Option<u64>,
+    written: bool,
+}
+
+impl Operation for SettleCheckOperation {
+    type Output = ();
     type Error = LinkError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
     }
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+    fn first(&mut self) -> Result<Next<()>, LinkError> {
+        let row = (LINK_QUEUE_KEYSPACE, id_key(self.link_id));
+        Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
-    fn first(&mut self) -> Step {
-        Ok(Next::Call(IoCall::Read(vec![
-            (
-                REPOSITORY_LINK_KEYSPACE,
-                ByteView::from(link_key(self.document_id, self.link_id)),
-            ),
-            (LINK_QUEUE_KEYSPACE, id_key(self.link_id)),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match (self.state, result) {
-            (State::Read, result) => self.keep_rows(result),
-            (State::Fence, result) => {
-                let [value] = values::<1>(result)?;
-                let generation = self.route.as_ref().map_or(0, |route| route.generation);
-                if !fence::admits(value.as_ref(), generation) {
-                    return Err(LinkError::Fenced);
-                }
-                let stored = self.stored.take();
-                self.plan(stored)
-            }
-            (State::Write, IoResult::Done) => {
-                self.state = State::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            (State::Delete, IoResult::Done) => self.finish(),
-            (_, other) => Err(LinkError::Unexpected(other.label().to_string())),
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, LinkError> {
+        if self.written {
+            result.done()?;
+            return Ok(Next::Done(()));
         }
+        let [current] = values::<1>(result)?;
+        self.settle(current)
+    }
+}
+
+impl SettleCheckOperation {
+    pub(super) fn new(link_id: Ulid, queued: Value, retry_at: Option<u64>) -> Self {
+        Self {
+            link_id,
+            queued,
+            retry_at,
+            written: false,
+        }
+    }
+
+    fn settle(&mut self, current: Option<Value>) -> Result<Next<()>, LinkError> {
+        let unchanged = current.as_ref() == Some(&self.queued);
+        let entry = |bytes: &Value| postcard::from_bytes::<LinkQueueEntry>(bytes).ok();
+        let call = match (current.as_ref(), self.retry_at) {
+            (Some(_), None) if unchanged => {
+                let row = (LINK_QUEUE_KEYSPACE, id_key(self.link_id));
+                IoCall::Delete(vec![row])
+            }
+            (Some(current), Some(retry_at)) => {
+                let base = if unchanged { None } else { entry(current) };
+                let Some(mut next) = base.clone().or_else(|| entry(&self.queued)) else {
+                    return Err(LinkError::Unexpected("unreadable link queue entry".into()));
+                };
+                next.due_at_ms = base.map_or(retry_at, |base| base.due_at_ms.min(retry_at));
+                IoCall::Write(vec![queue_row(self.link_id, &next)?])
+            }
+            _ => return Ok(Next::Done(())),
+        };
+        self.written = true;
+        Ok(Next::Call(call))
     }
 }
 
@@ -490,10 +557,6 @@ fn sync_rows(
     Ok(rows)
 }
 
-pub(crate) fn id_key(id: Ulid) -> Key {
-    ByteView::from(id.to_bytes().to_vec())
-}
-
 fn secret_row(
     link_id: Ulid,
     secret: &RepositoryCredential,
@@ -517,71 +580,8 @@ pub(super) fn queue_row(
     ))
 }
 
-/// Deletes the queued push check of `link_id`, or with `retry_at` moves it there, in one write
-/// transaction. A change written since `queued` was read stays, due no later than `retry_at`;
-/// a removed check stays removed.
-#[derive(Debug, PartialEq)]
-pub(super) struct SettleCheckOperation {
-    link_id: Ulid,
-    queued: Value,
-    retry_at: Option<u64>,
-    written: bool,
-}
-
-impl SettleCheckOperation {
-    pub(super) fn new(link_id: Ulid, queued: Value, retry_at: Option<u64>) -> Self {
-        Self {
-            link_id,
-            queued,
-            retry_at,
-            written: false,
-        }
-    }
-
-    fn settle(&mut self, current: Option<Value>) -> Result<Next<()>, LinkError> {
-        let unchanged = current.as_ref() == Some(&self.queued);
-        let entry = |bytes: &Value| postcard::from_bytes::<LinkQueueEntry>(bytes).ok();
-        let call = match (current.as_ref(), self.retry_at) {
-            (Some(_), None) if unchanged => {
-                let row = (LINK_QUEUE_KEYSPACE, id_key(self.link_id));
-                IoCall::Delete(vec![row])
-            }
-            (Some(current), Some(retry_at)) => {
-                let base = if unchanged { None } else { entry(current) };
-                let Some(mut next) = base.clone().or_else(|| entry(&self.queued)) else {
-                    return Err(LinkError::Unexpected("unreadable link queue entry".into()));
-                };
-                next.due_at_ms = base.map_or(retry_at, |base| base.due_at_ms.min(retry_at));
-                IoCall::Write(vec![queue_row(self.link_id, &next)?])
-            }
-            _ => return Ok(Next::Done(())),
-        };
-        self.written = true;
-        Ok(Next::Call(call))
-    }
-}
-
-impl Operation for SettleCheckOperation {
-    type Output = ();
-    type Error = LinkError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<()>, LinkError> {
-        let row = (LINK_QUEUE_KEYSPACE, id_key(self.link_id));
-        Ok(Next::Call(IoCall::Read(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, LinkError> {
-        if self.written {
-            result.done()?;
-            return Ok(Next::Done(()));
-        }
-        let [current] = values::<1>(result)?;
-        self.settle(current)
-    }
+pub(crate) fn id_key(id: Ulid) -> Key {
+    ByteView::from(id.to_bytes().to_vec())
 }
 
 #[cfg(test)]
