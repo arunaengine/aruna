@@ -146,54 +146,11 @@ impl From<IoError> for CoverageError {
 
 type CoverageTurn = Result<Next<CoverageReport>, CoverageError>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ScanState {
-    ReadBucket,
-    /// Reads the set record and this node's fence, so only the keys it writes are counted.
-    ReadRecord,
-    ScanPage,
-    ReadVersions,
-    ReadHeads,
-    ReadCopies,
-}
-
-/// One observed entry, carried between the page reads that classify it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Observed {
-    key: String,
-    version_id: Ulid,
-    version: Option<BlobVersion>,
-}
-
 /// Reports one page after checking that the caller may administer the realm's placement.
 #[derive(Debug, PartialEq)]
 pub struct PolicyCoverageOperation {
     input: CoverageInput,
     scanning: bool,
-}
-
-impl PolicyCoverageOperation {
-    pub fn new(input: CoverageInput) -> Self {
-        Self {
-            input,
-            scanning: false,
-        }
-    }
-
-    fn authorized(&mut self, allowed: Result<bool, AuthorizationError>) -> CoverageTurn {
-        match allowed {
-            Ok(true) => {
-                self.scanning = true;
-                let scan = CoverageScan::new(self.input.clone());
-                Ok(Next::Call(IoCall::child(scan)))
-            }
-            Ok(false) => Err(CoverageError::Unauthorized),
-            Err(error) => {
-                warn!(error = %error, "Coverage authorization check failed");
-                Err(CoverageError::Unauthorized)
-            }
-        }
-    }
 }
 
 impl Operation for PolicyCoverageOperation {
@@ -229,6 +186,30 @@ impl Operation for PolicyCoverageOperation {
     }
 }
 
+impl PolicyCoverageOperation {
+    pub fn new(input: CoverageInput) -> Self {
+        Self {
+            input,
+            scanning: false,
+        }
+    }
+
+    fn authorized(&mut self, allowed: Result<bool, AuthorizationError>) -> CoverageTurn {
+        match allowed {
+            Ok(true) => {
+                self.scanning = true;
+                let scan = CoverageScan::new(self.input.clone());
+                Ok(Next::Call(IoCall::child(scan)))
+            }
+            Ok(false) => Err(CoverageError::Unauthorized),
+            Err(error) => {
+                warn!(error = %error, "Coverage authorization check failed");
+                Err(CoverageError::Unauthorized)
+            }
+        }
+    }
+}
+
 /// Reads one page of heads or versions and what classifies them from one snapshot.
 #[derive(Debug, PartialEq)]
 struct CoverageScan {
@@ -246,6 +227,54 @@ struct CoverageScan {
     binding: Option<DistributionBinding>,
     authority: (Option<Value>, Option<Value>),
     elsewhere: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanState {
+    ReadBucket,
+    /// Reads the set record and this node's fence, so only the keys it writes are counted.
+    ReadRecord,
+    ScanPage,
+    ReadVersions,
+    ReadHeads,
+    ReadCopies,
+}
+
+/// One observed entry, carried between the page reads that classify it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Observed {
+    key: String,
+    version_id: Ulid,
+    version: Option<BlobVersion>,
+}
+
+impl Operation for CoverageScan {
+    type Output = CoverageReport;
+    type Error = CoverageError;
+
+    fn first(&mut self) -> CoverageTurn {
+        let key = self.input.bucket.as_bytes().to_vec();
+        self.call(ScanState::ReadBucket, read_row(S3_BUCKET_KEYSPACE, key))
+    }
+
+    fn next(&mut self, result: IoResult) -> CoverageTurn {
+        match self.state {
+            ScanState::ReadBucket => self.bucket_read(result.value()?),
+            ScanState::ReadRecord => {
+                let [record, fence] = values::<2>(result)?;
+                self.authority = (record, fence);
+                self.scan_page()
+            }
+            ScanState::ScanPage => self.page_read(result.page()?),
+            ScanState::ReadVersions => self.versions_read(result.values()?),
+            ScanState::ReadHeads => self.heads_read(result.values()?),
+            ScanState::ReadCopies => self.copies_read(result.values()?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
 }
 
 impl CoverageScan {
@@ -557,35 +586,6 @@ impl CoverageScan {
             limits: self.limits(),
             elsewhere: self.elsewhere,
         }
-    }
-}
-
-impl Operation for CoverageScan {
-    type Output = CoverageReport;
-    type Error = CoverageError;
-
-    fn first(&mut self) -> CoverageTurn {
-        let key = self.input.bucket.as_bytes().to_vec();
-        self.call(ScanState::ReadBucket, read_row(S3_BUCKET_KEYSPACE, key))
-    }
-
-    fn next(&mut self, result: IoResult) -> CoverageTurn {
-        match self.state {
-            ScanState::ReadBucket => self.bucket_read(result.value()?),
-            ScanState::ReadRecord => {
-                let [record, fence] = values::<2>(result)?;
-                self.authority = (record, fence);
-                self.scan_page()
-            }
-            ScanState::ScanPage => self.page_read(result.page()?),
-            ScanState::ReadVersions => self.versions_read(result.values()?),
-            ScanState::ReadHeads => self.heads_read(result.values()?),
-            ScanState::ReadCopies => self.copies_read(result.values()?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
     }
 }
 
