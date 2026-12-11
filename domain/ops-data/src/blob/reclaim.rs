@@ -42,19 +42,6 @@ pub enum ReclaimVerdict {
     NotDue,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ReclaimState {
-    ReadCandidate,
-    FenceBackend,
-    ReadLocation,
-    ScanAliases,
-    ReadVersions,
-    ReadOwners,
-    DeleteRows,
-    QueueCleanup,
-    UpdateUsage,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum ReclaimBlobError {
     #[error(transparent)]
@@ -82,13 +69,6 @@ impl From<IoError> for ReclaimBlobError {
 
 type Turn = Result<Next<ReclaimVerdict>, ReclaimBlobError>;
 
-fn parsed<T>(
-    value: Option<Value>,
-    decode: impl FnOnce(&[u8]) -> Result<T, ConversionError>,
-) -> Result<Option<T>, ReclaimBlobError> {
-    Ok(value.map(|value| decode(value.as_ref())).transpose()?)
-}
-
 /// Deletes one unreferenced copy. Everything that decides it happens inside one
 /// transaction: the candidate, tenant fence, location and full alias scan, so
 /// a concurrent write either loses its commit or pins the hash first.
@@ -107,6 +87,67 @@ pub struct ReclaimBlobOperation {
     verdict: Option<ReclaimVerdict>,
     /// Frees the copy whatever the strategy and without a queued candidate.
     forced: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ReclaimState {
+    ReadCandidate,
+    FenceBackend,
+    ReadLocation,
+    ScanAliases,
+    ReadVersions,
+    ReadOwners,
+    DeleteRows,
+    QueueCleanup,
+    UpdateUsage,
+}
+
+impl Operation for ReclaimBlobOperation {
+    type Output = ReclaimVerdict;
+    type Error = ReclaimBlobError;
+
+    fn first(&mut self) -> Turn {
+        let read = read_row(BLOB_RECLAIM_KEYSPACE, self.key.to_bytes());
+        self.call(ReclaimState::ReadCandidate, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            ReclaimState::ReadCandidate => self.handle_candidate(result.value()?),
+            ReclaimState::FenceBackend => self.handle_fence(result.value()?),
+            ReclaimState::ReadLocation => self.handle_location(result.value()?),
+            ReclaimState::ScanAliases => {
+                let (rows, next) = result.page()?;
+                self.handle_alias_page(rows, next)
+            }
+            ReclaimState::ReadVersions => self.handle_versions(result.values()?),
+            ReclaimState::ReadOwners => match result.page()?.0.is_empty() {
+                true => self.free_copy(),
+                false => self.drop_candidate(ReclaimVerdict::Pinned),
+            },
+            ReclaimState::DeleteRows => {
+                result.done()?;
+                self.handle_rows_deleted()
+            }
+            ReclaimState::QueueCleanup => {
+                result.done()?;
+                self.debit_usage()
+            }
+            ReclaimState::UpdateUsage => self.handle_usage(result),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl ReclaimBlobOperation {
@@ -346,52 +387,11 @@ impl ReclaimBlobOperation {
     }
 }
 
-impl Operation for ReclaimBlobOperation {
-    type Output = ReclaimVerdict;
-    type Error = ReclaimBlobError;
-
-    fn first(&mut self) -> Turn {
-        let read = read_row(BLOB_RECLAIM_KEYSPACE, self.key.to_bytes());
-        self.call(ReclaimState::ReadCandidate, read)
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            ReclaimState::ReadCandidate => self.handle_candidate(result.value()?),
-            ReclaimState::FenceBackend => self.handle_fence(result.value()?),
-            ReclaimState::ReadLocation => self.handle_location(result.value()?),
-            ReclaimState::ScanAliases => {
-                let (rows, next) = result.page()?;
-                self.handle_alias_page(rows, next)
-            }
-            ReclaimState::ReadVersions => self.handle_versions(result.values()?),
-            ReclaimState::ReadOwners => match result.page()?.0.is_empty() {
-                true => self.free_copy(),
-                false => self.drop_candidate(ReclaimVerdict::Pinned),
-            },
-            ReclaimState::DeleteRows => {
-                result.done()?;
-                self.handle_rows_deleted()
-            }
-            ReclaimState::QueueCleanup => {
-                result.done()?;
-                self.debit_usage()
-            }
-            ReclaimState::UpdateUsage => self.handle_usage(result),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+fn parsed<T>(
+    value: Option<Value>,
+    decode: impl FnOnce(&[u8]) -> Result<T, ConversionError>,
+) -> Result<Option<T>, ReclaimBlobError> {
+    Ok(value.map(|value| decode(value.as_ref())).transpose()?)
 }
 
 #[cfg(test)]
