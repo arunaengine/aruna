@@ -73,37 +73,11 @@ impl From<IoError> for PublishRunError {
     }
 }
 
-fn unavailable(error: impl std::fmt::Display) -> PublishRunError {
-    PublishRunError::Unavailable(error.to_string())
-}
-
 /// The realm copies of the run's outputs and the crate outcome.
 #[derive(Debug, PartialEq)]
 pub struct PublishedRun {
     pub outputs: Vec<OutputObject>,
     pub run_crate: RunCrateStatus,
-}
-
-/// The target one publish froze before its first copy, and the copies once all are made.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FrozenPublish {
-    target: RemoteBinding,
-    copies: Option<Vec<OutputObject>>,
-}
-
-/// What the pending call of publishing a run answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PublishStep {
-    Record,
-    Status,
-    Config,
-    Frozen,
-    Bucket,
-    Freeze,
-    Pull,
-    StoreCopies,
-    Crate,
-    Written,
 }
 
 /// Copies a finished local run's outputs into a realm bucket, then writes its crate there.
@@ -135,7 +109,90 @@ pub struct PublishRunOperation {
     copies: Vec<OutputObject>,
 }
 
+/// The target one publish froze before its first copy, and the copies once all are made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FrozenPublish {
+    target: RemoteBinding,
+    copies: Option<Vec<OutputObject>>,
+}
+
+/// What the pending call of publishing a run answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PublishStep {
+    Record,
+    Status,
+    Config,
+    Frozen,
+    Bucket,
+    Freeze,
+    Pull,
+    StoreCopies,
+    Crate,
+    Written,
+}
+
 type PublishTurn = Result<Next<PublishedRun>, PublishRunError>;
+
+impl Operation for PublishRunOperation {
+    type Output = PublishedRun;
+    type Error = PublishRunError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::RunPublish)
+    }
+
+    fn first(&mut self) -> PublishTurn {
+        let read = row_calls::read_job_record(self.input.job_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishTurn {
+        match self.step {
+            PublishStep::Record => {
+                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
+                self.checked(record.map_err(unavailable)?)
+            }
+            PublishStep::Status => {
+                let status = result.child::<Option<RunCrateStatus>, JobMutationError>()?;
+                self.with_status(status.map_err(unavailable)?)
+            }
+            PublishStep::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                self.configured(config.map_err(unavailable)?)
+            }
+            PublishStep::Frozen => {
+                let frozen = result
+                    .value()?
+                    .map(|bytes| postcard::from_bytes(&bytes))
+                    .transpose()
+                    .map_err(unavailable)?;
+                self.with_frozen(frozen)
+            }
+            PublishStep::Bucket => self.bucket_checked(result),
+            PublishStep::Freeze => {
+                result.done()?;
+                self.next_pull()
+            }
+            PublishStep::Pull => self.pulled(result.child::<(NodeId, SyncPullAck), SyncRefusal>()?),
+            PublishStep::StoreCopies => {
+                result.done()?;
+                self.write_crate()
+            }
+            PublishStep::Crate => {
+                let written = result.child::<String, JobError>()?;
+                written.map_err(|error| PublishRunError::Crate(error.message))?;
+                self.step = PublishStep::Written;
+                let status = row_calls::read_crate_status(self.input.job_id);
+                Ok(Next::Call(IoCall::child(status)))
+            }
+            PublishStep::Written => {
+                let status = result.child::<Option<RunCrateStatus>, JobMutationError>()?;
+                let status = status.map_err(unavailable)?;
+                self.finish(status.ok_or(PublishRunError::NotFound)?)
+            }
+        }
+    }
+}
 
 impl PublishRunOperation {
     fn frozen_key(&self) -> aruna_core::types::Key {
@@ -297,67 +354,6 @@ impl PublishRunOperation {
     }
 }
 
-impl Operation for PublishRunOperation {
-    type Output = PublishedRun;
-    type Error = PublishRunError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::RunPublish)
-    }
-
-    fn first(&mut self) -> PublishTurn {
-        let read = row_calls::read_job_record(self.input.job_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishTurn {
-        match self.step {
-            PublishStep::Record => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                self.checked(record.map_err(unavailable)?)
-            }
-            PublishStep::Status => {
-                let status = result.child::<Option<RunCrateStatus>, JobMutationError>()?;
-                self.with_status(status.map_err(unavailable)?)
-            }
-            PublishStep::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                self.configured(config.map_err(unavailable)?)
-            }
-            PublishStep::Frozen => {
-                let frozen = result
-                    .value()?
-                    .map(|bytes| postcard::from_bytes(&bytes))
-                    .transpose()
-                    .map_err(unavailable)?;
-                self.with_frozen(frozen)
-            }
-            PublishStep::Bucket => self.bucket_checked(result),
-            PublishStep::Freeze => {
-                result.done()?;
-                self.next_pull()
-            }
-            PublishStep::Pull => self.pulled(result.child::<(NodeId, SyncPullAck), SyncRefusal>()?),
-            PublishStep::StoreCopies => {
-                result.done()?;
-                self.write_crate()
-            }
-            PublishStep::Crate => {
-                let written = result.child::<String, JobError>()?;
-                written.map_err(|error| PublishRunError::Crate(error.message))?;
-                self.step = PublishStep::Written;
-                let status = row_calls::read_crate_status(self.input.job_id);
-                Ok(Next::Call(IoCall::child(status)))
-            }
-            PublishStep::Written => {
-                let status = result.child::<Option<RunCrateStatus>, JobMutationError>()?;
-                let status = status.map_err(unavailable)?;
-                self.finish(status.ok_or(PublishRunError::NotFound)?)
-            }
-        }
-    }
-}
-
 /// The crate this device keeps for one of the owner's local runs. The owner is kept with the
 /// crate, so it stays readable after the job is pruned.
 pub fn local_run_crate(job_id: JobId, owner: UserId) -> LocalRunOperation {
@@ -486,6 +482,10 @@ pub(crate) fn target_keys(
             }
         })
         .collect()
+}
+
+fn unavailable(error: impl std::fmt::Display) -> PublishRunError {
+    PublishRunError::Unavailable(error.to_string())
 }
 
 #[cfg(test)]
