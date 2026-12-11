@@ -59,103 +59,16 @@ pub struct PreparedReference {
     pub body: Option<BackendStream<Result<Bytes, StreamError>>>,
 }
 
-fn request_operation(request: &NativeReferenceRequest) -> &'static str {
-    match request.head {
-        true => HEAD_OPERATION,
-        false => READ_OPERATION,
-    }
-}
-
-/// What a signed grant or delegation vouches for, once its signature and scope are checked.
+/// Checks a peer's read under its relationship, grant or delegation, then prepares the answer.
 #[derive(Debug, PartialEq)]
-struct VouchedRead {
-    issuer: NodeId,
-    nonce: [u8; 16],
-    expires: u64,
-    now: u64,
-    auth: AuthContext,
-}
-
-fn version_scope((node_id, realm_id): Ids, request: &NativeReferenceRequest) -> GrantScope {
-    GrantScope::Version(VersionedObjectArn {
-        realm_id,
-        node_id,
-        bucket: request.bucket.clone(),
-        key: request.key.clone(),
-        version: request.version_id,
-    })
-}
-
-fn request_digest(
-    scope: &GrantScope,
-    request: &NativeReferenceRequest,
-) -> Result<[u8; 32], Reject> {
-    let range = request.range.map(|range| (range.start, range.end));
-    read_grant::request_digest(request_operation(request), scope, range)
-        .map_err(|_| Reject::AccessDenied)
-}
-
-/// A read a grant of this node covers: signed by the reading node, for exactly the version and
-/// range the grant and request name.
-fn vouched_grant(
-    ids: Ids,
-    request: &NativeReferenceRequest,
-    signed: &SignedRequest,
-    now: u64,
-) -> Result<VouchedRead, Reject> {
-    let granted = (signed.verify(ids.1, ids.0, now)).map_err(|_| Reject::AccessDenied)?;
-    let grant = &granted.grant.grant;
-    let scope = version_scope(ids, request);
-    let digest = request_digest(&scope, request)?;
-    if grant.scope != scope
-        || granted.operation != request_operation(request)
-        || granted.request_digest != digest
-    {
-        return Err(Reject::AccessDenied);
-    }
-    Ok(VouchedRead {
-        issuer: granted.issuer,
-        nonce: granted.nonce,
-        expires: granted.issued_at.saturating_add(2 * MAX_REQUEST_SECS),
-        now,
-        auth: AuthContext {
-            user_id: grant.user_id,
-            realm_id: grant.realm_id,
-            path_restrictions: grant.restrictions.clone(),
-            session: None,
-        },
-    })
-}
-
-/// A read the reading node vouches for in one D33 delegation naming this exact version,
-/// operation and range.
-fn vouched_delegation(
-    ids: Ids,
-    request: &NativeReferenceRequest,
-    signed: &SignedDelegation,
-    now: u64,
-) -> Result<VouchedRead, Reject> {
-    let delegation = (signed.verify(ids.1, ids.0, now)).map_err(|_| Reject::AccessDenied)?;
-    let digest = request_digest(&version_scope(ids, request), request)?;
-    if delegation.operation != request_operation(request)
-        || delegation.bucket != request.bucket
-        || delegation.key != request.key
-        || delegation.request_digest != digest
-    {
-        return Err(Reject::AccessDenied);
-    }
-    Ok(VouchedRead {
-        issuer: delegation.issuer,
-        nonce: delegation.nonce,
-        expires: delegation.issued_at.saturating_add(2 * MAX_REQUEST_SECS),
-        now,
-        auth: AuthContext {
-            user_id: delegation.user_id,
-            realm_id: delegation.realm_id,
-            path_restrictions: delegation.restrictions.clone(),
-            session: None,
-        },
-    })
+pub struct PrepareReferenceOperation {
+    ids: Option<Ids>,
+    peer: NodeId,
+    request: NativeReferenceRequest,
+    step: PrepareStep,
+    vouched: Option<VouchedRead>,
+    relationship: Option<SyncRelationship>,
+    now_ms: u64,
 }
 
 /// What the pending call of preparing a peer's read answers.
@@ -170,74 +83,17 @@ enum PrepareStep {
     VouchedRead,
 }
 
-/// Checks a peer's read under its relationship, grant or delegation, then prepares the answer.
+/// What a signed grant or delegation vouches for, once its signature and scope are checked.
 #[derive(Debug, PartialEq)]
-pub struct PrepareReferenceOperation {
-    ids: Option<Ids>,
-    peer: NodeId,
-    request: NativeReferenceRequest,
-    step: PrepareStep,
-    vouched: Option<VouchedRead>,
-    relationship: Option<SyncRelationship>,
-    now_ms: u64,
+struct VouchedRead {
+    issuer: NodeId,
+    nonce: [u8; 16],
+    expires: u64,
+    now: u64,
+    auth: AuthContext,
 }
 
 type PrepareTurn = Result<Next<PreparedReference>, Reject>;
-
-impl PrepareReferenceOperation {
-    pub fn new(ids: Option<Ids>, peer: NodeId, request: NativeReferenceRequest) -> Self {
-        Self {
-            now_ms: 0,
-            ids,
-            peer,
-            request,
-            step: PrepareStep::Relationship,
-            vouched: None,
-            relationship: None,
-        }
-    }
-
-    fn ids(&self) -> Result<Ids, Reject> {
-        (self.ids).ok_or_else(|| Reject::Unavailable("network handle unavailable".to_string()))
-    }
-
-    fn head_call(&self) -> IoCall {
-        IoCall::child(HeadObjectOperation::new(HeadObjectInput {
-            bucket: self.request.bucket.clone(),
-            key: self.request.key.clone(),
-            version_id: Some(self.request.version_id),
-        }))
-    }
-
-    fn read_call(&self, auth: AuthContext, node_id: NodeId) -> IoCall {
-        IoCall::child(ReadExactOperation::new(auth, node_id, self.request.clone()))
-    }
-
-    fn vouched(&mut self, vouched: VouchedRead) -> PrepareTurn {
-        let realm_id = self.ids()?.1;
-        self.vouched = Some(vouched);
-        self.step = PrepareStep::Config;
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
-    }
-
-    fn vouched_read(&self) -> Result<&VouchedRead, IoError> {
-        self.vouched.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn configured(&mut self, config: Result<RealmConfigDocument, GetConfigError>) -> PrepareTurn {
-        let config = config.map_err(|error| {
-            warn!(%error, "realm config unavailable; querying the local replica");
-            Reject::Unavailable("realm config unavailable".to_string())
-        })?;
-        let vouched = self.vouched_read()?;
-        if vouched.issuer != self.peer || !is_sync_eligible(&config, self.peer) {
-            return Err(Reject::AccessDenied);
-        }
-        let spend = SpendNonceOperation::new(vouched.nonce, vouched.expires, vouched.now);
-        self.step = PrepareStep::Nonce;
-        Ok(Next::Call(IoCall::child(spend)))
-    }
-}
 
 impl Operation for PrepareReferenceOperation {
     type Output = PreparedReference;
@@ -325,14 +181,171 @@ impl Operation for PrepareReferenceOperation {
     }
 }
 
-/// What the pending call of an authorized read answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReadStep {
-    Bucket,
-    Authorize,
-    Encryption,
-    Head,
-    Get,
+impl PrepareReferenceOperation {
+    pub fn new(ids: Option<Ids>, peer: NodeId, request: NativeReferenceRequest) -> Self {
+        Self {
+            now_ms: 0,
+            ids,
+            peer,
+            request,
+            step: PrepareStep::Relationship,
+            vouched: None,
+            relationship: None,
+        }
+    }
+
+    fn ids(&self) -> Result<Ids, Reject> {
+        (self.ids).ok_or_else(|| Reject::Unavailable("network handle unavailable".to_string()))
+    }
+
+    fn head_call(&self) -> IoCall {
+        IoCall::child(HeadObjectOperation::new(HeadObjectInput {
+            bucket: self.request.bucket.clone(),
+            key: self.request.key.clone(),
+            version_id: Some(self.request.version_id),
+        }))
+    }
+
+    fn read_call(&self, auth: AuthContext, node_id: NodeId) -> IoCall {
+        IoCall::child(ReadExactOperation::new(auth, node_id, self.request.clone()))
+    }
+
+    fn vouched(&mut self, vouched: VouchedRead) -> PrepareTurn {
+        let realm_id = self.ids()?.1;
+        self.vouched = Some(vouched);
+        self.step = PrepareStep::Config;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
+    }
+
+    fn vouched_read(&self) -> Result<&VouchedRead, IoError> {
+        self.vouched.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn configured(&mut self, config: Result<RealmConfigDocument, GetConfigError>) -> PrepareTurn {
+        let config = config.map_err(|error| {
+            warn!(%error, "realm config unavailable; querying the local replica");
+            Reject::Unavailable("realm config unavailable".to_string())
+        })?;
+        let vouched = self.vouched_read()?;
+        if vouched.issuer != self.peer || !is_sync_eligible(&config, self.peer) {
+            return Err(Reject::AccessDenied);
+        }
+        let spend = SpendNonceOperation::new(vouched.nonce, vouched.expires, vouched.now);
+        self.step = PrepareStep::Nonce;
+        Ok(Next::Call(IoCall::child(spend)))
+    }
+}
+
+/// Fails a relationship whose creator lost read access. A detached stub has no visible status
+/// entry, and marking it failed would stop retained reads, so only the request reports denial.
+#[derive(Debug, PartialEq)]
+pub struct MarkDeniedOperation {
+    relationship: SyncRelationship,
+    kicking: bool,
+}
+
+impl Operation for MarkDeniedOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        let relationship = &mut self.relationship;
+        if relationship.state == SyncState::Detached {
+            return Ok(Next::Done(()));
+        }
+        relationship.state = SyncState::Failed {
+            reason: "access_denied".to_string(),
+        };
+        relationship.status.last_error = Some("access_denied".to_string());
+        let counters = &mut relationship.status.counters;
+        counters.failures = counters.failures.saturating_add(1);
+        counters.consecutive_failures = counters.consecutive_failures.saturating_add(1);
+        let store = StoreStatusOperation::new(relationship.clone());
+        Ok(Next::Call(IoCall::child(store)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        if self.kicking {
+            result.child::<(), SyncMirrorError>()?.ok();
+            return Ok(Next::Done(()));
+        }
+        match result.child::<bool, SyncMirrorError>()? {
+            Ok(true) => {
+                self.kicking = true;
+                Ok(Next::Call(IoCall::child(KickRepairOperation::new())))
+            }
+            Ok(false) => Ok(Next::Done(())),
+            Err(error) => {
+                warn!(%error, "Failed to persist native reference denial");
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
+
+impl MarkDeniedOperation {
+    fn new(relationship: SyncRelationship) -> Self {
+        Self {
+            relationship,
+            kicking: false,
+        }
+    }
+}
+
+/// The answer to a native reference stream and its bytes, for a read.
+pub type NativeAnswer = (
+    NativeReferenceResponse,
+    Option<BackendStream<Result<Bytes, StreamError>>>,
+);
+
+/// Prepares a peer's native reference request and decides its answer: a caller read names the
+/// group, while a sync relationship knows its own bucket; a refusal is answered as such.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeAnswerOperation {
+    ids: Option<Ids>,
+    peer: NodeId,
+    request: Option<NativeReferenceRequest>,
+    relationship: bool,
+}
+
+impl Operation for NativeAnswerOperation {
+    type Output = NativeAnswer;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<NativeAnswer>, IoError> {
+        let request = self.request.take().ok_or(IoError::Unfinished)?;
+        let prepare = PrepareReferenceOperation::new(self.ids, self.peer, request);
+        Ok(Next::Call(IoCall::child(prepare)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<NativeAnswer>, IoError> {
+        let answer = match result.child::<PreparedReference, Reject>()? {
+            Ok(prepared) => {
+                let response = match prepared.group_id.filter(|_| !self.relationship) {
+                    None => NativeReferenceResponse::Content(prepared.metadata),
+                    Some(group_id) => NativeReferenceResponse::Described {
+                        metadata: prepared.metadata,
+                        group_id,
+                    },
+                };
+                (response, prepared.body)
+            }
+            Err(reject) => (NativeReferenceResponse::Rejected(reject), None),
+        };
+        Ok(Next::Done(answer))
+    }
+}
+
+impl NativeAnswerOperation {
+    pub fn new(ids: Option<Ids>, peer: NodeId, request: NativeReferenceRequest) -> Self {
+        let relationship = matches!(request.authority, NativeAuthority::Relationship(_));
+        Self {
+            ids,
+            peer,
+            request: Some(request),
+            relationship,
+        }
+    }
 }
 
 /// Authorizes the caller like an S3 read of the exact version, then reads it.
@@ -345,79 +358,17 @@ struct ReadExactOperation {
     group_id: Option<GroupId>,
 }
 
-type ReadTurn = Result<Next<PreparedReference>, Reject>;
-
-impl ReadExactOperation {
-    fn new(auth: AuthContext, node_id: NodeId, request: NativeReferenceRequest) -> Self {
-        Self {
-            auth,
-            node_id,
-            request,
-            step: ReadStep::Bucket,
-            group_id: None,
-        }
-    }
-
-    fn group(&self) -> Result<GroupId, IoError> {
-        self.group_id.ok_or(IoError::Unfinished)
-    }
-
-    fn authorize(&mut self, bucket: BucketInfo) -> ReadTurn {
-        self.group_id = Some(bucket.group_id);
-        let request = &self.request;
-        let path = object_permission_path(
-            self.auth.realm_id,
-            bucket.group_id,
-            self.node_id,
-            &request.bucket,
-            &request.key,
-        );
-        let extras = PolicyRequestExtras::operation(request_operation(request));
-        let authorize = AuthorizeOperation::new(
-            self.auth.realm_id,
-            &self.auth,
-            &path,
-            &Permission::READ,
-            extras,
-        );
-        self.step = ReadStep::Authorize;
-        Ok(Next::Call(IoCall::child(authorize)))
-    }
-
-    fn read(&mut self) -> ReadTurn {
-        let request = &self.request;
-        if request.head {
-            self.step = ReadStep::Head;
-            let head = HeadObjectOperation::new(HeadObjectInput {
-                bucket: request.bucket.clone(),
-                key: request.key.clone(),
-                version_id: Some(request.version_id),
-            });
-            return Ok(Next::Call(IoCall::child(head)));
-        }
-        let range = match request.range {
-            Some(range) if range.start < range.end => Some(ObjectRangeRequest::StartEnd {
-                start: range.start,
-                end: range.end - 1,
-            }),
-            Some(_) => return Err(Reject::Unavailable("invalid source range".to_string())),
-            None => None,
-        };
-        let get = GetObjectOperation::new(GetObjectInput {
-            bucket: request.bucket.clone(),
-            key: request.key.clone(),
-            version_id: Some(request.version_id),
-            range,
-            group_id: self.group()?,
-            user_identity: self.auth.user_id,
-            realm_id: self.auth.realm_id,
-            node_id: self.node_id,
-        })
-        .with_disallow_encrypted(request.disallow_encrypted);
-        self.step = ReadStep::Get;
-        Ok(Next::Call(IoCall::child(get)))
-    }
+/// What the pending call of an authorized read answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadStep {
+    Bucket,
+    Authorize,
+    Encryption,
+    Head,
+    Get,
 }
+
+type ReadTurn = Result<Next<PreparedReference>, Reject>;
 
 impl Operation for ReadExactOperation {
     type Output = PreparedReference;
@@ -495,69 +446,171 @@ impl Operation for ReadExactOperation {
     }
 }
 
-/// Fails a relationship whose creator lost read access. A detached stub has no visible status
-/// entry, and marking it failed would stop retained reads, so only the request reports denial.
-#[derive(Debug, PartialEq)]
-pub struct MarkDeniedOperation {
-    relationship: SyncRelationship,
-    kicking: bool,
-}
-
-impl MarkDeniedOperation {
-    fn new(relationship: SyncRelationship) -> Self {
+impl ReadExactOperation {
+    fn new(auth: AuthContext, node_id: NodeId, request: NativeReferenceRequest) -> Self {
         Self {
-            relationship,
-            kicking: false,
+            auth,
+            node_id,
+            request,
+            step: ReadStep::Bucket,
+            group_id: None,
         }
     }
-}
 
-impl Operation for MarkDeniedOperation {
-    type Output = ();
-    type Error = IoError;
+    fn group(&self) -> Result<GroupId, IoError> {
+        self.group_id.ok_or(IoError::Unfinished)
+    }
 
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let relationship = &mut self.relationship;
-        if relationship.state == SyncState::Detached {
-            return Ok(Next::Done(()));
+    fn authorize(&mut self, bucket: BucketInfo) -> ReadTurn {
+        self.group_id = Some(bucket.group_id);
+        let request = &self.request;
+        let path = object_permission_path(
+            self.auth.realm_id,
+            bucket.group_id,
+            self.node_id,
+            &request.bucket,
+            &request.key,
+        );
+        let extras = PolicyRequestExtras::operation(request_operation(request));
+        let authorize = AuthorizeOperation::new(
+            self.auth.realm_id,
+            &self.auth,
+            &path,
+            &Permission::READ,
+            extras,
+        );
+        self.step = ReadStep::Authorize;
+        Ok(Next::Call(IoCall::child(authorize)))
+    }
+
+    fn read(&mut self) -> ReadTurn {
+        let request = &self.request;
+        if request.head {
+            self.step = ReadStep::Head;
+            let head = HeadObjectOperation::new(HeadObjectInput {
+                bucket: request.bucket.clone(),
+                key: request.key.clone(),
+                version_id: Some(request.version_id),
+            });
+            return Ok(Next::Call(IoCall::child(head)));
         }
-        relationship.state = SyncState::Failed {
-            reason: "access_denied".to_string(),
+        let range = match request.range {
+            Some(range) if range.start < range.end => Some(ObjectRangeRequest::StartEnd {
+                start: range.start,
+                end: range.end - 1,
+            }),
+            Some(_) => return Err(Reject::Unavailable("invalid source range".to_string())),
+            None => None,
         };
-        relationship.status.last_error = Some("access_denied".to_string());
-        let counters = &mut relationship.status.counters;
-        counters.failures = counters.failures.saturating_add(1);
-        counters.consecutive_failures = counters.consecutive_failures.saturating_add(1);
-        let store = StoreStatusOperation::new(relationship.clone());
-        Ok(Next::Call(IoCall::child(store)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if self.kicking {
-            result.child::<(), SyncMirrorError>()?.ok();
-            return Ok(Next::Done(()));
-        }
-        match result.child::<bool, SyncMirrorError>()? {
-            Ok(true) => {
-                self.kicking = true;
-                Ok(Next::Call(IoCall::child(KickRepairOperation::new())))
-            }
-            Ok(false) => Ok(Next::Done(())),
-            Err(error) => {
-                warn!(%error, "Failed to persist native reference denial");
-                Ok(Next::Done(()))
-            }
-        }
+        let get = GetObjectOperation::new(GetObjectInput {
+            bucket: request.bucket.clone(),
+            key: request.key.clone(),
+            version_id: Some(request.version_id),
+            range,
+            group_id: self.group()?,
+            user_identity: self.auth.user_id,
+            realm_id: self.auth.realm_id,
+            node_id: self.node_id,
+        })
+        .with_disallow_encrypted(request.disallow_encrypted);
+        self.step = ReadStep::Get;
+        Ok(Next::Call(IoCall::child(get)))
     }
 }
 
-fn map_authorize_error(error: AuthorizeError) -> Reject {
+/// A read a grant of this node covers: signed by the reading node, for exactly the version and
+/// range the grant and request name.
+fn vouched_grant(
+    ids: Ids,
+    request: &NativeReferenceRequest,
+    signed: &SignedRequest,
+    now: u64,
+) -> Result<VouchedRead, Reject> {
+    let granted = (signed.verify(ids.1, ids.0, now)).map_err(|_| Reject::AccessDenied)?;
+    let grant = &granted.grant.grant;
+    let scope = version_scope(ids, request);
+    let digest = request_digest(&scope, request)?;
+    if grant.scope != scope
+        || granted.operation != request_operation(request)
+        || granted.request_digest != digest
+    {
+        return Err(Reject::AccessDenied);
+    }
+    Ok(VouchedRead {
+        issuer: granted.issuer,
+        nonce: granted.nonce,
+        expires: granted.issued_at.saturating_add(2 * MAX_REQUEST_SECS),
+        now,
+        auth: AuthContext {
+            user_id: grant.user_id,
+            realm_id: grant.realm_id,
+            path_restrictions: grant.restrictions.clone(),
+            session: None,
+        },
+    })
+}
+
+/// A read the reading node vouches for in one D33 delegation naming this exact version,
+/// operation and range.
+fn vouched_delegation(
+    ids: Ids,
+    request: &NativeReferenceRequest,
+    signed: &SignedDelegation,
+    now: u64,
+) -> Result<VouchedRead, Reject> {
+    let delegation = (signed.verify(ids.1, ids.0, now)).map_err(|_| Reject::AccessDenied)?;
+    let digest = request_digest(&version_scope(ids, request), request)?;
+    if delegation.operation != request_operation(request)
+        || delegation.bucket != request.bucket
+        || delegation.key != request.key
+        || delegation.request_digest != digest
+    {
+        return Err(Reject::AccessDenied);
+    }
+    Ok(VouchedRead {
+        issuer: delegation.issuer,
+        nonce: delegation.nonce,
+        expires: delegation.issued_at.saturating_add(2 * MAX_REQUEST_SECS),
+        now,
+        auth: AuthContext {
+            user_id: delegation.user_id,
+            realm_id: delegation.realm_id,
+            path_restrictions: delegation.restrictions.clone(),
+            session: None,
+        },
+    })
+}
+
+fn version_scope((node_id, realm_id): Ids, request: &NativeReferenceRequest) -> GrantScope {
+    GrantScope::Version(VersionedObjectArn {
+        realm_id,
+        node_id,
+        bucket: request.bucket.clone(),
+        key: request.key.clone(),
+        version: request.version_id,
+    })
+}
+
+fn request_digest(
+    scope: &GrantScope,
+    request: &NativeReferenceRequest,
+) -> Result<[u8; 32], Reject> {
+    let range = request.range.map(|range| (range.start, range.end));
+    read_grant::request_digest(request_operation(request), scope, range)
+        .map_err(|_| Reject::AccessDenied)
+}
+
+fn request_operation(request: &NativeReferenceRequest) -> &'static str {
+    match request.head {
+        true => HEAD_OPERATION,
+        false => READ_OPERATION,
+    }
+}
+
+fn map_relationship_error(error: SyncRelationshipError) -> NativeReferenceReject {
     match error {
-        AuthorizeError::PermissionDenied
-        | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => Reject::AccessDenied,
-        AuthorizeError::Policy(PolicyEnforcementError::Unavailable(error))
-        | AuthorizeError::CheckFailed(error) => Reject::Unavailable(error),
-        AuthorizeError::Storage(error) => Reject::Unavailable(error.to_string()),
+        SyncRelationshipError::NotFound => NativeReferenceReject::AccessDenied,
+        error => NativeReferenceReject::Unavailable(error.to_string()),
     }
 }
 
@@ -586,11 +639,53 @@ fn validate_relationship(
     Ok(())
 }
 
-fn map_relationship_error(error: SyncRelationshipError) -> NativeReferenceReject {
+fn map_head_error(error: HeadObjectError) -> NativeReferenceReject {
     match error {
-        SyncRelationshipError::NotFound => NativeReferenceReject::AccessDenied,
+        HeadObjectError::NoSuchKey
+        | HeadObjectError::NoSuchVersion
+        | HeadObjectError::DeleteMarker => NativeReferenceReject::NotFound,
+        HeadObjectError::StagingSourceError(StagingSourceError::NotFound) => {
+            NativeReferenceReject::NotFound
+        }
+        HeadObjectError::StagingSourceError(StagingSourceError::AccessDenied) => {
+            NativeReferenceReject::AccessDenied
+        }
         error => NativeReferenceReject::Unavailable(error.to_string()),
     }
+}
+
+fn map_authorize_error(error: AuthorizeError) -> Reject {
+    match error {
+        AuthorizeError::PermissionDenied
+        | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => Reject::AccessDenied,
+        AuthorizeError::Policy(PolicyEnforcementError::Unavailable(error))
+        | AuthorizeError::CheckFailed(error) => Reject::Unavailable(error),
+        AuthorizeError::Storage(error) => Reject::Unavailable(error.to_string()),
+    }
+}
+
+fn head_metadata(
+    result: &HeadObjectResult,
+    version_id: Ulid,
+) -> Result<SourceMetadata, NativeReferenceReject> {
+    let mut metadata = if let Some(metadata) = result.source_metadata.clone() {
+        metadata
+    } else if let Some(location) = result.location.as_ref() {
+        SourceMetadata {
+            content_length: location.blob_size,
+            content_type: None,
+            etag: None,
+            last_modified: result.version_created_at,
+            source_version: None,
+            digests: Default::default(),
+        }
+    } else {
+        return Err(NativeReferenceReject::Unavailable(
+            "source metadata unavailable".to_string(),
+        ));
+    };
+    metadata.source_version = Some(version_id.to_string());
+    Ok(metadata)
 }
 
 fn map_get_error(error: GetObjectError) -> NativeReferenceReject {
@@ -610,21 +705,6 @@ fn map_get_error(error: GetObjectError) -> NativeReferenceReject {
             NativeReferenceReject::NotFound
         }
         GetObjectError::StagingSourceError(StagingSourceError::AccessDenied) => {
-            NativeReferenceReject::AccessDenied
-        }
-        error => NativeReferenceReject::Unavailable(error.to_string()),
-    }
-}
-
-fn map_head_error(error: HeadObjectError) -> NativeReferenceReject {
-    match error {
-        HeadObjectError::NoSuchKey
-        | HeadObjectError::NoSuchVersion
-        | HeadObjectError::DeleteMarker => NativeReferenceReject::NotFound,
-        HeadObjectError::StagingSourceError(StagingSourceError::NotFound) => {
-            NativeReferenceReject::NotFound
-        }
-        HeadObjectError::StagingSourceError(StagingSourceError::AccessDenied) => {
             NativeReferenceReject::AccessDenied
         }
         error => NativeReferenceReject::Unavailable(error.to_string()),
@@ -653,86 +733,6 @@ fn result_metadata(
     };
     metadata.source_version = Some(version_id.to_string());
     Ok(metadata)
-}
-
-fn head_metadata(
-    result: &HeadObjectResult,
-    version_id: Ulid,
-) -> Result<SourceMetadata, NativeReferenceReject> {
-    let mut metadata = if let Some(metadata) = result.source_metadata.clone() {
-        metadata
-    } else if let Some(location) = result.location.as_ref() {
-        SourceMetadata {
-            content_length: location.blob_size,
-            content_type: None,
-            etag: None,
-            last_modified: result.version_created_at,
-            source_version: None,
-            digests: Default::default(),
-        }
-    } else {
-        return Err(NativeReferenceReject::Unavailable(
-            "source metadata unavailable".to_string(),
-        ));
-    };
-    metadata.source_version = Some(version_id.to_string());
-    Ok(metadata)
-}
-
-/// The answer to a native reference stream and its bytes, for a read.
-pub type NativeAnswer = (
-    NativeReferenceResponse,
-    Option<BackendStream<Result<Bytes, StreamError>>>,
-);
-
-/// Prepares a peer's native reference request and decides its answer: a caller read names the
-/// group, while a sync relationship knows its own bucket; a refusal is answered as such.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NativeAnswerOperation {
-    ids: Option<Ids>,
-    peer: NodeId,
-    request: Option<NativeReferenceRequest>,
-    relationship: bool,
-}
-
-impl NativeAnswerOperation {
-    pub fn new(ids: Option<Ids>, peer: NodeId, request: NativeReferenceRequest) -> Self {
-        let relationship = matches!(request.authority, NativeAuthority::Relationship(_));
-        Self {
-            ids,
-            peer,
-            request: Some(request),
-            relationship,
-        }
-    }
-}
-
-impl Operation for NativeAnswerOperation {
-    type Output = NativeAnswer;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<NativeAnswer>, IoError> {
-        let request = self.request.take().ok_or(IoError::Unfinished)?;
-        let prepare = PrepareReferenceOperation::new(self.ids, self.peer, request);
-        Ok(Next::Call(IoCall::child(prepare)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<NativeAnswer>, IoError> {
-        let answer = match result.child::<PreparedReference, Reject>()? {
-            Ok(prepared) => {
-                let response = match prepared.group_id.filter(|_| !self.relationship) {
-                    None => NativeReferenceResponse::Content(prepared.metadata),
-                    Some(group_id) => NativeReferenceResponse::Described {
-                        metadata: prepared.metadata,
-                        group_id,
-                    },
-                };
-                (response, prepared.body)
-            }
-            Err(reject) => (NativeReferenceResponse::Rejected(reject), None),
-        };
-        Ok(Next::Done(answer))
-    }
 }
 
 #[cfg(test)]
