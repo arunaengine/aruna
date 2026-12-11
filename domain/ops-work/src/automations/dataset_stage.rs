@@ -34,17 +34,6 @@ use crate::plugins::creates::{
 use crate::plugins::intents::{Begun, begin_in, row_key_in, settled_row_in, unknown_row_in};
 use crate::plugins::rows::{StoreError, delete_call};
 
-#[derive(Debug, PartialEq)]
-enum DatasetPhase {
-    Begin,
-    Mint,
-    Claim,
-    Lookup,
-    Create,
-    SettleKey(Result<Ulid, String>),
-    RecordIntent(StageOutcome),
-}
-
 /// Creates a keyed RO-Crate dataset document below `scope.metadata` describing delivered files.
 #[derive(Debug, PartialEq)]
 pub struct DatasetStageOp {
@@ -64,6 +53,175 @@ pub struct DatasetStageOp {
     claim: Claim,
     lookup: Option<Lookup>,
     phase: DatasetPhase,
+}
+
+#[derive(Debug, PartialEq)]
+enum DatasetPhase {
+    Begin,
+    Mint,
+    Claim,
+    Lookup,
+    Create,
+    SettleKey(Result<Ulid, String>),
+    RecordIntent(StageOutcome),
+}
+
+impl Operation for DatasetStageOp {
+    type Output = StageOutcome;
+    type Error = AutomationError;
+
+    fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
+        let auth = automation_auth_for(&self.auto, &self.firing.spec, self.local.1)
+            .ok_or_else(|| AutomationError::Conflict("automation has no active account".into()))?;
+        self.auth = Some(auth);
+        let begin = begin_in(
+            AUTOMATION_INTENTS_KEYSPACE,
+            self.stage_id,
+            self.intent.clone(),
+        );
+        Ok(Next::Call(IoCall::child(begin)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutomationError> {
+        match std::mem::replace(&mut self.phase, DatasetPhase::Begin) {
+            DatasetPhase::Begin => match result
+                .child::<Begun, StoreError>()?
+                .map_err(|e| AutomationError::Storage(e.detail()))?
+            {
+                Begun::Fresh => {
+                    let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
+                    let actor = Actor {
+                        node_id: self.local.0,
+                        user_id: auth.user_id,
+                        realm_id: self.local.1,
+                    };
+                    let payload = self.rocrate_payload()?;
+                    let mint = PinnedMintOperation::new(
+                        actor,
+                        (self.auto.group_id, &self.metadata_path),
+                        (payload, Some(format!("automation {}", self.auto.name))),
+                    );
+                    self.phase = DatasetPhase::Mint;
+                    Ok(Next::Call(IoCall::child(mint)))
+                }
+                Begun::Settled(reply) => {
+                    let doc_id = reply
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| Ulid::from_string(s).ok())
+                        .ok_or_else(|| {
+                            AutomationError::Storage("invalid dataset receipt".into())
+                        })?;
+                    Ok(Next::Done(StageOutcome::Dataset(doc_id)))
+                }
+                Begun::Changed | Begun::Unknown(_) => Ok(Next::Done(StageOutcome::NeedsAttention(
+                    "dataset create outcome unknown".into(),
+                    None,
+                ))),
+            },
+            DatasetPhase::Mint => {
+                let minted = match result.child::<PinnedCreate, CreateAuthorizedError>()? {
+                    Ok(minted) => minted,
+                    Err(err) => {
+                        let key =
+                            row_key_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &self.intent);
+                        self.phase =
+                            DatasetPhase::RecordIntent(StageOutcome::Failed(err.to_string()));
+                        return Ok(Next::Call(delete_call(vec![key])));
+                    }
+                };
+                let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
+                let claim = claim_key_in(
+                    AUTOMATION_CREATES_KEYSPACE,
+                    (self.auto.automation_id, auth.user_id, &self.key_name()),
+                    minted,
+                );
+                self.phase = DatasetPhase::Claim;
+                Ok(Next::Call(IoCall::child(claim)))
+            }
+            DatasetPhase::Claim => {
+                let (pinned, claim) = result
+                    .child::<(PinnedCreate, Claim), StoreError>()?
+                    .map_err(|e| AutomationError::Storage(e.detail()))?;
+                self.pinned = Some(Box::new(pinned));
+                self.claim = claim;
+                self.dispatch()
+            }
+            DatasetPhase::Lookup => {
+                let found = result.child::<MetadataRegistryRecord, MetadataApiError>()?;
+                self.lookup = Some(match found {
+                    Ok(rec) => Lookup::Found(rec.establishing_event_id),
+                    Err(MetadataApiError::NotFound) => Lookup::Missing,
+                    Err(_) => Lookup::Unreachable,
+                });
+                self.dispatch()
+            }
+            DatasetPhase::Create => {
+                let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
+                match result.child::<MetadataRegistryRecord, CreateAuthorizedError>()? {
+                    Ok(rec) => {
+                        let settle = settle_key_in(
+                            AUTOMATION_CREATES_KEYSPACE,
+                            (self.auto.automation_id, auth.user_id, &self.key_name()),
+                            false,
+                        );
+                        self.phase = DatasetPhase::SettleKey(Ok(rec.document_id));
+                        Ok(Next::Call(IoCall::child(settle)))
+                    }
+                    Err(
+                        err @ (CreateAuthorizedError::EmptyPath | CreateAuthorizedError::Forbidden),
+                    ) => {
+                        let settle = settle_key_in(
+                            AUTOMATION_CREATES_KEYSPACE,
+                            (self.auto.automation_id, auth.user_id, &self.key_name()),
+                            true,
+                        );
+                        self.phase = DatasetPhase::SettleKey(Err(err.to_string()));
+                        Ok(Next::Call(IoCall::child(settle)))
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let row = unknown_row_in(
+                            AUTOMATION_INTENTS_KEYSPACE,
+                            self.stage_id,
+                            &self.intent,
+                            &msg,
+                        )
+                        .map_err(|e| AutomationError::Storage(e.detail()))?;
+                        self.phase =
+                            DatasetPhase::RecordIntent(StageOutcome::NeedsAttention(msg, None));
+                        Ok(Next::Call(IoCall::Write(vec![row])))
+                    }
+                }
+            }
+            DatasetPhase::SettleKey(outcome) => {
+                let _ = result.child::<(), StoreError>()?;
+                match outcome {
+                    Ok(doc_id) => {
+                        let row = settled_row_in(
+                            AUTOMATION_INTENTS_KEYSPACE,
+                            self.stage_id,
+                            &self.intent,
+                            created_text(&doc_id, &Ulid::nil()),
+                        )
+                        .map_err(|e| AutomationError::Storage(e.detail()))?;
+                        self.phase = DatasetPhase::RecordIntent(StageOutcome::Dataset(doc_id));
+                        Ok(Next::Call(IoCall::Write(vec![row])))
+                    }
+                    Err(msg) => {
+                        let key =
+                            row_key_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &self.intent);
+                        self.phase = DatasetPhase::RecordIntent(StageOutcome::Failed(msg));
+                        Ok(Next::Call(delete_call(vec![key])))
+                    }
+                }
+            }
+            DatasetPhase::RecordIntent(outcome) => {
+                result.done()?;
+                Ok(Next::Done(outcome))
+            }
+        }
+    }
 }
 
 impl DatasetStageOp {
@@ -243,164 +401,6 @@ impl DatasetStageOp {
                 .map_err(|e| AutomationError::Storage(e.detail()))?;
                 self.phase = DatasetPhase::RecordIntent(StageOutcome::NeedsAttention(msg, None));
                 Ok(Next::Call(IoCall::Write(vec![row])))
-            }
-        }
-    }
-}
-
-impl Operation for DatasetStageOp {
-    type Output = StageOutcome;
-    type Error = AutomationError;
-
-    fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
-        let auth = automation_auth_for(&self.auto, &self.firing.spec, self.local.1)
-            .ok_or_else(|| AutomationError::Conflict("automation has no active account".into()))?;
-        self.auth = Some(auth);
-        let begin = begin_in(
-            AUTOMATION_INTENTS_KEYSPACE,
-            self.stage_id,
-            self.intent.clone(),
-        );
-        Ok(Next::Call(IoCall::child(begin)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutomationError> {
-        match std::mem::replace(&mut self.phase, DatasetPhase::Begin) {
-            DatasetPhase::Begin => match result
-                .child::<Begun, StoreError>()?
-                .map_err(|e| AutomationError::Storage(e.detail()))?
-            {
-                Begun::Fresh => {
-                    let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
-                    let actor = Actor {
-                        node_id: self.local.0,
-                        user_id: auth.user_id,
-                        realm_id: self.local.1,
-                    };
-                    let payload = self.rocrate_payload()?;
-                    let mint = PinnedMintOperation::new(
-                        actor,
-                        (self.auto.group_id, &self.metadata_path),
-                        (payload, Some(format!("automation {}", self.auto.name))),
-                    );
-                    self.phase = DatasetPhase::Mint;
-                    Ok(Next::Call(IoCall::child(mint)))
-                }
-                Begun::Settled(reply) => {
-                    let doc_id = reply
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| Ulid::from_string(s).ok())
-                        .ok_or_else(|| {
-                            AutomationError::Storage("invalid dataset receipt".into())
-                        })?;
-                    Ok(Next::Done(StageOutcome::Dataset(doc_id)))
-                }
-                Begun::Changed | Begun::Unknown(_) => Ok(Next::Done(StageOutcome::NeedsAttention(
-                    "dataset create outcome unknown".into(),
-                    None,
-                ))),
-            },
-            DatasetPhase::Mint => {
-                let minted = match result.child::<PinnedCreate, CreateAuthorizedError>()? {
-                    Ok(minted) => minted,
-                    Err(err) => {
-                        let key =
-                            row_key_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &self.intent);
-                        self.phase =
-                            DatasetPhase::RecordIntent(StageOutcome::Failed(err.to_string()));
-                        return Ok(Next::Call(delete_call(vec![key])));
-                    }
-                };
-                let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
-                let claim = claim_key_in(
-                    AUTOMATION_CREATES_KEYSPACE,
-                    (self.auto.automation_id, auth.user_id, &self.key_name()),
-                    minted,
-                );
-                self.phase = DatasetPhase::Claim;
-                Ok(Next::Call(IoCall::child(claim)))
-            }
-            DatasetPhase::Claim => {
-                let (pinned, claim) = result
-                    .child::<(PinnedCreate, Claim), StoreError>()?
-                    .map_err(|e| AutomationError::Storage(e.detail()))?;
-                self.pinned = Some(Box::new(pinned));
-                self.claim = claim;
-                self.dispatch()
-            }
-            DatasetPhase::Lookup => {
-                let found = result.child::<MetadataRegistryRecord, MetadataApiError>()?;
-                self.lookup = Some(match found {
-                    Ok(rec) => Lookup::Found(rec.establishing_event_id),
-                    Err(MetadataApiError::NotFound) => Lookup::Missing,
-                    Err(_) => Lookup::Unreachable,
-                });
-                self.dispatch()
-            }
-            DatasetPhase::Create => {
-                let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
-                match result.child::<MetadataRegistryRecord, CreateAuthorizedError>()? {
-                    Ok(rec) => {
-                        let settle = settle_key_in(
-                            AUTOMATION_CREATES_KEYSPACE,
-                            (self.auto.automation_id, auth.user_id, &self.key_name()),
-                            false,
-                        );
-                        self.phase = DatasetPhase::SettleKey(Ok(rec.document_id));
-                        Ok(Next::Call(IoCall::child(settle)))
-                    }
-                    Err(
-                        err @ (CreateAuthorizedError::EmptyPath | CreateAuthorizedError::Forbidden),
-                    ) => {
-                        let settle = settle_key_in(
-                            AUTOMATION_CREATES_KEYSPACE,
-                            (self.auto.automation_id, auth.user_id, &self.key_name()),
-                            true,
-                        );
-                        self.phase = DatasetPhase::SettleKey(Err(err.to_string()));
-                        Ok(Next::Call(IoCall::child(settle)))
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        let row = unknown_row_in(
-                            AUTOMATION_INTENTS_KEYSPACE,
-                            self.stage_id,
-                            &self.intent,
-                            &msg,
-                        )
-                        .map_err(|e| AutomationError::Storage(e.detail()))?;
-                        self.phase =
-                            DatasetPhase::RecordIntent(StageOutcome::NeedsAttention(msg, None));
-                        Ok(Next::Call(IoCall::Write(vec![row])))
-                    }
-                }
-            }
-            DatasetPhase::SettleKey(outcome) => {
-                let _ = result.child::<(), StoreError>()?;
-                match outcome {
-                    Ok(doc_id) => {
-                        let row = settled_row_in(
-                            AUTOMATION_INTENTS_KEYSPACE,
-                            self.stage_id,
-                            &self.intent,
-                            created_text(&doc_id, &Ulid::nil()),
-                        )
-                        .map_err(|e| AutomationError::Storage(e.detail()))?;
-                        self.phase = DatasetPhase::RecordIntent(StageOutcome::Dataset(doc_id));
-                        Ok(Next::Call(IoCall::Write(vec![row])))
-                    }
-                    Err(msg) => {
-                        let key =
-                            row_key_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &self.intent);
-                        self.phase = DatasetPhase::RecordIntent(StageOutcome::Failed(msg));
-                        Ok(Next::Call(delete_call(vec![key])))
-                    }
-                }
-            }
-            DatasetPhase::RecordIntent(outcome) => {
-                result.done()?;
-                Ok(Next::Done(outcome))
             }
         }
     }
