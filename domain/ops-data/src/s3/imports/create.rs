@@ -61,19 +61,6 @@ pub struct CreateImportInput {
     pub import_roots: BTreeMap<String, ImportRoot>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CreateState {
-    Backends,
-    /// The group's other rules, read before a provider bucket is created.
-    Overlaps,
-    Ensure,
-    Read,
-    Scan,
-    Write,
-}
-
-type Turn = Result<Next<BackendImport>, ImportRuleError>;
-
 /// Checks the bucket, both backends and the group's other rules in one transaction, then
 /// writes the rule and, when it is missing, the routing rule that sends the folder's
 /// writes to the write backend.
@@ -96,6 +83,64 @@ pub struct CreateImportOperation {
     /// Runs in a caller's transaction, which the caller commits or aborts.
     nested: bool,
     rule: Option<BackendImport>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateState {
+    Backends,
+    /// The group's other rules, read before a provider bucket is created.
+    Overlaps,
+    Ensure,
+    Read,
+    Scan,
+    Write,
+}
+
+type Turn = Result<Next<BackendImport>, ImportRuleError>;
+
+impl Operation for CreateImportOperation {
+    type Output = BackendImport;
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn {
+        self.validate()?;
+        self.read_backends()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            CreateState::Backends => {
+                let values = outside_answer(result)?.values()?;
+                self.backends_read(keyed(&values))
+            }
+            CreateState::Overlaps => {
+                let (rows, next) = outside_answer(result)?.page()?;
+                self.scanned(rows, next)
+            }
+            CreateState::Ensure => self.ensured(result.event()?),
+            CreateState::Read => self.checked(keyed(&result.values()?)),
+            CreateState::Scan => {
+                let (rows, next) = result.page()?;
+                self.scanned(rows, next)
+            }
+            CreateState::Write => {
+                result.done()?;
+                self.written()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl CreateImportOperation {
@@ -572,51 +617,6 @@ fn check_folder(storage: &GroupStorage, folder: &str) -> Result<Option<String>, 
         ));
     }
     Ok(bucket.map(str::to_string))
-}
-
-impl Operation for CreateImportOperation {
-    type Output = BackendImport;
-    type Error = ImportRuleError;
-
-    fn first(&mut self) -> Turn {
-        self.validate()?;
-        self.read_backends()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            CreateState::Backends => {
-                let values = outside_answer(result)?.values()?;
-                self.backends_read(keyed(&values))
-            }
-            CreateState::Overlaps => {
-                let (rows, next) = outside_answer(result)?.page()?;
-                self.scanned(rows, next)
-            }
-            CreateState::Ensure => self.ensured(result.event()?),
-            CreateState::Read => self.checked(keyed(&result.values()?)),
-            CreateState::Scan => {
-                let (rows, next) = result.page()?;
-                self.scanned(rows, next)
-            }
-            CreateState::Write => {
-                result.done()?;
-                self.written()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
 }
 
 #[cfg(test)]
