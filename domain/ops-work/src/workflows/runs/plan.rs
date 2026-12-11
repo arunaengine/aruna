@@ -77,67 +77,6 @@ pub struct RunPlan {
     pub rejected: Vec<(NodeId, String)>,
 }
 
-/// What vault secret placement requirement a simulated task carries.
-#[derive(Clone, Debug, PartialEq)]
-enum VaultNeed {
-    None,
-    Known(BTreeMap<String, TaskSecretBinding>),
-    Unknown,
-}
-
-/// One task of the simulated run, as the preview reads it from the simulated graph.
-#[derive(Clone, Debug, PartialEq)]
-struct SimTask {
-    id: u64,
-    step: String,
-    image: Option<String>,
-    /// The pinned objects the task reads, by the paths it sees them at.
-    inputs: Vec<(String, PinnedInput)>,
-    upstream: Vec<u64>,
-    resources: ComputeResources,
-    seed: Option<String>,
-    vault: VaultNeed,
-}
-
-/// Where a planned task goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Placement {
-    Planned {
-        node_id: NodeId,
-        bytes: u64,
-        transfer_ms: u64,
-    },
-    Runtime(Option<NodeId>),
-}
-
-/// Distinguishes preview rounds by inputs, compute ceilings, network mode, vault scope, and tags.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct PreviewKey {
-    inputs: Vec<(String, String, Option<NodeId>)>,
-    cpu_cores: Option<u32>,
-    ram_bytes: Option<u64>,
-    disk_bytes: Option<u64>,
-    max_walltime_ms: Option<u64>,
-    preemptible: bool,
-    gpus: Option<u32>,
-    network_open: bool,
-    vault: (bool, bool),
-    tags: Vec<(String, String)>,
-}
-
-#[derive(Debug, PartialEq)]
-enum PlanStep {
-    Group,
-    Version,
-    Tools(Box<VersionView>),
-    Lower,
-    Inputs,
-    Validate,
-    Simulate,
-    Preview(PreviewKey),
-    Cache(u64),
-}
-
 /// Plans a run request; it reads, checks and simulates, but writes and admits nothing.
 #[derive(Debug, PartialEq)]
 pub struct PlanRunOperation {
@@ -158,7 +97,163 @@ pub struct PlanRunOperation {
     step: PlanStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum PlanStep {
+    Group,
+    Version,
+    Tools(Box<VersionView>),
+    Lower,
+    Inputs,
+    Validate,
+    Simulate,
+    Preview(PreviewKey),
+    Cache(u64),
+}
+
 type PlanNext = Result<Next<RunPlan>, CatalogError>;
+
+impl Operation for PlanRunOperation {
+    type Output = RunPlan;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> PlanNext {
+        if !self.request.values.is_object() {
+            return Err(CatalogError::Invalid("values must be a JSON object".into()));
+        }
+        let check = GroupAccessOperation::new(&self.auth, [self.request.group_id]);
+        self.step = PlanStep::Group;
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PlanNext {
+        match std::mem::replace(&mut self.step, PlanStep::Lower) {
+            PlanStep::Group => {
+                let access = access_answer(result)?;
+                let group = self.request.group_id;
+                if !access.get(&group).is_some_and(|access| access.read) {
+                    return Err(CatalogError::NotFound);
+                }
+                let read = GetVersionOperation::new(
+                    &self.auth,
+                    self.request.workflow_id,
+                    self.request.version,
+                )
+                .with_files();
+                self.step = PlanStep::Version;
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            PlanStep::Version => {
+                let view = result.child::<VersionView, CatalogError>()??;
+                self.versioned(view)
+            }
+            PlanStep::Tools(view) => {
+                let tools: Vec<ToolRecord> = scan_answer(result)?
+                    .into_iter()
+                    .map(|(_, tool)| tool)
+                    .collect();
+                let (catalog_tools, tool_files) = catalog_tools(&tools)?;
+                let text = view.version.uwe_yaml.clone().or_else(|| {
+                    (view.files.as_ref())
+                        .and_then(|files| {
+                            files.files.iter().find(|file| file.path == COMPOSED_ENTRY)
+                        })
+                        .map(|file| String::from_utf8_lossy(&file.content).into_owned())
+                });
+                let uwe_yaml = text.ok_or_else(|| {
+                    CatalogError::Invalid("the composed workflow has no .uwe.yaml text".into())
+                })?;
+                self.step = PlanStep::Lower;
+                Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
+                    uwe_yaml,
+                    catalog_tools,
+                    tool_files,
+                })?))
+            }
+            PlanStep::Lower => {
+                let lowering = match preflight_answer(result)?.map_err(refused)? {
+                    PreflightResult::LowerComposed(lowering) => lowering,
+                    _ => {
+                        return Err(crate::workflows::unexpected(
+                            "PreflightResult::LowerComposed",
+                        ));
+                    }
+                };
+                let Some(wir) = lowering.wir_json else {
+                    self.plan.diagnostics =
+                        lowering.diagnostics.iter().map(diagnostic_json).collect();
+                    return Ok(Next::Done(std::mem::take(&mut self.plan)));
+                };
+                let file = SourceFile {
+                    path: WIR_ENTRY.into(),
+                    content: to_text(&wir)?.into_bytes(),
+                    executable: false,
+                };
+                let source = WorkflowSource { files: vec![file] };
+                self.source = Some((source, WIR_ENTRY.into(), Some(WorkflowLanguage::Wir)));
+                self.settings = lowering.step_settings;
+                self.next_input()
+            }
+            PlanStep::Inputs => {
+                super::data::bucket_answer(result).map_err(|error| match error {
+                    CatalogError::NotFound => {
+                        CatalogError::Invalid("a pinned input's bucket does not exist".into())
+                    }
+                    other => other,
+                })?;
+                self.next_input()
+            }
+            PlanStep::Validate => {
+                let (valid, response) = match preflight_answer(result)?.map_err(refused)? {
+                    PreflightResult::ValidateValues {
+                        valid,
+                        response_json,
+                    } => (valid, response_json),
+                    _ => {
+                        return Err(crate::workflows::unexpected(
+                            "PreflightResult::ValidateValues",
+                        ));
+                    }
+                };
+                let report = values_report(valid, &response);
+                if !report.ok {
+                    self.plan.diagnostics = report.diagnostics;
+                    return Ok(Next::Done(std::mem::take(&mut self.plan)));
+                }
+                self.simulate()
+            }
+            PlanStep::Simulate => match preflight_answer(result)? {
+                Ok(PreflightResult::DryRun {
+                    graph_json,
+                    diagnostics,
+                    ..
+                }) => self.simulated(&graph_json, &diagnostics),
+                Ok(_) => Err(crate::workflows::unexpected("PreflightResult::DryRun")),
+                Err(WorkflowError::Refused(refusal)) => {
+                    let message = refusal.to_string();
+                    self.plan
+                        .diagnostics
+                        .push(json!({"message": message, "severity": "error"}));
+                    Ok(Next::Done(std::mem::take(&mut self.plan)))
+                }
+                Err(error) => Err(refused(error)),
+            },
+            PlanStep::Preview(key) => self.previewed(key, result),
+            PlanStep::Cache(id) => {
+                if let Ok(Some(_)) = result.child::<Option<CacheHit>, CatalogError>()? {
+                    self.cached.insert(id);
+                }
+                self.next_seed()
+            }
+        }
+    }
+
+    fn expected_error(error: &CatalogError) -> bool {
+        matches!(
+            error,
+            CatalogError::NotFound | CatalogError::Forbidden | CatalogError::Invalid(_)
+        )
+    }
+}
 
 impl PlanRunOperation {
     pub fn new(auth: &AuthContext, node: IngressNode, request: RunRequest) -> Self {
@@ -571,151 +666,37 @@ impl PlanRunOperation {
     }
 }
 
-impl Operation for PlanRunOperation {
-    type Output = RunPlan;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> PlanNext {
-        if !self.request.values.is_object() {
-            return Err(CatalogError::Invalid("values must be a JSON object".into()));
-        }
-        let check = GroupAccessOperation::new(&self.auth, [self.request.group_id]);
-        self.step = PlanStep::Group;
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PlanNext {
-        match std::mem::replace(&mut self.step, PlanStep::Lower) {
-            PlanStep::Group => {
-                let access = access_answer(result)?;
-                let group = self.request.group_id;
-                if !access.get(&group).is_some_and(|access| access.read) {
-                    return Err(CatalogError::NotFound);
-                }
-                let read = GetVersionOperation::new(
-                    &self.auth,
-                    self.request.workflow_id,
-                    self.request.version,
-                )
-                .with_files();
-                self.step = PlanStep::Version;
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            PlanStep::Version => {
-                let view = result.child::<VersionView, CatalogError>()??;
-                self.versioned(view)
-            }
-            PlanStep::Tools(view) => {
-                let tools: Vec<ToolRecord> = scan_answer(result)?
-                    .into_iter()
-                    .map(|(_, tool)| tool)
-                    .collect();
-                let (catalog_tools, tool_files) = catalog_tools(&tools)?;
-                let text = view.version.uwe_yaml.clone().or_else(|| {
-                    (view.files.as_ref())
-                        .and_then(|files| {
-                            files.files.iter().find(|file| file.path == COMPOSED_ENTRY)
-                        })
-                        .map(|file| String::from_utf8_lossy(&file.content).into_owned())
-                });
-                let uwe_yaml = text.ok_or_else(|| {
-                    CatalogError::Invalid("the composed workflow has no .uwe.yaml text".into())
-                })?;
-                self.step = PlanStep::Lower;
-                Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
-                    uwe_yaml,
-                    catalog_tools,
-                    tool_files,
-                })?))
-            }
-            PlanStep::Lower => {
-                let lowering = match preflight_answer(result)?.map_err(refused)? {
-                    PreflightResult::LowerComposed(lowering) => lowering,
-                    _ => {
-                        return Err(crate::workflows::unexpected(
-                            "PreflightResult::LowerComposed",
-                        ));
-                    }
-                };
-                let Some(wir) = lowering.wir_json else {
-                    self.plan.diagnostics =
-                        lowering.diagnostics.iter().map(diagnostic_json).collect();
-                    return Ok(Next::Done(std::mem::take(&mut self.plan)));
-                };
-                let file = SourceFile {
-                    path: WIR_ENTRY.into(),
-                    content: to_text(&wir)?.into_bytes(),
-                    executable: false,
-                };
-                let source = WorkflowSource { files: vec![file] };
-                self.source = Some((source, WIR_ENTRY.into(), Some(WorkflowLanguage::Wir)));
-                self.settings = lowering.step_settings;
-                self.next_input()
-            }
-            PlanStep::Inputs => {
-                super::data::bucket_answer(result).map_err(|error| match error {
-                    CatalogError::NotFound => {
-                        CatalogError::Invalid("a pinned input's bucket does not exist".into())
-                    }
-                    other => other,
-                })?;
-                self.next_input()
-            }
-            PlanStep::Validate => {
-                let (valid, response) = match preflight_answer(result)?.map_err(refused)? {
-                    PreflightResult::ValidateValues {
-                        valid,
-                        response_json,
-                    } => (valid, response_json),
-                    _ => {
-                        return Err(crate::workflows::unexpected(
-                            "PreflightResult::ValidateValues",
-                        ));
-                    }
-                };
-                let report = values_report(valid, &response);
-                if !report.ok {
-                    self.plan.diagnostics = report.diagnostics;
-                    return Ok(Next::Done(std::mem::take(&mut self.plan)));
-                }
-                self.simulate()
-            }
-            PlanStep::Simulate => match preflight_answer(result)? {
-                Ok(PreflightResult::DryRun {
-                    graph_json,
-                    diagnostics,
-                    ..
-                }) => self.simulated(&graph_json, &diagnostics),
-                Ok(_) => Err(crate::workflows::unexpected("PreflightResult::DryRun")),
-                Err(WorkflowError::Refused(refusal)) => {
-                    let message = refusal.to_string();
-                    self.plan
-                        .diagnostics
-                        .push(json!({"message": message, "severity": "error"}));
-                    Ok(Next::Done(std::mem::take(&mut self.plan)))
-                }
-                Err(error) => Err(refused(error)),
-            },
-            PlanStep::Preview(key) => self.previewed(key, result),
-            PlanStep::Cache(id) => {
-                if let Ok(Some(_)) = result.child::<Option<CacheHit>, CatalogError>()? {
-                    self.cached.insert(id);
-                }
-                self.next_seed()
-            }
-        }
-    }
-
-    fn expected_error(error: &CatalogError) -> bool {
-        matches!(
-            error,
-            CatalogError::NotFound | CatalogError::Forbidden | CatalogError::Invalid(_)
-        )
-    }
+/// What vault secret placement requirement a simulated task carries.
+#[derive(Clone, Debug, PartialEq)]
+enum VaultNeed {
+    None,
+    Known(BTreeMap<String, TaskSecretBinding>),
+    Unknown,
 }
 
-fn missing() -> CatalogError {
-    CatalogError::Storage("the workflow source was not loaded".into())
+/// One task of the simulated run, as the preview reads it from the simulated graph.
+#[derive(Clone, Debug, PartialEq)]
+struct SimTask {
+    id: u64,
+    step: String,
+    image: Option<String>,
+    /// The pinned objects the task reads, by the paths it sees them at.
+    inputs: Vec<(String, PinnedInput)>,
+    upstream: Vec<u64>,
+    resources: ComputeResources,
+    seed: Option<String>,
+    vault: VaultNeed,
+}
+
+/// Where a planned task goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Placement {
+    Planned {
+        node_id: NodeId,
+        bytes: u64,
+        transfer_ms: u64,
+    },
+    Runtime(Option<NodeId>),
 }
 
 impl Placement {
@@ -725,6 +706,25 @@ impl Placement {
             Placement::Runtime(hint) => *hint,
         }
     }
+}
+
+/// Distinguishes preview rounds by inputs, compute ceilings, network mode, vault scope, and tags.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PreviewKey {
+    inputs: Vec<(String, String, Option<NodeId>)>,
+    cpu_cores: Option<u32>,
+    ram_bytes: Option<u64>,
+    disk_bytes: Option<u64>,
+    max_walltime_ms: Option<u64>,
+    preemptible: bool,
+    gpus: Option<u32>,
+    network_open: bool,
+    vault: (bool, bool),
+    tags: Vec<(String, String)>,
+}
+
+fn missing() -> CatalogError {
+    CatalogError::Storage("the workflow source was not loaded".into())
 }
 
 /// The placement a planning round chose: the target and what it stages from other nodes.
