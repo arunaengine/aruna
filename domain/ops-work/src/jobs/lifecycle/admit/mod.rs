@@ -108,6 +108,105 @@ enum AdmitState {
 
 type Step = Result<Next<AdmittedSubmission>, LifecycleError>;
 
+impl Operation for AdmitSubmissionOperation {
+    type Output = AdmittedSubmission;
+    type Error = LifecycleError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// Every run reads the clock again, so a retry meets the admission deadline.
+    fn stamp(&mut self, now_ms: u64) {
+        self.config.now_ms = self.config.now_ms.max(now_ms);
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            LifecycleError::IdempotencyConflict { .. }
+                | LifecycleError::AdmissionClosed
+                | LifecycleError::NotHolder
+                | LifecycleError::RealmConfigMissing
+                | LifecycleError::Store(RecordStoreError::UnknownAlias)
+        )
+    }
+
+    fn first(&mut self) -> Step {
+        let config = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
+        Ok(Next::Call(OutsideRead::call(StorageEffect::Read {
+            key_space: config.storage_keyspace(),
+            key: config.storage_key(),
+            txn_id: None,
+        })))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match (self.state, result) {
+            (AdmitState::ReadConfig, result) => match OutsideRead::answer(result)? {
+                StorageEvent::ReadResult { value, .. } => {
+                    self.config_row.clone_from(&value);
+                    self.view = stored_view(value, self.config.realm_id, self.family())?;
+                    if self.view.is_none() {
+                        return Err(LifecycleError::NotHolder);
+                    }
+                    self.read_tombstone()
+                }
+                StorageEvent::Error { error } => Err(error.into()),
+                other => {
+                    let got = Event::Storage(other).label();
+                    Err(self.unexpected("realm config read", got))
+                }
+            },
+            (AdmitState::ReadTombstone, result) => {
+                let [tombstone] = values::<1>(result)?;
+                let tombstone = tombstone.and_then(|row| from_bytes::<FamilyTombstone>(&row).ok());
+                if tombstone.is_some_and(|tombstone| !tombstone.finished) {
+                    return Err(LifecycleError::Pruning);
+                }
+                self.scan(None)
+            }
+            (AdmitState::Scan, IoResult::Page { rows, next }) => {
+                self.keep_claims(rows)?;
+                match next {
+                    Some(after) => self.scan(Some(after)),
+                    None => self.decide(),
+                }
+            }
+            (AdmitState::ReadClosure, result) => self.closed(result),
+            (AdmitState::ReadQuota, result) => self.read_cache(result),
+            (AdmitState::ReadCache, result) => {
+                let [value, config] = values::<2>(result)?;
+                // A membership change since the view was read reruns the admission on the new
+                // one; a later change conflicts this transaction's read of the row.
+                if config != self.config_row {
+                    return Err(StorageError::TransactionConflict.into());
+                }
+                self.cache = value
+                    .as_ref()
+                    .and_then(|value| ProjectionCache::decode(value));
+                if value.is_some() && self.cache.is_none() {
+                    warn!("Job projection cache is unreadable");
+                }
+                // Verifies the two records this node signed against its own local view,
+                // then commits them, the alias row, and their replication entries together.
+                self.state = AdmitState::Write;
+                Ok(Next::Call(IoCall::Write(self.batch_writes()?)))
+            }
+            (AdmitState::Write, IoResult::Done) => {
+                Ok(Next::Done(self.settle(self.config.candidate.job_id, true)))
+            }
+            (state, other) => Err(LifecycleError::unexpected(
+                &state,
+                "a result of this step",
+                other.label(),
+            )),
+        }
+    }
+}
+
 impl AdmitSubmissionOperation {
     pub fn new(config: AdmitSubmissionConfig) -> Self {
         Self {
@@ -335,13 +434,6 @@ impl AdmitSubmissionOperation {
     }
 }
 
-fn spec_evidence(spec: &LogicalJobSpec) -> Evidence<'_> {
-    Evidence {
-        spec: Some(spec),
-        ..Evidence::default()
-    }
-}
-
 /// A record this node signed itself must verify as replicated authority; local
 /// evidence or a missing predecessor means it may not be admitted here.
 fn authentic(verdict: RecordVerdict) -> Result<(), LifecycleError> {
@@ -351,102 +443,10 @@ fn authentic(verdict: RecordVerdict) -> Result<(), LifecycleError> {
     }
 }
 
-impl Operation for AdmitSubmissionOperation {
-    type Output = AdmittedSubmission;
-    type Error = LifecycleError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// Every run reads the clock again, so a retry meets the admission deadline.
-    fn stamp(&mut self, now_ms: u64) {
-        self.config.now_ms = self.config.now_ms.max(now_ms);
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            LifecycleError::IdempotencyConflict { .. }
-                | LifecycleError::AdmissionClosed
-                | LifecycleError::NotHolder
-                | LifecycleError::RealmConfigMissing
-                | LifecycleError::Store(RecordStoreError::UnknownAlias)
-        )
-    }
-
-    fn first(&mut self) -> Step {
-        let config = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        Ok(Next::Call(OutsideRead::call(StorageEffect::Read {
-            key_space: config.storage_keyspace(),
-            key: config.storage_key(),
-            txn_id: None,
-        })))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match (self.state, result) {
-            (AdmitState::ReadConfig, result) => match OutsideRead::answer(result)? {
-                StorageEvent::ReadResult { value, .. } => {
-                    self.config_row.clone_from(&value);
-                    self.view = stored_view(value, self.config.realm_id, self.family())?;
-                    if self.view.is_none() {
-                        return Err(LifecycleError::NotHolder);
-                    }
-                    self.read_tombstone()
-                }
-                StorageEvent::Error { error } => Err(error.into()),
-                other => {
-                    let got = Event::Storage(other).label();
-                    Err(self.unexpected("realm config read", got))
-                }
-            },
-            (AdmitState::ReadTombstone, result) => {
-                let [tombstone] = values::<1>(result)?;
-                let tombstone = tombstone.and_then(|row| from_bytes::<FamilyTombstone>(&row).ok());
-                if tombstone.is_some_and(|tombstone| !tombstone.finished) {
-                    return Err(LifecycleError::Pruning);
-                }
-                self.scan(None)
-            }
-            (AdmitState::Scan, IoResult::Page { rows, next }) => {
-                self.keep_claims(rows)?;
-                match next {
-                    Some(after) => self.scan(Some(after)),
-                    None => self.decide(),
-                }
-            }
-            (AdmitState::ReadClosure, result) => self.closed(result),
-            (AdmitState::ReadQuota, result) => self.read_cache(result),
-            (AdmitState::ReadCache, result) => {
-                let [value, config] = values::<2>(result)?;
-                // A membership change since the view was read reruns the admission on the new
-                // one; a later change conflicts this transaction's read of the row.
-                if config != self.config_row {
-                    return Err(StorageError::TransactionConflict.into());
-                }
-                self.cache = value
-                    .as_ref()
-                    .and_then(|value| ProjectionCache::decode(value));
-                if value.is_some() && self.cache.is_none() {
-                    warn!("Job projection cache is unreadable");
-                }
-                // Verifies the two records this node signed against its own local view,
-                // then commits them, the alias row, and their replication entries together.
-                self.state = AdmitState::Write;
-                Ok(Next::Call(IoCall::Write(self.batch_writes()?)))
-            }
-            (AdmitState::Write, IoResult::Done) => {
-                Ok(Next::Done(self.settle(self.config.candidate.job_id, true)))
-            }
-            (state, other) => Err(LifecycleError::unexpected(
-                &state,
-                "a result of this step",
-                other.label(),
-            )),
-        }
+fn spec_evidence(spec: &LogicalJobSpec) -> Evidence<'_> {
+    Evidence {
+        spec: Some(spec),
+        ..Evidence::default()
     }
 }
 
