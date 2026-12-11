@@ -433,6 +433,242 @@ pub struct CompleteUploadOperation {
     table: Option<TableWrite>,
 }
 
+impl Operation for CompleteUploadOperation {
+    type Output = CompleteUploadResult;
+    type Error = CompleteUploadError;
+
+    fn first(&mut self) -> Turn {
+        match (self.finalizing, self.receipt) {
+            (true, _) => self.read_publication(),
+            (false, true) => self.read_receipt(),
+            (false, false) => self.mark_upload(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            CompleteUploadState::Init => self.first(),
+            CompleteUploadState::ReadReceipt => self.receipt_read(result.value()?),
+            CompleteUploadState::MarkUpload => self.upload_marked(result),
+            CompleteUploadState::ReadPlainOwner => self.plain_owner(result.value()?),
+            CompleteUploadState::StatPlain => self.plain_stat(result.event()?),
+            CompleteUploadState::ReserveCompose => self.compose_reserved(result.event()?),
+            CompleteUploadState::ReadUploadParts => self.upload_parts_read(result),
+            CompleteUploadState::ReadGateBucket => self.handle_gate_bucket(result.value()?),
+            CompleteUploadState::ReadRecord => self.record_checked(result.values()?),
+            CompleteUploadState::PolicyGate => self.gate_passed(result),
+            CompleteUploadState::ComposeBlob => self.handle_blob_composed(result.event()?),
+            CompleteUploadState::WriteIntent => self.intent_written(result),
+            CompleteUploadState::SyncIntent => self.intent_synced(result),
+            CompleteUploadState::DropIntent => self.intent_dropped(result),
+            CompleteUploadState::SyncDroppedIntent => self.dropped_synced(result),
+            CompleteUploadState::WriteEvidence => self.evidence_written(result),
+            CompleteUploadState::MarkRefusedIntent => self.refused_intent_written(result),
+            CompleteUploadState::SyncRefusedIntent => {
+                result.done()?;
+                self.state = CompleteUploadState::Error;
+                Err(self
+                    .refusal
+                    .take()
+                    .unwrap_or(CompleteUploadError::InvalidOperationState))
+            }
+            CompleteUploadState::Finalize => self.finalized(result),
+            CompleteUploadState::FinalizeBackoff => match result {
+                IoResult::Woke => self.start_finalize(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            CompleteUploadState::CheckPurgeFinalize => self.publication_checked(result.values()?),
+            CompleteUploadState::ReadBucketDefault => self.handle_default_read(result.values()?),
+            CompleteUploadState::CheckSealSettings => self.seal_settings_read(result.value()?),
+            CompleteUploadState::FenceAbe => self.abe_fenced(result.values()?),
+            CompleteUploadState::FenceBackend => self.backend_fenced(result.value()?),
+            CompleteUploadState::CheckHashLookup => self.hash_checked(result.value()?),
+            CompleteUploadState::ReadDedupHead
+            | CompleteUploadState::ReadDedupVersion
+            | CompleteUploadState::ReadDedupLocation
+            | CompleteUploadState::ReadDedupProvider
+            | CompleteUploadState::ReadDedupClaim => self.dedup_read(result.value()?),
+            CompleteUploadState::WriteBlobLocation => {
+                result.done()?;
+                self.read_object_lookup()
+            }
+            CompleteUploadState::ReadObjectLookup => self.object_lookup_read(result.values()?),
+            CompleteUploadState::ReadLivenessVersion => self.liveness_read(result.value()?),
+            CompleteUploadState::ReadLivenessLocation => self.match_read(result.value()?),
+            CompleteUploadState::WriteBlobHead => {
+                result.done()?;
+                self.head_written()
+            }
+            CompleteUploadState::DeleteWatch => {
+                result.done()?;
+                self.write_path_index()
+            }
+            CompleteUploadState::ReadRegistered => self.registered_read(result.value()?),
+            CompleteUploadState::DropStagedLocation => {
+                result.done()?;
+                self.delete_upload_records()
+            }
+            CompleteUploadState::ReadTrail => self.trail_read(result),
+            CompleteUploadState::WritePathIndex => {
+                result.done()?;
+                self.write_version()
+            }
+            CompleteUploadState::WriteVersionRecord => {
+                result.done()?;
+                self.version_written()
+            }
+            CompleteUploadState::WriteEnvelope => {
+                result.done()?;
+                self.write_owner()
+            }
+            CompleteUploadState::WriteCopyOwner => {
+                result.done()?;
+                self.register_managed_copy()
+            }
+            CompleteUploadState::RegisterManagedCopy => {
+                result.done()?;
+                self.write_object_metadata()
+            }
+            CompleteUploadState::WriteObjectMetadata => {
+                result.done()?;
+                self.delete_upload_records()
+            }
+            CompleteUploadState::ReadUploadRecord => self.upload_record_read(result.value()?),
+            CompleteUploadState::CountUpload => {
+                result.done()?;
+                self.delete_records()
+            }
+            CompleteUploadState::DeleteUploadRecords => {
+                result.done()?;
+                self.records_deleted()
+            }
+            CompleteUploadState::ReadImportRule => self.import_rule_read(result.values()?),
+            CompleteUploadState::ReadReaders => self.readers_read(result),
+            CompleteUploadState::RetireIntent => {
+                result.done()?;
+                self.write_obligation()
+            }
+            CompleteUploadState::WriteCleanupRecords => {
+                result.done()?;
+                self.cleanup_written()
+            }
+            CompleteUploadState::WriteReplicationObligation => {
+                result.done()?;
+                self.obligation_written()
+            }
+            CompleteUploadState::EnforceQuota => self.handle_enforce_quota(result),
+            CompleteUploadState::UpdateUsage => self.handle_usage_update(result),
+            CompleteUploadState::CloseInventory => self.handle_inventory_closed(result),
+            CompleteUploadState::RowFence => self.fence_answered(result),
+            CompleteUploadState::WriteReceipt => {
+                result.done()?;
+                Ok(self.observed(self.finalize_result()?))
+            }
+            CompleteUploadState::Error => Err(CompleteUploadError::InvalidOperationState),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        match self.finalizing {
+            true => TransactionMode::Write,
+            false => TransactionMode::None,
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            CompleteUploadError::NoSuchUpload
+                | CompleteUploadError::UploadTargetMismatch
+                | CompleteUploadError::UploadNotOpen
+                | CompleteUploadError::CompletionInProgress
+                | CompleteUploadError::ObjectExists
+                | CompleteUploadError::PreconditionFailed
+                | CompleteUploadError::ReceiptMismatch
+                | CompleteUploadError::HeadChanged
+                | CompleteUploadError::FenceTaken
+        )
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    /// Reopens a record the mark may have left completing, rolls the composed object back and
+    /// releases its reservation; the runner makes these calls in order before the run ends.
+    /// The finalize child leaves all of it to its parent.
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.finalizing {
+            if self.head_pointer.is_some() && !self.rolled_back {
+                return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+                    .into_iter()
+                    .collect();
+            }
+            return Vec::new();
+        }
+        // The finalize was cut off: its commit may have applied.
+        if self.state == CompleteUploadState::Finalize {
+            self.preserve_blob();
+        }
+        let mut calls = Vec::new();
+        if self.marked && !self.reset_done {
+            self.reset_done = true;
+            let reopen = ReopenUpload {
+                input: self.input.clone(),
+                plan: self.plan(),
+                reclaim_pending: self.reclaim_pending,
+                recheck_pending: self.recheck_pending,
+                step: ReopenStep::ReadRecord,
+            };
+            calls.push(IoCall::child(reopen));
+        }
+        let works = self.rollback_works();
+        if let Some(location) = self.rollback.take() {
+            calls.push(IoCall::child(RollbackWrite::new(location)));
+        }
+        for work in works {
+            if let BlobCleanupWork::ReconcileWrite {
+                location,
+                owner: WriteOwner::Upload { upload_id },
+            } = work
+            {
+                let keep = KeepUploadTarget {
+                    upload_id,
+                    attempt_ms: self.input.now_ms,
+                    location,
+                    written: false,
+                };
+                calls.push(IoCall::child(keep));
+                continue;
+            }
+            match work.to_bytes() {
+                Ok(value) => {
+                    let key = cleanup_key(&work, self.ids.mint(self.now_ms));
+                    let row = (BLOB_CLEANUP_KEYSPACE, key, value.into());
+                    calls.push(IoCall::Write(vec![row]));
+                }
+                Err(error) => warn!(%error, "A multipart cleanup row could not be encoded"),
+            }
+        }
+        if let Some(id) = self.cleanup.take_release() {
+            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
+        }
+        calls
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+}
+
 impl CompleteUploadOperation {
     pub fn new(input: CompleteUploadInput) -> Self {
         Self {
@@ -1272,242 +1508,6 @@ impl CompleteUploadOperation {
     }
 }
 
-impl Operation for CompleteUploadOperation {
-    type Output = CompleteUploadResult;
-    type Error = CompleteUploadError;
-
-    fn first(&mut self) -> Turn {
-        match (self.finalizing, self.receipt) {
-            (true, _) => self.read_publication(),
-            (false, true) => self.read_receipt(),
-            (false, false) => self.mark_upload(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            CompleteUploadState::Init => self.first(),
-            CompleteUploadState::ReadReceipt => self.receipt_read(result.value()?),
-            CompleteUploadState::MarkUpload => self.upload_marked(result),
-            CompleteUploadState::ReadPlainOwner => self.plain_owner(result.value()?),
-            CompleteUploadState::StatPlain => self.plain_stat(result.event()?),
-            CompleteUploadState::ReserveCompose => self.compose_reserved(result.event()?),
-            CompleteUploadState::ReadUploadParts => self.upload_parts_read(result),
-            CompleteUploadState::ReadGateBucket => self.handle_gate_bucket(result.value()?),
-            CompleteUploadState::ReadRecord => self.record_checked(result.values()?),
-            CompleteUploadState::PolicyGate => self.gate_passed(result),
-            CompleteUploadState::ComposeBlob => self.handle_blob_composed(result.event()?),
-            CompleteUploadState::WriteIntent => self.intent_written(result),
-            CompleteUploadState::SyncIntent => self.intent_synced(result),
-            CompleteUploadState::DropIntent => self.intent_dropped(result),
-            CompleteUploadState::SyncDroppedIntent => self.dropped_synced(result),
-            CompleteUploadState::WriteEvidence => self.evidence_written(result),
-            CompleteUploadState::MarkRefusedIntent => self.refused_intent_written(result),
-            CompleteUploadState::SyncRefusedIntent => {
-                result.done()?;
-                self.state = CompleteUploadState::Error;
-                Err(self
-                    .refusal
-                    .take()
-                    .unwrap_or(CompleteUploadError::InvalidOperationState))
-            }
-            CompleteUploadState::Finalize => self.finalized(result),
-            CompleteUploadState::FinalizeBackoff => match result {
-                IoResult::Woke => self.start_finalize(),
-                other => Err(IoError::Unexpected {
-                    expected: "IoResult::Woke",
-                    got: other.label(),
-                }
-                .into()),
-            },
-            CompleteUploadState::CheckPurgeFinalize => self.publication_checked(result.values()?),
-            CompleteUploadState::ReadBucketDefault => self.handle_default_read(result.values()?),
-            CompleteUploadState::CheckSealSettings => self.seal_settings_read(result.value()?),
-            CompleteUploadState::FenceAbe => self.abe_fenced(result.values()?),
-            CompleteUploadState::FenceBackend => self.backend_fenced(result.value()?),
-            CompleteUploadState::CheckHashLookup => self.hash_checked(result.value()?),
-            CompleteUploadState::ReadDedupHead
-            | CompleteUploadState::ReadDedupVersion
-            | CompleteUploadState::ReadDedupLocation
-            | CompleteUploadState::ReadDedupProvider
-            | CompleteUploadState::ReadDedupClaim => self.dedup_read(result.value()?),
-            CompleteUploadState::WriteBlobLocation => {
-                result.done()?;
-                self.read_object_lookup()
-            }
-            CompleteUploadState::ReadObjectLookup => self.object_lookup_read(result.values()?),
-            CompleteUploadState::ReadLivenessVersion => self.liveness_read(result.value()?),
-            CompleteUploadState::ReadLivenessLocation => self.match_read(result.value()?),
-            CompleteUploadState::WriteBlobHead => {
-                result.done()?;
-                self.head_written()
-            }
-            CompleteUploadState::DeleteWatch => {
-                result.done()?;
-                self.write_path_index()
-            }
-            CompleteUploadState::ReadRegistered => self.registered_read(result.value()?),
-            CompleteUploadState::DropStagedLocation => {
-                result.done()?;
-                self.delete_upload_records()
-            }
-            CompleteUploadState::ReadTrail => self.trail_read(result),
-            CompleteUploadState::WritePathIndex => {
-                result.done()?;
-                self.write_version()
-            }
-            CompleteUploadState::WriteVersionRecord => {
-                result.done()?;
-                self.version_written()
-            }
-            CompleteUploadState::WriteEnvelope => {
-                result.done()?;
-                self.write_owner()
-            }
-            CompleteUploadState::WriteCopyOwner => {
-                result.done()?;
-                self.register_managed_copy()
-            }
-            CompleteUploadState::RegisterManagedCopy => {
-                result.done()?;
-                self.write_object_metadata()
-            }
-            CompleteUploadState::WriteObjectMetadata => {
-                result.done()?;
-                self.delete_upload_records()
-            }
-            CompleteUploadState::ReadUploadRecord => self.upload_record_read(result.value()?),
-            CompleteUploadState::CountUpload => {
-                result.done()?;
-                self.delete_records()
-            }
-            CompleteUploadState::DeleteUploadRecords => {
-                result.done()?;
-                self.records_deleted()
-            }
-            CompleteUploadState::ReadImportRule => self.import_rule_read(result.values()?),
-            CompleteUploadState::ReadReaders => self.readers_read(result),
-            CompleteUploadState::RetireIntent => {
-                result.done()?;
-                self.write_obligation()
-            }
-            CompleteUploadState::WriteCleanupRecords => {
-                result.done()?;
-                self.cleanup_written()
-            }
-            CompleteUploadState::WriteReplicationObligation => {
-                result.done()?;
-                self.obligation_written()
-            }
-            CompleteUploadState::EnforceQuota => self.handle_enforce_quota(result),
-            CompleteUploadState::UpdateUsage => self.handle_usage_update(result),
-            CompleteUploadState::CloseInventory => self.handle_inventory_closed(result),
-            CompleteUploadState::RowFence => self.fence_answered(result),
-            CompleteUploadState::WriteReceipt => {
-                result.done()?;
-                Ok(self.observed(self.finalize_result()?))
-            }
-            CompleteUploadState::Error => Err(CompleteUploadError::InvalidOperationState),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        match self.finalizing {
-            true => TransactionMode::Write,
-            false => TransactionMode::None,
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            CompleteUploadError::NoSuchUpload
-                | CompleteUploadError::UploadTargetMismatch
-                | CompleteUploadError::UploadNotOpen
-                | CompleteUploadError::CompletionInProgress
-                | CompleteUploadError::ObjectExists
-                | CompleteUploadError::PreconditionFailed
-                | CompleteUploadError::ReceiptMismatch
-                | CompleteUploadError::HeadChanged
-                | CompleteUploadError::FenceTaken
-        )
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    /// Reopens a record the mark may have left completing, rolls the composed object back and
-    /// releases its reservation; the runner makes these calls in order before the run ends.
-    /// The finalize child leaves all of it to its parent.
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.finalizing {
-            if self.head_pointer.is_some() && !self.rolled_back {
-                return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
-                    .into_iter()
-                    .collect();
-            }
-            return Vec::new();
-        }
-        // The finalize was cut off: its commit may have applied.
-        if self.state == CompleteUploadState::Finalize {
-            self.preserve_blob();
-        }
-        let mut calls = Vec::new();
-        if self.marked && !self.reset_done {
-            self.reset_done = true;
-            let reopen = ReopenUpload {
-                input: self.input.clone(),
-                plan: self.plan(),
-                reclaim_pending: self.reclaim_pending,
-                recheck_pending: self.recheck_pending,
-                step: ReopenStep::ReadRecord,
-            };
-            calls.push(IoCall::child(reopen));
-        }
-        let works = self.rollback_works();
-        if let Some(location) = self.rollback.take() {
-            calls.push(IoCall::child(RollbackWrite::new(location)));
-        }
-        for work in works {
-            if let BlobCleanupWork::ReconcileWrite {
-                location,
-                owner: WriteOwner::Upload { upload_id },
-            } = work
-            {
-                let keep = KeepUploadTarget {
-                    upload_id,
-                    attempt_ms: self.input.now_ms,
-                    location,
-                    written: false,
-                };
-                calls.push(IoCall::child(keep));
-                continue;
-            }
-            match work.to_bytes() {
-                Ok(value) => {
-                    let key = cleanup_key(&work, self.ids.mint(self.now_ms));
-                    let row = (BLOB_CLEANUP_KEYSPACE, key, value.into());
-                    calls.push(IoCall::Write(vec![row]));
-                }
-                Err(error) => warn!(%error, "A multipart cleanup row could not be encoded"),
-            }
-        }
-        if let Some(id) = self.cleanup.take_release() {
-            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
-        }
-        calls
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
 /// The key of a cleanup row: a reconciled object by its id, so a second one replaces it.
 fn cleanup_key(work: &BlobCleanupWork, fresh: Ulid) -> Key {
     match work {
@@ -1563,6 +1563,33 @@ struct MarkCompleting {
     record: Option<MultipartUpload>,
 }
 
+impl Operation for MarkCompleting {
+    type Output = Marked;
+    type Error = CompleteUploadError;
+
+    fn first(&mut self) -> Result<Next<Marked>, CompleteUploadError> {
+        let reads = vec![
+            (PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket)),
+            (UPLOAD_KEYSPACE, self.upload_key()),
+        ];
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Marked>, CompleteUploadError> {
+        match self.record.take() {
+            Some(record) => {
+                result.done()?;
+                Ok(Next::Done((record, self.input.checksum_type)))
+            }
+            None => self.marked(result.values()?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
 impl MarkCompleting {
     fn upload_key(&self) -> Key {
         self.input.upload_id.to_bytes().to_vec().into()
@@ -1594,33 +1621,6 @@ impl MarkCompleting {
         );
         self.record = Some(record);
         Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-}
-
-impl Operation for MarkCompleting {
-    type Output = Marked;
-    type Error = CompleteUploadError;
-
-    fn first(&mut self) -> Result<Next<Marked>, CompleteUploadError> {
-        let reads = vec![
-            (PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket)),
-            (UPLOAD_KEYSPACE, self.upload_key()),
-        ];
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Marked>, CompleteUploadError> {
-        match self.record.take() {
-            Some(record) => {
-                result.done()?;
-                Ok(Next::Done((record, self.input.checksum_type)))
-            }
-            None => self.marked(result.values()?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
@@ -1712,6 +1712,35 @@ struct ReopenUpload {
 
 type Reopened = Result<Next<()>, CompleteUploadError>;
 
+impl Operation for ReopenUpload {
+    type Output = ();
+    type Error = CompleteUploadError;
+
+    fn first(&mut self) -> Reopened {
+        self.step = ReopenStep::ReadRecord;
+        Ok(Next::Call(read_row(UPLOAD_KEYSPACE, self.upload_key())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Reopened {
+        match self.step {
+            ReopenStep::ReadRecord => self.record_read(result.value()?),
+            ReopenStep::WriteRecord => {
+                result.done()?;
+                self.record_written()
+            }
+            ReopenStep::RecheckPending => self.pending_rechecked(result.values()?),
+            ReopenStep::DeletePending => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
 impl ReopenUpload {
     fn upload_key(&self) -> Key {
         self.input.upload_id.to_bytes().to_vec().into()
@@ -1775,35 +1804,6 @@ impl ReopenUpload {
         self.step = ReopenStep::DeletePending;
         let row = (ABE_PENDING_KEYSPACE, self.upload_key());
         Ok(Next::Call(IoCall::Delete(vec![row])))
-    }
-}
-
-impl Operation for ReopenUpload {
-    type Output = ();
-    type Error = CompleteUploadError;
-
-    fn first(&mut self) -> Reopened {
-        self.step = ReopenStep::ReadRecord;
-        Ok(Next::Call(read_row(UPLOAD_KEYSPACE, self.upload_key())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Reopened {
-        match self.step {
-            ReopenStep::ReadRecord => self.record_read(result.value()?),
-            ReopenStep::WriteRecord => {
-                result.done()?;
-                self.record_written()
-            }
-            ReopenStep::RecheckPending => self.pending_rechecked(result.values()?),
-            ReopenStep::DeletePending => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
