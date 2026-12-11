@@ -19,6 +19,8 @@ use thiserror::Error;
 
 use crate::notifications::unexpected;
 
+type Turn = Result<Next<InboxWriteOutcome>, InboxError>;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum InboxError {
     #[error("notification inbox upsert conflicted")]
@@ -46,11 +48,20 @@ impl From<IoError> for InboxError {
     }
 }
 
-/// One paged scan of a recipient's inbox: the purge it serves, or the transient count.
+/// Idempotent holder-local upsert that skips stored keys, so a duplicate keeps a mark-read. A
+/// bucket deletion removes its bucket's notices and keeps its time to drop late ones. It runs
+/// in one write transaction, its own or that of an operation that runs its calls.
 #[derive(Debug, PartialEq)]
-struct InboxScan {
-    recipient: UserId,
-    next: Option<Key>,
+pub struct UpsertInboxOperation {
+    records: Vec<NotificationRecord>,
+    state: UpsertState,
+    kept: Vec<usize>,
+    purges: Vec<usize>,
+    deletes: Vec<(KeySpace, Key)>,
+    times: BTreeMap<Key, u64>,
+    writes: Vec<(KeySpace, Key, Value)>,
+    counts: Vec<(UserId, usize)>,
+    outcome: InboxWriteOutcome,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -81,22 +92,55 @@ enum UpsertState {
     WriteRows,
 }
 
-type Turn = Result<Next<InboxWriteOutcome>, InboxError>;
-
-/// Idempotent holder-local upsert that skips stored keys, so a duplicate keeps a mark-read. A
-/// bucket deletion removes its bucket's notices and keeps its time to drop late ones. It runs
-/// in one write transaction, its own or that of an operation that runs its calls.
+/// One paged scan of a recipient's inbox: the purge it serves, or the transient count.
 #[derive(Debug, PartialEq)]
-pub struct UpsertInboxOperation {
-    records: Vec<NotificationRecord>,
-    state: UpsertState,
-    kept: Vec<usize>,
-    purges: Vec<usize>,
-    deletes: Vec<(KeySpace, Key)>,
-    times: BTreeMap<Key, u64>,
-    writes: Vec<(KeySpace, Key, Value)>,
-    counts: Vec<(UserId, usize)>,
-    outcome: InboxWriteOutcome,
+struct InboxScan {
+    recipient: UserId,
+    next: Option<Key>,
+}
+
+impl Operation for UpsertInboxOperation {
+    type Output = InboxWriteOutcome;
+    type Error = InboxError;
+
+    fn first(&mut self) -> Turn {
+        if self.records.is_empty() {
+            return Ok(Next::Done(InboxWriteOutcome::default()));
+        }
+        self.read_cutoffs()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match (std::mem::take(&mut self.state), result) {
+            (UpsertState::ReadCutoffs { checked }, IoResult::Values(values)) => {
+                for (at, value) in checked.into_iter().zip(values) {
+                    self.keep(at, stored_time(value.as_ref()));
+                }
+                self.kept.sort_unstable();
+                self.next_purge(0)
+            }
+            (UpsertState::Purge { at, scan }, IoResult::Page { rows, next }) => {
+                self.purge_page(at, scan, rows, next)
+            }
+            (UpsertState::ReadTimes { times }, IoResult::Values(values)) => {
+                self.write_times(times, values)
+            }
+            (UpsertState::WriteTimes, IoResult::Done) => self.delete_rows(),
+            (UpsertState::DeleteRows, IoResult::Done) => self.read_existing(),
+            (UpsertState::ReadExisting, IoResult::Values(values)) => self.plan_writes(values),
+            (UpsertState::Count { at, seen, scan }, IoResult::Page { rows, next }) => {
+                self.count_page(at, seen, scan, rows, next)
+            }
+            (UpsertState::WriteRows, IoResult::Done) => {
+                Ok(Next::Done(std::mem::take(&mut self.outcome)))
+            }
+            (_, other) => Err(unexpected("an inbox storage result", &other).into()),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl UpsertInboxOperation {
@@ -356,50 +400,6 @@ impl UpsertInboxOperation {
         }
         self.state = UpsertState::WriteRows;
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for UpsertInboxOperation {
-    type Output = InboxWriteOutcome;
-    type Error = InboxError;
-
-    fn first(&mut self) -> Turn {
-        if self.records.is_empty() {
-            return Ok(Next::Done(InboxWriteOutcome::default()));
-        }
-        self.read_cutoffs()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match (std::mem::take(&mut self.state), result) {
-            (UpsertState::ReadCutoffs { checked }, IoResult::Values(values)) => {
-                for (at, value) in checked.into_iter().zip(values) {
-                    self.keep(at, stored_time(value.as_ref()));
-                }
-                self.kept.sort_unstable();
-                self.next_purge(0)
-            }
-            (UpsertState::Purge { at, scan }, IoResult::Page { rows, next }) => {
-                self.purge_page(at, scan, rows, next)
-            }
-            (UpsertState::ReadTimes { times }, IoResult::Values(values)) => {
-                self.write_times(times, values)
-            }
-            (UpsertState::WriteTimes, IoResult::Done) => self.delete_rows(),
-            (UpsertState::DeleteRows, IoResult::Done) => self.read_existing(),
-            (UpsertState::ReadExisting, IoResult::Values(values)) => self.plan_writes(values),
-            (UpsertState::Count { at, seen, scan }, IoResult::Page { rows, next }) => {
-                self.count_page(at, seen, scan, rows, next)
-            }
-            (UpsertState::WriteRows, IoResult::Done) => {
-                Ok(Next::Done(std::mem::take(&mut self.outcome)))
-            }
-            (_, other) => Err(unexpected("an inbox storage result", &other).into()),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
