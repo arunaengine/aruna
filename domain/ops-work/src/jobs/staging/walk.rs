@@ -64,94 +64,8 @@ const COMMIT_PATH_BYTES: usize = 4 << 20;
 /// Snapshot pages copy every file before their checkpoint, so they stay smaller.
 const SNAPSHOT_PAGE_SIZE: usize = 100;
 
-/// The next walk of `checkpoint` from the spec's prefixes, with its manifest, when no directory
-/// waits in the queue; `false` once nothing is left to list.
-pub(super) fn start_prefix_walk(
-    spec: &StagingJobSpec,
-    checkpoint: &mut StagingJobCheckpoint,
-) -> bool {
-    let Some(prefix) = usize::try_from(checkpoint.prefixes_done)
-        .ok()
-        .and_then(|done| spec.prefixes.get(done))
-    else {
-        return false;
-    };
-    checkpoint.walk = Some(StagingWalk {
-        source_path: directory_list_path(&prefix.source_prefix),
-        target_prefix: prefix.target_prefix.clone(),
-        cursor: None,
-        queue_row: None,
-        from: None,
-    });
-    // The prefix's manifest is read before its first page, so every page can look it up.
-    checkpoint.manifest = spec.checksum_manifest.as_ref().map(|name| {
-        aruna_core::structs::execution::job::input::ManifestRead {
-            source_path: format!("{}{name}", directory_list_path(&prefix.source_prefix)),
-            offset: 0,
-            observation: None,
-        }
-    });
-    checkpoint.prefixes_done += 1;
-    true
-}
-
-/// Takes the walk of a queued directory, or passes over a row that is gone.
-pub(super) fn start_queued_walk(
-    checkpoint: &mut StagingJobCheckpoint,
-    directory: Option<StagingJobDirectory>,
-) {
-    match directory {
-        Some(directory) => {
-            checkpoint.walk = Some(StagingWalk {
-                source_path: directory.source_path,
-                target_prefix: directory.target_prefix,
-                cursor: None,
-                queue_row: Some(checkpoint.queue_head),
-                from: None,
-            });
-        }
-        None => checkpoint.queue_head += 1,
-    }
-}
-
-/// The queue row the job reads next.
-pub(super) fn queue_read(job_id: JobId, position: u64) -> IoCall {
-    let row = (STAGING_QUEUE_KEYSPACE, queue_key(job_id, position));
-    IoCall::Read(vec![row])
-}
-
-/// Decodes a queued directory.
-pub(super) fn parse_queued(result: IoResult) -> Result<Option<StagingJobDirectory>, String> {
-    let [row] = values::<1>(result).map_err(|error| error.to_string())?;
-    row.map(|value| postcard::from_bytes(&value))
-        .transpose()
-        .map_err(|error| error.to_string())
-}
-
-pub(super) fn item_phase(spec: &StagingJobSpec) -> StagingJobPhase {
-    match spec.strategy {
-        StagingStrategy::Snapshot => StagingJobPhase::Downloading,
-        StagingStrategy::Reference | StagingStrategy::Sync => StagingJobPhase::Registering,
-    }
-}
-
-/// Counts one failed item and keeps its error while the sample has room.
-pub(super) fn record_failure(
-    checkpoint: &mut StagingJobCheckpoint,
-    source_path: &str,
-    target_key: &str,
-    error: String,
-) {
-    checkpoint.items_current = checkpoint.items_current.saturating_add(1);
-    checkpoint.items_failed = checkpoint.items_failed.saturating_add(1);
-    if checkpoint.errors.len() < MAX_ERROR_SAMPLE {
-        checkpoint.errors.push(StagingJobError {
-            source_path: source_path.to_string(),
-            target_key: target_key.to_string(),
-            error,
-        });
-    }
-}
+/// Range turns, each a distributed set and one of its ranges.
+pub(super) type Turns = std::collections::BTreeSet<(Ulid, Ulid)>;
 
 /// A file a listing page or a table row found, mapped to its destination key.
 #[derive(Clone, Debug, PartialEq)]
@@ -200,16 +114,6 @@ pub(super) enum Listing {
     Page(Option<Segment>, Result<ListStagingResult, ItemFailure>),
 }
 
-#[derive(Debug, PartialEq)]
-enum WalkStep {
-    Listing,
-    Digests,
-    Commit,
-    Import,
-    Both,
-    Snapshot,
-}
-
 /// Lists one page of the current walk and records it, with the walk's next position and the
 /// queue changes, in one write. The next page of a flat reference walk is listed meanwhile.
 #[derive(Debug, PartialEq)]
@@ -226,6 +130,78 @@ pub(super) struct WalkPageOperation {
     writes: Vec<(KeySpace, Key, Value)>,
     deletes: Vec<(KeySpace, Key)>,
     step: WalkStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum WalkStep {
+    Listing,
+    Digests,
+    Commit,
+    Import,
+    Both,
+    Snapshot,
+}
+
+impl Operation for WalkPageOperation {
+    type Output = WalkedPage;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<WalkedPage>, PageFailure> {
+        let Some(walk) = self.walk.clone() else {
+            return Ok(self.done(self.checkpoint.clone()));
+        };
+        match self.ahead.take().filter(|ahead| ahead.walk == walk) {
+            Some(ahead) => self.listed(ahead.listing),
+            None => {
+                let upper = self.place.upper.clone();
+                let listing = ListingOperation::new(self.run.clone(), walk, self.flat(), upper);
+                Ok(Next::Call(IoCall::child(listing)))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<WalkedPage>, PageFailure> {
+        match self.step {
+            WalkStep::Listing => {
+                let listing = result.child::<Listing, PageFailure>()??;
+                self.listed(listing)
+            }
+            WalkStep::Digests => {
+                let digests = parse_digests(result).map_err(PageFailure::Retry)?;
+                for (file, digest) in self.files.iter_mut().zip(digests) {
+                    file.manifest = digest.into_iter().collect();
+                }
+                self.record()
+            }
+            WalkStep::Commit => {
+                committed(result).map_err(PageFailure::Retry)?;
+                Ok(self.done(self.next.clone()))
+            }
+            WalkStep::Import | WalkStep::Snapshot => {
+                let checkpoint = result.child::<StagingJobCheckpoint, PageFailure>()??;
+                Ok(self.done(checkpoint))
+            }
+            WalkStep::Both => {
+                let IoResult::Group(GroupEvent::Finished { results }) = result else {
+                    return Err(aruna_core::calls::IoError::Unexpected {
+                        expected: "the finished page and listing",
+                        got: result.label(),
+                    }
+                    .into());
+                };
+                let mut results = results.into_iter();
+                let (Some(imported), Some(fetched)) = (results.next(), results.next()) else {
+                    return Err(PageFailure::Retry("a page member is missing".to_string()));
+                };
+                let checkpoint = member_outcome::<StagingJobCheckpoint, PageFailure>(imported)??;
+                let listing = member_outcome::<Listing, PageFailure>(fetched)?.ok();
+                self.ahead = (self.following.take())
+                    .zip(listing)
+                    .map(|(walk, listing)| Ahead { walk, listing });
+                Ok(self.done(checkpoint))
+            }
+        }
+    }
 }
 
 impl WalkPageOperation {
@@ -429,102 +405,6 @@ impl WalkPageOperation {
     }
 }
 
-/// A child for an effect group, whose typed outcome the group answers with.
-pub(super) fn member<O>(operation: O) -> Effect
-where
-    O: Operation + 'static,
-    O::Output: PartialEq + 'static,
-    O::Error: 'static,
-{
-    Effect::SubOperation(boxed_suboperation(operation, |result| {
-        Event::Child(ChildOutcome::new(result))
-    }))
-}
-
-/// The typed outcome of a group member.
-pub(super) fn member_outcome<T: 'static, E: 'static>(
-    result: GroupResult,
-) -> Result<Result<T, E>, aruna_core::calls::IoError> {
-    match result {
-        GroupResult::Done(event) => super::limiter::child_of::<T, E>(*event),
-        GroupResult::Unfinished | GroupResult::Refused => {
-            Err(aruna_core::calls::IoError::Unexpected {
-                expected: "a finished group member",
-                got: "an unfinished or refused member",
-            })
-        }
-    }
-}
-
-impl Operation for WalkPageOperation {
-    type Output = WalkedPage;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<WalkedPage>, PageFailure> {
-        let Some(walk) = self.walk.clone() else {
-            return Ok(self.done(self.checkpoint.clone()));
-        };
-        match self.ahead.take().filter(|ahead| ahead.walk == walk) {
-            Some(ahead) => self.listed(ahead.listing),
-            None => {
-                let upper = self.place.upper.clone();
-                let listing = ListingOperation::new(self.run.clone(), walk, self.flat(), upper);
-                Ok(Next::Call(IoCall::child(listing)))
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<WalkedPage>, PageFailure> {
-        match self.step {
-            WalkStep::Listing => {
-                let listing = result.child::<Listing, PageFailure>()??;
-                self.listed(listing)
-            }
-            WalkStep::Digests => {
-                let digests = parse_digests(result).map_err(PageFailure::Retry)?;
-                for (file, digest) in self.files.iter_mut().zip(digests) {
-                    file.manifest = digest.into_iter().collect();
-                }
-                self.record()
-            }
-            WalkStep::Commit => {
-                committed(result).map_err(PageFailure::Retry)?;
-                Ok(self.done(self.next.clone()))
-            }
-            WalkStep::Import | WalkStep::Snapshot => {
-                let checkpoint = result.child::<StagingJobCheckpoint, PageFailure>()??;
-                Ok(self.done(checkpoint))
-            }
-            WalkStep::Both => {
-                let IoResult::Group(GroupEvent::Finished { results }) = result else {
-                    return Err(aruna_core::calls::IoError::Unexpected {
-                        expected: "the finished page and listing",
-                        got: result.label(),
-                    }
-                    .into());
-                };
-                let mut results = results.into_iter();
-                let (Some(imported), Some(fetched)) = (results.next(), results.next()) else {
-                    return Err(PageFailure::Retry("a page member is missing".to_string()));
-                };
-                let checkpoint = member_outcome::<StagingJobCheckpoint, PageFailure>(imported)??;
-                let listing = member_outcome::<Listing, PageFailure>(fetched)?.ok();
-                self.ahead = (self.following.take())
-                    .zip(listing)
-                    .map(|(walk, listing)| Ahead { walk, listing });
-                Ok(self.done(checkpoint))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ListingStep {
-    Bounds,
-    First,
-    More,
-}
-
 /// Lists the page at a walk position; a flat walk into a distributed bucket lists only the key
 /// ranges this node coordinates, and a flat reference walk gathers several listings.
 #[derive(Debug, PartialEq)]
@@ -536,6 +416,64 @@ pub(super) struct ListingOperation {
     segment: Option<Segment>,
     page: Option<ListStagingResult>,
     step: ListingStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ListingStep {
+    Bounds,
+    First,
+    More,
+}
+
+impl Operation for ListingOperation {
+    type Output = Listing;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<Listing>, PageFailure> {
+        if !self.flat || self.walk.queue_row.is_some() {
+            return Ok(self.list_first());
+        }
+        Ok(Next::Call(IoCall::child(SegmentOperation::new(
+            self.run.clone(),
+            self.walk.clone(),
+            self.upper.clone(),
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Listing>, PageFailure> {
+        match self.step {
+            ListingStep::Bounds => {
+                match result.child::<Bounds, PageFailure>()?? {
+                    Bounds::Whole => {}
+                    Bounds::Segment(segment) => self.segment = Some(segment),
+                    Bounds::Done => return Ok(Next::Done(Listing::Done)),
+                }
+                Ok(self.list_first())
+            }
+            ListingStep::First => match result.child::<ListStagingResult, ItemFailure>()? {
+                Ok(page) => Ok(self.gather(page)),
+                Err(failure) => Ok(self.end(Err(failure))),
+            },
+            ListingStep::More => {
+                let more = result.child::<ListStagingResult, ItemFailure>()?;
+                let Some(mut page) = self.page.take() else {
+                    return Err(PageFailure::Retry("the gathered page is gone".to_string()));
+                };
+                // A failed listing ends the gathered page; the walk lists it again from its cursor.
+                let Ok(more) = more else {
+                    return Ok(self.end(Ok(page)));
+                };
+                if more.connector != page.connector
+                    || more.secret_fingerprint != page.secret_fingerprint
+                {
+                    return Ok(self.end(Ok(page)));
+                }
+                page.entries.extend(more.entries);
+                page.next_cursor = more.next_cursor;
+                Ok(self.gather(page))
+            }
+        }
+    }
 }
 
 impl ListingOperation {
@@ -600,63 +538,6 @@ impl ListingOperation {
     }
 }
 
-impl Operation for ListingOperation {
-    type Output = Listing;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<Listing>, PageFailure> {
-        if !self.flat || self.walk.queue_row.is_some() {
-            return Ok(self.list_first());
-        }
-        Ok(Next::Call(IoCall::child(SegmentOperation::new(
-            self.run.clone(),
-            self.walk.clone(),
-            self.upper.clone(),
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Listing>, PageFailure> {
-        match self.step {
-            ListingStep::Bounds => {
-                match result.child::<Bounds, PageFailure>()?? {
-                    Bounds::Whole => {}
-                    Bounds::Segment(segment) => self.segment = Some(segment),
-                    Bounds::Done => return Ok(Next::Done(Listing::Done)),
-                }
-                Ok(self.list_first())
-            }
-            ListingStep::First => match result.child::<ListStagingResult, ItemFailure>()? {
-                Ok(page) => Ok(self.gather(page)),
-                Err(failure) => Ok(self.end(Err(failure))),
-            },
-            ListingStep::More => {
-                let more = result.child::<ListStagingResult, ItemFailure>()?;
-                let Some(mut page) = self.page.take() else {
-                    return Err(PageFailure::Retry("the gathered page is gone".to_string()));
-                };
-                // A failed listing ends the gathered page; the walk lists it again from its cursor.
-                let Ok(more) = more else {
-                    return Ok(self.end(Ok(page)));
-                };
-                if more.connector != page.connector
-                    || more.secret_fingerprint != page.secret_fingerprint
-                {
-                    return Ok(self.end(Ok(page)));
-                }
-                page.entries.extend(more.entries);
-                page.next_cursor = more.next_cursor;
-                Ok(self.gather(page))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ListPageStep {
-    Allowed,
-    Listed,
-}
-
 /// One listing request, after the submitter's READ on the walk's path is checked.
 #[derive(Debug, PartialEq)]
 struct ListPageOperation {
@@ -667,16 +548,10 @@ struct ListPageOperation {
     step: ListPageStep,
 }
 
-impl ListPageOperation {
-    fn new(run: StagingRun, walk: StagingWalk, flat: bool, segment: Option<Segment>) -> Self {
-        Self {
-            run,
-            walk,
-            flat,
-            segment,
-            step: ListPageStep::Allowed,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum ListPageStep {
+    Allowed,
+    Listed,
 }
 
 impl Operation for ListPageOperation {
@@ -731,6 +606,232 @@ impl Operation for ListPageOperation {
                 let listed = retried_result::<ListStagingResult, ListStagingError>(result)?;
                 listed.map(Next::Done).map_err(list_failure)
             }
+        }
+    }
+}
+
+impl ListPageOperation {
+    fn new(run: StagingRun, walk: StagingWalk, flat: bool, segment: Option<Segment>) -> Self {
+        Self {
+            run,
+            walk,
+            flat,
+            segment,
+            step: ListPageStep::Allowed,
+        }
+    }
+}
+
+/// The bounds of a flat walk's next listing: the key ranges a distributed destination has this
+/// node coordinate, or the whole bucket, cut at a lane's exclusive upper target key.
+#[derive(Debug, PartialEq)]
+struct SegmentOperation {
+    run: StagingRun,
+    walk: StagingWalk,
+    upper: Option<String>,
+    step: SegmentStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum SegmentStep {
+    Bucket,
+    Authority(Box<BucketInfo>),
+}
+
+impl Operation for SegmentOperation {
+    type Output = Bounds;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<Bounds>, PageFailure> {
+        Ok(Next::Call(self.run.bucket_call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Bounds>, PageFailure> {
+        let upper = self.upper.as_deref();
+        match std::mem::replace(&mut self.step, SegmentStep::Bucket) {
+            SegmentStep::Bucket => {
+                let bucket = pinned(&self.run.spec, result)?;
+                let Some(binding) = bucket.distribution.as_ref() else {
+                    if upper.is_none() && self.walk.from.is_none() {
+                        return Ok(Next::Done(Bounds::Whole));
+                    }
+                    let whole = clamped(vec![(String::new(), None)], upper);
+                    return Ok(Next::Done(next_segment(&self.walk, whole)));
+                };
+                let call = authority_call(binding);
+                self.step = SegmentStep::Authority(Box::new(bucket));
+                Ok(Next::Call(call))
+            }
+            SegmentStep::Authority(bucket) => {
+                let Some(binding) = bucket.distribution.as_ref() else {
+                    return Ok(Next::Done(Bounds::Whole));
+                };
+                let [record, fence] = values::<2>(result)?;
+                let ranges = own_ranges(binding, record.as_deref(), fence.as_deref())?;
+                Ok(Next::Done(next_segment(&self.walk, clamped(ranges, upper))))
+            }
+        }
+    }
+}
+
+impl SegmentOperation {
+    fn new(run: StagingRun, walk: StagingWalk, upper: Option<String>) -> Self {
+        Self {
+            run,
+            walk,
+            upper,
+            step: SegmentStep::Bucket,
+        }
+    }
+}
+
+/// The source keys of one coordinated key range: listed from `lower`, ending before `stop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Segment {
+    lower: Option<String>,
+    stop: Option<String>,
+    /// The range's exclusive upper target key, where the next range starts.
+    upper: Option<String>,
+}
+
+/// What a flat walk lists next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Bounds {
+    /// The whole prefix: the destination is an ordinary bucket.
+    Whole,
+    Segment(Segment),
+    /// No coordinated range of the walk's prefix is left.
+    Done,
+}
+
+/// Where a target key falls among the source keys of a flat walk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mapped {
+    /// Before every target key of the walk.
+    Before,
+    /// The source key that maps to it.
+    At(String),
+    /// After every target key of the walk.
+    After,
+}
+
+enum MappedEntry {
+    File(StagedFile),
+    Directory(StagingJobDirectory),
+}
+
+/// The next walk of `checkpoint` from the spec's prefixes, with its manifest, when no directory
+/// waits in the queue; `false` once nothing is left to list.
+pub(super) fn start_prefix_walk(
+    spec: &StagingJobSpec,
+    checkpoint: &mut StagingJobCheckpoint,
+) -> bool {
+    let Some(prefix) = usize::try_from(checkpoint.prefixes_done)
+        .ok()
+        .and_then(|done| spec.prefixes.get(done))
+    else {
+        return false;
+    };
+    checkpoint.walk = Some(StagingWalk {
+        source_path: directory_list_path(&prefix.source_prefix),
+        target_prefix: prefix.target_prefix.clone(),
+        cursor: None,
+        queue_row: None,
+        from: None,
+    });
+    // The prefix's manifest is read before its first page, so every page can look it up.
+    checkpoint.manifest = spec.checksum_manifest.as_ref().map(|name| {
+        aruna_core::structs::execution::job::input::ManifestRead {
+            source_path: format!("{}{name}", directory_list_path(&prefix.source_prefix)),
+            offset: 0,
+            observation: None,
+        }
+    });
+    checkpoint.prefixes_done += 1;
+    true
+}
+
+/// Takes the walk of a queued directory, or passes over a row that is gone.
+pub(super) fn start_queued_walk(
+    checkpoint: &mut StagingJobCheckpoint,
+    directory: Option<StagingJobDirectory>,
+) {
+    match directory {
+        Some(directory) => {
+            checkpoint.walk = Some(StagingWalk {
+                source_path: directory.source_path,
+                target_prefix: directory.target_prefix,
+                cursor: None,
+                queue_row: Some(checkpoint.queue_head),
+                from: None,
+            });
+        }
+        None => checkpoint.queue_head += 1,
+    }
+}
+
+/// The queue row the job reads next.
+pub(super) fn queue_read(job_id: JobId, position: u64) -> IoCall {
+    let row = (STAGING_QUEUE_KEYSPACE, queue_key(job_id, position));
+    IoCall::Read(vec![row])
+}
+
+/// Decodes a queued directory.
+pub(super) fn parse_queued(result: IoResult) -> Result<Option<StagingJobDirectory>, String> {
+    let [row] = values::<1>(result).map_err(|error| error.to_string())?;
+    row.map(|value| postcard::from_bytes(&value))
+        .transpose()
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn item_phase(spec: &StagingJobSpec) -> StagingJobPhase {
+    match spec.strategy {
+        StagingStrategy::Snapshot => StagingJobPhase::Downloading,
+        StagingStrategy::Reference | StagingStrategy::Sync => StagingJobPhase::Registering,
+    }
+}
+
+/// Counts one failed item and keeps its error while the sample has room.
+pub(super) fn record_failure(
+    checkpoint: &mut StagingJobCheckpoint,
+    source_path: &str,
+    target_key: &str,
+    error: String,
+) {
+    checkpoint.items_current = checkpoint.items_current.saturating_add(1);
+    checkpoint.items_failed = checkpoint.items_failed.saturating_add(1);
+    if checkpoint.errors.len() < MAX_ERROR_SAMPLE {
+        checkpoint.errors.push(StagingJobError {
+            source_path: source_path.to_string(),
+            target_key: target_key.to_string(),
+            error,
+        });
+    }
+}
+
+/// A child for an effect group, whose typed outcome the group answers with.
+pub(super) fn member<O>(operation: O) -> Effect
+where
+    O: Operation + 'static,
+    O::Output: PartialEq + 'static,
+    O::Error: 'static,
+{
+    Effect::SubOperation(boxed_suboperation(operation, |result| {
+        Event::Child(ChildOutcome::new(result))
+    }))
+}
+
+/// The typed outcome of a group member.
+pub(super) fn member_outcome<T: 'static, E: 'static>(
+    result: GroupResult,
+) -> Result<Result<T, E>, aruna_core::calls::IoError> {
+    match result {
+        GroupResult::Done(event) => super::limiter::child_of::<T, E>(*event),
+        GroupResult::Unfinished | GroupResult::Refused => {
+            Err(aruna_core::calls::IoError::Unexpected {
+                expected: "a finished group member",
+                got: "an unfinished or refused member",
+            })
         }
     }
 }
@@ -818,9 +919,6 @@ pub(super) fn key_turns(
     Ok(ranges.into_iter().map(|range| range.map(turn)).collect())
 }
 
-/// Range turns, each a distributed set and one of its ranges.
-pub(super) type Turns = std::collections::BTreeSet<(Ulid, Ulid)>;
-
 /// The turn the lanes of one job share, so their page transactions run one at a time.
 pub(super) fn lane_turn(job_id: JobId) -> (Ulid, Ulid) {
     (job_id.as_ulid(), Ulid::nil())
@@ -870,80 +968,6 @@ pub(super) fn own_ranges(
     Ok(coordinated)
 }
 
-#[derive(Debug, PartialEq)]
-enum SegmentStep {
-    Bucket,
-    Authority(Box<BucketInfo>),
-}
-
-/// The bounds of a flat walk's next listing: the key ranges a distributed destination has this
-/// node coordinate, or the whole bucket, cut at a lane's exclusive upper target key.
-#[derive(Debug, PartialEq)]
-struct SegmentOperation {
-    run: StagingRun,
-    walk: StagingWalk,
-    upper: Option<String>,
-    step: SegmentStep,
-}
-
-impl SegmentOperation {
-    fn new(run: StagingRun, walk: StagingWalk, upper: Option<String>) -> Self {
-        Self {
-            run,
-            walk,
-            upper,
-            step: SegmentStep::Bucket,
-        }
-    }
-}
-
-impl Operation for SegmentOperation {
-    type Output = Bounds;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<Bounds>, PageFailure> {
-        Ok(Next::Call(self.run.bucket_call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Bounds>, PageFailure> {
-        let upper = self.upper.as_deref();
-        match std::mem::replace(&mut self.step, SegmentStep::Bucket) {
-            SegmentStep::Bucket => {
-                let bucket = pinned(&self.run.spec, result)?;
-                let Some(binding) = bucket.distribution.as_ref() else {
-                    if upper.is_none() && self.walk.from.is_none() {
-                        return Ok(Next::Done(Bounds::Whole));
-                    }
-                    let whole = clamped(vec![(String::new(), None)], upper);
-                    return Ok(Next::Done(next_segment(&self.walk, whole)));
-                };
-                let call = authority_call(binding);
-                self.step = SegmentStep::Authority(Box::new(bucket));
-                Ok(Next::Call(call))
-            }
-            SegmentStep::Authority(bucket) => {
-                let Some(binding) = bucket.distribution.as_ref() else {
-                    return Ok(Next::Done(Bounds::Whole));
-                };
-                let [record, fence] = values::<2>(result)?;
-                let ranges = own_ranges(binding, record.as_deref(), fence.as_deref())?;
-                Ok(Next::Done(next_segment(&self.walk, clamped(ranges, upper))))
-            }
-        }
-    }
-}
-
-/// Where a target key falls among the source keys of a flat walk.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Mapped {
-    /// Before every target key of the walk.
-    Before,
-    /// The source key that maps to it.
-    At(String),
-    /// After every target key of the walk.
-    After,
-}
-
 /// The source key of a flat walk that target key `key` stands for: target keys are the walk's
 /// target prefix plus the path below its source path, so the mapping keeps key order.
 fn source_key(walk: &StagingWalk, key: &str) -> Mapped {
@@ -963,25 +987,6 @@ fn source_key(walk: &StagingWalk, key: &str) -> Mapped {
         true => relative.to_string(),
         false => format!("{base}/{relative}"),
     })
-}
-
-/// The source keys of one coordinated key range: listed from `lower`, ending before `stop`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Segment {
-    lower: Option<String>,
-    stop: Option<String>,
-    /// The range's exclusive upper target key, where the next range starts.
-    upper: Option<String>,
-}
-
-/// What a flat walk lists next.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Bounds {
-    /// The whole prefix: the destination is an ordinary bucket.
-    Whole,
-    Segment(Segment),
-    /// No coordinated range of the walk's prefix is left.
-    Done,
 }
 
 /// The first coordinated range at or after `from` that holds target keys of the walk.
@@ -1074,11 +1079,6 @@ pub(super) fn file_access(
         true => Ok(()),
         false => Err(ItemFailure::Denied("permission denied".to_string())),
     }
-}
-
-enum MappedEntry {
-    File(StagedFile),
-    Directory(StagingJobDirectory),
 }
 
 /// Maps a listed entry below the walk's path to its destination. A flat listing returns
