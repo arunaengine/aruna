@@ -52,116 +52,6 @@ pub struct StepFiringsOperation {
     phase: StepPhase,
 }
 
-impl StepFiringsOperation {
-    pub fn new(local: (NodeId, RealmId)) -> Self {
-        Self {
-            local,
-            track: RunTrack::default(),
-            auto: None,
-            firing: None,
-            report: StepReport::default(),
-            phase: StepPhase::Config,
-        }
-    }
-
-    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
-        self.track.disabled_features = disabled;
-        self
-    }
-
-    fn tx_step(
-        &mut self,
-        delta: FiringDelta,
-        phase: StepPhase,
-    ) -> Result<Next<StepReport>, AutomationError> {
-        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
-        self.phase = phase;
-        Ok(Next::Call(firing_commit_call(firing, delta)))
-    }
-
-    fn take_tx(&mut self, result: IoResult) -> Result<(bool, Vec<(usize, Ulid)>), AutomationError> {
-        let tx = result.child::<FiringCommitResult, AutomationError>()??;
-        if tx.changed {
-            self.report.advanced += 1;
-        }
-        self.firing = Some(tx.firing);
-        Ok((tx.claimed, tx.child_runs))
-    }
-
-    fn count_batch(&mut self, offset: usize) -> Result<Next<StepReport>, AutomationError> {
-        let Some((end, call)) = self.track.count_batch_call(offset) else {
-            return self.next_firing();
-        };
-        self.phase = StepPhase::CountRuns(end);
-        Ok(Next::Call(call))
-    }
-
-    fn next_firing(&mut self) -> Result<Next<StepReport>, AutomationError> {
-        let Some((firing_id, auto_id)) = self.track.queue.pop() else {
-            return Ok(Next::Done(std::mem::take(&mut self.report)));
-        };
-        (self.auto, self.firing) = (None, None);
-        self.phase = StepPhase::LoadPair(firing_id, auto_id);
-        Ok(Next::Call(load_pair_call(auto_id, firing_id)))
-    }
-
-    fn evaluate_current(&mut self) -> Result<Next<StepReport>, AutomationError> {
-        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
-        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
-        let delta = self.track.evaluate_delta(auto, firing);
-        self.tx_step(delta, StepPhase::Evaluate)
-    }
-
-    fn apply_action(&mut self, action: NextAction) -> Result<Next<StepReport>, AutomationError> {
-        match action {
-            NextAction::Finished => {
-                self.report.finished += 1;
-                self.next_firing()
-            }
-            NextAction::NextFiring => self.next_firing(),
-            NextAction::Call(phase, call) => {
-                self.phase = phase;
-                Ok(Next::Call(call))
-            }
-            NextAction::Tx(phase, delta) => self.tx_step(delta, phase),
-        }
-    }
-
-    fn continue_after_load(&mut self) -> Result<Next<StepReport>, AutomationError> {
-        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
-        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
-        if let Some(mut claim) = first_stranded_claim(firing, &self.track.deferred) {
-            if let Some(call) = claim_recovery_call(&mut claim, auto, firing) {
-                self.phase = StepPhase::RecoverClaim(claim);
-                return Ok(Next::Call(call));
-            }
-            if let ClaimRecovery::RunIdem { idx, .. } = claim {
-                if let Some(count) = self.track.active_runs.get_mut(&firing.automation_id) {
-                    *count = count.saturating_sub(1);
-                }
-                return self.tx_step(
-                    FiringDelta::ReleaseStage(idx),
-                    StepPhase::CommitRecovery(false),
-                );
-            }
-        }
-        let polling = in_flight_runs(firing);
-        if polling.is_empty() {
-            return self.evaluate_current();
-        }
-        let call = poll_reads_call(&polling);
-        self.phase = StepPhase::PollRuns(polling);
-        Ok(Next::Call(call))
-    }
-
-    fn dispatch_next(&mut self) -> Result<Next<StepReport>, AutomationError> {
-        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
-        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
-        let action = self.track.plan_next(auto, firing, self.local);
-        self.apply_action(action)
-    }
-}
-
 impl Operation for StepFiringsOperation {
     type Output = StepReport;
     type Error = AutomationError;
@@ -324,18 +214,121 @@ impl Operation for StepFiringsOperation {
     }
 }
 
+impl StepFiringsOperation {
+    pub fn new(local: (NodeId, RealmId)) -> Self {
+        Self {
+            local,
+            track: RunTrack::default(),
+            auto: None,
+            firing: None,
+            report: StepReport::default(),
+            phase: StepPhase::Config,
+        }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.track.disabled_features = disabled;
+        self
+    }
+
+    fn tx_step(
+        &mut self,
+        delta: FiringDelta,
+        phase: StepPhase,
+    ) -> Result<Next<StepReport>, AutomationError> {
+        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+        self.phase = phase;
+        Ok(Next::Call(firing_commit_call(firing, delta)))
+    }
+
+    fn take_tx(&mut self, result: IoResult) -> Result<(bool, Vec<(usize, Ulid)>), AutomationError> {
+        let tx = result.child::<FiringCommitResult, AutomationError>()??;
+        if tx.changed {
+            self.report.advanced += 1;
+        }
+        self.firing = Some(tx.firing);
+        Ok((tx.claimed, tx.child_runs))
+    }
+
+    fn count_batch(&mut self, offset: usize) -> Result<Next<StepReport>, AutomationError> {
+        let Some((end, call)) = self.track.count_batch_call(offset) else {
+            return self.next_firing();
+        };
+        self.phase = StepPhase::CountRuns(end);
+        Ok(Next::Call(call))
+    }
+
+    fn next_firing(&mut self) -> Result<Next<StepReport>, AutomationError> {
+        let Some((firing_id, auto_id)) = self.track.queue.pop() else {
+            return Ok(Next::Done(std::mem::take(&mut self.report)));
+        };
+        (self.auto, self.firing) = (None, None);
+        self.phase = StepPhase::LoadPair(firing_id, auto_id);
+        Ok(Next::Call(load_pair_call(auto_id, firing_id)))
+    }
+
+    fn evaluate_current(&mut self) -> Result<Next<StepReport>, AutomationError> {
+        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
+        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+        let delta = self.track.evaluate_delta(auto, firing);
+        self.tx_step(delta, StepPhase::Evaluate)
+    }
+
+    fn apply_action(&mut self, action: NextAction) -> Result<Next<StepReport>, AutomationError> {
+        match action {
+            NextAction::Finished => {
+                self.report.finished += 1;
+                self.next_firing()
+            }
+            NextAction::NextFiring => self.next_firing(),
+            NextAction::Call(phase, call) => {
+                self.phase = phase;
+                Ok(Next::Call(call))
+            }
+            NextAction::Tx(phase, delta) => self.tx_step(delta, phase),
+        }
+    }
+
+    fn continue_after_load(&mut self) -> Result<Next<StepReport>, AutomationError> {
+        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
+        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+        if let Some(mut claim) = first_stranded_claim(firing, &self.track.deferred) {
+            if let Some(call) = claim_recovery_call(&mut claim, auto, firing) {
+                self.phase = StepPhase::RecoverClaim(claim);
+                return Ok(Next::Call(call));
+            }
+            if let ClaimRecovery::RunIdem { idx, .. } = claim {
+                if let Some(count) = self.track.active_runs.get_mut(&firing.automation_id) {
+                    *count = count.saturating_sub(1);
+                }
+                return self.tx_step(
+                    FiringDelta::ReleaseStage(idx),
+                    StepPhase::CommitRecovery(false),
+                );
+            }
+        }
+        let polling = in_flight_runs(firing);
+        if polling.is_empty() {
+            return self.evaluate_current();
+        }
+        let call = poll_reads_call(&polling);
+        self.phase = StepPhase::PollRuns(polling);
+        Ok(Next::Call(call))
+    }
+
+    fn dispatch_next(&mut self) -> Result<Next<StepReport>, AutomationError> {
+        let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
+        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+        let action = self.track.plan_next(auto, firing, self.local);
+        self.apply_action(action)
+    }
+}
+
 /// Output of one automation timer tick, carrying the bounded journal cursor to the next turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickOutcome {
     pub busy: bool,
     pub next_cursor: Option<MatchCursor>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TickStep {
-    Match,
-    Timers,
-    Step,
 }
 
 /// Runs automation journal matching, schedule ticks and DAG firing advancement for
@@ -349,21 +342,11 @@ pub struct AutomationTickOperation {
     step: TickStep,
 }
 
-impl AutomationTickOperation {
-    pub fn new(local: (NodeId, RealmId), disabled_features: BTreeSet<Feature>) -> Self {
-        Self {
-            local,
-            disabled_features,
-            cursor: None,
-            busy: false,
-            step: TickStep::Match,
-        }
-    }
-
-    pub fn with_cursor(mut self, cursor: Option<MatchCursor>) -> Self {
-        self.cursor = cursor;
-        self
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TickStep {
+    Match,
+    Timers,
+    Step,
 }
 
 impl Operation for AutomationTickOperation {
@@ -428,6 +411,23 @@ impl Operation for AutomationTickOperation {
                 }))
             }
         }
+    }
+}
+
+impl AutomationTickOperation {
+    pub fn new(local: (NodeId, RealmId), disabled_features: BTreeSet<Feature>) -> Self {
+        Self {
+            local,
+            disabled_features,
+            cursor: None,
+            busy: false,
+            step: TickStep::Match,
+        }
+    }
+
+    pub fn with_cursor(mut self, cursor: Option<MatchCursor>) -> Self {
+        self.cursor = cursor;
+        self
     }
 }
 
