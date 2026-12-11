@@ -105,12 +105,16 @@ pub enum RoundOutcome {
 
 type RoundNext = Result<Next<RoundOutcome>, IoError>;
 
-fn finished() -> RoundNext {
-    Ok(Next::Done(RoundOutcome::Done))
-}
-
-fn retry(after_ms: u64) -> RoundNext {
-    Ok(Next::Done(RoundOutcome::Retry { after_ms }))
+/// One witness round for one family. A node without a network has nothing to schedule.
+#[derive(Debug, PartialEq)]
+pub struct WitnessRoundOperation {
+    family: JobFamilyId,
+    node: Option<WitnessNode>,
+    now_ms: u64,
+    launch_id: Ulid,
+    execution_id: Ulid,
+    step: RoundStep,
+    facts: Option<Box<RoundFacts>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -145,110 +149,93 @@ enum RoundStep {
     AmendStored(u64),
 }
 
-/// One change to the stored explain row.
-#[derive(Debug, PartialEq)]
-enum Amend {
-    /// A target that refused for good; the next round plans around it.
-    Decline(ExecutionTargetId),
-    /// A target whose receipt wait ended after only temporary answers.
-    Defer(DeferredTarget),
-    /// The last temporary answer to the current launch; a deferred target's entry is renewed.
-    Answer(DeferredTarget),
-}
+impl Operation for WitnessRoundOperation {
+    type Output = RoundOutcome;
+    type Error = IoError;
 
-/// The offer under way: its launch, its target and the delay a missing answer retries after.
-#[derive(Debug, PartialEq)]
-struct OfferState {
-    launch_id: Ulid,
-    target: ExecutionTargetId,
-    retry_after_ms: u64,
-}
-
-/// What the round has established so far.
-#[derive(Debug, PartialEq)]
-struct RoundFacts {
-    config: RealmConfigDocument,
-    view: FamilyView,
-    base_ms: u64,
-    window_ms: u64,
-    records: Vec<JobRecordEnvelope>,
-    /// This node's applied realm config clock, which a new launch cites.
-    clock: AdminDocumentClock,
-    not_run: NotRun,
-    spec: Option<LogicalJobSpec>,
-    max_launches: u32,
-    sequence: u32,
-    overlapping: bool,
-    explain: Option<WitnessExplain>,
-    launch: Option<LaunchIntent>,
-    target: Option<ExecutionTargetId>,
-    frame: Option<JobRecordFrame>,
-    offer: Option<OfferState>,
-    amending: Option<(Amend, u64)>,
-    /// The launch a deferred target gets again once it is a candidate.
-    reoffer: Option<Box<(JobRecordFrame, ExecutionTargetId)>>,
-}
-
-/// One witness round for one family. A node without a network has nothing to schedule.
-#[derive(Debug, PartialEq)]
-pub struct WitnessRoundOperation {
-    family: JobFamilyId,
-    node: Option<WitnessNode>,
-    now_ms: u64,
-    launch_id: Ulid,
-    execution_id: Ulid,
-    step: RoundStep,
-    facts: Option<Box<RoundFacts>>,
-}
-
-fn explain_key(family: &JobFamilyId, node: NodeId) -> Key {
-    let mut bytes = family.to_bytes().to_vec();
-    bytes.extend_from_slice(node.as_bytes());
-    Key::from(bytes.as_slice())
-}
-
-fn empty_plan() -> ExecutionPlan {
-    ExecutionPlan {
-        selected: None,
-        retryable: true,
-        alternatives: Vec::new(),
-        rejected: Vec::new(),
-        omitted: 0,
+    /// Both ids stay fixed for the whole run.
+    fn seed(&mut self, entropy: u128) {
+        let mut ids = IdMint::new(entropy);
+        self.launch_id = ids.mint(self.now_ms);
+        self.execution_id = ids.mint(self.now_ms);
     }
-}
 
-/// The stored explain row; an unreadable row reads as none.
-fn explain_row(result: IoResult) -> Result<Option<WitnessExplain>, IoError> {
-    Ok(result
-        .child::<Option<WitnessExplain>, JobMutationError>()?
-        .unwrap_or(None))
-}
+    fn first(&mut self) -> RoundNext {
+        let Some(node) = self.node.as_ref() else {
+            return finished();
+        };
+        let read = GetConfigOperation::new(node.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
 
-fn stored_row(result: IoResult) -> Result<bool, IoError> {
-    Ok(result.child::<(), JobMutationError>()?.is_ok())
-}
-
-/// Whether the node may rely on the appended record.
-fn appended(result: IoResult) -> Result<bool, IoError> {
-    Ok(match result.child::<AppendOutcome, RecordStoreError>()? {
-        Ok(outcome) => matches!(
-            outcome.admission,
-            Admission::Authentic | Admission::Duplicate
-        ),
-        Err(error) => {
-            warn!(error = %error, "Witness record append failed");
-            false
+    fn next(&mut self, result: IoResult) -> RoundNext {
+        match self.step {
+            RoundStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
+                Ok(config) => self.configured(config),
+                Err(error) => {
+                    config_unavailable(&error);
+                    retry(1_000)
+                }
+            },
+            RoundStep::Fence => match fence_up(result) {
+                true => retry(self.base_ms()?),
+                false => {
+                    let read = LoadFamilyOperation::family(self.family);
+                    self.call(RoundStep::Family, IoCall::child(read))
+                }
+            },
+            RoundStep::Family => self.family_read(result),
+            RoundStep::Interval => self.interval_read(result),
+            RoundStep::Silence => self.silence_read(result),
+            RoundStep::BudgetSigned => {
+                let Some(frame) = signed_frame(result)? else {
+                    return retry(self.base_ms()?);
+                };
+                let realm_id = self.facts()?.config.realm_id;
+                self.append(frame, realm_id, RoundStep::BudgetStored)
+            }
+            RoundStep::BudgetStored => match appended(result)? {
+                true => self.read_explain(),
+                false => retry(self.base_ms()?),
+            },
+            RoundStep::Explain => {
+                let stored = explain_row(result)?;
+                self.explained(stored)
+            }
+            RoundStep::Closures => self.budget_used(result),
+            RoundStep::Expired => match result.child::<(), JobRouteError>()? {
+                Ok(()) => finished(),
+                Err(error) => {
+                    warn!(error = %error, "Expiry cancel of a used-up budget was not published");
+                    retry(self.facts()?.window_ms)
+                }
+            },
+            RoundStep::Inputs => self.inputs_read(result),
+            RoundStep::Planned => self.planned(result),
+            RoundStep::ExplainStored => self.explain_stored(result),
+            RoundStep::PagesStored => self.pages_stored(result),
+            RoundStep::LaunchSigned => self.launch_signed(result),
+            RoundStep::LaunchStored => self.launch_stored(result),
+            RoundStep::Offered => {
+                let outcome = result
+                    .child::<OfferOutcome, LifecycleError>()?
+                    .unwrap_or(OfferOutcome::Unavailable);
+                self.settle(outcome)
+            }
+            RoundStep::AdmittedHere => self.admitted_here(result),
+            RoundStep::ReceiptStored => {
+                let offer = self.offer_state()?;
+                match appended(result)? {
+                    true => finished(),
+                    false => retry(offer.retry_after_ms),
+                }
+            }
+            RoundStep::Ready => self.ready(result),
+            RoundStep::Gate(launch_id) => self.gated(launch_id, result),
+            RoundStep::AmendRead => self.amend_read(result),
+            RoundStep::AmendStored(after_ms) => retry(after_ms),
         }
-    })
-}
-
-fn signed_frame(result: IoResult) -> Result<Option<JobRecordFrame>, IoError> {
-    Ok(match result.event()? {
-        Event::Net(NetEvent::ExecutionSign(ExecutionSignEvent::Signed(envelope))) => {
-            JobRecordFrame::new(*envelope).ok()
-        }
-        _ => None,
-    })
+    }
 }
 
 impl WitnessRoundOperation {
@@ -900,93 +887,106 @@ impl WitnessRoundOperation {
     }
 }
 
-impl Operation for WitnessRoundOperation {
-    type Output = RoundOutcome;
-    type Error = IoError;
+/// One change to the stored explain row.
+#[derive(Debug, PartialEq)]
+enum Amend {
+    /// A target that refused for good; the next round plans around it.
+    Decline(ExecutionTargetId),
+    /// A target whose receipt wait ended after only temporary answers.
+    Defer(DeferredTarget),
+    /// The last temporary answer to the current launch; a deferred target's entry is renewed.
+    Answer(DeferredTarget),
+}
 
-    /// Both ids stay fixed for the whole run.
-    fn seed(&mut self, entropy: u128) {
-        let mut ids = IdMint::new(entropy);
-        self.launch_id = ids.mint(self.now_ms);
-        self.execution_id = ids.mint(self.now_ms);
+/// The offer under way: its launch, its target and the delay a missing answer retries after.
+#[derive(Debug, PartialEq)]
+struct OfferState {
+    launch_id: Ulid,
+    target: ExecutionTargetId,
+    retry_after_ms: u64,
+}
+
+/// What the round has established so far.
+#[derive(Debug, PartialEq)]
+struct RoundFacts {
+    config: RealmConfigDocument,
+    view: FamilyView,
+    base_ms: u64,
+    window_ms: u64,
+    records: Vec<JobRecordEnvelope>,
+    /// This node's applied realm config clock, which a new launch cites.
+    clock: AdminDocumentClock,
+    not_run: NotRun,
+    spec: Option<LogicalJobSpec>,
+    max_launches: u32,
+    sequence: u32,
+    overlapping: bool,
+    explain: Option<WitnessExplain>,
+    launch: Option<LaunchIntent>,
+    target: Option<ExecutionTargetId>,
+    frame: Option<JobRecordFrame>,
+    offer: Option<OfferState>,
+    amending: Option<(Amend, u64)>,
+    /// The launch a deferred target gets again once it is a candidate.
+    reoffer: Option<Box<(JobRecordFrame, ExecutionTargetId)>>,
+}
+
+fn finished() -> RoundNext {
+    Ok(Next::Done(RoundOutcome::Done))
+}
+
+fn retry(after_ms: u64) -> RoundNext {
+    Ok(Next::Done(RoundOutcome::Retry { after_ms }))
+}
+
+fn explain_key(family: &JobFamilyId, node: NodeId) -> Key {
+    let mut bytes = family.to_bytes().to_vec();
+    bytes.extend_from_slice(node.as_bytes());
+    Key::from(bytes.as_slice())
+}
+
+fn empty_plan() -> ExecutionPlan {
+    ExecutionPlan {
+        selected: None,
+        retryable: true,
+        alternatives: Vec::new(),
+        rejected: Vec::new(),
+        omitted: 0,
     }
+}
 
-    fn first(&mut self) -> RoundNext {
-        let Some(node) = self.node.as_ref() else {
-            return finished();
-        };
-        let read = GetConfigOperation::new(node.realm_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
+/// The stored explain row; an unreadable row reads as none.
+fn explain_row(result: IoResult) -> Result<Option<WitnessExplain>, IoError> {
+    Ok(result
+        .child::<Option<WitnessExplain>, JobMutationError>()?
+        .unwrap_or(None))
+}
 
-    fn next(&mut self, result: IoResult) -> RoundNext {
-        match self.step {
-            RoundStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
-                Ok(config) => self.configured(config),
-                Err(error) => {
-                    config_unavailable(&error);
-                    retry(1_000)
-                }
-            },
-            RoundStep::Fence => match fence_up(result) {
-                true => retry(self.base_ms()?),
-                false => {
-                    let read = LoadFamilyOperation::family(self.family);
-                    self.call(RoundStep::Family, IoCall::child(read))
-                }
-            },
-            RoundStep::Family => self.family_read(result),
-            RoundStep::Interval => self.interval_read(result),
-            RoundStep::Silence => self.silence_read(result),
-            RoundStep::BudgetSigned => {
-                let Some(frame) = signed_frame(result)? else {
-                    return retry(self.base_ms()?);
-                };
-                let realm_id = self.facts()?.config.realm_id;
-                self.append(frame, realm_id, RoundStep::BudgetStored)
-            }
-            RoundStep::BudgetStored => match appended(result)? {
-                true => self.read_explain(),
-                false => retry(self.base_ms()?),
-            },
-            RoundStep::Explain => {
-                let stored = explain_row(result)?;
-                self.explained(stored)
-            }
-            RoundStep::Closures => self.budget_used(result),
-            RoundStep::Expired => match result.child::<(), JobRouteError>()? {
-                Ok(()) => finished(),
-                Err(error) => {
-                    warn!(error = %error, "Expiry cancel of a used-up budget was not published");
-                    retry(self.facts()?.window_ms)
-                }
-            },
-            RoundStep::Inputs => self.inputs_read(result),
-            RoundStep::Planned => self.planned(result),
-            RoundStep::ExplainStored => self.explain_stored(result),
-            RoundStep::PagesStored => self.pages_stored(result),
-            RoundStep::LaunchSigned => self.launch_signed(result),
-            RoundStep::LaunchStored => self.launch_stored(result),
-            RoundStep::Offered => {
-                let outcome = result
-                    .child::<OfferOutcome, LifecycleError>()?
-                    .unwrap_or(OfferOutcome::Unavailable);
-                self.settle(outcome)
-            }
-            RoundStep::AdmittedHere => self.admitted_here(result),
-            RoundStep::ReceiptStored => {
-                let offer = self.offer_state()?;
-                match appended(result)? {
-                    true => finished(),
-                    false => retry(offer.retry_after_ms),
-                }
-            }
-            RoundStep::Ready => self.ready(result),
-            RoundStep::Gate(launch_id) => self.gated(launch_id, result),
-            RoundStep::AmendRead => self.amend_read(result),
-            RoundStep::AmendStored(after_ms) => retry(after_ms),
+fn stored_row(result: IoResult) -> Result<bool, IoError> {
+    Ok(result.child::<(), JobMutationError>()?.is_ok())
+}
+
+/// Whether the node may rely on the appended record.
+fn appended(result: IoResult) -> Result<bool, IoError> {
+    Ok(match result.child::<AppendOutcome, RecordStoreError>()? {
+        Ok(outcome) => matches!(
+            outcome.admission,
+            Admission::Authentic | Admission::Duplicate
+        ),
+        Err(error) => {
+            warn!(error = %error, "Witness record append failed");
+            false
         }
-    }
+    })
+}
+
+fn signed_frame(result: IoResult) -> Result<Option<JobRecordFrame>, IoError> {
+    Ok(match result.event()? {
+        Event::Net(NetEvent::ExecutionSign(ExecutionSignEvent::Signed(envelope))) => {
+            JobRecordFrame::new(*envelope).ok()
+        }
+        _ => None,
+    })
 }
 
 fn permanent_decline(reason: &LaunchDecline) -> bool {
