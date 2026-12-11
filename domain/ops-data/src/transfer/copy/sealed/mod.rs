@@ -136,54 +136,7 @@ pub struct SealedCopyResult {
     pub version_id: Ulid,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Step {
-    ReadBucket,
-    Gate,
-    Record,
-    ReadAbe,
-    /// Reads the complete envelope with this write id.
-    ReadEnvelope([u8; 16]),
-    CreateEnvelope,
-    Fence,
-    Drift,
-    ReadSource,
-    ReadLiveness,
-    ReadMatch,
-    WriteHead,
-    DeleteWatch,
-    WriteIndex,
-    WriteVersion,
-    WriteOwner,
-    FenceAbe,
-    WriteEnvelope,
-    ReadRekey,
-    ResetRekey,
-    Register,
-    Quota,
-    Usage,
-}
-
 type Turn = Result<Next<SealedCopyResult>, SealedCopyError>;
-
-/// A read before the transaction, which stays closed until the publication fence.
-fn outside(call: IoCall) -> IoCall {
-    StagedCall::Outside(call).into_call()
-}
-
-/// A write effect or write call finished.
-fn written(result: IoResult) -> Result<(), SealedCopyError> {
-    match result {
-        IoResult::Done => Ok(()),
-        IoResult::Event(event) => match *event {
-            Event::Storage(
-                StorageEvent::WriteResult { .. } | StorageEvent::BatchWriteResult { .. },
-            ) => Ok(()),
-            _ => Err(SealedCopyError::InvalidState),
-        },
-        _ => Err(SealedCopyError::InvalidState),
-    }
-}
 
 #[derive(Debug, PartialEq)]
 pub struct SealedCopyOperation {
@@ -223,6 +176,130 @@ pub struct SealedCopyOperation {
     head_written: bool,
     rolled_back: bool,
     condition: WritePrecondition,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Step {
+    ReadBucket,
+    Gate,
+    Record,
+    ReadAbe,
+    /// Reads the complete envelope with this write id.
+    ReadEnvelope([u8; 16]),
+    CreateEnvelope,
+    Fence,
+    Drift,
+    ReadSource,
+    ReadLiveness,
+    ReadMatch,
+    WriteHead,
+    DeleteWatch,
+    WriteIndex,
+    WriteVersion,
+    WriteOwner,
+    FenceAbe,
+    WriteEnvelope,
+    ReadRekey,
+    ResetRekey,
+    Register,
+    Quota,
+    Usage,
+}
+
+impl Operation for SealedCopyOperation {
+    type Output = SealedCopyResult;
+    type Error = SealedCopyError;
+
+    fn first(&mut self) -> Turn {
+        self.version_id = self.ids.mint(self.now_ms);
+        self.step = Step::ReadBucket;
+        let read = read_row(S3_BUCKET_KEYSPACE, self.input.bucket.as_bytes().to_vec());
+        Ok(Next::Call(outside(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.step {
+            Step::ReadBucket => self.bucket_read(outside_answer(result)?.value()?),
+            Step::Gate => self.gate_checked(result),
+            Step::Record => self.record_checked(outside_answer(result)?.event()?),
+            Step::ReadAbe => self.abe_read(keyed(&outside_answer(result)?.values()?)),
+            Step::ReadEnvelope(id) => self.envelope_read(id, outside_answer(result)?.value()?),
+            Step::CreateEnvelope => self.envelope_created(result.event()?),
+            Step::Fence => {
+                // A sealed copy is no write class of a table bucket, so one refuses it.
+                let scope = (self.input.bucket.as_str(), self.input.dest_key.as_str());
+                check_published(result.values()?, scope, self.authority.as_ref(), None)?;
+                self.step = Step::Drift;
+                Ok(Next::Call(drift_reads(&self.input.bucket, None).into()))
+            }
+            Step::Drift => self.drift_read(result.event()?),
+            Step::ReadSource => self.source_read(result.values()?),
+            Step::ReadLiveness => self.liveness_read(result.value()?),
+            Step::ReadMatch => self.match_read(result.value()?),
+            Step::WriteHead => {
+                written(result)?;
+                self.head_written()
+            }
+            Step::DeleteWatch => {
+                result.done()?;
+                self.write_index()
+            }
+            Step::WriteIndex => {
+                written(result)?;
+                self.write_version()
+            }
+            // The version commits with its journal rows in one batch.
+            Step::WriteVersion => {
+                written(result)?;
+                self.write_owner()
+            }
+            Step::WriteOwner => {
+                written(result)?;
+                self.publish_envelope()
+            }
+            Step::FenceAbe => self.abe_fenced(keyed(&result.values()?)),
+            Step::WriteEnvelope => {
+                written(result)?;
+                self.read_rekey()
+            }
+            Step::ReadRekey => self.rekey_read(result.value()?),
+            Step::ResetRekey => {
+                written(result)?;
+                self.register()
+            }
+            Step::Register => {
+                written(result)?;
+                self.start_quota()
+            }
+            Step::Quota => self.quota_step(result),
+            Step::Usage => self.usage_step(result),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.dest_key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl SealedCopyOperation {
@@ -849,104 +926,27 @@ impl SealedCopyOperation {
     }
 }
 
-fn abe(error: AbeError) -> SealedCopyError {
-    SealedCopyError::Blob(error.into())
+/// A read before the transaction, which stays closed until the publication fence.
+fn outside(call: IoCall) -> IoCall {
+    StagedCall::Outside(call).into_call()
 }
 
-impl Operation for SealedCopyOperation {
-    type Output = SealedCopyResult;
-    type Error = SealedCopyError;
-
-    fn first(&mut self) -> Turn {
-        self.version_id = self.ids.mint(self.now_ms);
-        self.step = Step::ReadBucket;
-        let read = read_row(S3_BUCKET_KEYSPACE, self.input.bucket.as_bytes().to_vec());
-        Ok(Next::Call(outside(read)))
+/// A write effect or write call finished.
+fn written(result: IoResult) -> Result<(), SealedCopyError> {
+    match result {
+        IoResult::Done => Ok(()),
+        IoResult::Event(event) => match *event {
+            Event::Storage(
+                StorageEvent::WriteResult { .. } | StorageEvent::BatchWriteResult { .. },
+            ) => Ok(()),
+            _ => Err(SealedCopyError::InvalidState),
+        },
+        _ => Err(SealedCopyError::InvalidState),
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.step {
-            Step::ReadBucket => self.bucket_read(outside_answer(result)?.value()?),
-            Step::Gate => self.gate_checked(result),
-            Step::Record => self.record_checked(outside_answer(result)?.event()?),
-            Step::ReadAbe => self.abe_read(keyed(&outside_answer(result)?.values()?)),
-            Step::ReadEnvelope(id) => self.envelope_read(id, outside_answer(result)?.value()?),
-            Step::CreateEnvelope => self.envelope_created(result.event()?),
-            Step::Fence => {
-                // A sealed copy is no write class of a table bucket, so one refuses it.
-                let scope = (self.input.bucket.as_str(), self.input.dest_key.as_str());
-                check_published(result.values()?, scope, self.authority.as_ref(), None)?;
-                self.step = Step::Drift;
-                Ok(Next::Call(drift_reads(&self.input.bucket, None).into()))
-            }
-            Step::Drift => self.drift_read(result.event()?),
-            Step::ReadSource => self.source_read(result.values()?),
-            Step::ReadLiveness => self.liveness_read(result.value()?),
-            Step::ReadMatch => self.match_read(result.value()?),
-            Step::WriteHead => {
-                written(result)?;
-                self.head_written()
-            }
-            Step::DeleteWatch => {
-                result.done()?;
-                self.write_index()
-            }
-            Step::WriteIndex => {
-                written(result)?;
-                self.write_version()
-            }
-            // The version commits with its journal rows in one batch.
-            Step::WriteVersion => {
-                written(result)?;
-                self.write_owner()
-            }
-            Step::WriteOwner => {
-                written(result)?;
-                self.publish_envelope()
-            }
-            Step::FenceAbe => self.abe_fenced(keyed(&result.values()?)),
-            Step::WriteEnvelope => {
-                written(result)?;
-                self.read_rekey()
-            }
-            Step::ReadRekey => self.rekey_read(result.value()?),
-            Step::ResetRekey => {
-                written(result)?;
-                self.register()
-            }
-            Step::Register => {
-                written(result)?;
-                self.start_quota()
-            }
-            Step::Quota => self.quota_step(result),
-            Step::Usage => self.usage_step(result),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.head_written && !self.rolled_back {
-            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.dest_key.clone()])
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+fn abe(error: AbeError) -> SealedCopyError {
+    SealedCopyError::Blob(error.into())
 }
 
 #[cfg(test)]
