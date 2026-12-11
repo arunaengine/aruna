@@ -57,85 +57,6 @@ pub struct JoinInput {
     pub sizes: Vec<RangeSize>,
 }
 
-/// Refuses a change that needs the coordinator of `range_id` while it is unreachable.
-fn needs_coordinator(
-    heard: &Heard,
-    snapshot: &DistributionSnapshot,
-    range_id: Ulid,
-    change: &str,
-) -> Result<(), CreateError> {
-    let range = (snapshot.config.ranges.iter())
-        .find(|range| range.range_id == range_id)
-        .ok_or_else(|| CreateError::Invalid(format!("range {range_id} is not part of the set")))?;
-    let Some(node_id) = snapshot.member(range.coordinator).map(|m| m.node_id) else {
-        return Ok(());
-    };
-    match node_reach(heard, node_id) {
-        Reach::Reachable => Ok(()),
-        reach => Err(CreateError::Blocked(format!(
-            "range {range_id} of distributed bucket {} is degraded: its coordinator node \
-             {node_id} is {}; {change} waits until it is reachable again",
-            snapshot.set_id(),
-            reach.hint()
-        ))),
-    }
-}
-
-/// Refuses a transfer to a member that cannot take the range, naming the members that can.
-fn eligible_target(
-    snapshot: &DistributionSnapshot,
-    range_id: Ulid,
-    to: Ulid,
-) -> Result<(), CreateError> {
-    let range = (snapshot.config.ranges.iter())
-        .find(|range| range.range_id == range_id)
-        .ok_or_else(|| CreateError::Invalid(format!("range {range_id} is not part of the set")))?;
-    let targets = snapshot.transfer_targets(range);
-    if targets.iter().any(|target| target.member_id == to) {
-        return Ok(());
-    }
-    let eligible = match targets.is_empty() {
-        true => "none; join a member with the copy strategy for this range first".to_string(),
-        false => (targets.iter())
-            .map(|m| format!("{} (node {})", m.member_id, m.node_id))
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    Err(CreateError::Invalid(format!(
-        "member {to} cannot take range {range_id}: only a ready copy replica of the range can \
-         become its coordinator; eligible members: {eligible}"
-    )))
-}
-
-/// Refuses a new copy on a member that cannot take one, naming the members that can.
-fn copy_target(
-    snapshot: &DistributionSnapshot,
-    range_id: Ulid,
-    member_id: Ulid,
-) -> Result<(), CreateError> {
-    let range = (snapshot.config.ranges.iter())
-        .find(|range| range.range_id == range_id)
-        .ok_or_else(|| CreateError::Invalid(format!("range {range_id} is not part of the set")))?;
-    let candidates: Vec<_> = (snapshot.config.members.iter())
-        .filter(|m| m.state == MemberState::Ready && m.strategy == DataStrategy::Copy)
-        .filter(|m| m.member_id != range.coordinator && !range.replicas.contains(&m.member_id))
-        .collect();
-    if candidates.iter().any(|m| m.member_id == member_id) {
-        return Ok(());
-    }
-    let eligible = match candidates.is_empty() {
-        true => "none; add a member with the copy strategy first".to_string(),
-        false => (candidates.iter())
-            .map(|m| format!("{} (node {})", m.member_id, m.node_id))
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    Err(CreateError::Invalid(format!(
-        "member {member_id} cannot take a copy of range {range_id}: only a ready member with \
-         the copy strategy that keeps no copy of the range yet can; eligible members: {eligible}"
-    )))
-}
-
 /// A split of one range at a key, as the publisher applies it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SplitPlan {
@@ -143,18 +64,6 @@ pub struct SplitPlan {
     pub split_key: String,
     pub lower_id: Ulid,
     pub upper_id: Ulid,
-}
-
-/// One configuration change of a set.
-#[derive(Clone, Debug, PartialEq)]
-enum Change {
-    Join(JoinInput),
-    Leave(Ulid),
-    Transfer(Ulid, Ulid, TransferRole),
-    AddCopy(Ulid, Ulid, Vec<RangeSize>),
-    Split(Ulid, Option<String>, bool),
-    Request(DistributionRequest),
-    Delete,
 }
 
 /// What a finished change produced; each change's caller takes its part.
@@ -188,16 +97,6 @@ impl ChangeAnswer for (SplitPlan, Option<DistributionRevision>) {
     }
 }
 
-/// What the pending call of a change answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChangeStep {
-    Head,
-    Config,
-    Sample,
-    Send,
-    Admit,
-}
-
 /// Checks one change against this node's head of the set and sends it to the publisher.
 #[derive(Debug, PartialEq)]
 pub struct ChangeOperation<T> {
@@ -214,118 +113,95 @@ pub struct ChangeOperation<T> {
     mint: IdMint,
 }
 
+/// One configuration change of a set.
+#[derive(Clone, Debug, PartialEq)]
+enum Change {
+    Join(JoinInput),
+    Leave(Ulid),
+    Transfer(Ulid, Ulid, TransferRole),
+    AddCopy(Ulid, Ulid, Vec<RangeSize>),
+    Split(Ulid, Option<String>, bool),
+    Request(DistributionRequest),
+    Delete,
+}
+
+/// What the pending call of a change answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChangeStep {
+    Head,
+    Config,
+    Sample,
+    Send,
+    Admit,
+}
+
 type Changing<T> = Result<Next<T>, CreateError>;
 
-fn change<T>(
-    here: Here,
-    (auth, bearer): Caller<'_>,
-    set_id: Ulid,
-    change: Change,
-) -> ChangeOperation<T> {
-    ChangeOperation {
-        now_ms: 0,
-        mint: IdMint::default(),
-        here,
-        auth: auth.clone(),
-        bearer,
-        set_id,
-        change,
-        step: ChangeStep::Head,
-        snapshot: None,
-        plan: None,
-        answer: PhantomData,
+impl<T: ChangeAnswer> Operation for ChangeOperation<T> {
+    type Output = T;
+    type Error = CreateError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
-}
 
-/// Adds a member on `input.node_id`, then creates and admits its bucket there under the
-/// caller's bearer token. The member catches up from the coordinators before it is ready.
-pub fn join_member(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-    input: JoinInput,
-) -> ChangeOperation<CreationReport> {
-    change(here, caller, set_id, Change::Join(input))
-}
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
 
-/// Marks a member leaving; a coordinator transfers its ranges first.
-pub fn leave_member(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-    member_id: Ulid,
-) -> ChangeOperation<DistributionRevision> {
-    change(here, caller, set_id, Change::Leave(member_id))
-}
+    fn first(&mut self) -> Changing<T> {
+        if self.here.ids.is_none() {
+            return Err(CreateError::Invalid(
+                "this node has no realm transport".to_string(),
+            ));
+        }
+        let read = ReadViewOperation {
+            set_id: self.set_id,
+        };
+        Ok(Next::Call(IoCall::child(read)))
+    }
 
-/// Opens a fenced transfer of one range to a ready copy replica of it; the former coordinator
-/// stays a replica or leaves the range as `role` says.
-pub fn transfer_range(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-    (range_id, to, role): (Ulid, Ulid, TransferRole),
-) -> ChangeOperation<DistributionRevision> {
-    change(here, caller, set_id, Change::Transfer(range_id, to, role))
-}
-
-/// Adds a copy of one range on a ready `copy` member, then admits the member again under the
-/// caller's bearer token: its node opens the range against its capacity and the expected
-/// `sizes`. The range's coordinator fills the copy.
-pub fn add_copy(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-    (range_id, member_id, sizes): (Ulid, Ulid, &[RangeSize]),
-) -> ChangeOperation<CreationReport> {
-    let add = Change::AddCopy(range_id, member_id, sizes.to_vec());
-    change(here, caller, set_id, add)
-}
-
-/// Splits one range by hand; `dry_run` only plans the split.
-pub fn split_range(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-    (range_id, split_key, dry_run): (Ulid, Option<String>, bool),
-) -> ChangeOperation<(SplitPlan, Option<DistributionRevision>)> {
-    let split = Change::Split(range_id, split_key, dry_run);
-    change(here, caller, set_id, split)
-}
-
-pub fn change_settings(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-    settings: DistributionSettings,
-) -> ChangeOperation<DistributionRevision> {
-    let request = DistributionRequest::ChangeSettings { settings };
-    change(here, caller, set_id, Change::Request(request))
-}
-
-/// Replaces the set's bucket metadata, if `expected` is set only while it is still that; the
-/// publisher checks group admin of the set's owner.
-pub fn change_metadata(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-    (metadata, expected): (Option<BucketMetadata>, Option<BucketMetadata>),
-) -> ChangeOperation<DistributionRevision> {
-    let request = DistributionRequest::ChangeMetadata {
-        metadata: metadata.map(Box::new),
-        expected: expected.map(Box::new),
-    };
-    change(here, caller, set_id, Change::Request(request))
-}
-
-/// Prepares the deletion of the set with every admitted member as its identity. It commits
-/// once every coordinator fenced its ranges; then every member purges its bucket.
-pub fn delete_set(
-    here: Here,
-    caller: Caller<'_>,
-    set_id: Ulid,
-) -> ChangeOperation<DistributionRevision> {
-    change(here, caller, set_id, Change::Delete)
+    fn next(&mut self, result: IoResult) -> Changing<T> {
+        match self.step {
+            ChangeStep::Head => {
+                let view = result.child::<Option<DistributionView>, StatusError>()??;
+                let view = view.ok_or(CreateError::UnknownSet(self.set_id))?;
+                if view.conflicted() {
+                    return Err(CreateError::Conflicted);
+                }
+                self.snapshot = Some(view.head.snapshot);
+                self.decide()
+            }
+            ChangeStep::Config => {
+                let config = config_of(result)?.ok_or_else(|| {
+                    CreateError::Invalid("the realm configuration is not available".into())
+                })?;
+                let Change::Join(input) = self.change.clone() else {
+                    return Err(IoError::Unfinished.into());
+                };
+                let eligible = is_sync_eligible(&config, input.node_id);
+                self.join(input, eligible)
+            }
+            ChangeStep::Sample => {
+                let keys = result.child::<Option<Vec<String>>, IoError>()??;
+                let Change::Split(range_id, ..) = self.change else {
+                    return Err(IoError::Unfinished.into());
+                };
+                self.sampled(range_id, keys)
+            }
+            ChangeStep::Send => {
+                let revision = result.child::<DistributionRevision, PublishRefusal>()??;
+                self.sent(revision)
+            }
+            ChangeStep::Admit => {
+                let report = result.child::<CreationReport, CreateError>()??;
+                self.done(Changed {
+                    report: Some(report),
+                    ..Changed::default()
+                })
+            }
+        }
+    }
 }
 
 impl<T: ChangeAnswer> ChangeOperation<T> {
@@ -491,71 +367,195 @@ impl<T: ChangeAnswer> ChangeOperation<T> {
     }
 }
 
-impl<T: ChangeAnswer> Operation for ChangeOperation<T> {
-    type Output = T;
-    type Error = CreateError;
+/// Adds a member on `input.node_id`, then creates and admits its bucket there under the
+/// caller's bearer token. The member catches up from the coordinators before it is ready.
+pub fn join_member(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+    input: JoinInput,
+) -> ChangeOperation<CreationReport> {
+    change(here, caller, set_id, Change::Join(input))
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+/// Marks a member leaving; a coordinator transfers its ranges first.
+pub fn leave_member(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+    member_id: Ulid,
+) -> ChangeOperation<DistributionRevision> {
+    change(here, caller, set_id, Change::Leave(member_id))
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
+/// Opens a fenced transfer of one range to a ready copy replica of it; the former coordinator
+/// stays a replica or leaves the range as `role` says.
+pub fn transfer_range(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+    (range_id, to, role): (Ulid, Ulid, TransferRole),
+) -> ChangeOperation<DistributionRevision> {
+    change(here, caller, set_id, Change::Transfer(range_id, to, role))
+}
 
-    fn first(&mut self) -> Changing<T> {
-        if self.here.ids.is_none() {
-            return Err(CreateError::Invalid(
-                "this node has no realm transport".to_string(),
-            ));
-        }
-        let read = ReadViewOperation {
-            set_id: self.set_id,
-        };
-        Ok(Next::Call(IoCall::child(read)))
-    }
+/// Adds a copy of one range on a ready `copy` member, then admits the member again under the
+/// caller's bearer token: its node opens the range against its capacity and the expected
+/// `sizes`. The range's coordinator fills the copy.
+pub fn add_copy(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+    (range_id, member_id, sizes): (Ulid, Ulid, &[RangeSize]),
+) -> ChangeOperation<CreationReport> {
+    let add = Change::AddCopy(range_id, member_id, sizes.to_vec());
+    change(here, caller, set_id, add)
+}
 
-    fn next(&mut self, result: IoResult) -> Changing<T> {
-        match self.step {
-            ChangeStep::Head => {
-                let view = result.child::<Option<DistributionView>, StatusError>()??;
-                let view = view.ok_or(CreateError::UnknownSet(self.set_id))?;
-                if view.conflicted() {
-                    return Err(CreateError::Conflicted);
-                }
-                self.snapshot = Some(view.head.snapshot);
-                self.decide()
-            }
-            ChangeStep::Config => {
-                let config = config_of(result)?.ok_or_else(|| {
-                    CreateError::Invalid("the realm configuration is not available".into())
-                })?;
-                let Change::Join(input) = self.change.clone() else {
-                    return Err(IoError::Unfinished.into());
-                };
-                let eligible = is_sync_eligible(&config, input.node_id);
-                self.join(input, eligible)
-            }
-            ChangeStep::Sample => {
-                let keys = result.child::<Option<Vec<String>>, IoError>()??;
-                let Change::Split(range_id, ..) = self.change else {
-                    return Err(IoError::Unfinished.into());
-                };
-                self.sampled(range_id, keys)
-            }
-            ChangeStep::Send => {
-                let revision = result.child::<DistributionRevision, PublishRefusal>()??;
-                self.sent(revision)
-            }
-            ChangeStep::Admit => {
-                let report = result.child::<CreationReport, CreateError>()??;
-                self.done(Changed {
-                    report: Some(report),
-                    ..Changed::default()
-                })
-            }
-        }
+/// Splits one range by hand; `dry_run` only plans the split.
+pub fn split_range(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+    (range_id, split_key, dry_run): (Ulid, Option<String>, bool),
+) -> ChangeOperation<(SplitPlan, Option<DistributionRevision>)> {
+    let split = Change::Split(range_id, split_key, dry_run);
+    change(here, caller, set_id, split)
+}
+
+pub fn change_settings(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+    settings: DistributionSettings,
+) -> ChangeOperation<DistributionRevision> {
+    let request = DistributionRequest::ChangeSettings { settings };
+    change(here, caller, set_id, Change::Request(request))
+}
+
+/// Replaces the set's bucket metadata, if `expected` is set only while it is still that; the
+/// publisher checks group admin of the set's owner.
+pub fn change_metadata(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+    (metadata, expected): (Option<BucketMetadata>, Option<BucketMetadata>),
+) -> ChangeOperation<DistributionRevision> {
+    let request = DistributionRequest::ChangeMetadata {
+        metadata: metadata.map(Box::new),
+        expected: expected.map(Box::new),
+    };
+    change(here, caller, set_id, Change::Request(request))
+}
+
+/// Prepares the deletion of the set with every admitted member as its identity. It commits
+/// once every coordinator fenced its ranges; then every member purges its bucket.
+pub fn delete_set(
+    here: Here,
+    caller: Caller<'_>,
+    set_id: Ulid,
+) -> ChangeOperation<DistributionRevision> {
+    change(here, caller, set_id, Change::Delete)
+}
+
+fn change<T>(
+    here: Here,
+    (auth, bearer): Caller<'_>,
+    set_id: Ulid,
+    change: Change,
+) -> ChangeOperation<T> {
+    ChangeOperation {
+        now_ms: 0,
+        mint: IdMint::default(),
+        here,
+        auth: auth.clone(),
+        bearer,
+        set_id,
+        change,
+        step: ChangeStep::Head,
+        snapshot: None,
+        plan: None,
+        answer: PhantomData,
     }
+}
+
+/// Refuses a change that needs the coordinator of `range_id` while it is unreachable.
+fn needs_coordinator(
+    heard: &Heard,
+    snapshot: &DistributionSnapshot,
+    range_id: Ulid,
+    change: &str,
+) -> Result<(), CreateError> {
+    let range = (snapshot.config.ranges.iter())
+        .find(|range| range.range_id == range_id)
+        .ok_or_else(|| CreateError::Invalid(format!("range {range_id} is not part of the set")))?;
+    let Some(node_id) = snapshot.member(range.coordinator).map(|m| m.node_id) else {
+        return Ok(());
+    };
+    match node_reach(heard, node_id) {
+        Reach::Reachable => Ok(()),
+        reach => Err(CreateError::Blocked(format!(
+            "range {range_id} of distributed bucket {} is degraded: its coordinator node \
+             {node_id} is {}; {change} waits until it is reachable again",
+            snapshot.set_id(),
+            reach.hint()
+        ))),
+    }
+}
+
+/// Refuses a transfer to a member that cannot take the range, naming the members that can.
+fn eligible_target(
+    snapshot: &DistributionSnapshot,
+    range_id: Ulid,
+    to: Ulid,
+) -> Result<(), CreateError> {
+    let range = (snapshot.config.ranges.iter())
+        .find(|range| range.range_id == range_id)
+        .ok_or_else(|| CreateError::Invalid(format!("range {range_id} is not part of the set")))?;
+    let targets = snapshot.transfer_targets(range);
+    if targets.iter().any(|target| target.member_id == to) {
+        return Ok(());
+    }
+    let eligible = match targets.is_empty() {
+        true => "none; join a member with the copy strategy for this range first".to_string(),
+        false => (targets.iter())
+            .map(|m| format!("{} (node {})", m.member_id, m.node_id))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    Err(CreateError::Invalid(format!(
+        "member {to} cannot take range {range_id}: only a ready copy replica of the range can \
+         become its coordinator; eligible members: {eligible}"
+    )))
+}
+
+/// Refuses a new copy on a member that cannot take one, naming the members that can.
+fn copy_target(
+    snapshot: &DistributionSnapshot,
+    range_id: Ulid,
+    member_id: Ulid,
+) -> Result<(), CreateError> {
+    let range = (snapshot.config.ranges.iter())
+        .find(|range| range.range_id == range_id)
+        .ok_or_else(|| CreateError::Invalid(format!("range {range_id} is not part of the set")))?;
+    let candidates: Vec<_> = (snapshot.config.members.iter())
+        .filter(|m| m.state == MemberState::Ready && m.strategy == DataStrategy::Copy)
+        .filter(|m| m.member_id != range.coordinator && !range.replicas.contains(&m.member_id))
+        .collect();
+    if candidates.iter().any(|m| m.member_id == member_id) {
+        return Ok(());
+    }
+    let eligible = match candidates.is_empty() {
+        true => "none; add a member with the copy strategy first".to_string(),
+        false => (candidates.iter())
+            .map(|m| format!("{} (node {})", m.member_id, m.node_id))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    Err(CreateError::Invalid(format!(
+        "member {member_id} cannot take a copy of range {range_id}: only a ready member with \
+         the copy strategy that keeps no copy of the range yet can; eligible members: {eligible}"
+    )))
 }
 
 fn known_range(
