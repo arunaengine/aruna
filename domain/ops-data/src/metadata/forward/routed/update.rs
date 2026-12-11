@@ -37,10 +37,6 @@ use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
 
 type UpdateTurn = Result<Next<MetadataRegistryRecord>, MetadataWriteError>;
 
-fn undeliverable(reason: impl ToString) -> MetadataWriteError {
-    MetadataWriteError::Undeliverable(reason.to_string())
-}
-
 /// The change one update asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocumentUpdate {
@@ -50,15 +46,6 @@ pub struct DocumentUpdate {
     /// The revision the caller based the change on; only a holder can check it.
     pub expected_revision: Option<Ulid>,
     pub commit_message: Option<String>,
-}
-
-#[derive(Debug, PartialEq)]
-enum UpdateStage {
-    Config,
-    Replica,
-    Device,
-    Local,
-    Forward,
 }
 
 /// Updates one document. A device edits a selected or read document locally and queues it for
@@ -76,6 +63,57 @@ pub struct RouteUpdateOperation {
     config: Option<RealmConfigDocument>,
     placement: Option<PlacementRef>,
     holders: Vec<NodeId>,
+}
+
+#[derive(Debug, PartialEq)]
+enum UpdateStage {
+    Config,
+    Replica,
+    Device,
+    Local,
+    Forward,
+}
+
+impl Operation for RouteUpdateOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = MetadataWriteError;
+
+    fn first(&mut self) -> UpdateTurn {
+        let config = GetConfigOperation::new(self.actor.realm_id);
+        Ok(Next::Call(IoCall::child(config)))
+    }
+
+    fn next(&mut self, result: IoResult) -> UpdateTurn {
+        match self.stage {
+            UpdateStage::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|error| {
+                    config_unavailable(&error);
+                    undeliverable("realm placement config is unavailable")
+                })?;
+                self.configured(config)
+            }
+            UpdateStage::Replica => {
+                let replica = read_answer(&result.event()?);
+                self.replica(replica.filter(ReplicaRecord::serves_reads))
+            }
+            UpdateStage::Device => {
+                let edited = result.child::<MetadataRegistryRecord, DeviceEditError>()?;
+                Ok(Next::Done(edited.map_err(device_edit_error)?))
+            }
+            UpdateStage::Local => {
+                match result.child::<MetadataRegistryRecord, UpdateDocumentError>()? {
+                    Ok(record) => Ok(Next::Done(record)),
+                    Err(UpdateDocumentError::RawLimit) => self.forward(true),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            UpdateStage::Forward => {
+                let response = result.child::<MetadataTransportMessage, HolderWriteError>()??;
+                Ok(Next::Done(self.answered(response)?))
+            }
+        }
+    }
 }
 
 impl RouteUpdateOperation {
@@ -254,46 +292,8 @@ impl RouteUpdateOperation {
     }
 }
 
-impl Operation for RouteUpdateOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = MetadataWriteError;
-
-    fn first(&mut self) -> UpdateTurn {
-        let config = GetConfigOperation::new(self.actor.realm_id);
-        Ok(Next::Call(IoCall::child(config)))
-    }
-
-    fn next(&mut self, result: IoResult) -> UpdateTurn {
-        match self.stage {
-            UpdateStage::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|error| {
-                    config_unavailable(&error);
-                    undeliverable("realm placement config is unavailable")
-                })?;
-                self.configured(config)
-            }
-            UpdateStage::Replica => {
-                let replica = read_answer(&result.event()?);
-                self.replica(replica.filter(ReplicaRecord::serves_reads))
-            }
-            UpdateStage::Device => {
-                let edited = result.child::<MetadataRegistryRecord, DeviceEditError>()?;
-                Ok(Next::Done(edited.map_err(device_edit_error)?))
-            }
-            UpdateStage::Local => {
-                match result.child::<MetadataRegistryRecord, UpdateDocumentError>()? {
-                    Ok(record) => Ok(Next::Done(record)),
-                    Err(UpdateDocumentError::RawLimit) => self.forward(true),
-                    Err(error) => Err(error.into()),
-                }
-            }
-            UpdateStage::Forward => {
-                let response = result.child::<MetadataTransportMessage, HolderWriteError>()??;
-                Ok(Next::Done(self.answered(response)?))
-            }
-        }
-    }
+fn undeliverable(reason: impl ToString) -> MetadataWriteError {
+    MetadataWriteError::Undeliverable(reason.to_string())
 }
 
 #[cfg(test)]
