@@ -24,6 +24,8 @@ use crate::metadata::id_mapping::{
 };
 use crate::metadata::repository::metadata_audit_key;
 
+type PidTurn = Result<Next<PidOutcome>, PersistentIdError>;
+
 /// The change one transition makes to the mapping.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PidTransition {
@@ -52,17 +54,6 @@ pub struct PidOutcome {
     pub committed: bool,
 }
 
-#[derive(Debug, PartialEq)]
-enum Step {
-    Mapping,
-    Registry,
-    Fence,
-    Write,
-    Delete,
-}
-
-type PidTurn = Result<Next<PidOutcome>, PersistentIdError>;
-
 /// Runs one transition in one transaction behind the mapping bucket's write fence; the runner
 /// reruns it after a commit conflict. A no-op answers with the stored mapping and writes nothing.
 #[derive(Debug, PartialEq)]
@@ -77,6 +68,64 @@ pub struct PidTransitionOperation {
     deletes: Vec<(KeySpace, Key)>,
     ids: IdMint,
     now_ms: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Mapping,
+    Registry,
+    Fence,
+    Write,
+    Delete,
+}
+
+impl Operation for PidTransitionOperation {
+    type Output = PidOutcome;
+    type Error = PersistentIdError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> PidTurn {
+        match self.transition {
+            PidTransition::Withdraw { .. } => self.read_registry(),
+            _ => self.read_mapping(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> PidTurn {
+        match self.step {
+            Step::Mapping => self.mapping_read(result),
+            Step::Registry => self.registry_read(result),
+            Step::Fence => {
+                fence_answer(&self.route, result)?;
+                self.fenced()
+            }
+            Step::Write => {
+                result.done()?;
+                if self.deletes.is_empty() {
+                    return self.committed();
+                }
+                self.step = Step::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Step::Delete => {
+                result.done()?;
+                self.committed()
+            }
+        }
+    }
 }
 
 impl PidTransitionOperation {
@@ -272,55 +321,6 @@ fn unchanged(mapping: PersistentIdMapping) -> PidOutcome {
         mapping,
         applied: false,
         committed: false,
-    }
-}
-
-impl Operation for PidTransitionOperation {
-    type Output = PidOutcome;
-    type Error = PersistentIdError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> PidTurn {
-        match self.transition {
-            PidTransition::Withdraw { .. } => self.read_registry(),
-            _ => self.read_mapping(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> PidTurn {
-        match self.step {
-            Step::Mapping => self.mapping_read(result),
-            Step::Registry => self.registry_read(result),
-            Step::Fence => {
-                fence_answer(&self.route, result)?;
-                self.fenced()
-            }
-            Step::Write => {
-                result.done()?;
-                if self.deletes.is_empty() {
-                    return self.committed();
-                }
-                self.step = Step::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Step::Delete => {
-                result.done()?;
-                self.committed()
-            }
-        }
     }
 }
 
