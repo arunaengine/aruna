@@ -48,45 +48,6 @@ pub enum FacetValue {
     Tools(Vec<Value>),
 }
 
-/// The file and language a version is checked and inspected by: a composed version by the wir
-/// it lowered to.
-fn checked_entry(version: &WorkflowVersionRecord) -> (Option<StoredWorkflowLanguage>, String) {
-    let lowered = version.files.iter().any(|path| path == WIR_ENTRY);
-    match version.language {
-        StoredWorkflowLanguage::Uwe if lowered => {
-            (Some(StoredWorkflowLanguage::Wir), WIR_ENTRY.into())
-        }
-        language => (Some(language), version.entrypoint.clone()),
-    }
-}
-
-fn cached(
-    inspection: &WorkflowInspection,
-    facet: Facet,
-) -> Result<Option<FacetValue>, CatalogError> {
-    Ok(match facet {
-        Facet::Check => (inspection.check.as_deref().map(from_text))
-            .transpose()?
-            .map(FacetValue::Check),
-        Facet::Schema => (inspection.schema.as_deref().map(from_text))
-            .transpose()?
-            .map(FacetValue::Schema),
-        Facet::Graph => (inspection.graph.as_deref().map(from_text))
-            .transpose()?
-            .map(FacetValue::Graph),
-        Facet::Tools => (inspection.tools.as_deref().map(from_text))
-            .transpose()?
-            .map(FacetValue::Tools),
-    })
-}
-
-#[derive(Debug, PartialEq)]
-enum InspectStage {
-    Version,
-    Preflight(Box<VersionView>),
-    Store(Box<FacetValue>),
-}
-
 /// Reads one facet of a version; a facet not stored yet is computed by a preflight coordinator
 /// and stored for the next read.
 #[derive(Debug, PartialEq)]
@@ -96,6 +57,57 @@ pub struct InspectOperation {
     version: u32,
     facet: Facet,
     stage: InspectStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum InspectStage {
+    Version,
+    Preflight(Box<VersionView>),
+    Store(Box<FacetValue>),
+}
+
+impl Operation for InspectOperation {
+    type Output = FacetValue;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<FacetValue>, CatalogError> {
+        let read =
+            GetVersionOperation::new(&self.auth, self.workflow_id, self.version).with_files();
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<FacetValue>, CatalogError> {
+        match std::mem::replace(&mut self.stage, InspectStage::Version) {
+            InspectStage::Version => {
+                let view = result.child::<VersionView, CatalogError>()??;
+                if let Some(value) = cached(&view.version.inspection, self.facet)? {
+                    return Ok(Next::Done(value));
+                }
+                let request = self.request(&view)?;
+                self.stage = InspectStage::Preflight(Box::new(view));
+                Ok(Next::Call(preflight_call(request)?))
+            }
+            InspectStage::Preflight(view) => {
+                let answer = preflight_answer(result)?.map_err(refused)?;
+                let mut inspection = view.version.inspection.clone();
+                let value = self.found(&view, answer, &mut inspection)?;
+                self.stage = InspectStage::Store(Box::new(value));
+                Ok(Next::Call(IoCall::child(CacheOperation {
+                    workflow_id: self.workflow_id,
+                    version: self.version,
+                    inspection: Some(inspection),
+                })))
+            }
+            InspectStage::Store(value) => {
+                result.child::<(), CatalogError>()??;
+                Ok(Next::Done(*value))
+            }
+        }
+    }
+
+    fn expected_error(error: &CatalogError) -> bool {
+        matches!(error, CatalogError::NotFound | CatalogError::Invalid(_))
+    }
 }
 
 impl InspectOperation {
@@ -170,50 +182,6 @@ impl InspectOperation {
     }
 }
 
-impl Operation for InspectOperation {
-    type Output = FacetValue;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<FacetValue>, CatalogError> {
-        let read =
-            GetVersionOperation::new(&self.auth, self.workflow_id, self.version).with_files();
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<FacetValue>, CatalogError> {
-        match std::mem::replace(&mut self.stage, InspectStage::Version) {
-            InspectStage::Version => {
-                let view = result.child::<VersionView, CatalogError>()??;
-                if let Some(value) = cached(&view.version.inspection, self.facet)? {
-                    return Ok(Next::Done(value));
-                }
-                let request = self.request(&view)?;
-                self.stage = InspectStage::Preflight(Box::new(view));
-                Ok(Next::Call(preflight_call(request)?))
-            }
-            InspectStage::Preflight(view) => {
-                let answer = preflight_answer(result)?.map_err(refused)?;
-                let mut inspection = view.version.inspection.clone();
-                let value = self.found(&view, answer, &mut inspection)?;
-                self.stage = InspectStage::Store(Box::new(value));
-                Ok(Next::Call(IoCall::child(CacheOperation {
-                    workflow_id: self.workflow_id,
-                    version: self.version,
-                    inspection: Some(inspection),
-                })))
-            }
-            InspectStage::Store(value) => {
-                result.child::<(), CatalogError>()??;
-                Ok(Next::Done(*value))
-            }
-        }
-    }
-
-    fn expected_error(error: &CatalogError) -> bool {
-        matches!(error, CatalogError::NotFound | CatalogError::Invalid(_))
-    }
-}
-
 /// Merges computed results into the stored version, keeping results stored meanwhile.
 #[derive(Debug, PartialEq)]
 struct CacheOperation {
@@ -275,17 +243,6 @@ pub struct ValidateValuesOperation {
     values: Option<Value>,
 }
 
-impl ValidateValuesOperation {
-    pub fn new(auth: &AuthContext, workflow_id: Ulid, version: u32, values: Value) -> Self {
-        Self {
-            auth: auth.clone(),
-            workflow_id,
-            version,
-            values: Some(values),
-        }
-    }
-}
-
 impl Operation for ValidateValuesOperation {
     type Output = ValuesReport;
     type Error = CatalogError;
@@ -320,6 +277,17 @@ impl Operation for ValidateValuesOperation {
 
     fn expected_error(error: &CatalogError) -> bool {
         matches!(error, CatalogError::NotFound | CatalogError::Invalid(_))
+    }
+}
+
+impl ValidateValuesOperation {
+    pub fn new(auth: &AuthContext, workflow_id: Ulid, version: u32, values: Value) -> Self {
+        Self {
+            auth: auth.clone(),
+            workflow_id,
+            version,
+            values: Some(values),
+        }
     }
 }
 
@@ -363,17 +331,6 @@ pub struct DraftReport {
     pub schema: Option<Value>,
 }
 
-#[derive(Debug, PartialEq)]
-enum DraftStage {
-    Access,
-    Tools,
-    Lower,
-    Git(Option<String>),
-    Objects,
-    Check(WorkflowSource, String),
-    Inspect,
-}
-
 /// Checks an unsaved workflow and previews its graph; it stores nothing.
 #[derive(Debug, PartialEq)]
 pub struct ValidateDraftOperation {
@@ -384,54 +341,15 @@ pub struct ValidateDraftOperation {
     stage: DraftStage,
 }
 
-impl ValidateDraftOperation {
-    pub fn new(auth: &AuthContext, draft: Draft) -> Self {
-        Self {
-            auth: auth.clone(),
-            node_id: None,
-            draft,
-            report: DraftReport::default(),
-            stage: DraftStage::Access,
-        }
-    }
-
-    pub fn with_node(mut self, node_id: NodeId) -> Self {
-        self.node_id = Some(node_id);
-        self
-    }
-
-    fn lower(&mut self, tools: &[ToolRecord]) -> Result<Next<DraftReport>, CatalogError> {
-        let (catalog_tools, tool_files) = catalog_tools(tools)?;
-        let uwe_yaml = self.draft.uwe_yaml.clone().unwrap_or_default();
-        self.stage = DraftStage::Lower;
-        Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
-            uwe_yaml,
-            catalog_tools,
-            tool_files,
-        })?))
-    }
-
-    fn check_files(
-        &mut self,
-        files: Vec<SourceFile>,
-        entrypoint: String,
-    ) -> Result<Next<DraftReport>, CatalogError> {
-        let files = checked_files(files, &entrypoint)?;
-        let source = WorkflowSource { files };
-        self.stage = DraftStage::Check(source.clone(), entrypoint.clone());
-        Ok(Next::Call(preflight_call(PreflightKind::Check {
-            source,
-            language: self.draft.language.contract(),
-            entrypoint,
-        })?))
-    }
-
-    fn check(&mut self) -> Result<Next<DraftReport>, CatalogError> {
-        let entrypoint = (self.draft.entrypoint.clone())
-            .ok_or_else(|| CatalogError::Invalid("name the entry file of the files".into()))?;
-        let files = std::mem::take(&mut self.draft.files);
-        self.check_files(files, entrypoint)
-    }
+#[derive(Debug, PartialEq)]
+enum DraftStage {
+    Access,
+    Tools,
+    Lower,
+    Git(Option<String>),
+    Objects,
+    Check(WorkflowSource, String),
+    Inspect,
 }
 
 impl Operation for ValidateDraftOperation {
@@ -615,4 +533,86 @@ impl Operation for ValidateDraftOperation {
             CatalogError::Forbidden | CatalogError::Invalid(_) | CatalogError::NotFound
         )
     }
+}
+
+impl ValidateDraftOperation {
+    pub fn new(auth: &AuthContext, draft: Draft) -> Self {
+        Self {
+            auth: auth.clone(),
+            node_id: None,
+            draft,
+            report: DraftReport::default(),
+            stage: DraftStage::Access,
+        }
+    }
+
+    pub fn with_node(mut self, node_id: NodeId) -> Self {
+        self.node_id = Some(node_id);
+        self
+    }
+
+    fn lower(&mut self, tools: &[ToolRecord]) -> Result<Next<DraftReport>, CatalogError> {
+        let (catalog_tools, tool_files) = catalog_tools(tools)?;
+        let uwe_yaml = self.draft.uwe_yaml.clone().unwrap_or_default();
+        self.stage = DraftStage::Lower;
+        Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
+            uwe_yaml,
+            catalog_tools,
+            tool_files,
+        })?))
+    }
+
+    fn check_files(
+        &mut self,
+        files: Vec<SourceFile>,
+        entrypoint: String,
+    ) -> Result<Next<DraftReport>, CatalogError> {
+        let files = checked_files(files, &entrypoint)?;
+        let source = WorkflowSource { files };
+        self.stage = DraftStage::Check(source.clone(), entrypoint.clone());
+        Ok(Next::Call(preflight_call(PreflightKind::Check {
+            source,
+            language: self.draft.language.contract(),
+            entrypoint,
+        })?))
+    }
+
+    fn check(&mut self) -> Result<Next<DraftReport>, CatalogError> {
+        let entrypoint = (self.draft.entrypoint.clone())
+            .ok_or_else(|| CatalogError::Invalid("name the entry file of the files".into()))?;
+        let files = std::mem::take(&mut self.draft.files);
+        self.check_files(files, entrypoint)
+    }
+}
+
+/// The file and language a version is checked and inspected by: a composed version by the wir
+/// it lowered to.
+fn checked_entry(version: &WorkflowVersionRecord) -> (Option<StoredWorkflowLanguage>, String) {
+    let lowered = version.files.iter().any(|path| path == WIR_ENTRY);
+    match version.language {
+        StoredWorkflowLanguage::Uwe if lowered => {
+            (Some(StoredWorkflowLanguage::Wir), WIR_ENTRY.into())
+        }
+        language => (Some(language), version.entrypoint.clone()),
+    }
+}
+
+fn cached(
+    inspection: &WorkflowInspection,
+    facet: Facet,
+) -> Result<Option<FacetValue>, CatalogError> {
+    Ok(match facet {
+        Facet::Check => (inspection.check.as_deref().map(from_text))
+            .transpose()?
+            .map(FacetValue::Check),
+        Facet::Schema => (inspection.schema.as_deref().map(from_text))
+            .transpose()?
+            .map(FacetValue::Schema),
+        Facet::Graph => (inspection.graph.as_deref().map(from_text))
+            .transpose()?
+            .map(FacetValue::Graph),
+        Facet::Tools => (inspection.tools.as_deref().map(from_text))
+            .transpose()?
+            .map(FacetValue::Tools),
+    })
 }
