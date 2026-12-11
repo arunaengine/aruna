@@ -37,26 +37,272 @@ use super::super::offered_directory::{ObservationScope, OfferedDirectoryError};
 
 type OfferError = OfferedDirectoryError;
 
-/// The binding a served object carries: the offered bucket and the file's path inside it. The
-/// root is deliberately absent.
-fn offered_binding(bucket: &str, path: &str, node_id: NodeId) -> VersionSourceBinding {
-    VersionSourceBinding {
-        strategy: StagingStrategy::Reference,
-        descriptor: PortableSourceDescriptor {
-            kind: SourceConnectorKind::LocalDirectory,
-            public_config: HashMap::from([(
-                OFFERED_DIRECTORY_BUCKET.to_string(),
-                bucket.to_string(),
-            )]),
-            source_path: path.to_string(),
-            version_selector: None,
-            capabilities: Vec::new(),
-            origin_node_id: Some(node_id),
-            namespace: None,
-            root: None,
-        },
-        connector_id: None,
-        mirrors: Vec::new(),
+/// Records one file. An unchanged file keeps its version, so offering a directory again does
+/// not churn the identities realm nodes already reference. Outputs the file's version.
+#[derive(Debug, PartialEq)]
+pub(in crate::staging) struct ObserveFileOperation {
+    scope: ObservationScope,
+    path: String,
+    binding: VersionSourceBinding,
+    metadata: SourceMetadata,
+    rows: CurrentRows,
+    version_id: Option<Ulid>,
+    change: Option<VersionChange>,
+    now_ms: u64,
+    mint: IdMint,
+    rolled_back: bool,
+}
+
+type ObserveTurn = Result<Next<Ulid>, OfferError>;
+
+impl Operation for ObserveFileOperation {
+    type Output = Ulid;
+    type Error = OfferError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.change.is_some() && !self.rolled_back {
+            return crate::s3::observe_heads(&self.scope.bucket, vec![self.path.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn first(&mut self) -> ObserveTurn {
+        let call = CurrentRows::first(&self.scope.bucket, &self.path)?;
+        Ok(Next::Call(call))
+    }
+
+    fn next(&mut self, result: IoResult) -> ObserveTurn {
+        if let Some(change) = self.change.as_mut() {
+            return match change.advance(result)? {
+                Some(call) => Ok(Next::Call(call)),
+                None => {
+                    let output = self.version_id.ok_or(IoError::Unfinished)?;
+                    let calls =
+                        crate::s3::observe_heads(&self.scope.bucket, vec![self.path.clone()])
+                            .into_iter()
+                            .collect();
+                    Ok(Next::Then { output, calls })
+                }
+            };
+        }
+        if self.rows.pointer_read {
+            let existing = CurrentRows::version(result)?;
+            return self.decide(existing);
+        }
+        match self.rows.pointer(&self.scope.bucket, &self.path, result)? {
+            Some(call) => Ok(Next::Call(call)),
+            None => self.decide(None),
+        }
+    }
+}
+
+impl ObserveFileOperation {
+    pub(in crate::staging) fn new(scope: ObservationScope, entry: &SourceEntry) -> Self {
+        Self {
+            now_ms: 0,
+            mint: IdMint::default(),
+            binding: offered_binding(&scope.bucket, &entry.path, scope.node_id),
+            metadata: entry_metadata(entry),
+            path: entry.path.clone(),
+            scope,
+            rows: CurrentRows::default(),
+            version_id: None,
+            change: None,
+            rolled_back: false,
+        }
+    }
+
+    fn unchanged(&self, existing: Option<&BlobVersion>) -> bool {
+        matches!(
+            existing,
+            Some(BlobVersion {
+                state: BlobVersionState::Reference { source, cached_metadata, .. },
+                ..
+            }) if *source == self.binding
+                && cached_metadata.observation_fingerprint()
+                    == self.metadata.observation_fingerprint()
+        )
+    }
+
+    fn decide(&mut self, existing: Option<BlobVersion>) -> ObserveTurn {
+        let pointer = self.rows.pointer.as_ref();
+        if let Some(pointer) = pointer.filter(|_| self.unchanged(existing.as_ref())) {
+            return Ok(Next::Done(pointer.version_id));
+        }
+        let scope = &self.scope;
+        let version_id = self.mint.mint(self.now_ms);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
+        let uploaded = SourceEvent::data_uploaded(
+            (scope.realm_id, scope.group_id, scope.node_id),
+            (&scope.bucket, &self.path),
+            version_id,
+            Some(scope.user_id),
+            self.now_ms,
+        );
+        let version = BlobVersion::reference(
+            self.binding.clone(),
+            self.metadata.clone(),
+            now,
+            scope.user_id,
+            now,
+        );
+        let key = VersionKey::new(&scope.bucket, &self.path, version_id);
+        let write = journaled(write_version_effect(&key, &version)?, &uploaded)?;
+        // Charge the current observation and release the observation it replaces.
+        let live = existing.filter(|version| !version.is_deleted());
+        let released = (live.as_ref())
+            .and_then(|version| version.offered_size(&scope.bucket, &self.path))
+            .unwrap_or(0);
+        let delta = UsageDelta {
+            objects: i128::from(u8::from(live.is_none())),
+            referenced_bytes: i128::from(self.metadata.content_length) - i128::from(released),
+            ..Default::default()
+        };
+        let usage = UsageCounterUpdate::for_group(scope.group_id, delta)
+            .in_bucket(&scope.bucket, RowChange::AddedVersion);
+        let usage = (usage, self.mint.mint(self.now_ms));
+        let head = (pointer, version_id, Some(self.mint.mint(self.now_ms)));
+        let watch = self.rows.watch_present;
+        let mut change = VersionChange::new(scope, &self.path, head, write, watch, usage)?;
+        let call = change.next_call().ok_or(IoError::Unfinished)?;
+        self.version_id = Some(version_id);
+        self.change = Some(change);
+        Ok(Next::Call(call))
+    }
+}
+
+/// Writes a delete marker over one observation; `true` when it removed a live object.
+#[derive(Debug, PartialEq)]
+pub(in crate::staging) struct TombstoneOperation {
+    scope: ObservationScope,
+    key: String,
+    rows: CurrentRows,
+    change: Option<VersionChange>,
+    now_ms: u64,
+    mint: IdMint,
+    rolled_back: bool,
+}
+
+type TombstoneTurn = Result<Next<bool>, OfferError>;
+
+impl Operation for TombstoneOperation {
+    type Output = bool;
+    type Error = OfferError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.change.is_some() && !self.rolled_back {
+            return crate::s3::observe_heads(&self.scope.bucket, vec![self.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn first(&mut self) -> TombstoneTurn {
+        let call = CurrentRows::first(&self.scope.bucket, &self.key)?;
+        Ok(Next::Call(call))
+    }
+
+    fn next(&mut self, result: IoResult) -> TombstoneTurn {
+        if let Some(change) = self.change.as_mut() {
+            return match change.advance(result)? {
+                Some(call) => Ok(Next::Call(call)),
+                None => {
+                    let calls =
+                        crate::s3::observe_heads(&self.scope.bucket, vec![self.key.clone()])
+                            .into_iter()
+                            .collect();
+                    Ok(Next::Then {
+                        output: true,
+                        calls,
+                    })
+                }
+            };
+        }
+        if self.rows.pointer_read {
+            let existing = CurrentRows::version(result)?;
+            return self.decide(existing);
+        }
+        match self.rows.pointer(&self.scope.bucket, &self.key, result)? {
+            Some(call) => Ok(Next::Call(call)),
+            None => self.decide(None),
+        }
+    }
+}
+
+impl TombstoneOperation {
+    pub(in crate::staging) fn new(scope: ObservationScope, key: String) -> Self {
+        Self {
+            now_ms: 0,
+            mint: IdMint::default(),
+            scope,
+            key,
+            rows: CurrentRows::default(),
+            change: None,
+            rolled_back: false,
+        }
+    }
+
+    fn decide(&mut self, existing: Option<BlobVersion>) -> TombstoneTurn {
+        let Some(live) = existing.filter(|version| !version.is_deleted()) else {
+            return Ok(Next::Done(false));
+        };
+        let scope = &self.scope;
+        let version_id = self.mint.mint(self.now_ms);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
+        let marker = BlobVersion::deleted(now, scope.user_id);
+        let key = VersionKey::new(&scope.bucket, &self.key, version_id);
+        let write = write_version_effect(&key, &marker)?;
+        let size = live.offered_size(&scope.bucket, &self.key).unwrap_or(0);
+        let delta = UsageDelta {
+            objects: -1,
+            referenced_bytes: -i128::from(size),
+            ..Default::default()
+        };
+        let usage = UsageCounterUpdate::for_group(scope.group_id, delta)
+            .in_bucket(&scope.bucket, RowChange::AddedMarker);
+        let pointer = self.rows.pointer.as_ref();
+        let usage = (usage, self.mint.mint(self.now_ms));
+        let head = (pointer, version_id, None);
+        let watch = self.rows.watch_present;
+        let mut change = VersionChange::new(scope, &self.key, head, write, watch, usage)?;
+        let call = change.next_call().ok_or(IoError::Unfinished)?;
+        self.change = Some(change);
+        Ok(Next::Call(call))
     }
 }
 
@@ -66,17 +312,6 @@ pub(in crate::staging) fn entry_fingerprint(entry: &SourceEntry) -> String {
     let size = entry.size.unwrap_or_default();
     let stat = (entry.stat).unwrap_or_else(|| FileStat::partial(size, entry.modified));
     weak_fingerprint(&stat)
-}
-
-fn entry_metadata(entry: &SourceEntry) -> SourceMetadata {
-    SourceMetadata {
-        content_length: entry.size.unwrap_or_default(),
-        content_type: None,
-        etag: Some(entry_fingerprint(entry)),
-        last_modified: entry.modified,
-        source_version: None,
-        digests: Default::default(),
-    }
 }
 
 /// The row writes of one version change, then its usage update.
@@ -206,272 +441,37 @@ impl CurrentRows {
     }
 }
 
-/// Records one file. An unchanged file keeps its version, so offering a directory again does
-/// not churn the identities realm nodes already reference. Outputs the file's version.
-#[derive(Debug, PartialEq)]
-pub(in crate::staging) struct ObserveFileOperation {
-    scope: ObservationScope,
-    path: String,
-    binding: VersionSourceBinding,
-    metadata: SourceMetadata,
-    rows: CurrentRows,
-    version_id: Option<Ulid>,
-    change: Option<VersionChange>,
-    now_ms: u64,
-    mint: IdMint,
-    rolled_back: bool,
-}
-
-type ObserveTurn = Result<Next<Ulid>, OfferError>;
-
-impl ObserveFileOperation {
-    pub(in crate::staging) fn new(scope: ObservationScope, entry: &SourceEntry) -> Self {
-        Self {
-            now_ms: 0,
-            mint: IdMint::default(),
-            binding: offered_binding(&scope.bucket, &entry.path, scope.node_id),
-            metadata: entry_metadata(entry),
-            path: entry.path.clone(),
-            scope,
-            rows: CurrentRows::default(),
-            version_id: None,
-            change: None,
-            rolled_back: false,
-        }
-    }
-
-    fn unchanged(&self, existing: Option<&BlobVersion>) -> bool {
-        matches!(
-            existing,
-            Some(BlobVersion {
-                state: BlobVersionState::Reference { source, cached_metadata, .. },
-                ..
-            }) if *source == self.binding
-                && cached_metadata.observation_fingerprint()
-                    == self.metadata.observation_fingerprint()
-        )
-    }
-
-    fn decide(&mut self, existing: Option<BlobVersion>) -> ObserveTurn {
-        let pointer = self.rows.pointer.as_ref();
-        if let Some(pointer) = pointer.filter(|_| self.unchanged(existing.as_ref())) {
-            return Ok(Next::Done(pointer.version_id));
-        }
-        let scope = &self.scope;
-        let version_id = self.mint.mint(self.now_ms);
-        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        let uploaded = SourceEvent::data_uploaded(
-            (scope.realm_id, scope.group_id, scope.node_id),
-            (&scope.bucket, &self.path),
-            version_id,
-            Some(scope.user_id),
-            self.now_ms,
-        );
-        let version = BlobVersion::reference(
-            self.binding.clone(),
-            self.metadata.clone(),
-            now,
-            scope.user_id,
-            now,
-        );
-        let key = VersionKey::new(&scope.bucket, &self.path, version_id);
-        let write = journaled(write_version_effect(&key, &version)?, &uploaded)?;
-        // Charge the current observation and release the observation it replaces.
-        let live = existing.filter(|version| !version.is_deleted());
-        let released = (live.as_ref())
-            .and_then(|version| version.offered_size(&scope.bucket, &self.path))
-            .unwrap_or(0);
-        let delta = UsageDelta {
-            objects: i128::from(u8::from(live.is_none())),
-            referenced_bytes: i128::from(self.metadata.content_length) - i128::from(released),
-            ..Default::default()
-        };
-        let usage = UsageCounterUpdate::for_group(scope.group_id, delta)
-            .in_bucket(&scope.bucket, RowChange::AddedVersion);
-        let usage = (usage, self.mint.mint(self.now_ms));
-        let head = (pointer, version_id, Some(self.mint.mint(self.now_ms)));
-        let watch = self.rows.watch_present;
-        let mut change = VersionChange::new(scope, &self.path, head, write, watch, usage)?;
-        let call = change.next_call().ok_or(IoError::Unfinished)?;
-        self.version_id = Some(version_id);
-        self.change = Some(change);
-        Ok(Next::Call(call))
+/// The binding a served object carries: the offered bucket and the file's path inside it. The
+/// root is deliberately absent.
+fn offered_binding(bucket: &str, path: &str, node_id: NodeId) -> VersionSourceBinding {
+    VersionSourceBinding {
+        strategy: StagingStrategy::Reference,
+        descriptor: PortableSourceDescriptor {
+            kind: SourceConnectorKind::LocalDirectory,
+            public_config: HashMap::from([(
+                OFFERED_DIRECTORY_BUCKET.to_string(),
+                bucket.to_string(),
+            )]),
+            source_path: path.to_string(),
+            version_selector: None,
+            capabilities: Vec::new(),
+            origin_node_id: Some(node_id),
+            namespace: None,
+            root: None,
+        },
+        connector_id: None,
+        mirrors: Vec::new(),
     }
 }
 
-impl Operation for ObserveFileOperation {
-    type Output = Ulid;
-    type Error = OfferError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.change.is_some() && !self.rolled_back {
-            return crate::s3::observe_heads(&self.scope.bucket, vec![self.path.clone()])
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn first(&mut self) -> ObserveTurn {
-        let call = CurrentRows::first(&self.scope.bucket, &self.path)?;
-        Ok(Next::Call(call))
-    }
-
-    fn next(&mut self, result: IoResult) -> ObserveTurn {
-        if let Some(change) = self.change.as_mut() {
-            return match change.advance(result)? {
-                Some(call) => Ok(Next::Call(call)),
-                None => {
-                    let output = self.version_id.ok_or(IoError::Unfinished)?;
-                    let calls =
-                        crate::s3::observe_heads(&self.scope.bucket, vec![self.path.clone()])
-                            .into_iter()
-                            .collect();
-                    Ok(Next::Then { output, calls })
-                }
-            };
-        }
-        if self.rows.pointer_read {
-            let existing = CurrentRows::version(result)?;
-            return self.decide(existing);
-        }
-        match self.rows.pointer(&self.scope.bucket, &self.path, result)? {
-            Some(call) => Ok(Next::Call(call)),
-            None => self.decide(None),
-        }
-    }
-}
-
-/// Writes a delete marker over one observation; `true` when it removed a live object.
-#[derive(Debug, PartialEq)]
-pub(in crate::staging) struct TombstoneOperation {
-    scope: ObservationScope,
-    key: String,
-    rows: CurrentRows,
-    change: Option<VersionChange>,
-    now_ms: u64,
-    mint: IdMint,
-    rolled_back: bool,
-}
-
-type TombstoneTurn = Result<Next<bool>, OfferError>;
-
-impl TombstoneOperation {
-    pub(in crate::staging) fn new(scope: ObservationScope, key: String) -> Self {
-        Self {
-            now_ms: 0,
-            mint: IdMint::default(),
-            scope,
-            key,
-            rows: CurrentRows::default(),
-            change: None,
-            rolled_back: false,
-        }
-    }
-
-    fn decide(&mut self, existing: Option<BlobVersion>) -> TombstoneTurn {
-        let Some(live) = existing.filter(|version| !version.is_deleted()) else {
-            return Ok(Next::Done(false));
-        };
-        let scope = &self.scope;
-        let version_id = self.mint.mint(self.now_ms);
-        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        let marker = BlobVersion::deleted(now, scope.user_id);
-        let key = VersionKey::new(&scope.bucket, &self.key, version_id);
-        let write = write_version_effect(&key, &marker)?;
-        let size = live.offered_size(&scope.bucket, &self.key).unwrap_or(0);
-        let delta = UsageDelta {
-            objects: -1,
-            referenced_bytes: -i128::from(size),
-            ..Default::default()
-        };
-        let usage = UsageCounterUpdate::for_group(scope.group_id, delta)
-            .in_bucket(&scope.bucket, RowChange::AddedMarker);
-        let pointer = self.rows.pointer.as_ref();
-        let usage = (usage, self.mint.mint(self.now_ms));
-        let head = (pointer, version_id, None);
-        let watch = self.rows.watch_present;
-        let mut change = VersionChange::new(scope, &self.key, head, write, watch, usage)?;
-        let call = change.next_call().ok_or(IoError::Unfinished)?;
-        self.change = Some(change);
-        Ok(Next::Call(call))
-    }
-}
-
-impl Operation for TombstoneOperation {
-    type Output = bool;
-    type Error = OfferError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.change.is_some() && !self.rolled_back {
-            return crate::s3::observe_heads(&self.scope.bucket, vec![self.key.clone()])
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn first(&mut self) -> TombstoneTurn {
-        let call = CurrentRows::first(&self.scope.bucket, &self.key)?;
-        Ok(Next::Call(call))
-    }
-
-    fn next(&mut self, result: IoResult) -> TombstoneTurn {
-        if let Some(change) = self.change.as_mut() {
-            return match change.advance(result)? {
-                Some(call) => Ok(Next::Call(call)),
-                None => {
-                    let calls =
-                        crate::s3::observe_heads(&self.scope.bucket, vec![self.key.clone()])
-                            .into_iter()
-                            .collect();
-                    Ok(Next::Then {
-                        output: true,
-                        calls,
-                    })
-                }
-            };
-        }
-        if self.rows.pointer_read {
-            let existing = CurrentRows::version(result)?;
-            return self.decide(existing);
-        }
-        match self.rows.pointer(&self.scope.bucket, &self.key, result)? {
-            Some(call) => Ok(Next::Call(call)),
-            None => self.decide(None),
-        }
+fn entry_metadata(entry: &SourceEntry) -> SourceMetadata {
+    SourceMetadata {
+        content_length: entry.size.unwrap_or_default(),
+        content_type: None,
+        etag: Some(entry_fingerprint(entry)),
+        last_modified: entry.modified,
+        source_version: None,
+        digests: Default::default(),
     }
 }
 
