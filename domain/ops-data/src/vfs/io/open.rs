@@ -65,26 +65,6 @@ pub struct OpenResult {
     pub grant: VfsGrant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenStep {
-    Authorize,
-    Permit,
-    Rows,
-    Probe,
-    Staged,
-    Witness,
-    Instance,
-    Version,
-    Location,
-    Watch,
-    Opened,
-    Handle,
-    Synced,
-    Bound,
-}
-
-type OpenTurn = Result<Next<OpenResult>, VfsError>;
-
 /// Opens or creates one name: live admission, path projection under the namespace permit, a
 /// create-only watch token for a new name and a durable handle where NFS needs stability.
 #[derive(Debug, PartialEq)]
@@ -113,6 +93,144 @@ pub struct VfsOpenOperation {
     canonical: Option<DirectoryWitness>,
     /// Kept with the handle of a file this open creates.
     exclusive_create: Option<ExclusiveCreate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenStep {
+    Authorize,
+    Permit,
+    Rows,
+    Probe,
+    Staged,
+    Witness,
+    Instance,
+    Version,
+    Location,
+    Watch,
+    Opened,
+    Handle,
+    Synced,
+    Bound,
+}
+
+type OpenTurn = Result<Next<OpenResult>, VfsError>;
+
+impl Operation for VfsOpenOperation {
+    type Output = OpenResult;
+    type Error = VfsError;
+
+    fn first(&mut self) -> OpenTurn {
+        let access = match self.input.write || self.input.create {
+            true => VfsAccess::Put,
+            false => VfsAccess::Head,
+        };
+        let bucket = self.bucket();
+        let request = VfsRequest::new(access, &bucket, Some(&self.input.key));
+        let call = authorize_call(&self.input.context, request);
+        self.call(OpenStep::Authorize, call)
+    }
+
+    fn next(&mut self, result: IoResult) -> OpenTurn {
+        match self.step {
+            OpenStep::Authorize => {
+                self.grant = Some(grant_of(result)?);
+                let scope = self.scope()?;
+                self.call(
+                    OpenStep::Permit,
+                    vfs_call(VfsEffect::AcquirePermit { scope }),
+                )
+            }
+            OpenStep::Permit => {
+                self.held.permit_taken(result)?;
+                let (bucket, key) = (self.bucket(), self.input.key.clone());
+                let mut reads = name_reads(&bucket, &key)?;
+                reads.push((
+                    BLOB_HEAD_KEYSPACE,
+                    super::super::head_key(&bucket, &marker_key(&key))?,
+                ));
+                self.call(OpenStep::Rows, IoCall::Read(reads))
+            }
+            OpenStep::Rows => self.rows_read(result),
+            OpenStep::Probe => self.probed(result),
+            OpenStep::Staged => self.staged_read(result),
+            OpenStep::Witness => match grant_of(result) {
+                Ok(_) => {
+                    let witness = self.canonical.clone().ok_or(VfsError::NotFound)?;
+                    self.identity = Some(HandleIdentity::Directory(witness));
+                    self.open_instance()
+                }
+                Err(VfsError::Denied) => self.next_witness(),
+                Err(error) => Err(error),
+            },
+            OpenStep::Instance => self.instance_read(result),
+            OpenStep::Version => self.version_read(result),
+            OpenStep::Location => self.location_read(result),
+            OpenStep::Watch => {
+                result.child::<(), VfsError>()??;
+                self.open_instance()
+            }
+            OpenStep::Opened => self.instance_opened(result),
+            OpenStep::Handle => {
+                self.handle = Some(result.child::<HandleAllocation, VfsError>()??);
+                self.call(OpenStep::Synced, IoCall::Sync)
+            }
+            OpenStep::Synced => {
+                result.done()?;
+                let (instance_id, _, _, _) = self.opened.ok_or(VfsError::NotFound)?;
+                let request = RebindRequest {
+                    scope: self.scope()?,
+                    instance_id,
+                    key: self.input.key.clone(),
+                    handle_id: self.handle.map(|handle| handle.handle_id),
+                    identity: self.identity.clone().ok_or(VfsError::NotFound)?,
+                    base_size: None,
+                    clear_dirty: false,
+                    stage_id: None,
+                    generation: None,
+                    base_version: self.base_version,
+                    expected_edit: None,
+                };
+                self.call(
+                    OpenStep::Bound,
+                    vfs_call(VfsEffect::RebindInstance(request)),
+                )
+            }
+            OpenStep::Bound => match vfs_event(result)? {
+                VfsEvent::Instance(Some(summary)) => {
+                    if let Some((_, _, _, change)) = &mut self.opened {
+                        *change = summary.change;
+                    }
+                    self.finish()
+                }
+                other => Err(unexpected(&other)),
+            },
+        }
+    }
+
+    /// Releases the permit and closes an open this run registered but could not finish.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let mut calls = Vec::new();
+        if self.opened.take().is_some()
+            && let Ok(scope) = self.scope()
+        {
+            let open_id = self.input.open_id;
+            calls.push(vfs_call(VfsEffect::CloseOpen {
+                scope,
+                open_id,
+                detach_unstable: false,
+            }));
+        }
+        calls.extend(self.held.release());
+        calls
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl VfsOpenOperation {
@@ -429,130 +547,6 @@ impl VfsOpenOperation {
     }
 }
 
-impl Operation for VfsOpenOperation {
-    type Output = OpenResult;
-    type Error = VfsError;
-
-    fn first(&mut self) -> OpenTurn {
-        let access = match self.input.write || self.input.create {
-            true => VfsAccess::Put,
-            false => VfsAccess::Head,
-        };
-        let bucket = self.bucket();
-        let request = VfsRequest::new(access, &bucket, Some(&self.input.key));
-        let call = authorize_call(&self.input.context, request);
-        self.call(OpenStep::Authorize, call)
-    }
-
-    fn next(&mut self, result: IoResult) -> OpenTurn {
-        match self.step {
-            OpenStep::Authorize => {
-                self.grant = Some(grant_of(result)?);
-                let scope = self.scope()?;
-                self.call(
-                    OpenStep::Permit,
-                    vfs_call(VfsEffect::AcquirePermit { scope }),
-                )
-            }
-            OpenStep::Permit => {
-                self.held.permit_taken(result)?;
-                let (bucket, key) = (self.bucket(), self.input.key.clone());
-                let mut reads = name_reads(&bucket, &key)?;
-                reads.push((
-                    BLOB_HEAD_KEYSPACE,
-                    super::super::head_key(&bucket, &marker_key(&key))?,
-                ));
-                self.call(OpenStep::Rows, IoCall::Read(reads))
-            }
-            OpenStep::Rows => self.rows_read(result),
-            OpenStep::Probe => self.probed(result),
-            OpenStep::Staged => self.staged_read(result),
-            OpenStep::Witness => match grant_of(result) {
-                Ok(_) => {
-                    let witness = self.canonical.clone().ok_or(VfsError::NotFound)?;
-                    self.identity = Some(HandleIdentity::Directory(witness));
-                    self.open_instance()
-                }
-                Err(VfsError::Denied) => self.next_witness(),
-                Err(error) => Err(error),
-            },
-            OpenStep::Instance => self.instance_read(result),
-            OpenStep::Version => self.version_read(result),
-            OpenStep::Location => self.location_read(result),
-            OpenStep::Watch => {
-                result.child::<(), VfsError>()??;
-                self.open_instance()
-            }
-            OpenStep::Opened => self.instance_opened(result),
-            OpenStep::Handle => {
-                self.handle = Some(result.child::<HandleAllocation, VfsError>()??);
-                self.call(OpenStep::Synced, IoCall::Sync)
-            }
-            OpenStep::Synced => {
-                result.done()?;
-                let (instance_id, _, _, _) = self.opened.ok_or(VfsError::NotFound)?;
-                let request = RebindRequest {
-                    scope: self.scope()?,
-                    instance_id,
-                    key: self.input.key.clone(),
-                    handle_id: self.handle.map(|handle| handle.handle_id),
-                    identity: self.identity.clone().ok_or(VfsError::NotFound)?,
-                    base_size: None,
-                    clear_dirty: false,
-                    stage_id: None,
-                    generation: None,
-                    base_version: self.base_version,
-                    expected_edit: None,
-                };
-                self.call(
-                    OpenStep::Bound,
-                    vfs_call(VfsEffect::RebindInstance(request)),
-                )
-            }
-            OpenStep::Bound => match vfs_event(result)? {
-                VfsEvent::Instance(Some(summary)) => {
-                    if let Some((_, _, _, change)) = &mut self.opened {
-                        *change = summary.change;
-                    }
-                    self.finish()
-                }
-                other => Err(unexpected(&other)),
-            },
-        }
-    }
-
-    /// Releases the permit and closes an open this run registered but could not finish.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let mut calls = Vec::new();
-        if self.opened.take().is_some()
-            && let Ok(scope) = self.scope()
-        {
-            let open_id = self.input.open_id;
-            calls.push(vfs_call(VfsEffect::CloseOpen {
-                scope,
-                open_id,
-                detach_unstable: false,
-            }));
-        }
-        calls.extend(self.held.release());
-        calls
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WatchStep {
-    Read,
-    Written,
-}
-
 /// Installs the watch token of a new name only while its head is still the exact absent or
 /// marker predecessor and no other token holds the name.
 #[derive(Clone, Debug, PartialEq)]
@@ -564,16 +558,10 @@ pub(crate) struct WatchInstallOperation {
     step: WatchStep,
 }
 
-impl WatchInstallOperation {
-    pub(crate) fn new(bucket: &str, key: &str, token: Ulid, predecessor: Option<Ulid>) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            token,
-            predecessor,
-            step: WatchStep::Read,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchStep {
+    Read,
+    Written,
 }
 
 impl Operation for WatchInstallOperation {
@@ -605,5 +593,17 @@ impl Operation for WatchInstallOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+}
+
+impl WatchInstallOperation {
+    pub(crate) fn new(bucket: &str, key: &str, token: Ulid, predecessor: Option<Ulid>) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            token,
+            predecessor,
+            step: WatchStep::Read,
+        }
     }
 }
