@@ -105,16 +105,9 @@ pub const SUPPORTED_PROFILE_CONSTRAINTS: &[&str] = &[
     "sh:group (annotation)",
 ];
 
-#[derive(Debug, PartialEq)]
-struct ResolvedProfile {
-    /// Absent for a built-in Profile, which no registry row defines.
-    id: Option<Ulid>,
-    requested_iri: String,
-    revision: String,
-    /// Graph the shapes are installed under, unique per Profile revision.
-    shapes_graph_iri: String,
-    shapes: Vec<String>,
-}
+type AssessTurn = Result<Next<MetadataProfilePreview>, MetadataError>;
+
+type StatusTurn = Result<Next<ProfileValidationStatus>, MetadataError>;
 
 /// Which registered Profiles a validation may resolve.
 /// Usability follows the registry row alone: group-mates, then everyone once
@@ -140,60 +133,6 @@ impl From<Option<GroupId>> for ProfileScope {
     }
 }
 
-pub fn evaluator_name() -> &'static str {
-    EVALUATOR_NAME
-}
-
-pub fn profile_public_iri(profile_id: Ulid) -> String {
-    format!("{PROFILE_PUBLIC_PREFIX}{profile_id}")
-}
-
-pub fn equivalent_profile_iris(iri: &str) -> Vec<String> {
-    profile_from_iri(iri).map_or_else(
-        || vec![iri.to_string()],
-        |profile_id| vec![profile_public_iri(profile_id)],
-    )
-}
-
-fn untagged_without_evaluator(error: &MetadataError, jsonld: &str) -> bool {
-    matches!(
-        error,
-        MetadataError::ProfileValidation(findings)
-            if findings
-                .iter()
-                .any(|finding| finding.code == "validator_unavailable")
-    ) && !submission_profile_tag(jsonld)
-}
-
-/// A write refuses exactly what the preview reports: structural violations
-/// first, since a malformed crate makes the Profile findings secondary.
-fn write_verdict(
-    verdict: MetadataProfilePreview,
-) -> Result<ProfileValidationStatus, MetadataError> {
-    if !verdict.structural_violations.is_empty() {
-        return Err(MetadataError::Validation(verdict.structural_violations));
-    }
-    if verdict.status.state == ProfileValidationState::Invalid {
-        return Err(MetadataError::ProfileValidation(verdict.status.findings));
-    }
-    Ok(verdict.status)
-}
-
-/// Findings that make a document invalid, and so keep the render undisplayed.
-pub fn violation_count(status: &ProfileValidationStatus) -> u32 {
-    if status.state != ProfileValidationState::Invalid {
-        return 0;
-    }
-    u32::try_from(
-        status
-            .findings
-            .iter()
-            .filter(|finding| finding.severity == ProfileValidationSeverity::Violation)
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
-
 /// The verdict a create or replace would enforce for an unsaved draft.
 #[derive(Debug, PartialEq)]
 pub struct MetadataProfilePreview {
@@ -206,223 +145,6 @@ impl MetadataProfilePreview {
         self.structural_violations.is_empty()
             && self.status.state != ProfileValidationState::Invalid
     }
-}
-
-struct ProfileAssessment {
-    findings: Vec<ProfileValidationFinding>,
-    structural: Vec<MetadataValidationViolation>,
-}
-
-fn shacl_assessment(report: ProfileShaclReport, profile_revision: &str) -> ProfileAssessment {
-    ProfileAssessment {
-        findings: report
-            .results
-            .iter()
-            .map(|result| constraint_finding(result, profile_revision))
-            .collect(),
-        structural: report
-            .structural
-            .into_iter()
-            .map(MetadataValidationViolation::from)
-            .collect(),
-    }
-}
-
-fn constraint_finding(
-    result: &ShaclValidationResult,
-    profile_revision: &str,
-) -> ProfileValidationFinding {
-    let component = constraint_term(&result.source_constraint_component);
-    ProfileValidationFinding {
-        code: "constraint_violation".to_string(),
-        severity: finding_severity(&result.severity.0),
-        focus_node: Some(crate_local(&result.focus_node.0)),
-        path: result.result_path.as_deref().map(crate_local),
-        rule: component.as_ref().map_or_else(
-            || result.source_constraint_component.clone(),
-            |component| format!("{SH}{component}"),
-        ),
-        message: result.messages.first().map_or_else(
-            || default_message(component.as_deref().unwrap_or_default()).to_string(),
-            |message| message.text.clone(),
-        ),
-        profile_revision: Some(profile_revision.to_string()),
-        completeness: ProfileValidationCompleteness::Complete,
-    }
-}
-
-/// `sh:MinCountConstraintComponent` reports as the `sh:minCount` rule.
-fn constraint_term(component: &str) -> Option<String> {
-    let local = component
-        .strip_prefix(SH)?
-        .strip_suffix("ConstraintComponent")?;
-    let mut characters = local.chars();
-    let first = characters.next()?;
-    Some(format!("{}{}", first.to_lowercase(), characters.as_str()))
-}
-
-fn finding_severity(severity: &str) -> ProfileValidationSeverity {
-    match decode_term(severity).strip_prefix(SH) {
-        Some("Warning") => ProfileValidationSeverity::Warning,
-        Some("Info" | "Debug" | "Trace") => ProfileValidationSeverity::Info,
-        _ => ProfileValidationSeverity::Violation,
-    }
-}
-
-/// Craqle reports terms in N-Triples form; IRIs arrive in angle brackets.
-fn decode_term(term: &str) -> String {
-    term.strip_prefix('<')
-        .and_then(|rest| rest.strip_suffix('>'))
-        .unwrap_or(term)
-        .to_string()
-}
-
-/// Reports the crate root as `./` so a caller can locate the entity in the
-/// document it submitted rather than in the validation store.
-fn crate_local(term: &str) -> String {
-    let decoded = decode_term(term);
-    if decoded == VALIDATION_GRAPH_IRI {
-        "./".to_string()
-    } else {
-        decoded
-    }
-}
-
-fn single_profile_tag(
-    data: &Dataset,
-    root: &NamedOrBlankNode,
-) -> Result<Option<String>, MetadataError> {
-    let mut tags = profile_tags(data, root);
-    match tags.len() {
-        0 => Ok(None),
-        1 => Ok(tags.pop()),
-        _ => Err(MetadataError::ProfileValidation(vec![unsupported_finding(
-            "multiple_profile_tags",
-            "multiple root conformsTo Profile tags are not supported by the revision-bound status contract"
-                .to_string(),
-            None,
-        )])),
-    }
-}
-
-fn shacl_failure(error: ProfileShaclError, profile_revision: Option<&str>) -> MetadataError {
-    match error {
-        ProfileShaclError::InvalidInput { message } => MetadataError::InvalidInput(message),
-        other => unavailable_error(
-            "validator_unavailable",
-            &other.to_string(),
-            profile_revision,
-        ),
-    }
-}
-
-fn profiled_status(
-    document_id: Ulid,
-    profile: &ResolvedProfile,
-    findings: Vec<ProfileValidationFinding>,
-    validated_at_ms: u64,
-) -> ProfileValidationStatus {
-    let invalid = findings
-        .iter()
-        .any(|finding| finding.severity == ProfileValidationSeverity::Violation);
-    let completeness = if findings
-        .iter()
-        .any(|finding| finding.completeness == ProfileValidationCompleteness::Incomplete)
-    {
-        ProfileValidationCompleteness::Incomplete
-    } else {
-        ProfileValidationCompleteness::Complete
-    };
-    ProfileValidationStatus {
-        document_id,
-        dataset_revision: Ulid::nil(),
-        state: if invalid {
-            ProfileValidationState::Invalid
-        } else {
-            ProfileValidationState::Valid
-        },
-        profile_id: profile.id,
-        profile_iri: Some(profile.requested_iri.clone()),
-        profile_revision: Some(profile.revision.clone()),
-        evaluator: EVALUATOR_NAME.to_string(),
-        validated_at_ms: Some(validated_at_ms),
-        findings,
-        completeness,
-        stale_reason: None,
-        dataset_digest: None,
-    }
-}
-
-/// The verdict a create or replace enforces. An untagged crate never depended on the evaluator,
-/// so a node without one keeps accepting it instead of refusing every write.
-pub fn submission_verdict(
-    assessed: Result<MetadataProfilePreview, MetadataError>,
-    document_id: Ulid,
-    jsonld: &str,
-) -> Result<ProfileValidationStatus, MetadataError> {
-    match assessed {
-        Ok(verdict) => write_verdict(verdict),
-        Err(error) if untagged_without_evaluator(&error, jsonld) => {
-            Ok(not_profiled_status(document_id))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Profile verdict for a merged render. A merge is never rejected, so an evaluator that cannot
-/// answer reports stale rather than failing the job.
-pub fn render_verdict(
-    assessed: Result<MetadataProfilePreview, MetadataError>,
-    document_id: Ulid,
-) -> ProfileValidationStatus {
-    match assessed {
-        Ok(preview) => preview.status,
-        Err(MetadataError::ProfileValidation(findings)) => {
-            let mut status = stale_status(document_id, "profile_unavailable");
-            status.findings = findings;
-            status
-        }
-        Err(error) => stale_status(document_id, &error.to_string()),
-    }
-}
-
-/// The status of an explicit Profile check; structural crate violations are findings too.
-pub fn profile_verdict(preview: MetadataProfilePreview) -> ProfileValidationStatus {
-    let mut status = preview.status;
-    if !preview.structural_violations.is_empty() {
-        status.state = ProfileValidationState::Invalid;
-    }
-    status
-        .findings
-        .extend(preview.structural_violations.into_iter().map(|violation| {
-            ProfileValidationFinding {
-                code: violation.code,
-                severity: ProfileValidationSeverity::Violation,
-                focus_node: Some(violation.entity_id.unwrap_or_else(|| "./".into())),
-                path: Some(violation.pointer).filter(|pointer| !pointer.is_empty()),
-                rule: "structural".into(),
-                message: violation.message,
-                profile_revision: status.profile_revision.clone(),
-                completeness: ProfileValidationCompleteness::Complete,
-            }
-        }));
-    status
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum AssessStage {
-    /// Running the structural pass of an untagged crate.
-    Structure,
-    /// Reading the registry row of a registered Profile.
-    Registry,
-    /// Looking for the Profile revision's shapes in this node's cache.
-    Cached,
-    /// Fetching the Profile revision from a holder.
-    Export,
-    /// Keeping the fetched shapes.
-    Store,
-    /// Evaluating the crate against the shapes.
-    Evaluate,
 }
 
 /// Assesses one crate against the Profile it names, or a given Profile: the Profile findings,
@@ -445,7 +167,80 @@ pub struct ProfileAssessOperation {
     now_ms: u64,
 }
 
-type AssessTurn = Result<Next<MetadataProfilePreview>, MetadataError>;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AssessStage {
+    /// Running the structural pass of an untagged crate.
+    Structure,
+    /// Reading the registry row of a registered Profile.
+    Registry,
+    /// Looking for the Profile revision's shapes in this node's cache.
+    Cached,
+    /// Fetching the Profile revision from a holder.
+    Export,
+    /// Keeping the fetched shapes.
+    Store,
+    /// Evaluating the crate against the shapes.
+    Evaluate,
+}
+
+#[derive(Debug, PartialEq)]
+struct ResolvedProfile {
+    /// Absent for a built-in Profile, which no registry row defines.
+    id: Option<Ulid>,
+    requested_iri: String,
+    revision: String,
+    /// Graph the shapes are installed under, unique per Profile revision.
+    shapes_graph_iri: String,
+    shapes: Vec<String>,
+}
+
+impl Operation for ProfileAssessOperation {
+    type Output = MetadataProfilePreview;
+    type Error = MetadataError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> AssessTurn {
+        if let Some(iri) = self.forced.clone() {
+            return self.resolve(iri);
+        }
+        let (data, root) = data_graph(&self.jsonld)?;
+        if let Some(requested_iri) = single_profile_tag(&data, &root)? {
+            return self.resolve(requested_iri);
+        }
+        if !self.structural {
+            return Ok(Next::Done(MetadataProfilePreview {
+                status: not_profiled_status(self.document_id),
+                structural_violations: Vec::new(),
+            }));
+        }
+        self.stage = AssessStage::Structure;
+        let check = MetadataEffect::CheckStructure {
+            jsonld: self.jsonld.clone(),
+        };
+        Ok(Next::Call(metadata_call(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AssessTurn {
+        match self.stage {
+            AssessStage::Structure => self.structure_checked(result),
+            AssessStage::Registry => self.registry_read(result),
+            AssessStage::Cached => self.cached_read(result),
+            AssessStage::Export => self.export_read(result),
+            AssessStage::Store => {
+                result.event()?;
+                let profile = self
+                    .profile
+                    .take()
+                    .ok_or_else(|| MetadataError::Backend("the Profile is missing".to_string()))?;
+                self.evaluate(profile)
+            }
+            AssessStage::Evaluate => self.evaluated(result),
+        }
+    }
+}
 
 impl ProfileAssessOperation {
     fn new(
@@ -718,85 +513,10 @@ impl ProfileAssessOperation {
     }
 }
 
-/// The report of a structure or Profile check. A node without the graph store has no evaluator.
-fn checked(
-    event: Event,
-    profile_revision: Option<&str>,
-) -> Result<Result<ProfileShaclReport, ProfileShaclError>, MetadataError> {
-    match event {
-        Event::Metadata(MetadataEvent::ProfileChecked { report }) => {
-            Ok(report.map(|report| *report))
-        }
-        Event::Metadata(MetadataEvent::Error { .. }) => Err(unavailable_error(
-            "validator_unavailable",
-            "the profile evaluator is unavailable; retry or remove the Profile tag",
-            profile_revision,
-        )),
-        other => Err(MetadataError::Backend(format!(
-            "unexpected profile check answer: {}",
-            other.label()
-        ))),
-    }
-}
-
-impl Operation for ProfileAssessOperation {
-    type Output = MetadataProfilePreview;
-    type Error = MetadataError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> AssessTurn {
-        if let Some(iri) = self.forced.clone() {
-            return self.resolve(iri);
-        }
-        let (data, root) = data_graph(&self.jsonld)?;
-        if let Some(requested_iri) = single_profile_tag(&data, &root)? {
-            return self.resolve(requested_iri);
-        }
-        if !self.structural {
-            return Ok(Next::Done(MetadataProfilePreview {
-                status: not_profiled_status(self.document_id),
-                structural_violations: Vec::new(),
-            }));
-        }
-        self.stage = AssessStage::Structure;
-        let check = MetadataEffect::CheckStructure {
-            jsonld: self.jsonld.clone(),
-        };
-        Ok(Next::Call(metadata_call(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AssessTurn {
-        match self.stage {
-            AssessStage::Structure => self.structure_checked(result),
-            AssessStage::Registry => self.registry_read(result),
-            AssessStage::Cached => self.cached_read(result),
-            AssessStage::Export => self.export_read(result),
-            AssessStage::Store => {
-                result.event()?;
-                let profile = self
-                    .profile
-                    .take()
-                    .ok_or_else(|| MetadataError::Backend("the Profile is missing".to_string()))?;
-                self.evaluate(profile)
-            }
-            AssessStage::Evaluate => self.evaluated(result),
-        }
-    }
-}
-
 /// Reads the stored validation status of one document.
 #[derive(Debug, PartialEq)]
 pub struct StoredStatusOperation {
     document_id: Ulid,
-}
-
-impl StoredStatusOperation {
-    pub fn new(document_id: Ulid) -> Self {
-        Self { document_id }
-    }
 }
 
 impl Operation for StoredStatusOperation {
@@ -821,11 +541,10 @@ impl Operation for StoredStatusOperation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum StatusStage {
-    Stored,
-    Digest,
-    Profile,
+impl StoredStatusOperation {
+    pub fn new(document_id: Ulid) -> Self {
+        Self { document_id }
+    }
 }
 
 /// The document's validation status, marked stale when the document moved on since, or when its
@@ -837,7 +556,31 @@ pub struct ValidationStatusOperation {
     status: Option<ProfileValidationStatus>,
 }
 
-type StatusTurn = Result<Next<ProfileValidationStatus>, MetadataError>;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StatusStage {
+    Stored,
+    Digest,
+    Profile,
+}
+
+impl Operation for ValidationStatusOperation {
+    type Output = ProfileValidationStatus;
+    type Error = MetadataError;
+
+    fn first(&mut self) -> StatusTurn {
+        Ok(Next::Call(IoCall::child(StoredStatusOperation::new(
+            self.record.document_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> StatusTurn {
+        match self.stage {
+            StatusStage::Stored => self.stored_read(result),
+            StatusStage::Digest => self.digest_read(result),
+            StatusStage::Profile => self.profile_read(result),
+        }
+    }
+}
 
 impl ValidationStatusOperation {
     pub fn new(record: MetadataRegistryRecord) -> Self {
@@ -922,29 +665,14 @@ impl ValidationStatusOperation {
     }
 }
 
-fn mark_stale(status: &mut ProfileValidationStatus, reason: &str) {
-    status.state = ProfileValidationState::Stale;
-    status.completeness = ProfileValidationCompleteness::Incomplete;
-    status.stale_reason = Some(reason.to_string());
-}
-
-impl Operation for ValidationStatusOperation {
-    type Output = ProfileValidationStatus;
-    type Error = MetadataError;
-
-    fn first(&mut self) -> StatusTurn {
-        Ok(Next::Call(IoCall::child(StoredStatusOperation::new(
-            self.record.document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> StatusTurn {
-        match self.stage {
-            StatusStage::Stored => self.stored_read(result),
-            StatusStage::Digest => self.digest_read(result),
-            StatusStage::Profile => self.profile_read(result),
-        }
-    }
+/// Validates the document's displayed revision again and stores the verdict, fenced on that
+/// revision: a document that moved on meanwhile is refused for a retry.
+#[derive(Debug, PartialEq)]
+pub struct RevalidateOperation {
+    local_node: Option<NodeId>,
+    record: MetadataRegistryRecord,
+    stage: RevalidateStage,
+    raw: Option<MetadataRawRevision>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -954,14 +682,25 @@ enum RevalidateStage {
     Commit,
 }
 
-/// Validates the document's displayed revision again and stores the verdict, fenced on that
-/// revision: a document that moved on meanwhile is refused for a retry.
-#[derive(Debug, PartialEq)]
-pub struct RevalidateOperation {
-    local_node: Option<NodeId>,
-    record: MetadataRegistryRecord,
-    stage: RevalidateStage,
-    raw: Option<MetadataRawRevision>,
+impl Operation for RevalidateOperation {
+    type Output = ProfileValidationStatus;
+    type Error = MetadataError;
+
+    fn first(&mut self) -> StatusTurn {
+        Ok(Next::Call(IoCall::child(RawViewOperation::revision(
+            self.record.document_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> StatusTurn {
+        match self.stage {
+            RevalidateStage::Raw => self.raw_read(result),
+            RevalidateStage::Assess => self.assessed(result),
+            RevalidateStage::Commit => Ok(Next::Done(
+                result.child::<ProfileValidationStatus, MetadataError>()??,
+            )),
+        }
+    }
 }
 
 impl RevalidateOperation {
@@ -1028,35 +767,6 @@ impl RevalidateOperation {
     }
 }
 
-impl Operation for RevalidateOperation {
-    type Output = ProfileValidationStatus;
-    type Error = MetadataError;
-
-    fn first(&mut self) -> StatusTurn {
-        Ok(Next::Call(IoCall::child(RawViewOperation::revision(
-            self.record.document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> StatusTurn {
-        match self.stage {
-            RevalidateStage::Raw => self.raw_read(result),
-            RevalidateStage::Assess => self.assessed(result),
-            RevalidateStage::Commit => Ok(Next::Done(
-                result.child::<ProfileValidationStatus, MetadataError>()??,
-            )),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CommitStage {
-    Fence,
-    /// Reading the raw revision again inside the transaction, the way the first read did.
-    Raw(RawViewOperation),
-    Write,
-}
-
 /// Stores a revalidated status in one write transaction, after re-reading the registry row and
 /// the raw revision it was computed for.
 #[derive(Debug, PartialEq)]
@@ -1068,26 +778,12 @@ pub struct RevalidateCommitOperation {
     stage: CommitStage,
 }
 
-impl RevalidateCommitOperation {
-    fn raw_turn(&mut self, turn: Next<RawViewOutput>) -> StatusTurn {
-        let raw = match turn {
-            Next::Call(call) => return Ok(Next::Call(call)),
-            Next::Wait => return Ok(Next::Wait),
-            Next::Done((_, raw))
-            | Next::Then {
-                output: (_, raw), ..
-            } => raw,
-        };
-        let digest = raw.as_ref().and_then(|raw| raw.dataset_digest);
-        let merged = raw.as_ref().and_then(merged_jsonld);
-        if digest != self.digest || merged != self.merged.as_deref() {
-            return Err(revision_changed());
-        }
-        let row = profile_validation_entry(&self.status)
-            .map_err(|error| MetadataError::Backend(error.to_string()))?;
-        self.stage = CommitStage::Write;
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
+#[derive(Debug, PartialEq)]
+enum CommitStage {
+    Fence,
+    /// Reading the raw revision again inside the transaction, the way the first read did.
+    Raw(RawViewOperation),
+    Write,
 }
 
 impl Operation for RevalidateCommitOperation {
@@ -1130,14 +826,134 @@ impl Operation for RevalidateCommitOperation {
     }
 }
 
-fn revision_changed() -> MetadataError {
-    MetadataError::Backend(
-        "metadata revision changed during profile revalidation; retry".to_string(),
+impl RevalidateCommitOperation {
+    fn raw_turn(&mut self, turn: Next<RawViewOutput>) -> StatusTurn {
+        let raw = match turn {
+            Next::Call(call) => return Ok(Next::Call(call)),
+            Next::Wait => return Ok(Next::Wait),
+            Next::Done((_, raw))
+            | Next::Then {
+                output: (_, raw), ..
+            } => raw,
+        };
+        let digest = raw.as_ref().and_then(|raw| raw.dataset_digest);
+        let merged = raw.as_ref().and_then(merged_jsonld);
+        if digest != self.digest || merged != self.merged.as_deref() {
+            return Err(revision_changed());
+        }
+        let row = profile_validation_entry(&self.status)
+            .map_err(|error| MetadataError::Backend(error.to_string()))?;
+        self.stage = CommitStage::Write;
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+}
+
+pub fn evaluator_name() -> &'static str {
+    EVALUATOR_NAME
+}
+
+pub fn profile_public_iri(profile_id: Ulid) -> String {
+    format!("{PROFILE_PUBLIC_PREFIX}{profile_id}")
+}
+
+pub fn equivalent_profile_iris(iri: &str) -> Vec<String> {
+    profile_from_iri(iri).map_or_else(
+        || vec![iri.to_string()],
+        |profile_id| vec![profile_public_iri(profile_id)],
     )
 }
 
-fn merged_jsonld(raw: &MetadataRawRevision) -> Option<&str> {
-    raw.merged.as_ref().map(|merged| merged.jsonld.as_str())
+/// Findings that make a document invalid, and so keep the render undisplayed.
+pub fn violation_count(status: &ProfileValidationStatus) -> u32 {
+    if status.state != ProfileValidationState::Invalid {
+        return 0;
+    }
+    u32::try_from(
+        status
+            .findings
+            .iter()
+            .filter(|finding| finding.severity == ProfileValidationSeverity::Violation)
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The verdict a create or replace enforces. An untagged crate never depended on the evaluator,
+/// so a node without one keeps accepting it instead of refusing every write.
+pub fn submission_verdict(
+    assessed: Result<MetadataProfilePreview, MetadataError>,
+    document_id: Ulid,
+    jsonld: &str,
+) -> Result<ProfileValidationStatus, MetadataError> {
+    match assessed {
+        Ok(verdict) => write_verdict(verdict),
+        Err(error) if untagged_without_evaluator(&error, jsonld) => {
+            Ok(not_profiled_status(document_id))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Profile verdict for a merged render. A merge is never rejected, so an evaluator that cannot
+/// answer reports stale rather than failing the job.
+pub fn render_verdict(
+    assessed: Result<MetadataProfilePreview, MetadataError>,
+    document_id: Ulid,
+) -> ProfileValidationStatus {
+    match assessed {
+        Ok(preview) => preview.status,
+        Err(MetadataError::ProfileValidation(findings)) => {
+            let mut status = stale_status(document_id, "profile_unavailable");
+            status.findings = findings;
+            status
+        }
+        Err(error) => stale_status(document_id, &error.to_string()),
+    }
+}
+
+/// The status of an explicit Profile check; structural crate violations are findings too.
+pub fn profile_verdict(preview: MetadataProfilePreview) -> ProfileValidationStatus {
+    let mut status = preview.status;
+    if !preview.structural_violations.is_empty() {
+        status.state = ProfileValidationState::Invalid;
+    }
+    status
+        .findings
+        .extend(preview.structural_violations.into_iter().map(|violation| {
+            ProfileValidationFinding {
+                code: violation.code,
+                severity: ProfileValidationSeverity::Violation,
+                focus_node: Some(violation.entity_id.unwrap_or_else(|| "./".into())),
+                path: Some(violation.pointer).filter(|pointer| !pointer.is_empty()),
+                rule: "structural".into(),
+                message: violation.message,
+                profile_revision: status.profile_revision.clone(),
+                completeness: ProfileValidationCompleteness::Complete,
+            }
+        }));
+    status
+}
+
+struct ProfileAssessment {
+    findings: Vec<ProfileValidationFinding>,
+    structural: Vec<MetadataValidationViolation>,
+}
+
+fn single_profile_tag(
+    data: &Dataset,
+    root: &NamedOrBlankNode,
+) -> Result<Option<String>, MetadataError> {
+    let mut tags = profile_tags(data, root);
+    match tags.len() {
+        0 => Ok(None),
+        1 => Ok(tags.pop()),
+        _ => Err(MetadataError::ProfileValidation(vec![unsupported_finding(
+            "multiple_profile_tags",
+            "multiple root conformsTo Profile tags are not supported by the revision-bound status contract"
+                .to_string(),
+            None,
+        )])),
+    }
 }
 
 fn profile_from_iri(iri: &str) -> Option<Ulid> {
@@ -1186,6 +1002,102 @@ fn profile_shapes(dataset: &Dataset) -> Result<Vec<String>, String> {
     Ok(shapes)
 }
 
+/// The report of a structure or Profile check. A node without the graph store has no evaluator.
+fn checked(
+    event: Event,
+    profile_revision: Option<&str>,
+) -> Result<Result<ProfileShaclReport, ProfileShaclError>, MetadataError> {
+    match event {
+        Event::Metadata(MetadataEvent::ProfileChecked { report }) => {
+            Ok(report.map(|report| *report))
+        }
+        Event::Metadata(MetadataEvent::Error { .. }) => Err(unavailable_error(
+            "validator_unavailable",
+            "the profile evaluator is unavailable; retry or remove the Profile tag",
+            profile_revision,
+        )),
+        other => Err(MetadataError::Backend(format!(
+            "unexpected profile check answer: {}",
+            other.label()
+        ))),
+    }
+}
+
+fn shacl_assessment(report: ProfileShaclReport, profile_revision: &str) -> ProfileAssessment {
+    ProfileAssessment {
+        findings: report
+            .results
+            .iter()
+            .map(|result| constraint_finding(result, profile_revision))
+            .collect(),
+        structural: report
+            .structural
+            .into_iter()
+            .map(MetadataValidationViolation::from)
+            .collect(),
+    }
+}
+
+fn constraint_finding(
+    result: &ShaclValidationResult,
+    profile_revision: &str,
+) -> ProfileValidationFinding {
+    let component = constraint_term(&result.source_constraint_component);
+    ProfileValidationFinding {
+        code: "constraint_violation".to_string(),
+        severity: finding_severity(&result.severity.0),
+        focus_node: Some(crate_local(&result.focus_node.0)),
+        path: result.result_path.as_deref().map(crate_local),
+        rule: component.as_ref().map_or_else(
+            || result.source_constraint_component.clone(),
+            |component| format!("{SH}{component}"),
+        ),
+        message: result.messages.first().map_or_else(
+            || default_message(component.as_deref().unwrap_or_default()).to_string(),
+            |message| message.text.clone(),
+        ),
+        profile_revision: Some(profile_revision.to_string()),
+        completeness: ProfileValidationCompleteness::Complete,
+    }
+}
+
+/// `sh:MinCountConstraintComponent` reports as the `sh:minCount` rule.
+fn constraint_term(component: &str) -> Option<String> {
+    let local = component
+        .strip_prefix(SH)?
+        .strip_suffix("ConstraintComponent")?;
+    let mut characters = local.chars();
+    let first = characters.next()?;
+    Some(format!("{}{}", first.to_lowercase(), characters.as_str()))
+}
+
+fn finding_severity(severity: &str) -> ProfileValidationSeverity {
+    match decode_term(severity).strip_prefix(SH) {
+        Some("Warning") => ProfileValidationSeverity::Warning,
+        Some("Info" | "Debug" | "Trace") => ProfileValidationSeverity::Info,
+        _ => ProfileValidationSeverity::Violation,
+    }
+}
+
+/// Reports the crate root as `./` so a caller can locate the entity in the
+/// document it submitted rather than in the validation store.
+fn crate_local(term: &str) -> String {
+    let decoded = decode_term(term);
+    if decoded == VALIDATION_GRAPH_IRI {
+        "./".to_string()
+    } else {
+        decoded
+    }
+}
+
+/// Craqle reports terms in N-Triples form; IRIs arrive in angle brackets.
+fn decode_term(term: &str) -> String {
+    term.strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(term)
+        .to_string()
+}
+
 fn default_message(component: &str) -> &'static str {
     match component {
         "minCount" => "fewer values are present than the Profile requires",
@@ -1198,19 +1110,6 @@ fn default_message(component: &str) -> &'static str {
         "hasValue" => "the required value is missing",
         "closed" => "a closed shape contains a property that is not allowed",
         _ => "the submitted crate does not satisfy the Profile constraint",
-    }
-}
-
-fn limit_finding(message: String, profile_revision: &str) -> ProfileValidationFinding {
-    ProfileValidationFinding {
-        code: "validation_limit".to_string(),
-        severity: ProfileValidationSeverity::Violation,
-        focus_node: None,
-        path: None,
-        rule: "validation_limit".to_string(),
-        message,
-        profile_revision: Some(profile_revision.to_string()),
-        completeness: ProfileValidationCompleteness::Incomplete,
     }
 }
 
@@ -1229,6 +1128,73 @@ fn unsupported_finding(
         profile_revision: profile_revision.map(str::to_string),
         completeness: ProfileValidationCompleteness::Incomplete,
     }
+}
+
+fn limit_finding(message: String, profile_revision: &str) -> ProfileValidationFinding {
+    ProfileValidationFinding {
+        code: "validation_limit".to_string(),
+        severity: ProfileValidationSeverity::Violation,
+        focus_node: None,
+        path: None,
+        rule: "validation_limit".to_string(),
+        message,
+        profile_revision: Some(profile_revision.to_string()),
+        completeness: ProfileValidationCompleteness::Incomplete,
+    }
+}
+
+fn shacl_failure(error: ProfileShaclError, profile_revision: Option<&str>) -> MetadataError {
+    match error {
+        ProfileShaclError::InvalidInput { message } => MetadataError::InvalidInput(message),
+        other => unavailable_error(
+            "validator_unavailable",
+            &other.to_string(),
+            profile_revision,
+        ),
+    }
+}
+
+fn profiled_status(
+    document_id: Ulid,
+    profile: &ResolvedProfile,
+    findings: Vec<ProfileValidationFinding>,
+    validated_at_ms: u64,
+) -> ProfileValidationStatus {
+    let invalid = findings
+        .iter()
+        .any(|finding| finding.severity == ProfileValidationSeverity::Violation);
+    let completeness = if findings
+        .iter()
+        .any(|finding| finding.completeness == ProfileValidationCompleteness::Incomplete)
+    {
+        ProfileValidationCompleteness::Incomplete
+    } else {
+        ProfileValidationCompleteness::Complete
+    };
+    ProfileValidationStatus {
+        document_id,
+        dataset_revision: Ulid::nil(),
+        state: if invalid {
+            ProfileValidationState::Invalid
+        } else {
+            ProfileValidationState::Valid
+        },
+        profile_id: profile.id,
+        profile_iri: Some(profile.requested_iri.clone()),
+        profile_revision: Some(profile.revision.clone()),
+        evaluator: EVALUATOR_NAME.to_string(),
+        validated_at_ms: Some(validated_at_ms),
+        findings,
+        completeness,
+        stale_reason: None,
+        dataset_digest: None,
+    }
+}
+
+fn mark_stale(status: &mut ProfileValidationStatus, reason: &str) {
+    status.state = ProfileValidationState::Stale;
+    status.completeness = ProfileValidationCompleteness::Incomplete;
+    status.stale_reason = Some(reason.to_string());
 }
 
 fn profile_not_registered(iri: &str) -> MetadataError {
@@ -1255,6 +1221,40 @@ fn unavailable_error(code: &str, message: &str, revision: Option<&str>) -> Metad
         profile_revision: revision.map(str::to_string),
         completeness: ProfileValidationCompleteness::Incomplete,
     }])
+}
+
+fn merged_jsonld(raw: &MetadataRawRevision) -> Option<&str> {
+    raw.merged.as_ref().map(|merged| merged.jsonld.as_str())
+}
+
+fn revision_changed() -> MetadataError {
+    MetadataError::Backend(
+        "metadata revision changed during profile revalidation; retry".to_string(),
+    )
+}
+
+/// A write refuses exactly what the preview reports: structural violations
+/// first, since a malformed crate makes the Profile findings secondary.
+fn write_verdict(
+    verdict: MetadataProfilePreview,
+) -> Result<ProfileValidationStatus, MetadataError> {
+    if !verdict.structural_violations.is_empty() {
+        return Err(MetadataError::Validation(verdict.structural_violations));
+    }
+    if verdict.status.state == ProfileValidationState::Invalid {
+        return Err(MetadataError::ProfileValidation(verdict.status.findings));
+    }
+    Ok(verdict.status)
+}
+
+fn untagged_without_evaluator(error: &MetadataError, jsonld: &str) -> bool {
+    matches!(
+        error,
+        MetadataError::ProfileValidation(findings)
+            if findings
+                .iter()
+                .any(|finding| finding.code == "validator_unavailable")
+    ) && !submission_profile_tag(jsonld)
 }
 
 #[cfg(test)]
