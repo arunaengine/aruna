@@ -116,31 +116,6 @@ pub fn harvest_outcome(result: Result<HarvestCounts, HarvestFailure>) -> JobRunO
     }
 }
 
-type Turn<T> = Result<Next<T>, HarvestFailure>;
-
-/// What runs after the source row was written.
-#[derive(Debug, PartialEq)]
-enum AfterSave {
-    Listing,
-    NextPage,
-    Finish,
-    Fail(HarvestFailure),
-    /// The provider disowned its token: restart the window once, else fail with this error.
-    Restart(OaiParseError),
-}
-
-#[derive(Debug, PartialEq)]
-enum HarvestStep {
-    Source,
-    Connector,
-    Identify,
-    Save(AfterSave),
-    Gate,
-    Fetch,
-    RecordGate,
-    Record,
-}
-
 /// One harvest: pages through OAI-PMH ListRecords, applies each record through the metadata
 /// write seam with the source's group authority, and advances the cursor. Idempotent by harvest
 /// provenance, so a fenced re-run re-applies nothing.
@@ -170,6 +145,103 @@ pub struct HarvestJobOperation {
     started_ms: Option<u64>,
     now_ms: u64,
     step: HarvestStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum HarvestStep {
+    Source,
+    Connector,
+    Identify,
+    Save(AfterSave),
+    Gate,
+    Fetch,
+    RecordGate,
+    Record,
+}
+
+/// What runs after the source row was written.
+#[derive(Debug, PartialEq)]
+enum AfterSave {
+    Listing,
+    NextPage,
+    Finish,
+    Fail(HarvestFailure),
+    /// The provider disowned its token: restart the window once, else fail with this error.
+    Restart(OaiParseError),
+}
+
+type Turn<T> = Result<Next<T>, HarvestFailure>;
+
+impl Operation for HarvestJobOperation {
+    type Output = HarvestCounts;
+    type Error = HarvestFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.started_ms.get_or_insert(now_ms);
+    }
+
+    fn first(&mut self) -> Turn<HarvestCounts> {
+        Ok(Next::Call(
+            read_source_effect(self.spec.group_id, self.spec.source_id, None).into(),
+        ))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<HarvestCounts> {
+        match std::mem::replace(&mut self.step, HarvestStep::Gate) {
+            HarvestStep::Source => {
+                let source = parse_source_read(result.event()?)
+                    .map_err(read_failure)?
+                    .ok_or_else(|| permanent("harvest source not found"))?;
+                let call = read_connector_effect(source.group_id, source.connector_id, None);
+                self.source = Some(source);
+                self.step = HarvestStep::Connector;
+                Ok(Next::Call(call.into()))
+            }
+            HarvestStep::Connector => {
+                let connector = parse_connector_read(result.event()?)
+                    .map_err(read_failure)?
+                    .ok_or_else(|| permanent("repository connector not found"))?;
+                self.connector(connector)
+            }
+            HarvestStep::Identify => {
+                let granularity = fetched(result)?
+                    .ok()
+                    .and_then(|body| parse_granularity(&body));
+                let Some(granularity) = granularity else {
+                    return self.begin_listing();
+                };
+                let source = self
+                    .source
+                    .as_mut()
+                    .ok_or_else(|| permanent("harvest source not found"))?;
+                source.granularity = Some(granularity);
+                let source = source.clone();
+                self.save_source(&source, AfterSave::Listing)
+            }
+            HarvestStep::Save(then) => {
+                expect_write(result.event()?)?;
+                self.after_save(then)
+            }
+            HarvestStep::Gate => {
+                passed(result)?;
+                self.request_page()
+            }
+            HarvestStep::Fetch => {
+                let body = fetched(result)??;
+                self.take_page(&body)
+            }
+            HarvestStep::RecordGate => {
+                passed(result)?;
+                self.apply_next()
+            }
+            HarvestStep::Record => {
+                let applied = result.child::<RecordApplied, HarvestFailure>()??;
+                self.counts.add(applied);
+                self.next_record()
+            }
+        }
+    }
 }
 
 impl HarvestJobOperation {
@@ -425,117 +497,6 @@ impl HarvestJobOperation {
     }
 }
 
-/// The text of a fetch, or the failure it ended with.
-fn fetched(result: IoResult) -> Result<Result<String, HarvestFailure>, HarvestFailure> {
-    Ok(match remote_answer(result)? {
-        Ok(RemoteAnswer::Text(body)) => Ok(body),
-        Ok(_) => Err(retryable("OAI fetch: unexpected answer")),
-        Err(failure) => Err(remote_failure(failure)),
-    })
-}
-
-fn passed(result: IoResult) -> Result<(), HarvestFailure> {
-    match remote_answer(result)? {
-        Ok(_) => Ok(()),
-        Err(failure) => Err(remote_failure(failure)),
-    }
-}
-
-fn remote_failure(failure: RemoteFailure) -> HarvestFailure {
-    match failure {
-        RemoteFailure::Stopped(StopReason::Cancelled) => HarvestFailure::Cancelled,
-        RemoteFailure::Stopped(StopReason::Interrupted) => HarvestFailure::Interrupted,
-        RemoteFailure::Permanent(message) => permanent(message),
-        RemoteFailure::Retryable(message) => retryable(message),
-        RemoteFailure::Invenio(error) => retryable(error.to_string()),
-    }
-}
-
-impl Operation for HarvestJobOperation {
-    type Output = HarvestCounts;
-    type Error = HarvestFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.started_ms.get_or_insert(now_ms);
-    }
-
-    fn first(&mut self) -> Turn<HarvestCounts> {
-        Ok(Next::Call(
-            read_source_effect(self.spec.group_id, self.spec.source_id, None).into(),
-        ))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<HarvestCounts> {
-        match std::mem::replace(&mut self.step, HarvestStep::Gate) {
-            HarvestStep::Source => {
-                let source = parse_source_read(result.event()?)
-                    .map_err(read_failure)?
-                    .ok_or_else(|| permanent("harvest source not found"))?;
-                let call = read_connector_effect(source.group_id, source.connector_id, None);
-                self.source = Some(source);
-                self.step = HarvestStep::Connector;
-                Ok(Next::Call(call.into()))
-            }
-            HarvestStep::Connector => {
-                let connector = parse_connector_read(result.event()?)
-                    .map_err(read_failure)?
-                    .ok_or_else(|| permanent("repository connector not found"))?;
-                self.connector(connector)
-            }
-            HarvestStep::Identify => {
-                let granularity = fetched(result)?
-                    .ok()
-                    .and_then(|body| parse_granularity(&body));
-                let Some(granularity) = granularity else {
-                    return self.begin_listing();
-                };
-                let source = self
-                    .source
-                    .as_mut()
-                    .ok_or_else(|| permanent("harvest source not found"))?;
-                source.granularity = Some(granularity);
-                let source = source.clone();
-                self.save_source(&source, AfterSave::Listing)
-            }
-            HarvestStep::Save(then) => {
-                expect_write(result.event()?)?;
-                self.after_save(then)
-            }
-            HarvestStep::Gate => {
-                passed(result)?;
-                self.request_page()
-            }
-            HarvestStep::Fetch => {
-                let body = fetched(result)??;
-                self.take_page(&body)
-            }
-            HarvestStep::RecordGate => {
-                passed(result)?;
-                self.apply_next()
-            }
-            HarvestStep::Record => {
-                let applied = result.child::<RecordApplied, HarvestFailure>()??;
-                self.counts.add(applied);
-                self.next_record()
-            }
-        }
-    }
-}
-
-fn is_bad_token(error: &OaiParseError) -> bool {
-    matches!(error, OaiParseError::Protocol { code, .. } if code == "badResumptionToken")
-}
-
-/// A malformed body is upstream junk that a retry can clear; an OAI protocol
-/// rejection of a well-formed request is a configuration fault that will not.
-fn classify_parse(error: OaiParseError) -> HarvestFailure {
-    match error {
-        OaiParseError::Xml(_) => retryable(format!("OAI response: {error}")),
-        OaiParseError::Protocol { .. } => permanent(format!("OAI response: {error}")),
-    }
-}
-
 /// How one source record changed the harvest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecordApplied {
@@ -543,6 +504,22 @@ pub(crate) enum RecordApplied {
     Updated,
     Tombstoned,
     Skipped,
+}
+
+/// Applies one source record: its provenance decides, the metadata seam writes, and the
+/// provenance row records the outcome.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ApplyRecordOperation {
+    source: HarvestSource,
+    actor: Actor,
+    local_node: Option<NodeId>,
+    record: OaiRecord,
+    datestamp_ms: u64,
+    row: Option<HarvestProvenance>,
+    now_ms: u64,
+    access_started_ms: u64,
+    step: ApplyStep,
+    ids: IdMint,
 }
 
 #[derive(Debug, PartialEq)]
@@ -565,23 +542,170 @@ enum ApplyStep {
     Final(RecordApplied),
 }
 
-/// Applies one source record: its provenance decides, the metadata seam writes, and the
-/// provenance row records the outcome.
-#[derive(Debug, PartialEq)]
-pub(crate) struct ApplyRecordOperation {
-    source: HarvestSource,
-    actor: Actor,
-    local_node: Option<NodeId>,
-    record: OaiRecord,
-    datestamp_ms: u64,
-    row: Option<HarvestProvenance>,
-    now_ms: u64,
-    access_started_ms: u64,
-    step: ApplyStep,
-    ids: IdMint,
-}
-
 type ApplyTurn = Turn<RecordApplied>;
+
+impl Operation for ApplyRecordOperation {
+    type Output = RecordApplied;
+    type Error = HarvestFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> ApplyTurn {
+        let identifier = &self.record.header.identifier;
+        if identifier.is_empty() {
+            return Ok(Next::Done(RecordApplied::Skipped));
+        }
+        Ok(Next::Call(
+            read_provenance_effect(
+                self.source.group_id,
+                &self.source.namespace,
+                identifier,
+                None,
+            )
+            .into(),
+        ))
+    }
+
+    fn next(&mut self, result: IoResult) -> ApplyTurn {
+        match std::mem::replace(&mut self.step, ApplyStep::Provenance) {
+            ApplyStep::Provenance => {
+                let existing = parse_provenance_read(result.event()?).map_err(read_failure)?;
+                self.decide(existing)
+            }
+            // A pending row before the create leaves a retry the same id, so a replay converges
+            // on one document instead of orphaning one per attempt.
+            ApplyStep::MintConfig => {
+                let config = result
+                    .child::<RealmConfigDocument, GetConfigError>()?
+                    .map_err(|error| retryable(format!("harvest mint document id: {error}")))?;
+                let path = self.path()?;
+                let (ids, now_ms) = (&mut self.ids, self.now_ms);
+                let group_id = self.source.group_id;
+                let document_id =
+                    mint_document_for(&config, &self.actor, group_id, &path, true, ids, now_ms)
+                        .map_err(|error| retryable(format!("harvest mint document id: {error}")))?
+                        .as_ulid();
+                let row = self.row()?;
+                row.meta_resource_id = document_id;
+                row.state = HarvestRecordState::PendingCreate;
+                self.write_row(ApplyStep::MintPending(document_id))
+            }
+            ApplyStep::MintPending(document_id) => {
+                expect_write(result.event()?)?;
+                self.create_access(document_id)
+            }
+            ApplyStep::CreateAccess(document_id) => {
+                self.access_result(result)?;
+                let call = self.create_call(document_id)?;
+                self.step = ApplyStep::Create(document_id);
+                Ok(Next::Call(call))
+            }
+            ApplyStep::Create(document_id) => {
+                match result.child::<CreateDocumentResult, MetadataWriteError>()? {
+                    Ok(_) => self.finish_live(document_id, RecordApplied::Minted),
+                    // A create the pending identity already committed under a different payload:
+                    // the id is resolved, and the newer content lands as an update.
+                    Err(MetadataWriteError::Create(CreateDocumentError::DocumentAlreadyExists)) => {
+                        self.step = ApplyStep::CreateStored(document_id);
+                        Ok(Next::Call(Self::registry_call(document_id)))
+                    }
+                    Err(error) => Err(write_failure(error)),
+                }
+            }
+            ApplyStep::CreateStored(document_id) => {
+                let stored = stored_record(result)?;
+                let call = self.update_call(document_id, stored);
+                self.row()?.meta_resource_id = document_id;
+                self.step = ApplyStep::CreateUpdate;
+                Ok(Next::Call(call))
+            }
+            ApplyStep::CreateUpdate => {
+                update_result(result)?.map_err(write_failure)?;
+                let document_id = self.row()?.meta_resource_id;
+                self.finish_live(document_id, RecordApplied::Minted)
+            }
+            ApplyStep::UpdateAccess(document_id) => {
+                self.access_result(result)?;
+                self.step = ApplyStep::UpdateStored(document_id);
+                Ok(Next::Call(Self::registry_call(document_id)))
+            }
+            ApplyStep::UpdateStored(document_id) => match stored_record(result)? {
+                Some(stored) => {
+                    let call = self.update_call(document_id, Some(stored));
+                    self.step = ApplyStep::Update(document_id, true);
+                    Ok(Next::Call(call))
+                }
+                // Local absence may be registry lag: ask the routed holders to update first and
+                // retire the identity only when all report it gone.
+                None => {
+                    self.step = ApplyStep::UpdatePending(document_id);
+                    Ok(Next::Call(Self::pending_call(document_id)))
+                }
+            },
+            ApplyStep::UpdatePending(document_id) => {
+                confirm_absent(result, document_id)?;
+                let call = self.update_call(document_id, None);
+                self.step = ApplyStep::Update(document_id, false);
+                Ok(Next::Call(call))
+            }
+            ApplyStep::Update(document_id, stored) => match update_result(result)? {
+                Ok(_) => self.finish_live(document_id, RecordApplied::Updated),
+                Err(MetadataWriteError::NotFound) if !stored => {
+                    self.row()?.predecessors.push(document_id);
+                    self.mint()
+                }
+                Err(error) => Err(write_failure(error)),
+            },
+            // Prove the harvested document is gone before its provenance may go terminal. An
+            // empty local read is not evidence of absence, since the create may still be queued
+            // here; only a routed delete that succeeds or an all-absent answer retires it.
+            ApplyStep::TombstoneAccess(document_id) => {
+                self.access_result(result)?;
+                self.step = ApplyStep::TombstoneStored(document_id);
+                Ok(Next::Call(Self::registry_call(document_id)))
+            }
+            ApplyStep::TombstoneStored(document_id) => match stored_record(result)? {
+                Some(stored) => {
+                    let call = self.delete_call(document_id, Some(stored));
+                    self.step = ApplyStep::Delete(document_id);
+                    Ok(Next::Call(call))
+                }
+                None => {
+                    self.step = ApplyStep::TombstonePending(document_id);
+                    Ok(Next::Call(Self::pending_call(document_id)))
+                }
+            },
+            ApplyStep::TombstonePending(document_id) => {
+                confirm_absent(result, document_id)?;
+                let call = self.delete_call(document_id, None);
+                self.step = ApplyStep::Delete(document_id);
+                Ok(Next::Call(call))
+            }
+            ApplyStep::Delete(document_id) => {
+                match result.child::<(), MetadataWriteError>()? {
+                    // Every holder reporting the document absent is the same evidence as a
+                    // delete this run performed.
+                    Ok(()) | Err(MetadataWriteError::NotFound) => {}
+                    Err(error) => return Err(write_failure(error)),
+                }
+                let row = self.row()?;
+                row.meta_resource_id = document_id;
+                row.state = HarvestRecordState::Tombstoned;
+                self.write_row(ApplyStep::Final(RecordApplied::Tombstoned))
+            }
+            ApplyStep::Final(applied) => {
+                expect_write(result.event()?)?;
+                Ok(Next::Done(applied))
+            }
+        }
+    }
+}
 
 impl ApplyRecordOperation {
     pub(crate) fn new(
@@ -806,6 +930,45 @@ impl ApplyRecordOperation {
     }
 }
 
+/// The text of a fetch, or the failure it ended with.
+fn fetched(result: IoResult) -> Result<Result<String, HarvestFailure>, HarvestFailure> {
+    Ok(match remote_answer(result)? {
+        Ok(RemoteAnswer::Text(body)) => Ok(body),
+        Ok(_) => Err(retryable("OAI fetch: unexpected answer")),
+        Err(failure) => Err(remote_failure(failure)),
+    })
+}
+
+fn passed(result: IoResult) -> Result<(), HarvestFailure> {
+    match remote_answer(result)? {
+        Ok(_) => Ok(()),
+        Err(failure) => Err(remote_failure(failure)),
+    }
+}
+
+fn remote_failure(failure: RemoteFailure) -> HarvestFailure {
+    match failure {
+        RemoteFailure::Stopped(StopReason::Cancelled) => HarvestFailure::Cancelled,
+        RemoteFailure::Stopped(StopReason::Interrupted) => HarvestFailure::Interrupted,
+        RemoteFailure::Permanent(message) => permanent(message),
+        RemoteFailure::Retryable(message) => retryable(message),
+        RemoteFailure::Invenio(error) => retryable(error.to_string()),
+    }
+}
+
+fn is_bad_token(error: &OaiParseError) -> bool {
+    matches!(error, OaiParseError::Protocol { code, .. } if code == "badResumptionToken")
+}
+
+/// A malformed body is upstream junk that a retry can clear; an OAI protocol
+/// rejection of a well-formed request is a configuration fault that will not.
+fn classify_parse(error: OaiParseError) -> HarvestFailure {
+    match error {
+        OaiParseError::Xml(_) => retryable(format!("OAI response: {error}")),
+        OaiParseError::Protocol { .. } => permanent(format!("OAI response: {error}")),
+    }
+}
+
 fn stored_record(result: IoResult) -> Result<Option<MetadataRegistryRecord>, HarvestFailure> {
     parse_registry_read(result.event()?)
         .map_err(|error| retryable(format!("harvest record read: {error:?}")))
@@ -827,169 +990,6 @@ fn update_result(
     result: IoResult,
 ) -> Result<Result<MetadataRegistryRecord, MetadataWriteError>, HarvestFailure> {
     Ok(result.child::<MetadataRegistryRecord, MetadataWriteError>()?)
-}
-
-impl Operation for ApplyRecordOperation {
-    type Output = RecordApplied;
-    type Error = HarvestFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> ApplyTurn {
-        let identifier = &self.record.header.identifier;
-        if identifier.is_empty() {
-            return Ok(Next::Done(RecordApplied::Skipped));
-        }
-        Ok(Next::Call(
-            read_provenance_effect(
-                self.source.group_id,
-                &self.source.namespace,
-                identifier,
-                None,
-            )
-            .into(),
-        ))
-    }
-
-    fn next(&mut self, result: IoResult) -> ApplyTurn {
-        match std::mem::replace(&mut self.step, ApplyStep::Provenance) {
-            ApplyStep::Provenance => {
-                let existing = parse_provenance_read(result.event()?).map_err(read_failure)?;
-                self.decide(existing)
-            }
-            // A pending row before the create leaves a retry the same id, so a replay converges
-            // on one document instead of orphaning one per attempt.
-            ApplyStep::MintConfig => {
-                let config = result
-                    .child::<RealmConfigDocument, GetConfigError>()?
-                    .map_err(|error| retryable(format!("harvest mint document id: {error}")))?;
-                let path = self.path()?;
-                let (ids, now_ms) = (&mut self.ids, self.now_ms);
-                let group_id = self.source.group_id;
-                let document_id =
-                    mint_document_for(&config, &self.actor, group_id, &path, true, ids, now_ms)
-                        .map_err(|error| retryable(format!("harvest mint document id: {error}")))?
-                        .as_ulid();
-                let row = self.row()?;
-                row.meta_resource_id = document_id;
-                row.state = HarvestRecordState::PendingCreate;
-                self.write_row(ApplyStep::MintPending(document_id))
-            }
-            ApplyStep::MintPending(document_id) => {
-                expect_write(result.event()?)?;
-                self.create_access(document_id)
-            }
-            ApplyStep::CreateAccess(document_id) => {
-                self.access_result(result)?;
-                let call = self.create_call(document_id)?;
-                self.step = ApplyStep::Create(document_id);
-                Ok(Next::Call(call))
-            }
-            ApplyStep::Create(document_id) => {
-                match result.child::<CreateDocumentResult, MetadataWriteError>()? {
-                    Ok(_) => self.finish_live(document_id, RecordApplied::Minted),
-                    // A create the pending identity already committed under a different payload:
-                    // the id is resolved, and the newer content lands as an update.
-                    Err(MetadataWriteError::Create(CreateDocumentError::DocumentAlreadyExists)) => {
-                        self.step = ApplyStep::CreateStored(document_id);
-                        Ok(Next::Call(Self::registry_call(document_id)))
-                    }
-                    Err(error) => Err(write_failure(error)),
-                }
-            }
-            ApplyStep::CreateStored(document_id) => {
-                let stored = stored_record(result)?;
-                let call = self.update_call(document_id, stored);
-                self.row()?.meta_resource_id = document_id;
-                self.step = ApplyStep::CreateUpdate;
-                Ok(Next::Call(call))
-            }
-            ApplyStep::CreateUpdate => {
-                update_result(result)?.map_err(write_failure)?;
-                let document_id = self.row()?.meta_resource_id;
-                self.finish_live(document_id, RecordApplied::Minted)
-            }
-            ApplyStep::UpdateAccess(document_id) => {
-                self.access_result(result)?;
-                self.step = ApplyStep::UpdateStored(document_id);
-                Ok(Next::Call(Self::registry_call(document_id)))
-            }
-            ApplyStep::UpdateStored(document_id) => match stored_record(result)? {
-                Some(stored) => {
-                    let call = self.update_call(document_id, Some(stored));
-                    self.step = ApplyStep::Update(document_id, true);
-                    Ok(Next::Call(call))
-                }
-                // Local absence may be registry lag: ask the routed holders to update first and
-                // retire the identity only when all report it gone.
-                None => {
-                    self.step = ApplyStep::UpdatePending(document_id);
-                    Ok(Next::Call(Self::pending_call(document_id)))
-                }
-            },
-            ApplyStep::UpdatePending(document_id) => {
-                confirm_absent(result, document_id)?;
-                let call = self.update_call(document_id, None);
-                self.step = ApplyStep::Update(document_id, false);
-                Ok(Next::Call(call))
-            }
-            ApplyStep::Update(document_id, stored) => match update_result(result)? {
-                Ok(_) => self.finish_live(document_id, RecordApplied::Updated),
-                Err(MetadataWriteError::NotFound) if !stored => {
-                    self.row()?.predecessors.push(document_id);
-                    self.mint()
-                }
-                Err(error) => Err(write_failure(error)),
-            },
-            // Prove the harvested document is gone before its provenance may go terminal. An
-            // empty local read is not evidence of absence, since the create may still be queued
-            // here; only a routed delete that succeeds or an all-absent answer retires it.
-            ApplyStep::TombstoneAccess(document_id) => {
-                self.access_result(result)?;
-                self.step = ApplyStep::TombstoneStored(document_id);
-                Ok(Next::Call(Self::registry_call(document_id)))
-            }
-            ApplyStep::TombstoneStored(document_id) => match stored_record(result)? {
-                Some(stored) => {
-                    let call = self.delete_call(document_id, Some(stored));
-                    self.step = ApplyStep::Delete(document_id);
-                    Ok(Next::Call(call))
-                }
-                None => {
-                    self.step = ApplyStep::TombstonePending(document_id);
-                    Ok(Next::Call(Self::pending_call(document_id)))
-                }
-            },
-            ApplyStep::TombstonePending(document_id) => {
-                confirm_absent(result, document_id)?;
-                let call = self.delete_call(document_id, None);
-                self.step = ApplyStep::Delete(document_id);
-                Ok(Next::Call(call))
-            }
-            ApplyStep::Delete(document_id) => {
-                match result.child::<(), MetadataWriteError>()? {
-                    // Every holder reporting the document absent is the same evidence as a
-                    // delete this run performed.
-                    Ok(()) | Err(MetadataWriteError::NotFound) => {}
-                    Err(error) => return Err(write_failure(error)),
-                }
-                let row = self.row()?;
-                row.meta_resource_id = document_id;
-                row.state = HarvestRecordState::Tombstoned;
-                self.write_row(ApplyStep::Final(RecordApplied::Tombstoned))
-            }
-            ApplyStep::Final(applied) => {
-                expect_write(result.event()?)?;
-                Ok(Next::Done(applied))
-            }
-        }
-    }
 }
 
 fn next_version(existing: Option<&HarvestProvenance>) -> u64 {
@@ -1033,14 +1033,6 @@ fn expect_write(event: Event) -> Result<(), HarvestFailure> {
     }
 }
 
-fn permanent(message: impl Into<String>) -> HarvestFailure {
-    HarvestFailure::Job(JobError::permanent(message))
-}
-
-fn retryable(message: impl Into<String>) -> HarvestFailure {
-    HarvestFailure::Job(JobError::retryable(message))
-}
-
 fn read_failure(error: StorageReadError) -> HarvestFailure {
     retryable(format!("harvest storage read: {error}"))
 }
@@ -1055,6 +1047,14 @@ fn write_failure(error: MetadataWriteError) -> HarvestFailure {
             "harvest record rejected by validation: {violations:?}"
         )),
     }
+}
+
+fn permanent(message: impl Into<String>) -> HarvestFailure {
+    HarvestFailure::Job(JobError::permanent(message))
+}
+
+fn retryable(message: impl Into<String>) -> HarvestFailure {
+    HarvestFailure::Job(JobError::retryable(message))
 }
 
 #[cfg(test)]
