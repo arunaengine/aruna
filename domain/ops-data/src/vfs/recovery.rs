@@ -63,6 +63,18 @@ pub struct ReceiptInput {
     pub expected_edit: Option<u64>,
 }
 
+/// Finishes one attempt: after a sync of the foreground queue an absent receipt is a rollback;
+/// a present one fixes the outcome, and its rebind, detach and witness updates are applied
+/// once from current rows before the reservations go and the receipt is retired.
+#[derive(Debug, PartialEq)]
+pub struct VfsReceiptOperation {
+    input: ReceiptInput,
+    step: ReceiptStep,
+    receipt: Option<VfsReceipt>,
+    life_id: Option<Ulid>,
+    keys: Vec<VfsKey>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReceiptStep {
     Synced,
@@ -74,16 +86,32 @@ enum ReceiptStep {
 
 type ReceiptTurn = Result<Next<ReceiptOutcome>, VfsError>;
 
-/// Finishes one attempt: after a sync of the foreground queue an absent receipt is a rollback;
-/// a present one fixes the outcome, and its rebind, detach and witness updates are applied
-/// once from current rows before the reservations go and the receipt is retired.
-#[derive(Debug, PartialEq)]
-pub struct VfsReceiptOperation {
-    input: ReceiptInput,
-    step: ReceiptStep,
-    receipt: Option<VfsReceipt>,
-    life_id: Option<Ulid>,
-    keys: Vec<VfsKey>,
+impl Operation for VfsReceiptOperation {
+    type Output = ReceiptOutcome;
+    type Error = VfsError;
+
+    fn first(&mut self) -> ReceiptTurn {
+        // Work submitted earlier on the foreground queue is drained before the receipt is read.
+        self.call(ReceiptStep::Synced, IoCall::Sync)
+    }
+
+    fn next(&mut self, result: IoResult) -> ReceiptTurn {
+        match self.step {
+            ReceiptStep::Synced => {
+                result.done()?;
+                let read = state_read(&[VfsKey::Receipt(self.input.attempt_id)])?;
+                self.call(ReceiptStep::Receipt, read)
+            }
+            ReceiptStep::Receipt => self.receipt_read(result),
+            ReceiptStep::Head => self.head_read(result),
+            ReceiptStep::Rows if self.keys.is_empty() => {
+                result.child::<(), VfsError>()??;
+                self.settle(Vec::new())
+            }
+            ReceiptStep::Rows => self.rows_read(result),
+            ReceiptStep::Finalized => self.rows_finalized(result),
+        }
+    }
 }
 
 impl VfsReceiptOperation {
@@ -388,34 +416,6 @@ impl VfsReceiptOperation {
     }
 }
 
-impl Operation for VfsReceiptOperation {
-    type Output = ReceiptOutcome;
-    type Error = VfsError;
-
-    fn first(&mut self) -> ReceiptTurn {
-        // Work submitted earlier on the foreground queue is drained before the receipt is read.
-        self.call(ReceiptStep::Synced, IoCall::Sync)
-    }
-
-    fn next(&mut self, result: IoResult) -> ReceiptTurn {
-        match self.step {
-            ReceiptStep::Synced => {
-                result.done()?;
-                let read = state_read(&[VfsKey::Receipt(self.input.attempt_id)])?;
-                self.call(ReceiptStep::Receipt, read)
-            }
-            ReceiptStep::Receipt => self.receipt_read(result),
-            ReceiptStep::Head => self.head_read(result),
-            ReceiptStep::Rows if self.keys.is_empty() => {
-                result.child::<(), VfsError>()??;
-                self.settle(Vec::new())
-            }
-            ReceiptStep::Rows => self.rows_read(result),
-            ReceiptStep::Finalized => self.rows_finalized(result),
-        }
-    }
-}
-
 /// What a cold start found and did before the file servers serve.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColdStart {
@@ -434,29 +434,6 @@ pub struct ColdStart {
 pub fn boot_verifier(boot_generation: u64) -> [u8; 8] {
     boot_generation.to_be_bytes()
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColdStep {
-    Boot,
-    Written,
-    Synced,
-    Configured,
-    Closes,
-    Receipts,
-    Receipt,
-    Inventory,
-    Stages,
-    Bucket,
-    Head,
-    Mount,
-    Host,
-    Admit,
-    Stage,
-    Restored,
-    Orphan,
-}
-
-type ColdTurn = Result<Next<ColdStart>, VfsError>;
 
 /// Recovers durable file server state before serving: advances boot generation, protects pending
 /// SMB close receipts and checkpoints, settles other receipts, restores stages and cleans orphans.
@@ -482,9 +459,92 @@ pub struct ColdStartOperation {
     binding: Option<NfsMountBinding>,
 }
 
-impl Default for ColdStartOperation {
-    fn default() -> Self {
-        Self::new()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdStep {
+    Boot,
+    Written,
+    Synced,
+    Configured,
+    Closes,
+    Receipts,
+    Receipt,
+    Inventory,
+    Stages,
+    Bucket,
+    Head,
+    Mount,
+    Host,
+    Admit,
+    Stage,
+    Restored,
+    Orphan,
+}
+
+type ColdTurn = Result<Next<ColdStart>, VfsError>;
+
+impl Operation for ColdStartOperation {
+    type Output = ColdStart;
+    type Error = VfsError;
+
+    fn first(&mut self) -> ColdTurn {
+        self.call(ColdStep::Boot, state_read(&[VfsKey::Boot])?)
+    }
+
+    fn next(&mut self, result: IoResult) -> ColdTurn {
+        match self.step {
+            ColdStep::Boot => self.booted(result),
+            ColdStep::Written => {
+                result.done()?;
+                self.call(ColdStep::Synced, IoCall::Sync)
+            }
+            ColdStep::Synced => {
+                result.done()?;
+                let configure = VfsEffect::ConfigureBoot {
+                    boot_generation: self.report.boot_generation,
+                    verifier: self.report.verifier,
+                };
+                self.call(ColdStep::Configured, vfs_call(configure))
+            }
+            ColdStep::Configured => {
+                vfs_event(result)?;
+                self.cursor = None;
+                self.page(ColdStep::Closes, CLOSE_TAG)
+            }
+            ColdStep::Closes => self.closes_read(result),
+            ColdStep::Receipts => self.receipts_read(result),
+            ColdStep::Receipt => {
+                result.child::<ReceiptOutcome, VfsError>()??;
+                self.next_receipt()
+            }
+            ColdStep::Inventory => self.inventory_read(result),
+            ColdStep::Stages => self.stages_read(result),
+            ColdStep::Bucket => self.bucket_read(result),
+            ColdStep::Head => self.head_read(result),
+            ColdStep::Mount => self.mount_read(result),
+            ColdStep::Host => self.host_read(result),
+            ColdStep::Admit => self.admitted(result),
+            ColdStep::Stage => {
+                result.child::<(), VfsError>()??;
+                let (key, record) = self.current.take().ok_or(VfsError::Conflict)?;
+                self.restore_call(key, record)
+            }
+            // A live row reopens its instance; a retained one is only charged and answers done.
+            ColdStep::Restored => match vfs_event(result)? {
+                VfsEvent::Opened { .. } | VfsEvent::Done => {
+                    self.current = None;
+                    self.next_stage()
+                }
+                other => Err(unexpected(&other)),
+            },
+            ColdStep::Orphan => {
+                vfs_event(result)?;
+                self.next_orphan()
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
 }
 
@@ -890,69 +950,9 @@ impl ColdStartOperation {
     }
 }
 
-impl Operation for ColdStartOperation {
-    type Output = ColdStart;
-    type Error = VfsError;
-
-    fn first(&mut self) -> ColdTurn {
-        self.call(ColdStep::Boot, state_read(&[VfsKey::Boot])?)
-    }
-
-    fn next(&mut self, result: IoResult) -> ColdTurn {
-        match self.step {
-            ColdStep::Boot => self.booted(result),
-            ColdStep::Written => {
-                result.done()?;
-                self.call(ColdStep::Synced, IoCall::Sync)
-            }
-            ColdStep::Synced => {
-                result.done()?;
-                let configure = VfsEffect::ConfigureBoot {
-                    boot_generation: self.report.boot_generation,
-                    verifier: self.report.verifier,
-                };
-                self.call(ColdStep::Configured, vfs_call(configure))
-            }
-            ColdStep::Configured => {
-                vfs_event(result)?;
-                self.cursor = None;
-                self.page(ColdStep::Closes, CLOSE_TAG)
-            }
-            ColdStep::Closes => self.closes_read(result),
-            ColdStep::Receipts => self.receipts_read(result),
-            ColdStep::Receipt => {
-                result.child::<ReceiptOutcome, VfsError>()??;
-                self.next_receipt()
-            }
-            ColdStep::Inventory => self.inventory_read(result),
-            ColdStep::Stages => self.stages_read(result),
-            ColdStep::Bucket => self.bucket_read(result),
-            ColdStep::Head => self.head_read(result),
-            ColdStep::Mount => self.mount_read(result),
-            ColdStep::Host => self.host_read(result),
-            ColdStep::Admit => self.admitted(result),
-            ColdStep::Stage => {
-                result.child::<(), VfsError>()??;
-                let (key, record) = self.current.take().ok_or(VfsError::Conflict)?;
-                self.restore_call(key, record)
-            }
-            // A live row reopens its instance; a retained one is only charged and answers done.
-            ColdStep::Restored => match vfs_event(result)? {
-                VfsEvent::Opened { .. } | VfsEvent::Done => {
-                    self.current = None;
-                    self.next_stage()
-                }
-                other => Err(unexpected(&other)),
-            },
-            ColdStep::Orphan => {
-                vfs_event(result)?;
-                self.next_orphan()
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+impl Default for ColdStartOperation {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -973,23 +973,6 @@ pub const TOMBSTONE_SWEEP_RETRY: std::time::Duration = std::time::Duration::from
 /// The first byte of a sweep cursor: which pass it continues.
 const STATE_PASS: u8 = 0;
 const TOKEN_PASS: u8 = 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SweepStep {
-    StatePage,
-    Attempts,
-    PendingCloses,
-    Receipt,
-    Checkpoint,
-    Delete,
-    TokenPage,
-    TokenRows,
-    TokenInstance,
-    TokenCloses,
-    TokenDelete,
-}
-
-type SweepTurn = Result<Next<SweepOutcome>, VfsError>;
 
 /// One bounded page of the `SweepNfsTombstones` timer. The state pass drops expired tombstones,
 /// cookie positions and retained (never live) checkpoints, settles finished receipts and reports
@@ -1012,6 +995,91 @@ pub struct SweepTombstonesOperation {
     tokens: VecDeque<(VfsWatchKey, Value)>,
     token: Option<(VfsWatchKey, Value, BucketScope)>,
     next: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepStep {
+    StatePage,
+    Attempts,
+    PendingCloses,
+    Receipt,
+    Checkpoint,
+    Delete,
+    TokenPage,
+    TokenRows,
+    TokenInstance,
+    TokenCloses,
+    TokenDelete,
+}
+
+type SweepTurn = Result<Next<SweepOutcome>, VfsError>;
+
+impl Operation for SweepTombstonesOperation {
+    type Output = SweepOutcome;
+    type Error = VfsError;
+
+    fn first(&mut self) -> SweepTurn {
+        let cursor = self.cursor.take().unwrap_or_default();
+        match cursor.split_first() {
+            Some((&TOKEN_PASS, after)) => self.token_page(Some(Key::from(after.to_vec()))),
+            Some((_, after)) if !after.is_empty() => {
+                let call =
+                    super::state_page(Vec::new(), Some(Key::from(after.to_vec())), STATE_PAGE);
+                self.call(SweepStep::StatePage, call)
+            }
+            _ => self.call(
+                SweepStep::StatePage,
+                super::state_page(Vec::new(), None, STATE_PAGE),
+            ),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> SweepTurn {
+        match self.step {
+            SweepStep::StatePage => self.state_read(result),
+            SweepStep::Attempts => {
+                match vfs_event(result) {
+                    Ok(VfsEvent::Attempts { ids }) => self.active.extend(ids),
+                    // Without the adapter's answer no receipt of the scope counts as finished.
+                    _ => {
+                        let active = self.receipts.iter().map(|receipt| receipt.attempt_id);
+                        self.active.extend(active.collect::<Vec<_>>());
+                    }
+                }
+                self.next_scope()
+            }
+            SweepStep::PendingCloses => self.pending_closes_read(result),
+            SweepStep::Receipt => {
+                // A receipt that cannot be settled now stays for the next sweep.
+                let _settled = result.child::<ReceiptOutcome, VfsError>()?;
+                self.outcome.removed += 1;
+                self.next_receipt()
+            }
+            SweepStep::Checkpoint => {
+                let (key, _) = self.stages.pop_front().ok_or(VfsError::Conflict)?;
+                // A checkpoint the adapter could not remove keeps its row for the next sweep.
+                if vfs_event(result).is_ok() {
+                    self.deletes.push((NFS_STATE_KEYSPACE, key));
+                }
+                self.next_stage()
+            }
+            SweepStep::Delete => {
+                result.done()?;
+                self.after_state()
+            }
+            SweepStep::TokenPage => self.tokens_read(result),
+            SweepStep::TokenRows => self.token_rows(result),
+            SweepStep::TokenInstance => self.token_instance(result),
+            SweepStep::TokenCloses => self.token_closes_read(result),
+            SweepStep::TokenDelete => {
+                // A token that changed meanwhile is simply kept.
+                if result.child::<(), VfsError>()?.is_ok() {
+                    self.outcome.removed += 1;
+                }
+                self.next_token()
+            }
+        }
+    }
 }
 
 impl SweepTombstonesOperation {
@@ -1300,73 +1368,5 @@ impl SweepTombstonesOperation {
         let mut outcome = std::mem::take(&mut self.outcome);
         outcome.next = next;
         Ok(Next::Done(outcome))
-    }
-}
-
-impl Operation for SweepTombstonesOperation {
-    type Output = SweepOutcome;
-    type Error = VfsError;
-
-    fn first(&mut self) -> SweepTurn {
-        let cursor = self.cursor.take().unwrap_or_default();
-        match cursor.split_first() {
-            Some((&TOKEN_PASS, after)) => self.token_page(Some(Key::from(after.to_vec()))),
-            Some((_, after)) if !after.is_empty() => {
-                let call =
-                    super::state_page(Vec::new(), Some(Key::from(after.to_vec())), STATE_PAGE);
-                self.call(SweepStep::StatePage, call)
-            }
-            _ => self.call(
-                SweepStep::StatePage,
-                super::state_page(Vec::new(), None, STATE_PAGE),
-            ),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> SweepTurn {
-        match self.step {
-            SweepStep::StatePage => self.state_read(result),
-            SweepStep::Attempts => {
-                match vfs_event(result) {
-                    Ok(VfsEvent::Attempts { ids }) => self.active.extend(ids),
-                    // Without the adapter's answer no receipt of the scope counts as finished.
-                    _ => {
-                        let active = self.receipts.iter().map(|receipt| receipt.attempt_id);
-                        self.active.extend(active.collect::<Vec<_>>());
-                    }
-                }
-                self.next_scope()
-            }
-            SweepStep::PendingCloses => self.pending_closes_read(result),
-            SweepStep::Receipt => {
-                // A receipt that cannot be settled now stays for the next sweep.
-                let _settled = result.child::<ReceiptOutcome, VfsError>()?;
-                self.outcome.removed += 1;
-                self.next_receipt()
-            }
-            SweepStep::Checkpoint => {
-                let (key, _) = self.stages.pop_front().ok_or(VfsError::Conflict)?;
-                // A checkpoint the adapter could not remove keeps its row for the next sweep.
-                if vfs_event(result).is_ok() {
-                    self.deletes.push((NFS_STATE_KEYSPACE, key));
-                }
-                self.next_stage()
-            }
-            SweepStep::Delete => {
-                result.done()?;
-                self.after_state()
-            }
-            SweepStep::TokenPage => self.tokens_read(result),
-            SweepStep::TokenRows => self.token_rows(result),
-            SweepStep::TokenInstance => self.token_instance(result),
-            SweepStep::TokenCloses => self.token_closes_read(result),
-            SweepStep::TokenDelete => {
-                // A token that changed meanwhile is simply kept.
-                if result.child::<(), VfsError>()?.is_ok() {
-                    self.outcome.removed += 1;
-                }
-                self.next_token()
-            }
-        }
     }
 }
