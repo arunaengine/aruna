@@ -30,115 +30,6 @@ pub struct CollectedRole {
     pub public: bool,
 }
 
-#[derive(Clone, Debug)]
-struct CompiledRule {
-    matcher: GlobMatcher,
-    permission: Permission,
-    direct: bool,
-    public: bool,
-}
-
-impl PartialEq for CompiledRule {
-    fn eq(&self, other: &Self) -> bool {
-        self.matcher.glob() == other.matcher.glob()
-            && self.permission == other.permission
-            && self.direct == other.direct
-            && self.public == other.public
-    }
-}
-
-#[derive(Clone, Debug)]
-struct CompiledRestriction {
-    matcher: GlobMatcher,
-    permission: Permission,
-}
-
-impl PartialEq for CompiledRestriction {
-    fn eq(&self, other: &Self) -> bool {
-        self.matcher.glob() == other.matcher.glob() && self.permission == other.permission
-    }
-}
-
-/// Compiled rules kept behind an `Arc` so cached evaluations clone in O(1).
-#[derive(Clone, Debug, Default, PartialEq)]
-struct CompiledRules {
-    rules: Vec<CompiledRule>,
-    restrictions: Option<Vec<CompiledRestriction>>,
-}
-
-/// Bounded content-addressed cache of compiled rules keyed by BLAKE3 of caller and auth rows.
-const RULE_CACHE_CAPACITY: usize = 1024;
-
-#[derive(Default)]
-struct RuleCache {
-    entries: HashMap<[u8; 32], Arc<CompiledRules>>,
-    order: VecDeque<[u8; 32]>,
-}
-
-impl RuleCache {
-    fn get(&self, key: &[u8; 32]) -> Option<Arc<CompiledRules>> {
-        self.entries.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: [u8; 32], rules: Arc<CompiledRules>) {
-        if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = rules;
-            return;
-        }
-        if self.entries.len() >= RULE_CACHE_CAPACITY
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.entries.remove(&oldest);
-        }
-        self.entries.insert(key, rules);
-        self.order.push_back(key);
-    }
-}
-
-fn rule_cache() -> &'static Mutex<RuleCache> {
-    static CACHE: OnceLock<Mutex<RuleCache>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-fn rules_cache_key(auth_context: &AuthContext, realm: &[u8], group: Option<&[u8]>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"aruna-permission-rules-v1\0");
-    hasher.update(auth_context.user_id.realm_id.as_bytes());
-    hasher.update(&auth_context.user_id.user_ulid.to_bytes());
-    match auth_context.path_restrictions.as_deref() {
-        None => {
-            hasher.update(&[0u8]);
-        }
-        Some(restrictions) => {
-            hasher.update(&[1u8]);
-            hasher.update(&(restrictions.len() as u64).to_le_bytes());
-            for restriction in restrictions {
-                hasher.update(&(restriction.pattern.len() as u64).to_le_bytes());
-                hasher.update(restriction.pattern.as_bytes());
-                let perm = match restriction.permission {
-                    Permission::READ => 1u8,
-                    Permission::WRITE => 2u8,
-                    Permission::DENY => 3u8,
-                };
-                hasher.update(&[perm]);
-            }
-        }
-    }
-    hasher.update(&(realm.len() as u64).to_le_bytes());
-    hasher.update(realm);
-    match group {
-        None => {
-            hasher.update(&[0u8]);
-        }
-        Some(group) => {
-            hasher.update(&[1u8]);
-            hasher.update(&(group.len() as u64).to_le_bytes());
-            hasher.update(group);
-        }
-    }
-    *hasher.finalize().as_bytes()
-}
-
 /// The caller's effective permission rules for one realm or group scope.
 /// `allows` is the single authorization decision used by every read path, so a
 /// caller holding many paths can decide in memory after one collection.
@@ -328,40 +219,6 @@ impl PermissionRules {
     }
 }
 
-/// Whether `patterns` grant every path that starts with `path` and no deny could reach one. A
-/// grant ends in `**` below a base of whole segments, its wildcards matched against `path`.
-fn covers_below(patterns: &[(&str, &Permission)], path: &str) -> bool {
-    let mut allowed = false;
-    for (pattern, permission) in patterns {
-        if **permission == Permission::DENY {
-            let literal =
-                (pattern.split(['*', '?', '[', ']', '{', '}', '\\']).next()).unwrap_or_default();
-            if literal.starts_with(path) || path.starts_with(literal) {
-                return false;
-            }
-        } else if let Some(base) = pattern.strip_suffix("**")
-            && (base.is_empty() || base.ends_with('/'))
-            && base_matches(base, path)
-        {
-            allowed = true;
-        }
-    }
-    allowed
-}
-
-/// Whether the glob `base`, whole segments that end in `/`, matches as many leading segments
-/// of `path`, so everything below them matches `base` followed by `**`.
-fn base_matches(base: &str, path: &str) -> bool {
-    let depth = base.matches('/').count();
-    let Some(end) = depth.checked_sub(1) else {
-        return true;
-    };
-    let Some((at, _)) = path.match_indices('/').nth(end) else {
-        return false;
-    };
-    compile_permission_matcher(base).is_ok_and(|matcher| matcher.is_match(&path[..=at]))
-}
-
 /// The caller's rules for a set of groups, collected once per request: every
 /// candidate path is then decided in memory instead of driving one permission
 /// check per path.
@@ -413,6 +270,26 @@ pub struct PermissionRulesConfig {
 #[derive(Debug, PartialEq)]
 pub struct PermissionRulesOperation {
     config: PermissionRulesConfig,
+}
+
+impl Operation for PermissionRulesOperation {
+    type Output = PermissionRules;
+    type Error = AuthorizationError;
+
+    fn first(&mut self) -> Result<Next<PermissionRules>, AuthorizationError> {
+        Ok(Next::Call(IoCall::Read(rule_reads(&self.config.path)?)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PermissionRules>, AuthorizationError> {
+        let IoResult::Values(values) = result else {
+            return Err(AuthorizationError::UnexpectedEvent {
+                state: "PermissionRules".to_string(),
+                expected: "IoResult::Values",
+                got: result.label().to_string(),
+            });
+        };
+        read_rules(&self.config.auth_context, values).map(Next::Done)
+    }
 }
 
 impl PermissionRulesOperation {
@@ -487,6 +364,149 @@ pub fn read_rules(
     Ok(rules)
 }
 
+#[derive(Clone, Debug)]
+struct CompiledRule {
+    matcher: GlobMatcher,
+    permission: Permission,
+    direct: bool,
+    public: bool,
+}
+
+impl PartialEq for CompiledRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.matcher.glob() == other.matcher.glob()
+            && self.permission == other.permission
+            && self.direct == other.direct
+            && self.public == other.public
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompiledRestriction {
+    matcher: GlobMatcher,
+    permission: Permission,
+}
+
+impl PartialEq for CompiledRestriction {
+    fn eq(&self, other: &Self) -> bool {
+        self.matcher.glob() == other.matcher.glob() && self.permission == other.permission
+    }
+}
+
+/// Compiled rules kept behind an `Arc` so cached evaluations clone in O(1).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CompiledRules {
+    rules: Vec<CompiledRule>,
+    restrictions: Option<Vec<CompiledRestriction>>,
+}
+
+/// Bounded content-addressed cache of compiled rules keyed by BLAKE3 of caller and auth rows.
+const RULE_CACHE_CAPACITY: usize = 1024;
+
+#[derive(Default)]
+struct RuleCache {
+    entries: HashMap<[u8; 32], Arc<CompiledRules>>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl RuleCache {
+    fn get(&self, key: &[u8; 32]) -> Option<Arc<CompiledRules>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: [u8; 32], rules: Arc<CompiledRules>) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = rules;
+            return;
+        }
+        if self.entries.len() >= RULE_CACHE_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, rules);
+        self.order.push_back(key);
+    }
+}
+
+/// Whether `patterns` grant every path that starts with `path` and no deny could reach one. A
+/// grant ends in `**` below a base of whole segments, its wildcards matched against `path`.
+fn covers_below(patterns: &[(&str, &Permission)], path: &str) -> bool {
+    let mut allowed = false;
+    for (pattern, permission) in patterns {
+        if **permission == Permission::DENY {
+            let literal =
+                (pattern.split(['*', '?', '[', ']', '{', '}', '\\']).next()).unwrap_or_default();
+            if literal.starts_with(path) || path.starts_with(literal) {
+                return false;
+            }
+        } else if let Some(base) = pattern.strip_suffix("**")
+            && (base.is_empty() || base.ends_with('/'))
+            && base_matches(base, path)
+        {
+            allowed = true;
+        }
+    }
+    allowed
+}
+
+/// Whether the glob `base`, whole segments that end in `/`, matches as many leading segments
+/// of `path`, so everything below them matches `base` followed by `**`.
+fn base_matches(base: &str, path: &str) -> bool {
+    let depth = base.matches('/').count();
+    let Some(end) = depth.checked_sub(1) else {
+        return true;
+    };
+    let Some((at, _)) = path.match_indices('/').nth(end) else {
+        return false;
+    };
+    compile_permission_matcher(base).is_ok_and(|matcher| matcher.is_match(&path[..=at]))
+}
+
+fn rules_cache_key(auth_context: &AuthContext, realm: &[u8], group: Option<&[u8]>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"aruna-permission-rules-v1\0");
+    hasher.update(auth_context.user_id.realm_id.as_bytes());
+    hasher.update(&auth_context.user_id.user_ulid.to_bytes());
+    match auth_context.path_restrictions.as_deref() {
+        None => {
+            hasher.update(&[0u8]);
+        }
+        Some(restrictions) => {
+            hasher.update(&[1u8]);
+            hasher.update(&(restrictions.len() as u64).to_le_bytes());
+            for restriction in restrictions {
+                hasher.update(&(restriction.pattern.len() as u64).to_le_bytes());
+                hasher.update(restriction.pattern.as_bytes());
+                let perm = match restriction.permission {
+                    Permission::READ => 1u8,
+                    Permission::WRITE => 2u8,
+                    Permission::DENY => 3u8,
+                };
+                hasher.update(&[perm]);
+            }
+        }
+    }
+    hasher.update(&(realm.len() as u64).to_le_bytes());
+    hasher.update(realm);
+    match group {
+        None => {
+            hasher.update(&[0u8]);
+        }
+        Some(group) => {
+            hasher.update(&[1u8]);
+            hasher.update(&(group.len() as u64).to_le_bytes());
+            hasher.update(group);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn rule_cache() -> &'static Mutex<RuleCache> {
+    static CACHE: OnceLock<Mutex<RuleCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 fn collect_roles(
     auth_context: &AuthContext,
     realm_auth_doc: &RealmAuthorizationDocument,
@@ -512,26 +532,6 @@ fn collect_roles(
             })
         })
         .collect()
-}
-
-impl Operation for PermissionRulesOperation {
-    type Output = PermissionRules;
-    type Error = AuthorizationError;
-
-    fn first(&mut self) -> Result<Next<PermissionRules>, AuthorizationError> {
-        Ok(Next::Call(IoCall::Read(rule_reads(&self.config.path)?)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PermissionRules>, AuthorizationError> {
-        let IoResult::Values(values) = result else {
-            return Err(AuthorizationError::UnexpectedEvent {
-                state: "PermissionRules".to_string(),
-                expected: "IoResult::Values",
-                got: result.label().to_string(),
-            });
-        };
-        read_rules(&self.config.auth_context, values).map(Next::Done)
-    }
 }
 
 #[cfg(test)]
