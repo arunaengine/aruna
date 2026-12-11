@@ -43,29 +43,20 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use aruna_ops_identity::realm::load_config::config_unavailable;
 use aruna_ops_identity::secrets::owner::WriterView;
 
+/// Serves one inbound record publish or page request from an authenticated peer. This node
+/// must hold the family's placement, and the peer must be a sync-eligible node of this realm.
 #[derive(Debug, PartialEq)]
-struct PageRequest {
-    submission_id: SubmissionId,
-    request_digest: Option<[u8; 32]>,
-    cursor: Option<FetchCursor>,
-    limit: PageLimit,
-}
-
-/// What a peer asks of this holder.
-#[derive(Debug, PartialEq)]
-enum RecordRequest {
-    /// A record with the records sent along with it.
-    Publish(Box<JobRecordFrame>, Vec<JobRecordFrame>),
-    Page(PageRequest),
-}
-
-/// A refusal this node stands behind, or a local failure that says nothing
-/// about the record. A transient local failure must never be answered as a
-/// definitive refusal: the publisher would stop retrying a valid record.
-#[derive(Debug, PartialEq)]
-enum ServeError {
-    Refused(JobRecordRejection),
-    Unavailable,
+pub struct ServeRecordOperation {
+    peer: NodeId,
+    placement: PlacementRef,
+    request: Option<RecordRequest>,
+    serving: ServingNode,
+    now_ms: u64,
+    /// Whether the peer asked for a page, which picks the answer's form.
+    paging: bool,
+    rejected: Option<String>,
+    accepted: Option<Box<Accepted>>,
+    step: ServeStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -88,112 +79,98 @@ enum ServeStep {
     Audit,
 }
 
-/// What a stored record still requires of this node.
-#[derive(Debug, PartialEq)]
-struct Accepted {
-    family: JobFamilyId,
-    admission: Admission,
-    rearms: bool,
-    /// The records whose input pages this holder keeps before it acknowledges.
-    paged: Vec<JobFamilyRecord>,
-    /// The stored records the record binds, read once for their pages: a retry may no longer
-    /// attach the spec or launch an earlier offer stored.
-    bound: Option<Bound>,
-}
-
-#[derive(Debug, PartialEq)]
-struct Bound {
-    spec: Option<[u8; 32]>,
-    launch: Option<Ulid>,
-}
-
-/// Serves one inbound record publish or page request from an authenticated peer. This node
-/// must hold the family's placement, and the peer must be a sync-eligible node of this realm.
-#[derive(Debug, PartialEq)]
-pub struct ServeRecordOperation {
-    peer: NodeId,
-    placement: PlacementRef,
-    request: Option<RecordRequest>,
-    serving: ServingNode,
-    now_ms: u64,
-    /// Whether the peer asked for a page, which picks the answer's form.
-    paging: bool,
-    rejected: Option<String>,
-    accepted: Option<Box<Accepted>>,
-    step: ServeStep,
-}
-
 type ServeNext = Result<Next<MetadataTransportMessage>, IoError>;
 
-fn record_answer(result: Result<(), ServeError>) -> MetadataTransportMessage {
-    match result {
-        Ok(()) => MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) },
-        Err(ServeError::Refused(reason)) => MetadataTransportMessage::ForwardedJobRecord {
-            result: Err(reason),
-        },
-        Err(ServeError::Unavailable) => MetadataTransportMessage::ForwardedWriteUnavailable,
+impl Operation for ServeRecordOperation {
+    type Output = MetadataTransportMessage;
+    type Error = IoError;
+
+    fn first(&mut self) -> ServeNext {
+        if let Some(kind) = self.rejected.take() {
+            return Ok(Next::Done(MetadataTransportMessage::Reject(format!(
+                "unexpected job record request {kind}"
+            ))));
+        }
+        let Some((_, realm_id)) = self.serving else {
+            return self.fail(ServeError::Unavailable);
+        };
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
     }
-}
 
-fn page_answer(result: Result<JobPageReply, ServeError>) -> MetadataTransportMessage {
-    match result {
-        Ok(reply) => MetadataTransportMessage::ForwardedRecordPage { result: Ok(reply) },
-        Err(ServeError::Refused(reason)) => MetadataTransportMessage::ForwardedRecordPage {
-            result: Err(reason),
-        },
-        Err(ServeError::Unavailable) => MetadataTransportMessage::ForwardedWriteUnavailable,
-    }
-}
-
-/// The page a peer gets from one audit read.
-fn audit_reply(audit: AuditPage) -> Result<JobPageReply, ServeError> {
-    let frames: Vec<JobRecordFrame> = audit
-        .records
-        .into_iter()
-        .filter_map(|envelope| JobRecordFrame::new(envelope).ok())
-        .collect();
-    let page = JobRecordPage::new(frames).map_err(|error| {
-        warn!(error = %error, "Job record page exceeds its bound");
-        ServeError::Unavailable
-    })?;
-    Ok(JobPageReply {
-        page,
-        next: audit.next,
-    })
-}
-
-fn append_failure(error: RecordStoreError) -> ServeError {
-    if matches!(
-        error,
-        RecordStoreError::GroupWrite(GroupWriteError::Deleted)
-    ) {
-        return ServeError::Refused(JobRecordRejection::Unauthorized);
-    }
-    warn!(error = %error, "Job record append failed");
-    ServeError::Unavailable
-}
-
-/// What an admission verdict tells the publisher; `None` for a stored record.
-fn admission_refusal(admission: &Admission) -> Option<ServeError> {
-    match admission {
-        Admission::Authentic | Admission::Duplicate => None,
-        Admission::Local
-        | Admission::Pending(
-            PendingNeed::Evidence(_) | PendingNeed::LocalView | PendingNeed::HolderView,
-        )
-        | Admission::PendingFull
-        | Admission::Pruning => Some(ServeError::Unavailable),
-        Admission::SpecNeeded => Some(ServeError::Refused(JobRecordRejection::SpecNeeded)),
-        Admission::Stale => Some(ServeError::Refused(JobRecordRejection::StaleFamily)),
-        Admission::Pruned => Some(ServeError::Refused(JobRecordRejection::FamilyPruned)),
-        Admission::Conflict => Some(ServeError::Refused(JobRecordRejection::Conflict)),
-        Admission::Rejected(
-            JobRecordError::BadSignature
-            | JobRecordError::WrongPublisher(_)
-            | JobRecordError::NotHolder(_)
-            | JobRecordError::Unauthorized,
-        ) => Some(ServeError::Refused(JobRecordRejection::Unauthorized)),
-        Admission::Rejected(_) => Some(ServeError::Refused(JobRecordRejection::Invalid)),
+    fn next(&mut self, result: IoResult) -> ServeNext {
+        match self.step {
+            ServeStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
+                Ok(config) => self.configured(config),
+                Err(error) => {
+                    config_unavailable(&error);
+                    self.fail(ServeError::Unavailable)
+                }
+            },
+            ServeStep::Members => {
+                let Some(RecordRequest::Publish(record, attached)) = self.request.take() else {
+                    return Err(IoError::Unfinished);
+                };
+                let Ok(Some(view)) = result.child::<Option<WriterView>, IoError>()? else {
+                    return self.fail(ServeError::Unavailable);
+                };
+                let mut launches = attached.iter().filter_map(launch_of);
+                let checked = launches.try_for_each(|launch| scheduler_member(&view, launch));
+                match checked {
+                    Ok(()) => self.append(*record, attached),
+                    Err(error) => self.fail(error),
+                }
+            }
+            ServeStep::Append => match result.child::<AppendOutcome, RecordStoreError>()? {
+                Ok(outcome) => self.appended(outcome),
+                Err(error) => self.fail(append_failure(error)),
+            },
+            ServeStep::Dashboard => self.notified(),
+            ServeStep::Armed => {
+                if let Err(error) = result.child::<(), LifecycleError>()? {
+                    warn!(error = %error, "Witness deadline was not armed");
+                }
+                self.settle()
+            }
+            ServeStep::BoundSpec { digest, launch } => {
+                let Ok(specs) = result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? else {
+                    return self.fail(ServeError::Unavailable);
+                };
+                let named = (specs.into_iter().map(|envelope| envelope.record))
+                    .filter(|record| named_spec(record, digest));
+                self.keep_bound(named)?;
+                self.read_bound(Bound { spec: None, launch })
+            }
+            ServeStep::BoundLaunch => {
+                let value = result.value()?;
+                let stored = value.map(|value| from_bytes::<JobRecordEnvelope>(&value));
+                let Ok(stored) = stored.transpose() else {
+                    return self.fail(ServeError::Unavailable);
+                };
+                self.keep_bound(stored.map(|envelope| envelope.record))?;
+                self.settle()
+            }
+            ServeStep::Pages => match result.child::<(), PageReadError>()? {
+                Ok(()) => self.settle(),
+                Err(error) => {
+                    warn!(error = %error, "Job record input pages unavailable");
+                    self.fail(ServeError::Unavailable)
+                }
+            },
+            ServeStep::Cancels => {
+                match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
+                    Ok(cancels) => self.cancels_read(cancels),
+                    Err(_) => self.fail(ServeError::Unavailable),
+                }
+            }
+            ServeStep::Stopped => self.accepted_ok(),
+            ServeStep::Audit => match result.child::<AuditPage, RecordStoreError>()? {
+                Ok(audit) => Ok(Next::Done(page_answer(audit_reply(audit)))),
+                Err(error) => {
+                    warn!(error = %error, "Job record page read failed");
+                    self.fail(ServeError::Unavailable)
+                }
+            },
+        }
     }
 }
 
@@ -467,145 +444,6 @@ impl ServeRecordOperation {
     }
 }
 
-fn launch_of(frame: &JobRecordFrame) -> Option<&LaunchIntent> {
-    match &frame.envelope().record {
-        JobFamilyRecord::Launch(launch) => Some(launch),
-        _ => None,
-    }
-}
-
-/// A launch sent along with its receipt names a scheduler that had an open membership interval
-/// at the launch's clock; it may have left since.
-fn scheduler_member(view: &WriterView, launch: &LaunchIntent) -> Result<(), ServeError> {
-    let cited = &launch.config_clock;
-    match membership(
-        launch.scheduler_node_id,
-        cited,
-        &view.intervals,
-        &view.clock,
-    ) {
-        Membership::Open | Membership::Left => Ok(()),
-        Membership::Unknown => Err(ServeError::Unavailable),
-        Membership::Absent => Err(ServeError::Refused(JobRecordRejection::Unauthorized)),
-    }
-}
-
-impl Operation for ServeRecordOperation {
-    type Output = MetadataTransportMessage;
-    type Error = IoError;
-
-    fn first(&mut self) -> ServeNext {
-        if let Some(kind) = self.rejected.take() {
-            return Ok(Next::Done(MetadataTransportMessage::Reject(format!(
-                "unexpected job record request {kind}"
-            ))));
-        }
-        let Some((_, realm_id)) = self.serving else {
-            return self.fail(ServeError::Unavailable);
-        };
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
-    }
-
-    fn next(&mut self, result: IoResult) -> ServeNext {
-        match self.step {
-            ServeStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
-                Ok(config) => self.configured(config),
-                Err(error) => {
-                    config_unavailable(&error);
-                    self.fail(ServeError::Unavailable)
-                }
-            },
-            ServeStep::Members => {
-                let Some(RecordRequest::Publish(record, attached)) = self.request.take() else {
-                    return Err(IoError::Unfinished);
-                };
-                let Ok(Some(view)) = result.child::<Option<WriterView>, IoError>()? else {
-                    return self.fail(ServeError::Unavailable);
-                };
-                let mut launches = attached.iter().filter_map(launch_of);
-                let checked = launches.try_for_each(|launch| scheduler_member(&view, launch));
-                match checked {
-                    Ok(()) => self.append(*record, attached),
-                    Err(error) => self.fail(error),
-                }
-            }
-            ServeStep::Append => match result.child::<AppendOutcome, RecordStoreError>()? {
-                Ok(outcome) => self.appended(outcome),
-                Err(error) => self.fail(append_failure(error)),
-            },
-            ServeStep::Dashboard => self.notified(),
-            ServeStep::Armed => {
-                if let Err(error) = result.child::<(), LifecycleError>()? {
-                    warn!(error = %error, "Witness deadline was not armed");
-                }
-                self.settle()
-            }
-            ServeStep::BoundSpec { digest, launch } => {
-                let Ok(specs) = result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? else {
-                    return self.fail(ServeError::Unavailable);
-                };
-                let named = (specs.into_iter().map(|envelope| envelope.record))
-                    .filter(|record| named_spec(record, digest));
-                self.keep_bound(named)?;
-                self.read_bound(Bound { spec: None, launch })
-            }
-            ServeStep::BoundLaunch => {
-                let value = result.value()?;
-                let stored = value.map(|value| from_bytes::<JobRecordEnvelope>(&value));
-                let Ok(stored) = stored.transpose() else {
-                    return self.fail(ServeError::Unavailable);
-                };
-                self.keep_bound(stored.map(|envelope| envelope.record))?;
-                self.settle()
-            }
-            ServeStep::Pages => match result.child::<(), PageReadError>()? {
-                Ok(()) => self.settle(),
-                Err(error) => {
-                    warn!(error = %error, "Job record input pages unavailable");
-                    self.fail(ServeError::Unavailable)
-                }
-            },
-            ServeStep::Cancels => {
-                match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
-                    Ok(cancels) => self.cancels_read(cancels),
-                    Err(_) => self.fail(ServeError::Unavailable),
-                }
-            }
-            ServeStep::Stopped => self.accepted_ok(),
-            ServeStep::Audit => match result.child::<AuditPage, RecordStoreError>()? {
-                Ok(audit) => Ok(Next::Done(page_answer(audit_reply(audit)))),
-                Err(error) => {
-                    warn!(error = %error, "Job record page read failed");
-                    self.fail(ServeError::Unavailable)
-                }
-            },
-        }
-    }
-}
-
-fn named_spec(record: &JobFamilyRecord, digest: [u8; 32]) -> bool {
-    matches!(record, JobFamilyRecord::Spec(spec) if spec.spec_digest == digest)
-}
-
-fn binds_pages(record: &JobFamilyRecord) -> bool {
-    match record {
-        JobFamilyRecord::Spec(spec) => spec.input_pages.is_some(),
-        JobFamilyRecord::Launch(launch) => launch.input_pages.is_some(),
-        _ => false,
-    }
-}
-
-/// Records that must schedule a witness round here: a claim makes this holder a
-/// witness, a cancellation stops the round it armed, and an execution that ended
-/// in an infrastructure error leaves the family to be planned again.
-fn rearms_witness(envelope: &JobRecordEnvelope) -> bool {
-    match &envelope.record {
-        JobFamilyRecord::Claim(_) | JobFamilyRecord::Cancel(_) => true,
-        JobFamilyRecord::Update(update) => update.state == PhysicalExecutionState::Error,
-        _ => false,
-    }
-}
-
 /// Serves one inbound launch offer. The offer is bounded and kind-checked at decode; admission,
 /// reservation and receipt are the target's own decision. An undecidable offer is answered as
 /// unavailable so the scheduler can retry. `node` is `None` on a node without a network.
@@ -617,22 +455,6 @@ pub struct ServeLaunchOperation {
 }
 
 type LaunchNext = Result<Next<MetadataTransportMessage>, IoError>;
-
-fn launch_unavailable() -> LaunchNext {
-    Ok(Next::Done(
-        MetadataTransportMessage::ForwardedWriteUnavailable,
-    ))
-}
-
-impl ServeLaunchOperation {
-    pub fn new(peer: NodeId, launch: LaunchFrame, node: Option<LaunchNode>) -> Self {
-        Self {
-            peer,
-            offer: node.map(|node| (launch, node)),
-            admitting: false,
-        }
-    }
-}
 
 impl Operation for ServeLaunchOperation {
     type Output = MetadataTransportMessage;
@@ -680,6 +502,184 @@ impl Operation for ServeLaunchOperation {
         let admit = AdmitLaunchOperation::new(launch, node);
         Ok(Next::Call(IoCall::child(admit)))
     }
+}
+
+impl ServeLaunchOperation {
+    pub fn new(peer: NodeId, launch: LaunchFrame, node: Option<LaunchNode>) -> Self {
+        Self {
+            peer,
+            offer: node.map(|node| (launch, node)),
+            admitting: false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct PageRequest {
+    submission_id: SubmissionId,
+    request_digest: Option<[u8; 32]>,
+    cursor: Option<FetchCursor>,
+    limit: PageLimit,
+}
+
+/// What a peer asks of this holder.
+#[derive(Debug, PartialEq)]
+enum RecordRequest {
+    /// A record with the records sent along with it.
+    Publish(Box<JobRecordFrame>, Vec<JobRecordFrame>),
+    Page(PageRequest),
+}
+
+/// A refusal this node stands behind, or a local failure that says nothing
+/// about the record. A transient local failure must never be answered as a
+/// definitive refusal: the publisher would stop retrying a valid record.
+#[derive(Debug, PartialEq)]
+enum ServeError {
+    Refused(JobRecordRejection),
+    Unavailable,
+}
+
+/// What a stored record still requires of this node.
+#[derive(Debug, PartialEq)]
+struct Accepted {
+    family: JobFamilyId,
+    admission: Admission,
+    rearms: bool,
+    /// The records whose input pages this holder keeps before it acknowledges.
+    paged: Vec<JobFamilyRecord>,
+    /// The stored records the record binds, read once for their pages: a retry may no longer
+    /// attach the spec or launch an earlier offer stored.
+    bound: Option<Bound>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Bound {
+    spec: Option<[u8; 32]>,
+    launch: Option<Ulid>,
+}
+
+fn record_answer(result: Result<(), ServeError>) -> MetadataTransportMessage {
+    match result {
+        Ok(()) => MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) },
+        Err(ServeError::Refused(reason)) => MetadataTransportMessage::ForwardedJobRecord {
+            result: Err(reason),
+        },
+        Err(ServeError::Unavailable) => MetadataTransportMessage::ForwardedWriteUnavailable,
+    }
+}
+
+fn page_answer(result: Result<JobPageReply, ServeError>) -> MetadataTransportMessage {
+    match result {
+        Ok(reply) => MetadataTransportMessage::ForwardedRecordPage { result: Ok(reply) },
+        Err(ServeError::Refused(reason)) => MetadataTransportMessage::ForwardedRecordPage {
+            result: Err(reason),
+        },
+        Err(ServeError::Unavailable) => MetadataTransportMessage::ForwardedWriteUnavailable,
+    }
+}
+
+/// The page a peer gets from one audit read.
+fn audit_reply(audit: AuditPage) -> Result<JobPageReply, ServeError> {
+    let frames: Vec<JobRecordFrame> = audit
+        .records
+        .into_iter()
+        .filter_map(|envelope| JobRecordFrame::new(envelope).ok())
+        .collect();
+    let page = JobRecordPage::new(frames).map_err(|error| {
+        warn!(error = %error, "Job record page exceeds its bound");
+        ServeError::Unavailable
+    })?;
+    Ok(JobPageReply {
+        page,
+        next: audit.next,
+    })
+}
+
+fn append_failure(error: RecordStoreError) -> ServeError {
+    if matches!(
+        error,
+        RecordStoreError::GroupWrite(GroupWriteError::Deleted)
+    ) {
+        return ServeError::Refused(JobRecordRejection::Unauthorized);
+    }
+    warn!(error = %error, "Job record append failed");
+    ServeError::Unavailable
+}
+
+/// What an admission verdict tells the publisher; `None` for a stored record.
+fn admission_refusal(admission: &Admission) -> Option<ServeError> {
+    match admission {
+        Admission::Authentic | Admission::Duplicate => None,
+        Admission::Local
+        | Admission::Pending(
+            PendingNeed::Evidence(_) | PendingNeed::LocalView | PendingNeed::HolderView,
+        )
+        | Admission::PendingFull
+        | Admission::Pruning => Some(ServeError::Unavailable),
+        Admission::SpecNeeded => Some(ServeError::Refused(JobRecordRejection::SpecNeeded)),
+        Admission::Stale => Some(ServeError::Refused(JobRecordRejection::StaleFamily)),
+        Admission::Pruned => Some(ServeError::Refused(JobRecordRejection::FamilyPruned)),
+        Admission::Conflict => Some(ServeError::Refused(JobRecordRejection::Conflict)),
+        Admission::Rejected(
+            JobRecordError::BadSignature
+            | JobRecordError::WrongPublisher(_)
+            | JobRecordError::NotHolder(_)
+            | JobRecordError::Unauthorized,
+        ) => Some(ServeError::Refused(JobRecordRejection::Unauthorized)),
+        Admission::Rejected(_) => Some(ServeError::Refused(JobRecordRejection::Invalid)),
+    }
+}
+
+fn launch_of(frame: &JobRecordFrame) -> Option<&LaunchIntent> {
+    match &frame.envelope().record {
+        JobFamilyRecord::Launch(launch) => Some(launch),
+        _ => None,
+    }
+}
+
+/// A launch sent along with its receipt names a scheduler that had an open membership interval
+/// at the launch's clock; it may have left since.
+fn scheduler_member(view: &WriterView, launch: &LaunchIntent) -> Result<(), ServeError> {
+    let cited = &launch.config_clock;
+    match membership(
+        launch.scheduler_node_id,
+        cited,
+        &view.intervals,
+        &view.clock,
+    ) {
+        Membership::Open | Membership::Left => Ok(()),
+        Membership::Unknown => Err(ServeError::Unavailable),
+        Membership::Absent => Err(ServeError::Refused(JobRecordRejection::Unauthorized)),
+    }
+}
+
+fn named_spec(record: &JobFamilyRecord, digest: [u8; 32]) -> bool {
+    matches!(record, JobFamilyRecord::Spec(spec) if spec.spec_digest == digest)
+}
+
+fn binds_pages(record: &JobFamilyRecord) -> bool {
+    match record {
+        JobFamilyRecord::Spec(spec) => spec.input_pages.is_some(),
+        JobFamilyRecord::Launch(launch) => launch.input_pages.is_some(),
+        _ => false,
+    }
+}
+
+/// Records that must schedule a witness round here: a claim makes this holder a
+/// witness, a cancellation stops the round it armed, and an execution that ended
+/// in an infrastructure error leaves the family to be planned again.
+fn rearms_witness(envelope: &JobRecordEnvelope) -> bool {
+    match &envelope.record {
+        JobFamilyRecord::Claim(_) | JobFamilyRecord::Cancel(_) => true,
+        JobFamilyRecord::Update(update) => update.state == PhysicalExecutionState::Error,
+        _ => false,
+    }
+}
+
+fn launch_unavailable() -> LaunchNext {
+    Ok(Next::Done(
+        MetadataTransportMessage::ForwardedWriteUnavailable,
+    ))
 }
 
 #[cfg(test)]
