@@ -59,11 +59,12 @@ impl From<IoError> for StartError {
     }
 }
 
+/// A webhook request that passed its check, ready to queue with `AdmitHook`.
 #[derive(Debug, PartialEq)]
-enum StartPhase {
-    Config,
-    Admin(Box<RealmConfigDocument>),
-    Admitting(Box<PluginRun>),
+pub struct VerifiedHook {
+    pub run: PluginRun,
+    pub install_id: Ulid,
+    pub delivery_id: Option<String>,
 }
 
 /// Queues a manual run for a group admin with the form's values, defaults filled in. Only the
@@ -78,6 +79,55 @@ pub struct StartRun {
     now_ms: u64,
     ids: IdMint,
     phase: StartPhase,
+}
+
+#[derive(Debug, PartialEq)]
+enum StartPhase {
+    Config,
+    Admin(Box<RealmConfigDocument>),
+    Admitting(Box<PluginRun>),
+}
+
+impl Operation for StartRun {
+    type Output = PluginRun;
+    type Error = StartError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::PluginAdmissions)
+    }
+
+    fn first(&mut self) -> Result<Next<PluginRun>, StartError> {
+        let read = GetConfigOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PluginRun>, StartError> {
+        match std::mem::replace(&mut self.phase, StartPhase::Config) {
+            StartPhase::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(InstallError::from)?;
+                let group_id = self.install(&config)?.group_id;
+                self.phase = StartPhase::Admin(Box::new(config));
+                Ok(Next::Call(admin_call(&self.auth, group_id)))
+            }
+            StartPhase::Admin(config) => {
+                admin_answer(result)?;
+                let run_id = self.ids.mint(self.now_ms);
+                let run = self.new_manual(&config, run_id)?;
+                let queue = admit(run.clone());
+                self.phase = StartPhase::Admitting(Box::new(run));
+                Ok(Next::Call(IoCall::child(queue)))
+            }
+            StartPhase::Admitting(run) => {
+                result.child::<(), RunError>()??;
+                Ok(Next::Done(*run))
+            }
+        }
+    }
 }
 
 impl StartRun {
@@ -147,48 +197,6 @@ impl StartRun {
     }
 }
 
-impl Operation for StartRun {
-    type Output = PluginRun;
-    type Error = StartError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::PluginAdmissions)
-    }
-
-    fn first(&mut self) -> Result<Next<PluginRun>, StartError> {
-        let read = GetConfigOperation::new(self.realm_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PluginRun>, StartError> {
-        match std::mem::replace(&mut self.phase, StartPhase::Config) {
-            StartPhase::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(InstallError::from)?;
-                let group_id = self.install(&config)?.group_id;
-                self.phase = StartPhase::Admin(Box::new(config));
-                Ok(Next::Call(admin_call(&self.auth, group_id)))
-            }
-            StartPhase::Admin(config) => {
-                admin_answer(result)?;
-                let run_id = self.ids.mint(self.now_ms);
-                let run = self.new_manual(&config, run_id)?;
-                let queue = admit(run.clone());
-                self.phase = StartPhase::Admitting(Box::new(run));
-                Ok(Next::Call(IoCall::child(queue)))
-            }
-            StartPhase::Admitting(run) => {
-                result.child::<(), RunError>()??;
-                Ok(Next::Done(*run))
-            }
-        }
-    }
-}
-
 /// Queues the due `every` occurrence of each active install this node receives. Missed
 /// occurrences collapse into the latest; one over the queue bound is counted as skipped.
 #[derive(Debug, PartialEq)]
@@ -196,6 +204,24 @@ pub struct EnqueueTimers {
     now_ms: u64,
     timers: VecDeque<(PluginInstall, u64)>,
     queued: usize,
+}
+
+impl Operation for EnqueueTimers {
+    type Output = usize;
+    type Error = StoreError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::PluginAdmissions)
+    }
+
+    fn first(&mut self) -> Result<Next<usize>, StoreError> {
+        Ok(self.advance())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, StoreError> {
+        self.queued += usize::from(result.child::<bool, StoreError>()??);
+        Ok(self.advance())
+    }
 }
 
 impl EnqueueTimers {
@@ -227,40 +253,6 @@ impl EnqueueTimers {
     }
 }
 
-impl Operation for EnqueueTimers {
-    type Output = usize;
-    type Error = StoreError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::PluginAdmissions)
-    }
-
-    fn first(&mut self) -> Result<Next<usize>, StoreError> {
-        Ok(self.advance())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<usize>, StoreError> {
-        self.queued += usize::from(result.child::<bool, StoreError>()??);
-        Ok(self.advance())
-    }
-}
-
-/// A webhook request that passed its check, ready to queue with `AdmitHook`.
-#[derive(Debug, PartialEq)]
-pub struct VerifiedHook {
-    pub run: PluginRun,
-    pub install_id: Ulid,
-    pub delivery_id: Option<String>,
-}
-
-/// What a hook check keeps while its secret is released.
-#[derive(Debug, PartialEq)]
-struct HookCheck {
-    config: Arc<RealmConfigDocument>,
-    manifest: Box<Manifest>,
-    slot: String,
-}
-
 /// Checks one webhook request for the install on this receiver: its install and rate, then the
 /// request with its bound secret. Removes credential headers from what the run keeps.
 #[derive(Debug, PartialEq)]
@@ -274,6 +266,51 @@ pub struct VerifyHook {
     check: Option<HookCheck>,
     /// The secret release asked once the request is counted within the install's rate.
     rating: Option<ReleaseRequest>,
+}
+
+/// What a hook check keeps while its secret is released.
+#[derive(Debug, PartialEq)]
+struct HookCheck {
+    config: Arc<RealmConfigDocument>,
+    manifest: Box<Manifest>,
+    slot: String,
+}
+
+impl Operation for VerifyHook {
+    type Output = VerifiedHook;
+    type Error = HookError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<VerifiedHook>, HookError> {
+        let read = GetConfigOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<VerifiedHook>, HookError> {
+        if let Some(release) = self.rating.take() {
+            if !taken(result)? {
+                return Err(HookError::Rate);
+            }
+            let config = (self.check.as_ref())
+                .ok_or(IoError::Unfinished)?
+                .config
+                .clone();
+            let ask = AskRelease::new(config, self.local, release);
+            return Ok(Next::Call(IoCall::child(ask)));
+        }
+        let Some(check) = self.check.take() else {
+            let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+            let config = config
+                .map_err(|error| HookError::Unavailable(InstallError::from(error).to_string()))?;
+            return self.checked(config);
+        };
+        let released = result.child::<Released, ReleaseFailure>()?;
+        let released = released.map_err(|error| HookError::Unavailable(error.to_string()))?;
+        self.released(check, released)
+    }
 }
 
 impl VerifyHook {
@@ -380,43 +417,6 @@ impl VerifyHook {
     }
 }
 
-impl Operation for VerifyHook {
-    type Output = VerifiedHook;
-    type Error = HookError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<VerifiedHook>, HookError> {
-        let read = GetConfigOperation::new(self.realm_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<VerifiedHook>, HookError> {
-        if let Some(release) = self.rating.take() {
-            if !taken(result)? {
-                return Err(HookError::Rate);
-            }
-            let config = (self.check.as_ref())
-                .ok_or(IoError::Unfinished)?
-                .config
-                .clone();
-            let ask = AskRelease::new(config, self.local, release);
-            return Ok(Next::Call(IoCall::child(ask)));
-        }
-        let Some(check) = self.check.take() else {
-            let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-            let config = config
-                .map_err(|error| HookError::Unavailable(InstallError::from(error).to_string()))?;
-            return self.checked(config);
-        };
-        let released = result.child::<Released, ReleaseFailure>()?;
-        let released = released.map_err(|error| HookError::Unavailable(error.to_string()))?;
-        self.released(check, released)
-    }
-}
-
 /// Whether a relay from `local` passes `authorization` on: only when the install's verify secret
 /// checks that header. A node secret is asked of the receiver; `None` when it cannot be told.
 #[derive(Debug, PartialEq)]
@@ -425,23 +425,6 @@ pub struct HookAuthorization {
     local: NodeId,
     install_id: Ulid,
     by_node: bool,
-}
-
-impl HookAuthorization {
-    pub fn new(config: RealmConfigDocument, (local, install_id): (NodeId, Ulid)) -> Self {
-        Self {
-            config: Arc::new(config),
-            local,
-            install_id,
-            by_node: false,
-        }
-    }
-
-    fn checks(header: Option<String>) -> Next<Option<bool>> {
-        let authorization =
-            header.is_some_and(|header| header.eq_ignore_ascii_case("authorization"));
-        Next::Done(Some(authorization))
-    }
 }
 
 impl Operation for HookAuthorization {
@@ -496,6 +479,23 @@ impl Operation for HookAuthorization {
             Ok(Some(selected)) => Self::checks(selected.settings.get("header").cloned()),
             _ => Next::Done(None),
         })
+    }
+}
+
+impl HookAuthorization {
+    pub fn new(config: RealmConfigDocument, (local, install_id): (NodeId, Ulid)) -> Self {
+        Self {
+            config: Arc::new(config),
+            local,
+            install_id,
+            by_node: false,
+        }
+    }
+
+    fn checks(header: Option<String>) -> Next<Option<bool>> {
+        let authorization =
+            header.is_some_and(|header| header.eq_ignore_ascii_case("authorization"));
+        Next::Done(Some(authorization))
     }
 }
 
