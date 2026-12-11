@@ -108,50 +108,6 @@ pub enum DeleteObjectState {
     RowFence,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HeadTransitionContinuation {
-    DeleteTargetVersion,
-    WriteDeletedVersion,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct VersionSummary {
-    version_id: Ulid,
-    materialized_hash: Option<[u8; 32]>,
-    logical_size: Option<u64>,
-    referenced: bool,
-    /// Offered directory observations are charged only while they are the head.
-    offered: bool,
-    deleted: bool,
-}
-
-impl VersionSummary {
-    fn from_blob_version(key: &VersionKey, version: &BlobVersion) -> Self {
-        let version_id = key.version_id;
-        let (materialized_hash, logical_size, referenced) = match &version.state {
-            BlobVersionState::Materialized { blob_hash, .. } => (Some(*blob_hash), None, false),
-            BlobVersionState::Reference {
-                cached_metadata, ..
-            } => (None, Some(cached_metadata.content_length), true),
-            BlobVersionState::Deleted | BlobVersionState::PendingContent { .. } => {
-                (None, None, false)
-            }
-        };
-        Self {
-            version_id,
-            materialized_hash,
-            logical_size,
-            referenced,
-            offered: version.offered_size(&key.bucket, &key.key).is_some(),
-            deleted: version.is_deleted(),
-        }
-    }
-
-    fn is_deleted(&self) -> bool {
-        self.deleted
-    }
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum DeleteObjectError {
     #[error(transparent)]
@@ -267,6 +223,120 @@ pub struct DeleteObjectOperation {
     rolled_back: bool,
     /// The class a delete in a table bucket was admitted as; any other delete there is refused.
     table: Option<TableWrite>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeadTransitionContinuation {
+    DeleteTargetVersion,
+    WriteDeletedVersion,
+}
+
+impl Operation for DeleteObjectOperation {
+    type Output = DeleteObjectResult;
+    type Error = DeleteObjectError;
+
+    fn first(&mut self) -> Turn {
+        let reads = IoCall::Read(fence_rows(&self.input.bucket));
+        self.call(DeleteObjectState::CheckPurgeFence, reads)
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            DeleteObjectState::CheckPurgeFence => self.fence_checked(result.values()?),
+            DeleteObjectState::ReadBucketBinding => self.binding_read(result.value()?),
+            DeleteObjectState::ReadRecord => self.record_checked(result.values()?),
+            DeleteObjectState::ReadVersionBucket => self.version_bucket_read(result.value()?),
+            DeleteObjectState::ReadTargetVersion => self.target_version_read(result.value()?),
+            DeleteObjectState::ReadTargetLocation => self.target_location_read(result.value()?),
+            DeleteObjectState::ReadAllVersions => self.versions_read(result.page()?),
+            DeleteObjectState::ReadCurrentLookup => self.current_lookup_read(result.values()?),
+            DeleteObjectState::ReadLivenessVersion => self.liveness_read(result.value()?),
+            DeleteObjectState::ReadLivenessLocation => self.liveness_location_read(result.value()?),
+            DeleteObjectState::WriteHead | DeleteObjectState::DeleteWatch => {
+                result.done()?;
+                self.head_written()
+            }
+            DeleteObjectState::DeletePathIndex => {
+                result.done()?;
+                self.delete_version_record()
+            }
+            DeleteObjectState::DeleteTargetVersion => {
+                result.done()?;
+                self.read_envelope_version()
+            }
+            DeleteObjectState::ReadEnvelopeVersion => self.envelope_version_read(result.values()?),
+            DeleteObjectState::ReadEnvelopeRows => self.envelope_rows_read(result.values()?),
+            DeleteObjectState::DeleteEnvelopeRows => {
+                result.done()?;
+                self.remove_managed_copies()
+            }
+            DeleteObjectState::ScanManagedCopies => self.copies_scanned(result),
+            DeleteObjectState::DeleteManagedCopies => {
+                result.done()?;
+                self.copies_deleted()
+            }
+            DeleteObjectState::DeleteMultipartSummary => {
+                result.done()?;
+                self.summary_deleted()
+            }
+            DeleteObjectState::ReadMultipartParts => self.parts_read(result.page()?.0),
+            DeleteObjectState::DeleteMultipartParts => {
+                result.done()?;
+                self.write_reclaim_candidate()
+            }
+            DeleteObjectState::ReleaseOwner => {
+                result.done()?;
+                self.owner_released()
+            }
+            DeleteObjectState::ScanOwners => self.owners_scanned(result.page()?.0),
+            DeleteObjectState::WriteReclaimCandidate => {
+                result.done()?;
+                self.start_usage_update()
+            }
+            DeleteObjectState::WriteBlobVersion => {
+                result.done()?;
+                self.write_obligation()
+            }
+            DeleteObjectState::WriteReplicationObligation => {
+                result.done()?;
+                self.start_usage_update()
+            }
+            DeleteObjectState::UpdateUsage => self.usage_updated(result),
+            DeleteObjectState::ReadAuditBucket => self.audit_bucket_read(result.value()?),
+            DeleteObjectState::WriteDeleteAudit => {
+                result.done()?;
+                self.commit_fenced()
+            }
+            DeleteObjectState::RowGuards | DeleteObjectState::RowFence => {
+                self.fence_answered(result)
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_mutated && !self.rolled_back {
+            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl DeleteObjectOperation {
@@ -1239,111 +1309,41 @@ impl DeleteObjectOperation {
     }
 }
 
-impl Operation for DeleteObjectOperation {
-    type Output = DeleteObjectResult;
-    type Error = DeleteObjectError;
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VersionSummary {
+    version_id: Ulid,
+    materialized_hash: Option<[u8; 32]>,
+    logical_size: Option<u64>,
+    referenced: bool,
+    /// Offered directory observations are charged only while they are the head.
+    offered: bool,
+    deleted: bool,
+}
 
-    fn first(&mut self) -> Turn {
-        let reads = IoCall::Read(fence_rows(&self.input.bucket));
-        self.call(DeleteObjectState::CheckPurgeFence, reads)
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            DeleteObjectState::CheckPurgeFence => self.fence_checked(result.values()?),
-            DeleteObjectState::ReadBucketBinding => self.binding_read(result.value()?),
-            DeleteObjectState::ReadRecord => self.record_checked(result.values()?),
-            DeleteObjectState::ReadVersionBucket => self.version_bucket_read(result.value()?),
-            DeleteObjectState::ReadTargetVersion => self.target_version_read(result.value()?),
-            DeleteObjectState::ReadTargetLocation => self.target_location_read(result.value()?),
-            DeleteObjectState::ReadAllVersions => self.versions_read(result.page()?),
-            DeleteObjectState::ReadCurrentLookup => self.current_lookup_read(result.values()?),
-            DeleteObjectState::ReadLivenessVersion => self.liveness_read(result.value()?),
-            DeleteObjectState::ReadLivenessLocation => self.liveness_location_read(result.value()?),
-            DeleteObjectState::WriteHead | DeleteObjectState::DeleteWatch => {
-                result.done()?;
-                self.head_written()
+impl VersionSummary {
+    fn from_blob_version(key: &VersionKey, version: &BlobVersion) -> Self {
+        let version_id = key.version_id;
+        let (materialized_hash, logical_size, referenced) = match &version.state {
+            BlobVersionState::Materialized { blob_hash, .. } => (Some(*blob_hash), None, false),
+            BlobVersionState::Reference {
+                cached_metadata, ..
+            } => (None, Some(cached_metadata.content_length), true),
+            BlobVersionState::Deleted | BlobVersionState::PendingContent { .. } => {
+                (None, None, false)
             }
-            DeleteObjectState::DeletePathIndex => {
-                result.done()?;
-                self.delete_version_record()
-            }
-            DeleteObjectState::DeleteTargetVersion => {
-                result.done()?;
-                self.read_envelope_version()
-            }
-            DeleteObjectState::ReadEnvelopeVersion => self.envelope_version_read(result.values()?),
-            DeleteObjectState::ReadEnvelopeRows => self.envelope_rows_read(result.values()?),
-            DeleteObjectState::DeleteEnvelopeRows => {
-                result.done()?;
-                self.remove_managed_copies()
-            }
-            DeleteObjectState::ScanManagedCopies => self.copies_scanned(result),
-            DeleteObjectState::DeleteManagedCopies => {
-                result.done()?;
-                self.copies_deleted()
-            }
-            DeleteObjectState::DeleteMultipartSummary => {
-                result.done()?;
-                self.summary_deleted()
-            }
-            DeleteObjectState::ReadMultipartParts => self.parts_read(result.page()?.0),
-            DeleteObjectState::DeleteMultipartParts => {
-                result.done()?;
-                self.write_reclaim_candidate()
-            }
-            DeleteObjectState::ReleaseOwner => {
-                result.done()?;
-                self.owner_released()
-            }
-            DeleteObjectState::ScanOwners => self.owners_scanned(result.page()?.0),
-            DeleteObjectState::WriteReclaimCandidate => {
-                result.done()?;
-                self.start_usage_update()
-            }
-            DeleteObjectState::WriteBlobVersion => {
-                result.done()?;
-                self.write_obligation()
-            }
-            DeleteObjectState::WriteReplicationObligation => {
-                result.done()?;
-                self.start_usage_update()
-            }
-            DeleteObjectState::UpdateUsage => self.usage_updated(result),
-            DeleteObjectState::ReadAuditBucket => self.audit_bucket_read(result.value()?),
-            DeleteObjectState::WriteDeleteAudit => {
-                result.done()?;
-                self.commit_fenced()
-            }
-            DeleteObjectState::RowGuards | DeleteObjectState::RowFence => {
-                self.fence_answered(result)
-            }
+        };
+        Self {
+            version_id,
+            materialized_hash,
+            logical_size,
+            referenced,
+            offered: version.offered_size(&key.bucket, &key.key).is_some(),
+            deleted: version.is_deleted(),
         }
     }
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.head_mutated && !self.rolled_back {
-            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+    fn is_deleted(&self) -> bool {
+        self.deleted
     }
 }
 
