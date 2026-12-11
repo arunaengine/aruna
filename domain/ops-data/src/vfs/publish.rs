@@ -106,23 +106,6 @@ pub struct Published {
     pub life_id: Option<Ulid>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PublishStep {
-    Authorize,
-    Permit,
-    Guard,
-    Wait,
-    Instance,
-    Rows,
-    Attempt,
-    Put,
-    Synced,
-    Receipt,
-    Finalized,
-}
-
-type PublishTurn = Result<Next<Published>, VfsError>;
-
 /// Publishes one stage: re-admission, the namespace permit and file guard, a registered
 /// attempt, one `PutObjectOperation` transaction whose fence guards and removes the stage row
 /// and writes the receipt, a sync, then the receipt finalizer.
@@ -141,6 +124,94 @@ pub struct VfsPublishOperation {
     unknown: bool,
     now_ms: u64,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishStep {
+    Authorize,
+    Permit,
+    Guard,
+    Wait,
+    Instance,
+    Rows,
+    Attempt,
+    Put,
+    Synced,
+    Receipt,
+    Finalized,
+}
+
+type PublishTurn = Result<Next<Published>, VfsError>;
+
+impl Operation for VfsPublishOperation {
+    type Output = Published;
+    type Error = VfsError;
+
+    fn first(&mut self) -> PublishTurn {
+        let bucket = (self.input.context.bucket_scope())
+            .ok_or(VfsError::Denied)?
+            .0;
+        let mut request = VfsRequest::new(VfsAccess::Put, bucket, Some(&self.input.key));
+        request.length = Some(self.input.logical_size);
+        let call = authorize_call(&self.input.context, request);
+        self.call(PublishStep::Authorize, call)
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishTurn {
+        match self.step {
+            PublishStep::Authorize => {
+                self.grant = Some(grant_of(result)?);
+                let scope = self.scope()?;
+                self.call(
+                    PublishStep::Permit,
+                    vfs_call(VfsEffect::AcquirePermit { scope }),
+                )
+            }
+            PublishStep::Permit => {
+                self.held.permit_taken(result)?;
+                self.guard()
+            }
+            PublishStep::Guard => match self.held.guard_taken(result)? {
+                Some(attempt_id) => self.call(
+                    PublishStep::Wait,
+                    vfs_call(VfsEffect::WaitAttempt { attempt_id }),
+                ),
+                None => self.guarded(),
+            },
+            PublishStep::Wait => {
+                vfs_event(result)?;
+                self.guard()
+            }
+            PublishStep::Instance => self.instance_read(result),
+            PublishStep::Rows => self.rows_read(result),
+            PublishStep::Attempt => match vfs_event(result)? {
+                VfsEvent::Done => self.dispatch(),
+                other => Err(unexpected(&other)),
+            },
+            PublishStep::Put => self.put_done(result),
+            PublishStep::Synced => {
+                result.done()?;
+                self.finalize()
+            }
+            PublishStep::Receipt => self.finalized(result),
+            PublishStep::Finalized => Err(VfsError::Conflict),
+        }
+    }
+
+    /// Releases what the run holds. An attempt whose outcome is unknown stays registered, so
+    /// later callers wait for its receipt to be resolved.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let resolved = (self.begun && !self.unknown).then_some(self.input.attempt_id);
+        self.held.abandon(resolved)
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl VfsPublishOperation {
@@ -497,77 +568,6 @@ pub(crate) fn refusal(error: &PutObjectError) -> Option<VfsError> {
     }
 }
 
-impl Operation for VfsPublishOperation {
-    type Output = Published;
-    type Error = VfsError;
-
-    fn first(&mut self) -> PublishTurn {
-        let bucket = (self.input.context.bucket_scope())
-            .ok_or(VfsError::Denied)?
-            .0;
-        let mut request = VfsRequest::new(VfsAccess::Put, bucket, Some(&self.input.key));
-        request.length = Some(self.input.logical_size);
-        let call = authorize_call(&self.input.context, request);
-        self.call(PublishStep::Authorize, call)
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishTurn {
-        match self.step {
-            PublishStep::Authorize => {
-                self.grant = Some(grant_of(result)?);
-                let scope = self.scope()?;
-                self.call(
-                    PublishStep::Permit,
-                    vfs_call(VfsEffect::AcquirePermit { scope }),
-                )
-            }
-            PublishStep::Permit => {
-                self.held.permit_taken(result)?;
-                self.guard()
-            }
-            PublishStep::Guard => match self.held.guard_taken(result)? {
-                Some(attempt_id) => self.call(
-                    PublishStep::Wait,
-                    vfs_call(VfsEffect::WaitAttempt { attempt_id }),
-                ),
-                None => self.guarded(),
-            },
-            PublishStep::Wait => {
-                vfs_event(result)?;
-                self.guard()
-            }
-            PublishStep::Instance => self.instance_read(result),
-            PublishStep::Rows => self.rows_read(result),
-            PublishStep::Attempt => match vfs_event(result)? {
-                VfsEvent::Done => self.dispatch(),
-                other => Err(unexpected(&other)),
-            },
-            PublishStep::Put => self.put_done(result),
-            PublishStep::Synced => {
-                result.done()?;
-                self.finalize()
-            }
-            PublishStep::Receipt => self.finalized(result),
-            PublishStep::Finalized => Err(VfsError::Conflict),
-        }
-    }
-
-    /// Releases what the run holds. An attempt whose outcome is unknown stays registered, so
-    /// later callers wait for its receipt to be resolved.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let resolved = (self.begun && !self.unknown).then_some(self.input.attempt_id);
-        self.held.abandon(resolved)
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
 /// How a stage row changes after a close, compared against the row as it was read.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StageMoveOperation {
@@ -583,21 +583,6 @@ enum MoveStep {
     Read,
     Deleted,
     Written,
-}
-
-impl StageMoveOperation {
-    pub(crate) fn new(
-        scope: BucketScope,
-        expected: NfsStageRecord,
-        replacement: Option<NfsStageRecord>,
-    ) -> Self {
-        Self {
-            scope,
-            expected,
-            replacement,
-            step: MoveStep::Read,
-        }
-    }
 }
 
 impl Operation for StageMoveOperation {
@@ -646,6 +631,21 @@ impl Operation for StageMoveOperation {
     }
 }
 
+impl StageMoveOperation {
+    pub(crate) fn new(
+        scope: BucketScope,
+        expected: NfsStageRecord,
+        replacement: Option<NfsStageRecord>,
+    ) -> Self {
+        Self {
+            scope,
+            expected,
+            replacement,
+            step: MoveStep::Read,
+        }
+    }
+}
+
 /// The retained copy of a live checkpoint, kept outside the namespace by its stage id.
 pub fn retained(stage: &NfsStageRecord, reason: DetachReason, now_ms: u64) -> NfsStageRecord {
     let mut kept = stage.clone();
@@ -663,13 +663,6 @@ fn rescheduled(stage: &NfsStageRecord, now_ms: u64) -> NfsStageRecord {
     waiting
 }
 
-/// How a quota retry changes its writerless checkpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QuotaChange {
-    Reschedule,
-    Retain(DetachReason),
-}
-
 /// Settles one quota retry of a writerless checkpoint: a still-full group moves its next retry
 /// out, a name that can no longer take it keeps it outside the namespace by its stage id. Both
 /// compare the row against the record as read, so a concurrent change refuses with a conflict.
@@ -684,40 +677,11 @@ pub struct QuotaStageOperation {
     synced: bool,
 }
 
-impl QuotaStageOperation {
-    /// The group is still full: the checkpoint stays live with its next retry backed off.
-    pub fn reschedule(scope: BucketScope, stage: NfsStageRecord) -> Self {
-        Self {
-            scope,
-            stage,
-            change: QuotaChange::Reschedule,
-            now_ms: 0,
-            instance_id: None,
-            synced: false,
-        }
-    }
-
-    /// The name can no longer take the checkpoint: it is retained for recovery.
-    pub fn retain(scope: BucketScope, stage: NfsStageRecord, reason: DetachReason) -> Self {
-        Self {
-            change: QuotaChange::Retain(reason),
-            ..Self::reschedule(scope, stage)
-        }
-    }
-
-    /// The live instance of the checkpoint, which a synced retention detaches and releases.
-    pub fn with_instance(mut self, instance_id: u64) -> Self {
-        self.instance_id = Some(instance_id);
-        self
-    }
-
-    fn stage_move(&self) -> StageMoveOperation {
-        let replacement = match self.change {
-            QuotaChange::Reschedule => rescheduled(&self.stage, self.now_ms),
-            QuotaChange::Retain(reason) => retained(&self.stage, reason, self.now_ms),
-        };
-        StageMoveOperation::new(self.scope.clone(), self.stage.clone(), Some(replacement))
-    }
+/// How a quota retry changes its writerless checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuotaChange {
+    Reschedule,
+    Retain(DetachReason),
 }
 
 impl Operation for QuotaStageOperation {
@@ -764,6 +728,42 @@ impl Operation for QuotaStageOperation {
     }
 }
 
+impl QuotaStageOperation {
+    /// The group is still full: the checkpoint stays live with its next retry backed off.
+    pub fn reschedule(scope: BucketScope, stage: NfsStageRecord) -> Self {
+        Self {
+            scope,
+            stage,
+            change: QuotaChange::Reschedule,
+            now_ms: 0,
+            instance_id: None,
+            synced: false,
+        }
+    }
+
+    /// The name can no longer take the checkpoint: it is retained for recovery.
+    pub fn retain(scope: BucketScope, stage: NfsStageRecord, reason: DetachReason) -> Self {
+        Self {
+            change: QuotaChange::Retain(reason),
+            ..Self::reschedule(scope, stage)
+        }
+    }
+
+    /// The live instance of the checkpoint, which a synced retention detaches and releases.
+    pub fn with_instance(mut self, instance_id: u64) -> Self {
+        self.instance_id = Some(instance_id);
+        self
+    }
+
+    fn stage_move(&self) -> StageMoveOperation {
+        let replacement = match self.change {
+            QuotaChange::Reschedule => rescheduled(&self.stage, self.now_ms),
+            QuotaChange::Retain(reason) => retained(&self.stage, reason, self.now_ms),
+        };
+        StageMoveOperation::new(self.scope.clone(), self.stage.clone(), Some(replacement))
+    }
+}
+
 /// What the last close of an open did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloseOutcome {
@@ -798,28 +798,6 @@ pub struct CloseInput {
     pub stage: Option<NfsStageRecord>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloseStep {
-    Close,
-    Lookup,
-    Receipt,
-    CheckRetained,
-    Successor,
-    Publish,
-    OwnerMount,
-    OwnerHost,
-    Remove,
-    LiveStage,
-    DropStage,
-    Cleared,
-    DiscardStage,
-    Stage,
-    Synced,
-    Removed,
-}
-
-type CloseTurn = Result<Next<CloseOutcome>, VfsError>;
-
 /// Closes one open. The last close publishes dirty bytes, completes a pending delete as its
 /// authorized disposition owner without publishing, keeps an acknowledged checkpoint when the
 /// name can no longer take it and records a quota retry for a full group.
@@ -850,6 +828,75 @@ pub struct VfsCloseOperation {
     owner_binding: Option<NfsMountBinding>,
     /// The checkpoint the instance still names after an earlier attempt moved its live row.
     checkpoint: Option<(Ulid, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseStep {
+    Close,
+    Lookup,
+    Receipt,
+    CheckRetained,
+    Successor,
+    Publish,
+    OwnerMount,
+    OwnerHost,
+    Remove,
+    LiveStage,
+    DropStage,
+    Cleared,
+    DiscardStage,
+    Stage,
+    Synced,
+    Removed,
+}
+
+type CloseTurn = Result<Next<CloseOutcome>, VfsError>;
+
+impl Operation for VfsCloseOperation {
+    type Output = CloseOutcome;
+    type Error = VfsError;
+
+    fn first(&mut self) -> CloseTurn {
+        let (scope, open_id) = (self.input.scope.clone(), self.input.open_id);
+        let detach_unstable = self.detach_unstable;
+        let effect = VfsEffect::CloseOpen {
+            scope,
+            open_id,
+            detach_unstable,
+        };
+        self.call(CloseStep::Close, vfs_call(effect))
+    }
+
+    fn next(&mut self, result: IoResult) -> CloseTurn {
+        match self.step {
+            CloseStep::Close => self.closed(result),
+            CloseStep::Lookup => self.looked_up(result),
+            CloseStep::Receipt => self.receipt_settled(result),
+            CloseStep::CheckRetained => self.retained_checked(result),
+            CloseStep::Successor => self.successor_admitted(result),
+            CloseStep::Publish => self.published(result),
+            CloseStep::OwnerMount => self.owner_mount(result),
+            CloseStep::OwnerHost => self.owner_host(result),
+            CloseStep::Remove => self.removed(result),
+            CloseStep::LiveStage => self.live_stage_read(result),
+            CloseStep::DropStage => self.drop_stage(result),
+            CloseStep::Cleared => self.cleared(result),
+            CloseStep::DiscardStage => self.discard_read(result),
+            CloseStep::Stage => self.stage_changed(result),
+            CloseStep::Synced => self.synced(result),
+            CloseStep::Removed => {
+                vfs_event(result)?;
+                self.outcome
+                    .take()
+                    .map(Next::Done)
+                    .ok_or(VfsError::Conflict)
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl VfsCloseOperation {
@@ -1492,53 +1539,6 @@ impl VfsCloseOperation {
             }
             _ => Ok(Next::Done(outcome)),
         }
-    }
-}
-
-impl Operation for VfsCloseOperation {
-    type Output = CloseOutcome;
-    type Error = VfsError;
-
-    fn first(&mut self) -> CloseTurn {
-        let (scope, open_id) = (self.input.scope.clone(), self.input.open_id);
-        let detach_unstable = self.detach_unstable;
-        let effect = VfsEffect::CloseOpen {
-            scope,
-            open_id,
-            detach_unstable,
-        };
-        self.call(CloseStep::Close, vfs_call(effect))
-    }
-
-    fn next(&mut self, result: IoResult) -> CloseTurn {
-        match self.step {
-            CloseStep::Close => self.closed(result),
-            CloseStep::Lookup => self.looked_up(result),
-            CloseStep::Receipt => self.receipt_settled(result),
-            CloseStep::CheckRetained => self.retained_checked(result),
-            CloseStep::Successor => self.successor_admitted(result),
-            CloseStep::Publish => self.published(result),
-            CloseStep::OwnerMount => self.owner_mount(result),
-            CloseStep::OwnerHost => self.owner_host(result),
-            CloseStep::Remove => self.removed(result),
-            CloseStep::LiveStage => self.live_stage_read(result),
-            CloseStep::DropStage => self.drop_stage(result),
-            CloseStep::Cleared => self.cleared(result),
-            CloseStep::DiscardStage => self.discard_read(result),
-            CloseStep::Stage => self.stage_changed(result),
-            CloseStep::Synced => self.synced(result),
-            CloseStep::Removed => {
-                vfs_event(result)?;
-                self.outcome
-                    .take()
-                    .map(Next::Done)
-                    .ok_or(VfsError::Conflict)
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
     }
 }
 
