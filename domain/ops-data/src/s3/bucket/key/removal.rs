@@ -27,16 +27,6 @@ use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RemovalStep {
-    ReadBucket,
-    ReadGrants,
-    ReadCopies,
-    ReadKeys,
-    DeleteRows,
-    WriteAudit,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum RemovalError {
     #[error(transparent)]
@@ -106,6 +96,79 @@ pub struct RemoveHolderOperation {
     copies: Vec<SealedCopy>,
     audit: Option<BucketAuditRecord>,
     output: Option<RemovalResult>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemovalStep {
+    ReadBucket,
+    ReadGrants,
+    ReadCopies,
+    ReadKeys,
+    DeleteRows,
+    WriteAudit,
+}
+
+impl Operation for RemoveHolderOperation {
+    type Output = RemovalResult;
+    type Error = RemovalError;
+
+    fn first(&mut self) -> Step {
+        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.step {
+            RemovalStep::ReadBucket => {
+                let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+                let state = parse_authority(keyless(result.values()?), realm_id, group_id)?;
+                if !state.admins.contains(&self.input.removed_by) {
+                    return Err(RemovalError::NotAdmin);
+                }
+                self.creator = Some(state.info.created_by);
+                self.admins = state.admins;
+                self.settings = state.settings;
+                self.scan(RemovalStep::ReadGrants, BUCKET_HOLDER_KEYSPACE)
+            }
+            RemovalStep::ReadGrants => {
+                let (values, _) = result.page()?;
+                self.grants = decode(&values, BucketHolder::from_bytes)?;
+                self.scan(RemovalStep::ReadCopies, KEY_COPY_KEYSPACE)
+            }
+            RemovalStep::ReadCopies => {
+                let (values, _) = result.page()?;
+                self.copies = decode(&SealedCopy::user_rows(values), SealedCopy::from_bytes)?;
+                self.scan(RemovalStep::ReadKeys, BUCKET_KEY_KEYSPACE)
+            }
+            RemovalStep::ReadKeys => {
+                let (values, _) = result.page()?;
+                let keys = decode(&values, BucketKeyRecord::from_bytes)?;
+                self.remove(keys)
+            }
+            RemovalStep::DeleteRows => {
+                result.done()?;
+                let record = self.audit.take().ok_or(IoError::Unfinished)?;
+                let value = record.to_bytes()?;
+                self.step = RemovalStep::WriteAudit;
+                let row = (BUCKET_AUDIT_KEYSPACE, record.key().into(), value.into());
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+            RemovalStep::WriteAudit => {
+                result.done()?;
+                let output = self.output.take().ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(output))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl RemoveHolderOperation {
@@ -235,69 +298,6 @@ impl RemoveHolderOperation {
         self.audit = Some(record);
         self.step = RemovalStep::DeleteRows;
         Ok(Next::Call(IoCall::Delete(deletes)))
-    }
-}
-
-impl Operation for RemoveHolderOperation {
-    type Output = RemovalResult;
-    type Error = RemovalError;
-
-    fn first(&mut self) -> Step {
-        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.step {
-            RemovalStep::ReadBucket => {
-                let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-                let state = parse_authority(keyless(result.values()?), realm_id, group_id)?;
-                if !state.admins.contains(&self.input.removed_by) {
-                    return Err(RemovalError::NotAdmin);
-                }
-                self.creator = Some(state.info.created_by);
-                self.admins = state.admins;
-                self.settings = state.settings;
-                self.scan(RemovalStep::ReadGrants, BUCKET_HOLDER_KEYSPACE)
-            }
-            RemovalStep::ReadGrants => {
-                let (values, _) = result.page()?;
-                self.grants = decode(&values, BucketHolder::from_bytes)?;
-                self.scan(RemovalStep::ReadCopies, KEY_COPY_KEYSPACE)
-            }
-            RemovalStep::ReadCopies => {
-                let (values, _) = result.page()?;
-                self.copies = decode(&SealedCopy::user_rows(values), SealedCopy::from_bytes)?;
-                self.scan(RemovalStep::ReadKeys, BUCKET_KEY_KEYSPACE)
-            }
-            RemovalStep::ReadKeys => {
-                let (values, _) = result.page()?;
-                let keys = decode(&values, BucketKeyRecord::from_bytes)?;
-                self.remove(keys)
-            }
-            RemovalStep::DeleteRows => {
-                result.done()?;
-                let record = self.audit.take().ok_or(IoError::Unfinished)?;
-                let value = record.to_bytes()?;
-                self.step = RemovalStep::WriteAudit;
-                let row = (BUCKET_AUDIT_KEYSPACE, record.key().into(), value.into());
-                Ok(Next::Call(IoCall::Write(vec![row])))
-            }
-            RemovalStep::WriteAudit => {
-                result.done()?;
-                let output = self.output.take().ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(output))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 
