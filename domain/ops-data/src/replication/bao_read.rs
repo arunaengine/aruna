@@ -62,6 +62,10 @@ use aruna_ops_identity::placement::policy::read::ReadPolicyError;
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 use aruna_ops_identity::realm::peer_trust::ensure_realm_peer;
 
+type ReadStep = Result<Next<BaoReadOutput>, BaoReadError>;
+
+type ServeTurn = Result<Next<IncomingBaoResult>, BaoReadError>;
+
 #[derive(Debug, PartialEq)]
 pub enum BaoReadOutput {
     Metadata {
@@ -125,15 +129,11 @@ impl From<IoError> for BaoReadError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BaoReadState {
-    Open,
-    Send,
-    ReadResponse,
-    Receive,
-    CloseMetadata,
+pub enum IncomingBaoResult {
+    Served,
+    Probed,
+    Refused(BaoReadRefusal),
 }
-
-type ReadStep = Result<Next<BaoReadOutput>, BaoReadError>;
 
 /// Reads blob bytes or their metadata from a peer over one stream. A refusal or failure ends
 /// with the error; the runner's abort then closes the stream.
@@ -151,8 +151,78 @@ pub struct BaoReadOperation {
     accepted_hashes: HashMap<String, Vec<u8>>,
 }
 
-fn blob_call<T>(effect: BlobEffect) -> Next<T> {
-    Next::Call(IoCall::blob(effect))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BaoReadState {
+    Open,
+    Send,
+    ReadResponse,
+    Receive,
+    CloseMetadata,
+}
+
+impl Operation for BaoReadOperation {
+    type Output = BaoReadOutput;
+    type Error = BaoReadError;
+
+    fn first(&mut self) -> ReadStep {
+        Ok(blob_call(BlobEffect::OpenConnection {
+            node_id: self.node_id,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadStep {
+        let event = match result.event()?.into_blob() {
+            Ok(BlobEvent::Error(error)) => return Err(error.into()),
+            Ok(event) => event,
+            Err(other) => return Err(self.unexpected(&other)),
+        };
+        match (self.state, event) {
+            (BaoReadState::Open, BlobEvent::ConnectionEstablished { stream_id }) => {
+                self.stream_id = Some(stream_id);
+                self.state = BaoReadState::Send;
+                let message = VersionReplicationMessage::BaoReadRequest(self.request.clone());
+                let payload = message.to_bytes()?;
+                Ok(blob_call(BlobEffect::SendMessage { stream_id, payload }))
+            }
+            (BaoReadState::Send, BlobEvent::MessageSent { stream_id }) => {
+                self.state = BaoReadState::ReadResponse;
+                Ok(blob_call(BlobEffect::ReadMessage { stream_id }))
+            }
+            (BaoReadState::ReadResponse, BlobEvent::MessageReceived { stream_id, payload }) => {
+                self.response(stream_id, &payload)
+            }
+            (BaoReadState::Receive, BlobEvent::ReadFinished { blob, stream_size }) => {
+                // The byte stream owns the connection now.
+                self.stream_id = None;
+                let blake3 = self
+                    .accepted_blake3
+                    .take()
+                    .ok_or(BaoReadError::NotFinished)?;
+                Ok(Next::Done(BaoReadOutput::Stream {
+                    blob,
+                    size: stream_size,
+                    blake3,
+                    etag: self.accepted_etag.take(),
+                    hashes: std::mem::take(&mut self.accepted_hashes),
+                }))
+            }
+            (BaoReadState::CloseMetadata, BlobEvent::ConnectionClosed { .. }) => {
+                self.stream_id = None;
+                let metadata = self.metadata.take().ok_or(BaoReadError::NotFinished)?;
+                Ok(Next::Done(metadata))
+            }
+            (_, event) => Err(self.unexpected(&Event::blob(event))),
+        }
+    }
+
+    /// A deadline or failure must release the stream; only `CloseConnection` unregisters it.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let close = |stream_id| {
+            let close = Effect::blob(BlobEffect::CloseConnection { stream_id });
+            IoCall::Effect(Box::new(close))
+        };
+        self.stream_id.take().map(close).into_iter().collect()
+    }
 }
 
 impl BaoReadOperation {
@@ -246,118 +316,6 @@ impl BaoReadOperation {
     }
 }
 
-impl Operation for BaoReadOperation {
-    type Output = BaoReadOutput;
-    type Error = BaoReadError;
-
-    fn first(&mut self) -> ReadStep {
-        Ok(blob_call(BlobEffect::OpenConnection {
-            node_id: self.node_id,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadStep {
-        let event = match result.event()?.into_blob() {
-            Ok(BlobEvent::Error(error)) => return Err(error.into()),
-            Ok(event) => event,
-            Err(other) => return Err(self.unexpected(&other)),
-        };
-        match (self.state, event) {
-            (BaoReadState::Open, BlobEvent::ConnectionEstablished { stream_id }) => {
-                self.stream_id = Some(stream_id);
-                self.state = BaoReadState::Send;
-                let message = VersionReplicationMessage::BaoReadRequest(self.request.clone());
-                let payload = message.to_bytes()?;
-                Ok(blob_call(BlobEffect::SendMessage { stream_id, payload }))
-            }
-            (BaoReadState::Send, BlobEvent::MessageSent { stream_id }) => {
-                self.state = BaoReadState::ReadResponse;
-                Ok(blob_call(BlobEffect::ReadMessage { stream_id }))
-            }
-            (BaoReadState::ReadResponse, BlobEvent::MessageReceived { stream_id, payload }) => {
-                self.response(stream_id, &payload)
-            }
-            (BaoReadState::Receive, BlobEvent::ReadFinished { blob, stream_size }) => {
-                // The byte stream owns the connection now.
-                self.stream_id = None;
-                let blake3 = self
-                    .accepted_blake3
-                    .take()
-                    .ok_or(BaoReadError::NotFinished)?;
-                Ok(Next::Done(BaoReadOutput::Stream {
-                    blob,
-                    size: stream_size,
-                    blake3,
-                    etag: self.accepted_etag.take(),
-                    hashes: std::mem::take(&mut self.accepted_hashes),
-                }))
-            }
-            (BaoReadState::CloseMetadata, BlobEvent::ConnectionClosed { .. }) => {
-                self.stream_id = None;
-                let metadata = self.metadata.take().ok_or(BaoReadError::NotFinished)?;
-                Ok(Next::Done(metadata))
-            }
-            (_, event) => Err(self.unexpected(&Event::blob(event))),
-        }
-    }
-
-    /// A deadline or failure must release the stream; only `CloseConnection` unregisters it.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let close = |stream_id| {
-            let close = Effect::blob(BlobEffect::CloseConnection { stream_id });
-            IoCall::Effect(Box::new(close))
-        };
-        self.stream_id.take().map(close).into_iter().collect()
-    }
-}
-
-/// Whether a requested byte range is non-empty and inside a `size` byte object.
-fn range_fits(range: Option<&std::ops::Range<u64>>, size: u64) -> bool {
-    range.is_none_or(|range| range.start < range.end && range.end <= size)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IncomingBaoResult {
-    Served,
-    Probed,
-    Refused(BaoReadRefusal),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IncomingBaoState {
-    Init,
-    ReadRealm,
-    /// A logical version target is looked up in this node's member bucket of the set.
-    LocateVersion,
-    ReadExactVersion,
-    /// A record-only version is served from this node's attachment or cache entry.
-    ReadKept,
-    ReadExactBucket,
-    ResolveSource,
-    ReadPolicy,
-    ReadHashVersion,
-    ReadLocation,
-    CheckManagedCopy,
-    PolicyChallenge,
-    /// A plain copy reads its bucket's encryption settings before it is offered.
-    ReadContentSettings,
-    /// A sealed copy, or a plain copy of an encrypting bucket, waits for a read lease.
-    AdmitSealed,
-    SendAccepted,
-    ServeRead,
-    CloseMetadata,
-    SendRefusal,
-    CloseRefusal,
-}
-
-type ServeTurn = Result<Next<IncomingBaoResult>, BaoReadError>;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PolicyNext {
-    Exact,
-    Hash,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct IncomingBaoOperation {
     peer: NodeId,
@@ -411,6 +369,117 @@ pub struct IncomingBaoOperation {
     located: Option<VersionedObjectArn>,
     /// A record-only version whose kept copy is being looked up.
     kept: Option<HeldElsewhere>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IncomingBaoState {
+    Init,
+    ReadRealm,
+    /// A logical version target is looked up in this node's member bucket of the set.
+    LocateVersion,
+    ReadExactVersion,
+    /// A record-only version is served from this node's attachment or cache entry.
+    ReadKept,
+    ReadExactBucket,
+    ResolveSource,
+    ReadPolicy,
+    ReadHashVersion,
+    ReadLocation,
+    CheckManagedCopy,
+    PolicyChallenge,
+    /// A plain copy reads its bucket's encryption settings before it is offered.
+    ReadContentSettings,
+    /// A sealed copy, or a plain copy of an encrypting bucket, waits for a read lease.
+    AdmitSealed,
+    SendAccepted,
+    ServeRead,
+    CloseMetadata,
+    SendRefusal,
+    CloseRefusal,
+}
+
+impl Operation for IncomingBaoOperation {
+    type Output = IncomingBaoResult;
+    type Error = BaoReadError;
+
+    fn first(&mut self) -> ServeTurn {
+        let user_id = self.request.auth_context.user_id;
+        if self.request.realm_id != self.local_realm
+            || self.request.auth_context.realm_id != self.request.realm_id
+            || (user_id.is_nil() && user_id.realm_id != self.request.realm_id)
+        {
+            return self.send_refusal(BaoReadRefusal::RealmPeerDenied);
+        }
+        self.read_realm()
+    }
+
+    fn next(&mut self, result: IoResult) -> ServeTurn {
+        match self.state {
+            IncomingBaoState::ReadRealm => self.handle_realm(result.value()?),
+            IncomingBaoState::LocateVersion => self.handle_located(result.values()?),
+            IncomingBaoState::ReadExactVersion => self.handle_exact_version(result.value()?),
+            IncomingBaoState::ReadKept => self.handle_kept(result.values()?),
+            IncomingBaoState::ReadExactBucket => self.handle_exact_bucket(result.value()?),
+            IncomingBaoState::ResolveSource => match result.event()? {
+                Event::SubOperation(SubOperationEvent::VersionAccessResolved { result }) => {
+                    match *result {
+                        Ok(access) => {
+                            self.source_access = Some(access);
+                            self.observation_settings()
+                        }
+                        Err(_) => self.send_refusal(BaoReadRefusal::NotFound),
+                    }
+                }
+                other => self.unexpected(other),
+            },
+            IncomingBaoState::ReadPolicy => self.handle_policy(result.values()?),
+            IncomingBaoState::ReadHashVersion => self.handle_hash_version(result.value()?),
+            IncomingBaoState::ReadLocation => self.handle_location(result.value()?),
+            IncomingBaoState::CheckManagedCopy => self.handle_managed_copy(result.values()?),
+            IncomingBaoState::PolicyChallenge => {
+                self.finish_challenge(result.child::<PolicyGateOutcome, ReadPolicyError>()?)
+            }
+            IncomingBaoState::ReadContentSettings => self.content_settings_read(result.value()?),
+            // A refused admission becomes a typed refusal to the reader, not a failed serve.
+            IncomingBaoState::AdmitSealed => self.handle_admission(result.event()?),
+            IncomingBaoState::SendAccepted
+            | IncomingBaoState::ServeRead
+            | IncomingBaoState::CloseMetadata
+            | IncomingBaoState::SendRefusal
+            | IncomingBaoState::CloseRefusal => {
+                let event = self.stream_event(result)?;
+                self.stream_step(event)
+            }
+            IncomingBaoState::Init => self.fail(BaoReadError::Unexpected {
+                state: self.state_name(),
+                event: result.label().to_string(),
+            }),
+        }
+    }
+
+    /// One read snapshot covers the whole serve when the caller asks for it.
+    fn transaction(&self) -> TransactionMode {
+        match self.snapshot {
+            true => TransactionMode::ReadSnapshot,
+            false => TransactionMode::None,
+        }
+    }
+
+    /// A storage failure or a cut-off before any answer still tells the reader, as a backend
+    /// refusal; every failed serve closes its stream.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let stream_id = self.stream_id;
+        let mut calls = Vec::new();
+        if !self.failed && !self.answered() {
+            let refusal = VersionReplicationMessage::BaoReadRefused(BaoReadRefusal::BackendFailure);
+            if let Ok(payload) = refusal.to_bytes() {
+                let send = BlobEffect::SendMessage { stream_id, payload };
+                calls.push(Effect::blob(send).into());
+            }
+        }
+        calls.push(Effect::blob(BlobEffect::CloseConnection { stream_id }).into());
+        calls
+    }
 }
 
 impl IncomingBaoOperation {
@@ -1530,88 +1599,19 @@ impl IncomingBaoOperation {
     }
 }
 
-impl Operation for IncomingBaoOperation {
-    type Output = IncomingBaoResult;
-    type Error = BaoReadError;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PolicyNext {
+    Exact,
+    Hash,
+}
 
-    fn first(&mut self) -> ServeTurn {
-        let user_id = self.request.auth_context.user_id;
-        if self.request.realm_id != self.local_realm
-            || self.request.auth_context.realm_id != self.request.realm_id
-            || (user_id.is_nil() && user_id.realm_id != self.request.realm_id)
-        {
-            return self.send_refusal(BaoReadRefusal::RealmPeerDenied);
-        }
-        self.read_realm()
-    }
+fn blob_call<T>(effect: BlobEffect) -> Next<T> {
+    Next::Call(IoCall::blob(effect))
+}
 
-    fn next(&mut self, result: IoResult) -> ServeTurn {
-        match self.state {
-            IncomingBaoState::ReadRealm => self.handle_realm(result.value()?),
-            IncomingBaoState::LocateVersion => self.handle_located(result.values()?),
-            IncomingBaoState::ReadExactVersion => self.handle_exact_version(result.value()?),
-            IncomingBaoState::ReadKept => self.handle_kept(result.values()?),
-            IncomingBaoState::ReadExactBucket => self.handle_exact_bucket(result.value()?),
-            IncomingBaoState::ResolveSource => match result.event()? {
-                Event::SubOperation(SubOperationEvent::VersionAccessResolved { result }) => {
-                    match *result {
-                        Ok(access) => {
-                            self.source_access = Some(access);
-                            self.observation_settings()
-                        }
-                        Err(_) => self.send_refusal(BaoReadRefusal::NotFound),
-                    }
-                }
-                other => self.unexpected(other),
-            },
-            IncomingBaoState::ReadPolicy => self.handle_policy(result.values()?),
-            IncomingBaoState::ReadHashVersion => self.handle_hash_version(result.value()?),
-            IncomingBaoState::ReadLocation => self.handle_location(result.value()?),
-            IncomingBaoState::CheckManagedCopy => self.handle_managed_copy(result.values()?),
-            IncomingBaoState::PolicyChallenge => {
-                self.finish_challenge(result.child::<PolicyGateOutcome, ReadPolicyError>()?)
-            }
-            IncomingBaoState::ReadContentSettings => self.content_settings_read(result.value()?),
-            // A refused admission becomes a typed refusal to the reader, not a failed serve.
-            IncomingBaoState::AdmitSealed => self.handle_admission(result.event()?),
-            IncomingBaoState::SendAccepted
-            | IncomingBaoState::ServeRead
-            | IncomingBaoState::CloseMetadata
-            | IncomingBaoState::SendRefusal
-            | IncomingBaoState::CloseRefusal => {
-                let event = self.stream_event(result)?;
-                self.stream_step(event)
-            }
-            IncomingBaoState::Init => self.fail(BaoReadError::Unexpected {
-                state: self.state_name(),
-                event: result.label().to_string(),
-            }),
-        }
-    }
-
-    /// One read snapshot covers the whole serve when the caller asks for it.
-    fn transaction(&self) -> TransactionMode {
-        match self.snapshot {
-            true => TransactionMode::ReadSnapshot,
-            false => TransactionMode::None,
-        }
-    }
-
-    /// A storage failure or a cut-off before any answer still tells the reader, as a backend
-    /// refusal; every failed serve closes its stream.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let stream_id = self.stream_id;
-        let mut calls = Vec::new();
-        if !self.failed && !self.answered() {
-            let refusal = VersionReplicationMessage::BaoReadRefused(BaoReadRefusal::BackendFailure);
-            if let Ok(payload) = refusal.to_bytes() {
-                let send = BlobEffect::SendMessage { stream_id, payload };
-                calls.push(Effect::blob(send).into());
-            }
-        }
-        calls.push(Effect::blob(BlobEffect::CloseConnection { stream_id }).into());
-        calls
-    }
+/// Whether a requested byte range is non-empty and inside a `size` byte object.
+fn range_fits(range: Option<&std::ops::Range<u64>>, size: u64) -> bool {
+    range.is_none_or(|range| range.start < range.end && range.end <= size)
 }
 
 #[cfg(test)]
