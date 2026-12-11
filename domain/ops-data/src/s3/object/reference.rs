@@ -127,6 +127,39 @@ pub struct MaterializeReferenceOperation {
     found: Option<(SourceConnector, SourceMetadata, VersionSourceBinding)>,
 }
 
+impl Operation for MaterializeReferenceOperation {
+    type Output = MaterializeReferenceResult;
+    type Error = MaterializeReferenceError;
+
+    fn first(&mut self) -> Result<Next<MaterializeReferenceResult>, MaterializeReferenceError> {
+        let input = self.input.as_ref().ok_or(StorageError::InvalidEffect)?;
+        let head = HeadSourceOperation::new(HeadSourceInput {
+            group_id: input.group_id,
+            connector_id: input.connector_id,
+            source_path: input.source_path.clone(),
+        });
+        Ok(Next::Call(IoCall::child(head)))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<MaterializeReferenceResult>, MaterializeReferenceError> {
+        let Some((connector, source_metadata, version_source)) = self.found.take() else {
+            let head = result.child::<HeadSourceResult, HeadSourceError>()??;
+            return Ok(Next::Call(self.headed(head)?));
+        };
+        let written = result.child::<(Ulid, bool), MaterializeReferenceError>()?;
+        let (version_id, _) = written?;
+        Ok(Next::Done(MaterializeReferenceResult {
+            connector,
+            source_metadata,
+            version_source,
+            version_id,
+        }))
+    }
+}
+
 impl MaterializeReferenceOperation {
     /// `now` stamps the version and `fresh` names it unless the bucket's set hints another id.
     pub fn new(input: MaterializeReferenceInput, now: SystemTime, fresh: Ulid) -> Self {
@@ -184,39 +217,6 @@ impl MaterializeReferenceOperation {
         self.found = Some((head.connector, head.metadata, version_source));
         let write = WriteReferenceOperation::new(write, self.now, self.fresh);
         Ok(IoCall::child(write))
-    }
-}
-
-impl Operation for MaterializeReferenceOperation {
-    type Output = MaterializeReferenceResult;
-    type Error = MaterializeReferenceError;
-
-    fn first(&mut self) -> Result<Next<MaterializeReferenceResult>, MaterializeReferenceError> {
-        let input = self.input.as_ref().ok_or(StorageError::InvalidEffect)?;
-        let head = HeadSourceOperation::new(HeadSourceInput {
-            group_id: input.group_id,
-            connector_id: input.connector_id,
-            source_path: input.source_path.clone(),
-        });
-        Ok(Next::Call(IoCall::child(head)))
-    }
-
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<MaterializeReferenceResult>, MaterializeReferenceError> {
-        let Some((connector, source_metadata, version_source)) = self.found.take() else {
-            let head = result.child::<HeadSourceResult, HeadSourceError>()??;
-            return Ok(Next::Call(self.headed(head)?));
-        };
-        let written = result.child::<(Ulid, bool), MaterializeReferenceError>()?;
-        let (version_id, _) = written?;
-        Ok(Next::Done(MaterializeReferenceResult {
-            connector,
-            source_metadata,
-            version_source,
-            version_id,
-        }))
     }
 }
 
@@ -289,6 +289,165 @@ pub struct WriteReferenceOperation {
     rolled_back: bool,
     condition: WritePrecondition,
     matched_head: Option<BlobVersion>,
+}
+
+impl Operation for WriteReferenceOperation {
+    type Output = (Ulid, bool);
+    type Error = MaterializeReferenceError;
+
+    fn first(&mut self) -> WriteNext {
+        let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.write.bucket));
+        Ok(Next::Call(fence))
+    }
+
+    fn next(&mut self, result: IoResult) -> WriteNext {
+        let (bucket, key) = (self.write.bucket.clone(), self.write.key.clone());
+        match self.state {
+            WriteState::Fence => {
+                check_fence_row(result.value()?.as_deref(), &bucket, &key)?;
+                self.read(WriteState::Bucket, S3_BUCKET_KEYSPACE, bucket.into_bytes())
+            }
+            WriteState::Bucket => self.bucket_read(result.value()?),
+            WriteState::Authority => {
+                let [record, fence] = values::<2>(result)?;
+                let binding = self.binding.as_ref().ok_or(StorageError::InvalidEffect)?;
+                self.epoch = write_epoch(binding, &key, record.as_deref(), fence.as_deref())?;
+                self.named()
+            }
+            WriteState::Connector => {
+                let (connector, _) =
+                    (self.write.connector_guard.as_ref()).ok_or(StorageError::InvalidEffect)?;
+                guard_record(connector, result.value()?)?;
+                let read = IoCall::from(read_secret_effect(connector.connector_id, None));
+                self.call(WriteState::Secret, read)
+            }
+            WriteState::Secret => {
+                let (connector, fingerprint) =
+                    (self.write.connector_guard.as_ref()).ok_or(StorageError::InvalidEffect)?;
+                let current = match parse_secret_read(result.event()?, connector.connector_id) {
+                    Ok(secret) => secret,
+                    Err(StorageReadError::Storage(error)) => return Err(error.into()),
+                    Err(StorageReadError::Conversion(error)) => return Err(error.into()),
+                };
+                if current.as_ref().map(secret_fingerprint) != *fingerprint {
+                    return Err(StorageError::TransactionConflict.into());
+                }
+                self.next_mirror()
+            }
+            WriteState::Mirror => {
+                let checked = self.mirror.checked_sub(1);
+                let connector = (checked.and_then(|index| self.write.mirror_guards.get(index)))
+                    .ok_or(StorageError::InvalidEffect)?;
+                guard_record(connector, result.value()?)?;
+                self.next_mirror()
+            }
+            WriteState::Planned => match Self::existing(result.value()?)? {
+                Some(existing) if self.same_reference(&existing) => {
+                    self.finish((self.version_id, false))
+                }
+                Some(_) => {
+                    Err(StorageError::WriteError("planned reference version changed".into()).into())
+                }
+                None => self.pointer(),
+            },
+            WriteState::Pointer => {
+                let [value, watch] = values::<2>(result)?;
+                self.watch_present = watch.is_some();
+                self.pointer = (value.as_ref())
+                    .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
+                    .transpose()?;
+                match self.pointer.as_ref() {
+                    Some(pointer) => {
+                        let row = VersionKey::new(&bucket, &key, pointer.version_id).to_bytes()?;
+                        self.read(WriteState::Current, BLOB_VERSIONS_KEYSPACE, row)
+                    }
+                    None if self.condition.if_match.is_some() => {
+                        Err(MaterializeReferenceError::PreconditionFailed)
+                    }
+                    None => self.plan_rows(None),
+                }
+            }
+            WriteState::Current => {
+                let existing = Self::existing(result.value()?)?;
+                if self.condition.create_only
+                    && existing
+                        .as_ref()
+                        .is_some_and(|version| !version.is_deleted())
+                {
+                    return Err(MaterializeReferenceError::PreconditionFailed);
+                }
+                if let Some(condition) = &self.condition.if_match {
+                    match match_head(existing.as_ref(), condition) {
+                        HeadMatch::Matched => {}
+                        HeadMatch::Refused => {
+                            return Err(MaterializeReferenceError::PreconditionFailed);
+                        }
+                        HeadMatch::Read(call) => {
+                            self.matched_head = existing;
+                            return self.call(WriteState::Match, call);
+                        }
+                    }
+                }
+                self.finish_current(existing)
+            }
+            WriteState::Match => {
+                let condition = self
+                    .condition
+                    .if_match
+                    .as_ref()
+                    .ok_or(StorageError::InvalidEffect)?;
+                if !match_location(condition, result.value()?) {
+                    return Err(MaterializeReferenceError::PreconditionFailed);
+                }
+                let existing = self.matched_head.take();
+                self.finish_current(existing)
+            }
+            WriteState::Rows => match result.event()? {
+                Event::Storage(
+                    StorageEvent::WriteResult { .. }
+                    | StorageEvent::BatchWriteResult { .. }
+                    | StorageEvent::DeleteResult { .. },
+                ) => self.next_row(),
+                other => Err(StorageError::ReadError(format!(
+                    "unexpected event {} for a reference row",
+                    other.label()
+                ))
+                .into()),
+            },
+            WriteState::Usage => {
+                let usage = self.usage.as_mut().ok_or(StorageError::InvalidEffect)?;
+                match usage.step_calls(result)? {
+                    Some(call) => Ok(Next::Call(call.into_call())),
+                    None => self.finish((self.version_id, true)),
+                }
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.write.bucket, vec![self.write.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl WriteReferenceOperation {
@@ -602,165 +761,6 @@ fn guard_record(
     match current.as_ref() == Some(resolved) {
         true => Ok(()),
         false => Err(StorageError::TransactionConflict.into()),
-    }
-}
-
-impl Operation for WriteReferenceOperation {
-    type Output = (Ulid, bool);
-    type Error = MaterializeReferenceError;
-
-    fn first(&mut self) -> WriteNext {
-        let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.write.bucket));
-        Ok(Next::Call(fence))
-    }
-
-    fn next(&mut self, result: IoResult) -> WriteNext {
-        let (bucket, key) = (self.write.bucket.clone(), self.write.key.clone());
-        match self.state {
-            WriteState::Fence => {
-                check_fence_row(result.value()?.as_deref(), &bucket, &key)?;
-                self.read(WriteState::Bucket, S3_BUCKET_KEYSPACE, bucket.into_bytes())
-            }
-            WriteState::Bucket => self.bucket_read(result.value()?),
-            WriteState::Authority => {
-                let [record, fence] = values::<2>(result)?;
-                let binding = self.binding.as_ref().ok_or(StorageError::InvalidEffect)?;
-                self.epoch = write_epoch(binding, &key, record.as_deref(), fence.as_deref())?;
-                self.named()
-            }
-            WriteState::Connector => {
-                let (connector, _) =
-                    (self.write.connector_guard.as_ref()).ok_or(StorageError::InvalidEffect)?;
-                guard_record(connector, result.value()?)?;
-                let read = IoCall::from(read_secret_effect(connector.connector_id, None));
-                self.call(WriteState::Secret, read)
-            }
-            WriteState::Secret => {
-                let (connector, fingerprint) =
-                    (self.write.connector_guard.as_ref()).ok_or(StorageError::InvalidEffect)?;
-                let current = match parse_secret_read(result.event()?, connector.connector_id) {
-                    Ok(secret) => secret,
-                    Err(StorageReadError::Storage(error)) => return Err(error.into()),
-                    Err(StorageReadError::Conversion(error)) => return Err(error.into()),
-                };
-                if current.as_ref().map(secret_fingerprint) != *fingerprint {
-                    return Err(StorageError::TransactionConflict.into());
-                }
-                self.next_mirror()
-            }
-            WriteState::Mirror => {
-                let checked = self.mirror.checked_sub(1);
-                let connector = (checked.and_then(|index| self.write.mirror_guards.get(index)))
-                    .ok_or(StorageError::InvalidEffect)?;
-                guard_record(connector, result.value()?)?;
-                self.next_mirror()
-            }
-            WriteState::Planned => match Self::existing(result.value()?)? {
-                Some(existing) if self.same_reference(&existing) => {
-                    self.finish((self.version_id, false))
-                }
-                Some(_) => {
-                    Err(StorageError::WriteError("planned reference version changed".into()).into())
-                }
-                None => self.pointer(),
-            },
-            WriteState::Pointer => {
-                let [value, watch] = values::<2>(result)?;
-                self.watch_present = watch.is_some();
-                self.pointer = (value.as_ref())
-                    .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
-                    .transpose()?;
-                match self.pointer.as_ref() {
-                    Some(pointer) => {
-                        let row = VersionKey::new(&bucket, &key, pointer.version_id).to_bytes()?;
-                        self.read(WriteState::Current, BLOB_VERSIONS_KEYSPACE, row)
-                    }
-                    None if self.condition.if_match.is_some() => {
-                        Err(MaterializeReferenceError::PreconditionFailed)
-                    }
-                    None => self.plan_rows(None),
-                }
-            }
-            WriteState::Current => {
-                let existing = Self::existing(result.value()?)?;
-                if self.condition.create_only
-                    && existing
-                        .as_ref()
-                        .is_some_and(|version| !version.is_deleted())
-                {
-                    return Err(MaterializeReferenceError::PreconditionFailed);
-                }
-                if let Some(condition) = &self.condition.if_match {
-                    match match_head(existing.as_ref(), condition) {
-                        HeadMatch::Matched => {}
-                        HeadMatch::Refused => {
-                            return Err(MaterializeReferenceError::PreconditionFailed);
-                        }
-                        HeadMatch::Read(call) => {
-                            self.matched_head = existing;
-                            return self.call(WriteState::Match, call);
-                        }
-                    }
-                }
-                self.finish_current(existing)
-            }
-            WriteState::Match => {
-                let condition = self
-                    .condition
-                    .if_match
-                    .as_ref()
-                    .ok_or(StorageError::InvalidEffect)?;
-                if !match_location(condition, result.value()?) {
-                    return Err(MaterializeReferenceError::PreconditionFailed);
-                }
-                let existing = self.matched_head.take();
-                self.finish_current(existing)
-            }
-            WriteState::Rows => match result.event()? {
-                Event::Storage(
-                    StorageEvent::WriteResult { .. }
-                    | StorageEvent::BatchWriteResult { .. }
-                    | StorageEvent::DeleteResult { .. },
-                ) => self.next_row(),
-                other => Err(StorageError::ReadError(format!(
-                    "unexpected event {} for a reference row",
-                    other.label()
-                ))
-                .into()),
-            },
-            WriteState::Usage => {
-                let usage = self.usage.as_mut().ok_or(StorageError::InvalidEffect)?;
-                match usage.step_calls(result)? {
-                    Some(call) => Ok(Next::Call(call.into_call())),
-                    None => self.finish((self.version_id, true)),
-                }
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.head_written && !self.rolled_back {
-            return crate::s3::observe_heads(&self.write.bucket, vec![self.write.key.clone()])
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 
