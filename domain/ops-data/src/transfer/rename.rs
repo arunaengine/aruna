@@ -41,15 +41,6 @@ impl From<IoError> for AuthorizedRenameError {
 
 type RenameTurn = Result<Next<RenamePlan>, AuthorizedRenameError>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Step {
-    Access,
-    Preview,
-    Bucket,
-    Pins,
-    Apply,
-}
-
 /// Plans or applies a rename with WRITE on every old and new key and no pinned moved version.
 #[derive(Debug, PartialEq)]
 pub struct AuthorizedRenameOperation {
@@ -62,6 +53,37 @@ pub struct AuthorizedRenameOperation {
     scope: (RealmId, GroupId, NodeId),
     step: Step,
     queries: Vec<MembershipQuery>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Access,
+    Preview,
+    Bucket,
+    Pins,
+    Apply,
+}
+
+impl Operation for AuthorizedRenameOperation {
+    type Output = RenamePlan;
+    type Error = AuthorizedRenameError;
+
+    fn first(&mut self) -> RenameTurn {
+        let load = BucketAccessOperation::new(&self.auth, self.scope, &self.bucket);
+        Ok(Next::Call(IoCall::child(load)))
+    }
+
+    fn next(&mut self, result: IoResult) -> RenameTurn {
+        match self.step {
+            Step::Access => self.access_loaded(result.child::<BucketAccess, AuthorizeError>()?),
+            Step::Preview => self.previewed(result.child::<RenamePlan, RenameError>()??),
+            Step::Bucket => self.bucket_read(result.child::<BucketInfo, GetBucketError>()?),
+            Step::Pins => {
+                self.pins_checked(result.child::<(Vec<bool>, ReleaseGuards), PinnedError>()?)
+            }
+            Step::Apply => self.applied(result.child::<RenamePlan, RenameError>()??),
+        }
+    }
 }
 
 impl AuthorizedRenameOperation {
@@ -215,28 +237,6 @@ fn access_error(error: AuthorizeError) -> RenameError {
         AuthorizeError::PermissionDenied | AuthorizeError::Policy(_) => RenameError::Forbidden,
         AuthorizeError::Storage(error) => RenameError::Storage(error),
         AuthorizeError::CheckFailed(message) => RenameError::Authorization(message),
-    }
-}
-
-impl Operation for AuthorizedRenameOperation {
-    type Output = RenamePlan;
-    type Error = AuthorizedRenameError;
-
-    fn first(&mut self) -> RenameTurn {
-        let load = BucketAccessOperation::new(&self.auth, self.scope, &self.bucket);
-        Ok(Next::Call(IoCall::child(load)))
-    }
-
-    fn next(&mut self, result: IoResult) -> RenameTurn {
-        match self.step {
-            Step::Access => self.access_loaded(result.child::<BucketAccess, AuthorizeError>()?),
-            Step::Preview => self.previewed(result.child::<RenamePlan, RenameError>()??),
-            Step::Bucket => self.bucket_read(result.child::<BucketInfo, GetBucketError>()?),
-            Step::Pins => {
-                self.pins_checked(result.child::<(Vec<bool>, ReleaseGuards), PinnedError>()?)
-            }
-            Step::Apply => self.applied(result.child::<RenamePlan, RenameError>()??),
-        }
     }
 }
 
