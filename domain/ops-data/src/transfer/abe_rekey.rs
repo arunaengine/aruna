@@ -27,6 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Version rows one page scans for the prefix.
 const SCAN: usize = 1024;
 
+/// Realm quota and origin that new envelope charges must fit.
+type Quota = Option<(QuotaConfig, RealmId, NodeId)>;
+
 /// A bucket's unfinished re-key pass, keyed by bucket id in `abe_rekeys`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RekeyProgress {
@@ -63,13 +66,6 @@ impl RekeyProgress {
     }
 }
 
-fn epoch_of(row: Option<&Value>) -> Option<u64> {
-    Some(u64::from_be_bytes(row?.as_ref().try_into().ok()?))
-}
-
-/// Realm quota and origin that new envelope charges must fit.
-type Quota = Option<(QuotaConfig, RealmId, NodeId)>;
-
 /// What one page re-keys.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageScope {
@@ -92,15 +88,6 @@ impl PageScope {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Step {
-    Config,
-    Settings,
-    Rows,
-    Claim,
-    Page,
-}
-
 type RekeyTurn = Result<Next<(RekeyProgress, bool)>, KeyError>;
 
 /// Re-keys up to `page` versions under `prefix` after the saved cursor through the rotation
@@ -117,6 +104,42 @@ pub struct RekeyOperation {
     fresh: Option<RekeyProgress>,
     /// The progress the claim stored, which stands when the page loses a conflict.
     stored: Option<RekeyProgress>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Config,
+    Settings,
+    Rows,
+    Claim,
+    Page,
+}
+
+impl Operation for RekeyOperation {
+    type Output = (RekeyProgress, bool);
+    type Error = KeyError;
+
+    fn first(&mut self) -> RekeyTurn {
+        match self.origin {
+            Some((realm, _)) => {
+                self.call(Step::Config, IoCall::child(GetConfigOperation::new(realm)))
+            }
+            None => self.read_settings(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> RekeyTurn {
+        match self.step {
+            Step::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                self.config_read(config)
+            }
+            Step::Settings => self.settings_read(values::<2>(result)?),
+            Step::Rows => self.rows_read(values::<2>(result)?),
+            Step::Claim => self.claimed(result.child::<(RekeyProgress, Value), KeyError>()?),
+            Step::Page => self.page_ended(result.child::<PageEnd, KeyError>()?),
+        }
+    }
 }
 
 impl RekeyOperation {
@@ -257,33 +280,6 @@ impl RekeyOperation {
     }
 }
 
-impl Operation for RekeyOperation {
-    type Output = (RekeyProgress, bool);
-    type Error = KeyError;
-
-    fn first(&mut self) -> RekeyTurn {
-        match self.origin {
-            Some((realm, _)) => {
-                self.call(Step::Config, IoCall::child(GetConfigOperation::new(realm)))
-            }
-            None => self.read_settings(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> RekeyTurn {
-        match self.step {
-            Step::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                self.config_read(config)
-            }
-            Step::Settings => self.settings_read(values::<2>(result)?),
-            Step::Rows => self.rows_read(values::<2>(result)?),
-            Step::Claim => self.claimed(result.child::<(RekeyProgress, Value), KeyError>()?),
-            Step::Page => self.page_ended(result.child::<PageEnd, KeyError>()?),
-        }
-    }
-}
-
 /// Stores the pass before any rewrite, so a call for another prefix finds it and stops. Outputs
 /// the pass and its stored row.
 #[derive(Clone, Debug, PartialEq)]
@@ -295,25 +291,6 @@ struct ClaimRekey {
 }
 
 type ClaimTurn = Result<Next<(RekeyProgress, Value)>, KeyError>;
-
-impl ClaimRekey {
-    fn claim(&mut self, value: Option<Value>) -> ClaimTurn {
-        let saved = value.as_deref().map(RekeyProgress::decode);
-        let progress = match saved {
-            None => self.fresh.clone(),
-            Some(Ok(saved)) if saved.prefix != self.prefix => return Err(KeyError::Busy),
-            Some(Ok(saved)) if saved.epoch != self.fresh.epoch => self.fresh.clone(),
-            Some(Ok(saved)) => saved,
-            Some(Err(_)) => return Err(AbeError::Context.into()),
-        };
-        let row: Value = postcard::to_allocvec(&progress)
-            .map_err(|_| KeyError::Storage)?
-            .into();
-        self.claimed = Some((progress, row.clone()));
-        let write = (ABE_REKEY_KEYSPACE, self.id.clone(), row);
-        Ok(Next::Call(IoCall::Write(vec![write])))
-    }
-}
 
 impl Operation for ClaimRekey {
     type Output = (RekeyProgress, Value);
@@ -336,6 +313,25 @@ impl Operation for ClaimRekey {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+}
+
+impl ClaimRekey {
+    fn claim(&mut self, value: Option<Value>) -> ClaimTurn {
+        let saved = value.as_deref().map(RekeyProgress::decode);
+        let progress = match saved {
+            None => self.fresh.clone(),
+            Some(Ok(saved)) if saved.prefix != self.prefix => return Err(KeyError::Busy),
+            Some(Ok(saved)) if saved.epoch != self.fresh.epoch => self.fresh.clone(),
+            Some(Ok(saved)) => saved,
+            Some(Err(_)) => return Err(AbeError::Context.into()),
+        };
+        let row: Value = postcard::to_allocvec(&progress)
+            .map_err(|_| KeyError::Storage)?
+            .into();
+        self.claimed = Some((progress, row.clone()));
+        let write = (ABE_REKEY_KEYSPACE, self.id.clone(), row);
+        Ok(Next::Call(IoCall::Write(vec![write])))
     }
 }
 
@@ -401,6 +397,42 @@ pub struct RekeyPage {
     moved: usize,
     stopped: Option<KeyError>,
     done: bool,
+}
+
+impl Operation for RekeyPage {
+    type Output = PageEnd;
+    type Error = KeyError;
+
+    fn first(&mut self) -> PageTurn {
+        let read = read_row(ABE_REKEY_KEYSPACE, self.id.clone());
+        self.call(PageStep::Hold, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn {
+        match self.step {
+            // Another call moved the pass after the claim; its own save stands.
+            PageStep::Hold => match result.value()? {
+                Some(row) if row == self.seen => self.scan(),
+                _ => self.end(),
+            },
+            PageStep::Scan => {
+                (self.rows, self.next) = result.child::<(Vec<Key>, bool), KeyError>()??;
+                self.run_next()
+            }
+            PageStep::Run => {
+                let rewritten = result.child::<RewriteOutcome, RewriteError>()?;
+                self.version_done(rewritten)
+            }
+            PageStep::Save => {
+                // Without an outcome another call moved the pass meanwhile; its own save stands.
+                let saved = result.child::<Option<(RekeyProgress, bool)>, KeyError>()??;
+                if let Some((progress, done)) = saved {
+                    (self.progress, self.done) = (progress, done);
+                }
+                self.end()
+            }
+        }
+    }
 }
 
 impl RekeyPage {
@@ -526,42 +558,6 @@ impl RekeyPage {
     }
 }
 
-impl Operation for RekeyPage {
-    type Output = PageEnd;
-    type Error = KeyError;
-
-    fn first(&mut self) -> PageTurn {
-        let read = read_row(ABE_REKEY_KEYSPACE, self.id.clone());
-        self.call(PageStep::Hold, read)
-    }
-
-    fn next(&mut self, result: IoResult) -> PageTurn {
-        match self.step {
-            // Another call moved the pass after the claim; its own save stands.
-            PageStep::Hold => match result.value()? {
-                Some(row) if row == self.seen => self.scan(),
-                _ => self.end(),
-            },
-            PageStep::Scan => {
-                (self.rows, self.next) = result.child::<(Vec<Key>, bool), KeyError>()??;
-                self.run_next()
-            }
-            PageStep::Run => {
-                let rewritten = result.child::<RewriteOutcome, RewriteError>()?;
-                self.version_done(rewritten)
-            }
-            PageStep::Save => {
-                // Without an outcome another call moved the pass meanwhile; its own save stands.
-                let saved = result.child::<Option<(RekeyProgress, bool)>, KeyError>()??;
-                if let Some((progress, done)) = saved {
-                    (self.progress, self.done) = (progress, done);
-                }
-                self.end()
-            }
-        }
-    }
-}
-
 type SaveTurn = Result<Next<Option<(RekeyProgress, bool)>>, KeyError>;
 
 /// Saves a page's cursor in one short transaction while the pass row is still `seen`. The last
@@ -575,6 +571,34 @@ struct SaveRekey {
     /// Whether versions remain after this page.
     more: bool,
     saved: Option<(RekeyProgress, bool)>,
+}
+
+impl Operation for SaveRekey {
+    type Output = Option<(RekeyProgress, bool)>;
+    type Error = KeyError;
+
+    fn first(&mut self) -> SaveTurn {
+        let reads = vec![
+            (ABE_REKEY_KEYSPACE, self.id.clone()),
+            (ABE_EPOCH_KEYSPACE, self.id.clone()),
+            (ABE_DUE_KEYSPACE, self.id.clone()),
+        ];
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> SaveTurn {
+        match self.saved.take() {
+            Some(saved) => {
+                result.done()?;
+                Ok(Next::Done(Some(saved)))
+            }
+            None => self.check(values::<3>(result)?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl SaveRekey {
@@ -604,32 +628,8 @@ impl SaveRekey {
     }
 }
 
-impl Operation for SaveRekey {
-    type Output = Option<(RekeyProgress, bool)>;
-    type Error = KeyError;
-
-    fn first(&mut self) -> SaveTurn {
-        let reads = vec![
-            (ABE_REKEY_KEYSPACE, self.id.clone()),
-            (ABE_EPOCH_KEYSPACE, self.id.clone()),
-            (ABE_DUE_KEYSPACE, self.id.clone()),
-        ];
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> SaveTurn {
-        match self.saved.take() {
-            Some(saved) => {
-                result.done()?;
-                Ok(Next::Done(Some(saved)))
-            }
-            None => self.check(values::<3>(result)?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
+fn epoch_of(row: Option<&Value>) -> Option<u64> {
+    Some(u64::from_be_bytes(row?.as_ref().try_into().ok()?))
 }
 
 #[cfg(test)]
