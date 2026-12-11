@@ -42,6 +42,9 @@ const RULE_PAGE: usize = 128;
 type Turn<T> = Result<Next<T>, MigrationError>;
 type Row = (&'static str, Key, Value);
 
+/// The job row a unification must still find, and the row it writes instead.
+pub type JobFence = (LinkedJob, LinkedJob);
+
 /// What unifying did with one key's copies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unified {
@@ -54,8 +57,17 @@ pub enum Unified {
     Stopped,
 }
 
-/// The job row a unification must still find, and the row it writes instead.
-pub type JobFence = (LinkedJob, LinkedJob);
+/// Reads the rules that may record a copy and lists a kept file without a backend version, then
+/// unifies the key in one transaction. With a fence, the bucket's job must still be stored as
+/// its first value and gets its second.
+#[derive(Debug, PartialEq)]
+pub struct UnifyOperation {
+    bucket: String,
+    group_id: GroupId,
+    found: Option<Duplicate>,
+    fence: Option<JobFence>,
+    step: UnifyStep,
+}
 
 /// The first object a listing of the kept file's path found, `None` when it found none or no
 /// blob storage could tell, or the label of the answer that failed it.
@@ -69,16 +81,41 @@ enum UnifyStep {
     Stage,
 }
 
-/// Reads the rules that may record a copy and lists a kept file without a backend version, then
-/// unifies the key in one transaction. With a fence, the bucket's job must still be stored as
-/// its first value and gets its second.
-#[derive(Debug, PartialEq)]
-pub struct UnifyOperation {
-    bucket: String,
-    group_id: GroupId,
-    found: Option<Duplicate>,
-    fence: Option<JobFence>,
-    step: UnifyStep,
+impl Operation for UnifyOperation {
+    type Output = Unified;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<Unified> {
+        let backend = self.found()?.keep.backend.clone();
+        let rules = BackendRulesOperation::new(self.group_id, backend);
+        Ok(Next::Call(IoCall::child(rules)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Unified> {
+        match std::mem::replace(&mut self.step, UnifyStep::Stage) {
+            UnifyStep::Rules => {
+                let rules = (result.child::<Vec<BackendImport>, ImportRowsError>()?)
+                    .map_err(MigrationError::failed)?;
+                let ulid = self.found()?.keep.ulid;
+                self.step = UnifyStep::Provider(rules);
+                Ok(Next::Call(read_row(
+                    BACKEND_VERSION_KEYSPACE,
+                    version_key(ulid),
+                )))
+            }
+            UnifyStep::Provider(rules) => self.provider_read(rules, result.value()?),
+            UnifyStep::Listing(rules) => {
+                let listing = kept_object(result.event()?);
+                self.stage(rules, Some(listing))
+            }
+            // A transaction that lost to a concurrent change wrote nothing.
+            UnifyStep::Stage => match result.child::<Unified, MigrationError>()? {
+                Ok(unified) => Ok(Next::Done(unified)),
+                Err(MigrationError::Io(IoError::Conflict)) => Ok(Next::Done(Unified::Changed)),
+                Err(error) => Err(error),
+            },
+        }
+    }
 }
 
 impl UnifyOperation {
@@ -131,60 +168,28 @@ impl UnifyOperation {
     }
 }
 
-fn kept_object(event: Event) -> KeptListing {
-    match event.into_blob() {
-        Ok(BlobEvent::ExternalListed { objects, .. }) => Ok(objects.into_iter().next()),
-        // A node without blob storage cannot tell.
-        Ok(BlobEvent::Error(BlobError::HandleMissing)) => Ok(None),
-        Ok(other) => Err(other.label()),
-        Err(other) => Err(other.label()),
-    }
-}
-
-impl Operation for UnifyOperation {
-    type Output = Unified;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<Unified> {
-        let backend = self.found()?.keep.backend.clone();
-        let rules = BackendRulesOperation::new(self.group_id, backend);
-        Ok(Next::Call(IoCall::child(rules)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Unified> {
-        match std::mem::replace(&mut self.step, UnifyStep::Stage) {
-            UnifyStep::Rules => {
-                let rules = (result.child::<Vec<BackendImport>, ImportRowsError>()?)
-                    .map_err(MigrationError::failed)?;
-                let ulid = self.found()?.keep.ulid;
-                self.step = UnifyStep::Provider(rules);
-                Ok(Next::Call(read_row(
-                    BACKEND_VERSION_KEYSPACE,
-                    version_key(ulid),
-                )))
-            }
-            UnifyStep::Provider(rules) => self.provider_read(rules, result.value()?),
-            UnifyStep::Listing(rules) => {
-                let listing = kept_object(result.event()?);
-                self.stage(rules, Some(listing))
-            }
-            // A transaction that lost to a concurrent change wrote nothing.
-            UnifyStep::Stage => match result.child::<Unified, MigrationError>()? {
-                Ok(unified) => Ok(Next::Done(unified)),
-                Err(MigrationError::Io(IoError::Conflict)) => Ok(Next::Done(Unified::Changed)),
-                Err(error) => Err(error),
-            },
-        }
-    }
-}
-
-/// The copy the transaction works on.
+/// The reads and writes of one unification. It decides from reads only; every write waits for
+/// the end, so an outcome other than `Done` leaves the transaction empty.
 #[derive(Debug, PartialEq)]
-struct CopyWork {
-    at: usize,
-    provider: Option<Value>,
-    owner: Option<(Ulid, Ulid)>,
-    mine: VecDeque<(Ulid, BlobVersion)>,
+struct UnifyStageOperation {
+    now_ms: u64,
+    ids: IdMint,
+    bucket: String,
+    rules: Vec<BackendImport>,
+    found: Duplicate,
+    fence: Option<JobFence>,
+    /// The listing of the kept file taken before the transaction, when it had no backend version.
+    listing: Option<KeptListing>,
+    step: StageStep,
+    writes: Vec<Row>,
+    deletes: Vec<(&'static str, Key)>,
+    values: VecDeque<Option<Value>>,
+    /// The version whose row must still name a kept second copy.
+    adopting: Option<Ulid>,
+    charge: bool,
+    readers: HashMap<Ulid, Vec<(Ulid, BlobVersion)>>,
+    next_copy: usize,
+    changed: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -208,28 +213,67 @@ enum StageStep {
     Written,
 }
 
-/// The reads and writes of one unification. It decides from reads only; every write waits for
-/// the end, so an outcome other than `Done` leaves the transaction empty.
-#[derive(Debug, PartialEq)]
-struct UnifyStageOperation {
-    now_ms: u64,
-    ids: IdMint,
-    bucket: String,
-    rules: Vec<BackendImport>,
-    found: Duplicate,
-    fence: Option<JobFence>,
-    /// The listing of the kept file taken before the transaction, when it had no backend version.
-    listing: Option<KeptListing>,
-    step: StageStep,
-    writes: Vec<Row>,
-    deletes: Vec<(&'static str, Key)>,
-    values: VecDeque<Option<Value>>,
-    /// The version whose row must still name a kept second copy.
-    adopting: Option<Ulid>,
-    charge: bool,
-    readers: HashMap<Ulid, Vec<(Ulid, BlobVersion)>>,
-    next_copy: usize,
-    changed: usize,
+impl Operation for UnifyStageOperation {
+    type Output = Unified;
+    type Error = MigrationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Turn<Unified> {
+        if self.fence.is_none() {
+            return self.read_rows();
+        }
+        let read = read_row(LINKED_JOB_KEYSPACE, self.bucket.as_bytes().to_vec());
+        self.call(StageStep::Fence, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Unified> {
+        match std::mem::replace(&mut self.step, StageStep::Written) {
+            StageStep::Fence => self.fence_read(result.value()?),
+            StageStep::Rows => self.rows_read(result.values()?),
+            StageStep::Adopt(index) => self.adopt_read(index, result.values()?),
+            StageStep::Provider => self.provider_read(result.value()?),
+            StageStep::Claim(unversioned) => self.claim_read(unversioned, result.value()?),
+            StageStep::KeptRows => self.kept_rows(result.values()?),
+            StageStep::TwinRow(work) => self.twin_row(work, result.value()?),
+            StageStep::Managed(work, key, version, mut pages, mut rows) => {
+                rows.extend(pages.take(result)?);
+                if pages.done() {
+                    return self.managed_read(work, key, version, rows);
+                }
+                let page = pages.call();
+                self.call(StageStep::Managed(work, key, version, pages, rows), page)
+            }
+            StageStep::Usage(mut update) => {
+                let next = update.step_calls(result).map_err(MigrationError::failed)?;
+                match next {
+                    Some(call) => self.call(StageStep::Usage(update), call.into_call()),
+                    None => self.apply_deletes(),
+                }
+            }
+            StageStep::Deleted => {
+                result.done()?;
+                self.apply_writes()
+            }
+            StageStep::Written => {
+                result.done()?;
+                Ok(Next::Then {
+                    output: Unified::Done,
+                    calls: vec![schedule_cleanup_effect().into()],
+                })
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl UnifyStageOperation {
@@ -622,66 +666,22 @@ impl UnifyStageOperation {
     }
 }
 
-impl Operation for UnifyStageOperation {
-    type Output = Unified;
-    type Error = MigrationError;
+/// The copy the transaction works on.
+#[derive(Debug, PartialEq)]
+struct CopyWork {
+    at: usize,
+    provider: Option<Value>,
+    owner: Option<(Ulid, Ulid)>,
+    mine: VecDeque<(Ulid, BlobVersion)>,
+}
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Turn<Unified> {
-        if self.fence.is_none() {
-            return self.read_rows();
-        }
-        let read = read_row(LINKED_JOB_KEYSPACE, self.bucket.as_bytes().to_vec());
-        self.call(StageStep::Fence, read)
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Unified> {
-        match std::mem::replace(&mut self.step, StageStep::Written) {
-            StageStep::Fence => self.fence_read(result.value()?),
-            StageStep::Rows => self.rows_read(result.values()?),
-            StageStep::Adopt(index) => self.adopt_read(index, result.values()?),
-            StageStep::Provider => self.provider_read(result.value()?),
-            StageStep::Claim(unversioned) => self.claim_read(unversioned, result.value()?),
-            StageStep::KeptRows => self.kept_rows(result.values()?),
-            StageStep::TwinRow(work) => self.twin_row(work, result.value()?),
-            StageStep::Managed(work, key, version, mut pages, mut rows) => {
-                rows.extend(pages.take(result)?);
-                if pages.done() {
-                    return self.managed_read(work, key, version, rows);
-                }
-                let page = pages.call();
-                self.call(StageStep::Managed(work, key, version, pages, rows), page)
-            }
-            StageStep::Usage(mut update) => {
-                let next = update.step_calls(result).map_err(MigrationError::failed)?;
-                match next {
-                    Some(call) => self.call(StageStep::Usage(update), call.into_call()),
-                    None => self.apply_deletes(),
-                }
-            }
-            StageStep::Deleted => {
-                result.done()?;
-                self.apply_writes()
-            }
-            StageStep::Written => {
-                result.done()?;
-                Ok(Next::Then {
-                    output: Unified::Done,
-                    calls: vec![schedule_cleanup_effect().into()],
-                })
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+fn kept_object(event: Event) -> KeptListing {
+    match event.into_blob() {
+        Ok(BlobEvent::ExternalListed { objects, .. }) => Ok(objects.into_iter().next()),
+        // A node without blob storage cannot tell.
+        Ok(BlobEvent::Error(BlobError::HandleMissing)) => Ok(None),
+        Ok(other) => Err(other.label()),
+        Err(other) => Err(other.label()),
     }
 }
 
