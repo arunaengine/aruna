@@ -17,98 +17,6 @@ use crate::metadata::span_timing::ReadTiming;
 /// The number of graph fence shards; changes to graphs of one shard never overlap.
 const FENCE_SHARDS: u64 = 32;
 
-type Turn = Result<Next<MetadataEvent>, MetadataError>;
-
-fn graph_call(effect: MetadataEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Metadata(effect)))
-}
-
-// The guard answers as the effect would, so callers read one event either way.
-fn answer(result: Result<MetadataEvent, MetadataError>) -> Event {
-    Event::Metadata(result.unwrap_or_else(|error| MetadataEvent::Error {
-        graph_iri: None,
-        error,
-    }))
-}
-
-/// The effect that runs `effect`: a graph-addressed effect goes through the deletion check of
-/// its graph, the checks of unsaved candidates and the node's caches run as they are.
-pub fn metadata_effect(effect: MetadataEffect) -> Effect {
-    let validates = matches!(
-        effect,
-        MetadataEffect::ValidateCreateCrate { .. } | MetadataEffect::ValidateRoCrate { .. }
-    );
-    match effect.graph_iri() {
-        Some(graph_iri) if !validates => {
-            let guard = DeletionGuardOperation::new(graph_iri, effect);
-            Effect::SubOperation(boxed_suboperation(guard, answer))
-        }
-        _ => Effect::Metadata(effect),
-    }
-}
-
-/// [`metadata_effect`] as a call.
-pub fn metadata_call(effect: MetadataEffect) -> IoCall {
-    IoCall::from(metadata_effect(effect))
-}
-
-/// The fence shard of `graph_iri`.
-pub fn fence_shard(graph_iri: &str) -> u8 {
-    let hash = blake3::hash(graph_iri.as_bytes());
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&hash.as_bytes()[..8]);
-    (u64::from_be_bytes(prefix) % FENCE_SHARDS) as u8
-}
-
-/// Whether `effect` is refused on a deleted graph.
-fn rejects_deleted(effect: &MetadataEffect) -> bool {
-    matches!(
-        effect,
-        MetadataEffect::CreateCrate { .. }
-            | MetadataEffect::ApplyRoCrate { .. }
-            | MetadataEffect::UpsertDataEntity { .. }
-            | MetadataEffect::UpsertContextualEntity { .. }
-            | MetadataEffect::SetGraphPolicy { .. }
-            | MetadataEffect::AddGraphPeer { .. }
-            | MetadataEffect::GetGraphPolicy { .. }
-            | MetadataEffect::ExportRoCrate { .. }
-            | MetadataEffect::ExportRoCrateSummary { .. }
-            | MetadataEffect::ExportSummaryAt { .. }
-            | MetadataEffect::DescribeTitle { .. }
-            | MetadataEffect::ExportRoCratePage { .. }
-            | MetadataEffect::PlanBatch { .. }
-            | MetadataEffect::MergeBatch { .. }
-    )
-}
-
-/// The answer `effect` gets on a deleted graph without running, or `None` when it still runs.
-fn deleted_answer(effect: &MetadataEffect, graph_iri: &str) -> Option<MetadataEvent> {
-    match effect {
-        MetadataEffect::ContainsGraph { graph_iri } => Some(MetadataEvent::ContainsGraphResult {
-            graph_iri: graph_iri.clone(),
-            exists: false,
-        }),
-        // A deleted graph applies nothing more, so nothing is left to apply.
-        MetadataEffect::ContainsDot { graph_iri, .. } => Some(MetadataEvent::ContainsDotResult {
-            graph_iri: graph_iri.clone(),
-            contains: true,
-        }),
-        _ if rejects_deleted(effect) => Some(MetadataEvent::Error {
-            graph_iri: Some(graph_iri.to_string()),
-            error: MetadataError::InvalidInput(format!("metadata graph `{graph_iri}` is deleted")),
-        }),
-        _ => None,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum GuardStage {
-    Mark,
-    Lifecycle,
-    Store(bool),
-    Run,
-}
-
 /// Checks whether the graph of one effect is deleted, from the deletion cache or else its
 /// lifecycle row, then answers as a deleted graph does or runs the effect.
 #[derive(Debug, PartialEq)]
@@ -119,28 +27,15 @@ pub struct DeletionGuardOperation {
     timing: ReadTiming,
 }
 
-impl DeletionGuardOperation {
-    pub fn new(graph_iri: String, effect: MetadataEffect) -> Self {
-        Self {
-            graph_iri,
-            effect: Some(effect),
-            stage: GuardStage::Mark,
-            timing: ReadTiming::default(),
-        }
-    }
-
-    fn decided(&mut self, deleted: bool) -> Turn {
-        self.timing.note("deleted", deleted);
-        self.timing.finish(None);
-        let effect = (self.effect.take())
-            .ok_or_else(|| MetadataError::Backend("guarded effect already ran".to_string()))?;
-        if deleted && let Some(answer) = deleted_answer(&effect, &self.graph_iri) {
-            return Ok(Next::Done(answer));
-        }
-        self.stage = GuardStage::Run;
-        Ok(Next::Call(graph_call(effect)))
-    }
+#[derive(Debug, PartialEq)]
+enum GuardStage {
+    Mark,
+    Lifecycle,
+    Store(bool),
+    Run,
 }
+
+type Turn = Result<Next<MetadataEvent>, MetadataError>;
 
 impl Operation for DeletionGuardOperation {
     type Output = MetadataEvent;
@@ -211,24 +106,110 @@ impl Operation for DeletionGuardOperation {
     }
 }
 
-// The graph store's answer to an effect a prune runs itself; an error answer fails the prune.
-fn graph_answer(result: IoResult) -> Result<MetadataEvent, MetadataError> {
-    match result.event()? {
-        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error),
-        Event::Metadata(answer) => Ok(answer),
-        other => Err(MetadataError::Backend(format!(
-            "unexpected metadata event: {}",
-            other.label()
-        ))),
+impl DeletionGuardOperation {
+    pub fn new(graph_iri: String, effect: MetadataEffect) -> Self {
+        Self {
+            graph_iri,
+            effect: Some(effect),
+            stage: GuardStage::Mark,
+            timing: ReadTiming::default(),
+        }
+    }
+
+    fn decided(&mut self, deleted: bool) -> Turn {
+        self.timing.note("deleted", deleted);
+        self.timing.finish(None);
+        let effect = (self.effect.take())
+            .ok_or_else(|| MetadataError::Backend("guarded effect already ran".to_string()))?;
+        if deleted && let Some(answer) = deleted_answer(&effect, &self.graph_iri) {
+            return Ok(Next::Done(answer));
+        }
+        self.stage = GuardStage::Run;
+        Ok(Next::Call(graph_call(effect)))
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PruneStage {
-    Lifecycle,
-    Contains,
-    Delete,
-    Forget,
+/// The effect that runs `effect`: a graph-addressed effect goes through the deletion check of
+/// its graph, the checks of unsaved candidates and the node's caches run as they are.
+pub fn metadata_effect(effect: MetadataEffect) -> Effect {
+    let validates = matches!(
+        effect,
+        MetadataEffect::ValidateCreateCrate { .. } | MetadataEffect::ValidateRoCrate { .. }
+    );
+    match effect.graph_iri() {
+        Some(graph_iri) if !validates => {
+            let guard = DeletionGuardOperation::new(graph_iri, effect);
+            Effect::SubOperation(boxed_suboperation(guard, answer))
+        }
+        _ => Effect::Metadata(effect),
+    }
+}
+
+/// [`metadata_effect`] as a call.
+pub fn metadata_call(effect: MetadataEffect) -> IoCall {
+    IoCall::from(metadata_effect(effect))
+}
+
+/// The fence shard of `graph_iri`.
+pub fn fence_shard(graph_iri: &str) -> u8 {
+    let hash = blake3::hash(graph_iri.as_bytes());
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&hash.as_bytes()[..8]);
+    (u64::from_be_bytes(prefix) % FENCE_SHARDS) as u8
+}
+
+/// Removes the local copy of every stored graph that is deleted, one graph at a time; answers
+/// how many were removed.
+#[derive(Debug, PartialEq, Default)]
+pub struct PruneGraphsOperation {
+    remaining: Vec<String>,
+    pruned: usize,
+    listed: bool,
+}
+
+impl Operation for PruneGraphsOperation {
+    type Output = usize;
+    type Error = MetadataError;
+
+    fn first(&mut self) -> Result<Next<usize>, MetadataError> {
+        Ok(Next::Call(graph_call(MetadataEffect::ListGraphs)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, MetadataError> {
+        if self.listed {
+            if result.child::<bool, MetadataError>()?? {
+                self.pruned += 1;
+            }
+            return self.prune_next();
+        }
+        match graph_answer(result)? {
+            MetadataEvent::GraphListResult { mut graph_iris } => {
+                self.listed = true;
+                graph_iris.reverse();
+                self.remaining = graph_iris;
+                self.prune_next()
+            }
+            other => Err(MetadataError::Backend(format!(
+                "unexpected metadata graph list: {}",
+                Event::Metadata(other).label()
+            ))),
+        }
+    }
+}
+
+impl PruneGraphsOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_next(&mut self) -> Result<Next<usize>, MetadataError> {
+        match self.remaining.pop() {
+            Some(graph_iri) => Ok(Next::Call(IoCall::child(PruneGraphOperation::new(
+                graph_iri,
+            )))),
+            None => Ok(Next::Done(self.pruned)),
+        }
+    }
 }
 
 /// Removes the local copy of one graph whose lifecycle row marks it deleted, under the graph's
@@ -239,18 +220,12 @@ pub struct PruneGraphOperation {
     stage: PruneStage,
 }
 
-impl PruneGraphOperation {
-    pub fn new(graph_iri: String) -> Self {
-        Self {
-            graph_iri,
-            stage: PruneStage::Lifecycle,
-        }
-    }
-
-    fn graph_effect(&mut self, stage: PruneStage, effect: MetadataEffect) -> PruneTurn {
-        self.stage = stage;
-        Ok(Next::Call(graph_call(effect)))
-    }
+#[derive(Debug, PartialEq)]
+enum PruneStage {
+    Lifecycle,
+    Contains,
+    Delete,
+    Forget,
 }
 
 type PruneTurn = Result<Next<bool>, MetadataError>;
@@ -304,58 +279,83 @@ impl Operation for PruneGraphOperation {
     }
 }
 
-/// Removes the local copy of every stored graph that is deleted, one graph at a time; answers
-/// how many were removed.
-#[derive(Debug, PartialEq, Default)]
-pub struct PruneGraphsOperation {
-    remaining: Vec<String>,
-    pruned: usize,
-    listed: bool,
-}
-
-impl PruneGraphsOperation {
-    pub fn new() -> Self {
-        Self::default()
+impl PruneGraphOperation {
+    pub fn new(graph_iri: String) -> Self {
+        Self {
+            graph_iri,
+            stage: PruneStage::Lifecycle,
+        }
     }
 
-    fn prune_next(&mut self) -> Result<Next<usize>, MetadataError> {
-        match self.remaining.pop() {
-            Some(graph_iri) => Ok(Next::Call(IoCall::child(PruneGraphOperation::new(
-                graph_iri,
-            )))),
-            None => Ok(Next::Done(self.pruned)),
-        }
+    fn graph_effect(&mut self, stage: PruneStage, effect: MetadataEffect) -> PruneTurn {
+        self.stage = stage;
+        Ok(Next::Call(graph_call(effect)))
     }
 }
 
-impl Operation for PruneGraphsOperation {
-    type Output = usize;
-    type Error = MetadataError;
+fn graph_call(effect: MetadataEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Metadata(effect)))
+}
 
-    fn first(&mut self) -> Result<Next<usize>, MetadataError> {
-        Ok(Next::Call(graph_call(MetadataEffect::ListGraphs)))
+/// The answer `effect` gets on a deleted graph without running, or `None` when it still runs.
+fn deleted_answer(effect: &MetadataEffect, graph_iri: &str) -> Option<MetadataEvent> {
+    match effect {
+        MetadataEffect::ContainsGraph { graph_iri } => Some(MetadataEvent::ContainsGraphResult {
+            graph_iri: graph_iri.clone(),
+            exists: false,
+        }),
+        // A deleted graph applies nothing more, so nothing is left to apply.
+        MetadataEffect::ContainsDot { graph_iri, .. } => Some(MetadataEvent::ContainsDotResult {
+            graph_iri: graph_iri.clone(),
+            contains: true,
+        }),
+        _ if rejects_deleted(effect) => Some(MetadataEvent::Error {
+            graph_iri: Some(graph_iri.to_string()),
+            error: MetadataError::InvalidInput(format!("metadata graph `{graph_iri}` is deleted")),
+        }),
+        _ => None,
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<usize>, MetadataError> {
-        if self.listed {
-            if result.child::<bool, MetadataError>()?? {
-                self.pruned += 1;
-            }
-            return self.prune_next();
-        }
-        match graph_answer(result)? {
-            MetadataEvent::GraphListResult { mut graph_iris } => {
-                self.listed = true;
-                graph_iris.reverse();
-                self.remaining = graph_iris;
-                self.prune_next()
-            }
-            other => Err(MetadataError::Backend(format!(
-                "unexpected metadata graph list: {}",
-                Event::Metadata(other).label()
-            ))),
-        }
+/// Whether `effect` is refused on a deleted graph.
+fn rejects_deleted(effect: &MetadataEffect) -> bool {
+    matches!(
+        effect,
+        MetadataEffect::CreateCrate { .. }
+            | MetadataEffect::ApplyRoCrate { .. }
+            | MetadataEffect::UpsertDataEntity { .. }
+            | MetadataEffect::UpsertContextualEntity { .. }
+            | MetadataEffect::SetGraphPolicy { .. }
+            | MetadataEffect::AddGraphPeer { .. }
+            | MetadataEffect::GetGraphPolicy { .. }
+            | MetadataEffect::ExportRoCrate { .. }
+            | MetadataEffect::ExportRoCrateSummary { .. }
+            | MetadataEffect::ExportSummaryAt { .. }
+            | MetadataEffect::DescribeTitle { .. }
+            | MetadataEffect::ExportRoCratePage { .. }
+            | MetadataEffect::PlanBatch { .. }
+            | MetadataEffect::MergeBatch { .. }
+    )
+}
+
+// The graph store's answer to an effect a prune runs itself; an error answer fails the prune.
+fn graph_answer(result: IoResult) -> Result<MetadataEvent, MetadataError> {
+    match result.event()? {
+        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error),
+        Event::Metadata(answer) => Ok(answer),
+        other => Err(MetadataError::Backend(format!(
+            "unexpected metadata event: {}",
+            other.label()
+        ))),
     }
+}
+
+// The guard answers as the effect would, so callers read one event either way.
+fn answer(result: Result<MetadataEvent, MetadataError>) -> Event {
+    Event::Metadata(result.unwrap_or_else(|error| MetadataEvent::Error {
+        graph_iri: None,
+        error,
+    }))
 }
 
 #[cfg(test)]
