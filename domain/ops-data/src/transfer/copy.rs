@@ -135,141 +135,27 @@ impl From<IoError> for CopyObjectError {
 
 type CopyTurn<T> = Result<Next<T>, CopyObjectError>;
 
-/// A sealed copy fails like the write it stands in for, or like a missing source.
-fn sealed_error(error: SealedCopyError) -> CopyObjectError {
-    let put = |error| CopyObjectError::Put(error);
-    match error {
-        SealedCopyError::Storage(error) => put(PutObjectError::StorageError(error)),
-        SealedCopyError::Conversion(error) => put(PutObjectError::ConversionError(error)),
-        SealedCopyError::PurgeFence(error) => put(PutObjectError::PurgeFence(error)),
-        SealedCopyError::Quota(error) => put(PutObjectError::QuotaGateError(error)),
-        SealedCopyError::QuotaExceeded { limit, usage } => {
-            put(PutObjectError::QuotaExceeded { limit, usage })
-        }
-        SealedCopyError::UsageRebuilding => put(PutObjectError::UsageRebuilding),
-        SealedCopyError::PolicyGate(error) => put(PutObjectError::PolicyGate(error)),
-        SealedCopyError::Distribution(error) => put(PutObjectError::Distribution(error)),
-        SealedCopyError::Usage(error) => put(PutObjectError::UsageUpdateError(error)),
-        SealedCopyError::NoSuchVersion => CopyObjectError::Get(GetObjectError::NoSuchVersion),
-        SealedCopyError::PreconditionFailed => CopyObjectError::PreconditionFailed,
-        SealedCopyError::Blob(error) => put(PutObjectError::BlobWriteFailed(error)),
-        error => put(PutObjectError::WriteFailed(error.to_string())),
-    }
+/// Copies an object to another key. The source's description decides how: a reference stays
+/// one, a sealed source in the same bucket is aliased, anything else moves its bytes.
+#[derive(Debug, PartialEq)]
+pub struct CopyObjectOperation {
+    ids: IdMint,
+    input: Option<CopyObjectInput>,
+    routing: NodeRouting,
+    progress: Option<PulledBytes>,
+    token: Option<TokenRead>,
+    allow_downgrade: bool,
+    condition: WritePrecondition,
+    stamp: CopyStamp,
+    step: CopyStep,
 }
 
-/// A description failure reads like the read it stands in for.
-fn head_error(error: HeadObjectError) -> CopyObjectError {
-    CopyObjectError::Get(match error {
-        HeadObjectError::StorageError(error) => GetObjectError::StorageError(error),
-        HeadObjectError::ConversionError(error) => GetObjectError::ConversionError(error),
-        HeadObjectError::NoSuchKey => GetObjectError::NoSuchKey,
-        HeadObjectError::NoSuchVersion => GetObjectError::NoSuchVersion,
-        HeadObjectError::DeleteMarker => GetObjectError::DeleteMarker,
-        HeadObjectError::ResolveReferenceError(error) => {
-            GetObjectError::ResolveReferenceError(error)
-        }
-        HeadObjectError::StagingSourceError(error) => GetObjectError::StagingSourceError(error),
-        HeadObjectError::ManagedCopyError(error) => GetObjectError::ManagedCopyError(error),
-        _ => GetObjectError::GetObjectFailed,
-    })
-}
-
-fn etag_matches(expected: &str, actual: Option<&str>, source_exists: bool) -> bool {
-    if !source_exists {
-        return false;
-    }
-    aruna_core::structs::storage::backend_import::ObjectIfMatch::parse_raw(expected).matches(actual)
-}
-
-pub fn evaluate_source_conditions(
-    conditions: &CopySourceConditions,
-    etag: Option<&str>,
-    last_modified: Option<SystemTime>,
-    source_exists: bool,
-) -> Result<(), CopyObjectError> {
-    let last_modified = last_modified.map(|last_modified| {
-        last_modified
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| UNIX_EPOCH + Duration::from_secs(duration.as_secs()))
-            .unwrap_or(last_modified)
-    });
-
-    // AWS precedence: x-amz-copy-source-if-match overrides if-unmodified-since.
-    match conditions.if_match.as_deref() {
-        Some(expected) => {
-            if !etag_matches(expected, etag, source_exists) {
-                return Err(CopyObjectError::PreconditionFailed);
-            }
-        }
-        None => {
-            if let Some(threshold) = conditions.if_unmodified_since
-                && last_modified.is_some_and(|last_modified| last_modified > threshold)
-            {
-                return Err(CopyObjectError::PreconditionFailed);
-            }
-        }
-    }
-
-    // AWS precedence: x-amz-copy-source-if-none-match overrides if-modified-since.
-    match conditions.if_none_match.as_deref() {
-        Some(expected) => {
-            if etag_matches(expected, etag, source_exists) {
-                return Err(CopyObjectError::PreconditionFailed);
-            }
-        }
-        None => {
-            if let Some(threshold) = conditions.if_modified_since
-                && last_modified.is_some_and(|last_modified| last_modified <= threshold)
-            {
-                return Err(CopyObjectError::PreconditionFailed);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// The origin of a copy of `version_id`: its global id in a distributed bucket, else its ARN.
-pub fn source_origin(
-    (realm_id, node_id): (RealmId, NodeId),
-    (bucket, key): (&str, &str),
-    (version_id, job_id): (Ulid, Option<Ulid>),
-    distributed: bool,
-) -> Option<VersionOrigin> {
-    let from = match distributed {
-        true => OriginVersion::Global(GlobalId::Version {
-            realm_id,
-            version_id,
-        }),
-        false => OriginVersion::Node(
-            VersionedObjectArn::new(realm_id, node_id, bucket, key, version_id).ok()?,
-        ),
-    };
-    Some(VersionOrigin::Copy { from, job_id })
-}
-
-/// When a source was last modified, as far as its version record or observation tells.
-pub fn source_modified(
-    created_at: Option<SystemTime>,
-    location: Option<&BackendLocation>,
-    metadata: Option<&SourceMetadata>,
-) -> Option<SystemTime> {
-    created_at
-        .or_else(|| location.map(|location| location.created_at))
-        .or_else(|| metadata.and_then(|metadata| metadata.last_modified))
-}
-
-pub fn source_etag(
-    location: Option<&BackendLocation>,
-    metadata: Option<&SourceMetadata>,
-) -> Option<String> {
-    (location.and_then(|location| location.hashes.get(HASH_MD5)))
-        .map(hex::encode)
-        .or_else(|| metadata.and_then(|metadata| metadata.etag.clone()))
-}
-
-fn version_time(version_id: Ulid) -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(version_id.timestamp_ms())
+#[derive(Debug, PartialEq)]
+enum CopyStep {
+    Committed,
+    Fence,
+    Head,
+    Finish,
 }
 
 /// The bytes a copy pulled so far, shared with whoever reports them.
@@ -290,68 +176,60 @@ struct CopyStamp {
     now_ms: u64,
 }
 
-/// Reads a copy source a member streams to the destination's coordinator; the conditions are
-/// checked before any byte moves.
-#[derive(Debug, PartialEq)]
-pub struct ReadCopyOperation {
-    read: Option<ReadSourceOperation>,
-    conditions: CopySourceConditions,
-}
-
-impl ReadCopyOperation {
-    pub fn new(
-        input: GetObjectInput,
-        restrictions: Option<Vec<PathRestriction>>,
-        conditions: &CopySourceConditions,
-        token: Option<TokenRead>,
-    ) -> Self {
-        Self {
-            read: Some(ReadSourceOperation::new(input, restrictions, token)),
-            conditions: conditions.clone(),
-        }
-    }
-}
-
-impl Operation for ReadCopyOperation {
-    type Output = GetObjectResult;
+impl Operation for CopyObjectOperation {
+    type Output = CopyResultData;
     type Error = CopyObjectError;
 
-    fn first(&mut self) -> CopyTurn<GetObjectResult> {
-        let read = self.read.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(read)))
+    fn stamp(&mut self, now_ms: u64) {
+        self.stamp.now_ms = now_ms;
     }
 
-    fn next(&mut self, result: IoResult) -> CopyTurn<GetObjectResult> {
-        let source = result.child::<GetObjectResult, GetObjectError>()??;
-        let (location, metadata) = (source.location.as_ref(), source.source_metadata.as_ref());
-        let modified = source_modified(source.info.version_created_at, location, metadata);
-        let etag = source_etag(location, metadata);
-        evaluate_source_conditions(&self.conditions, etag.as_deref(), modified, true)?;
-        Ok(Next::Done(source))
+    fn first(&mut self) -> CopyTurn<CopyResultData> {
+        self.stamp.fresh = self.ids.mint(self.stamp.now_ms);
+        let Some(version_id) = self.stamp.version else {
+            return self.check_fence();
+        };
+        let input = self.input()?;
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: input.dest_bucket.clone(),
+            key: input.dest_key.clone(),
+            version_id: Some(version_id),
+        });
+        self.step = CopyStep::Committed;
+        Ok(Next::Call(IoCall::child(head)))
     }
-}
 
-#[derive(Debug, PartialEq)]
-enum CopyStep {
-    Committed,
-    Fence,
-    Head,
-    Finish,
-}
+    fn next(&mut self, result: IoResult) -> CopyTurn<CopyResultData> {
+        match self.step {
+            CopyStep::Committed => {
+                let version_id = self.stamp.version.ok_or(IoError::Unfinished)?;
+                self.committed(version_id, result.child()?)
+            }
+            CopyStep::Fence => {
+                (result.child::<(), PurgeFenceError>()?)
+                    .map_err(|error| CopyObjectError::Put(PutObjectError::PurgeFence(error)))?;
+                let input = self.input()?;
+                let head = HeadObjectOperation::new(HeadObjectInput {
+                    bucket: input.source_bucket.clone(),
+                    key: input.source_key.clone(),
+                    version_id: input.source_version_id,
+                });
+                self.step = CopyStep::Head;
+                Ok(Next::Call(IoCall::child(head)))
+            }
+            CopyStep::Head => {
+                let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+                self.described(head.map_err(head_error)?)
+            }
+            CopyStep::Finish => Ok(Next::Done(
+                result.child::<CopyResultData, CopyObjectError>()??,
+            )),
+        }
+    }
 
-/// Copies an object to another key. The source's description decides how: a reference stays
-/// one, a sealed source in the same bucket is aliased, anything else moves its bytes.
-#[derive(Debug, PartialEq)]
-pub struct CopyObjectOperation {
-    ids: IdMint,
-    input: Option<CopyObjectInput>,
-    routing: NodeRouting,
-    progress: Option<PulledBytes>,
-    token: Option<TokenRead>,
-    allow_downgrade: bool,
-    condition: WritePrecondition,
-    stamp: CopyStamp,
-    step: CopyStep,
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl CopyObjectOperation {
@@ -509,70 +387,45 @@ impl CopyObjectOperation {
     }
 }
 
-impl Operation for CopyObjectOperation {
-    type Output = CopyResultData;
+/// Reads a copy source a member streams to the destination's coordinator; the conditions are
+/// checked before any byte moves.
+#[derive(Debug, PartialEq)]
+pub struct ReadCopyOperation {
+    read: Option<ReadSourceOperation>,
+    conditions: CopySourceConditions,
+}
+
+impl Operation for ReadCopyOperation {
+    type Output = GetObjectResult;
     type Error = CopyObjectError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.stamp.now_ms = now_ms;
+    fn first(&mut self) -> CopyTurn<GetObjectResult> {
+        let read = self.read.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn first(&mut self) -> CopyTurn<CopyResultData> {
-        self.stamp.fresh = self.ids.mint(self.stamp.now_ms);
-        let Some(version_id) = self.stamp.version else {
-            return self.check_fence();
-        };
-        let input = self.input()?;
-        let head = HeadObjectOperation::new(HeadObjectInput {
-            bucket: input.dest_bucket.clone(),
-            key: input.dest_key.clone(),
-            version_id: Some(version_id),
-        });
-        self.step = CopyStep::Committed;
-        Ok(Next::Call(IoCall::child(head)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CopyTurn<CopyResultData> {
-        match self.step {
-            CopyStep::Committed => {
-                let version_id = self.stamp.version.ok_or(IoError::Unfinished)?;
-                self.committed(version_id, result.child()?)
-            }
-            CopyStep::Fence => {
-                (result.child::<(), PurgeFenceError>()?)
-                    .map_err(|error| CopyObjectError::Put(PutObjectError::PurgeFence(error)))?;
-                let input = self.input()?;
-                let head = HeadObjectOperation::new(HeadObjectInput {
-                    bucket: input.source_bucket.clone(),
-                    key: input.source_key.clone(),
-                    version_id: input.source_version_id,
-                });
-                self.step = CopyStep::Head;
-                Ok(Next::Call(IoCall::child(head)))
-            }
-            CopyStep::Head => {
-                let head = result.child::<HeadObjectResult, HeadObjectError>()?;
-                self.described(head.map_err(head_error)?)
-            }
-            CopyStep::Finish => Ok(Next::Done(
-                result.child::<CopyResultData, CopyObjectError>()??,
-            )),
-        }
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+    fn next(&mut self, result: IoResult) -> CopyTurn<GetObjectResult> {
+        let source = result.child::<GetObjectResult, GetObjectError>()??;
+        let (location, metadata) = (source.location.as_ref(), source.source_metadata.as_ref());
+        let modified = source_modified(source.info.version_created_at, location, metadata);
+        let etag = source_etag(location, metadata);
+        evaluate_source_conditions(&self.conditions, etag.as_deref(), modified, true)?;
+        Ok(Next::Done(source))
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum BytesStep {
-    Encryption,
-    Source,
-    Routing,
-    Gate,
-    Origin,
-    Put,
+impl ReadCopyOperation {
+    pub fn new(
+        input: GetObjectInput,
+        restrictions: Option<Vec<PathRestriction>>,
+        conditions: &CopySourceConditions,
+        token: Option<TokenRead>,
+    ) -> Self {
+        Self {
+            read: Some(ReadSourceOperation::new(input, restrictions, token)),
+            conditions: conditions.clone(),
+        }
+    }
 }
 
 /// Reads the source and writes its bytes at the destination, or adopts them where the
@@ -596,104 +449,14 @@ struct CopyBytesOperation {
     step: BytesStep,
 }
 
-impl CopyBytesOperation {
-    /// A copy's origin names its exact source version, so the source bucket is read for it.
-    fn read_origin(&mut self) -> CopyTurn<CopyResultData> {
-        if self.source_version.is_none() {
-            return self.write(None);
-        }
-        let bucket = GetBucketOperation::new(self.input.source_bucket.clone());
-        self.step = BytesStep::Origin;
-        Ok(Next::Call(IoCall::child(bucket)))
-    }
-
-    fn origin(&self, distributed: bool) -> Option<VersionOrigin> {
-        let input = &self.input;
-        source_origin(
-            (input.realm_id, input.node_id),
-            (&input.source_bucket, &input.source_key),
-            (self.source_version?, input.job_id),
-            distributed,
-        )
-    }
-
-    fn write(&mut self, origin: Option<VersionOrigin>) -> CopyTurn<CopyResultData> {
-        let source = self.source.take().ok_or(IoError::Unfinished)?;
-        let routing = self.snapshot.take().ok_or(IoError::Unfinished)?;
-        let input = &mut self.input;
-        let content_length = source.location.as_ref().map(|location| location.blob_size);
-        let version_source = match source.location.is_some() {
-            true => source.source_binding.clone(),
-            false => (source.source_binding.clone()).map(|binding| VersionSourceBinding {
-                strategy: StagingStrategy::Snapshot,
-                ..binding
-            }),
-        };
-        let mut metadata = input.metadata.take().unwrap_or(source.metadata);
-        // A copy is never a release, even of a release crate.
-        strip_release_keys(&mut metadata);
-        // Bytes the destination's backend already holds in the destination's encoding are
-        // adopted; another encoding gets its own copy. A key under a backend import folder
-        // streams, so its file appears at the folder's path.
-        let (bucket, key) = (&input.dest_bucket, &input.dest_key);
-        let plain = routing.plain_target(bucket, key, Ulid::nil()).is_some();
-        let adopt = source.location.clone().filter(|location| {
-            !plain
-                && !self.dest_encrypted
-                && location.format.bucket_key().is_none()
-                && resolve_backend(&routing, bucket, key).is_ok_and(|resolved| {
-                    resolved.backend == location.backend
-                        && EncodingClass::from(resolved.compression) == location.format.encoding()
-                })
-        });
-        let body = match (adopt.is_some(), self.progress.take()) {
-            (true, _) => None,
-            (false, Some(PulledBytes(pulled))) => Some(source.blob.counted(pulled)),
-            (false, None) => Some(source.blob),
-        };
-        // Materialized source bytes are kept only when they match every recorded digest.
-        let expected_checksums = (source.source_metadata.as_ref())
-            .map(SourceMetadata::enforced_checksums)
-            .unwrap_or_default();
-        let mut put = PutObjectOperation::new(PutObjectConfig {
-            user_id: input.user_id,
-            group_id: input.group_id,
-            realm_id: input.realm_id,
-            node_id: input.node_id,
-            request: PutObjectInput {
-                bucket: input.dest_bucket.clone(),
-                key: input.dest_key.clone(),
-                content_length,
-                body,
-            },
-            expected_checksums,
-            checksum_type: None,
-            exists: false,
-            version_source,
-            preassigned_version_id: self.stamp.version,
-            quota_ceiling: input.quota_ceiling,
-            routing,
-        })
-        .without_envelope()
-        .with_metadata(metadata)
-        .with_version_origin(origin)
-        .with_inherited_policies(source.source_policies)
-        .with_restrictions(input.restrictions.clone());
-        if let Some(location) = adopt {
-            put = put.with_adopted(location);
-        }
-        if let Some(gate) = self.gate.take() {
-            put = put.with_gate(gate);
-        }
-        if self.condition.create_only {
-            put = put.create_only();
-        }
-        if let Some(condition) = self.condition.if_match.take() {
-            put = put.with_if_match(condition);
-        }
-        self.step = BytesStep::Put;
-        Ok(Next::Call(IoCall::child(put)))
-    }
+#[derive(Debug, PartialEq)]
+enum BytesStep {
+    Encryption,
+    Source,
+    Routing,
+    Gate,
+    Origin,
+    Put,
 }
 
 impl Operation for CopyBytesOperation {
@@ -806,6 +569,106 @@ impl Operation for CopyBytesOperation {
     }
 }
 
+impl CopyBytesOperation {
+    /// A copy's origin names its exact source version, so the source bucket is read for it.
+    fn read_origin(&mut self) -> CopyTurn<CopyResultData> {
+        if self.source_version.is_none() {
+            return self.write(None);
+        }
+        let bucket = GetBucketOperation::new(self.input.source_bucket.clone());
+        self.step = BytesStep::Origin;
+        Ok(Next::Call(IoCall::child(bucket)))
+    }
+
+    fn origin(&self, distributed: bool) -> Option<VersionOrigin> {
+        let input = &self.input;
+        source_origin(
+            (input.realm_id, input.node_id),
+            (&input.source_bucket, &input.source_key),
+            (self.source_version?, input.job_id),
+            distributed,
+        )
+    }
+
+    fn write(&mut self, origin: Option<VersionOrigin>) -> CopyTurn<CopyResultData> {
+        let source = self.source.take().ok_or(IoError::Unfinished)?;
+        let routing = self.snapshot.take().ok_or(IoError::Unfinished)?;
+        let input = &mut self.input;
+        let content_length = source.location.as_ref().map(|location| location.blob_size);
+        let version_source = match source.location.is_some() {
+            true => source.source_binding.clone(),
+            false => (source.source_binding.clone()).map(|binding| VersionSourceBinding {
+                strategy: StagingStrategy::Snapshot,
+                ..binding
+            }),
+        };
+        let mut metadata = input.metadata.take().unwrap_or(source.metadata);
+        // A copy is never a release, even of a release crate.
+        strip_release_keys(&mut metadata);
+        // Bytes the destination's backend already holds in the destination's encoding are
+        // adopted; another encoding gets its own copy. A key under a backend import folder
+        // streams, so its file appears at the folder's path.
+        let (bucket, key) = (&input.dest_bucket, &input.dest_key);
+        let plain = routing.plain_target(bucket, key, Ulid::nil()).is_some();
+        let adopt = source.location.clone().filter(|location| {
+            !plain
+                && !self.dest_encrypted
+                && location.format.bucket_key().is_none()
+                && resolve_backend(&routing, bucket, key).is_ok_and(|resolved| {
+                    resolved.backend == location.backend
+                        && EncodingClass::from(resolved.compression) == location.format.encoding()
+                })
+        });
+        let body = match (adopt.is_some(), self.progress.take()) {
+            (true, _) => None,
+            (false, Some(PulledBytes(pulled))) => Some(source.blob.counted(pulled)),
+            (false, None) => Some(source.blob),
+        };
+        // Materialized source bytes are kept only when they match every recorded digest.
+        let expected_checksums = (source.source_metadata.as_ref())
+            .map(SourceMetadata::enforced_checksums)
+            .unwrap_or_default();
+        let mut put = PutObjectOperation::new(PutObjectConfig {
+            user_id: input.user_id,
+            group_id: input.group_id,
+            realm_id: input.realm_id,
+            node_id: input.node_id,
+            request: PutObjectInput {
+                bucket: input.dest_bucket.clone(),
+                key: input.dest_key.clone(),
+                content_length,
+                body,
+            },
+            expected_checksums,
+            checksum_type: None,
+            exists: false,
+            version_source,
+            preassigned_version_id: self.stamp.version,
+            quota_ceiling: input.quota_ceiling,
+            routing,
+        })
+        .without_envelope()
+        .with_metadata(metadata)
+        .with_version_origin(origin)
+        .with_inherited_policies(source.source_policies)
+        .with_restrictions(input.restrictions.clone());
+        if let Some(location) = adopt {
+            put = put.with_adopted(location);
+        }
+        if let Some(gate) = self.gate.take() {
+            put = put.with_gate(gate);
+        }
+        if self.condition.create_only {
+            put = put.create_only();
+        }
+        if let Some(condition) = self.condition.if_match.take() {
+            put = put.with_if_match(condition);
+        }
+        self.step = BytesStep::Put;
+        Ok(Next::Call(IoCall::child(put)))
+    }
+}
+
 /// Publishes the destination as a new version of the source's archive and grants.
 #[derive(Debug, PartialEq)]
 struct AliasSealedOperation {
@@ -815,6 +678,37 @@ struct AliasSealedOperation {
     location: BackendLocation,
     source_version_id: Ulid,
     modified: Option<SystemTime>,
+}
+
+impl Operation for AliasSealedOperation {
+    type Output = CopyResultData;
+    type Error = CopyObjectError;
+
+    fn first(&mut self) -> CopyTurn<CopyResultData> {
+        let gate = GateOperation::new(self.realm_id, self.now_ms);
+        Ok(Next::Call(IoCall::child(gate)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CopyTurn<CopyResultData> {
+        if let Some(copy) = self.copy.take() {
+            let copy = match result.child::<Option<GateContext>, GateContextError>()?? {
+                Some(gate) => copy.with_gate(gate),
+                None => copy,
+            };
+            return Ok(Next::Call(IoCall::child(copy)));
+        }
+        let copied = result.child::<SealedCopyResult, SealedCopyError>()?;
+        let version_id = copied.map_err(sealed_error)?.version_id;
+        Ok(Next::Done(CopyResultData {
+            size: self.location.blob_size,
+            location: Some(self.location.clone()),
+            source_metadata: None,
+            version_id,
+            created_at: version_time(version_id),
+            source_version_id: Some(self.source_version_id),
+            source_last_modified: self.modified,
+        }))
+    }
 }
 
 impl AliasSealedOperation {
@@ -854,37 +748,6 @@ impl AliasSealedOperation {
             source_version_id,
             modified,
         })
-    }
-}
-
-impl Operation for AliasSealedOperation {
-    type Output = CopyResultData;
-    type Error = CopyObjectError;
-
-    fn first(&mut self) -> CopyTurn<CopyResultData> {
-        let gate = GateOperation::new(self.realm_id, self.now_ms);
-        Ok(Next::Call(IoCall::child(gate)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CopyTurn<CopyResultData> {
-        if let Some(copy) = self.copy.take() {
-            let copy = match result.child::<Option<GateContext>, GateContextError>()?? {
-                Some(gate) => copy.with_gate(gate),
-                None => copy,
-            };
-            return Ok(Next::Call(IoCall::child(copy)));
-        }
-        let copied = result.child::<SealedCopyResult, SealedCopyError>()?;
-        let version_id = copied.map_err(sealed_error)?.version_id;
-        Ok(Next::Done(CopyResultData {
-            size: self.location.blob_size,
-            location: Some(self.location.clone()),
-            source_metadata: None,
-            version_id,
-            created_at: version_time(version_id),
-            source_version_id: Some(self.source_version_id),
-            source_last_modified: self.modified,
-        }))
     }
 }
 
@@ -965,6 +828,46 @@ struct KeepReferenceOperation {
     admitting: bool,
 }
 
+impl Operation for KeepReferenceOperation {
+    type Output = CopyResultData;
+    type Error = CopyObjectError;
+
+    fn first(&mut self) -> CopyTurn<CopyResultData> {
+        let input = self.input.as_ref().ok_or(IoError::Unfinished)?;
+        if input.source_bucket == input.dest_bucket {
+            return self.write();
+        }
+        let admit = AdmitSourceOperation {
+            bucket: input.source_bucket.clone(),
+            dest_bucket: Some(input.dest_bucket.clone()),
+            allow_downgrade: self.allow_downgrade,
+            dest_encrypted: false,
+            admitting: false,
+        };
+        self.admitting = true;
+        Ok(Next::Call(IoCall::child(admit)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CopyTurn<CopyResultData> {
+        if self.admitting {
+            result.child::<(), CopyObjectError>()??;
+            return self.write();
+        }
+        let written = result.child::<(Ulid, bool), MaterializeReferenceError>()?;
+        let (version_id, _changed) = written?;
+        let metadata = self.metadata.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Done(CopyResultData {
+            location: None,
+            size: metadata.content_length,
+            source_metadata: Some(metadata),
+            version_id,
+            created_at: version_time(version_id),
+            source_version_id: self.source_version_id,
+            source_last_modified: self.modified,
+        }))
+    }
+}
+
 impl KeepReferenceOperation {
     fn new(
         input: CopyObjectInput,
@@ -1022,44 +925,141 @@ impl KeepReferenceOperation {
     }
 }
 
-impl Operation for KeepReferenceOperation {
-    type Output = CopyResultData;
-    type Error = CopyObjectError;
+pub fn evaluate_source_conditions(
+    conditions: &CopySourceConditions,
+    etag: Option<&str>,
+    last_modified: Option<SystemTime>,
+    source_exists: bool,
+) -> Result<(), CopyObjectError> {
+    let last_modified = last_modified.map(|last_modified| {
+        last_modified
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| UNIX_EPOCH + Duration::from_secs(duration.as_secs()))
+            .unwrap_or(last_modified)
+    });
 
-    fn first(&mut self) -> CopyTurn<CopyResultData> {
-        let input = self.input.as_ref().ok_or(IoError::Unfinished)?;
-        if input.source_bucket == input.dest_bucket {
-            return self.write();
+    // AWS precedence: x-amz-copy-source-if-match overrides if-unmodified-since.
+    match conditions.if_match.as_deref() {
+        Some(expected) => {
+            if !etag_matches(expected, etag, source_exists) {
+                return Err(CopyObjectError::PreconditionFailed);
+            }
         }
-        let admit = AdmitSourceOperation {
-            bucket: input.source_bucket.clone(),
-            dest_bucket: Some(input.dest_bucket.clone()),
-            allow_downgrade: self.allow_downgrade,
-            dest_encrypted: false,
-            admitting: false,
-        };
-        self.admitting = true;
-        Ok(Next::Call(IoCall::child(admit)))
+        None => {
+            if let Some(threshold) = conditions.if_unmodified_since
+                && last_modified.is_some_and(|last_modified| last_modified > threshold)
+            {
+                return Err(CopyObjectError::PreconditionFailed);
+            }
+        }
     }
 
-    fn next(&mut self, result: IoResult) -> CopyTurn<CopyResultData> {
-        if self.admitting {
-            result.child::<(), CopyObjectError>()??;
-            return self.write();
+    // AWS precedence: x-amz-copy-source-if-none-match overrides if-modified-since.
+    match conditions.if_none_match.as_deref() {
+        Some(expected) => {
+            if etag_matches(expected, etag, source_exists) {
+                return Err(CopyObjectError::PreconditionFailed);
+            }
         }
-        let written = result.child::<(Ulid, bool), MaterializeReferenceError>()?;
-        let (version_id, _changed) = written?;
-        let metadata = self.metadata.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Done(CopyResultData {
-            location: None,
-            size: metadata.content_length,
-            source_metadata: Some(metadata),
+        None => {
+            if let Some(threshold) = conditions.if_modified_since
+                && last_modified.is_some_and(|last_modified| last_modified <= threshold)
+            {
+                return Err(CopyObjectError::PreconditionFailed);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The origin of a copy of `version_id`: its global id in a distributed bucket, else its ARN.
+pub fn source_origin(
+    (realm_id, node_id): (RealmId, NodeId),
+    (bucket, key): (&str, &str),
+    (version_id, job_id): (Ulid, Option<Ulid>),
+    distributed: bool,
+) -> Option<VersionOrigin> {
+    let from = match distributed {
+        true => OriginVersion::Global(GlobalId::Version {
+            realm_id,
             version_id,
-            created_at: version_time(version_id),
-            source_version_id: self.source_version_id,
-            source_last_modified: self.modified,
-        }))
+        }),
+        false => OriginVersion::Node(
+            VersionedObjectArn::new(realm_id, node_id, bucket, key, version_id).ok()?,
+        ),
+    };
+    Some(VersionOrigin::Copy { from, job_id })
+}
+
+/// When a source was last modified, as far as its version record or observation tells.
+pub fn source_modified(
+    created_at: Option<SystemTime>,
+    location: Option<&BackendLocation>,
+    metadata: Option<&SourceMetadata>,
+) -> Option<SystemTime> {
+    created_at
+        .or_else(|| location.map(|location| location.created_at))
+        .or_else(|| metadata.and_then(|metadata| metadata.last_modified))
+}
+
+pub fn source_etag(
+    location: Option<&BackendLocation>,
+    metadata: Option<&SourceMetadata>,
+) -> Option<String> {
+    (location.and_then(|location| location.hashes.get(HASH_MD5)))
+        .map(hex::encode)
+        .or_else(|| metadata.and_then(|metadata| metadata.etag.clone()))
+}
+
+/// A sealed copy fails like the write it stands in for, or like a missing source.
+fn sealed_error(error: SealedCopyError) -> CopyObjectError {
+    let put = |error| CopyObjectError::Put(error);
+    match error {
+        SealedCopyError::Storage(error) => put(PutObjectError::StorageError(error)),
+        SealedCopyError::Conversion(error) => put(PutObjectError::ConversionError(error)),
+        SealedCopyError::PurgeFence(error) => put(PutObjectError::PurgeFence(error)),
+        SealedCopyError::Quota(error) => put(PutObjectError::QuotaGateError(error)),
+        SealedCopyError::QuotaExceeded { limit, usage } => {
+            put(PutObjectError::QuotaExceeded { limit, usage })
+        }
+        SealedCopyError::UsageRebuilding => put(PutObjectError::UsageRebuilding),
+        SealedCopyError::PolicyGate(error) => put(PutObjectError::PolicyGate(error)),
+        SealedCopyError::Distribution(error) => put(PutObjectError::Distribution(error)),
+        SealedCopyError::Usage(error) => put(PutObjectError::UsageUpdateError(error)),
+        SealedCopyError::NoSuchVersion => CopyObjectError::Get(GetObjectError::NoSuchVersion),
+        SealedCopyError::PreconditionFailed => CopyObjectError::PreconditionFailed,
+        SealedCopyError::Blob(error) => put(PutObjectError::BlobWriteFailed(error)),
+        error => put(PutObjectError::WriteFailed(error.to_string())),
     }
+}
+
+/// A description failure reads like the read it stands in for.
+fn head_error(error: HeadObjectError) -> CopyObjectError {
+    CopyObjectError::Get(match error {
+        HeadObjectError::StorageError(error) => GetObjectError::StorageError(error),
+        HeadObjectError::ConversionError(error) => GetObjectError::ConversionError(error),
+        HeadObjectError::NoSuchKey => GetObjectError::NoSuchKey,
+        HeadObjectError::NoSuchVersion => GetObjectError::NoSuchVersion,
+        HeadObjectError::DeleteMarker => GetObjectError::DeleteMarker,
+        HeadObjectError::ResolveReferenceError(error) => {
+            GetObjectError::ResolveReferenceError(error)
+        }
+        HeadObjectError::StagingSourceError(error) => GetObjectError::StagingSourceError(error),
+        HeadObjectError::ManagedCopyError(error) => GetObjectError::ManagedCopyError(error),
+        _ => GetObjectError::GetObjectFailed,
+    })
+}
+
+fn etag_matches(expected: &str, actual: Option<&str>, source_exists: bool) -> bool {
+    if !source_exists {
+        return false;
+    }
+    aruna_core::structs::storage::backend_import::ObjectIfMatch::parse_raw(expected).matches(actual)
+}
+
+fn version_time(version_id: Ulid) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(version_id.timestamp_ms())
 }
 
 #[cfg(test)]
