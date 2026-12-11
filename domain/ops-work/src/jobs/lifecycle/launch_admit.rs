@@ -99,409 +99,6 @@ impl LaunchAnswer {
     }
 }
 
-/// Every record of one family, or nothing at all. An incomplete read leaves the offer
-/// undecided: a receipt, a cancellation or the stored spec may be in the part that did not load.
-fn family_read(result: IoResult) -> Result<Vec<JobRecordEnvelope>, LaunchUndecided> {
-    result
-        .child::<Vec<JobRecordEnvelope>, FamilyReadError>()?
-        .map_err(|error| {
-            warn!(error = %error, "Job family read is incomplete; launch stays undecided");
-            LaunchUndecided
-        })
-}
-
-/// Reads whether an admitted launch's family was cancelled meanwhile, so the answer can name the
-/// physical run to cancel. An incomplete read leaves the offer undecided.
-#[derive(Debug, PartialEq)]
-pub(crate) struct SettleLaunchOperation {
-    decision: Option<LaunchDecision>,
-}
-
-impl SettleLaunchOperation {
-    pub(crate) fn new(decision: LaunchDecision) -> Self {
-        Self {
-            decision: Some(decision),
-        }
-    }
-}
-
-impl Operation for SettleLaunchOperation {
-    type Output = LaunchAnswer;
-    type Error = LaunchUndecided;
-
-    fn first(&mut self) -> Result<Next<LaunchAnswer>, LaunchUndecided> {
-        match self.decision.take().ok_or(LaunchUndecided)? {
-            Ok(frame) => {
-                let family = frame.envelope().family();
-                self.decision = Some(Ok(frame));
-                let read = LoadFamilyOperation::family(family);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            Err(reason) => Ok(Next::Done(LaunchAnswer::declined(reason))),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LaunchAnswer>, LaunchUndecided> {
-        let records = family_read(result)?;
-        let decision = self.decision.take().ok_or(LaunchUndecided)?;
-        let mut cancel = None;
-        if let Ok(frame) = &decision {
-            let family = frame.envelope().family();
-            if cancelled(family, &records)
-                && let JobFamilyRecord::Receipt(receipt) = &frame.envelope().record
-            {
-                cancel = Some(receipt.physical_job_id);
-            }
-        }
-        Ok(Next::Done(LaunchAnswer { decision, cancel }))
-    }
-}
-
-/// What one reservation attempt decided, and what it proves about the writes it
-/// tried to commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitVerdict {
-    /// Exact local capacity refused the execution.
-    Capacity,
-    /// Another admission committed first; its receipt answers this offer.
-    Raced,
-    /// Storage never accepted the write, so the reservation may be reattempted.
-    Retry,
-    /// The commit neither succeeded nor was refused; its writes may exist.
-    Uncertain,
-    /// This node cannot establish that it may admit here at all.
-    Drained,
-    /// A local fault that decides nothing about the offer.
-    Faulted,
-}
-
-/// Classifies one reservation failure by what it means, never by convenience:
-/// only a real capacity verdict may be reported as capacity, and only a lost
-/// membership or missing realm config as a drain.
-pub(crate) fn classify(error: &LifecycleError) -> CommitVerdict {
-    match error {
-        LifecycleError::Capacity => CommitVerdict::Capacity,
-        LifecycleError::Storage(StorageError::TransactionConflict) => CommitVerdict::Raced,
-        LifecycleError::Storage(storage) if storage.proves_no_commit() => CommitVerdict::Retry,
-        LifecycleError::Storage(_) => CommitVerdict::Uncertain,
-        LifecycleError::NotHolder | LifecycleError::RealmConfigMissing => CommitVerdict::Drained,
-        LifecycleError::GroupWrite(_)
-        | LifecycleError::Conversion(_)
-        | LifecycleError::Codec(_)
-        | LifecycleError::Record(_)
-        | LifecycleError::Family(_)
-        | LifecycleError::Store(_)
-        | LifecycleError::IdempotencyConflict { .. }
-        | LifecycleError::QuotaDenied(_)
-        | LifecycleError::AdmissionClosed
-        // The next offer's task check refuses an ended task for good.
-        | LifecycleError::TaskEnded
-        | LifecycleError::Pruning
-        | LifecycleError::NotFinished
-        | LifecycleError::UnexpectedEvent { .. } => CommitVerdict::Faulted,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CommitStep {
-    Reserve,
-    /// Waits before the next reservation attempt, so launches racing on this node spread out.
-    Backoff,
-    Receipts(CommitVerdict),
-    Settle,
-}
-
-/// Commits one stored receipt with its reservation. A lost race and a write storage never
-/// accepted are attempted again; an unknown commit outcome is reconciled once and never
-/// reserved again, so its writes are not redone.
-#[derive(Debug, PartialEq)]
-pub(crate) struct CommitReceiptOperation {
-    config: ReserveExecutionConfig,
-    intent: LaunchIntent,
-    attempt: u32,
-    step: CommitStep,
-}
-
-type CommitNext = Result<Next<LaunchAnswer>, LaunchUndecided>;
-
-impl CommitReceiptOperation {
-    pub(crate) fn new(config: ReserveExecutionConfig, intent: LaunchIntent) -> Self {
-        Self {
-            config,
-            intent,
-            attempt: 0,
-            step: CommitStep::Reserve,
-        }
-    }
-
-    fn reserve(&mut self) -> CommitNext {
-        if self.attempt >= RESERVE_ATTEMPTS {
-            return Err(LaunchUndecided);
-        }
-        self.attempt += 1;
-        self.step = CommitStep::Reserve;
-        let reserve = ReserveExecutionOperation::new(self.config.clone());
-        Ok(Next::Call(IoCall::child(reserve)))
-    }
-
-    /// The next reservation attempt after a jittered backoff; none is left after the last one.
-    fn reserve_later(&mut self) -> CommitNext {
-        if self.attempt >= RESERVE_ATTEMPTS {
-            return Err(LaunchUndecided);
-        }
-        self.step = CommitStep::Backoff;
-        let seed = self.config.execution_id.to_bytes();
-        let attempt = usize::try_from(self.attempt.saturating_sub(1)).unwrap_or(usize::MAX);
-        Ok(Next::Call(IoCall::Delay(conflict_backoff(
-            attempt,
-            &seed[8..],
-        ))))
-    }
-
-    fn settle(&mut self, decision: LaunchDecision) -> CommitNext {
-        self.step = CommitStep::Settle;
-        Ok(Next::Call(IoCall::child(SettleLaunchOperation::new(
-            decision,
-        ))))
-    }
-
-    /// The receipt already committed for this exact launch, whoever won the race.
-    fn read_receipts(&mut self, verdict: CommitVerdict) -> CommitNext {
-        self.step = CommitStep::Receipts(verdict);
-        let family = self.config.receipt.envelope().family();
-        let read = LoadFamilyOperation::kind(family, JobRecordKind::Receipt);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn reserved(&mut self, result: Result<Ulid, LifecycleError>) -> CommitNext {
-        let error = match result {
-            Ok(_) => {
-                let frame = ReceiptFrame::new(self.config.receipt.envelope().clone())
-                    .map_err(|_| LaunchDecline::Unauthorized);
-                return self.settle(frame);
-            }
-            Err(error) => error,
-        };
-        match classify(&error) {
-            CommitVerdict::Capacity => {
-                Ok(Next::Done(LaunchAnswer::declined(LaunchDecline::Capacity)))
-            }
-            // A commit conflict is two admissions racing one launch, not a refusal: the
-            // winner's receipt is searched before the reservation is attempted again.
-            CommitVerdict::Raced => self.read_receipts(CommitVerdict::Raced),
-            CommitVerdict::Retry => {
-                debug!(
-                    attempt = self.attempt,
-                    "Storage refused the reservation write; retrying"
-                );
-                self.reserve_later()
-            }
-            CommitVerdict::Uncertain => {
-                warn!(error = %error, "Execution commit outcome is unknown; reconciling");
-                self.read_receipts(CommitVerdict::Uncertain)
-            }
-            CommitVerdict::Drained => {
-                Ok(Next::Done(LaunchAnswer::declined(LaunchDecline::Draining)))
-            }
-            CommitVerdict::Faulted => {
-                warn!(error = %error, "Execution reservation failed locally");
-                Err(LaunchUndecided)
-            }
-        }
-    }
-
-    fn receipts(&mut self, verdict: CommitVerdict, result: IoResult) -> CommitNext {
-        let records = result
-            .child::<Vec<JobRecordEnvelope>, FamilyReadError>()?
-            .inspect_err(|error| {
-                warn!(error = %error, "Receipt read is incomplete after a reservation race");
-            })
-            .ok();
-        match records.and_then(|records| existing_receipt(&records, &self.intent)) {
-            Some(committed) => self.settle(committed),
-            None if verdict == CommitVerdict::Raced => {
-                debug!(
-                    attempt = self.attempt,
-                    "Execution reservation lost a race and retries"
-                );
-                self.reserve_later()
-            }
-            None => Err(LaunchUndecided),
-        }
-    }
-}
-
-impl Operation for CommitReceiptOperation {
-    type Output = LaunchAnswer;
-    type Error = LaunchUndecided;
-
-    fn first(&mut self) -> CommitNext {
-        self.reserve()
-    }
-
-    fn next(&mut self, result: IoResult) -> CommitNext {
-        match self.step {
-            CommitStep::Reserve => {
-                let reserved = result.child::<Ulid, LifecycleError>()?;
-                self.reserved(reserved)
-            }
-            CommitStep::Backoff => match result {
-                IoResult::Woke => self.reserve(),
-                other => Err(IoError::Unexpected {
-                    expected: "IoResult::Woke",
-                    got: other.label(),
-                }
-                .into()),
-            },
-            CommitStep::Receipts(verdict) => self.receipts(verdict, result),
-            CommitStep::Settle => {
-                let answer = result.child::<LaunchAnswer, LaunchUndecided>()??;
-                Ok(Next::Done(answer))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum PullStep {
-    Fetch,
-    Append(Vec<JobRecordFrame>),
-}
-
-/// Pulls one bounded page of the family from its holders, so a target that has not synchronized
-/// the spec, claim or budget yet can still admit the launch. Failures only leave it unsynced.
-#[derive(Debug, PartialEq)]
-struct PullFamilyOperation {
-    fetch: Option<FetchFamilyOperation>,
-    node: LaunchNode,
-    origin: RecordOrigin,
-    step: PullStep,
-}
-
-impl PullFamilyOperation {
-    fn new(
-        config: &RealmConfigDocument,
-        family: JobFamilyId,
-        scheduler: NodeId,
-        node: &LaunchNode,
-    ) -> Self {
-        let fetch = config
-            .family_placement(family.submission_id)
-            .ok()
-            .map(|placement| {
-                let mut holders = resolve_shard_holders(config, &placement);
-                holders.retain(|holder| *holder != scheduler);
-                holders.truncate(MAX_RECORD_HOLDERS.saturating_sub(1));
-                holders.insert(0, scheduler);
-                let family = (family.submission_id, Some(family.request_digest));
-                FetchFamilyOperation::new(placement, holders, family, FETCH_DEADLINE)
-            });
-        Self {
-            fetch,
-            node: node.clone(),
-            origin: RecordOrigin::Local,
-            step: PullStep::Fetch,
-        }
-    }
-
-    fn append_next(&mut self, mut frames: Vec<JobRecordFrame>) -> Result<Next<()>, IoError> {
-        let Some(frame) = frames.pop() else {
-            return Ok(Next::Done(()));
-        };
-        self.step = PullStep::Append(frames);
-        Ok(Next::Call(self.node.append(frame, self.origin)))
-    }
-}
-
-impl Operation for PullFamilyOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(match self.fetch.take() {
-            Some(fetch) => Next::Call(IoCall::child(fetch)),
-            None => Next::Done(()),
-        })
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        match std::mem::replace(&mut self.step, PullStep::Fetch) {
-            PullStep::Fetch => {
-                let Ok((source, mut frames)) = result.child::<FetchedFamily, LifecycleError>()?
-                else {
-                    return Ok(Next::Done(()));
-                };
-                self.origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
-                // Taken from the end, so the fetched order stays the append order.
-                frames.reverse();
-                self.append_next(frames)
-            }
-            PullStep::Append(frames) => {
-                let _ = result.child::<AppendOutcome, RecordStoreError>()?;
-                self.append_next(frames)
-            }
-        }
-    }
-}
-
-/// What an answered offer still owes: the cancel of a run whose family was cancelled meanwhile,
-/// and the wakeups that make the receipt replicate and the execution start.
-#[derive(Debug, PartialEq)]
-pub(crate) struct AcceptLaunchOperation {
-    decision: Option<LaunchDecision>,
-    cancel: Option<JobId>,
-    serving: ServingNode,
-    now_ms: u64,
-}
-
-impl AcceptLaunchOperation {
-    pub(crate) fn new(answer: LaunchAnswer, serving: ServingNode, now_ms: u64) -> Self {
-        Self {
-            decision: Some(answer.decision),
-            cancel: answer.cancel,
-            serving,
-            now_ms,
-        }
-    }
-
-    fn wake(&mut self) -> Result<Next<LaunchDecision>, LaunchUndecided> {
-        let output = self.decision.take().ok_or(LaunchUndecided)?;
-        if output.is_err() {
-            return Ok(Next::Done(output));
-        }
-        let wakes = [
-            schedule_outbox_drain(Duration::ZERO),
-            schedule_drain_effect(),
-        ];
-        let calls = wakes
-            .into_iter()
-            .map(|effect| IoCall::Effect(Box::new(effect)))
-            .collect();
-        Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for AcceptLaunchOperation {
-    type Output = LaunchDecision;
-    type Error = LaunchUndecided;
-
-    fn first(&mut self) -> Result<Next<LaunchDecision>, LaunchUndecided> {
-        let admitted = matches!(self.decision, Some(Ok(_)));
-        match self.cancel.filter(|_| admitted) {
-            Some(job_id) => {
-                let flag = FlagRunOperation::new(job_id, self.serving, self.now_ms);
-                Ok(Next::Call(IoCall::child(flag)))
-            }
-            None => self.wake(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LaunchDecision>, LaunchUndecided> {
-        let _ = result.child::<bool, IoError>()?;
-        self.wake()
-    }
-}
-
 /// This node as a launch offer sees it. The limits are its advertisement for the offered
 /// executor kind; `None` means that kind is not offered here.
 #[derive(Clone, Debug, PartialEq)]
@@ -529,6 +126,21 @@ impl LaunchNode {
         };
         IoCall::retry_with(move || AppendRecordOperation::new(config.clone()), &seed)
     }
+}
+
+/// Admits one offered launch, or answers why it was refused.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AdmitLaunchOperation {
+    launch: LaunchFrame,
+    node: LaunchNode,
+    config: Option<RealmConfigDocument>,
+    intent: Option<LaunchIntent>,
+    spec: Option<LogicalJobSpec>,
+    planned: Option<LaunchIntent>,
+    /// This node's applied realm config clock, which the receipt cites.
+    clock: AdminDocumentClock,
+    ids: IdMint,
+    step: AdmitStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -566,22 +178,134 @@ struct PreparedReceipt {
     record: JobRecord,
 }
 
-/// Admits one offered launch, or answers why it was refused.
-#[derive(Debug, PartialEq)]
-pub(crate) struct AdmitLaunchOperation {
-    launch: LaunchFrame,
-    node: LaunchNode,
-    config: Option<RealmConfigDocument>,
-    intent: Option<LaunchIntent>,
-    spec: Option<LogicalJobSpec>,
-    planned: Option<LaunchIntent>,
-    /// This node's applied realm config clock, which the receipt cites.
-    clock: AdminDocumentClock,
-    ids: IdMint,
-    step: AdmitStep,
-}
-
 type AdmitNext = Result<Next<LaunchDecision>, LaunchUndecided>;
+
+impl Operation for AdmitLaunchOperation {
+    type Output = LaunchDecision;
+    type Error = LaunchUndecided;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> AdmitNext {
+        Ok(Next::Call(fence_read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> AdmitNext {
+        match std::mem::replace(&mut self.step, AdmitStep::Commit) {
+            AdmitStep::Fence => {
+                if fence_up(result) {
+                    return Err(LaunchUndecided);
+                }
+                self.step = AdmitStep::Config;
+                let read = GetConfigOperation::new(self.node.realm_id);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            AdmitStep::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                self.configured(config.map_err(|_| LaunchUndecided)?)
+            }
+            AdmitStep::Records => match spec_of(&family_read(result)?, self.intent()?) {
+                Some(spec) => self.read_inputs(spec),
+                None => self.pull(AdmitStep::Pull),
+            },
+            AdmitStep::Pull => {
+                let _ = result.child::<(), IoError>()?;
+                self.read_records(AdmitStep::RecordsAfterPull)
+            }
+            AdmitStep::RecordsAfterPull => {
+                let spec = spec_of(&family_read(result)?, self.intent()?);
+                self.read_inputs(spec.ok_or(LaunchUndecided)?)
+            }
+            AdmitStep::SpecInputs => {
+                let spec = result.child::<LogicalJobSpec, PageReadError>()?;
+                let spec = spec.map_err(|_| LaunchUndecided)?;
+                let node = Some((self.node.local, self.node.realm_id));
+                let read = PlannedInputsOperation::new(self.intent()?, node);
+                self.call(
+                    AdmitStep::PlannedInputs(Box::new(spec)),
+                    IoCall::child(read),
+                )
+            }
+            AdmitStep::PlannedInputs(spec) => {
+                let inputs = result.child::<Vec<PlannedInput>, PageReadError>()?;
+                let mut planned = self.intent()?.clone();
+                planned.inputs = inputs.map_err(|_| LaunchUndecided)?;
+                planned.input_pages = None;
+                self.spec = Some(*spec);
+                self.planned = Some(planned);
+                self.append_launch(false)
+            }
+            AdmitStep::Append { retried } => {
+                let appended = result.child::<AppendOutcome, RecordStoreError>()?;
+                let kept = appended.is_ok_and(|outcome| {
+                    matches!(
+                        outcome.admission,
+                        Admission::Authentic | Admission::Duplicate
+                    )
+                });
+                match (kept, retried) {
+                    (true, _) => self.read_records(AdmitStep::Decide),
+                    // Missing family evidence is fetched before the offer stays undecided.
+                    (false, false) => self.pull(AdmitStep::PullBeforeAppend),
+                    (false, true) => Err(LaunchUndecided),
+                }
+            }
+            AdmitStep::PullBeforeAppend => {
+                let _ = result.child::<(), IoError>()?;
+                self.append_launch(true)
+            }
+            AdmitStep::Decide => self.decide(family_read(result)?),
+            AdmitStep::Interval => match result.child::<Option<WriterView>, IoError>()? {
+                Ok(Some(view)) => self.bound(view),
+                _ => Err(LaunchUndecided),
+            },
+            AdmitStep::Checks => match result.child::<Verdict, CheckError>()? {
+                Ok(Ok(capability)) => self.checked(capability),
+                Ok(Err(reason)) => {
+                    let launch_id = self.intent()?.launch_id;
+                    warn!(family = ?self.family(), %launch_id, reason = ?reason, "Launch checks declined the offer");
+                    Ok(Next::Done(Err(reason)))
+                }
+                Err(error) => {
+                    let launch_id = self.intent()?.launch_id;
+                    debug!(family = ?self.family(), %launch_id, error = ?error, "Launch checks stay undecided");
+                    Err(LaunchUndecided)
+                }
+            },
+            AdmitStep::Membership(capability) => {
+                let info = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
+                let generation = info
+                    .ok()
+                    .and_then(|mut documents| documents.remove(&self.node.local))
+                    .map(|document| document.epoch.membership_generation)
+                    .unwrap_or_default();
+                self.sign(&capability, generation)
+            }
+            AdmitStep::Sign(config) => self.commit(*config, result),
+            AdmitStep::Commit => {
+                let answer = result.child::<LaunchAnswer, LaunchUndecided>()??;
+                if answer.decision.is_ok() {
+                    info!(
+                        job_id = %self.spec.as_ref().ok_or(LaunchUndecided)?.job_id,
+                        execution_id = %self.node.execution_id,
+                        "Target admitted a launch and stored its receipt"
+                    );
+                }
+                self.accept(answer)
+            }
+            AdmitStep::Replay => {
+                let answer = result.child::<LaunchAnswer, LaunchUndecided>()??;
+                self.accept(answer)
+            }
+            AdmitStep::Accept => {
+                let decision = result.child::<LaunchDecision, LaunchUndecided>()??;
+                Ok(Next::Done(decision))
+            }
+        }
+    }
+}
 
 impl AdmitLaunchOperation {
     pub(crate) fn new(launch: LaunchFrame, node: LaunchNode) -> Self {
@@ -865,129 +589,367 @@ impl AdmitLaunchOperation {
     }
 }
 
-impl Operation for AdmitLaunchOperation {
+/// What an answered offer still owes: the cancel of a run whose family was cancelled meanwhile,
+/// and the wakeups that make the receipt replicate and the execution start.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AcceptLaunchOperation {
+    decision: Option<LaunchDecision>,
+    cancel: Option<JobId>,
+    serving: ServingNode,
+    now_ms: u64,
+}
+
+impl Operation for AcceptLaunchOperation {
     type Output = LaunchDecision;
     type Error = LaunchUndecided;
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+    fn first(&mut self) -> Result<Next<LaunchDecision>, LaunchUndecided> {
+        let admitted = matches!(self.decision, Some(Ok(_)));
+        match self.cancel.filter(|_| admitted) {
+            Some(job_id) => {
+                let flag = FlagRunOperation::new(job_id, self.serving, self.now_ms);
+                Ok(Next::Call(IoCall::child(flag)))
+            }
+            None => self.wake(),
+        }
     }
 
-    fn first(&mut self) -> AdmitNext {
-        Ok(Next::Call(fence_read()))
+    fn next(&mut self, result: IoResult) -> Result<Next<LaunchDecision>, LaunchUndecided> {
+        let _ = result.child::<bool, IoError>()?;
+        self.wake()
+    }
+}
+
+impl AcceptLaunchOperation {
+    pub(crate) fn new(answer: LaunchAnswer, serving: ServingNode, now_ms: u64) -> Self {
+        Self {
+            decision: Some(answer.decision),
+            cancel: answer.cancel,
+            serving,
+            now_ms,
+        }
     }
 
-    fn next(&mut self, result: IoResult) -> AdmitNext {
-        match std::mem::replace(&mut self.step, AdmitStep::Commit) {
-            AdmitStep::Fence => {
-                if fence_up(result) {
-                    return Err(LaunchUndecided);
+    fn wake(&mut self) -> Result<Next<LaunchDecision>, LaunchUndecided> {
+        let output = self.decision.take().ok_or(LaunchUndecided)?;
+        if output.is_err() {
+            return Ok(Next::Done(output));
+        }
+        let wakes = [
+            schedule_outbox_drain(Duration::ZERO),
+            schedule_drain_effect(),
+        ];
+        let calls = wakes
+            .into_iter()
+            .map(|effect| IoCall::Effect(Box::new(effect)))
+            .collect();
+        Ok(Next::Then { output, calls })
+    }
+}
+
+/// Pulls one bounded page of the family from its holders, so a target that has not synchronized
+/// the spec, claim or budget yet can still admit the launch. Failures only leave it unsynced.
+#[derive(Debug, PartialEq)]
+struct PullFamilyOperation {
+    fetch: Option<FetchFamilyOperation>,
+    node: LaunchNode,
+    origin: RecordOrigin,
+    step: PullStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum PullStep {
+    Fetch,
+    Append(Vec<JobRecordFrame>),
+}
+
+impl Operation for PullFamilyOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(match self.fetch.take() {
+            Some(fetch) => Next::Call(IoCall::child(fetch)),
+            None => Next::Done(()),
+        })
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        match std::mem::replace(&mut self.step, PullStep::Fetch) {
+            PullStep::Fetch => {
+                let Ok((source, mut frames)) = result.child::<FetchedFamily, LifecycleError>()?
+                else {
+                    return Ok(Next::Done(()));
+                };
+                self.origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
+                // Taken from the end, so the fetched order stays the append order.
+                frames.reverse();
+                self.append_next(frames)
+            }
+            PullStep::Append(frames) => {
+                let _ = result.child::<AppendOutcome, RecordStoreError>()?;
+                self.append_next(frames)
+            }
+        }
+    }
+}
+
+impl PullFamilyOperation {
+    fn new(
+        config: &RealmConfigDocument,
+        family: JobFamilyId,
+        scheduler: NodeId,
+        node: &LaunchNode,
+    ) -> Self {
+        let fetch = config
+            .family_placement(family.submission_id)
+            .ok()
+            .map(|placement| {
+                let mut holders = resolve_shard_holders(config, &placement);
+                holders.retain(|holder| *holder != scheduler);
+                holders.truncate(MAX_RECORD_HOLDERS.saturating_sub(1));
+                holders.insert(0, scheduler);
+                let family = (family.submission_id, Some(family.request_digest));
+                FetchFamilyOperation::new(placement, holders, family, FETCH_DEADLINE)
+            });
+        Self {
+            fetch,
+            node: node.clone(),
+            origin: RecordOrigin::Local,
+            step: PullStep::Fetch,
+        }
+    }
+
+    fn append_next(&mut self, mut frames: Vec<JobRecordFrame>) -> Result<Next<()>, IoError> {
+        let Some(frame) = frames.pop() else {
+            return Ok(Next::Done(()));
+        };
+        self.step = PullStep::Append(frames);
+        Ok(Next::Call(self.node.append(frame, self.origin)))
+    }
+}
+
+/// What one reservation attempt decided, and what it proves about the writes it
+/// tried to commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitVerdict {
+    /// Exact local capacity refused the execution.
+    Capacity,
+    /// Another admission committed first; its receipt answers this offer.
+    Raced,
+    /// Storage never accepted the write, so the reservation may be reattempted.
+    Retry,
+    /// The commit neither succeeded nor was refused; its writes may exist.
+    Uncertain,
+    /// This node cannot establish that it may admit here at all.
+    Drained,
+    /// A local fault that decides nothing about the offer.
+    Faulted,
+}
+
+/// Commits one stored receipt with its reservation. A lost race and a write storage never
+/// accepted are attempted again; an unknown commit outcome is reconciled once and never
+/// reserved again, so its writes are not redone.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CommitReceiptOperation {
+    config: ReserveExecutionConfig,
+    intent: LaunchIntent,
+    attempt: u32,
+    step: CommitStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum CommitStep {
+    Reserve,
+    /// Waits before the next reservation attempt, so launches racing on this node spread out.
+    Backoff,
+    Receipts(CommitVerdict),
+    Settle,
+}
+
+type CommitNext = Result<Next<LaunchAnswer>, LaunchUndecided>;
+
+impl Operation for CommitReceiptOperation {
+    type Output = LaunchAnswer;
+    type Error = LaunchUndecided;
+
+    fn first(&mut self) -> CommitNext {
+        self.reserve()
+    }
+
+    fn next(&mut self, result: IoResult) -> CommitNext {
+        match self.step {
+            CommitStep::Reserve => {
+                let reserved = result.child::<Ulid, LifecycleError>()?;
+                self.reserved(reserved)
+            }
+            CommitStep::Backoff => match result {
+                IoResult::Woke => self.reserve(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
                 }
-                self.step = AdmitStep::Config;
-                let read = GetConfigOperation::new(self.node.realm_id);
+                .into()),
+            },
+            CommitStep::Receipts(verdict) => self.receipts(verdict, result),
+            CommitStep::Settle => {
+                let answer = result.child::<LaunchAnswer, LaunchUndecided>()??;
+                Ok(Next::Done(answer))
+            }
+        }
+    }
+}
+
+impl CommitReceiptOperation {
+    pub(crate) fn new(config: ReserveExecutionConfig, intent: LaunchIntent) -> Self {
+        Self {
+            config,
+            intent,
+            attempt: 0,
+            step: CommitStep::Reserve,
+        }
+    }
+
+    fn reserve(&mut self) -> CommitNext {
+        if self.attempt >= RESERVE_ATTEMPTS {
+            return Err(LaunchUndecided);
+        }
+        self.attempt += 1;
+        self.step = CommitStep::Reserve;
+        let reserve = ReserveExecutionOperation::new(self.config.clone());
+        Ok(Next::Call(IoCall::child(reserve)))
+    }
+
+    /// The next reservation attempt after a jittered backoff; none is left after the last one.
+    fn reserve_later(&mut self) -> CommitNext {
+        if self.attempt >= RESERVE_ATTEMPTS {
+            return Err(LaunchUndecided);
+        }
+        self.step = CommitStep::Backoff;
+        let seed = self.config.execution_id.to_bytes();
+        let attempt = usize::try_from(self.attempt.saturating_sub(1)).unwrap_or(usize::MAX);
+        Ok(Next::Call(IoCall::Delay(conflict_backoff(
+            attempt,
+            &seed[8..],
+        ))))
+    }
+
+    fn settle(&mut self, decision: LaunchDecision) -> CommitNext {
+        self.step = CommitStep::Settle;
+        Ok(Next::Call(IoCall::child(SettleLaunchOperation::new(
+            decision,
+        ))))
+    }
+
+    /// The receipt already committed for this exact launch, whoever won the race.
+    fn read_receipts(&mut self, verdict: CommitVerdict) -> CommitNext {
+        self.step = CommitStep::Receipts(verdict);
+        let family = self.config.receipt.envelope().family();
+        let read = LoadFamilyOperation::kind(family, JobRecordKind::Receipt);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn reserved(&mut self, result: Result<Ulid, LifecycleError>) -> CommitNext {
+        let error = match result {
+            Ok(_) => {
+                let frame = ReceiptFrame::new(self.config.receipt.envelope().clone())
+                    .map_err(|_| LaunchDecline::Unauthorized);
+                return self.settle(frame);
+            }
+            Err(error) => error,
+        };
+        match classify(&error) {
+            CommitVerdict::Capacity => {
+                Ok(Next::Done(LaunchAnswer::declined(LaunchDecline::Capacity)))
+            }
+            // A commit conflict is two admissions racing one launch, not a refusal: the
+            // winner's receipt is searched before the reservation is attempted again.
+            CommitVerdict::Raced => self.read_receipts(CommitVerdict::Raced),
+            CommitVerdict::Retry => {
+                debug!(
+                    attempt = self.attempt,
+                    "Storage refused the reservation write; retrying"
+                );
+                self.reserve_later()
+            }
+            CommitVerdict::Uncertain => {
+                warn!(error = %error, "Execution commit outcome is unknown; reconciling");
+                self.read_receipts(CommitVerdict::Uncertain)
+            }
+            CommitVerdict::Drained => {
+                Ok(Next::Done(LaunchAnswer::declined(LaunchDecline::Draining)))
+            }
+            CommitVerdict::Faulted => {
+                warn!(error = %error, "Execution reservation failed locally");
+                Err(LaunchUndecided)
+            }
+        }
+    }
+
+    fn receipts(&mut self, verdict: CommitVerdict, result: IoResult) -> CommitNext {
+        let records = result
+            .child::<Vec<JobRecordEnvelope>, FamilyReadError>()?
+            .inspect_err(|error| {
+                warn!(error = %error, "Receipt read is incomplete after a reservation race");
+            })
+            .ok();
+        match records.and_then(|records| existing_receipt(&records, &self.intent)) {
+            Some(committed) => self.settle(committed),
+            None if verdict == CommitVerdict::Raced => {
+                debug!(
+                    attempt = self.attempt,
+                    "Execution reservation lost a race and retries"
+                );
+                self.reserve_later()
+            }
+            None => Err(LaunchUndecided),
+        }
+    }
+}
+
+/// Reads whether an admitted launch's family was cancelled meanwhile, so the answer can name the
+/// physical run to cancel. An incomplete read leaves the offer undecided.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SettleLaunchOperation {
+    decision: Option<LaunchDecision>,
+}
+
+impl Operation for SettleLaunchOperation {
+    type Output = LaunchAnswer;
+    type Error = LaunchUndecided;
+
+    fn first(&mut self) -> Result<Next<LaunchAnswer>, LaunchUndecided> {
+        match self.decision.take().ok_or(LaunchUndecided)? {
+            Ok(frame) => {
+                let family = frame.envelope().family();
+                self.decision = Some(Ok(frame));
+                let read = LoadFamilyOperation::family(family);
                 Ok(Next::Call(IoCall::child(read)))
             }
-            AdmitStep::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                self.configured(config.map_err(|_| LaunchUndecided)?)
+            Err(reason) => Ok(Next::Done(LaunchAnswer::declined(reason))),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LaunchAnswer>, LaunchUndecided> {
+        let records = family_read(result)?;
+        let decision = self.decision.take().ok_or(LaunchUndecided)?;
+        let mut cancel = None;
+        if let Ok(frame) = &decision {
+            let family = frame.envelope().family();
+            if cancelled(family, &records)
+                && let JobFamilyRecord::Receipt(receipt) = &frame.envelope().record
+            {
+                cancel = Some(receipt.physical_job_id);
             }
-            AdmitStep::Records => match spec_of(&family_read(result)?, self.intent()?) {
-                Some(spec) => self.read_inputs(spec),
-                None => self.pull(AdmitStep::Pull),
-            },
-            AdmitStep::Pull => {
-                let _ = result.child::<(), IoError>()?;
-                self.read_records(AdmitStep::RecordsAfterPull)
-            }
-            AdmitStep::RecordsAfterPull => {
-                let spec = spec_of(&family_read(result)?, self.intent()?);
-                self.read_inputs(spec.ok_or(LaunchUndecided)?)
-            }
-            AdmitStep::SpecInputs => {
-                let spec = result.child::<LogicalJobSpec, PageReadError>()?;
-                let spec = spec.map_err(|_| LaunchUndecided)?;
-                let node = Some((self.node.local, self.node.realm_id));
-                let read = PlannedInputsOperation::new(self.intent()?, node);
-                self.call(
-                    AdmitStep::PlannedInputs(Box::new(spec)),
-                    IoCall::child(read),
-                )
-            }
-            AdmitStep::PlannedInputs(spec) => {
-                let inputs = result.child::<Vec<PlannedInput>, PageReadError>()?;
-                let mut planned = self.intent()?.clone();
-                planned.inputs = inputs.map_err(|_| LaunchUndecided)?;
-                planned.input_pages = None;
-                self.spec = Some(*spec);
-                self.planned = Some(planned);
-                self.append_launch(false)
-            }
-            AdmitStep::Append { retried } => {
-                let appended = result.child::<AppendOutcome, RecordStoreError>()?;
-                let kept = appended.is_ok_and(|outcome| {
-                    matches!(
-                        outcome.admission,
-                        Admission::Authentic | Admission::Duplicate
-                    )
-                });
-                match (kept, retried) {
-                    (true, _) => self.read_records(AdmitStep::Decide),
-                    // Missing family evidence is fetched before the offer stays undecided.
-                    (false, false) => self.pull(AdmitStep::PullBeforeAppend),
-                    (false, true) => Err(LaunchUndecided),
-                }
-            }
-            AdmitStep::PullBeforeAppend => {
-                let _ = result.child::<(), IoError>()?;
-                self.append_launch(true)
-            }
-            AdmitStep::Decide => self.decide(family_read(result)?),
-            AdmitStep::Interval => match result.child::<Option<WriterView>, IoError>()? {
-                Ok(Some(view)) => self.bound(view),
-                _ => Err(LaunchUndecided),
-            },
-            AdmitStep::Checks => match result.child::<Verdict, CheckError>()? {
-                Ok(Ok(capability)) => self.checked(capability),
-                Ok(Err(reason)) => {
-                    let launch_id = self.intent()?.launch_id;
-                    warn!(family = ?self.family(), %launch_id, reason = ?reason, "Launch checks declined the offer");
-                    Ok(Next::Done(Err(reason)))
-                }
-                Err(error) => {
-                    let launch_id = self.intent()?.launch_id;
-                    debug!(family = ?self.family(), %launch_id, error = ?error, "Launch checks stay undecided");
-                    Err(LaunchUndecided)
-                }
-            },
-            AdmitStep::Membership(capability) => {
-                let info = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
-                let generation = info
-                    .ok()
-                    .and_then(|mut documents| documents.remove(&self.node.local))
-                    .map(|document| document.epoch.membership_generation)
-                    .unwrap_or_default();
-                self.sign(&capability, generation)
-            }
-            AdmitStep::Sign(config) => self.commit(*config, result),
-            AdmitStep::Commit => {
-                let answer = result.child::<LaunchAnswer, LaunchUndecided>()??;
-                if answer.decision.is_ok() {
-                    info!(
-                        job_id = %self.spec.as_ref().ok_or(LaunchUndecided)?.job_id,
-                        execution_id = %self.node.execution_id,
-                        "Target admitted a launch and stored its receipt"
-                    );
-                }
-                self.accept(answer)
-            }
-            AdmitStep::Replay => {
-                let answer = result.child::<LaunchAnswer, LaunchUndecided>()??;
-                self.accept(answer)
-            }
-            AdmitStep::Accept => {
-                let decision = result.child::<LaunchDecision, LaunchUndecided>()??;
-                Ok(Next::Done(decision))
-            }
+        }
+        Ok(Next::Done(LaunchAnswer { decision, cancel }))
+    }
+}
+
+impl SettleLaunchOperation {
+    pub(crate) fn new(decision: LaunchDecision) -> Self {
+        Self {
+            decision: Some(decision),
         }
     }
 }
@@ -1126,6 +1088,44 @@ pub(crate) fn suits_offer(spec: &LogicalJobSpec, capability: &ExecutorCapability
     let group_id = spec.payload.group_id;
     let maximum = capability.max_walltime_ms;
     backend_verdict(groups, maximum, suitability, group_id, session, walltime_ms).is_none()
+}
+
+/// Classifies one reservation failure by what it means, never by convenience:
+/// only a real capacity verdict may be reported as capacity, and only a lost
+/// membership or missing realm config as a drain.
+pub(crate) fn classify(error: &LifecycleError) -> CommitVerdict {
+    match error {
+        LifecycleError::Capacity => CommitVerdict::Capacity,
+        LifecycleError::Storage(StorageError::TransactionConflict) => CommitVerdict::Raced,
+        LifecycleError::Storage(storage) if storage.proves_no_commit() => CommitVerdict::Retry,
+        LifecycleError::Storage(_) => CommitVerdict::Uncertain,
+        LifecycleError::NotHolder | LifecycleError::RealmConfigMissing => CommitVerdict::Drained,
+        LifecycleError::GroupWrite(_)
+        | LifecycleError::Conversion(_)
+        | LifecycleError::Codec(_)
+        | LifecycleError::Record(_)
+        | LifecycleError::Family(_)
+        | LifecycleError::Store(_)
+        | LifecycleError::IdempotencyConflict { .. }
+        | LifecycleError::QuotaDenied(_)
+        | LifecycleError::AdmissionClosed
+        // The next offer's task check refuses an ended task for good.
+        | LifecycleError::TaskEnded
+        | LifecycleError::Pruning
+        | LifecycleError::NotFinished
+        | LifecycleError::UnexpectedEvent { .. } => CommitVerdict::Faulted,
+    }
+}
+
+/// Every record of one family, or nothing at all. An incomplete read leaves the offer
+/// undecided: a receipt, a cancellation or the stored spec may be in the part that did not load.
+fn family_read(result: IoResult) -> Result<Vec<JobRecordEnvelope>, LaunchUndecided> {
+    result
+        .child::<Vec<JobRecordEnvelope>, FamilyReadError>()?
+        .map_err(|error| {
+            warn!(error = %error, "Job family read is incomplete; launch stays undecided");
+            LaunchUndecided
+        })
 }
 
 #[cfg(test)]
