@@ -35,12 +35,7 @@ use aruna_ops_identity::forward::routing::distinct_holders;
 /// How long one holder may take to answer a forwarded create, which validates and commits it.
 const FORWARD_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum RouteStage {
-    Local,
-    Config,
-    Forward,
-}
+type RouteTurn = Result<Next<CreateDocumentResult>, MetadataWriteError>;
 
 /// Creates locally when the origin holds the bucket, otherwise at a holder of the bucket. A
 /// request that definitely was not sent may try the next holder; an ambiguous delivery is
@@ -63,7 +58,42 @@ pub struct RouteCreateOperation {
     now_ms: u64,
 }
 
-type RouteTurn = Result<Next<CreateDocumentResult>, MetadataWriteError>;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RouteStage {
+    Local,
+    Config,
+    Forward,
+}
+
+impl Operation for RouteCreateOperation {
+    type Output = CreateDocumentResult;
+    type Error = MetadataWriteError;
+
+    fn first(&mut self) -> RouteTurn {
+        let template = self
+            .template
+            .take()
+            .ok_or_else(|| MetadataWriteError::Undeliverable("the create was started".into()))?;
+        let local = CreateEntryOperation::new(template, self.local_node);
+        Ok(Next::Call(IoCall::child(local)))
+    }
+
+    fn next(&mut self, result: IoResult) -> RouteTurn {
+        match self.stage {
+            RouteStage::Local => self.local_answered(result),
+            RouteStage::Config => self.config_read(result),
+            RouteStage::Forward => self.holder_answered(result),
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+}
 
 impl RouteCreateOperation {
     /// `local_node` is this node on the network; `auth_token` vouches for the caller at a
@@ -277,36 +307,6 @@ fn possibly_applied(holder: NodeId, error: &str) -> MetadataWriteError {
     MetadataWriteError::Undeliverable(format!(
         "forward to holder `{holder}` may have applied the metadata write before failing; refusing to replay it: {error}"
     ))
-}
-
-impl Operation for RouteCreateOperation {
-    type Output = CreateDocumentResult;
-    type Error = MetadataWriteError;
-
-    fn first(&mut self) -> RouteTurn {
-        let template = self
-            .template
-            .take()
-            .ok_or_else(|| MetadataWriteError::Undeliverable("the create was started".into()))?;
-        let local = CreateEntryOperation::new(template, self.local_node);
-        Ok(Next::Call(IoCall::child(local)))
-    }
-
-    fn next(&mut self, result: IoResult) -> RouteTurn {
-        match self.stage {
-            RouteStage::Local => self.local_answered(result),
-            RouteStage::Config => self.config_read(result),
-            RouteStage::Forward => self.holder_answered(result),
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
 }
 
 #[cfg(test)]
