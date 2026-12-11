@@ -64,6 +64,116 @@ enum FollowStep {
     Start,
 }
 
+impl Operation for FollowRunOperation {
+    type Output = WorkflowRunRecord;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<WorkflowRunRecord>, CatalogError> {
+        let access = RunAccessOperation::new(&self.auth, self.source, Need::Write);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<WorkflowRunRecord>, CatalogError> {
+        match std::mem::replace(&mut self.step, FollowStep::Start) {
+            FollowStep::Access => {
+                let (source, _) = access_of(result)?;
+                match source.state.is_active() {
+                    true => self.active(source),
+                    false => self.admit(source),
+                }
+            }
+            FollowStep::Admin(source) => {
+                let allowed = result.child::<bool, AuthorizationError>()?;
+                match allowed {
+                    Ok(true) => self.admit(*source),
+                    Ok(false) => Err(CatalogError::Forbidden),
+                    Err(error) => Err(CatalogError::Storage(error.to_string())),
+                }
+            }
+            FollowStep::Applet(source, applet_id, mut outside_input) => {
+                match result.value()? {
+                    Some(bytes) => {
+                        let applet = Applet::from_bytes(&bytes)
+                            .map_err(|err| CatalogError::Storage(err.to_string()))?;
+                        outside_input |= applet.access == Access::Public || applet.guests.is_some();
+                    }
+                    None => {
+                        outside_input = true;
+                    }
+                }
+                if outside_input {
+                    self.step = FollowStep::Sandbox(source, Some(applet_id));
+                    return Ok(Next::Call(compute_call(ComputeEffect::Offers)));
+                }
+                let visitor = source
+                    .applet
+                    .as_ref()
+                    .and_then(|origin| origin.visitor.clone())
+                    .or_else(|| {
+                        source
+                            .automation
+                            .as_ref()
+                            .and_then(|origin| origin.visitor.clone())
+                    });
+                self.launch(
+                    &source,
+                    Some(AppletOrigin {
+                        applet_id,
+                        outside_input: false,
+                        visitor,
+                    }),
+                    false,
+                )
+            }
+            FollowStep::Sandbox(source, applet_id) => {
+                let ready = match compute_answer(result)? {
+                    ComputeAnswer::Offers(offers) => {
+                        !offers.is_empty()
+                            && offers
+                                .iter()
+                                .all(|o| o.caps().declared.sandbox && o.caps().declared.public_work)
+                    }
+                    _ => false,
+                };
+                if !ready {
+                    return Err(CatalogError::Forbidden);
+                }
+                let visitor = source
+                    .applet
+                    .as_ref()
+                    .and_then(|origin| origin.visitor.clone())
+                    .or_else(|| {
+                        source
+                            .automation
+                            .as_ref()
+                            .and_then(|origin| origin.visitor.clone())
+                    });
+                let origin = applet_id.map(|id| AppletOrigin {
+                    applet_id: id,
+                    outside_input: true,
+                    visitor,
+                });
+                self.launch(&source, origin, true)
+            }
+            FollowStep::Start => {
+                let admitted = result.child::<AdmittedRun, CatalogError>()??;
+                Ok(Next::Done(admitted.record))
+            }
+        }
+    }
+
+    fn expected_error(error: &CatalogError) -> bool {
+        matches!(
+            error,
+            CatalogError::NotFound
+                | CatalogError::Forbidden
+                | CatalogError::FeatureOff(..)
+                | CatalogError::Conflict(_)
+                | CatalogError::Invalid(_)
+        )
+    }
+}
+
 impl FollowRunOperation {
     pub fn new(auth: &AuthContext, node: (NodeId, RealmId), source: Ulid, follow: Follow) -> Self {
         Self {
@@ -352,114 +462,4 @@ pub(crate) fn pins_of(inputs: &Value) -> Result<Vec<PinnedInput>, CatalogError> 
         }
     }
     Ok(pins)
-}
-
-impl Operation for FollowRunOperation {
-    type Output = WorkflowRunRecord;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<WorkflowRunRecord>, CatalogError> {
-        let access = RunAccessOperation::new(&self.auth, self.source, Need::Write);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<WorkflowRunRecord>, CatalogError> {
-        match std::mem::replace(&mut self.step, FollowStep::Start) {
-            FollowStep::Access => {
-                let (source, _) = access_of(result)?;
-                match source.state.is_active() {
-                    true => self.active(source),
-                    false => self.admit(source),
-                }
-            }
-            FollowStep::Admin(source) => {
-                let allowed = result.child::<bool, AuthorizationError>()?;
-                match allowed {
-                    Ok(true) => self.admit(*source),
-                    Ok(false) => Err(CatalogError::Forbidden),
-                    Err(error) => Err(CatalogError::Storage(error.to_string())),
-                }
-            }
-            FollowStep::Applet(source, applet_id, mut outside_input) => {
-                match result.value()? {
-                    Some(bytes) => {
-                        let applet = Applet::from_bytes(&bytes)
-                            .map_err(|err| CatalogError::Storage(err.to_string()))?;
-                        outside_input |= applet.access == Access::Public || applet.guests.is_some();
-                    }
-                    None => {
-                        outside_input = true;
-                    }
-                }
-                if outside_input {
-                    self.step = FollowStep::Sandbox(source, Some(applet_id));
-                    return Ok(Next::Call(compute_call(ComputeEffect::Offers)));
-                }
-                let visitor = source
-                    .applet
-                    .as_ref()
-                    .and_then(|origin| origin.visitor.clone())
-                    .or_else(|| {
-                        source
-                            .automation
-                            .as_ref()
-                            .and_then(|origin| origin.visitor.clone())
-                    });
-                self.launch(
-                    &source,
-                    Some(AppletOrigin {
-                        applet_id,
-                        outside_input: false,
-                        visitor,
-                    }),
-                    false,
-                )
-            }
-            FollowStep::Sandbox(source, applet_id) => {
-                let ready = match compute_answer(result)? {
-                    ComputeAnswer::Offers(offers) => {
-                        !offers.is_empty()
-                            && offers
-                                .iter()
-                                .all(|o| o.caps().declared.sandbox && o.caps().declared.public_work)
-                    }
-                    _ => false,
-                };
-                if !ready {
-                    return Err(CatalogError::Forbidden);
-                }
-                let visitor = source
-                    .applet
-                    .as_ref()
-                    .and_then(|origin| origin.visitor.clone())
-                    .or_else(|| {
-                        source
-                            .automation
-                            .as_ref()
-                            .and_then(|origin| origin.visitor.clone())
-                    });
-                let origin = applet_id.map(|id| AppletOrigin {
-                    applet_id: id,
-                    outside_input: true,
-                    visitor,
-                });
-                self.launch(&source, origin, true)
-            }
-            FollowStep::Start => {
-                let admitted = result.child::<AdmittedRun, CatalogError>()??;
-                Ok(Next::Done(admitted.record))
-            }
-        }
-    }
-
-    fn expected_error(error: &CatalogError) -> bool {
-        matches!(
-            error,
-            CatalogError::NotFound
-                | CatalogError::Forbidden
-                | CatalogError::FeatureOff(..)
-                | CatalogError::Conflict(_)
-                | CatalogError::Invalid(_)
-        )
-    }
 }
