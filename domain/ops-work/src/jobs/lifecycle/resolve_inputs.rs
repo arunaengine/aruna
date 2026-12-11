@@ -97,16 +97,6 @@ pub(super) struct ResolvedInputs {
     pub(super) policies: Vec<PlacementPolicyRef>,
 }
 
-#[derive(Debug, PartialEq)]
-enum ResolveStep {
-    Expand,
-    Follow,
-    Range,
-    Capture,
-    Remote,
-    Policies,
-}
-
 /// Expands directories, follows links, finds each input's holder, captures what is held here
 /// and asks the other holders for the rest.
 #[derive(Debug, PartialEq)]
@@ -125,9 +115,89 @@ pub(super) struct ResolveInputsOperation {
     inline: Vec<InputSelection>,
 }
 
+#[derive(Debug, PartialEq)]
+enum ResolveStep {
+    Expand,
+    Follow,
+    Range,
+    Capture,
+    Remote,
+    Policies,
+}
+
 type ResolveNext = Result<Next<ResolvedInputs>, SubmitJobError>;
 type Followed = (InputSelection, Option<VersionedObjectArn>);
 type Answers = Vec<(InputSelection, CapturedInput)>;
+
+impl Operation for ResolveInputsOperation {
+    type Output = ResolvedInputs;
+    type Error = SubmitJobError;
+
+    fn first(&mut self) -> ResolveNext {
+        for input in std::mem::take(&mut self.spec.inputs) {
+            if input.source.is_inline() {
+                self.inline.push(input);
+                continue;
+            }
+            match input.source_node_id.filter(|node| *node != self.local()) {
+                Some(node) => {
+                    exact_version(&input)?;
+                    if let Some((resolved, captured)) = self.take_precaptured(node, &input) {
+                        self.answered.push(resolved);
+                        self.captured.push(captured);
+                    } else {
+                        self.remote.entry(node).or_default().push(input);
+                    }
+                }
+                None => self.pending.push_back(input),
+            }
+        }
+        self.expand_next()
+    }
+
+    fn next(&mut self, result: IoResult) -> ResolveNext {
+        match self.step {
+            ResolveStep::Expand => {
+                let files = result.child::<Vec<InputSelection>, SubmitJobError>()?;
+                self.files.extend(files.map_err(placement_failure)?);
+                self.expand_next()
+            }
+            ResolveStep::Follow => {
+                let followed = result.child::<Followed, SubmitJobError>()?;
+                let (input, link) = followed.map_err(placement_failure)?;
+                if let Some(link) = link {
+                    self.links.insert(input.dest_key.clone(), link);
+                }
+                self.step = ResolveStep::Range;
+                let holder = RangeHolderOperation::new(input, self.local());
+                Ok(Next::Call(IoCall::child(holder)))
+            }
+            ResolveStep::Range => {
+                let input = result.child::<InputSelection, SubmitJobError>()?;
+                self.place(input.map_err(placement_failure)?);
+                self.follow_next()
+            }
+            ResolveStep::Capture => {
+                let captured = result.child::<Vec<CapturedInput>, SubmitJobError>()?;
+                self.captured.extend(captured.map_err(placement_failure)?);
+                self.remote_next()
+            }
+            ResolveStep::Remote => {
+                let answers = result.child::<Answers, SubmitJobError>()?;
+                for (input, capture) in answers.map_err(placement_failure)? {
+                    self.answered.push(input);
+                    self.captured.push(capture);
+                }
+                self.remote_next()
+            }
+            ResolveStep::Policies => {
+                let policies = result.child::<Vec<PlacementPolicyRef>, SubmitJobError>()?;
+                let policies = policies.map_err(placement_failure)?;
+                Ok(Next::Done(self.finish(policies)))
+            }
+        }
+    }
+}
 
 impl ResolveInputsOperation {
     pub(super) fn new(spec: &ExecutionSpec, scope: ResolveScope) -> Self {
@@ -264,76 +334,6 @@ impl ResolveInputsOperation {
             inputs,
             captured,
             policies,
-        }
-    }
-}
-
-impl Operation for ResolveInputsOperation {
-    type Output = ResolvedInputs;
-    type Error = SubmitJobError;
-
-    fn first(&mut self) -> ResolveNext {
-        for input in std::mem::take(&mut self.spec.inputs) {
-            if input.source.is_inline() {
-                self.inline.push(input);
-                continue;
-            }
-            match input.source_node_id.filter(|node| *node != self.local()) {
-                Some(node) => {
-                    exact_version(&input)?;
-                    if let Some((resolved, captured)) = self.take_precaptured(node, &input) {
-                        self.answered.push(resolved);
-                        self.captured.push(captured);
-                    } else {
-                        self.remote.entry(node).or_default().push(input);
-                    }
-                }
-                None => self.pending.push_back(input),
-            }
-        }
-        self.expand_next()
-    }
-
-    fn next(&mut self, result: IoResult) -> ResolveNext {
-        match self.step {
-            ResolveStep::Expand => {
-                let files = result.child::<Vec<InputSelection>, SubmitJobError>()?;
-                self.files.extend(files.map_err(placement_failure)?);
-                self.expand_next()
-            }
-            ResolveStep::Follow => {
-                let followed = result.child::<Followed, SubmitJobError>()?;
-                let (input, link) = followed.map_err(placement_failure)?;
-                if let Some(link) = link {
-                    self.links.insert(input.dest_key.clone(), link);
-                }
-                self.step = ResolveStep::Range;
-                let holder = RangeHolderOperation::new(input, self.local());
-                Ok(Next::Call(IoCall::child(holder)))
-            }
-            ResolveStep::Range => {
-                let input = result.child::<InputSelection, SubmitJobError>()?;
-                self.place(input.map_err(placement_failure)?);
-                self.follow_next()
-            }
-            ResolveStep::Capture => {
-                let captured = result.child::<Vec<CapturedInput>, SubmitJobError>()?;
-                self.captured.extend(captured.map_err(placement_failure)?);
-                self.remote_next()
-            }
-            ResolveStep::Remote => {
-                let answers = result.child::<Answers, SubmitJobError>()?;
-                for (input, capture) in answers.map_err(placement_failure)? {
-                    self.answered.push(input);
-                    self.captured.push(capture);
-                }
-                self.remote_next()
-            }
-            ResolveStep::Policies => {
-                let policies = result.child::<Vec<PlacementPolicyRef>, SubmitJobError>()?;
-                let policies = policies.map_err(placement_failure)?;
-                Ok(Next::Done(self.finish(policies)))
-            }
         }
     }
 }
