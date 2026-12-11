@@ -52,35 +52,6 @@ impl From<IoError> for DeviceEditError {
     }
 }
 
-fn metadata_event(result: IoResult) -> Result<MetadataEvent, IoError> {
-    match result.event()? {
-        Event::Metadata(event) => Ok(event),
-        other => Err(IoError::Unexpected {
-            expected: "Event::Metadata",
-            got: other.label(),
-        }),
-    }
-}
-
-fn warn_unflushed(event: &MetadataEvent) {
-    if !matches!(event, MetadataEvent::GraphFlushed) {
-        warn!(event = ?event, "Could not persist an offline edit's graph");
-    }
-}
-
-/// What the pending call of an offline edit answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EditStep {
-    Actor,
-    Plan,
-    Queue,
-    Merge,
-    Flush,
-    Render,
-    Store,
-    Arm,
-}
-
 /// Applies one edit to the local replica and queues it for the realm. The holder merges the
 /// same craqle batch so both sides converge; the drain confirms the record.
 pub fn apply_local_edit(
@@ -120,7 +91,100 @@ pub struct ApplyEditOperation {
     ids: IdMint,
 }
 
+/// What the pending call of an offline edit answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EditStep {
+    Actor,
+    Plan,
+    Queue,
+    Merge,
+    Flush,
+    Render,
+    Store,
+    Arm,
+}
+
 type EditTurn = Result<Next<MetadataRegistryRecord>, DeviceEditError>;
+
+impl Operation for ApplyEditOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = DeviceEditError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        let record = self.record.as_ref()?;
+        Some(HoldScope::DocumentWrite(record.document_id))
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> EditTurn {
+        let document_id = (self.record.as_ref())
+            .ok_or(DeviceEditError::NoReplica)?
+            .document_id;
+        if self.authored.is_none() {
+            let reason = "this mutation is not authored on a device".to_string();
+            return Err(DeviceEditError::Invalid(reason));
+        }
+        Ok(Next::Call(actor_call(document_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> EditTurn {
+        match self.step {
+            EditStep::Actor => self.plan(actor_answer(result)?),
+            EditStep::Plan => self.queue(metadata_event(result)?),
+            EditStep::Queue => match result.child::<PublishEntry, EnqueueDraftError>()? {
+                Ok(_) => self.merge(),
+                Err(EnqueueDraftError::QueueFull { limit }) => {
+                    Err(DeviceEditError::QueueFull { limit })
+                }
+                Err(error) => {
+                    warn!(%error, "Could not queue an offline edit");
+                    Err(DeviceEditError::Unavailable)
+                }
+            },
+            EditStep::Merge => match metadata_event(result)? {
+                MetadataEvent::BatchMerged { .. } => {
+                    self.step = EditStep::Flush;
+                    Ok(Next::Call(metadata_call(MetadataEffect::FlushGraph)))
+                }
+                other => {
+                    warn!(event = ?other, "A queued offline edit did not apply");
+                    Err(DeviceEditError::Unavailable)
+                }
+            },
+            // Best effort: a failure leaves exactly the queued work the replay covers.
+            EditStep::Flush => {
+                warn_unflushed(&metadata_event(result)?);
+                self.step = EditStep::Render;
+                let render = render(&self.record()?.graph_iri);
+                Ok(Next::Call(IoCall::child(render)))
+            }
+            EditStep::Render => self.store(result.child::<String, DeviceEditError>()??),
+            EditStep::Store => {
+                result.child::<(), IoError>()?.ok();
+                self.step = EditStep::Arm;
+                let arm = TaskEffect::ScheduleIdleTimer {
+                    key: TaskKey::DrainDeviceIntake,
+                    after: Duration::ZERO,
+                };
+                Ok(Next::Call(IoCall::from(Effect::Task(arm))))
+            }
+            // Wakes the publish drain so a reachable realm sees the edit at once.
+            EditStep::Arm => {
+                if let Event::Task(TaskEvent::Error { message, .. }) = result.event()? {
+                    warn!(%message, "Failed to arm the device publish drain");
+                }
+                Ok(Next::Done(self.record.take().ok_or(IoError::Unfinished)?))
+            }
+        }
+    }
+}
 
 impl ApplyEditOperation {
     fn record(&self) -> Result<&MetadataRegistryRecord, IoError> {
@@ -219,114 +283,6 @@ impl ApplyEditOperation {
         self.step = EditStep::Store;
         Ok(Next::Call(IoCall::child(store_replica(&edited))))
     }
-}
-
-impl Operation for ApplyEditOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = DeviceEditError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        let record = self.record.as_ref()?;
-        Some(HoldScope::DocumentWrite(record.document_id))
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> EditTurn {
-        let document_id = (self.record.as_ref())
-            .ok_or(DeviceEditError::NoReplica)?
-            .document_id;
-        if self.authored.is_none() {
-            let reason = "this mutation is not authored on a device".to_string();
-            return Err(DeviceEditError::Invalid(reason));
-        }
-        Ok(Next::Call(actor_call(document_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> EditTurn {
-        match self.step {
-            EditStep::Actor => self.plan(actor_answer(result)?),
-            EditStep::Plan => self.queue(metadata_event(result)?),
-            EditStep::Queue => match result.child::<PublishEntry, EnqueueDraftError>()? {
-                Ok(_) => self.merge(),
-                Err(EnqueueDraftError::QueueFull { limit }) => {
-                    Err(DeviceEditError::QueueFull { limit })
-                }
-                Err(error) => {
-                    warn!(%error, "Could not queue an offline edit");
-                    Err(DeviceEditError::Unavailable)
-                }
-            },
-            EditStep::Merge => match metadata_event(result)? {
-                MetadataEvent::BatchMerged { .. } => {
-                    self.step = EditStep::Flush;
-                    Ok(Next::Call(metadata_call(MetadataEffect::FlushGraph)))
-                }
-                other => {
-                    warn!(event = ?other, "A queued offline edit did not apply");
-                    Err(DeviceEditError::Unavailable)
-                }
-            },
-            // Best effort: a failure leaves exactly the queued work the replay covers.
-            EditStep::Flush => {
-                warn_unflushed(&metadata_event(result)?);
-                self.step = EditStep::Render;
-                let render = render(&self.record()?.graph_iri);
-                Ok(Next::Call(IoCall::child(render)))
-            }
-            EditStep::Render => self.store(result.child::<String, DeviceEditError>()??),
-            EditStep::Store => {
-                result.child::<(), IoError>()?.ok();
-                self.step = EditStep::Arm;
-                let arm = TaskEffect::ScheduleIdleTimer {
-                    key: TaskKey::DrainDeviceIntake,
-                    after: Duration::ZERO,
-                };
-                Ok(Next::Call(IoCall::from(Effect::Task(arm))))
-            }
-            // Wakes the publish drain so a reachable realm sees the edit at once.
-            EditStep::Arm => {
-                if let Event::Task(TaskEvent::Error { message, .. }) = result.event()? {
-                    warn!(%message, "Failed to arm the device publish drain");
-                }
-                Ok(Next::Done(self.record.take().ok_or(IoError::Unfinished)?))
-            }
-        }
-    }
-}
-
-/// The submission behind an edit, or `None` for a mutation only a holder
-/// originates.
-fn authored_source(mutation: UpdateDocumentMutation) -> Option<MetadataBatchSource> {
-    match mutation {
-        UpdateDocumentMutation::ReplaceRoCrate { jsonld } => {
-            Some(MetadataBatchSource::ReplaceRoCrate { jsonld })
-        }
-        UpdateDocumentMutation::UpsertDataEntity { jsonld } => {
-            Some(MetadataBatchSource::UpsertDataEntity { jsonld })
-        }
-        UpdateDocumentMutation::UpsertContextualEntity { jsonld } => {
-            Some(MetadataBatchSource::UpsertContextualEntity { jsonld })
-        }
-        _ => None,
-    }
-}
-
-fn actor_call(document_id: Ulid) -> IoCall {
-    read_row(METADATA_ACTOR_KEYSPACE, metadata_actor_key(document_id))
-}
-
-fn actor_answer(result: IoResult) -> Result<Option<MetadataActor>, DeviceEditError> {
-    result
-        .value()?
-        .map(|bytes| postcard::from_bytes(&bytes).map_err(|_| DeviceEditError::Unavailable))
-        .transpose()
 }
 
 /// This device's CRDT actor for the document, if it edited the document before.
@@ -432,17 +388,6 @@ impl Operation for RenderGraphOperation {
     }
 }
 
-/// Whether one queued entry's batch must be re-merged after a restart: only an
-/// edit still on its way to the realm, which nothing else restores. A published
-/// entry returns by refresh; a parked one is not this device's state.
-fn replays_edit(entry: &PublishEntry) -> bool {
-    matches!(entry.kind, PublishKind::Edit { .. })
-        && matches!(
-            entry.state,
-            PublishState::Pending { .. } | PublishState::Publishing { .. }
-        )
-}
-
 /// Re-merges every queued edit into this device's replicas, outputting how many applied. A crash
 /// between the WAL write and persist can leave the graph behind; merging is idempotent by dot.
 pub fn replay_queued_edits() -> ReplayEditsOperation {
@@ -454,14 +399,6 @@ pub fn replay_queued_edits() -> ReplayEditsOperation {
     }
 }
 
-/// What the pending call of replaying edits answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReplayStep {
-    Entries,
-    Merge,
-    Flush,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct ReplayEditsOperation {
     step: ReplayStep,
@@ -470,29 +407,12 @@ pub struct ReplayEditsOperation {
     replayed: usize,
 }
 
-impl ReplayEditsOperation {
-    fn next_edit(&mut self) -> Result<Next<usize>, IoError> {
-        while let Some(entry) = self.queue.pop_front() {
-            let PublishKind::Edit { batch, .. } = &entry.kind else {
-                continue;
-            };
-            if !replays_edit(&entry) {
-                continue;
-            }
-            let merge = MetadataEffect::MergeBatch {
-                graph_iri: batch.graph_iri.clone(),
-                batch: (**batch).clone(),
-            };
-            self.asked = Some(entry.draft_id);
-            self.step = ReplayStep::Merge;
-            return Ok(Next::Call(metadata_call(merge)));
-        }
-        if self.replayed == 0 {
-            return Ok(Next::Done(0));
-        }
-        self.step = ReplayStep::Flush;
-        Ok(Next::Call(metadata_call(MetadataEffect::FlushGraph)))
-    }
+/// What the pending call of replaying edits answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplayStep {
+    Entries,
+    Merge,
+    Flush,
 }
 
 impl Operation for ReplayEditsOperation {
@@ -530,10 +450,90 @@ impl Operation for ReplayEditsOperation {
     }
 }
 
+impl ReplayEditsOperation {
+    fn next_edit(&mut self) -> Result<Next<usize>, IoError> {
+        while let Some(entry) = self.queue.pop_front() {
+            let PublishKind::Edit { batch, .. } = &entry.kind else {
+                continue;
+            };
+            if !replays_edit(&entry) {
+                continue;
+            }
+            let merge = MetadataEffect::MergeBatch {
+                graph_iri: batch.graph_iri.clone(),
+                batch: (**batch).clone(),
+            };
+            self.asked = Some(entry.draft_id);
+            self.step = ReplayStep::Merge;
+            return Ok(Next::Call(metadata_call(merge)));
+        }
+        if self.replayed == 0 {
+            return Ok(Next::Done(0));
+        }
+        self.step = ReplayStep::Flush;
+        Ok(Next::Call(metadata_call(MetadataEffect::FlushGraph)))
+    }
+}
+
 /// Whether this replica may take the edit locally: the owner selected it, or it is a usable copy
 /// the owner read and the owner edits it, and a refresh has left it something to edit.
 pub fn accepts_edits(replica: &ReplicaRecord, by_owner: bool) -> bool {
     replica.record.is_some() && (replica.selected || by_owner && replica.serves_reads())
+}
+
+fn metadata_event(result: IoResult) -> Result<MetadataEvent, IoError> {
+    match result.event()? {
+        Event::Metadata(event) => Ok(event),
+        other => Err(IoError::Unexpected {
+            expected: "Event::Metadata",
+            got: other.label(),
+        }),
+    }
+}
+
+fn warn_unflushed(event: &MetadataEvent) {
+    if !matches!(event, MetadataEvent::GraphFlushed) {
+        warn!(event = ?event, "Could not persist an offline edit's graph");
+    }
+}
+
+/// The submission behind an edit, or `None` for a mutation only a holder
+/// originates.
+fn authored_source(mutation: UpdateDocumentMutation) -> Option<MetadataBatchSource> {
+    match mutation {
+        UpdateDocumentMutation::ReplaceRoCrate { jsonld } => {
+            Some(MetadataBatchSource::ReplaceRoCrate { jsonld })
+        }
+        UpdateDocumentMutation::UpsertDataEntity { jsonld } => {
+            Some(MetadataBatchSource::UpsertDataEntity { jsonld })
+        }
+        UpdateDocumentMutation::UpsertContextualEntity { jsonld } => {
+            Some(MetadataBatchSource::UpsertContextualEntity { jsonld })
+        }
+        _ => None,
+    }
+}
+
+fn actor_call(document_id: Ulid) -> IoCall {
+    read_row(METADATA_ACTOR_KEYSPACE, metadata_actor_key(document_id))
+}
+
+fn actor_answer(result: IoResult) -> Result<Option<MetadataActor>, DeviceEditError> {
+    result
+        .value()?
+        .map(|bytes| postcard::from_bytes(&bytes).map_err(|_| DeviceEditError::Unavailable))
+        .transpose()
+}
+
+/// Whether one queued entry's batch must be re-merged after a restart: only an
+/// edit still on its way to the realm, which nothing else restores. A published
+/// entry returns by refresh; a parked one is not this device's state.
+fn replays_edit(entry: &PublishEntry) -> bool {
+    matches!(entry.kind, PublishKind::Edit { .. })
+        && matches!(
+            entry.state,
+            PublishState::Pending { .. } | PublishState::Publishing { .. }
+        )
 }
 
 #[cfg(test)]
