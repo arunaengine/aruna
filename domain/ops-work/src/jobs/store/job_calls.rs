@@ -68,68 +68,6 @@ where
     StoreCall::of(build, Ok, JOB_EXHAUSTED)
 }
 
-/// [`change_job`], with `map` told the final row and whether the change was written.
-fn change_mapped<T, F, M>(job_id: JobId, mutate: F, mut map: M) -> StoreCall<T>
-where
-    T: 'static,
-    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError> + Clone + Send + 'static,
-    M: FnMut(JobRecord, bool) -> T + Send + 'static,
-{
-    let build = move || ChangeJobOperation::new(job_id, mutate.clone());
-    let map = move |(record, persisted)| Ok(map(record, persisted));
-    StoreCall::of(build, map, JOB_EXHAUSTED)
-}
-
-/// Changes a job and the control row of its current attempt, with `extra` rows that must land
-/// with them, and answers what was stored.
-fn change_control<F>(job_id: JobId, extra: JobWrites, mutate: F) -> StoreCall<ControlChange>
-where
-    F: FnMut(&mut JobRecord, &mut AttemptControl) -> Result<JobMutation, JobMutationError>
-        + Clone
-        + Send
-        + 'static,
-{
-    let build = move || MutateControlOperation::new(job_id, extra.clone(), mutate.clone());
-    StoreCall::of(build, Ok, ATTEMPT_EXHAUSTED)
-}
-
-/// A change to a job's attempt control, with `extra` rows that must land with the change.
-fn control_with(
-    job_id: JobId,
-    extra: JobWrites,
-    change: impl ControlEdit,
-) -> StoreCall<AttemptControl> {
-    let build = move || MutateControlOperation::new(job_id, extra.clone(), change.clone());
-    StoreCall::of(
-        build,
-        |changed: ControlChange| Ok(changed.control),
-        ATTEMPT_EXHAUSTED,
-    )
-}
-
-/// A change to a job and its attempt control that can run again on a fresh attempt.
-trait ControlEdit:
-    FnMut(&mut JobRecord, &mut AttemptControl) -> Result<JobMutation, JobMutationError>
-    + Clone
-    + Send
-    + 'static
-{
-}
-
-impl<F> ControlEdit for F where
-    F: FnMut(&mut JobRecord, &mut AttemptControl) -> Result<JobMutation, JobMutationError>
-        + Clone
-        + Send
-        + 'static
-{
-}
-
-fn renew(record: &mut JobRecord, now_ms: u64) {
-    if let Some(claim) = record.claim.as_mut() {
-        claim.lease_expires_ms = now_ms.saturating_add(JOB_LEASE_MS);
-    }
-}
-
 pub fn transition_to_running(job_id: JobId, token: Ulid, now_ms: u64) -> StoreCall<JobRecord> {
     change_job(job_id, move |record| {
         guard_token(record, token)?;
@@ -387,12 +325,6 @@ pub struct RenewOutcome {
     pub cancel_requested: bool,
 }
 
-fn renewed(record: JobRecord) -> Result<RenewOutcome, JobMutationError> {
-    Ok(RenewOutcome {
-        cancel_requested: record.cancel_requested,
-    })
-}
-
 pub fn renew_lease(
     job_id: JobId,
     token: Ulid,
@@ -435,34 +367,6 @@ pub struct RunSuccess {
     pub result: JobResultPayload,
     pub progress: JobProgress,
     pub now_ms: u64,
-}
-
-fn succeed(record: &mut JobRecord, success: &RunSuccess) {
-    record.state = JobState::Succeeded;
-    record.finished_at_ms = Some(success.now_ms);
-    record.updated_at_ms = success.now_ms;
-    record.progress = success.progress.clone();
-    record.result = Some(success.result.clone());
-    record.last_error = None;
-    record.claim = None;
-}
-
-/// The storage-level success invariant: `Succeeded` commits in the transaction that reads the
-/// attempt control, and only when every output binds the active ExecutionId, names a reserved
-/// version, and the exact output record is durable.
-fn outputs_proven(
-    proof: JobResultPayload,
-) -> impl FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>
-+ Clone
-+ Send
-+ 'static {
-    move |record, control| match record.state {
-        JobState::Succeeded => {
-            let control = control.ok_or(JobMutationError::MissingControl)?;
-            Ok(proof.proves_outputs(control)?)
-        }
-        _ => Ok(()),
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -570,15 +474,6 @@ pub fn mark_indeterminate(
     })
 }
 
-/// How a job is requeued.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Requeue {
-    token: Option<Ulid>,
-    now_ms: u64,
-    require_expired_before: Option<u64>,
-    progressed: bool,
-}
-
 #[derive(Debug, PartialEq)]
 pub enum RequeueOutcome {
     Requeued(JobRecord),
@@ -589,74 +484,6 @@ pub enum RequeueOutcome {
     /// would double-run the container, so the record is left for reconciliation.
     NeedsReconcile(JobRecord),
     Skipped,
-}
-
-/// Whether a requeue leaves `record` as it is, for a settled job or a lease still alive.
-fn requeue_passes(record: &JobRecord, requeue: Requeue) -> bool {
-    if record.is_settled() {
-        return true;
-    }
-    let Some(now) = requeue.require_expired_before else {
-        return false;
-    };
-    record
-        .claim
-        .as_ref()
-        .is_none_or(|claim| claim.lease_expires_ms > now)
-}
-
-/// A submitted external attempt must not run twice. Checked after the lease: a live renewed
-/// attempt is a plain skip and is not routed to the reconciler.
-fn needs_reconcile(record: &JobRecord) -> bool {
-    record.execution_class == JobExecutionClass::ExternalAttempt && record.attempt_intent.is_some()
-}
-
-fn requeue_counted(
-    job_id: JobId,
-    requeue: Requeue,
-    error: Option<JobError>,
-) -> StoreCall<RequeueOutcome> {
-    let mutate = move |record: &mut JobRecord| {
-        if let Some(token) = requeue.token {
-            guard_token(record, token)?;
-        }
-        if requeue_passes(record, requeue) || needs_reconcile(record) {
-            return Ok(JobMutation::Skip);
-        }
-        if let Some(error) = error.clone() {
-            record.last_error = Some(error);
-        }
-        if requeue.progressed {
-            record.attempts = 0;
-        }
-        record.attempts = record.attempts.saturating_add(1);
-        record.updated_at_ms = requeue.now_ms;
-        record.claim = None;
-        if record.attempts >= JOB_MAX_ATTEMPTS
-            && !matches!(&record.payload, JobPayload::TerminalCleanup { .. })
-        {
-            exhaust_attempts(record, requeue.now_ms);
-        } else {
-            record.state = JobState::Queued;
-            record.due_at_ms = requeue
-                .now_ms
-                .saturating_add(retry_delay_ms(record.attempts));
-            record.progress = JobProgress::new(record.payload.progress_unit());
-        }
-        Ok(JobMutation::Persist)
-    };
-    change_mapped(job_id, mutate, move |record, persisted| {
-        if persisted {
-            return match record.is_settled() {
-                true => RequeueOutcome::Exhausted(record),
-                false => RequeueOutcome::Requeued(record),
-            };
-        }
-        match !requeue_passes(&record, requeue) && needs_reconcile(&record) {
-            true => RequeueOutcome::NeedsReconcile(record),
-            false => RequeueOutcome::Skipped,
-        }
-    })
 }
 
 /// Re-queue with backoff, or fail once `JOB_MAX_ATTEMPTS` is spent; `token` is `None` for the
@@ -699,13 +526,6 @@ pub fn requeue_progressed(
 pub enum ReleaseOutcome {
     Released(JobRecord),
     Skipped,
-}
-
-fn released(record: JobRecord, persisted: bool) -> ReleaseOutcome {
-    match persisted {
-        true => ReleaseOutcome::Released(record),
-        false => ReleaseOutcome::Skipped,
-    }
 }
 
 /// Hand a lease back without spending an attempt: clear the claim, re-queue, make it due now.
@@ -1007,13 +827,6 @@ pub fn persist_output_record(
     StoreCall::of(build, |_: ControlChange| Ok(()), ATTEMPT_EXHAUSTED)
 }
 
-#[derive(Debug, PartialEq)]
-enum HandoffStep {
-    Control,
-    Job,
-    Release,
-}
-
 /// Hands an external execution to reconciliation without re-queuing: a new token fences the old
 /// supervisor and the expired claim leaves state and intent to the lease sweep. A job still
 /// staging has no intent, so its lease is released instead of waiting for the sweep.
@@ -1026,6 +839,13 @@ pub struct HandoffOperation {
     step: HandoffStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum HandoffStep {
+    Control,
+    Job,
+    Release,
+}
+
 /// See [`HandoffOperation`].
 pub fn handoff_external_attempt(job_id: JobId, token: Ulid, now_ms: u64) -> HandoffOperation {
     HandoffOperation {
@@ -1034,33 +854,6 @@ pub fn handoff_external_attempt(job_id: JobId, token: Ulid, now_ms: u64) -> Hand
         now_ms,
         ids: IdMint::default(),
         step: HandoffStep::Control,
-    }
-}
-
-impl HandoffOperation {
-    fn rotate(&mut self) -> StoreCall<ControlChange> {
-        let (token, now_ms) = (self.token, self.now_ms);
-        let fresh = self.ids.mint(now_ms);
-        change_control(
-            self.job_id,
-            Vec::new(),
-            move |record: &mut JobRecord, control: &mut AttemptControl| {
-                guard_token(record, token)?;
-                if record.execution_class != JobExecutionClass::ExternalAttempt
-                    || record.state.is_terminal()
-                {
-                    return Ok(JobMutation::Skip);
-                }
-                if let Some(claim) = record.claim.as_mut() {
-                    claim.claim_token = fresh;
-                    claim.lease_expires_ms = now_ms;
-                }
-                bump_generation(control)?;
-                control.bound_token = None;
-                record.updated_at_ms = now_ms;
-                Ok(JobMutation::Persist)
-            },
-        )
     }
 }
 
@@ -1100,6 +893,33 @@ impl Operation for HandoffOperation {
                 Ok(Next::Done(outcome))
             }
         }
+    }
+}
+
+impl HandoffOperation {
+    fn rotate(&mut self) -> StoreCall<ControlChange> {
+        let (token, now_ms) = (self.token, self.now_ms);
+        let fresh = self.ids.mint(now_ms);
+        change_control(
+            self.job_id,
+            Vec::new(),
+            move |record: &mut JobRecord, control: &mut AttemptControl| {
+                guard_token(record, token)?;
+                if record.execution_class != JobExecutionClass::ExternalAttempt
+                    || record.state.is_terminal()
+                {
+                    return Ok(JobMutation::Skip);
+                }
+                if let Some(claim) = record.claim.as_mut() {
+                    claim.claim_token = fresh;
+                    claim.lease_expires_ms = now_ms;
+                }
+                bump_generation(control)?;
+                control.bound_token = None;
+                record.updated_at_ms = now_ms;
+                Ok(JobMutation::Persist)
+            },
+        )
     }
 }
 
@@ -1144,12 +964,6 @@ pub fn put_job_rows(
 ) -> StoreCall<()> {
     let build = move || PutRowsOperation::new(job_id, token, writes.clone(), deletes.clone());
     StoreCall::of(build, Ok, "checkpoint write exhausted conflict retries")
-}
-
-fn encoded<T: Serialize>(row: &T) -> Result<Value, JobMutationError> {
-    postcard::to_allocvec(row)
-        .map(ByteView::from)
-        .map_err(|error| JobMutationError::Storage(error.to_string()))
 }
 
 /// Encodes `row` and writes it through the token-guarded checkpoint write.
@@ -1234,4 +1048,190 @@ pub(super) fn exhaust_attempts(record: &mut JobRecord, now_ms: u64) {
         output_digest: None,
     };
     record.result = Some(result);
+}
+
+/// How a job is requeued.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Requeue {
+    token: Option<Ulid>,
+    now_ms: u64,
+    require_expired_before: Option<u64>,
+    progressed: bool,
+}
+
+/// A change to a job and its attempt control that can run again on a fresh attempt.
+trait ControlEdit:
+    FnMut(&mut JobRecord, &mut AttemptControl) -> Result<JobMutation, JobMutationError>
+    + Clone
+    + Send
+    + 'static
+{
+}
+
+impl<F> ControlEdit for F where
+    F: FnMut(&mut JobRecord, &mut AttemptControl) -> Result<JobMutation, JobMutationError>
+        + Clone
+        + Send
+        + 'static
+{
+}
+
+fn renew(record: &mut JobRecord, now_ms: u64) {
+    if let Some(claim) = record.claim.as_mut() {
+        claim.lease_expires_ms = now_ms.saturating_add(JOB_LEASE_MS);
+    }
+}
+
+fn renewed(record: JobRecord) -> Result<RenewOutcome, JobMutationError> {
+    Ok(RenewOutcome {
+        cancel_requested: record.cancel_requested,
+    })
+}
+
+/// The storage-level success invariant: `Succeeded` commits in the transaction that reads the
+/// attempt control, and only when every output binds the active ExecutionId, names a reserved
+/// version, and the exact output record is durable.
+fn outputs_proven(
+    proof: JobResultPayload,
+) -> impl FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>
++ Clone
++ Send
++ 'static {
+    move |record, control| match record.state {
+        JobState::Succeeded => {
+            let control = control.ok_or(JobMutationError::MissingControl)?;
+            Ok(proof.proves_outputs(control)?)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn succeed(record: &mut JobRecord, success: &RunSuccess) {
+    record.state = JobState::Succeeded;
+    record.finished_at_ms = Some(success.now_ms);
+    record.updated_at_ms = success.now_ms;
+    record.progress = success.progress.clone();
+    record.result = Some(success.result.clone());
+    record.last_error = None;
+    record.claim = None;
+}
+
+/// [`change_job`], with `map` told the final row and whether the change was written.
+fn change_mapped<T, F, M>(job_id: JobId, mutate: F, mut map: M) -> StoreCall<T>
+where
+    T: 'static,
+    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError> + Clone + Send + 'static,
+    M: FnMut(JobRecord, bool) -> T + Send + 'static,
+{
+    let build = move || ChangeJobOperation::new(job_id, mutate.clone());
+    let map = move |(record, persisted)| Ok(map(record, persisted));
+    StoreCall::of(build, map, JOB_EXHAUSTED)
+}
+
+fn requeue_counted(
+    job_id: JobId,
+    requeue: Requeue,
+    error: Option<JobError>,
+) -> StoreCall<RequeueOutcome> {
+    let mutate = move |record: &mut JobRecord| {
+        if let Some(token) = requeue.token {
+            guard_token(record, token)?;
+        }
+        if requeue_passes(record, requeue) || needs_reconcile(record) {
+            return Ok(JobMutation::Skip);
+        }
+        if let Some(error) = error.clone() {
+            record.last_error = Some(error);
+        }
+        if requeue.progressed {
+            record.attempts = 0;
+        }
+        record.attempts = record.attempts.saturating_add(1);
+        record.updated_at_ms = requeue.now_ms;
+        record.claim = None;
+        if record.attempts >= JOB_MAX_ATTEMPTS
+            && !matches!(&record.payload, JobPayload::TerminalCleanup { .. })
+        {
+            exhaust_attempts(record, requeue.now_ms);
+        } else {
+            record.state = JobState::Queued;
+            record.due_at_ms = requeue
+                .now_ms
+                .saturating_add(retry_delay_ms(record.attempts));
+            record.progress = JobProgress::new(record.payload.progress_unit());
+        }
+        Ok(JobMutation::Persist)
+    };
+    change_mapped(job_id, mutate, move |record, persisted| {
+        if persisted {
+            return match record.is_settled() {
+                true => RequeueOutcome::Exhausted(record),
+                false => RequeueOutcome::Requeued(record),
+            };
+        }
+        match !requeue_passes(&record, requeue) && needs_reconcile(&record) {
+            true => RequeueOutcome::NeedsReconcile(record),
+            false => RequeueOutcome::Skipped,
+        }
+    })
+}
+
+/// Whether a requeue leaves `record` as it is, for a settled job or a lease still alive.
+fn requeue_passes(record: &JobRecord, requeue: Requeue) -> bool {
+    if record.is_settled() {
+        return true;
+    }
+    let Some(now) = requeue.require_expired_before else {
+        return false;
+    };
+    record
+        .claim
+        .as_ref()
+        .is_none_or(|claim| claim.lease_expires_ms > now)
+}
+
+/// A submitted external attempt must not run twice. Checked after the lease: a live renewed
+/// attempt is a plain skip and is not routed to the reconciler.
+fn needs_reconcile(record: &JobRecord) -> bool {
+    record.execution_class == JobExecutionClass::ExternalAttempt && record.attempt_intent.is_some()
+}
+
+fn released(record: JobRecord, persisted: bool) -> ReleaseOutcome {
+    match persisted {
+        true => ReleaseOutcome::Released(record),
+        false => ReleaseOutcome::Skipped,
+    }
+}
+
+/// A change to a job's attempt control, with `extra` rows that must land with the change.
+fn control_with(
+    job_id: JobId,
+    extra: JobWrites,
+    change: impl ControlEdit,
+) -> StoreCall<AttemptControl> {
+    let build = move || MutateControlOperation::new(job_id, extra.clone(), change.clone());
+    StoreCall::of(
+        build,
+        |changed: ControlChange| Ok(changed.control),
+        ATTEMPT_EXHAUSTED,
+    )
+}
+
+/// Changes a job and the control row of its current attempt, with `extra` rows that must land
+/// with them, and answers what was stored.
+fn change_control<F>(job_id: JobId, extra: JobWrites, mutate: F) -> StoreCall<ControlChange>
+where
+    F: FnMut(&mut JobRecord, &mut AttemptControl) -> Result<JobMutation, JobMutationError>
+        + Clone
+        + Send
+        + 'static,
+{
+    let build = move || MutateControlOperation::new(job_id, extra.clone(), mutate.clone());
+    StoreCall::of(build, Ok, ATTEMPT_EXHAUSTED)
+}
+
+fn encoded<T: Serialize>(row: &T) -> Result<Value, JobMutationError> {
+    postcard::to_allocvec(row)
+        .map(ByteView::from)
+        .map_err(|error| JobMutationError::Storage(error.to_string()))
 }
