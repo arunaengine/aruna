@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Style checks for folders, shared prefixes, names, comments, file headers and item order.
-EXTERNAL_NAMES, SMALL_DOMAINS and the HEADER_* and ORDER_* tables hold the reviewed exceptions."""
+EXTERNAL_NAMES, SMALL_DOMAINS, ORDER_EXCEPTIONS and the HEADER_* tables hold the reviewed exceptions."""
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 import argparse
 import bisect
 import io
-import json
 import keyword
 import os
 import re
@@ -135,16 +134,6 @@ ORDER_EXCEPTIONS = {
     "domain/kpabe/src/adversarial.rs": "test-only module included under #[cfg(test)] in lib.rs",
     "domain/ops-data/src/metadata/queue_calls.rs": "test-only module included under #[cfg(test)] in materialization_queue.rs",
 }
-ORDER_PENDING = "scripts/dev/order_pending.json"
-ORDER_RULES = (
-    "declarations_first",
-    "tests_last",
-    "main_first",
-    "router_first",
-    "operation_overview",
-    "public_operation_first",
-    "single_inherent_impl",
-)
 OVERVIEW_MAX = 80
 ITEM_MODIFIERS = frozenset({"default", "unsafe", "async", "extern", "const"})
 TYPE_ITEMS = frozenset({"struct", "enum", "union"})
@@ -1090,8 +1079,7 @@ def check_orphans(root):
 
 
 def check_sources(root):
-    pending = read_pending(root)
-    failing, checked, seen = set(), set(), set()
+    seen = set()
     for path in iter_rust_files(root):
         rel = os.path.relpath(path, root)
         text = read_source(path)
@@ -1102,13 +1090,7 @@ def check_sources(root):
         seen.add(key)
         if test_source(key) or key in ORDER_EXCEPTIONS:
             continue
-        checked.add(key)
-        for finding in order_findings(rel, text, masked, attrs, tokens):
-            rule = finding[3].split(":", 1)[0]
-            failing.add((rule, key))
-            if key not in pending.get(rule, ()):
-                yield finding
-    yield from pending_findings(pending, failing, checked)
+        yield from order_findings(rel, text, masked, attrs, tokens)
     for key in sorted(set(ORDER_EXCEPTIONS) - seen):
         yield ("order", key, 0, "ORDER_EXCEPTIONS entry does not exist; remove it")
 
@@ -1382,29 +1364,6 @@ def constructor(tokens, item):
         if tokens[index][1] == "Self" and tokens[index + 1][1] != ":":
             return True
     return False
-
-
-def read_pending(root):
-    path = os.path.join(root, ORDER_PENDING)
-    if not os.path.isfile(path):
-        return {}
-    with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def pending_findings(pending, failing, checked):
-    """Keep the pending list shrink-only: every entry must still fail its rule."""
-    for rule, paths in sorted(pending.items()):
-        if rule not in ORDER_RULES:
-            yield ("order", ORDER_PENDING, 0, f"{rule}: unknown rule; remove the key")
-            continue
-        if not paths or paths != sorted(set(paths)):
-            yield ("order", ORDER_PENDING, 0, f"{rule}: the list must be non-empty, sorted and unique")
-        for key in paths:
-            if key not in checked:
-                yield ("order", key, 0, f"{rule}: not checked for order; remove it from {ORDER_PENDING}")
-            elif (rule, key) not in failing:
-                yield ("order", key, 0, f"{rule}: passes now; remove it from {ORDER_PENDING}")
 
 
 def header_marks(kind):
