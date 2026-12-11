@@ -310,275 +310,94 @@ pub(super) fn local_bucket(candidate: Option<&ExportCandidate>) -> Option<String
     }
 }
 
-/// What a hash lookup added to an entity's candidates.
+/// The resolved entities and what the lookups learned.
 #[derive(Debug, PartialEq)]
-pub struct HashFound {
-    pub(super) candidates: Vec<ExportCandidate>,
-    pub(super) denied: bool,
-    /// Holder discovery could not be asked.
-    pub(super) unavailable: bool,
+pub struct Resolved {
+    pub(super) entities: Vec<ExportEntity>,
     pub(super) aliases: AliasState,
 }
 
+/// Resolves every entity in order, stopping with the job and counting each in its progress.
 #[derive(Debug, PartialEq)]
-enum HashStep {
-    Paths,
-    Rules(GroupId),
-    Policies(BTreeSet<GroupId>),
-    Alias,
-    Holders,
-}
-
-/// Adds the local objects with content `hash` the caller may read and, unless the export goes
-/// into another realm, the nodes that hold that content.
-#[derive(Debug, PartialEq)]
-pub struct HashCandidatesOperation {
+pub struct ResolveEntriesOperation {
     scope: SourceScope,
-    hash: [u8; 32],
-    resolved_version: Option<Ulid>,
-    candidates: Vec<ExportCandidate>,
-    denied: bool,
+    entities: Vec<ExportEntity>,
     aliases: AliasState,
-    distinct: BTreeMap<(GroupId, String), Vec<HashIndex>>,
-    rule_groups: VecDeque<GroupId>,
-    queue: VecDeque<HashIndex>,
-    resolved: Vec<ExportCandidate>,
-    alias_denied: bool,
-    step: HashStep,
+    index: usize,
+    step: ResolveStep,
 }
 
-type HashTurn = Result<Next<HashFound>, ExportFailure>;
-
-fn lost_cache() -> ExportFailure {
-    ExportFailure::Retryable("alias cache unavailable".to_string())
+#[derive(Debug, PartialEq)]
+enum ResolveStep {
+    Stops,
+    Entity,
+    Reported,
 }
 
-impl HashCandidatesOperation {
-    pub fn new(
-        scope: SourceScope,
-        hash: [u8; 32],
-        resolved_version: Option<Ulid>,
-        candidates: Vec<ExportCandidate>,
-        aliases: AliasState,
-    ) -> Self {
-        Self {
-            scope,
-            hash,
-            resolved_version,
-            candidates,
-            denied: false,
-            aliases,
-            distinct: BTreeMap::new(),
-            rule_groups: VecDeque::new(),
-            queue: VecDeque::new(),
-            resolved: Vec::new(),
-            alias_denied: false,
-            step: HashStep::Paths,
-        }
-    }
+type ResolveTurn = Result<Next<Resolved>, ExportFailure>;
 
-    fn realm_id(&self) -> RealmId {
-        self.scope.spec.auth_context.realm_id
-    }
-
-    fn done(&mut self, unavailable: bool) -> Next<HashFound> {
-        Next::Done(HashFound {
-            candidates: std::mem::take(&mut self.candidates),
-            denied: self.denied,
-            unavailable,
-            aliases: std::mem::take(&mut self.aliases),
-        })
-    }
-
-    fn plan_aliases(&mut self) -> HashTurn {
-        let realm_id = self.realm_id();
-        let state = &mut self.aliases;
-        let aliases = state.cache.get(&self.hash).ok_or_else(lost_cache)?;
-        self.distinct = collect_aliases(aliases, realm_id, &mut state.paths, &mut state.keys)?;
-        let groups: BTreeSet<GroupId> = self.distinct.keys().map(|key| key.0).collect();
-        self.rule_groups = (groups.into_iter())
-            .filter(|group_id| !self.aliases.rules.contains_key(group_id))
-            .collect();
-        self.next_rules()
-    }
-
-    fn next_rules(&mut self) -> HashTurn {
-        let Some(group_id) = self.rule_groups.pop_front() else {
-            return self.load_policies();
-        };
-        let auth = &self.scope.spec.auth_context;
-        let rules = PermissionRulesOperation::new(PermissionRulesConfig {
-            auth_context: auth.clone(),
-            path: format!("/{}/g/{group_id}", auth.realm_id),
-        });
-        self.step = HashStep::Rules(group_id);
-        Ok(Next::Call(IoCall::child(rules)))
-    }
-
-    /// Only a group whose rules already allow an alias needs its object policy; a foreign group
-    /// is denied before its policy is consulted.
-    fn load_policies(&mut self) -> HashTurn {
-        let rules = &self.aliases.rules;
-        let allowed = (self.distinct.keys()).filter(|(group_id, path)| {
-            (rules.get(group_id)).is_some_and(|rules| rules.allows(path, &Permission::READ))
-        });
-        let pending = self
-            .aliases
-            .missing_policies(allowed.map(|(group_id, _)| *group_id));
-        if pending.is_empty() {
-            return self.authorize();
-        }
-        let call = policy_call(self.realm_id(), &pending);
-        self.step = HashStep::Policies(pending);
-        Ok(Next::Call(call))
-    }
-
-    fn authorize(&mut self) -> HashTurn {
-        let state = &mut self.aliases;
-        for key in self.distinct.keys() {
-            if !state.authorized.contains_key(key) {
-                let allowed = alias_allowed(
-                    &self.scope.spec,
-                    key.0,
-                    &key.1,
-                    &state.rules,
-                    &state.policies,
-                )?;
-                state.authorized.insert(key.clone(), allowed);
-            }
-        }
-        self.queue = std::mem::take(&mut self.distinct)
-            .into_values()
-            .flatten()
-            .collect();
-        self.next_alias()
-    }
-
-    fn next_alias(&mut self) -> HashTurn {
-        while let Some(alias) = self.queue.pop_front() {
-            let key = (alias.group_id, alias.permission_path());
-            let Some(allowed) = self.aliases.authorized.get(&key) else {
-                return Err(ExportFailure::Retryable(
-                    "alias authorization unavailable".to_string(),
-                ));
-            };
-            if !allowed {
-                self.alias_denied = true;
-                continue;
-            }
-            let auth = self.scope.spec.auth_context.clone();
-            let resolve = ResolveLocalOperation::new(auth, LocalSource::Alias(alias));
-            self.step = HashStep::Alias;
-            return Ok(Next::Call(IoCall::child(resolve)));
-        }
-        let found = (std::mem::take(&mut self.resolved), self.alias_denied);
-        self.aliases.resolved.insert(self.hash, found);
-        self.use_resolved()
-    }
-
-    fn use_resolved(&mut self) -> HashTurn {
-        let state = &self.aliases;
-        let (cached, denied) = state.resolved.get(&self.hash).ok_or_else(lost_cache)?;
-        merge_candidates(&mut self.candidates, cached, MAX_LOCAL_CANDIDATES);
-        self.denied |= *denied;
-        // An export into another realm reads only local copies, so other holders are never needed.
-        if self.scope.spec.selection.is_some() {
-            return Ok(self.done(false));
-        }
-        let realm_id = self.realm_id();
-        let holders = GetHoldersOperation::new(self.hash, realm_id, self.scope.owner_node);
-        self.step = HashStep::Holders;
-        Ok(Next::Call(IoCall::child(holders)))
-    }
-
-    fn holders_found(&mut self, holders: Vec<NodeId>) -> Next<HashFound> {
-        let remote = (self.candidates.iter())
-            .filter(|candidate| matches!(candidate.source, CandidateSource::RemoteHash { .. }))
-            .count();
-        let hash = self.hash;
-        let found: Vec<_> = (holders.into_iter())
-            .take(REMOTE_ATTEMPTS.saturating_sub(remote))
-            .map(|node_id| ExportCandidate {
-                source: CandidateSource::RemoteHash { node_id, hash },
-                report_source: ExportReportSource::Hash,
-                resolved_version: self.resolved_version,
-                expected_blake3: Some(hash),
-            })
-            .collect();
-        merge_candidates(&mut self.candidates, &found, REMOTE_ATTEMPTS);
-        self.done(false)
-    }
-}
-
-impl Operation for HashCandidatesOperation {
-    type Output = HashFound;
+impl Operation for ResolveEntriesOperation {
+    type Output = Resolved;
     type Error = ExportFailure;
 
-    fn first(&mut self) -> HashTurn {
-        if self.aliases.resolved.contains_key(&self.hash) {
-            return self.use_resolved();
-        }
-        if self.aliases.cache.contains_key(&self.hash) {
-            return self.plan_aliases();
-        }
-        Ok(Next::Call(IoCall::child(ResolvePathsOperation::new(
-            self.hash,
-        ))))
+    fn first(&mut self) -> ResolveTurn {
+        self.check_stops()
     }
 
-    fn next(&mut self, result: IoResult) -> HashTurn {
-        match std::mem::replace(&mut self.step, HashStep::Alias) {
-            HashStep::Paths => {
-                let aliases = (result.child::<Vec<HashIndex>, ResolvePathsError>()?)
-                    .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
-                cache_aliases(&mut self.aliases.cache, self.hash, aliases)?;
-                self.plan_aliases()
-            }
-            HashStep::Rules(group_id) => {
-                let rules = match result.child::<PermissionRules, AuthorizationError>()? {
-                    Ok(rules) => rules,
-                    // A group this node cannot read grants nothing: that is a denial, not an
-                    // outage, so the export omits its aliases instead of retrying forever.
-                    Err(AuthorizationError::DocNotFound | AuthorizationError::GroupNotFound) => {
-                        PermissionRules::default()
-                    }
-                    Err(error) => return Err(ExportFailure::Retryable(error.to_string())),
-                };
-                self.aliases.rules.insert(group_id, rules);
-                self.next_rules()
-            }
-            HashStep::Policies(pending) => {
-                let realm_id = self.realm_id();
-                self.aliases.keep_policies(realm_id, &pending, result)?;
-                self.authorize()
-            }
-            HashStep::Alias => {
-                let resolved = result.child::<ResolveResult, ResolveError>()?;
-                match resolved.map_err(export_failure)? {
-                    ResolveResult::Candidate(candidate) => {
-                        if self.resolved.len() < MAX_LOCAL_CANDIDATES {
-                            self.resolved.push(candidate);
-                        }
-                    }
-                    ResolveResult::Denied => self.alias_denied = true,
-                    ResolveResult::Missing { .. } => {}
+    fn next(&mut self, result: IoResult) -> ResolveTurn {
+        match self.step {
+            ResolveStep::Stops => {
+                if let Some(stopped) = stop_failure(stops_of(result)?) {
+                    return Err(stopped);
                 }
-                self.next_alias()
+                let entity = self.entities[self.index].clone();
+                let aliases = std::mem::take(&mut self.aliases);
+                let resolve = ResolveEntityOperation::new(self.scope.clone(), entity, aliases);
+                self.step = ResolveStep::Entity;
+                Ok(Next::Call(IoCall::child(resolve)))
             }
-            HashStep::Holders => Ok(match result.child::<Vec<NodeId>, GetHoldersError>()? {
-                Ok(holders) => self.holders_found(holders),
-                Err(_) => self.done(true),
-            }),
+            ResolveStep::Entity => {
+                let (entity, aliases) = result.child::<EntityEnd, ExportFailure>()??;
+                self.entities[self.index] = entity;
+                self.aliases = aliases;
+                self.index += 1;
+                self.step = ResolveStep::Reported;
+                Ok(Next::Call(job_call(JobEffect::Report(JobReport {
+                    current: None,
+                    total: None,
+                    advance: 1,
+                    checkpoint: false,
+                }))))
+            }
+            ResolveStep::Reported => {
+                crate::jobs::import::reported(result)?;
+                self.check_stops()
+            }
         }
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum EntityStep {
-    OmittedVersion,
-    Current,
-    Exact,
-    Hash,
+impl ResolveEntriesOperation {
+    pub fn new(scope: SourceScope, entities: Vec<ExportEntity>, aliases: AliasState) -> Self {
+        Self {
+            scope,
+            entities,
+            aliases,
+            index: 0,
+            step: ResolveStep::Stops,
+        }
+    }
+
+    fn check_stops(&mut self) -> ResolveTurn {
+        if self.index >= self.entities.len() {
+            return Ok(Next::Done(Resolved {
+                entities: std::mem::take(&mut self.entities),
+                aliases: std::mem::take(&mut self.aliases),
+            }));
+        }
+        self.step = ResolveStep::Stops;
+        Ok(Next::Call(job_call(JobEffect::Stops)))
+    }
 }
 
 /// Finds the candidates of one File entity, or records why it is left out.
@@ -595,8 +414,67 @@ struct ResolveEntityOperation {
     step: EntityStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum EntityStep {
+    OmittedVersion,
+    Current,
+    Exact,
+    Hash,
+}
+
 type EntityEnd = (ExportEntity, AliasState);
 type EntityTurn = Result<Next<EntityEnd>, ExportFailure>;
+
+impl Operation for ResolveEntityOperation {
+    type Output = EntityEnd;
+    type Error = ExportFailure;
+
+    fn first(&mut self) -> EntityTurn {
+        if self.entity.omission.is_none() {
+            return self.start();
+        }
+        // An export into a realm names a location it leaves out by its current version here.
+        let entity = &self.entity;
+        let unnamed = entity.exact.is_none() && entity.hash.is_none();
+        if self.spec().selection.is_some()
+            && unnamed
+            && let Some(head) = self.head_call()
+        {
+            self.step = EntityStep::OmittedVersion;
+            return Ok(Next::Call(head));
+        }
+        Ok(self.done())
+    }
+
+    fn next(&mut self, result: IoResult) -> EntityTurn {
+        match self.step {
+            EntityStep::OmittedVersion => {
+                self.entity.exact = self.current_version(result)?;
+                Ok(self.done())
+            }
+            EntityStep::Current => {
+                self.current = self.current_version(result)?;
+                self.use_exact()
+            }
+            EntityStep::Exact => {
+                let found = result.child::<ResolveResult, ResolveError>()?;
+                self.exact_found(found.map_err(export_failure)?);
+                self.use_hash()
+            }
+            EntityStep::Hash => {
+                let found = result.child::<HashFound, ExportFailure>()??;
+                self.candidates = found.candidates;
+                self.denied |= found.denied;
+                self.aliases = found.aliases;
+                if found.unavailable && self.candidates.is_empty() {
+                    let message = "blob holder discovery is unavailable";
+                    return Ok(self.left_out(ReasonCode::Offline, message));
+                }
+                Ok(self.finish())
+            }
+        }
+    }
+}
 
 impl ResolveEntityOperation {
     fn new(scope: SourceScope, entity: ExportEntity, aliases: AliasState) -> Self {
@@ -764,145 +642,267 @@ impl ResolveEntityOperation {
     }
 }
 
-impl Operation for ResolveEntityOperation {
-    type Output = EntityEnd;
-    type Error = ExportFailure;
-
-    fn first(&mut self) -> EntityTurn {
-        if self.entity.omission.is_none() {
-            return self.start();
-        }
-        // An export into a realm names a location it leaves out by its current version here.
-        let entity = &self.entity;
-        let unnamed = entity.exact.is_none() && entity.hash.is_none();
-        if self.spec().selection.is_some()
-            && unnamed
-            && let Some(head) = self.head_call()
-        {
-            self.step = EntityStep::OmittedVersion;
-            return Ok(Next::Call(head));
-        }
-        Ok(self.done())
-    }
-
-    fn next(&mut self, result: IoResult) -> EntityTurn {
-        match self.step {
-            EntityStep::OmittedVersion => {
-                self.entity.exact = self.current_version(result)?;
-                Ok(self.done())
-            }
-            EntityStep::Current => {
-                self.current = self.current_version(result)?;
-                self.use_exact()
-            }
-            EntityStep::Exact => {
-                let found = result.child::<ResolveResult, ResolveError>()?;
-                self.exact_found(found.map_err(export_failure)?);
-                self.use_hash()
-            }
-            EntityStep::Hash => {
-                let found = result.child::<HashFound, ExportFailure>()??;
-                self.candidates = found.candidates;
-                self.denied |= found.denied;
-                self.aliases = found.aliases;
-                if found.unavailable && self.candidates.is_empty() {
-                    let message = "blob holder discovery is unavailable";
-                    return Ok(self.left_out(ReasonCode::Offline, message));
-                }
-                Ok(self.finish())
-            }
-        }
-    }
-}
-
-/// The resolved entities and what the lookups learned.
+/// What a hash lookup added to an entity's candidates.
 #[derive(Debug, PartialEq)]
-pub struct Resolved {
-    pub(super) entities: Vec<ExportEntity>,
+pub struct HashFound {
+    pub(super) candidates: Vec<ExportCandidate>,
+    pub(super) denied: bool,
+    /// Holder discovery could not be asked.
+    pub(super) unavailable: bool,
     pub(super) aliases: AliasState,
 }
 
+/// Adds the local objects with content `hash` the caller may read and, unless the export goes
+/// into another realm, the nodes that hold that content.
 #[derive(Debug, PartialEq)]
-enum ResolveStep {
-    Stops,
-    Entity,
-    Reported,
-}
-
-/// Resolves every entity in order, stopping with the job and counting each in its progress.
-#[derive(Debug, PartialEq)]
-pub struct ResolveEntriesOperation {
+pub struct HashCandidatesOperation {
     scope: SourceScope,
-    entities: Vec<ExportEntity>,
+    hash: [u8; 32],
+    resolved_version: Option<Ulid>,
+    candidates: Vec<ExportCandidate>,
+    denied: bool,
     aliases: AliasState,
-    index: usize,
-    step: ResolveStep,
+    distinct: BTreeMap<(GroupId, String), Vec<HashIndex>>,
+    rule_groups: VecDeque<GroupId>,
+    queue: VecDeque<HashIndex>,
+    resolved: Vec<ExportCandidate>,
+    alias_denied: bool,
+    step: HashStep,
 }
 
-type ResolveTurn = Result<Next<Resolved>, ExportFailure>;
-
-impl ResolveEntriesOperation {
-    pub fn new(scope: SourceScope, entities: Vec<ExportEntity>, aliases: AliasState) -> Self {
-        Self {
-            scope,
-            entities,
-            aliases,
-            index: 0,
-            step: ResolveStep::Stops,
-        }
-    }
-
-    fn check_stops(&mut self) -> ResolveTurn {
-        if self.index >= self.entities.len() {
-            return Ok(Next::Done(Resolved {
-                entities: std::mem::take(&mut self.entities),
-                aliases: std::mem::take(&mut self.aliases),
-            }));
-        }
-        self.step = ResolveStep::Stops;
-        Ok(Next::Call(job_call(JobEffect::Stops)))
-    }
+#[derive(Debug, PartialEq)]
+enum HashStep {
+    Paths,
+    Rules(GroupId),
+    Policies(BTreeSet<GroupId>),
+    Alias,
+    Holders,
 }
 
-impl Operation for ResolveEntriesOperation {
-    type Output = Resolved;
+type HashTurn = Result<Next<HashFound>, ExportFailure>;
+
+impl Operation for HashCandidatesOperation {
+    type Output = HashFound;
     type Error = ExportFailure;
 
-    fn first(&mut self) -> ResolveTurn {
-        self.check_stops()
+    fn first(&mut self) -> HashTurn {
+        if self.aliases.resolved.contains_key(&self.hash) {
+            return self.use_resolved();
+        }
+        if self.aliases.cache.contains_key(&self.hash) {
+            return self.plan_aliases();
+        }
+        Ok(Next::Call(IoCall::child(ResolvePathsOperation::new(
+            self.hash,
+        ))))
     }
 
-    fn next(&mut self, result: IoResult) -> ResolveTurn {
-        match self.step {
-            ResolveStep::Stops => {
-                if let Some(stopped) = stop_failure(stops_of(result)?) {
-                    return Err(stopped);
+    fn next(&mut self, result: IoResult) -> HashTurn {
+        match std::mem::replace(&mut self.step, HashStep::Alias) {
+            HashStep::Paths => {
+                let aliases = (result.child::<Vec<HashIndex>, ResolvePathsError>()?)
+                    .map_err(|error| ExportFailure::Retryable(error.to_string()))?;
+                cache_aliases(&mut self.aliases.cache, self.hash, aliases)?;
+                self.plan_aliases()
+            }
+            HashStep::Rules(group_id) => {
+                let rules = match result.child::<PermissionRules, AuthorizationError>()? {
+                    Ok(rules) => rules,
+                    // A group this node cannot read grants nothing: that is a denial, not an
+                    // outage, so the export omits its aliases instead of retrying forever.
+                    Err(AuthorizationError::DocNotFound | AuthorizationError::GroupNotFound) => {
+                        PermissionRules::default()
+                    }
+                    Err(error) => return Err(ExportFailure::Retryable(error.to_string())),
+                };
+                self.aliases.rules.insert(group_id, rules);
+                self.next_rules()
+            }
+            HashStep::Policies(pending) => {
+                let realm_id = self.realm_id();
+                self.aliases.keep_policies(realm_id, &pending, result)?;
+                self.authorize()
+            }
+            HashStep::Alias => {
+                let resolved = result.child::<ResolveResult, ResolveError>()?;
+                match resolved.map_err(export_failure)? {
+                    ResolveResult::Candidate(candidate) => {
+                        if self.resolved.len() < MAX_LOCAL_CANDIDATES {
+                            self.resolved.push(candidate);
+                        }
+                    }
+                    ResolveResult::Denied => self.alias_denied = true,
+                    ResolveResult::Missing { .. } => {}
                 }
-                let entity = self.entities[self.index].clone();
-                let aliases = std::mem::take(&mut self.aliases);
-                let resolve = ResolveEntityOperation::new(self.scope.clone(), entity, aliases);
-                self.step = ResolveStep::Entity;
-                Ok(Next::Call(IoCall::child(resolve)))
+                self.next_alias()
             }
-            ResolveStep::Entity => {
-                let (entity, aliases) = result.child::<EntityEnd, ExportFailure>()??;
-                self.entities[self.index] = entity;
-                self.aliases = aliases;
-                self.index += 1;
-                self.step = ResolveStep::Reported;
-                Ok(Next::Call(job_call(JobEffect::Report(JobReport {
-                    current: None,
-                    total: None,
-                    advance: 1,
-                    checkpoint: false,
-                }))))
-            }
-            ResolveStep::Reported => {
-                crate::jobs::import::reported(result)?;
-                self.check_stops()
-            }
+            HashStep::Holders => Ok(match result.child::<Vec<NodeId>, GetHoldersError>()? {
+                Ok(holders) => self.holders_found(holders),
+                Err(_) => self.done(true),
+            }),
         }
     }
+}
+
+impl HashCandidatesOperation {
+    pub fn new(
+        scope: SourceScope,
+        hash: [u8; 32],
+        resolved_version: Option<Ulid>,
+        candidates: Vec<ExportCandidate>,
+        aliases: AliasState,
+    ) -> Self {
+        Self {
+            scope,
+            hash,
+            resolved_version,
+            candidates,
+            denied: false,
+            aliases,
+            distinct: BTreeMap::new(),
+            rule_groups: VecDeque::new(),
+            queue: VecDeque::new(),
+            resolved: Vec::new(),
+            alias_denied: false,
+            step: HashStep::Paths,
+        }
+    }
+
+    fn realm_id(&self) -> RealmId {
+        self.scope.spec.auth_context.realm_id
+    }
+
+    fn done(&mut self, unavailable: bool) -> Next<HashFound> {
+        Next::Done(HashFound {
+            candidates: std::mem::take(&mut self.candidates),
+            denied: self.denied,
+            unavailable,
+            aliases: std::mem::take(&mut self.aliases),
+        })
+    }
+
+    fn plan_aliases(&mut self) -> HashTurn {
+        let realm_id = self.realm_id();
+        let state = &mut self.aliases;
+        let aliases = state.cache.get(&self.hash).ok_or_else(lost_cache)?;
+        self.distinct = collect_aliases(aliases, realm_id, &mut state.paths, &mut state.keys)?;
+        let groups: BTreeSet<GroupId> = self.distinct.keys().map(|key| key.0).collect();
+        self.rule_groups = (groups.into_iter())
+            .filter(|group_id| !self.aliases.rules.contains_key(group_id))
+            .collect();
+        self.next_rules()
+    }
+
+    fn next_rules(&mut self) -> HashTurn {
+        let Some(group_id) = self.rule_groups.pop_front() else {
+            return self.load_policies();
+        };
+        let auth = &self.scope.spec.auth_context;
+        let rules = PermissionRulesOperation::new(PermissionRulesConfig {
+            auth_context: auth.clone(),
+            path: format!("/{}/g/{group_id}", auth.realm_id),
+        });
+        self.step = HashStep::Rules(group_id);
+        Ok(Next::Call(IoCall::child(rules)))
+    }
+
+    /// Only a group whose rules already allow an alias needs its object policy; a foreign group
+    /// is denied before its policy is consulted.
+    fn load_policies(&mut self) -> HashTurn {
+        let rules = &self.aliases.rules;
+        let allowed = (self.distinct.keys()).filter(|(group_id, path)| {
+            (rules.get(group_id)).is_some_and(|rules| rules.allows(path, &Permission::READ))
+        });
+        let pending = self
+            .aliases
+            .missing_policies(allowed.map(|(group_id, _)| *group_id));
+        if pending.is_empty() {
+            return self.authorize();
+        }
+        let call = policy_call(self.realm_id(), &pending);
+        self.step = HashStep::Policies(pending);
+        Ok(Next::Call(call))
+    }
+
+    fn authorize(&mut self) -> HashTurn {
+        let state = &mut self.aliases;
+        for key in self.distinct.keys() {
+            if !state.authorized.contains_key(key) {
+                let allowed = alias_allowed(
+                    &self.scope.spec,
+                    key.0,
+                    &key.1,
+                    &state.rules,
+                    &state.policies,
+                )?;
+                state.authorized.insert(key.clone(), allowed);
+            }
+        }
+        self.queue = std::mem::take(&mut self.distinct)
+            .into_values()
+            .flatten()
+            .collect();
+        self.next_alias()
+    }
+
+    fn next_alias(&mut self) -> HashTurn {
+        while let Some(alias) = self.queue.pop_front() {
+            let key = (alias.group_id, alias.permission_path());
+            let Some(allowed) = self.aliases.authorized.get(&key) else {
+                return Err(ExportFailure::Retryable(
+                    "alias authorization unavailable".to_string(),
+                ));
+            };
+            if !allowed {
+                self.alias_denied = true;
+                continue;
+            }
+            let auth = self.scope.spec.auth_context.clone();
+            let resolve = ResolveLocalOperation::new(auth, LocalSource::Alias(alias));
+            self.step = HashStep::Alias;
+            return Ok(Next::Call(IoCall::child(resolve)));
+        }
+        let found = (std::mem::take(&mut self.resolved), self.alias_denied);
+        self.aliases.resolved.insert(self.hash, found);
+        self.use_resolved()
+    }
+
+    fn use_resolved(&mut self) -> HashTurn {
+        let state = &self.aliases;
+        let (cached, denied) = state.resolved.get(&self.hash).ok_or_else(lost_cache)?;
+        merge_candidates(&mut self.candidates, cached, MAX_LOCAL_CANDIDATES);
+        self.denied |= *denied;
+        // An export into another realm reads only local copies, so other holders are never needed.
+        if self.scope.spec.selection.is_some() {
+            return Ok(self.done(false));
+        }
+        let realm_id = self.realm_id();
+        let holders = GetHoldersOperation::new(self.hash, realm_id, self.scope.owner_node);
+        self.step = HashStep::Holders;
+        Ok(Next::Call(IoCall::child(holders)))
+    }
+
+    fn holders_found(&mut self, holders: Vec<NodeId>) -> Next<HashFound> {
+        let remote = (self.candidates.iter())
+            .filter(|candidate| matches!(candidate.source, CandidateSource::RemoteHash { .. }))
+            .count();
+        let hash = self.hash;
+        let found: Vec<_> = (holders.into_iter())
+            .take(REMOTE_ATTEMPTS.saturating_sub(remote))
+            .map(|node_id| ExportCandidate {
+                source: CandidateSource::RemoteHash { node_id, hash },
+                report_source: ExportReportSource::Hash,
+                resolved_version: self.resolved_version,
+                expected_blake3: Some(hash),
+            })
+            .collect();
+        merge_candidates(&mut self.candidates, &found, REMOTE_ATTEMPTS);
+        self.done(false)
+    }
+}
+
+fn lost_cache() -> ExportFailure {
+    ExportFailure::Retryable("alias cache unavailable".to_string())
 }
 
 #[cfg(test)]
