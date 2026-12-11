@@ -40,14 +40,6 @@ pub struct SignedCursor<P> {
     pub signature: iroh::Signature,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum CursorEnvelopeError {
-    #[error("invalid cursor")]
-    Invalid,
-    #[error("cursor does not match query")]
-    QueryMismatch,
-}
-
 impl<P: Serialize> SignedCursor<P> {
     pub fn encode(&self) -> Result<String, postcard::Error> {
         Ok(cursor::encode(postcard::to_allocvec(self)?))
@@ -85,11 +77,6 @@ impl<P: Serialize> SignedCursor<P> {
     }
 }
 
-/// The signature a cursor carries until the node signs its signing bytes.
-pub fn blank_signature(_: &[u8]) -> iroh::Signature {
-    iroh::Signature::from_bytes(&[0; 64])
-}
-
 impl<P: Serialize + DeserializeOwned> SignedCursor<P> {
     pub fn decode_verified<F>(
         raw: &str,
@@ -114,58 +101,6 @@ impl<P: Serialize + DeserializeOwned> SignedCursor<P> {
             .verify(&signing_bytes, &cursor.signature)
             .map_err(|_| CursorEnvelopeError::Invalid)?;
         Ok(cursor)
-    }
-}
-
-fn cursor_signing_bytes<P: Serialize>(
-    context: &[u8],
-    version: u8,
-    signer: [u8; 32],
-    fingerprint: [u8; 32],
-    payload: &P,
-) -> Result<Vec<u8>, postcard::Error> {
-    #[derive(Serialize)]
-    struct SigningPayload<'a, P> {
-        version: u8,
-        signer: [u8; 32],
-        fingerprint: [u8; 32],
-        payload: &'a P,
-    }
-    let payload = postcard::to_allocvec(&SigningPayload {
-        version,
-        signer,
-        fingerprint,
-        payload,
-    })?;
-    let mut bytes = Vec::with_capacity(context.len() + 1 + payload.len());
-    bytes.extend_from_slice(context);
-    bytes.push(0);
-    bytes.extend_from_slice(&payload);
-    Ok(bytes)
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SearchCursorPayload {
-    pub watermark: SearchWatermark,
-    pub resume: Vec<([u8; 32], u32)>,
-}
-
-pub type SearchCursor = SignedCursor<SearchCursorPayload>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum SearchCursorError {
-    #[error("invalid search cursor")]
-    Invalid,
-    #[error("search cursor does not match query")]
-    QueryMismatch,
-}
-
-impl From<CursorEnvelopeError> for SearchCursorError {
-    fn from(error: CursorEnvelopeError) -> Self {
-        match error {
-            CursorEnvelopeError::Invalid => Self::Invalid,
-            CursorEnvelopeError::QueryMismatch => Self::QueryMismatch,
-        }
     }
 }
 
@@ -220,6 +155,71 @@ impl SignedCursor<SearchCursorPayload> {
                     .map(|node_id| (node_id, *position))
             })
             .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CursorEnvelopeError {
+    #[error("invalid cursor")]
+    Invalid,
+    #[error("cursor does not match query")]
+    QueryMismatch,
+}
+
+/// The signature a cursor carries until the node signs its signing bytes.
+pub fn blank_signature(_: &[u8]) -> iroh::Signature {
+    iroh::Signature::from_bytes(&[0; 64])
+}
+
+fn cursor_signing_bytes<P: Serialize>(
+    context: &[u8],
+    version: u8,
+    signer: [u8; 32],
+    fingerprint: [u8; 32],
+    payload: &P,
+) -> Result<Vec<u8>, postcard::Error> {
+    #[derive(Serialize)]
+    struct SigningPayload<'a, P> {
+        version: u8,
+        signer: [u8; 32],
+        fingerprint: [u8; 32],
+        payload: &'a P,
+    }
+    let payload = postcard::to_allocvec(&SigningPayload {
+        version,
+        signer,
+        fingerprint,
+        payload,
+    })?;
+    let mut bytes = Vec::with_capacity(context.len() + 1 + payload.len());
+    bytes.extend_from_slice(context);
+    bytes.push(0);
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchCursorPayload {
+    pub watermark: SearchWatermark,
+    pub resume: Vec<([u8; 32], u32)>,
+}
+
+pub type SearchCursor = SignedCursor<SearchCursorPayload>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SearchCursorError {
+    #[error("invalid search cursor")]
+    Invalid,
+    #[error("search cursor does not match query")]
+    QueryMismatch,
+}
+
+impl From<CursorEnvelopeError> for SearchCursorError {
+    fn from(error: CursorEnvelopeError) -> Self {
+        match error {
+            CursorEnvelopeError::Invalid => Self::Invalid,
+            CursorEnvelopeError::QueryMismatch => Self::QueryMismatch,
+        }
     }
 }
 
