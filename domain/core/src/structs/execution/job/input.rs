@@ -356,6 +356,59 @@ pub struct ExecutionSpec {
     pub table_job: Option<crate::structs::storage::table_job::TableJob>,
 }
 
+impl ExecutionSpec {
+    /// Materialize workspace output intents against the resolved bucket.
+    /// Deterministic across retries: the bucket name derives from the `JobId`.
+    pub fn resolve_outputs(&mut self, bucket: &str, node_id: crate::id::NodeId) {
+        for output in std::mem::take(&mut self.workspace_outputs) {
+            self.file_outputs.push(OutputSelection {
+                container_path: output.container_path,
+                path_prefix: None,
+                destination_node_id: Some(node_id),
+                destination: OutputDestination::S3 {
+                    bucket: bucket.to_string(),
+                    key: output.dest_key,
+                },
+                name: None,
+                description: None,
+            });
+        }
+    }
+
+    /// Binds every run area output to the group's run area bucket on `node_id`, the node that
+    /// executes the job, and names that bucket when there was one.
+    pub fn bind_run_areas(&mut self, node_id: NodeId) -> Option<String> {
+        let bucket = run_area_bucket(self.group_id, node_id);
+        let mut bound = false;
+        for output in &mut self.file_outputs {
+            if let OutputDestination::RunArea { prefix } = &output.destination {
+                output.destination = OutputDestination::S3 {
+                    bucket: bucket.clone(),
+                    key: prefix.trim_matches('/').to_owned(),
+                };
+                output.destination_node_id = Some(node_id);
+                bound = true;
+            }
+        }
+        bound.then_some(bucket)
+    }
+}
+
+impl ExecutionSpec {
+    /// The catalog runtime of a notebook session; `None` for an ordinary run.
+    pub fn session_runtime(&self) -> Option<String> {
+        if self.tags.get(SESSION_TAG).map(String::as_str) != Some(SESSION_TAG_NOTEBOOK) {
+            return None;
+        }
+        Some(
+            self.tags
+                .get(SESSION_RUNTIME_TAG)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
+}
+
 /// Exact source details resolved at ingress and carried into the stored job
 /// spec, so a forwarded planner never reinterprets a bucket on its own node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -887,44 +940,6 @@ pub struct ExportRoCrateResult {
     pub report_digest: [u8; 32],
 }
 
-impl ExecutionSpec {
-    /// Materialize workspace output intents against the resolved bucket.
-    /// Deterministic across retries: the bucket name derives from the `JobId`.
-    pub fn resolve_outputs(&mut self, bucket: &str, node_id: crate::id::NodeId) {
-        for output in std::mem::take(&mut self.workspace_outputs) {
-            self.file_outputs.push(OutputSelection {
-                container_path: output.container_path,
-                path_prefix: None,
-                destination_node_id: Some(node_id),
-                destination: OutputDestination::S3 {
-                    bucket: bucket.to_string(),
-                    key: output.dest_key,
-                },
-                name: None,
-                description: None,
-            });
-        }
-    }
-
-    /// Binds every run area output to the group's run area bucket on `node_id`, the node that
-    /// executes the job, and names that bucket when there was one.
-    pub fn bind_run_areas(&mut self, node_id: NodeId) -> Option<String> {
-        let bucket = run_area_bucket(self.group_id, node_id);
-        let mut bound = false;
-        for output in &mut self.file_outputs {
-            if let OutputDestination::RunArea { prefix } = &output.destination {
-                output.destination = OutputDestination::S3 {
-                    bucket: bucket.clone(),
-                    key: prefix.trim_matches('/').to_owned(),
-                };
-                output.destination_node_id = Some(node_id);
-                bound = true;
-            }
-        }
-        bound.then_some(bucket)
-    }
-}
-
 /// Closed job payload enum, keeping the typed-queue discipline of `TaskKey` and
 /// `DocumentOutboxEvent`. Additive-only until a version envelope lands (#286).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -983,21 +998,6 @@ pub enum JobPayload {
     /// One workflow run on this node. Safe to requeue: an attempt replays the stored run log and
     /// adopts the keyed child jobs of earlier attempts.
     WorkflowRun(Box<crate::structs::execution::workflow_run::WorkflowRunSpec>),
-}
-
-impl ExecutionSpec {
-    /// The catalog runtime of a notebook session; `None` for an ordinary run.
-    pub fn session_runtime(&self) -> Option<String> {
-        if self.tags.get(SESSION_TAG).map(String::as_str) != Some(SESSION_TAG_NOTEBOOK) {
-            return None;
-        }
-        Some(
-            self.tags
-                .get(SESSION_RUNTIME_TAG)
-                .cloned()
-                .unwrap_or_default(),
-        )
-    }
 }
 
 impl JobPayload {
