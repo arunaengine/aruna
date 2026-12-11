@@ -40,15 +40,6 @@ pub struct RelayedRecords {
     pub kept_origins: Vec<NodeId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum RelayStep {
-    Sign,
-    Relay,
-    Delete,
-}
-
-type RelayTurn = Result<Next<RelayedRecords>, IoError>;
-
 /// Relays the undeliverable records of one page in order and deletes those a holder took.
 #[derive(Debug, PartialEq)]
 pub struct RelayRecordsOperation {
@@ -60,6 +51,88 @@ pub struct RelayRecordsOperation {
     out: RelayedRecords,
     step: RelayStep,
     now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RelayStep {
+    Sign,
+    Relay,
+    Delete,
+}
+
+type RelayTurn = Result<Next<RelayedRecords>, IoError>;
+
+impl Operation for RelayRecordsOperation {
+    type Output = RelayedRecords;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> RelayTurn {
+        self.advance()
+    }
+
+    fn next(&mut self, result: IoResult) -> RelayTurn {
+        if self.step == RelayStep::Delete {
+            if let Err(error) = result.child::<(), ApplyError>()? {
+                warn!(%error, "Failed to delete relayed admin outbox records");
+                self.out.retry = true;
+            }
+            return Ok(Next::Done(std::mem::take(&mut self.out)));
+        }
+        let Some(record) = self.current.take() else {
+            return Err(IoError::Unfinished);
+        };
+        if self.step == RelayStep::Sign {
+            let signed = match result.event()? {
+                Event::Net(NetEvent::AdminSigned(signed)) => signed,
+                other => Err(format!("unexpected answer {}", other.label())),
+            };
+            match signed {
+                Ok(signature) => {
+                    if let Some(turn) = self.relay(record, signature) {
+                        return turn;
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "Cannot sign an admin event for relay");
+                    self.out.retry = true;
+                    self.hold(&record);
+                    self.left(record);
+                }
+            }
+            return self.advance();
+        }
+        match result.child::<(), ForwardError>()? {
+            Ok(()) => {
+                if let DocumentOutboxEvent::AdminOperation { event, .. } = &record.1.event {
+                    self.out.kept_origins.push(event.origin_node_id);
+                    info!(
+                        event = "pipeline.drain.relayed",
+                        target = ?record.1.target,
+                        origin = %event.origin_node_id,
+                        "Relayed an admin outbox record to a holder"
+                    );
+                }
+                self.out.relayed.push(record.0);
+            }
+            Err(ForwardError::Forbidden) => self.rejected(record),
+            Err(error) => {
+                warn!(
+                    event = "pipeline.drain.relay_failed",
+                    target = ?record.1.target,
+                    %error,
+                    "No holder accepted a relayed admin outbox record"
+                );
+                self.out.retry = true;
+                self.hold(&record);
+                self.left(record);
+            }
+        }
+        self.advance()
+    }
 }
 
 impl RelayRecordsOperation {
@@ -220,79 +293,6 @@ impl RelayRecordsOperation {
             age_ms = self.now_ms.saturating_sub(record.outbox_id.timestamp_ms()),
             "Cannot publish a document sync outbox record from this node and it is not relayable; leaving it in the outbox"
         );
-    }
-}
-
-impl Operation for RelayRecordsOperation {
-    type Output = RelayedRecords;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> RelayTurn {
-        self.advance()
-    }
-
-    fn next(&mut self, result: IoResult) -> RelayTurn {
-        if self.step == RelayStep::Delete {
-            if let Err(error) = result.child::<(), ApplyError>()? {
-                warn!(%error, "Failed to delete relayed admin outbox records");
-                self.out.retry = true;
-            }
-            return Ok(Next::Done(std::mem::take(&mut self.out)));
-        }
-        let Some(record) = self.current.take() else {
-            return Err(IoError::Unfinished);
-        };
-        if self.step == RelayStep::Sign {
-            let signed = match result.event()? {
-                Event::Net(NetEvent::AdminSigned(signed)) => signed,
-                other => Err(format!("unexpected answer {}", other.label())),
-            };
-            match signed {
-                Ok(signature) => {
-                    if let Some(turn) = self.relay(record, signature) {
-                        return turn;
-                    }
-                }
-                Err(error) => {
-                    warn!(%error, "Cannot sign an admin event for relay");
-                    self.out.retry = true;
-                    self.hold(&record);
-                    self.left(record);
-                }
-            }
-            return self.advance();
-        }
-        match result.child::<(), ForwardError>()? {
-            Ok(()) => {
-                if let DocumentOutboxEvent::AdminOperation { event, .. } = &record.1.event {
-                    self.out.kept_origins.push(event.origin_node_id);
-                    info!(
-                        event = "pipeline.drain.relayed",
-                        target = ?record.1.target,
-                        origin = %event.origin_node_id,
-                        "Relayed an admin outbox record to a holder"
-                    );
-                }
-                self.out.relayed.push(record.0);
-            }
-            Err(ForwardError::Forbidden) => self.rejected(record),
-            Err(error) => {
-                warn!(
-                    event = "pipeline.drain.relay_failed",
-                    target = ?record.1.target,
-                    %error,
-                    "No holder accepted a relayed admin outbox record"
-                );
-                self.out.retry = true;
-                self.hold(&record);
-                self.left(record);
-            }
-        }
-        self.advance()
     }
 }
 
