@@ -55,17 +55,6 @@ pub enum Adoption {
     },
 }
 
-#[derive(Debug, PartialEq)]
-enum AdoptStep {
-    Settle(Box<JobRecord>),
-    Adopt,
-    Facts(Box<(JobRecord, AttemptControl, AttemptIntent, Ulid)>),
-    Released,
-    HandedBack,
-}
-
-type AdoptNext = Result<Next<Adoption>, IoError>;
-
 /// Recovers a lost attempt: a committed table job settles from its receipt first; otherwise,
 /// where `adopts`, the attempt is taken over with a fresh claim token, but only if the old
 /// holder is really gone, and the executor its intent names is found.
@@ -77,6 +66,85 @@ pub struct AdoptAttemptOperation {
     adopts: bool,
     now_ms: u64,
     step: AdoptStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum AdoptStep {
+    Settle(Box<JobRecord>),
+    Adopt,
+    Facts(Box<(JobRecord, AttemptControl, AttemptIntent, Ulid)>),
+    Released,
+    HandedBack,
+}
+
+type AdoptNext = Result<Next<Adoption>, IoError>;
+
+impl Operation for AdoptAttemptOperation {
+    type Output = Adoption;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> AdoptNext {
+        let AdoptStep::Settle(record) = &self.step else {
+            return Err(IoError::Unfinished);
+        };
+        let serving = self.wiring.serving;
+        let settle = SettleReceiptOperation::new((**record).clone(), self.holder, serving);
+        Ok(Next::Call(IoCall::child(settle)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AdoptNext {
+        let job_id = self.job_id;
+        match std::mem::replace(&mut self.step, AdoptStep::Released) {
+            // Recovery goes on to the backend only once the receipt is known to be absent.
+            AdoptStep::Settle(_) => match result.child::<ReceiptSettlement, IoError>()?? {
+                ReceiptSettlement::Absent if self.adopts => {
+                    let adopt = adopt_external_attempt(job_id, self.holder, self.now_ms);
+                    self.call(AdoptStep::Adopt, IoCall::child(adopt))
+                }
+                ReceiptSettlement::Absent | ReceiptSettlement::Settled => {
+                    Ok(Next::Done(Adoption::Done))
+                }
+            },
+            AdoptStep::Adopt => match result.child::<AdoptOutcome, JobMutationError>()? {
+                Ok(AdoptOutcome::Adopted(record, control)) => self.adopted(record, control),
+                Ok(AdoptOutcome::Skipped) => {
+                    info!(job_id = %job_id, "Attempt is terminal or still held; not adopting");
+                    Ok(Next::Done(Adoption::Done))
+                }
+                Err(error) => Err(IoError::Storage(StorageError::WriteError(format!(
+                    "adoption failed: {error}"
+                )))),
+            },
+            // A backend that moved to another home cannot observe the attempt either.
+            AdoptStep::Facts(held) => match compute_answer(result)? {
+                ComputeAnswer::Facts(facts) if facts.home_digest == held.2.home_digest => {
+                    Ok(self.scope_of(*held, facts.run_as))
+                }
+                // A node without this backend cannot observe the attempt, so charging would
+                // terminalize a healthy container: it goes back with an expired lease.
+                _ => {
+                    let (_, _, intent, token) = *held;
+                    warn!(job_id = %job_id, backend = %intent.backend, "Reconcile backend unavailable; handing back");
+                    let handoff = handoff_external_attempt(job_id, token, self.now_ms);
+                    self.call(AdoptStep::HandedBack, IoCall::child(handoff))
+                }
+            },
+            AdoptStep::Released => {
+                let _ = result.child::<ReleaseOutcome, JobMutationError>()?;
+                Ok(Next::Done(Adoption::Done))
+            }
+            AdoptStep::HandedBack => {
+                if let Err(error) = result.child::<ReleaseOutcome, JobMutationError>()? {
+                    warn!(job_id = %job_id, error = %error, "Failed to hand back an unreconciled attempt");
+                }
+                Ok(Next::Done(Adoption::Done))
+            }
+        }
+    }
 }
 
 impl AdoptAttemptOperation {
@@ -148,80 +216,22 @@ impl AdoptAttemptOperation {
     }
 }
 
-impl Operation for AdoptAttemptOperation {
-    type Output = Adoption;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> AdoptNext {
-        let AdoptStep::Settle(record) = &self.step else {
-            return Err(IoError::Unfinished);
-        };
-        let serving = self.wiring.serving;
-        let settle = SettleReceiptOperation::new((**record).clone(), self.holder, serving);
-        Ok(Next::Call(IoCall::child(settle)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AdoptNext {
-        let job_id = self.job_id;
-        match std::mem::replace(&mut self.step, AdoptStep::Released) {
-            // Recovery goes on to the backend only once the receipt is known to be absent.
-            AdoptStep::Settle(_) => match result.child::<ReceiptSettlement, IoError>()?? {
-                ReceiptSettlement::Absent if self.adopts => {
-                    let adopt = adopt_external_attempt(job_id, self.holder, self.now_ms);
-                    self.call(AdoptStep::Adopt, IoCall::child(adopt))
-                }
-                ReceiptSettlement::Absent | ReceiptSettlement::Settled => {
-                    Ok(Next::Done(Adoption::Done))
-                }
-            },
-            AdoptStep::Adopt => match result.child::<AdoptOutcome, JobMutationError>()? {
-                Ok(AdoptOutcome::Adopted(record, control)) => self.adopted(record, control),
-                Ok(AdoptOutcome::Skipped) => {
-                    info!(job_id = %job_id, "Attempt is terminal or still held; not adopting");
-                    Ok(Next::Done(Adoption::Done))
-                }
-                Err(error) => Err(IoError::Storage(StorageError::WriteError(format!(
-                    "adoption failed: {error}"
-                )))),
-            },
-            // A backend that moved to another home cannot observe the attempt either.
-            AdoptStep::Facts(held) => match compute_answer(result)? {
-                ComputeAnswer::Facts(facts) if facts.home_digest == held.2.home_digest => {
-                    Ok(self.scope_of(*held, facts.run_as))
-                }
-                // A node without this backend cannot observe the attempt, so charging would
-                // terminalize a healthy container: it goes back with an expired lease.
-                _ => {
-                    let (_, _, intent, token) = *held;
-                    warn!(job_id = %job_id, backend = %intent.backend, "Reconcile backend unavailable; handing back");
-                    let handoff = handoff_external_attempt(job_id, token, self.now_ms);
-                    self.call(AdoptStep::HandedBack, IoCall::child(handoff))
-                }
-            },
-            AdoptStep::Released => {
-                let _ = result.child::<ReleaseOutcome, JobMutationError>()?;
-                Ok(Next::Done(Adoption::Done))
-            }
-            AdoptStep::HandedBack => {
-                if let Err(error) = result.child::<ReleaseOutcome, JobMutationError>()? {
-                    warn!(job_id = %job_id, error = %error, "Failed to hand back an unreconciled attempt");
-                }
-                Ok(Next::Done(Adoption::Done))
-            }
-        }
-    }
-}
-
 /// What the evidence about an adopted attempt asks for next.
 #[derive(Debug, PartialEq)]
 pub enum AdoptedEnd {
     Settled,
     /// The attempt lives on, or must be submitted again under its name: a supervisor takes it.
     Resume(AttemptPhase),
+}
+
+/// Resolves an adopted attempt from what its backend says. Every unresolved exit parks: the
+/// sweep that routed it here spends no attempt, so the park bounds what never resolves.
+#[derive(Debug, PartialEq)]
+pub struct SettleAdoptedOperation {
+    scope: Arc<AttemptScope>,
+    record: Arc<JobRecord>,
+    now_ms: u64,
+    step: SettleStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -242,14 +252,108 @@ enum SettleStep {
 
 type SettleNext = Result<Next<AdoptedEnd>, IoError>;
 
-/// Resolves an adopted attempt from what its backend says. Every unresolved exit parks: the
-/// sweep that routed it here spends no attempt, so the park bounds what never resolves.
-#[derive(Debug, PartialEq)]
-pub struct SettleAdoptedOperation {
-    scope: Arc<AttemptScope>,
-    record: Arc<JobRecord>,
-    now_ms: u64,
-    step: SettleStep,
+impl Operation for SettleAdoptedOperation {
+    type Output = AdoptedEnd;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> SettleNext {
+        if self.scope.spec.table_job.is_some() {
+            return self.call(SettleStep::Receipt, receipt_call(self.scope.job_id));
+        }
+        Ok(Next::Call(self.scope.backend(ComputeRequest::Fence)))
+    }
+
+    fn next(&mut self, result: IoResult) -> SettleNext {
+        let scope = self.scope.clone();
+        match std::mem::replace(&mut self.step, SettleStep::Last) {
+            SettleStep::Receipt => match receipt_found(result)? {
+                true => self.finalize(FinalizeGoal::Committed),
+                false => self.call(SettleStep::Fence, scope.backend(ComputeRequest::Fence)),
+            },
+            SettleStep::StartFence => match fence_up(result) {
+                false => Ok(Next::Done(AdoptedEnd::Resume(AttemptPhase::Submitted))),
+                true => {
+                    let handoff = handoff_external_attempt(scope.job_id, scope.token, self.now_ms);
+                    self.call(SettleStep::HandedBack, IoCall::child(handoff))
+                }
+            },
+            SettleStep::HandedBack => {
+                if let Err(error) = result.child::<ReleaseOutcome, JobMutationError>()? {
+                    warn!(job_id = %scope.job_id, error = %error, "Fenced attempt was not handed back");
+                }
+                Ok(Next::Done(AdoptedEnd::Settled))
+            }
+            SettleStep::Fence => match compute_answer(result)? {
+                ComputeAnswer::Done(Ok(())) => {
+                    if self.record.cancel_requested {
+                        return self.finalize(FinalizeGoal::Cancel);
+                    }
+                    let call = scope.backend(ComputeRequest::Reconcile);
+                    self.call(SettleStep::Reconcile, call)
+                }
+                answer => {
+                    let error = match answer {
+                        ComputeAnswer::Done(Err(error)) => error,
+                        _ => BackendError::Unavailable("no backend".to_string()),
+                    };
+                    warn!(job_id = %scope.job_id, error = %error, "Backend fence failed");
+                    let message = format!("reconcile fence failed: {error}");
+                    self.park(JobError::retryable(message))
+                }
+            },
+            SettleStep::Reconcile => match compute_answer(result)? {
+                ComputeAnswer::Reconciled(evidence) => self.start_known(evidence),
+                _ => self.park(JobError::retryable("backend unavailable: no backend")),
+            },
+            SettleStep::Started(evidence) => match result.child::<JobRecord, JobMutationError>()? {
+                Ok(_) => self.mark_running(*evidence),
+                Err(error) => {
+                    warn!(job_id = %scope.job_id, error = %error, "Attempt start evidence write failed during adoption");
+                    let message = format!("start evidence write failed: {error}");
+                    self.park(JobError::retryable(message))
+                }
+            },
+            SettleStep::Running(evidence) => match result.child::<JobRecord, JobMutationError>()? {
+                Ok(running) if running.cancel_requested => self.finalize(FinalizeGoal::Cancel),
+                Ok(_) => self.resolve(*evidence),
+                Err(error) => {
+                    let message = format!("adopted attempt cannot run: {error}");
+                    self.park(JobError::retryable(message))
+                }
+            },
+            SettleStep::StopThenPark => {
+                let _ = compute_answer(result)?;
+                self.park(JobError::retryable("backend artifact is not adoptable"))
+            }
+            SettleStep::Tombstone => {
+                if result.child::<AttemptControl, JobMutationError>()?.is_err() {
+                    return Ok(Next::Done(AdoptedEnd::Settled));
+                }
+                let error = JobError::retryable(format!(
+                    "submit failed: {}",
+                    BackendError::Unavailable("attempt tombstoned".to_string())
+                ));
+                let failure = SubmitFailureOperation::new(
+                    &self.record,
+                    scope.token,
+                    error,
+                    false,
+                    scope.settle(self.now_ms),
+                );
+                self.call(SettleStep::Last, IoCall::child(failure))
+            }
+            SettleStep::Last => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(job_id = %scope.job_id, %error, "Adopted attempt failed to settle");
+                }
+                Ok(Next::Done(AdoptedEnd::Settled))
+            }
+        }
+    }
 }
 
 impl SettleAdoptedOperation {
@@ -358,130 +462,6 @@ impl SettleAdoptedOperation {
     }
 }
 
-/// An attempt that ran past its walltime while nobody watched it counts as failed.
-fn over_walltime(mut status: AttemptStatus, spec: &ExecutionSpec) -> AttemptStatus {
-    let max_walltime_ms =
-        (spec.resources.max_walltime_ms).unwrap_or(DEFAULT_WALLTIME.as_millis() as u64);
-    let overran = (status.started_at_ms.zip(status.finished_at_ms))
-        .is_some_and(|(started, finished)| finished.saturating_sub(started) > max_walltime_ms);
-    if overran {
-        status.phase = AttemptPhase::Failed {
-            reason: "walltime limit exceeded while unobserved".to_string(),
-        };
-    }
-    status
-}
-
-impl Operation for SettleAdoptedOperation {
-    type Output = AdoptedEnd;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> SettleNext {
-        if self.scope.spec.table_job.is_some() {
-            return self.call(SettleStep::Receipt, receipt_call(self.scope.job_id));
-        }
-        Ok(Next::Call(self.scope.backend(ComputeRequest::Fence)))
-    }
-
-    fn next(&mut self, result: IoResult) -> SettleNext {
-        let scope = self.scope.clone();
-        match std::mem::replace(&mut self.step, SettleStep::Last) {
-            SettleStep::Receipt => match receipt_found(result)? {
-                true => self.finalize(FinalizeGoal::Committed),
-                false => self.call(SettleStep::Fence, scope.backend(ComputeRequest::Fence)),
-            },
-            SettleStep::StartFence => match fence_up(result) {
-                false => Ok(Next::Done(AdoptedEnd::Resume(AttemptPhase::Submitted))),
-                true => {
-                    let handoff = handoff_external_attempt(scope.job_id, scope.token, self.now_ms);
-                    self.call(SettleStep::HandedBack, IoCall::child(handoff))
-                }
-            },
-            SettleStep::HandedBack => {
-                if let Err(error) = result.child::<ReleaseOutcome, JobMutationError>()? {
-                    warn!(job_id = %scope.job_id, error = %error, "Fenced attempt was not handed back");
-                }
-                Ok(Next::Done(AdoptedEnd::Settled))
-            }
-            SettleStep::Fence => match compute_answer(result)? {
-                ComputeAnswer::Done(Ok(())) => {
-                    if self.record.cancel_requested {
-                        return self.finalize(FinalizeGoal::Cancel);
-                    }
-                    let call = scope.backend(ComputeRequest::Reconcile);
-                    self.call(SettleStep::Reconcile, call)
-                }
-                answer => {
-                    let error = match answer {
-                        ComputeAnswer::Done(Err(error)) => error,
-                        _ => BackendError::Unavailable("no backend".to_string()),
-                    };
-                    warn!(job_id = %scope.job_id, error = %error, "Backend fence failed");
-                    let message = format!("reconcile fence failed: {error}");
-                    self.park(JobError::retryable(message))
-                }
-            },
-            SettleStep::Reconcile => match compute_answer(result)? {
-                ComputeAnswer::Reconciled(evidence) => self.start_known(evidence),
-                _ => self.park(JobError::retryable("backend unavailable: no backend")),
-            },
-            SettleStep::Started(evidence) => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(_) => self.mark_running(*evidence),
-                Err(error) => {
-                    warn!(job_id = %scope.job_id, error = %error, "Attempt start evidence write failed during adoption");
-                    let message = format!("start evidence write failed: {error}");
-                    self.park(JobError::retryable(message))
-                }
-            },
-            SettleStep::Running(evidence) => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(running) if running.cancel_requested => self.finalize(FinalizeGoal::Cancel),
-                Ok(_) => self.resolve(*evidence),
-                Err(error) => {
-                    let message = format!("adopted attempt cannot run: {error}");
-                    self.park(JobError::retryable(message))
-                }
-            },
-            SettleStep::StopThenPark => {
-                let _ = compute_answer(result)?;
-                self.park(JobError::retryable("backend artifact is not adoptable"))
-            }
-            SettleStep::Tombstone => {
-                if result.child::<AttemptControl, JobMutationError>()?.is_err() {
-                    return Ok(Next::Done(AdoptedEnd::Settled));
-                }
-                let error = JobError::retryable(format!(
-                    "submit failed: {}",
-                    BackendError::Unavailable("attempt tombstoned".to_string())
-                ));
-                let failure = SubmitFailureOperation::new(
-                    &self.record,
-                    scope.token,
-                    error,
-                    false,
-                    scope.settle(self.now_ms),
-                );
-                self.call(SettleStep::Last, IoCall::child(failure))
-            }
-            SettleStep::Last => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(job_id = %scope.job_id, %error, "Adopted attempt failed to settle");
-                }
-                Ok(Next::Done(AdoptedEnd::Settled))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum FenceStep {
-    Offers,
-    Held(Box<ExecutorOffer>),
-}
-
 /// The fences a start applies, before recovery creates or starts work again: the config digest
 /// a receipt was accepted under, then the rules the backend admits work by.
 #[derive(Debug, PartialEq)]
@@ -492,34 +472,10 @@ pub struct RecoveryFence {
     step: FenceStep,
 }
 
-impl RecoveryFence {
-    pub fn new(scope: &AttemptScope) -> Self {
-        Self {
-            job_id: scope.job_id,
-            backend: scope.backend.clone(),
-            spec: scope.spec.clone(),
-            step: FenceStep::Offers,
-        }
-    }
-
-    fn held(&self, offer: &ExecutorOffer, held: Vec<JobReservationRecord>) -> Result<(), JobError> {
-        let name = &self.backend;
-        if let Some(stored) = held.first()
-            && stored.config_digest != offer.config_digest()
-        {
-            let stored = stored.config_generation;
-            return Err(JobError::retryable(format!(
-                "compute backend {name} changed its config since the receipt (stored generation {stored})"
-            )));
-        }
-        match backend_refusal(offer, &self.spec) {
-            Some(verdict) => Err(JobError::retryable(format!(
-                "compute backend {name} no longer takes the job: {}",
-                verdict.reason()
-            ))),
-            None => Ok(()),
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum FenceStep {
+    Offers,
+    Held(Box<ExecutorOffer>),
 }
 
 impl Operation for RecoveryFence {
@@ -560,6 +516,46 @@ impl Operation for RecoveryFence {
     }
 }
 
+impl RecoveryFence {
+    pub fn new(scope: &AttemptScope) -> Self {
+        Self {
+            job_id: scope.job_id,
+            backend: scope.backend.clone(),
+            spec: scope.spec.clone(),
+            step: FenceStep::Offers,
+        }
+    }
+
+    fn held(&self, offer: &ExecutorOffer, held: Vec<JobReservationRecord>) -> Result<(), JobError> {
+        let name = &self.backend;
+        if let Some(stored) = held.first()
+            && stored.config_digest != offer.config_digest()
+        {
+            let stored = stored.config_generation;
+            return Err(JobError::retryable(format!(
+                "compute backend {name} changed its config since the receipt (stored generation {stored})"
+            )));
+        }
+        match backend_refusal(offer, &self.spec) {
+            Some(verdict) => Err(JobError::retryable(format!(
+                "compute backend {name} no longer takes the job: {}",
+                verdict.reason()
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Supervises an adopted attempt, submitting it again under its name when it never ran.
+#[derive(Debug, PartialEq)]
+pub struct ResumeAttemptOperation {
+    scope: Arc<AttemptScope>,
+    record: Arc<JobRecord>,
+    phase: AttemptPhase,
+    now_ms: u64,
+    step: ResumeStep,
+}
+
 #[derive(Debug, PartialEq)]
 enum ResumeStep {
     Current,
@@ -574,14 +570,74 @@ enum ResumeStep {
 
 type ResumeNext = Result<Next<()>, IoError>;
 
-/// Supervises an adopted attempt, submitting it again under its name when it never ran.
-#[derive(Debug, PartialEq)]
-pub struct ResumeAttemptOperation {
-    scope: Arc<AttemptScope>,
-    record: Arc<JobRecord>,
-    phase: AttemptPhase,
-    now_ms: u64,
-    step: ResumeStep,
+impl Operation for ResumeAttemptOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> ResumeNext {
+        let read = read_job_record(self.scope.job_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ResumeNext {
+        let job_id = self.scope.job_id;
+        match std::mem::replace(&mut self.step, ResumeStep::Last) {
+            ResumeStep::Current => match result.child::<Option<JobRecord>, JobMutationError>()? {
+                Ok(Some(current)) if current.cancel_requested => self.cancel(),
+                Ok(Some(current)) if matches!(self.phase, AttemptPhase::Submitted) => {
+                    self.fence(&current)
+                }
+                Ok(Some(_)) => self.supervise(),
+                Ok(None) => Ok(Next::Done(())),
+                Err(error) => {
+                    warn!(job_id = %job_id, error = %error, "Recovered job lookup failed");
+                    Ok(Next::Done(()))
+                }
+            },
+            ResumeStep::Fence => match result.child::<(), JobError>()? {
+                Ok(()) => self.prepare(),
+                Err(error) => {
+                    warn!(job_id = %job_id, error = %error.message, "Recovery refused by its backend");
+                    self.park(error)
+                }
+            },
+            ResumeStep::Prepare => match result.child::<PreparedTask, JobError>()? {
+                Ok(prepared) => self.submit(prepared),
+                Err(error) => self.fail_or_park(error),
+            },
+            ResumeStep::Submit => match compute_answer(result)? {
+                ComputeAnswer::Submitted(Ok(status)) => self.submitted(status),
+                ComputeAnswer::Submitted(Err(BackendError::Cancelled)) => self.cancel(),
+                ComputeAnswer::Submitted(Err(error)) => {
+                    let message = format!("resubmit failed: {error}");
+                    self.fail_or_park(match error.retryable() {
+                        true => JobError::retryable(message),
+                        false => JobError::permanent(message),
+                    })
+                }
+                _ => self.park(JobError::retryable("resubmit failed: no backend")),
+            },
+            ResumeStep::Started(status) => match result.child::<JobRecord, JobMutationError>()? {
+                Ok(_) => self.running(&status),
+                Err(_) => Ok(Next::Done(())),
+            },
+            ResumeStep::Running => match result.child::<JobRecord, JobMutationError>()? {
+                Ok(running) if running.cancel_requested => self.cancel(),
+                Ok(_) => self.supervise(),
+                Err(_) => Ok(Next::Done(())),
+            },
+            ResumeStep::Supervise | ResumeStep::Last => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(job_id = %job_id, %error, "Adopted attempt failed to settle");
+                }
+                Ok(Next::Done(()))
+            }
+        }
+    }
 }
 
 impl ResumeAttemptOperation {
@@ -693,74 +749,18 @@ impl ResumeAttemptOperation {
     }
 }
 
-impl Operation for ResumeAttemptOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+/// An attempt that ran past its walltime while nobody watched it counts as failed.
+fn over_walltime(mut status: AttemptStatus, spec: &ExecutionSpec) -> AttemptStatus {
+    let max_walltime_ms =
+        (spec.resources.max_walltime_ms).unwrap_or(DEFAULT_WALLTIME.as_millis() as u64);
+    let overran = (status.started_at_ms.zip(status.finished_at_ms))
+        .is_some_and(|(started, finished)| finished.saturating_sub(started) > max_walltime_ms);
+    if overran {
+        status.phase = AttemptPhase::Failed {
+            reason: "walltime limit exceeded while unobserved".to_string(),
+        };
     }
-
-    fn first(&mut self) -> ResumeNext {
-        let read = read_job_record(self.scope.job_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> ResumeNext {
-        let job_id = self.scope.job_id;
-        match std::mem::replace(&mut self.step, ResumeStep::Last) {
-            ResumeStep::Current => match result.child::<Option<JobRecord>, JobMutationError>()? {
-                Ok(Some(current)) if current.cancel_requested => self.cancel(),
-                Ok(Some(current)) if matches!(self.phase, AttemptPhase::Submitted) => {
-                    self.fence(&current)
-                }
-                Ok(Some(_)) => self.supervise(),
-                Ok(None) => Ok(Next::Done(())),
-                Err(error) => {
-                    warn!(job_id = %job_id, error = %error, "Recovered job lookup failed");
-                    Ok(Next::Done(()))
-                }
-            },
-            ResumeStep::Fence => match result.child::<(), JobError>()? {
-                Ok(()) => self.prepare(),
-                Err(error) => {
-                    warn!(job_id = %job_id, error = %error.message, "Recovery refused by its backend");
-                    self.park(error)
-                }
-            },
-            ResumeStep::Prepare => match result.child::<PreparedTask, JobError>()? {
-                Ok(prepared) => self.submit(prepared),
-                Err(error) => self.fail_or_park(error),
-            },
-            ResumeStep::Submit => match compute_answer(result)? {
-                ComputeAnswer::Submitted(Ok(status)) => self.submitted(status),
-                ComputeAnswer::Submitted(Err(BackendError::Cancelled)) => self.cancel(),
-                ComputeAnswer::Submitted(Err(error)) => {
-                    let message = format!("resubmit failed: {error}");
-                    self.fail_or_park(match error.retryable() {
-                        true => JobError::retryable(message),
-                        false => JobError::permanent(message),
-                    })
-                }
-                _ => self.park(JobError::retryable("resubmit failed: no backend")),
-            },
-            ResumeStep::Started(status) => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(_) => self.running(&status),
-                Err(_) => Ok(Next::Done(())),
-            },
-            ResumeStep::Running => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(running) if running.cancel_requested => self.cancel(),
-                Ok(_) => self.supervise(),
-                Err(_) => Ok(Next::Done(())),
-            },
-            ResumeStep::Supervise | ResumeStep::Last => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(job_id = %job_id, %error, "Adopted attempt failed to settle");
-                }
-                Ok(Next::Done(()))
-            }
-        }
-    }
+    status
 }
 
 #[cfg(test)]
