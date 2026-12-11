@@ -42,17 +42,6 @@ pub struct ReadResult {
     pub base_ranges: Vec<ByteRange>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadStep {
-    Authorize,
-    Unlocked,
-    Stage,
-    Base,
-    Collect,
-}
-
-type ReadTurn = Result<Next<ReadResult>, VfsError>;
-
 /// Reads one range: live `s3.GetObject` admission, a live unlock of a `vault_locked` bucket,
 /// staged slices and exact-version base bytes, checked on every read and never cached.
 #[derive(Debug, PartialEq)]
@@ -66,6 +55,44 @@ pub struct VfsReadOperation {
     size: u64,
     /// The exact committed version that served the read.
     version_id: Option<Ulid>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadStep {
+    Authorize,
+    Unlocked,
+    Stage,
+    Base,
+    Collect,
+}
+
+type ReadTurn = Result<Next<ReadResult>, VfsError>;
+
+impl Operation for VfsReadOperation {
+    type Output = ReadResult;
+    type Error = VfsError;
+
+    fn first(&mut self) -> ReadTurn {
+        let bucket = (self.input.context.bucket_scope())
+            .ok_or(VfsError::Denied)?
+            .0;
+        let mut request = VfsRequest::new(VfsAccess::Get, bucket, Some(&self.input.key));
+        request.version_id = self.input.version_id;
+        let (offset, length) = (self.input.offset, u64::from(self.input.length));
+        request.range = (length > 0).then(|| (offset, offset.saturating_add(length - 1)));
+        let call = authorize_call(&self.input.context, request);
+        self.call(ReadStep::Authorize, call)
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadTurn {
+        match self.step {
+            ReadStep::Authorize => self.authorized(result),
+            ReadStep::Unlocked => self.unlocked(result),
+            ReadStep::Stage => self.stage_read(result),
+            ReadStep::Base => self.base_read(result),
+            ReadStep::Collect => self.base_collected(result),
+        }
+    }
 }
 
 impl VfsReadOperation {
@@ -256,32 +283,5 @@ impl VfsReadOperation {
             version_id,
             base_ranges,
         }))
-    }
-}
-
-impl Operation for VfsReadOperation {
-    type Output = ReadResult;
-    type Error = VfsError;
-
-    fn first(&mut self) -> ReadTurn {
-        let bucket = (self.input.context.bucket_scope())
-            .ok_or(VfsError::Denied)?
-            .0;
-        let mut request = VfsRequest::new(VfsAccess::Get, bucket, Some(&self.input.key));
-        request.version_id = self.input.version_id;
-        let (offset, length) = (self.input.offset, u64::from(self.input.length));
-        request.range = (length > 0).then(|| (offset, offset.saturating_add(length - 1)));
-        let call = authorize_call(&self.input.context, request);
-        self.call(ReadStep::Authorize, call)
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadTurn {
-        match self.step {
-            ReadStep::Authorize => self.authorized(result),
-            ReadStep::Unlocked => self.unlocked(result),
-            ReadStep::Stage => self.stage_read(result),
-            ReadStep::Base => self.base_read(result),
-            ReadStep::Collect => self.base_collected(result),
-        }
     }
 }
