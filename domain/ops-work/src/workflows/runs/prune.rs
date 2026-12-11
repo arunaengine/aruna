@@ -46,16 +46,6 @@ pub struct PruneReport {
     pub next_cache_cursor: Option<Key>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum PruneStep {
-    ScanRuns,
-    CheckFiring(Ulid, Option<Key>),
-    DropRows,
-    DropRun,
-    ScanCache,
-    DropCache(Option<Key>),
-}
-
 /// Drops expired terminal workflow runs and expired cache entries in bounded cursor-resumed passes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PruneRunsOperation {
@@ -79,7 +69,121 @@ pub struct PruneRunsOperation {
     step: PruneStep,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum PruneStep {
+    ScanRuns,
+    CheckFiring(Ulid, Option<Key>),
+    DropRows,
+    DropRun,
+    ScanCache,
+    DropCache(Option<Key>),
+}
+
 type PruneNext = Result<Next<PruneReport>, CatalogError>;
+
+impl Operation for PruneRunsOperation {
+    type Output = PruneReport;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> PruneNext {
+        if self.run_cursor.is_none() && self.cache_cursor.is_some() {
+            self.runs_exhausted = true;
+            let cache_after = self.cache_cursor.take();
+            return self.scan_cache(cache_after);
+        }
+        let after = self.run_cursor.take();
+        self.scan_runs(after)
+    }
+
+    fn next(&mut self, result: IoResult) -> PruneNext {
+        match std::mem::replace(&mut self.step, PruneStep::ScanCache) {
+            PruneStep::ScanRuns => {
+                let (rows, next) = result.page()?;
+                self.run_pages += 1;
+                self.run_cursor = next;
+                self.runs_exhausted = self.run_cursor.is_none();
+                self.pending.clear();
+                for (key, value) in rows {
+                    let Ok(record) = WorkflowRunRecord::from_bytes(&value) else {
+                        continue;
+                    };
+                    let ended = record.finished_at_ms.unwrap_or(record.created_at_ms);
+                    if record.state.is_terminal() && self.expired(ended) {
+                        let firing = record.automation.as_ref().map(|o| o.firing_id);
+                        let visitor_key = record.visitor_index_key();
+                        self.pending
+                            .push_back((key, record.run_id, firing, visitor_key));
+                    }
+                }
+                self.next_run()
+            }
+            PruneStep::CheckFiring(run_id, visitor_key) => {
+                if result.value()?.is_some() {
+                    return self.next_run();
+                }
+                self.start_run_drop(run_id, visitor_key)
+            }
+            PruneStep::DropRun => {
+                result.done()?;
+                self.current = None;
+                self.report.runs += 1;
+                self.next_run()
+            }
+            PruneStep::DropRows => match result {
+                IoResult::Done => self.next_space(),
+                page => {
+                    let (rows, _) = page.page()?;
+                    if rows.is_empty() {
+                        self.spaces.pop();
+                        return self.next_space();
+                    }
+                    let space = self.spaces.last().cloned().unwrap_or_default();
+                    let deletes: Vec<_> = rows.into_iter().map(|(key, _)| (space, key)).collect();
+                    self.step = PruneStep::DropRows;
+                    Ok(Next::Call(IoCall::Delete(deletes)))
+                }
+            },
+            PruneStep::ScanCache => {
+                let (rows, next) = result.page()?;
+                self.cache_pages += 1;
+                let room = self.cache_cap.saturating_sub(self.report.cache);
+                let mut deletes = Vec::new();
+                let mut resume_after = next;
+                for (index, (key, value)) in rows.iter().enumerate() {
+                    if deletes.len() >= room {
+                        break;
+                    }
+                    let Ok(entry) = WorkflowCacheRecord::from_bytes(value) else {
+                        continue;
+                    };
+                    if self.expired(entry.created_at_ms) {
+                        deletes.push((WORKFLOW_CACHE_KEYSPACE, key.clone()));
+                        if deletes.len() >= room && index + 1 < rows.len() {
+                            resume_after = Some(key.clone());
+                            break;
+                        }
+                    }
+                }
+                if !deletes.is_empty() {
+                    self.report.cache += deletes.len();
+                    self.step = PruneStep::DropCache(resume_after);
+                    return Ok(Next::Call(IoCall::Delete(deletes)));
+                }
+                match resume_after {
+                    Some(after) => self.scan_cache(Some(after)),
+                    None => self.finish_report(None, false),
+                }
+            }
+            PruneStep::DropCache(next) => {
+                result.done()?;
+                match next {
+                    Some(after) => self.scan_cache(Some(after)),
+                    None => self.finish_report(None, false),
+                }
+            }
+        }
+    }
+}
 
 impl PruneRunsOperation {
     pub fn new(now_ms: u64) -> Self {
@@ -248,110 +352,6 @@ impl PruneRunsOperation {
             after: None,
             limit: PAGE,
         }))
-    }
-}
-
-impl Operation for PruneRunsOperation {
-    type Output = PruneReport;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> PruneNext {
-        if self.run_cursor.is_none() && self.cache_cursor.is_some() {
-            self.runs_exhausted = true;
-            let cache_after = self.cache_cursor.take();
-            return self.scan_cache(cache_after);
-        }
-        let after = self.run_cursor.take();
-        self.scan_runs(after)
-    }
-
-    fn next(&mut self, result: IoResult) -> PruneNext {
-        match std::mem::replace(&mut self.step, PruneStep::ScanCache) {
-            PruneStep::ScanRuns => {
-                let (rows, next) = result.page()?;
-                self.run_pages += 1;
-                self.run_cursor = next;
-                self.runs_exhausted = self.run_cursor.is_none();
-                self.pending.clear();
-                for (key, value) in rows {
-                    let Ok(record) = WorkflowRunRecord::from_bytes(&value) else {
-                        continue;
-                    };
-                    let ended = record.finished_at_ms.unwrap_or(record.created_at_ms);
-                    if record.state.is_terminal() && self.expired(ended) {
-                        let firing = record.automation.as_ref().map(|o| o.firing_id);
-                        let visitor_key = record.visitor_index_key();
-                        self.pending
-                            .push_back((key, record.run_id, firing, visitor_key));
-                    }
-                }
-                self.next_run()
-            }
-            PruneStep::CheckFiring(run_id, visitor_key) => {
-                if result.value()?.is_some() {
-                    return self.next_run();
-                }
-                self.start_run_drop(run_id, visitor_key)
-            }
-            PruneStep::DropRun => {
-                result.done()?;
-                self.current = None;
-                self.report.runs += 1;
-                self.next_run()
-            }
-            PruneStep::DropRows => match result {
-                IoResult::Done => self.next_space(),
-                page => {
-                    let (rows, _) = page.page()?;
-                    if rows.is_empty() {
-                        self.spaces.pop();
-                        return self.next_space();
-                    }
-                    let space = self.spaces.last().cloned().unwrap_or_default();
-                    let deletes: Vec<_> = rows.into_iter().map(|(key, _)| (space, key)).collect();
-                    self.step = PruneStep::DropRows;
-                    Ok(Next::Call(IoCall::Delete(deletes)))
-                }
-            },
-            PruneStep::ScanCache => {
-                let (rows, next) = result.page()?;
-                self.cache_pages += 1;
-                let room = self.cache_cap.saturating_sub(self.report.cache);
-                let mut deletes = Vec::new();
-                let mut resume_after = next;
-                for (index, (key, value)) in rows.iter().enumerate() {
-                    if deletes.len() >= room {
-                        break;
-                    }
-                    let Ok(entry) = WorkflowCacheRecord::from_bytes(value) else {
-                        continue;
-                    };
-                    if self.expired(entry.created_at_ms) {
-                        deletes.push((WORKFLOW_CACHE_KEYSPACE, key.clone()));
-                        if deletes.len() >= room && index + 1 < rows.len() {
-                            resume_after = Some(key.clone());
-                            break;
-                        }
-                    }
-                }
-                if !deletes.is_empty() {
-                    self.report.cache += deletes.len();
-                    self.step = PruneStep::DropCache(resume_after);
-                    return Ok(Next::Call(IoCall::Delete(deletes)));
-                }
-                match resume_after {
-                    Some(after) => self.scan_cache(Some(after)),
-                    None => self.finish_report(None, false),
-                }
-            }
-            PruneStep::DropCache(next) => {
-                result.done()?;
-                match next {
-                    Some(after) => self.scan_cache(Some(after)),
-                    None => self.finish_report(None, false),
-                }
-            }
-        }
     }
 }
 
