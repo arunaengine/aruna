@@ -19,6 +19,208 @@ use serde::{Deserialize, Serialize};
 /// Working directory a session runs in when the caller names none.
 const SESSION_WORKDIR: &str = "/work";
 
+/// The complete native execution submission both transports accept. REST maps
+/// its request DTO into this command; MCP's `submit_job` takes it directly.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SubmitExecutionCommand {
+    /// Owning group's bare 26-character ULID, for example
+    /// `01JZ8Y6T0K4W7M2N9Q5R3S8V1X`. The caller needs write permission on it.
+    pub group_id: String,
+    /// Short human name for the run, for example `GC content by sample`. Shown
+    /// wherever the run is listed. Defaults to absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Longer note about what the run does and why. Defaults to absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// OCI image the task runs, for example `docker.io/library/python:3.13-slim`.
+    /// Must not be blank unless `runtime` names a session runtime, which fills
+    /// the image, entrypoint and command instead.
+    #[serde(default)]
+    pub image: String,
+    /// Session runtime catalog id, for example `python-notebook`. Required by a
+    /// submission carrying the tag `aruna-engine.org/session`, refused without
+    /// it. It fills `image`, `entrypoint` and `command`, which must be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Idle wait of a session job in milliseconds, for example `600000` for ten
+    /// minutes. The executing node clamps it to the realm's value, so a longer
+    /// request never extends the session. Refused outside a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "session_idle_after_ms")]
+    pub session_idle_ms: Option<u64>,
+    /// Which part of the workspace bucket a session mounts, and where. Refused
+    /// outside a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mount: Option<SessionMountSpec>,
+    /// Replaces the image ENTRYPOINT. Omit to keep the image default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
+    /// Argument vector appended after the entrypoint, for example
+    /// `["python", "/work/script.py"]`. Defaults to empty.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Environment variables for the task. Defaults to empty.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Scheduling tags. `aruna-engine.org/label/<key>` demands a matching target
+    /// label, at most 16 of them. The workspace tags of that namespace are
+    /// reserved and refused. Defaults to empty.
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    /// Absolute working directory inside the container, for example `/work`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    /// Whole CPU cores reserved. Defaults to 1; `0` is refused and the group's
+    /// compute quota may cap it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    /// RAM reserved in bytes, for example `1073741824` for 1 GiB. Defaults to
+    /// 1 GiB; `0` and anything above 9223372036854775807 are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_bytes: Option<u64>,
+    /// Wall-clock limit in milliseconds, for example `600000` for ten minutes.
+    /// Defaults to 86400000, one day; the group's compute quota may cap it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_walltime_ms: Option<u64>,
+    /// Optional executor selector. Leave unset unless the realm documents one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_constraint: Option<String>,
+    /// Optional compute backend name, for example `default`. Names are node-local, so a name
+    /// matches that backend on every node; a node label pins one node as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Objects staged into or mounted for the run.
+    #[serde(default)]
+    pub inputs: Vec<ExecutionInput>,
+    /// Container paths captured after the run, at most 1024. Each names the
+    /// bucket it lands in, or falls back to the workspace bucket.
+    #[serde(default)]
+    pub outputs: Vec<ExecutionOutput>,
+    /// Workspace prefixes whose versions this execution wrote and inventories at
+    /// completion. Requires `workspace.mode` `existing` and at least one
+    /// bucket-qualified output.
+    #[serde(default)]
+    pub output_prefixes: Vec<String>,
+    /// How a destination key already claimed by another declared input or by an
+    /// object in the workspace bucket is resolved. Defaults to `reject`.
+    #[serde(default)]
+    pub collision_policy: CollisionPolicy,
+    /// Caller-chosen key that makes a resubmission return the same job instead
+    /// of starting a second one. A different request under a used key is a 409.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Which bucket the run works inside. Absent means `none`: the run touches
+    /// no bucket of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceSpec>,
+    /// `realm` (the default) admits the job into the realm; `local` runs it on
+    /// this machine and is served by a user device only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ExecutionTarget>,
+}
+
+impl SubmitExecutionCommand {
+    /// Resolves the session directives of this command. A session names a
+    /// catalog runtime instead of an image; the resolved runtime and idle wait
+    /// become engine tags the executing node reads back.
+    pub fn resolve_session(
+        &mut self,
+        bearer_expires_ms: Option<u64>,
+    ) -> Result<(), SessionCommandError> {
+        let Some(value) = self.tags.get(SESSION_TAG) else {
+            if self.runtime.is_some()
+                || self.session_idle_ms.is_some()
+                || self.session_mount.is_some()
+            {
+                return Err(SessionCommandError::new(format!(
+                    "runtime, session_idle_after_ms and session_mount need the tag {SESSION_TAG}"
+                )));
+            }
+            return Ok(());
+        };
+        if value != SESSION_TAG_NOTEBOOK {
+            return Err(SessionCommandError::new(format!(
+                "tag {SESSION_TAG} accepts only the value {SESSION_TAG_NOTEBOOK}"
+            )));
+        }
+        if [
+            SESSION_RUNTIME_TAG,
+            SESSION_IDLE_TAG,
+            SESSION_EXPIRY_TAG,
+            MOUNT_PREFIX_TAG,
+            MOUNT_PATH_TAG,
+        ]
+        .iter()
+        .any(|tag| self.tags.contains_key(*tag))
+        {
+            return Err(SessionCommandError::new(
+                "the session runtime, idle, expiry and mount tags are set by the node",
+            ));
+        }
+        let existing = self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| matches!(workspace.mode, WorkspaceMode::Existing));
+        if !existing {
+            return Err(SessionCommandError::new(
+                "a session runs inside an existing workspace bucket",
+            ));
+        }
+        if !self.image.trim().is_empty() || self.entrypoint.is_some() || !self.command.is_empty() {
+            return Err(SessionCommandError::new(
+                "a session takes image, entrypoint and command from its runtime",
+            ));
+        }
+        let id = self.runtime.as_deref().unwrap_or_default();
+        let runtime = session_runtime(id).ok_or_else(|| {
+            let known: Vec<&str> = SESSION_RUNTIMES.iter().map(|entry| entry.id).collect();
+            SessionCommandError::new(format!(
+                "unknown session runtime; known ids are {}",
+                known.join(", ")
+            ))
+        })?;
+        if let Some(idle) = self.session_idle_ms {
+            if idle == 0 {
+                return Err(SessionCommandError::new(
+                    "session_idle_after_ms must be greater than zero",
+                ));
+            }
+            self.tags
+                .insert(SESSION_IDLE_TAG.to_string(), idle.to_string());
+        }
+        if self.workdir.is_none() {
+            self.workdir = Some(SESSION_WORKDIR.to_string());
+        }
+        let mount = mount_request(
+            self.session_mount.as_ref(),
+            self.workdir.as_deref().unwrap_or(SESSION_WORKDIR),
+        )?;
+        self.tags.insert(MOUNT_PREFIX_TAG.to_string(), mount.prefix);
+        self.tags.insert(MOUNT_PATH_TAG.to_string(), mount.path);
+        self.cpu_cores.get_or_insert(2);
+        self.ram_bytes.get_or_insert(4_000_000_000);
+        self.image = runtime.image.to_string();
+        self.command = runtime
+            .command
+            .iter()
+            .map(|part| (*part).to_string())
+            .collect();
+        for (key, value) in runtime.env {
+            self.env
+                .entry((*key).to_string())
+                .or_insert_with(|| (*value).to_string());
+        }
+        self.tags
+            .insert(SESSION_RUNTIME_TAG.to_string(), runtime.id.to_string());
+        if let Some(expires_at_ms) = bearer_expires_ms {
+            self.tags
+                .insert(SESSION_EXPIRY_TAG.to_string(), expires_at_ms.to_string());
+        }
+        Ok(())
+    }
+}
+
 /// One object staged into the container before the run.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionInput {
@@ -134,107 +336,6 @@ pub enum ExecutionTarget {
     Local,
 }
 
-/// The complete native execution submission both transports accept. REST maps
-/// its request DTO into this command; MCP's `submit_job` takes it directly.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct SubmitExecutionCommand {
-    /// Owning group's bare 26-character ULID, for example
-    /// `01JZ8Y6T0K4W7M2N9Q5R3S8V1X`. The caller needs write permission on it.
-    pub group_id: String,
-    /// Short human name for the run, for example `GC content by sample`. Shown
-    /// wherever the run is listed. Defaults to absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Longer note about what the run does and why. Defaults to absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// OCI image the task runs, for example `docker.io/library/python:3.13-slim`.
-    /// Must not be blank unless `runtime` names a session runtime, which fills
-    /// the image, entrypoint and command instead.
-    #[serde(default)]
-    pub image: String,
-    /// Session runtime catalog id, for example `python-notebook`. Required by a
-    /// submission carrying the tag `aruna-engine.org/session`, refused without
-    /// it. It fills `image`, `entrypoint` and `command`, which must be empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime: Option<String>,
-    /// Idle wait of a session job in milliseconds, for example `600000` for ten
-    /// minutes. The executing node clamps it to the realm's value, so a longer
-    /// request never extends the session. Refused outside a session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "session_idle_after_ms")]
-    pub session_idle_ms: Option<u64>,
-    /// Which part of the workspace bucket a session mounts, and where. Refused
-    /// outside a session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_mount: Option<SessionMountSpec>,
-    /// Replaces the image ENTRYPOINT. Omit to keep the image default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entrypoint: Option<Vec<String>>,
-    /// Argument vector appended after the entrypoint, for example
-    /// `["python", "/work/script.py"]`. Defaults to empty.
-    #[serde(default)]
-    pub command: Vec<String>,
-    /// Environment variables for the task. Defaults to empty.
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Scheduling tags. `aruna-engine.org/label/<key>` demands a matching target
-    /// label, at most 16 of them. The workspace tags of that namespace are
-    /// reserved and refused. Defaults to empty.
-    #[serde(default)]
-    pub tags: BTreeMap<String, String>,
-    /// Absolute working directory inside the container, for example `/work`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workdir: Option<String>,
-    /// Whole CPU cores reserved. Defaults to 1; `0` is refused and the group's
-    /// compute quota may cap it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_cores: Option<u32>,
-    /// RAM reserved in bytes, for example `1073741824` for 1 GiB. Defaults to
-    /// 1 GiB; `0` and anything above 9223372036854775807 are refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ram_bytes: Option<u64>,
-    /// Wall-clock limit in milliseconds, for example `600000` for ten minutes.
-    /// Defaults to 86400000, one day; the group's compute quota may cap it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_walltime_ms: Option<u64>,
-    /// Optional executor selector. Leave unset unless the realm documents one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executor_constraint: Option<String>,
-    /// Optional compute backend name, for example `default`. Names are node-local, so a name
-    /// matches that backend on every node; a node label pins one node as well.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    /// Objects staged into or mounted for the run.
-    #[serde(default)]
-    pub inputs: Vec<ExecutionInput>,
-    /// Container paths captured after the run, at most 1024. Each names the
-    /// bucket it lands in, or falls back to the workspace bucket.
-    #[serde(default)]
-    pub outputs: Vec<ExecutionOutput>,
-    /// Workspace prefixes whose versions this execution wrote and inventories at
-    /// completion. Requires `workspace.mode` `existing` and at least one
-    /// bucket-qualified output.
-    #[serde(default)]
-    pub output_prefixes: Vec<String>,
-    /// How a destination key already claimed by another declared input or by an
-    /// object in the workspace bucket is resolved. Defaults to `reject`.
-    #[serde(default)]
-    pub collision_policy: CollisionPolicy,
-    /// Caller-chosen key that makes a resubmission return the same job instead
-    /// of starting a second one. A different request under a used key is a 409.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idempotency_key: Option<String>,
-    /// Which bucket the run works inside. Absent means `none`: the run touches
-    /// no bucket of its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<WorkspaceSpec>,
-    /// `realm` (the default) admits the job into the realm; `local` runs it on
-    /// this machine and is served by a user device only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<ExecutionTarget>,
-}
-
 /// The application outcome of an accepted submission. REST maps it to its HTTP
 /// body, MCP to its tool result. A local run belongs to no submission family,
 /// so it names no submission id.
@@ -262,107 +363,6 @@ pub struct SessionCommandError(String);
 impl SessionCommandError {
     fn new(message: impl Into<String>) -> Self {
         Self(message.into())
-    }
-}
-
-impl SubmitExecutionCommand {
-    /// Resolves the session directives of this command. A session names a
-    /// catalog runtime instead of an image; the resolved runtime and idle wait
-    /// become engine tags the executing node reads back.
-    pub fn resolve_session(
-        &mut self,
-        bearer_expires_ms: Option<u64>,
-    ) -> Result<(), SessionCommandError> {
-        let Some(value) = self.tags.get(SESSION_TAG) else {
-            if self.runtime.is_some()
-                || self.session_idle_ms.is_some()
-                || self.session_mount.is_some()
-            {
-                return Err(SessionCommandError::new(format!(
-                    "runtime, session_idle_after_ms and session_mount need the tag {SESSION_TAG}"
-                )));
-            }
-            return Ok(());
-        };
-        if value != SESSION_TAG_NOTEBOOK {
-            return Err(SessionCommandError::new(format!(
-                "tag {SESSION_TAG} accepts only the value {SESSION_TAG_NOTEBOOK}"
-            )));
-        }
-        if [
-            SESSION_RUNTIME_TAG,
-            SESSION_IDLE_TAG,
-            SESSION_EXPIRY_TAG,
-            MOUNT_PREFIX_TAG,
-            MOUNT_PATH_TAG,
-        ]
-        .iter()
-        .any(|tag| self.tags.contains_key(*tag))
-        {
-            return Err(SessionCommandError::new(
-                "the session runtime, idle, expiry and mount tags are set by the node",
-            ));
-        }
-        let existing = self
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| matches!(workspace.mode, WorkspaceMode::Existing));
-        if !existing {
-            return Err(SessionCommandError::new(
-                "a session runs inside an existing workspace bucket",
-            ));
-        }
-        if !self.image.trim().is_empty() || self.entrypoint.is_some() || !self.command.is_empty() {
-            return Err(SessionCommandError::new(
-                "a session takes image, entrypoint and command from its runtime",
-            ));
-        }
-        let id = self.runtime.as_deref().unwrap_or_default();
-        let runtime = session_runtime(id).ok_or_else(|| {
-            let known: Vec<&str> = SESSION_RUNTIMES.iter().map(|entry| entry.id).collect();
-            SessionCommandError::new(format!(
-                "unknown session runtime; known ids are {}",
-                known.join(", ")
-            ))
-        })?;
-        if let Some(idle) = self.session_idle_ms {
-            if idle == 0 {
-                return Err(SessionCommandError::new(
-                    "session_idle_after_ms must be greater than zero",
-                ));
-            }
-            self.tags
-                .insert(SESSION_IDLE_TAG.to_string(), idle.to_string());
-        }
-        if self.workdir.is_none() {
-            self.workdir = Some(SESSION_WORKDIR.to_string());
-        }
-        let mount = mount_request(
-            self.session_mount.as_ref(),
-            self.workdir.as_deref().unwrap_or(SESSION_WORKDIR),
-        )?;
-        self.tags.insert(MOUNT_PREFIX_TAG.to_string(), mount.prefix);
-        self.tags.insert(MOUNT_PATH_TAG.to_string(), mount.path);
-        self.cpu_cores.get_or_insert(2);
-        self.ram_bytes.get_or_insert(4_000_000_000);
-        self.image = runtime.image.to_string();
-        self.command = runtime
-            .command
-            .iter()
-            .map(|part| (*part).to_string())
-            .collect();
-        for (key, value) in runtime.env {
-            self.env
-                .entry((*key).to_string())
-                .or_insert_with(|| (*value).to_string());
-        }
-        self.tags
-            .insert(SESSION_RUNTIME_TAG.to_string(), runtime.id.to_string());
-        if let Some(expires_at_ms) = bearer_expires_ms {
-            self.tags
-                .insert(SESSION_EXPIRY_TAG.to_string(), expires_at_ms.to_string());
-        }
-        Ok(())
     }
 }
 

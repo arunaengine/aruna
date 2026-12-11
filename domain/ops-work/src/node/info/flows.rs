@@ -44,90 +44,6 @@ use aruna_ops_identity::placement::policy::subject::{
     SubjectScanError, SubjectScanMode, SubjectScanResult,
 };
 
-/// The runner's clock: the flow's start for its snapshots, the latest time for its revision.
-#[derive(Debug, Default, PartialEq)]
-struct FlowClock {
-    started_ms: Option<u64>,
-    latest_ms: u64,
-}
-
-impl FlowClock {
-    fn stamp(&mut self, now_ms: u64) {
-        self.started_ms.get_or_insert(now_ms);
-        self.latest_ms = now_ms;
-    }
-
-    fn started(&self) -> u64 {
-        self.started_ms.unwrap_or(self.latest_ms)
-    }
-}
-
-fn unfinished() -> InfoFlowError {
-    IoError::Unfinished.into()
-}
-
-fn config_call(realm_id: RealmId) -> IoCall {
-    IoCall::child(GetConfigOperation::new(realm_id))
-}
-
-fn config_answer(result: IoResult) -> Result<RealmConfigDocument, InfoFlowError> {
-    (result.child::<RealmConfigDocument, GetConfigError>()?).map_err(|error| {
-        InfoFlowError::Step(format!(
-            "failed to read realm config for node info: {error}"
-        ))
-    })
-}
-
-fn row_call(node_id: NodeId) -> IoCall {
-    IoCall::child(ReadInfoOperation::new(vec![node_id]))
-}
-
-fn row_answer(
-    result: IoResult,
-    node_id: NodeId,
-) -> Result<Option<NodeInfoDocument>, InfoFlowError> {
-    let mut rows = child_answer::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>(result)?;
-    Ok(rows.remove(&node_id))
-}
-
-fn inputs_call(
-    realm_id: RealmId,
-    stored: Option<&NodeInfoDocument>,
-    now_ms: u64,
-    facts: &NodeFacts,
-) -> IoCall {
-    let publisher_generation = stored
-        .map(|document| document.epoch.publisher_generation.saturating_add(1))
-        .unwrap_or(1);
-    IoCall::child(RevisionInputsOperation::new(
-        realm_id,
-        publisher_generation,
-        now_ms,
-        facts.serving,
-    ))
-}
-
-fn publish_call(realm_id: RealmId, node_id: NodeId, only_owed: bool) -> IoCall {
-    IoCall::child(PublishInfoOperation::new(realm_id, node_id, only_owed))
-}
-
-/// Applies `change` to the stored row in its own transaction, rerun after a lost conflict.
-fn revise_call(realm_id: RealmId, node_id: NodeId, change: InfoChange, now_ms: u64) -> IoCall {
-    let build = move || InfoWriteOperation::revise(realm_id, node_id, change.clone(), now_ms);
-    IoCall::retry_with(build, node_id.as_bytes())
-}
-
-#[derive(Debug, PartialEq)]
-enum SeedStep {
-    Config,
-    Row,
-    Inputs,
-    Drain,
-    Telemetry,
-    Write,
-    Publish,
-}
-
 /// Assembles this node's info document and persists it as owed to replication, which the next
 /// tick performs; `publish` replicates it at once. The published drain is the operator's durable
 /// flag or a departure, never a value carried forward from the previous document.
@@ -148,67 +64,15 @@ pub struct SeedInfoOperation {
     step: SeedStep,
 }
 
-impl SeedInfoOperation {
-    pub fn new(
-        realm_id: RealmId,
-        node_id: NodeId,
-        urls: NodeUrls,
-        facts: NodeFacts,
-        publish: bool,
-    ) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            urls,
-            facts,
-            publish,
-            clock: FlowClock::default(),
-            config: None,
-            publisher: None,
-            leaving: false,
-            compute_draining: false,
-            inputs: None,
-            step: SeedStep::Config,
-        }
-    }
-
-    fn telemetry(&mut self) -> Result<Next<()>, InfoFlowError> {
-        let config = self.config.take().ok_or_else(unfinished)?;
-        let inputs = self.inputs.as_ref().ok_or_else(unfinished)?;
-        self.step = SeedStep::Telemetry;
-        Ok(Next::Call(IoCall::child(TelemetryOperation::new(
-            config,
-            self.node_id,
-            self.facts.clone(),
-            inputs.held.clone(),
-            self.clock.started(),
-        ))))
-    }
-
-    fn write(&mut self, telemetry: Telemetry) -> Result<Next<()>, InfoFlowError> {
-        let inputs = self.inputs.take().ok_or_else(unfinished)?;
-        let now_ms = self.clock.started();
-        let document = NodeInfoDocument {
-            node_id: self.node_id,
-            executors: telemetry.executors,
-            labels: telemetry.labels,
-            urls: self.urls.clone(),
-            // The first heartbeat reports the download slots.
-            utilization: NodeUtilization {
-                download_slots: None,
-                ..telemetry.utilization
-            },
-            updated_at_ms: now_ms,
-            epoch: inputs.epoch,
-            compute_draining: self.compute_draining,
-            leaving: self.leaving,
-            demand: inputs.demand,
-            reservation: inputs.reservation,
-        };
-        self.step = SeedStep::Write;
-        let write = InfoWriteOperation::seed(self.realm_id, document);
-        Ok(Next::Call(IoCall::child(write)))
-    }
+#[derive(Debug, PartialEq)]
+enum SeedStep {
+    Config,
+    Row,
+    Inputs,
+    Drain,
+    Telemetry,
+    Write,
+    Publish,
 }
 
 impl Operation for SeedInfoOperation {
@@ -274,24 +138,67 @@ impl Operation for SeedInfoOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum RefreshStep {
-    Row,
-    Config,
-    Inputs,
-    Telemetry,
-    Revise,
-    Publish,
-    Send,
-}
+impl SeedInfoOperation {
+    pub fn new(
+        realm_id: RealmId,
+        node_id: NodeId,
+        urls: NodeUrls,
+        facts: NodeFacts,
+        publish: bool,
+    ) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            urls,
+            facts,
+            publish,
+            clock: FlowClock::default(),
+            config: None,
+            publisher: None,
+            leaving: false,
+            compute_draining: false,
+            inputs: None,
+            step: SeedStep::Config,
+        }
+    }
 
-/// What the heartbeat carries from the revision it follows.
-#[derive(Debug, PartialEq)]
-struct HeartbeatParts {
-    executors: Vec<ExecutorCapability>,
-    utilization: NodeUtilization,
-    reservation: ComputeReservationSnapshot,
-    demand: ComputeDemandSnapshot,
+    fn telemetry(&mut self) -> Result<Next<()>, InfoFlowError> {
+        let config = self.config.take().ok_or_else(unfinished)?;
+        let inputs = self.inputs.as_ref().ok_or_else(unfinished)?;
+        self.step = SeedStep::Telemetry;
+        Ok(Next::Call(IoCall::child(TelemetryOperation::new(
+            config,
+            self.node_id,
+            self.facts.clone(),
+            inputs.held.clone(),
+            self.clock.started(),
+        ))))
+    }
+
+    fn write(&mut self, telemetry: Telemetry) -> Result<Next<()>, InfoFlowError> {
+        let inputs = self.inputs.take().ok_or_else(unfinished)?;
+        let now_ms = self.clock.started();
+        let document = NodeInfoDocument {
+            node_id: self.node_id,
+            executors: telemetry.executors,
+            labels: telemetry.labels,
+            urls: self.urls.clone(),
+            // The first heartbeat reports the download slots.
+            utilization: NodeUtilization {
+                download_slots: None,
+                ..telemetry.utilization
+            },
+            updated_at_ms: now_ms,
+            epoch: inputs.epoch,
+            compute_draining: self.compute_draining,
+            leaving: self.leaving,
+            demand: inputs.demand,
+            reservation: inputs.reservation,
+        };
+        self.step = SeedStep::Write;
+        let write = InfoWriteOperation::seed(self.realm_id, document);
+        Ok(Next::Call(IoCall::child(write)))
+    }
 }
 
 /// Heartbeat: revises the persisted info document, publishes it while a committed revision is
@@ -312,6 +219,99 @@ pub struct RefreshInfoOperation {
     inputs: Option<RevisionInputs>,
     parts: Option<HeartbeatParts>,
     step: RefreshStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum RefreshStep {
+    Row,
+    Config,
+    Inputs,
+    Telemetry,
+    Revise,
+    Publish,
+    Send,
+}
+
+/// What the heartbeat carries from the revision it follows.
+#[derive(Debug, PartialEq)]
+struct HeartbeatParts {
+    executors: Vec<ExecutorCapability>,
+    utilization: NodeUtilization,
+    reservation: ComputeReservationSnapshot,
+    demand: ComputeDemandSnapshot,
+}
+
+impl Operation for RefreshInfoOperation {
+    type Output = ();
+    type Error = InfoFlowError;
+
+    fn first(&mut self) -> Result<Next<()>, InfoFlowError> {
+        Ok(Next::Call(row_call(self.node_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, InfoFlowError> {
+        match self.step {
+            RefreshStep::Row => {
+                let Some(stored) = row_answer(result, self.node_id)? else {
+                    return Ok(Next::Done(()));
+                };
+                self.stored = Some(stored);
+                self.step = RefreshStep::Config;
+                Ok(Next::Call(config_call(self.realm_id)))
+            }
+            RefreshStep::Config => {
+                let config = config_answer(result)?;
+                self.eligible = advertises_executors(&config, self.node_id);
+                let publish = PublishInfoOperation::new(self.realm_id, self.node_id, true);
+                self.publisher = Some(publish.with_config(&config));
+                self.config = Some(config);
+                self.step = RefreshStep::Inputs;
+                let (stored, now_ms) = (self.stored.take(), self.clock.started());
+                let call = inputs_call(self.realm_id, stored.as_ref(), now_ms, &self.facts);
+                Ok(Next::Call(call))
+            }
+            RefreshStep::Inputs => {
+                let inputs: RevisionInputs = child_answer::<_, InfoFlowError>(result)?;
+                let config = self.config.take().ok_or_else(unfinished)?;
+                let telemetry = TelemetryOperation::new(
+                    config,
+                    self.node_id,
+                    self.facts.clone(),
+                    inputs.held.clone(),
+                    self.clock.started(),
+                );
+                self.inputs = Some(inputs);
+                self.step = RefreshStep::Telemetry;
+                Ok(Next::Call(IoCall::child(telemetry)))
+            }
+            RefreshStep::Telemetry => self.revise(child_answer::<_, InfoFlowError>(result)?),
+            RefreshStep::Revise => {
+                // The publish never changes the row, so the revision's row is the committed one.
+                let written = child_answer::<InfoWritten, InfoWriteError>(result)?;
+                self.stored = written.document;
+                let publisher = self.publisher.take().ok_or_else(unfinished)?;
+                self.step = RefreshStep::Publish;
+                Ok(Next::Call(IoCall::child(publisher)))
+            }
+            RefreshStep::Publish => {
+                child_answer::<(), PublishInfoError>(result)?;
+                match self.stored.take() {
+                    Some(stored) if self.facts.serving.is_some() && self.eligible => {
+                        self.send(stored)
+                    }
+                    _ => Ok(Next::Done(())),
+                }
+            }
+            RefreshStep::Send => {
+                child_answer::<(), HeartbeatError>(result)?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.clock.stamp(now_ms);
+    }
 }
 
 impl RefreshInfoOperation {
@@ -397,106 +397,6 @@ impl RefreshInfoOperation {
     }
 }
 
-impl Operation for RefreshInfoOperation {
-    type Output = ();
-    type Error = InfoFlowError;
-
-    fn first(&mut self) -> Result<Next<()>, InfoFlowError> {
-        Ok(Next::Call(row_call(self.node_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, InfoFlowError> {
-        match self.step {
-            RefreshStep::Row => {
-                let Some(stored) = row_answer(result, self.node_id)? else {
-                    return Ok(Next::Done(()));
-                };
-                self.stored = Some(stored);
-                self.step = RefreshStep::Config;
-                Ok(Next::Call(config_call(self.realm_id)))
-            }
-            RefreshStep::Config => {
-                let config = config_answer(result)?;
-                self.eligible = advertises_executors(&config, self.node_id);
-                let publish = PublishInfoOperation::new(self.realm_id, self.node_id, true);
-                self.publisher = Some(publish.with_config(&config));
-                self.config = Some(config);
-                self.step = RefreshStep::Inputs;
-                let (stored, now_ms) = (self.stored.take(), self.clock.started());
-                let call = inputs_call(self.realm_id, stored.as_ref(), now_ms, &self.facts);
-                Ok(Next::Call(call))
-            }
-            RefreshStep::Inputs => {
-                let inputs: RevisionInputs = child_answer::<_, InfoFlowError>(result)?;
-                let config = self.config.take().ok_or_else(unfinished)?;
-                let telemetry = TelemetryOperation::new(
-                    config,
-                    self.node_id,
-                    self.facts.clone(),
-                    inputs.held.clone(),
-                    self.clock.started(),
-                );
-                self.inputs = Some(inputs);
-                self.step = RefreshStep::Telemetry;
-                Ok(Next::Call(IoCall::child(telemetry)))
-            }
-            RefreshStep::Telemetry => self.revise(child_answer::<_, InfoFlowError>(result)?),
-            RefreshStep::Revise => {
-                // The publish never changes the row, so the revision's row is the committed one.
-                let written = child_answer::<InfoWritten, InfoWriteError>(result)?;
-                self.stored = written.document;
-                let publisher = self.publisher.take().ok_or_else(unfinished)?;
-                self.step = RefreshStep::Publish;
-                Ok(Next::Call(IoCall::child(publisher)))
-            }
-            RefreshStep::Publish => {
-                child_answer::<(), PublishInfoError>(result)?;
-                match self.stored.take() {
-                    Some(stored) if self.facts.serving.is_some() && self.eligible => {
-                        self.send(stored)
-                    }
-                    _ => Ok(Next::Done(())),
-                }
-            }
-            RefreshStep::Send => {
-                child_answer::<(), HeartbeatError>(result)?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.clock.stamp(now_ms);
-    }
-}
-
-/// The report of the executions a departing node still holds capacity for. Their reservations
-/// stay in place: a departing node may neither erase them nor claim they ended.
-fn departure_report(inputs: &RevisionInputs, now_ms: u64) -> ComputeDepartureReport {
-    let mut unresolved: Vec<Ulid> = (inputs.held.iter())
-        .map(|record| record.execution_id)
-        .collect();
-    unresolved.sort_unstable();
-    let truncated = unresolved.len() > MAX_UNRESOLVED_EXECUTIONS;
-    unresolved.truncate(MAX_UNRESOLVED_EXECUTIONS);
-    ComputeDepartureReport {
-        departed_at_ms: now_ms,
-        membership_generation: inputs.epoch.membership_generation,
-        unresolved,
-        truncated,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DepartureStep {
-    Row,
-    Drain,
-    Inputs,
-    Report,
-    Revise,
-    Publish,
-}
-
 /// Applies an observed departure, or a return, to this node's compute plane. Departing stops
 /// offers and admissions and records reserved executions as unresolved without blocking removal;
 /// returning clears the flags. False when the state already matched or no row changed.
@@ -513,45 +413,14 @@ pub struct DepartureStateOperation {
     step: DepartureStep,
 }
 
-impl DepartureStateOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId, departing: bool, facts: NodeFacts) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            departing,
-            facts,
-            clock: FlowClock::default(),
-            stored: None,
-            draining: departing,
-            inputs: None,
-            step: DepartureStep::Row,
-        }
-    }
-
-    /// An operator drain outlives a placement observation: returning to the placement map must
-    /// not undrain a node somebody drained deliberately.
-    fn compare(&mut self) -> Result<Next<bool>, InfoFlowError> {
-        let stored = self.stored.take().ok_or_else(unfinished)?;
-        if stored.leaving == self.departing && stored.compute_draining == self.draining {
-            return Ok(Next::Done(false));
-        }
-        self.step = DepartureStep::Inputs;
-        let now_ms = self.clock.started();
-        let call = inputs_call(self.realm_id, Some(&stored), now_ms, &self.facts);
-        Ok(Next::Call(call))
-    }
-
-    fn revise(&mut self) -> Result<Next<bool>, InfoFlowError> {
-        let inputs = self.inputs.as_ref().ok_or_else(unfinished)?;
-        let change = InfoChange::Leaving {
-            leaving: self.departing,
-            reservation: inputs.reservation,
-            demand: inputs.demand.clone(),
-        };
-        self.step = DepartureStep::Revise;
-        let call = revise_call(self.realm_id, self.node_id, change, self.clock.latest_ms);
-        Ok(Next::Call(call))
-    }
+#[derive(Debug, PartialEq)]
+enum DepartureStep {
+    Row,
+    Drain,
+    Inputs,
+    Report,
+    Revise,
+    Publish,
 }
 
 impl Operation for DepartureStateOperation {
@@ -624,13 +493,45 @@ impl Operation for DepartureStateOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum DrainStep {
-    Flag,
-    Row,
-    Inputs,
-    Revise,
-    Publish,
+impl DepartureStateOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId, departing: bool, facts: NodeFacts) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            departing,
+            facts,
+            clock: FlowClock::default(),
+            stored: None,
+            draining: departing,
+            inputs: None,
+            step: DepartureStep::Row,
+        }
+    }
+
+    /// An operator drain outlives a placement observation: returning to the placement map must
+    /// not undrain a node somebody drained deliberately.
+    fn compare(&mut self) -> Result<Next<bool>, InfoFlowError> {
+        let stored = self.stored.take().ok_or_else(unfinished)?;
+        if stored.leaving == self.departing && stored.compute_draining == self.draining {
+            return Ok(Next::Done(false));
+        }
+        self.step = DepartureStep::Inputs;
+        let now_ms = self.clock.started();
+        let call = inputs_call(self.realm_id, Some(&stored), now_ms, &self.facts);
+        Ok(Next::Call(call))
+    }
+
+    fn revise(&mut self) -> Result<Next<bool>, InfoFlowError> {
+        let inputs = self.inputs.as_ref().ok_or_else(unfinished)?;
+        let change = InfoChange::Leaving {
+            leaving: self.departing,
+            reservation: inputs.reservation,
+            demand: inputs.demand.clone(),
+        };
+        self.step = DepartureStep::Revise;
+        let call = revise_call(self.realm_id, self.node_id, change, self.clock.latest_ms);
+        Ok(Next::Call(call))
+    }
 }
 
 /// Sets or clears the operator's own compute drain and republishes the advertisement. A drained
@@ -648,19 +549,13 @@ pub struct OperatorDrainOperation {
     step: DrainStep,
 }
 
-impl OperatorDrainOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId, draining: bool, facts: NodeFacts) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            draining,
-            facts,
-            clock: FlowClock::default(),
-            leaving: false,
-            reserved_count: 0,
-            step: DrainStep::Flag,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum DrainStep {
+    Flag,
+    Row,
+    Inputs,
+    Revise,
+    Publish,
 }
 
 impl Operation for OperatorDrainOperation {
@@ -736,6 +631,21 @@ impl Operation for OperatorDrainOperation {
     }
 }
 
+impl OperatorDrainOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId, draining: bool, facts: NodeFacts) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            draining,
+            facts,
+            clock: FlowClock::default(),
+            leaving: false,
+            reserved_count: 0,
+            step: DrainStep::Flag,
+        }
+    }
+}
+
 /// Reacts to an observed placement change: a placed node revalidates its inventory, one draining
 /// or no longer placed departs, blocking admission and recording copies unresolved. Compute
 /// follows the departure state as best effort because departure cannot block on it.
@@ -746,18 +656,6 @@ pub struct ObservePlacementOperation {
     now_ms: u64,
     facts: NodeFacts,
     scanned: Option<SubjectScanResult>,
-}
-
-impl ObservePlacementOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId, now_ms: u64, facts: NodeFacts) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            now_ms,
-            facts,
-            scanned: None,
-        }
-    }
 }
 
 impl Operation for ObservePlacementOperation {
@@ -792,6 +690,18 @@ impl Operation for ObservePlacementOperation {
     }
 }
 
+impl ObservePlacementOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId, now_ms: u64, facts: NodeFacts) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            now_ms,
+            facts,
+            scanned: None,
+        }
+    }
+}
+
 /// Local nonterminal demand merged with the fresh heartbeats of the other sync-eligible members.
 /// The bool flags an understated view: a truncated snapshot or a member without a fresh heartbeat.
 #[derive(Debug, PartialEq)]
@@ -801,23 +711,6 @@ pub struct GroupDemandOperation {
     group_id: GroupId,
     fresh: BTreeMap<NodeId, HeldHeartbeat>,
     members: Option<Vec<NodeId>>,
-}
-
-impl GroupDemandOperation {
-    pub fn new(
-        realm_id: RealmId,
-        node_id: NodeId,
-        group_id: GroupId,
-        fresh: BTreeMap<NodeId, HeldHeartbeat>,
-    ) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            group_id,
-            fresh,
-            members: None,
-        }
-    }
 }
 
 impl Operation for GroupDemandOperation {
@@ -844,6 +737,113 @@ impl Operation for GroupDemandOperation {
             &self.fresh,
             &self.group_id,
         )))
+    }
+}
+
+impl GroupDemandOperation {
+    pub fn new(
+        realm_id: RealmId,
+        node_id: NodeId,
+        group_id: GroupId,
+        fresh: BTreeMap<NodeId, HeldHeartbeat>,
+    ) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            group_id,
+            fresh,
+            members: None,
+        }
+    }
+}
+
+/// The runner's clock: the flow's start for its snapshots, the latest time for its revision.
+#[derive(Debug, Default, PartialEq)]
+struct FlowClock {
+    started_ms: Option<u64>,
+    latest_ms: u64,
+}
+
+impl FlowClock {
+    fn stamp(&mut self, now_ms: u64) {
+        self.started_ms.get_or_insert(now_ms);
+        self.latest_ms = now_ms;
+    }
+
+    fn started(&self) -> u64 {
+        self.started_ms.unwrap_or(self.latest_ms)
+    }
+}
+
+fn unfinished() -> InfoFlowError {
+    IoError::Unfinished.into()
+}
+
+fn config_call(realm_id: RealmId) -> IoCall {
+    IoCall::child(GetConfigOperation::new(realm_id))
+}
+
+fn config_answer(result: IoResult) -> Result<RealmConfigDocument, InfoFlowError> {
+    (result.child::<RealmConfigDocument, GetConfigError>()?).map_err(|error| {
+        InfoFlowError::Step(format!(
+            "failed to read realm config for node info: {error}"
+        ))
+    })
+}
+
+fn row_call(node_id: NodeId) -> IoCall {
+    IoCall::child(ReadInfoOperation::new(vec![node_id]))
+}
+
+fn row_answer(
+    result: IoResult,
+    node_id: NodeId,
+) -> Result<Option<NodeInfoDocument>, InfoFlowError> {
+    let mut rows = child_answer::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>(result)?;
+    Ok(rows.remove(&node_id))
+}
+
+fn inputs_call(
+    realm_id: RealmId,
+    stored: Option<&NodeInfoDocument>,
+    now_ms: u64,
+    facts: &NodeFacts,
+) -> IoCall {
+    let publisher_generation = stored
+        .map(|document| document.epoch.publisher_generation.saturating_add(1))
+        .unwrap_or(1);
+    IoCall::child(RevisionInputsOperation::new(
+        realm_id,
+        publisher_generation,
+        now_ms,
+        facts.serving,
+    ))
+}
+
+fn publish_call(realm_id: RealmId, node_id: NodeId, only_owed: bool) -> IoCall {
+    IoCall::child(PublishInfoOperation::new(realm_id, node_id, only_owed))
+}
+
+/// Applies `change` to the stored row in its own transaction, rerun after a lost conflict.
+fn revise_call(realm_id: RealmId, node_id: NodeId, change: InfoChange, now_ms: u64) -> IoCall {
+    let build = move || InfoWriteOperation::revise(realm_id, node_id, change.clone(), now_ms);
+    IoCall::retry_with(build, node_id.as_bytes())
+}
+
+/// The report of the executions a departing node still holds capacity for. Their reservations
+/// stay in place: a departing node may neither erase them nor claim they ended.
+fn departure_report(inputs: &RevisionInputs, now_ms: u64) -> ComputeDepartureReport {
+    let mut unresolved: Vec<Ulid> = (inputs.held.iter())
+        .map(|record| record.execution_id)
+        .collect();
+    unresolved.sort_unstable();
+    let truncated = unresolved.len() > MAX_UNRESOLVED_EXECUTIONS;
+    unresolved.truncate(MAX_UNRESOLVED_EXECUTIONS);
+    ComputeDepartureReport {
+        departed_at_ms: now_ms,
+        membership_generation: inputs.epoch.membership_generation,
+        unresolved,
+        truncated,
     }
 }
 

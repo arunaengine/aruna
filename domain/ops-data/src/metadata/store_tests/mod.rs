@@ -2,6 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+mod auth;
+mod effect;
+mod lifecycle;
+mod listing;
+mod versions;
+
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::ApplyRoCrateRequest;
@@ -43,9 +49,3 @@ fn graph_context(storage: StorageHandle, graph: GraphHandle) -> DriverContext {
         query_handle: None,
     }
 }
-
-mod auth;
-mod effect;
-mod lifecycle;
-mod listing;
-mod versions;

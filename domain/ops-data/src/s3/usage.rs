@@ -31,6 +31,11 @@ use thiserror::Error;
 use crate::distribution::inventory::{InventoryChange, InventoryError, InventoryUpdate};
 use aruna_core::rows::StagedCall;
 
+/// Debounce window for the coalesced node-usage snapshot publisher. `ShortenTimer`
+/// fires this long after a burst's first dirty write, so bursts collapse into one
+/// publish run with bounded latency.
+pub const SNAPSHOT_PUBLISH_DEBOUNCE: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Error, PartialEq)]
 pub enum UsageUpdateError {
     #[error("usage counter update received unexpected event: {0}")]
@@ -47,15 +52,6 @@ impl From<IoError> for UsageUpdateError {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum UsageUpdatePhase {
-    Pending,
-    Adding,
-    Writing,
-    Inventory,
-    Done,
-}
-
 /// Embeddable update of the maintained usage counters. Storage adds the deltas
 /// when the host's transaction commits, so counters stay atomic with the data
 /// and parallel writers of one group do not conflict on the counter rows.
@@ -70,144 +66,6 @@ pub struct UsageCounterUpdate {
     phase: UsageUpdatePhase,
     /// The id the dirty markers carry, given by the host when the update starts.
     generation: ulid::Ulid,
-}
-
-/// What a write does to the version rows of its bucket.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RowChange {
-    /// No row is added or removed, as when a row is replaced in place.
-    Kept,
-    AddedVersion,
-    AddedMarker,
-    RemovedVersion,
-    RemovedMarker,
-    /// A marker row replaced in place by a version row of the same id.
-    MarkerToVersion,
-    VersionToMarker,
-}
-
-impl RowChange {
-    /// Writing a row, a delete marker or not, where the version id may already have one;
-    /// `existing` says whether that row is a delete marker.
-    pub fn written(existing: Option<bool>, marker: bool) -> Self {
-        match (existing, marker) {
-            (None, false) => Self::AddedVersion,
-            (None, true) => Self::AddedMarker,
-            (Some(true), false) => Self::MarkerToVersion,
-            (Some(false), true) => Self::VersionToMarker,
-            (Some(_), _) => Self::Kept,
-        }
-    }
-
-    fn delta(self) -> BucketDelta {
-        let (versions, delete_markers) = match self {
-            Self::Kept => (0, 0),
-            Self::AddedVersion => (1, 0),
-            Self::AddedMarker => (0, 1),
-            Self::RemovedVersion => (-1, 0),
-            Self::RemovedMarker => (0, -1),
-            Self::MarkerToVersion => (1, -1),
-            Self::VersionToMarker => (-1, 1),
-        };
-        BucketDelta {
-            versions,
-            delete_markers,
-            ..Default::default()
-        }
-    }
-}
-
-/// One physical copy's contribution to the stored counters, booked against one shard.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StoredDelta {
-    pub shard: usize,
-    pub backend: BackendRef,
-    pub blobs: i128,
-    pub bytes: i128,
-}
-
-impl StoredDelta {
-    pub fn new(blake3: [u8; 32], backend: BackendRef, blobs: i128, bytes: i128) -> Self {
-        Self {
-            shard: shard_for_hash(&blake3),
-            backend,
-            blobs,
-            bytes,
-        }
-    }
-
-    /// A Pithos archive is booked against the shard of its archive id, a plain copy against the
-    /// shard of its content hash. `None` for a plain copy without a hash.
-    pub fn of_copy(location: &BackendLocation, blobs: i128, bytes: i128) -> Option<Self> {
-        let shard = match &location.format.layout {
-            StoredLayout::Pithos(_) => shard_for_archive(location.ulid),
-            StoredLayout::Raw
-            | StoredLayout::Frames(_)
-            | StoredLayout::FramedPart(_)
-            | StoredLayout::Plain(_) => shard_for_hash(location.get_blake3()?.try_into().ok()?),
-        };
-        Some(Self {
-            shard,
-            backend: location.backend.clone(),
-            blobs,
-            bytes,
-        })
-    }
-
-    /// Credit for a copy a write newly created, in stored bytes. An adopted copy
-    /// adds nothing, so its update never joins the counter rows to the transaction.
-    pub fn for_location(location: &BackendLocation, new_blob: bool) -> Option<Self> {
-        let bytes = match new_blob {
-            true => i128::from(location.stored_size()),
-            false => 0,
-        };
-        Self::of_copy(location, i128::from(new_blob), bytes)
-    }
-
-    /// The global hash shard carries both stored counters; the backend row
-    /// carries bytes alone, which is all quota admission reads.
-    fn entries(&self) -> Vec<(Vec<u8>, UsageDelta)> {
-        if self.blobs == 0 && self.bytes == 0 {
-            return Vec::new();
-        }
-        vec![
-            (
-                global_shard_key(self.shard),
-                UsageDelta {
-                    stored_blobs: self.blobs,
-                    stored_bytes: self.bytes,
-                    ..Default::default()
-                },
-            ),
-            (
-                usage_backend_key(&self.backend, self.shard),
-                UsageDelta {
-                    stored_bytes: self.bytes,
-                    ..Default::default()
-                },
-            ),
-        ]
-    }
-}
-
-fn merge_entry(entries: &mut Vec<(Vec<u8>, UsageDelta)>, key: Vec<u8>, delta: UsageDelta) {
-    match entries.iter_mut().find(|(existing, _)| *existing == key) {
-        Some((_, existing)) => *existing = existing.merge(delta),
-        None => entries.push((key, delta)),
-    }
-}
-
-/// Counts `uploads` more or fewer open uploads of `bucket` when the transaction commits.
-pub fn upload_count(bucket: &str, uploads: i128) -> IoCall {
-    let delta = BucketDelta {
-        open_uploads: uploads,
-        ..Default::default()
-    };
-    IoCall::AddUsage {
-        space: USAGE_STATS_KEYSPACE,
-        deltas: Vec::new(),
-        buckets: vec![(usage_bucket_key(bucket).into(), delta)],
-    }
 }
 
 impl UsageCounterUpdate {
@@ -403,18 +261,122 @@ impl UsageCounterUpdate {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum QuotaGatePhase {
-    Pending,
-    ReadMarker,
-    /// While a rebuild runs, whether complete counters exist from an earlier one.
-    ReadComplete,
-    ReadRealmConfig,
-    ReadLocal,
-    ScanRemote,
-    /// Whether this node's own share may have shrunk since its last publish.
-    ReadDirty,
-    Done,
+/// What a write does to the version rows of its bucket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowChange {
+    /// No row is added or removed, as when a row is replaced in place.
+    Kept,
+    AddedVersion,
+    AddedMarker,
+    RemovedVersion,
+    RemovedMarker,
+    /// A marker row replaced in place by a version row of the same id.
+    MarkerToVersion,
+    VersionToMarker,
+}
+
+impl RowChange {
+    /// Writing a row, a delete marker or not, where the version id may already have one;
+    /// `existing` says whether that row is a delete marker.
+    pub fn written(existing: Option<bool>, marker: bool) -> Self {
+        match (existing, marker) {
+            (None, false) => Self::AddedVersion,
+            (None, true) => Self::AddedMarker,
+            (Some(true), false) => Self::MarkerToVersion,
+            (Some(false), true) => Self::VersionToMarker,
+            (Some(_), _) => Self::Kept,
+        }
+    }
+
+    fn delta(self) -> BucketDelta {
+        let (versions, delete_markers) = match self {
+            Self::Kept => (0, 0),
+            Self::AddedVersion => (1, 0),
+            Self::AddedMarker => (0, 1),
+            Self::RemovedVersion => (-1, 0),
+            Self::RemovedMarker => (0, -1),
+            Self::MarkerToVersion => (1, -1),
+            Self::VersionToMarker => (-1, 1),
+        };
+        BucketDelta {
+            versions,
+            delete_markers,
+            ..Default::default()
+        }
+    }
+}
+
+/// One physical copy's contribution to the stored counters, booked against one shard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredDelta {
+    pub shard: usize,
+    pub backend: BackendRef,
+    pub blobs: i128,
+    pub bytes: i128,
+}
+
+impl StoredDelta {
+    pub fn new(blake3: [u8; 32], backend: BackendRef, blobs: i128, bytes: i128) -> Self {
+        Self {
+            shard: shard_for_hash(&blake3),
+            backend,
+            blobs,
+            bytes,
+        }
+    }
+
+    /// A Pithos archive is booked against the shard of its archive id, a plain copy against the
+    /// shard of its content hash. `None` for a plain copy without a hash.
+    pub fn of_copy(location: &BackendLocation, blobs: i128, bytes: i128) -> Option<Self> {
+        let shard = match &location.format.layout {
+            StoredLayout::Pithos(_) => shard_for_archive(location.ulid),
+            StoredLayout::Raw
+            | StoredLayout::Frames(_)
+            | StoredLayout::FramedPart(_)
+            | StoredLayout::Plain(_) => shard_for_hash(location.get_blake3()?.try_into().ok()?),
+        };
+        Some(Self {
+            shard,
+            backend: location.backend.clone(),
+            blobs,
+            bytes,
+        })
+    }
+
+    /// Credit for a copy a write newly created, in stored bytes. An adopted copy
+    /// adds nothing, so its update never joins the counter rows to the transaction.
+    pub fn for_location(location: &BackendLocation, new_blob: bool) -> Option<Self> {
+        let bytes = match new_blob {
+            true => i128::from(location.stored_size()),
+            false => 0,
+        };
+        Self::of_copy(location, i128::from(new_blob), bytes)
+    }
+
+    /// The global hash shard carries both stored counters; the backend row
+    /// carries bytes alone, which is all quota admission reads.
+    fn entries(&self) -> Vec<(Vec<u8>, UsageDelta)> {
+        if self.blobs == 0 && self.bytes == 0 {
+            return Vec::new();
+        }
+        vec![
+            (
+                global_shard_key(self.shard),
+                UsageDelta {
+                    stored_blobs: self.blobs,
+                    stored_bytes: self.bytes,
+                    ..Default::default()
+                },
+            ),
+            (
+                usage_backend_key(&self.backend, self.shard),
+                UsageDelta {
+                    stored_bytes: self.bytes,
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -676,12 +638,6 @@ impl QuotaGate {
 #[derive(Debug, Default, PartialEq)]
 pub struct UsageCompleteOperation;
 
-impl UsageCompleteOperation {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 impl Operation for UsageCompleteOperation {
     type Output = bool;
     type Error = StorageError;
@@ -694,6 +650,12 @@ impl Operation for UsageCompleteOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, StorageError> {
         Ok(Next::Done(result.value()?.is_none()))
+    }
+}
+
+impl UsageCompleteOperation {
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -718,16 +680,6 @@ pub struct LoadCountersOperation {
     key: Vec<u8>,
 }
 
-impl LoadCountersOperation {
-    pub fn new(key: Vec<u8>) -> Self {
-        Self { key }
-    }
-
-    fn is_global(&self) -> bool {
-        self.key.as_slice() == USAGE_GLOBAL_KEY
-    }
-}
-
 impl Operation for LoadCountersOperation {
     type Output = UsageCounters;
     type Error = LoadCountersError;
@@ -749,6 +701,92 @@ impl Operation for LoadCountersOperation {
             None => UsageCounters::default(),
         };
         Ok(Next::Done(counters))
+    }
+}
+
+impl LoadCountersOperation {
+    pub fn new(key: Vec<u8>) -> Self {
+        Self { key }
+    }
+
+    fn is_global(&self) -> bool {
+        self.key.as_slice() == USAGE_GLOBAL_KEY
+    }
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum MarkDirtyError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("unexpected event while marking usage for a publish: {0}")]
+    UnexpectedEvent(&'static str),
+}
+
+impl From<IoError> for MarkDirtyError {
+    fn from(error: IoError) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+/// Marks groups and the global for the next usage publish, then schedules that publish; the
+/// wake form only schedules the publish that consumes markers a caller already committed.
+/// Scheduling is best effort: a refused timer still ends the run.
+#[derive(Debug, PartialEq)]
+pub struct MarkDirtyOperation {
+    writes: Option<Vec<(&'static str, Key, Value)>>,
+    marking: bool,
+}
+
+impl Operation for MarkDirtyOperation {
+    type Output = ();
+    type Error = MarkDirtyError;
+
+    fn first(&mut self) -> Result<Next<()>, MarkDirtyError> {
+        let Some(writes) = self.writes.take() else {
+            return Ok(Next::Call(schedule_snapshot_publish().into()));
+        };
+        self.marking = true;
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, MarkDirtyError> {
+        if std::mem::take(&mut self.marking) {
+            result.done()?;
+            return Ok(Next::Call(schedule_snapshot_publish().into()));
+        }
+        match result.event()? {
+            Event::Task(_) => Ok(Next::Done(())),
+            other => Err(MarkDirtyError::UnexpectedEvent(other.label())),
+        }
+    }
+}
+
+impl MarkDirtyOperation {
+    pub fn new(groups: impl IntoIterator<Item = GroupId>, generation: ulid::Ulid) -> Self {
+        Self {
+            writes: Some(dirty_rows(groups, generation)),
+            marking: false,
+        }
+    }
+
+    pub fn wake() -> Self {
+        Self {
+            writes: None,
+            marking: false,
+        }
+    }
+}
+
+/// Counts `uploads` more or fewer open uploads of `bucket` when the transaction commits.
+pub fn upload_count(bucket: &str, uploads: i128) -> IoCall {
+    let delta = BucketDelta {
+        open_uploads: uploads,
+        ..Default::default()
+    };
+    IoCall::AddUsage {
+        space: USAGE_STATS_KEYSPACE,
+        deltas: Vec::new(),
+        buckets: vec![(usage_bucket_key(bucket).into(), delta)],
     }
 }
 
@@ -779,11 +817,6 @@ where
     Ok(total)
 }
 
-/// Debounce window for the coalesced node-usage snapshot publisher. `ShortenTimer`
-/// fires this long after a burst's first dirty write, so bursts collapse into one
-/// publish run with bounded latency.
-pub const SNAPSHOT_PUBLISH_DEBOUNCE: Duration = Duration::from_secs(2);
-
 /// Schedules (or shortens toward) the debounced snapshot publish task.
 pub fn schedule_snapshot_publish() -> Effect {
     Effect::Task(TaskEffect::ShortenTimer {
@@ -808,66 +841,33 @@ pub fn dirty_rows(
     rows
 }
 
-#[derive(Debug, Error, PartialEq)]
-pub enum MarkDirtyError {
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    #[error("unexpected event while marking usage for a publish: {0}")]
-    UnexpectedEvent(&'static str),
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UsageUpdatePhase {
+    Pending,
+    Adding,
+    Writing,
+    Inventory,
+    Done,
 }
 
-impl From<IoError> for MarkDirtyError {
-    fn from(error: IoError) -> Self {
-        Self::Storage(error.into())
-    }
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum QuotaGatePhase {
+    Pending,
+    ReadMarker,
+    /// While a rebuild runs, whether complete counters exist from an earlier one.
+    ReadComplete,
+    ReadRealmConfig,
+    ReadLocal,
+    ScanRemote,
+    /// Whether this node's own share may have shrunk since its last publish.
+    ReadDirty,
+    Done,
 }
 
-/// Marks groups and the global for the next usage publish, then schedules that publish; the
-/// wake form only schedules the publish that consumes markers a caller already committed.
-/// Scheduling is best effort: a refused timer still ends the run.
-#[derive(Debug, PartialEq)]
-pub struct MarkDirtyOperation {
-    writes: Option<Vec<(&'static str, Key, Value)>>,
-    marking: bool,
-}
-
-impl MarkDirtyOperation {
-    pub fn new(groups: impl IntoIterator<Item = GroupId>, generation: ulid::Ulid) -> Self {
-        Self {
-            writes: Some(dirty_rows(groups, generation)),
-            marking: false,
-        }
-    }
-
-    pub fn wake() -> Self {
-        Self {
-            writes: None,
-            marking: false,
-        }
-    }
-}
-
-impl Operation for MarkDirtyOperation {
-    type Output = ();
-    type Error = MarkDirtyError;
-
-    fn first(&mut self) -> Result<Next<()>, MarkDirtyError> {
-        let Some(writes) = self.writes.take() else {
-            return Ok(Next::Call(schedule_snapshot_publish().into()));
-        };
-        self.marking = true;
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, MarkDirtyError> {
-        if std::mem::take(&mut self.marking) {
-            result.done()?;
-            return Ok(Next::Call(schedule_snapshot_publish().into()));
-        }
-        match result.event()? {
-            Event::Task(_) => Ok(Next::Done(())),
-            other => Err(MarkDirtyError::UnexpectedEvent(other.label())),
-        }
+fn merge_entry(entries: &mut Vec<(Vec<u8>, UsageDelta)>, key: Vec<u8>, delta: UsageDelta) {
+    match entries.iter_mut().find(|(existing, _)| *existing == key) {
+        Some((_, existing)) => *existing = existing.merge(delta),
+        None => entries.push((key, delta)),
     }
 }
 

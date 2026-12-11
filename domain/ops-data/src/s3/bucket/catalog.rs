@@ -40,58 +40,10 @@ pub enum CatalogError {
     Delete(DeleteObjectError),
 }
 
-fn unreadable(error: impl ToString) -> CatalogError {
-    CatalogError::Unreadable(error.to_string())
-}
-
 impl From<IoError> for CatalogError {
     fn from(error: IoError) -> Self {
         unreadable(error)
     }
-}
-
-/// Rows a fenced write requires as read, and the rows it records its version in.
-#[derive(Debug, PartialEq)]
-struct Fence {
-    guards: Vec<(&'static str, Key, Option<Value>)>,
-    receipts: Vec<(&'static str, Key)>,
-}
-
-/// The guard that the namespace marker still reads `marker`, and the receipt that advances it.
-fn marker_fence(bucket: &str, namespace: &str, marker: Option<Value>) -> Fence {
-    let key: Key = namespace_marker(bucket, namespace).into();
-    let space = TABLE_MARKER_KEYSPACE;
-    Fence {
-        guards: vec![(space, key.clone(), marker)],
-        receipts: vec![(space, key)],
-    }
-}
-
-/// Whether a lookup found a live version; a failed read is never an answer.
-fn live(result: IoResult) -> Result<bool, CatalogError> {
-    match result
-        .child::<FoundVersion, VersionLookupError>()
-        .map_err(unreadable)?
-    {
-        Ok(_) => Ok(true),
-        Err(
-            VersionLookupError::NoSuchKey
-            | VersionLookupError::NoSuchVersion
-            | VersionLookupError::DeleteMarker,
-        ) => Ok(false),
-        Err(error) => Err(unreadable(error)),
-    }
-}
-
-fn lookup(bucket: &str, key: String) -> IoCall {
-    IoCall::child(VersionLookup::new(bucket.to_string(), key, None, false))
-}
-
-#[derive(Debug, PartialEq)]
-enum CreateStep {
-    Marker,
-    Namespace,
-    Put,
 }
 
 /// Creates a namespace file, or a table pointer inside a live namespace, create-only and guarded
@@ -108,42 +60,14 @@ pub struct CreateTableOperation {
     step: CreateStep,
 }
 
-type CreateTurn = Result<Next<PutObjectResult>, CatalogError>;
-
-impl CreateTableOperation {
-    /// Creates the pointer `put` writes for `namespace.table`.
-    pub fn new((bucket, namespace, table): (&str, &str, &str), put: PutObjectOperation) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            namespace: namespace.to_string(),
-            name: format!("{namespace}.{table}"),
-            put: Some(put),
-            needs_namespace: true,
-            marker: None,
-            step: CreateStep::Marker,
-        }
-    }
-
-    /// Creates the namespace file `put` writes.
-    pub fn namespace((bucket, namespace): (&str, &str), put: PutObjectOperation) -> Self {
-        Self {
-            name: format!("namespace {namespace}"),
-            needs_namespace: false,
-            ..Self::new((bucket, namespace, ""), put)
-        }
-    }
-
-    fn put(&mut self) -> CreateTurn {
-        let put = self
-            .put
-            .take()
-            .ok_or_else(|| unreadable("the create already ran"))?;
-        let fence = marker_fence(&self.bucket, &self.namespace, self.marker.take());
-        let put = put.create_only().with_fence(fence.guards, fence.receipts);
-        self.step = CreateStep::Put;
-        Ok(Next::Call(IoCall::child(put)))
-    }
+#[derive(Debug, PartialEq)]
+enum CreateStep {
+    Marker,
+    Namespace,
+    Put,
 }
+
+type CreateTurn = Result<Next<PutObjectResult>, CatalogError>;
 
 impl Operation for CreateTableOperation {
     type Output = PutObjectResult;
@@ -187,6 +111,41 @@ impl Operation for CreateTableOperation {
     }
 }
 
+impl CreateTableOperation {
+    /// Creates the pointer `put` writes for `namespace.table`.
+    pub fn new((bucket, namespace, table): (&str, &str, &str), put: PutObjectOperation) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            namespace: namespace.to_string(),
+            name: format!("{namespace}.{table}"),
+            put: Some(put),
+            needs_namespace: true,
+            marker: None,
+            step: CreateStep::Marker,
+        }
+    }
+
+    /// Creates the namespace file `put` writes.
+    pub fn namespace((bucket, namespace): (&str, &str), put: PutObjectOperation) -> Self {
+        Self {
+            name: format!("namespace {namespace}"),
+            needs_namespace: false,
+            ..Self::new((bucket, namespace, ""), put)
+        }
+    }
+
+    fn put(&mut self) -> CreateTurn {
+        let put = self
+            .put
+            .take()
+            .ok_or_else(|| unreadable("the create already ran"))?;
+        let fence = marker_fence(&self.bucket, &self.namespace, self.marker.take());
+        let put = put.create_only().with_fence(fence.guards, fence.receipts);
+        self.step = CreateStep::Put;
+        Ok(Next::Call(IoCall::child(put)))
+    }
+}
+
 /// Drops a table by covering its pointer with the prepared `delete`, retiring the whole
 /// incarnation in the same transaction; its files go only after the grace.
 #[derive(Debug, PartialEq)]
@@ -196,29 +155,6 @@ pub struct DropTableOperation {
     delete: Option<DeleteObjectOperation>,
     now_ms: u64,
     ids: IdMint,
-}
-
-impl DropTableOperation {
-    pub fn new(bucket: &str, entry: RetirementEntry, delete: DeleteObjectOperation) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            entry,
-            delete: Some(delete),
-            now_ms: 0,
-            ids: IdMint::default(),
-        }
-    }
-}
-
-fn deleted(result: IoResult) -> Result<Next<DeleteObjectResult>, CatalogError> {
-    match result.child::<DeleteObjectResult, DeleteObjectError>() {
-        Ok(Ok(done)) => Ok(Next::Done(done)),
-        Ok(Err(DeleteObjectError::FenceTaken | DeleteObjectError::VersionChanged)) => {
-            Err(CatalogError::Raced)
-        }
-        Ok(Err(error)) => Err(CatalogError::Delete(error)),
-        Err(error) => Err(unreadable(error)),
-    }
 }
 
 impl Operation for DropTableOperation {
@@ -252,12 +188,16 @@ impl Operation for DropTableOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum DropStep {
-    Marker,
-    List,
-    Pointer(String),
-    Delete,
+impl DropTableOperation {
+    pub fn new(bucket: &str, entry: RetirementEntry, delete: DeleteObjectOperation) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            entry,
+            delete: Some(delete),
+            now_ms: 0,
+            ids: IdMint::default(),
+        }
+    }
 }
 
 /// Drops an empty namespace with the prepared `delete`. The marker read first guards the
@@ -273,7 +213,56 @@ pub struct DropNamespaceOperation {
     step: DropStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum DropStep {
+    Marker,
+    List,
+    Pointer(String),
+    Delete,
+}
+
 type DropTurn = Result<Next<DeleteObjectResult>, CatalogError>;
+
+impl Operation for DropNamespaceOperation {
+    type Output = DeleteObjectResult;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> DropTurn {
+        let read = ReadMarkerOperation::new(&self.bucket, &self.namespace);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> DropTurn {
+        match std::mem::replace(&mut self.step, DropStep::Delete) {
+            DropStep::Marker => {
+                let marker = result.child::<Option<Value>, ReadTableError>();
+                self.marker = marker.map_err(unreadable)?.map_err(unreadable)?;
+                self.list(None)
+            }
+            DropStep::List => {
+                let listed = result.child::<ListBucketResult, ListBucketError>();
+                let listed = listed.map_err(unreadable)?.map_err(unreadable)?;
+                let folder = self.folder();
+                let names = listed.common_prefixes.iter();
+                let names = names.filter_map(|name| name.strip_prefix(&folder)?.strip_suffix('/'));
+                self.tables
+                    .extend(names.filter(|name| valid_name(name)).map(str::to_string));
+                match listed.continuation_token {
+                    Some(token) => self.list(Some(token)),
+                    None => self.next_table(),
+                }
+            }
+            DropStep::Pointer(table) => match live(result)? {
+                true => Err(CatalogError::NotEmpty {
+                    namespace: self.namespace.clone(),
+                    table,
+                }),
+                false => self.next_table(),
+            },
+            DropStep::Delete => deleted(result),
+        }
+    }
+}
 
 impl DropNamespaceOperation {
     pub fn new(
@@ -328,45 +317,56 @@ impl DropNamespaceOperation {
     }
 }
 
-impl Operation for DropNamespaceOperation {
-    type Output = DeleteObjectResult;
-    type Error = CatalogError;
+/// Rows a fenced write requires as read, and the rows it records its version in.
+#[derive(Debug, PartialEq)]
+struct Fence {
+    guards: Vec<(&'static str, Key, Option<Value>)>,
+    receipts: Vec<(&'static str, Key)>,
+}
 
-    fn first(&mut self) -> DropTurn {
-        let read = ReadMarkerOperation::new(&self.bucket, &self.namespace);
-        Ok(Next::Call(IoCall::child(read)))
+/// Whether a lookup found a live version; a failed read is never an answer.
+fn live(result: IoResult) -> Result<bool, CatalogError> {
+    match result
+        .child::<FoundVersion, VersionLookupError>()
+        .map_err(unreadable)?
+    {
+        Ok(_) => Ok(true),
+        Err(
+            VersionLookupError::NoSuchKey
+            | VersionLookupError::NoSuchVersion
+            | VersionLookupError::DeleteMarker,
+        ) => Ok(false),
+        Err(error) => Err(unreadable(error)),
     }
+}
 
-    fn next(&mut self, result: IoResult) -> DropTurn {
-        match std::mem::replace(&mut self.step, DropStep::Delete) {
-            DropStep::Marker => {
-                let marker = result.child::<Option<Value>, ReadTableError>();
-                self.marker = marker.map_err(unreadable)?.map_err(unreadable)?;
-                self.list(None)
-            }
-            DropStep::List => {
-                let listed = result.child::<ListBucketResult, ListBucketError>();
-                let listed = listed.map_err(unreadable)?.map_err(unreadable)?;
-                let folder = self.folder();
-                let names = listed.common_prefixes.iter();
-                let names = names.filter_map(|name| name.strip_prefix(&folder)?.strip_suffix('/'));
-                self.tables
-                    .extend(names.filter(|name| valid_name(name)).map(str::to_string));
-                match listed.continuation_token {
-                    Some(token) => self.list(Some(token)),
-                    None => self.next_table(),
-                }
-            }
-            DropStep::Pointer(table) => match live(result)? {
-                true => Err(CatalogError::NotEmpty {
-                    namespace: self.namespace.clone(),
-                    table,
-                }),
-                false => self.next_table(),
-            },
-            DropStep::Delete => deleted(result),
+fn lookup(bucket: &str, key: String) -> IoCall {
+    IoCall::child(VersionLookup::new(bucket.to_string(), key, None, false))
+}
+
+/// The guard that the namespace marker still reads `marker`, and the receipt that advances it.
+fn marker_fence(bucket: &str, namespace: &str, marker: Option<Value>) -> Fence {
+    let key: Key = namespace_marker(bucket, namespace).into();
+    let space = TABLE_MARKER_KEYSPACE;
+    Fence {
+        guards: vec![(space, key.clone(), marker)],
+        receipts: vec![(space, key)],
+    }
+}
+
+fn deleted(result: IoResult) -> Result<Next<DeleteObjectResult>, CatalogError> {
+    match result.child::<DeleteObjectResult, DeleteObjectError>() {
+        Ok(Ok(done)) => Ok(Next::Done(done)),
+        Ok(Err(DeleteObjectError::FenceTaken | DeleteObjectError::VersionChanged)) => {
+            Err(CatalogError::Raced)
         }
+        Ok(Err(error)) => Err(CatalogError::Delete(error)),
+        Err(error) => Err(unreadable(error)),
     }
+}
+
+fn unreadable(error: impl ToString) -> CatalogError {
+    CatalogError::Unreadable(error.to_string())
 }
 
 #[cfg(test)]

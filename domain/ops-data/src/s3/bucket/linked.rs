@@ -69,18 +69,160 @@ impl From<IoError> for LinkedError {
     }
 }
 
-/// The rows a bucket job change reads, in this order.
-fn reads(bucket: &str) -> Vec<(&'static str, Key)> {
-    let key: Key = bucket.as_bytes().to_vec().into();
-    [
-        S3_BUCKET_KEYSPACE,
-        BUCKET_ENCRYPTION_KEYSPACE,
-        LINKED_JOB_KEYSPACE,
-        COMPRESSION_MIGRATION_KEYSPACE,
-        RENAME_MOVE_KEYSPACE,
-    ]
-    .map(|space| (space, key.clone()))
-    .into()
+/// Applies one action to the bucket's job in one transaction and wakes the worker for a job
+/// that runs again, once the change committed.
+#[derive(Debug, PartialEq)]
+pub struct BucketJobOperation {
+    bucket: String,
+    group_id: GroupId,
+    action: LinkedAction,
+    now_ms: u64,
+    state: ControlState,
+    writes: Vec<(&'static str, Key, Value)>,
+    output: Option<BucketJob>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlState {
+    Read,
+    Delete,
+    Write,
+}
+
+type ControlStep = Result<Next<BucketJob>, LinkedError>;
+
+impl Operation for BucketJobOperation {
+    type Output = BucketJob;
+    type Error = LinkedError;
+
+    fn first(&mut self) -> ControlStep {
+        Ok(Next::Call(IoCall::Read(reads(&self.bucket))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ControlStep {
+        match self.state {
+            ControlState::Read => self.read(result.values()?),
+            ControlState::Delete => {
+                result.done()?;
+                self.state = ControlState::Write;
+                Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
+            }
+            ControlState::Write => {
+                result.done()?;
+                self.finish()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl BucketJobOperation {
+    pub fn new(bucket: String, group_id: GroupId, action: LinkedAction, now_ms: u64) -> Self {
+        Self {
+            bucket,
+            group_id,
+            action,
+            now_ms,
+            state: ControlState::Read,
+            writes: Vec::new(),
+            output: None,
+        }
+    }
+
+    fn read(&mut self, values: Vec<Option<Value>>) -> ControlStep {
+        let rows = Rows::parse(values)?;
+        let (writes, deletes, job) =
+            decide(rows, &self.bucket, self.group_id, &self.action, self.now_ms)?;
+        self.writes = writes;
+        self.output = Some(job);
+        self.state = ControlState::Delete;
+        Ok(Next::Call(IoCall::Delete(deletes)))
+    }
+
+    /// The job left, with the worker's wake after the commit unless the job only paused. An
+    /// abort wakes the worker too, which ends an aborted rename.
+    fn finish(&mut self) -> ControlStep {
+        let output = self.output.take().ok_or(IoError::Unfinished)?;
+        if matches!(self.action, LinkedAction::Pause) {
+            return Ok(Next::Done(output));
+        }
+        let wake = TaskEffect::ShortenTimer {
+            key: TaskKey::MigrateCompression,
+            after: Duration::ZERO,
+        };
+        let calls = vec![IoCall::Effect(Box::new(Effect::Task(wake)))];
+        Ok(Next::Then { output, calls })
+    }
+}
+
+/// The job of a bucket as stored: the running one, else the one started last.
+#[derive(Debug, PartialEq)]
+pub struct ShownJobOperation {
+    bucket: String,
+}
+
+impl Operation for ShownJobOperation {
+    type Output = Option<BucketJob>;
+    type Error = LinkedError;
+
+    fn first(&mut self) -> Result<Next<Option<BucketJob>>, LinkedError> {
+        let mut reads = reads(&self.bucket);
+        reads.drain(..2);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<BucketJob>>, LinkedError> {
+        Ok(Next::Done(shown_job(result.values()?)?))
+    }
+}
+
+impl ShownJobOperation {
+    pub fn new(bucket: &str) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+        }
+    }
+}
+
+/// The files the rename of the move started at `started_at_ms` planned to rename; `None` when
+/// none was stored for that move.
+#[derive(Debug, PartialEq)]
+pub struct RenameTotalOperation {
+    bucket: String,
+    started_at_ms: u64,
+}
+
+impl Operation for RenameTotalOperation {
+    type Output = Option<u64>;
+    type Error = LinkedError;
+
+    fn first(&mut self) -> Result<Next<Option<u64>>, LinkedError> {
+        let key: Key = self.bucket.as_bytes().to_vec().into();
+        Ok(Next::Call(IoCall::Read(vec![(RENAME_TOTAL_KEYSPACE, key)])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, LinkedError> {
+        let row = result
+            .value()?
+            .as_deref()
+            .map(RenameTotal::from_bytes)
+            .transpose()?;
+        Ok(Next::Done(
+            row.and_then(|row| row.for_move(self.started_at_ms)),
+        ))
+    }
+}
+
+impl RenameTotalOperation {
+    pub fn new(bucket: &str, started_at_ms: u64) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            started_at_ms,
+        }
+    }
 }
 
 /// The rows of a bucket the job change decides on.
@@ -129,6 +271,20 @@ type Decided = (
     Vec<(&'static str, Key)>,
     BucketJob,
 );
+
+/// The rows a bucket job change reads, in this order.
+fn reads(bucket: &str) -> Vec<(&'static str, Key)> {
+    let key: Key = bucket.as_bytes().to_vec().into();
+    [
+        S3_BUCKET_KEYSPACE,
+        BUCKET_ENCRYPTION_KEYSPACE,
+        LINKED_JOB_KEYSPACE,
+        COMPRESSION_MIGRATION_KEYSPACE,
+        RENAME_MOVE_KEYSPACE,
+    ]
+    .map(|space| (space, key.clone()))
+    .into()
+}
 
 fn decide(
     rows: Rows,
@@ -202,124 +358,6 @@ fn decide(
     Ok((writes, Vec::new(), BucketJob::Rename(migration, request)))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ControlState {
-    Read,
-    Delete,
-    Write,
-}
-
-type ControlStep = Result<Next<BucketJob>, LinkedError>;
-
-/// Applies one action to the bucket's job in one transaction and wakes the worker for a job
-/// that runs again, once the change committed.
-#[derive(Debug, PartialEq)]
-pub struct BucketJobOperation {
-    bucket: String,
-    group_id: GroupId,
-    action: LinkedAction,
-    now_ms: u64,
-    state: ControlState,
-    writes: Vec<(&'static str, Key, Value)>,
-    output: Option<BucketJob>,
-}
-
-impl BucketJobOperation {
-    pub fn new(bucket: String, group_id: GroupId, action: LinkedAction, now_ms: u64) -> Self {
-        Self {
-            bucket,
-            group_id,
-            action,
-            now_ms,
-            state: ControlState::Read,
-            writes: Vec::new(),
-            output: None,
-        }
-    }
-
-    fn read(&mut self, values: Vec<Option<Value>>) -> ControlStep {
-        let rows = Rows::parse(values)?;
-        let (writes, deletes, job) =
-            decide(rows, &self.bucket, self.group_id, &self.action, self.now_ms)?;
-        self.writes = writes;
-        self.output = Some(job);
-        self.state = ControlState::Delete;
-        Ok(Next::Call(IoCall::Delete(deletes)))
-    }
-
-    /// The job left, with the worker's wake after the commit unless the job only paused. An
-    /// abort wakes the worker too, which ends an aborted rename.
-    fn finish(&mut self) -> ControlStep {
-        let output = self.output.take().ok_or(IoError::Unfinished)?;
-        if matches!(self.action, LinkedAction::Pause) {
-            return Ok(Next::Done(output));
-        }
-        let wake = TaskEffect::ShortenTimer {
-            key: TaskKey::MigrateCompression,
-            after: Duration::ZERO,
-        };
-        let calls = vec![IoCall::Effect(Box::new(Effect::Task(wake)))];
-        Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for BucketJobOperation {
-    type Output = BucketJob;
-    type Error = LinkedError;
-
-    fn first(&mut self) -> ControlStep {
-        Ok(Next::Call(IoCall::Read(reads(&self.bucket))))
-    }
-
-    fn next(&mut self, result: IoResult) -> ControlStep {
-        match self.state {
-            ControlState::Read => self.read(result.values()?),
-            ControlState::Delete => {
-                result.done()?;
-                self.state = ControlState::Write;
-                Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
-            }
-            ControlState::Write => {
-                result.done()?;
-                self.finish()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-/// The job of a bucket as stored: the running one, else the one started last.
-#[derive(Debug, PartialEq)]
-pub struct ShownJobOperation {
-    bucket: String,
-}
-
-impl ShownJobOperation {
-    pub fn new(bucket: &str) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-        }
-    }
-}
-
-impl Operation for ShownJobOperation {
-    type Output = Option<BucketJob>;
-    type Error = LinkedError;
-
-    fn first(&mut self) -> Result<Next<Option<BucketJob>>, LinkedError> {
-        let mut reads = reads(&self.bucket);
-        reads.drain(..2);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<BucketJob>>, LinkedError> {
-        Ok(Next::Done(shown_job(result.values()?)?))
-    }
-}
-
 /// The shown job of the linked job, migration and rename rows, read in that order.
 fn shown_job(values: Vec<Option<Value>>) -> Result<Option<BucketJob>, ConversionError> {
     let mut values = values.into_iter();
@@ -358,44 +396,6 @@ fn shown_job(values: Vec<Option<Value>>) -> Result<Option<BucketJob>, Conversion
         (None, Some((migration, request))) => Some(BucketJob::Rename(migration, request)),
         (None, None) => None,
     })
-}
-
-/// The files the rename of the move started at `started_at_ms` planned to rename; `None` when
-/// none was stored for that move.
-#[derive(Debug, PartialEq)]
-pub struct RenameTotalOperation {
-    bucket: String,
-    started_at_ms: u64,
-}
-
-impl RenameTotalOperation {
-    pub fn new(bucket: &str, started_at_ms: u64) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            started_at_ms,
-        }
-    }
-}
-
-impl Operation for RenameTotalOperation {
-    type Output = Option<u64>;
-    type Error = LinkedError;
-
-    fn first(&mut self) -> Result<Next<Option<u64>>, LinkedError> {
-        let key: Key = self.bucket.as_bytes().to_vec().into();
-        Ok(Next::Call(IoCall::Read(vec![(RENAME_TOTAL_KEYSPACE, key)])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, LinkedError> {
-        let row = result
-            .value()?
-            .as_deref()
-            .map(RenameTotal::from_bytes)
-            .transpose()?;
-        Ok(Next::Done(
-            row.and_then(|row| row.for_move(self.started_at_ms)),
-        ))
-    }
 }
 
 #[cfg(test)]

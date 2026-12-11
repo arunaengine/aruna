@@ -16,73 +16,6 @@ use aruna_core::user::id::UserId;
 use thiserror::Error;
 use ulid::Ulid;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OfferDirectoryInput {
-    pub bucket: String,
-    /// Root as the owner gives it. It is stored device-locally and resolved on
-    /// every access; nothing derived from it is ever published.
-    pub root: String,
-    pub group_id: GroupId,
-    pub realm_id: RealmId,
-    pub node_id: NodeId,
-    pub user_id: UserId,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OfferDirectoryResult {
-    pub bucket: String,
-    pub files: usize,
-    /// Observations tombstoned because their file is gone from the root.
-    pub removed: usize,
-    /// Every file the walk saw, with the version that now names it. A synced
-    /// folder reconciles against exactly these observations.
-    pub observed: Vec<ObservedFile>,
-}
-
-/// One file as the sweep observed it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ObservedFile {
-    pub relative: String,
-    pub fingerprint: String,
-    pub size: u64,
-    pub modified_at_ms: Option<u64>,
-    pub version_id: Ulid,
-    /// The stat the listing read, for the decisions that need more than the
-    /// fingerprint it was folded into.
-    pub stat: Option<aruna_core::structs::execution::offered_directory::FileStat>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WithdrawOfferInput {
-    pub bucket: String,
-    pub realm_id: RealmId,
-    pub node_id: NodeId,
-    pub user_id: UserId,
-}
-
-/// The parts of an offer every observation write needs. The root is absent on
-/// purpose: an observation is bound to the registration, never to a path.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ObservationScope {
-    pub(super) bucket: String,
-    pub(super) group_id: GroupId,
-    pub(super) realm_id: RealmId,
-    pub(super) node_id: NodeId,
-    pub(super) user_id: UserId,
-}
-
-impl OfferDirectoryInput {
-    pub(super) fn scope(&self) -> ObservationScope {
-        ObservationScope {
-            bucket: self.bucket.clone(),
-            group_id: self.group_id,
-            realm_id: self.realm_id,
-            node_id: self.node_id,
-            user_id: self.user_id,
-        }
-    }
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum OfferedDirectoryError {
     #[error("bucket `{0}` already exists and is not an offered directory")]
@@ -132,6 +65,73 @@ impl From<BucketGuardError> for OfferedDirectoryError {
             BucketGuardError::Conversion(error) => OfferedDirectoryError::Conversion(error),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OfferDirectoryInput {
+    pub bucket: String,
+    /// Root as the owner gives it. It is stored device-locally and resolved on
+    /// every access; nothing derived from it is ever published.
+    pub root: String,
+    pub group_id: GroupId,
+    pub realm_id: RealmId,
+    pub node_id: NodeId,
+    pub user_id: UserId,
+}
+
+impl OfferDirectoryInput {
+    pub(super) fn scope(&self) -> ObservationScope {
+        ObservationScope {
+            bucket: self.bucket.clone(),
+            group_id: self.group_id,
+            realm_id: self.realm_id,
+            node_id: self.node_id,
+            user_id: self.user_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OfferDirectoryResult {
+    pub bucket: String,
+    pub files: usize,
+    /// Observations tombstoned because their file is gone from the root.
+    pub removed: usize,
+    /// Every file the walk saw, with the version that now names it. A synced
+    /// folder reconciles against exactly these observations.
+    pub observed: Vec<ObservedFile>,
+}
+
+/// One file as the sweep observed it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedFile {
+    pub relative: String,
+    pub fingerprint: String,
+    pub size: u64,
+    pub modified_at_ms: Option<u64>,
+    pub version_id: Ulid,
+    /// The stat the listing read, for the decisions that need more than the
+    /// fingerprint it was folded into.
+    pub stat: Option<aruna_core::structs::execution::offered_directory::FileStat>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WithdrawOfferInput {
+    pub bucket: String,
+    pub realm_id: RealmId,
+    pub node_id: NodeId,
+    pub user_id: UserId,
+}
+
+/// The parts of an offer every observation write needs. The root is absent on
+/// purpose: an observation is bound to the registration, never to a path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ObservationScope {
+    pub(super) bucket: String,
+    pub(super) group_id: GroupId,
+    pub(super) realm_id: RealmId,
+    pub(super) node_id: NodeId,
+    pub(super) user_id: UserId,
 }
 
 #[cfg(test)]

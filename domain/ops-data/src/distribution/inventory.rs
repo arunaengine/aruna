@@ -34,147 +34,9 @@ use byteview::ByteView;
 use thiserror::Error;
 use ulid::Ulid;
 
-#[derive(Debug, Error, PartialEq)]
-pub enum InventoryError {
-    #[error("no installed range of set {set_id} contains key {key:?}")]
-    RangeMissing { set_id: Ulid, key: String },
-    #[error("range {0} was split; retry against its children")]
-    RangeRetired(Ulid),
-    #[error("version id {0} is already indexed with another key, epoch or content")]
-    Collision(Ulid),
-    #[error(transparent)]
-    Conversion(#[from] ConversionError),
-    #[error(transparent)]
-    Overflow(#[from] CounterOverflow),
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    #[error("inventory update received unexpected event: {0:?}")]
-    UnexpectedEvent(Box<Event>),
-    #[error("inventory update failed: {0}")]
-    Io(IoError),
-}
-
-impl From<IoError> for InventoryError {
-    fn from(error: IoError) -> Self {
-        match error {
-            IoError::Storage(error) => Self::Storage(error),
-            other => Self::Io(other),
-        }
-    }
-}
-
-/// One version written to the key. An indexed id of the same key, epoch and content is the
-/// same version: a replay changes nothing and a changed entry is replaced in place.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AddedVersion {
-    pub version_id: Ulid,
-    pub epoch: OriginalEpoch,
-    /// The key's head generation the version was written as.
-    pub generation: u64,
-    pub entry: VersionEntry,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HeadChange {
-    Keep,
-    Set(HeadEntry),
-    Remove,
-}
-
-/// What one transaction does to one key of a distributed bucket.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InventoryChange {
-    pub set_id: Ulid,
-    pub key: String,
-    pub added: Vec<AddedVersion>,
-    pub removed: Vec<Ulid>,
-    pub head: HeadChange,
-    /// A multipart upload opened (`true`) or closed (`false`).
-    pub upload: Option<(Ulid, bool)>,
-    /// The source root of a received external reference, which a new coordinator checks.
-    pub root: Option<RootEntry>,
-    /// Whether a changed head feeds the range's search index; off when the set keeps none.
-    pub feed: bool,
-}
-
-impl InventoryChange {
-    pub fn new(set_id: Ulid, key: impl Into<String>) -> Self {
-        Self {
-            set_id,
-            key: key.into(),
-            added: Vec::new(),
-            removed: Vec::new(),
-            head: HeadChange::Keep,
-            upload: None,
-            root: None,
-            feed: true,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Phase {
-    Pending,
-    Locate,
-    Read,
-    SampleCount,
-    SampleProbe,
-    SampleRead,
-    Write,
-    Delete,
-    Count,
-    Done,
-}
-
-/// Which inventory a contribution's position belongs to, so it is compared with that cursor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Walk {
-    Versions,
-    Uploads,
-}
-
 /// Most sample rows, and bytes, one range's sample read takes in the transaction.
 const SAMPLE_READ_ROWS: usize = 2 * SAMPLE_SIZE as usize;
 const SAMPLE_READ_BYTES: usize = 1 << 20;
-
-/// A range found in the range index, with its key bounds.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Located {
-    set_id: Ulid,
-    range_id: Ulid,
-    lower: String,
-    upper: Option<String>,
-}
-
-impl Located {
-    fn contains(&self, set_id: Ulid, key: &str) -> bool {
-        let below = self.upper.as_deref().is_none_or(|upper| key < upper);
-        self.set_id == set_id && self.lower.as_str() <= key && below
-    }
-}
-
-/// The keys of one range that may enter its sample, in sample order, and the sample's size.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Sampling {
-    set_id: Ulid,
-    range_id: Ulid,
-    candidates: Vec<SampleEntry>,
-    size: i128,
-}
-
-/// What one key's change does, planned from the key's rows read in the transaction.
-#[derive(Clone, Debug, PartialEq)]
-struct KeyPlan {
-    change: InventoryChange,
-    range_id: Ulid,
-    writes: Vec<(&'static str, Key, Value)>,
-    deletes: Vec<(&'static str, Key)>,
-    counters: Vec<(Key, RangeCounters)>,
-    /// A key that gained a head and may enter the sample.
-    candidate: Option<SampleEntry>,
-    /// Sample entries the change removed with the key's head.
-    unsampled: i128,
-}
 
 /// Embeddable update of the inventory rows of keys, in rounds of distinct keys and version ids.
 /// A round reads each range's index and account rows once in the host transaction (a split or a
@@ -195,10 +57,6 @@ pub struct InventoryUpdate {
     /// Net entries earlier rounds staged in each range's sample, keyed by every range whose
     /// sample they changed; the committed rows do not show them yet.
     sampled: BTreeMap<Ulid, i128>,
-}
-
-fn row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> (&'static str, Key, Value) {
-    (key_space, key.into(), value.into())
 }
 
 impl InventoryUpdate {
@@ -600,6 +458,273 @@ impl InventoryUpdate {
     }
 }
 
+#[derive(Debug, Error, PartialEq)]
+pub enum InventoryError {
+    #[error("no installed range of set {set_id} contains key {key:?}")]
+    RangeMissing { set_id: Ulid, key: String },
+    #[error("range {0} was split; retry against its children")]
+    RangeRetired(Ulid),
+    #[error("version id {0} is already indexed with another key, epoch or content")]
+    Collision(Ulid),
+    #[error(transparent)]
+    Conversion(#[from] ConversionError),
+    #[error(transparent)]
+    Overflow(#[from] CounterOverflow),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("inventory update received unexpected event: {0:?}")]
+    UnexpectedEvent(Box<Event>),
+    #[error("inventory update failed: {0}")]
+    Io(IoError),
+}
+
+impl From<IoError> for InventoryError {
+    fn from(error: IoError) -> Self {
+        match error {
+            IoError::Storage(error) => Self::Storage(error),
+            other => Self::Io(other),
+        }
+    }
+}
+
+/// One version written to the key. An indexed id of the same key, epoch and content is the
+/// same version: a replay changes nothing and a changed entry is replaced in place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddedVersion {
+    pub version_id: Ulid,
+    pub epoch: OriginalEpoch,
+    /// The key's head generation the version was written as.
+    pub generation: u64,
+    pub entry: VersionEntry,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HeadChange {
+    Keep,
+    Set(HeadEntry),
+    Remove,
+}
+
+/// What one transaction does to one key of a distributed bucket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InventoryChange {
+    pub set_id: Ulid,
+    pub key: String,
+    pub added: Vec<AddedVersion>,
+    pub removed: Vec<Ulid>,
+    pub head: HeadChange,
+    /// A multipart upload opened (`true`) or closed (`false`).
+    pub upload: Option<(Ulid, bool)>,
+    /// The source root of a received external reference, which a new coordinator checks.
+    pub root: Option<RootEntry>,
+    /// Whether a changed head feeds the range's search index; off when the set keeps none.
+    pub feed: bool,
+}
+
+impl InventoryChange {
+    pub fn new(set_id: Ulid, key: impl Into<String>) -> Self {
+        Self {
+            set_id,
+            key: key.into(),
+            added: Vec::new(),
+            removed: Vec::new(),
+            head: HeadChange::Keep,
+            upload: None,
+            root: None,
+            feed: true,
+        }
+    }
+}
+
+/// Which inventory a contribution's position belongs to, so it is compared with that cursor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Walk {
+    Versions,
+    Uploads,
+}
+
+/// Routes each contribution to the rows the account names: the active or pending row, and
+/// the rebuild row when the contribution is behind that walk's cursor.
+pub fn route(
+    set_id: Ulid,
+    range_id: Ulid,
+    account: &RangeAccount,
+    contributions: Vec<(Walk, Vec<u8>, RangeCounters)>,
+) -> Result<Vec<(Key, RangeCounters)>, InventoryError> {
+    let charged = match account.charge {
+        Charge::Active(generation) => generation_key(set_id, range_id, generation),
+        Charge::Child { .. } => pending_key(set_id, range_id),
+        Charge::Retired { .. } => return Err(InventoryError::RangeRetired(range_id)),
+    };
+    let mut rows: Vec<(Vec<u8>, RangeCounters)> = Vec::new();
+    let mut add = |key: Vec<u8>, delta: RangeCounters| -> Result<(), CounterOverflow> {
+        match rows.iter_mut().find(|row| row.0 == key) {
+            Some((_, total)) => *total = total.merge(delta)?,
+            None => rows.push((key, delta)),
+        }
+        Ok(())
+    };
+    for (walk, position, delta) in contributions {
+        add(charged.clone(), delta)?;
+        if let Some(rebuild) = &account.rebuild {
+            let cursor = match walk {
+                Walk::Versions => &rebuild.versions,
+                Walk::Uploads => &rebuild.uploads,
+            };
+            if cursor.covers(&position) {
+                add(generation_key(set_id, range_id, rebuild.generation), delta)?;
+            }
+        }
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|(_, delta)| !delta.is_zero())
+        .map(|(key, delta)| (ByteView::from(key), delta))
+        .collect())
+}
+
+/// Stamps the head generation and the coordinator's epoch a version is written as, inside a
+/// distributed bucket only.
+pub fn stamp_version(
+    version: BlobVersion,
+    binding: Option<&DistributionBinding>,
+    generation: u64,
+    epoch: OriginalEpoch,
+) -> BlobVersion {
+    match binding {
+        Some(_) => {
+            let identity = logical_identity(&version);
+            version
+                .with_generation(generation)
+                .with_epoch(epoch)
+                .with_identity(identity)
+        }
+        None => version,
+    }
+}
+
+/// The head a coordinator installs in a distributed bucket carries the range's epoch.
+pub fn stamp_head(
+    pointer: CurrentVersionPointer,
+    binding: Option<&DistributionBinding>,
+    epoch: OriginalEpoch,
+) -> CurrentVersionPointer {
+    match binding {
+        Some(_) => pointer.with_epoch(epoch),
+        None => pointer,
+    }
+}
+
+/// What a version row of `size` bytes contributes.
+pub fn entry_of(version: &BlobVersion, size: u64) -> VersionEntry {
+    VersionEntry {
+        marker: version.is_deleted(),
+        size,
+        referenced: matches!(version.state, BlobVersionState::Reference { .. }),
+        identity: logical_identity(version),
+        pending: matches!(version.state, BlobVersionState::PendingContent { .. }),
+        searchable: searchable(&version.metadata),
+    }
+}
+
+/// The change of one version written to `key` of a distributed bucket; with `head` the
+/// version also becomes the key's head. `None` for an ordinary bucket.
+pub fn version_written(
+    binding: Option<&DistributionBinding>,
+    key: &str,
+    added: AddedVersion,
+    head: bool,
+) -> Option<InventoryChange> {
+    let mut change = InventoryChange::new(binding?.set_id, key);
+    if head {
+        change.head = HeadChange::Set(HeadEntry {
+            version_id: added.version_id,
+            epoch: added.epoch,
+            generation: added.generation,
+            version: added.entry,
+        });
+    }
+    change.added.push(added);
+    Some(change)
+}
+
+/// The range index rows and fresh account rows of ranges this node has not opened yet.
+pub fn open_ranges(
+    set_id: Ulid,
+    ranges: &[KeyRange],
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
+    let mut writes = Vec::with_capacity(ranges.len() * 2);
+    for range in ranges {
+        let slot = RangeSlot {
+            range_id: range.range_id,
+            lower: range.lower.clone(),
+        };
+        let upper = range.upper.as_deref();
+        writes.push(row(
+            RANGE_INDEX_KEYSPACE,
+            slot_key(set_id, upper),
+            slot.to_bytes()?,
+        ));
+        let account = RangeAccount::fresh(range.lower.clone(), range.upper.clone());
+        let key = account_key(set_id, range.range_id);
+        writes.push(row(RANGE_ACCOUNT_KEYSPACE, key, account.to_bytes()?));
+    }
+    Ok(writes)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Phase {
+    Pending,
+    Locate,
+    Read,
+    SampleCount,
+    SampleProbe,
+    SampleRead,
+    Write,
+    Delete,
+    Count,
+    Done,
+}
+
+/// A range found in the range index, with its key bounds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Located {
+    set_id: Ulid,
+    range_id: Ulid,
+    lower: String,
+    upper: Option<String>,
+}
+
+impl Located {
+    fn contains(&self, set_id: Ulid, key: &str) -> bool {
+        let below = self.upper.as_deref().is_none_or(|upper| key < upper);
+        self.set_id == set_id && self.lower.as_str() <= key && below
+    }
+}
+
+/// The keys of one range that may enter its sample, in sample order, and the sample's size.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Sampling {
+    set_id: Ulid,
+    range_id: Ulid,
+    candidates: Vec<SampleEntry>,
+    size: i128,
+}
+
+/// What one key's change does, planned from the key's rows read in the transaction.
+#[derive(Clone, Debug, PartialEq)]
+struct KeyPlan {
+    change: InventoryChange,
+    range_id: Ulid,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
+    counters: Vec<(Key, RangeCounters)>,
+    /// A key that gained a head and may enter the sample.
+    candidate: Option<SampleEntry>,
+    /// Sample entries the change removed with the key's head.
+    unsampled: i128,
+}
+
 impl KeyPlan {
     fn new(change: InventoryChange, range_id: Ulid) -> Self {
         Self {
@@ -824,14 +949,14 @@ impl KeyPlan {
     }
 }
 
-/// The sample order: priority, then key.
-fn rank(entry: &SampleEntry) -> (u64, &str) {
-    (entry.priority, entry.key.as_str())
-}
-
 /// Whether `entry` sorts before `other` in the sample order.
 fn ranks_below(entry: &SampleEntry, other: &SampleEntry) -> bool {
     rank(entry) < rank(other)
+}
+
+/// The sample order: priority, then key.
+fn rank(entry: &SampleEntry) -> (u64, &str) {
+    (entry.priority, entry.key.as_str())
 }
 
 /// Adds `delta` to the staged delta of `row`.
@@ -847,133 +972,8 @@ fn add_counter(
     Ok(())
 }
 
-/// Routes each contribution to the rows the account names: the active or pending row, and
-/// the rebuild row when the contribution is behind that walk's cursor.
-pub fn route(
-    set_id: Ulid,
-    range_id: Ulid,
-    account: &RangeAccount,
-    contributions: Vec<(Walk, Vec<u8>, RangeCounters)>,
-) -> Result<Vec<(Key, RangeCounters)>, InventoryError> {
-    let charged = match account.charge {
-        Charge::Active(generation) => generation_key(set_id, range_id, generation),
-        Charge::Child { .. } => pending_key(set_id, range_id),
-        Charge::Retired { .. } => return Err(InventoryError::RangeRetired(range_id)),
-    };
-    let mut rows: Vec<(Vec<u8>, RangeCounters)> = Vec::new();
-    let mut add = |key: Vec<u8>, delta: RangeCounters| -> Result<(), CounterOverflow> {
-        match rows.iter_mut().find(|row| row.0 == key) {
-            Some((_, total)) => *total = total.merge(delta)?,
-            None => rows.push((key, delta)),
-        }
-        Ok(())
-    };
-    for (walk, position, delta) in contributions {
-        add(charged.clone(), delta)?;
-        if let Some(rebuild) = &account.rebuild {
-            let cursor = match walk {
-                Walk::Versions => &rebuild.versions,
-                Walk::Uploads => &rebuild.uploads,
-            };
-            if cursor.covers(&position) {
-                add(generation_key(set_id, range_id, rebuild.generation), delta)?;
-            }
-        }
-    }
-    Ok(rows
-        .into_iter()
-        .filter(|(_, delta)| !delta.is_zero())
-        .map(|(key, delta)| (ByteView::from(key), delta))
-        .collect())
-}
-
-/// Stamps the head generation and the coordinator's epoch a version is written as, inside a
-/// distributed bucket only.
-pub fn stamp_version(
-    version: BlobVersion,
-    binding: Option<&DistributionBinding>,
-    generation: u64,
-    epoch: OriginalEpoch,
-) -> BlobVersion {
-    match binding {
-        Some(_) => {
-            let identity = logical_identity(&version);
-            version
-                .with_generation(generation)
-                .with_epoch(epoch)
-                .with_identity(identity)
-        }
-        None => version,
-    }
-}
-
-/// The head a coordinator installs in a distributed bucket carries the range's epoch.
-pub fn stamp_head(
-    pointer: CurrentVersionPointer,
-    binding: Option<&DistributionBinding>,
-    epoch: OriginalEpoch,
-) -> CurrentVersionPointer {
-    match binding {
-        Some(_) => pointer.with_epoch(epoch),
-        None => pointer,
-    }
-}
-
-/// What a version row of `size` bytes contributes.
-pub fn entry_of(version: &BlobVersion, size: u64) -> VersionEntry {
-    VersionEntry {
-        marker: version.is_deleted(),
-        size,
-        referenced: matches!(version.state, BlobVersionState::Reference { .. }),
-        identity: logical_identity(version),
-        pending: matches!(version.state, BlobVersionState::PendingContent { .. }),
-        searchable: searchable(&version.metadata),
-    }
-}
-
-/// The change of one version written to `key` of a distributed bucket; with `head` the
-/// version also becomes the key's head. `None` for an ordinary bucket.
-pub fn version_written(
-    binding: Option<&DistributionBinding>,
-    key: &str,
-    added: AddedVersion,
-    head: bool,
-) -> Option<InventoryChange> {
-    let mut change = InventoryChange::new(binding?.set_id, key);
-    if head {
-        change.head = HeadChange::Set(HeadEntry {
-            version_id: added.version_id,
-            epoch: added.epoch,
-            generation: added.generation,
-            version: added.entry,
-        });
-    }
-    change.added.push(added);
-    Some(change)
-}
-
-/// The range index rows and fresh account rows of ranges this node has not opened yet.
-pub fn open_ranges(
-    set_id: Ulid,
-    ranges: &[KeyRange],
-) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
-    let mut writes = Vec::with_capacity(ranges.len() * 2);
-    for range in ranges {
-        let slot = RangeSlot {
-            range_id: range.range_id,
-            lower: range.lower.clone(),
-        };
-        let upper = range.upper.as_deref();
-        writes.push(row(
-            RANGE_INDEX_KEYSPACE,
-            slot_key(set_id, upper),
-            slot.to_bytes()?,
-        ));
-        let account = RangeAccount::fresh(range.lower.clone(), range.upper.clone());
-        let key = account_key(set_id, range.range_id);
-        writes.push(row(RANGE_ACCOUNT_KEYSPACE, key, account.to_bytes()?));
-    }
-    Ok(writes)
+fn row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> (&'static str, Key, Value) {
+    (key_space, key.into(), value.into())
 }
 
 #[cfg(test)]

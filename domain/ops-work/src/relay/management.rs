@@ -98,6 +98,278 @@ const HOLDER_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/system/assistant/central"),
 ];
 
+/// A call for the management nodes. Never shown in a `Debug` print, as it holds the caller's
+/// credentials.
+#[derive(PartialEq)]
+pub struct ManagementCall {
+    pub route: &'static str,
+    pub method: MemberMethod,
+    pub path: String,
+    pub query: Option<String>,
+    pub headers: Vec<RawHeader>,
+    pub body: Bytes,
+    pub targets: Vec<String>,
+}
+
+impl std::fmt::Debug for ManagementCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagementCall")
+    }
+}
+
+/// How a target behaved: `failed` when it could not be reached or a gateway stood in for it.
+#[derive(Debug, PartialEq)]
+pub struct TargetMark {
+    pub target: String,
+    pub failed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RelayEnd {
+    Reply(RelayReply),
+    /// No target answered and none may have seen the call.
+    NoNode,
+    /// A target may have applied the call, so it is not tried elsewhere.
+    Failed,
+}
+
+/// How a relay ended, and what it learned about its targets.
+#[derive(Debug, PartialEq)]
+pub struct RelayOutcome {
+    pub end: RelayEnd,
+    pub marks: Vec<TargetMark>,
+}
+
+type RelayTurn = Result<Next<RelayOutcome>, IoError>;
+
+/// Tries the targets in order. Only a failure that provably predates processing moves a call
+/// that changes state on; an answer another target may improve is kept as the last resort.
+#[derive(Debug, PartialEq)]
+pub struct ManagementRelayOperation {
+    call: ManagementCall,
+    tried: usize,
+    current: String,
+    kept: Option<MemberBody>,
+    head: Option<RelayReply>,
+    marks: Vec<TargetMark>,
+}
+
+impl Operation for ManagementRelayOperation {
+    type Output = RelayOutcome;
+    type Error = IoError;
+
+    fn first(&mut self) -> RelayTurn {
+        self.try_next()
+    }
+
+    fn next(&mut self, result: IoResult) -> RelayTurn {
+        let route = self.call.route;
+        let Some(head) = self.head.take() else {
+            return match read_answer(result) {
+                Ok(body) => self.answered(body),
+                Err(failure) => self.unanswered(failure),
+            };
+        };
+        match finish_read(head, result) {
+            Ok(reply) => {
+                debug!(route, status = reply.status, "Relayed a management route");
+                self.finish(RelayEnd::Reply(reply.keeping(REPLY_HEADERS)))
+            }
+            Err(RelayFailure::Io(error)) => Err(error),
+            // The management node already answered, so it may have applied the call.
+            Err(error) => {
+                warn!(route, error = %error, "Management relay response failed");
+                self.finish(RelayEnd::Failed)
+            }
+        }
+    }
+}
+
+impl ManagementRelayOperation {
+    pub fn new(call: ManagementCall) -> Self {
+        Self {
+            call,
+            tried: 0,
+            current: String::new(),
+            kept: None,
+            head: None,
+            marks: Vec::new(),
+        }
+    }
+
+    fn finish(&mut self, end: RelayEnd) -> RelayTurn {
+        let marks = std::mem::take(&mut self.marks);
+        Ok(Next::Done(RelayOutcome { end, marks }))
+    }
+
+    fn mark(&mut self, failed: bool) {
+        let target = self.current.clone();
+        self.marks.push(TargetMark { target, failed });
+    }
+
+    fn read(&mut self, body: MemberBody) -> RelayTurn {
+        let (head, read) = start_read(body, None);
+        self.head = Some(head);
+        Ok(Next::Call(read))
+    }
+
+    fn try_next(&mut self) -> RelayTurn {
+        let targets = self.call.targets.iter().take(RELAY_TARGET_LIMIT);
+        let Some(target) = targets.clone().nth(self.tried).cloned() else {
+            if let Some(body) = self.kept.take() {
+                return self.read(body);
+            }
+            warn!(
+                route = self.call.route,
+                "No management node answered a relayed route"
+            );
+            return self.finish(RelayEnd::NoNode);
+        };
+        self.tried += 1;
+        let call = NodeCall {
+            method: self.call.method,
+            url: target_url(&target, &self.call.path, self.call.query.as_deref()),
+            headers: self.call.headers.clone(),
+            body: self.call.body.clone(),
+            limit: Some(RELAY_TIMEOUT),
+            no_redirect: no_redirect_route(self.call.route),
+        };
+        self.current = target;
+        Ok(Next::Call(call.fetch()))
+    }
+
+    fn answered(&mut self, body: MemberBody) -> RelayTurn {
+        let (route, method) = (self.call.route, self.call.method);
+        if no_redirect_route(route) && (300..400).contains(&body.status) {
+            warn!(
+                route,
+                status = body.status,
+                "Management relay target redirected a non-redirecting route"
+            );
+            self.mark(true);
+            return self.finish(RelayEnd::Failed);
+        }
+        self.mark(gateway_failed(MemberMethod::Get, body.status));
+        if may_try_response(route, body.status) || gateway_failed(method, body.status) {
+            self.kept = Some(body);
+            return self.try_next();
+        }
+        self.read(body)
+    }
+
+    fn unanswered(&mut self, failure: RelayFailure) -> RelayTurn {
+        let is_connect = match failure {
+            RelayFailure::Io(error) => return Err(error),
+            RelayFailure::Silent => true,
+            _ => false,
+        };
+        let (route, relay_target) = (self.call.route, &self.current);
+        warn!(route, %relay_target, is_connect, error = %failure, "Management relay target failed");
+        self.mark(is_connect);
+        match may_try_next(self.call.method, is_connect) {
+            true => self.try_next(),
+            false => self.finish(RelayEnd::Failed),
+        }
+    }
+}
+
+/// A call for one named node. Never shown in a `Debug` print, as it holds the caller's
+/// credentials.
+#[derive(PartialEq)]
+pub struct NodeRelay {
+    pub realm_id: RealmId,
+    pub local: NodeId,
+    pub node: NodeId,
+    pub method: MemberMethod,
+    pub path: String,
+    pub query: Option<String>,
+    /// The hop header as received, empty when there was none.
+    pub passed: String,
+    pub headers: Vec<RawHeader>,
+    pub body: Bytes,
+}
+
+impl std::fmt::Debug for NodeRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeRelay")
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum NodeRelayEnd {
+    Reply(RelayReply),
+    NoConfig,
+    NoAddress,
+    Circling,
+    Failed,
+}
+
+/// Passes a call once to one named node, such as the receiver of a plugin install.
+#[derive(Debug, PartialEq)]
+pub struct NodeRelayOperation {
+    relay: NodeRelay,
+    sent: bool,
+}
+
+impl Operation for NodeRelayOperation {
+    type Output = NodeRelayEnd;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<NodeRelayEnd>, IoError> {
+        let nodes = RealmNodesOperation::new(self.relay.realm_id);
+        Ok(Next::Call(IoCall::child(nodes)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<NodeRelayEnd>, IoError> {
+        if !self.sent {
+            return match result.child::<RealmNodes, TargetError>()? {
+                Ok(nodes) => self.send(nodes),
+                Err(_) => Ok(Next::Done(NodeRelayEnd::NoConfig)),
+            };
+        }
+        Ok(Next::Done(
+            match result.child::<RelayReply, RelayFailure>()? {
+                Ok(reply) => NodeRelayEnd::Reply(reply.keeping(REPLY_HEADERS)),
+                Err(error) => {
+                    let node = self.relay.node;
+                    warn!(%node, error = %error, "Relay to a node failed");
+                    NodeRelayEnd::Failed
+                }
+            },
+        ))
+    }
+}
+
+impl NodeRelayOperation {
+    pub fn new(relay: NodeRelay) -> Self {
+        Self { relay, sent: false }
+    }
+
+    fn send(&mut self, nodes: RealmNodes) -> Result<Next<NodeRelayEnd>, IoError> {
+        let relay = &mut self.relay;
+        let Some(target) = nodes.urls.get(&relay.node) else {
+            return Ok(Next::Done(NodeRelayEnd::NoAddress));
+        };
+        let Some(hops) = next_hops(relay.local, &relay.passed, Some(relay.node)) else {
+            return Ok(Next::Done(NodeRelayEnd::Circling));
+        };
+        let mut headers = std::mem::take(&mut relay.headers);
+        headers.push((RELAY_HOP_HEADER.to_string(), hops.into_bytes()));
+        let call = NodeCall {
+            method: relay.method,
+            url: target_url(target, &relay.path, relay.query.as_deref()),
+            headers,
+            body: std::mem::take(&mut relay.body),
+            limit: Some(RELAY_TIMEOUT),
+            no_redirect: false,
+        };
+        self.sent = true;
+        Ok(Next::Call(IoCall::child(NodeCallOperation::new(
+            call, None,
+        ))))
+    }
+}
+
 /// The allowlisted route this request must be relayed for, if any. A management node relays
 /// none.
 pub fn relay_route(
@@ -199,278 +471,6 @@ fn may_try_response(route: &str, status: u16) -> bool {
             404
         ) | ("/access/onboarding/bootstrap", 401)
     )
-}
-
-/// A call for the management nodes. Never shown in a `Debug` print, as it holds the caller's
-/// credentials.
-#[derive(PartialEq)]
-pub struct ManagementCall {
-    pub route: &'static str,
-    pub method: MemberMethod,
-    pub path: String,
-    pub query: Option<String>,
-    pub headers: Vec<RawHeader>,
-    pub body: Bytes,
-    pub targets: Vec<String>,
-}
-
-impl std::fmt::Debug for ManagementCall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ManagementCall")
-    }
-}
-
-/// How a target behaved: `failed` when it could not be reached or a gateway stood in for it.
-#[derive(Debug, PartialEq)]
-pub struct TargetMark {
-    pub target: String,
-    pub failed: bool,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum RelayEnd {
-    Reply(RelayReply),
-    /// No target answered and none may have seen the call.
-    NoNode,
-    /// A target may have applied the call, so it is not tried elsewhere.
-    Failed,
-}
-
-/// How a relay ended, and what it learned about its targets.
-#[derive(Debug, PartialEq)]
-pub struct RelayOutcome {
-    pub end: RelayEnd,
-    pub marks: Vec<TargetMark>,
-}
-
-type RelayTurn = Result<Next<RelayOutcome>, IoError>;
-
-/// Tries the targets in order. Only a failure that provably predates processing moves a call
-/// that changes state on; an answer another target may improve is kept as the last resort.
-#[derive(Debug, PartialEq)]
-pub struct ManagementRelayOperation {
-    call: ManagementCall,
-    tried: usize,
-    current: String,
-    kept: Option<MemberBody>,
-    head: Option<RelayReply>,
-    marks: Vec<TargetMark>,
-}
-
-impl ManagementRelayOperation {
-    pub fn new(call: ManagementCall) -> Self {
-        Self {
-            call,
-            tried: 0,
-            current: String::new(),
-            kept: None,
-            head: None,
-            marks: Vec::new(),
-        }
-    }
-
-    fn finish(&mut self, end: RelayEnd) -> RelayTurn {
-        let marks = std::mem::take(&mut self.marks);
-        Ok(Next::Done(RelayOutcome { end, marks }))
-    }
-
-    fn mark(&mut self, failed: bool) {
-        let target = self.current.clone();
-        self.marks.push(TargetMark { target, failed });
-    }
-
-    fn read(&mut self, body: MemberBody) -> RelayTurn {
-        let (head, read) = start_read(body, None);
-        self.head = Some(head);
-        Ok(Next::Call(read))
-    }
-
-    fn try_next(&mut self) -> RelayTurn {
-        let targets = self.call.targets.iter().take(RELAY_TARGET_LIMIT);
-        let Some(target) = targets.clone().nth(self.tried).cloned() else {
-            if let Some(body) = self.kept.take() {
-                return self.read(body);
-            }
-            warn!(
-                route = self.call.route,
-                "No management node answered a relayed route"
-            );
-            return self.finish(RelayEnd::NoNode);
-        };
-        self.tried += 1;
-        let call = NodeCall {
-            method: self.call.method,
-            url: target_url(&target, &self.call.path, self.call.query.as_deref()),
-            headers: self.call.headers.clone(),
-            body: self.call.body.clone(),
-            limit: Some(RELAY_TIMEOUT),
-            no_redirect: no_redirect_route(self.call.route),
-        };
-        self.current = target;
-        Ok(Next::Call(call.fetch()))
-    }
-
-    fn answered(&mut self, body: MemberBody) -> RelayTurn {
-        let (route, method) = (self.call.route, self.call.method);
-        if no_redirect_route(route) && (300..400).contains(&body.status) {
-            warn!(
-                route,
-                status = body.status,
-                "Management relay target redirected a non-redirecting route"
-            );
-            self.mark(true);
-            return self.finish(RelayEnd::Failed);
-        }
-        self.mark(gateway_failed(MemberMethod::Get, body.status));
-        if may_try_response(route, body.status) || gateway_failed(method, body.status) {
-            self.kept = Some(body);
-            return self.try_next();
-        }
-        self.read(body)
-    }
-
-    fn unanswered(&mut self, failure: RelayFailure) -> RelayTurn {
-        let is_connect = match failure {
-            RelayFailure::Io(error) => return Err(error),
-            RelayFailure::Silent => true,
-            _ => false,
-        };
-        let (route, relay_target) = (self.call.route, &self.current);
-        warn!(route, %relay_target, is_connect, error = %failure, "Management relay target failed");
-        self.mark(is_connect);
-        match may_try_next(self.call.method, is_connect) {
-            true => self.try_next(),
-            false => self.finish(RelayEnd::Failed),
-        }
-    }
-}
-
-impl Operation for ManagementRelayOperation {
-    type Output = RelayOutcome;
-    type Error = IoError;
-
-    fn first(&mut self) -> RelayTurn {
-        self.try_next()
-    }
-
-    fn next(&mut self, result: IoResult) -> RelayTurn {
-        let route = self.call.route;
-        let Some(head) = self.head.take() else {
-            return match read_answer(result) {
-                Ok(body) => self.answered(body),
-                Err(failure) => self.unanswered(failure),
-            };
-        };
-        match finish_read(head, result) {
-            Ok(reply) => {
-                debug!(route, status = reply.status, "Relayed a management route");
-                self.finish(RelayEnd::Reply(reply.keeping(REPLY_HEADERS)))
-            }
-            Err(RelayFailure::Io(error)) => Err(error),
-            // The management node already answered, so it may have applied the call.
-            Err(error) => {
-                warn!(route, error = %error, "Management relay response failed");
-                self.finish(RelayEnd::Failed)
-            }
-        }
-    }
-}
-
-/// A call for one named node. Never shown in a `Debug` print, as it holds the caller's
-/// credentials.
-#[derive(PartialEq)]
-pub struct NodeRelay {
-    pub realm_id: RealmId,
-    pub local: NodeId,
-    pub node: NodeId,
-    pub method: MemberMethod,
-    pub path: String,
-    pub query: Option<String>,
-    /// The hop header as received, empty when there was none.
-    pub passed: String,
-    pub headers: Vec<RawHeader>,
-    pub body: Bytes,
-}
-
-impl std::fmt::Debug for NodeRelay {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NodeRelay")
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub enum NodeRelayEnd {
-    Reply(RelayReply),
-    NoConfig,
-    NoAddress,
-    Circling,
-    Failed,
-}
-
-/// Passes a call once to one named node, such as the receiver of a plugin install.
-#[derive(Debug, PartialEq)]
-pub struct NodeRelayOperation {
-    relay: NodeRelay,
-    sent: bool,
-}
-
-impl NodeRelayOperation {
-    pub fn new(relay: NodeRelay) -> Self {
-        Self { relay, sent: false }
-    }
-
-    fn send(&mut self, nodes: RealmNodes) -> Result<Next<NodeRelayEnd>, IoError> {
-        let relay = &mut self.relay;
-        let Some(target) = nodes.urls.get(&relay.node) else {
-            return Ok(Next::Done(NodeRelayEnd::NoAddress));
-        };
-        let Some(hops) = next_hops(relay.local, &relay.passed, Some(relay.node)) else {
-            return Ok(Next::Done(NodeRelayEnd::Circling));
-        };
-        let mut headers = std::mem::take(&mut relay.headers);
-        headers.push((RELAY_HOP_HEADER.to_string(), hops.into_bytes()));
-        let call = NodeCall {
-            method: relay.method,
-            url: target_url(target, &relay.path, relay.query.as_deref()),
-            headers,
-            body: std::mem::take(&mut relay.body),
-            limit: Some(RELAY_TIMEOUT),
-            no_redirect: false,
-        };
-        self.sent = true;
-        Ok(Next::Call(IoCall::child(NodeCallOperation::new(
-            call, None,
-        ))))
-    }
-}
-
-impl Operation for NodeRelayOperation {
-    type Output = NodeRelayEnd;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<NodeRelayEnd>, IoError> {
-        let nodes = RealmNodesOperation::new(self.relay.realm_id);
-        Ok(Next::Call(IoCall::child(nodes)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<NodeRelayEnd>, IoError> {
-        if !self.sent {
-            return match result.child::<RealmNodes, TargetError>()? {
-                Ok(nodes) => self.send(nodes),
-                Err(_) => Ok(Next::Done(NodeRelayEnd::NoConfig)),
-            };
-        }
-        Ok(Next::Done(
-            match result.child::<RelayReply, RelayFailure>()? {
-                Ok(reply) => NodeRelayEnd::Reply(reply.keeping(REPLY_HEADERS)),
-                Err(error) => {
-                    let node = self.relay.node;
-                    warn!(%node, error = %error, "Relay to a node failed");
-                    NodeRelayEnd::Failed
-                }
-            },
-        ))
-    }
 }
 
 #[cfg(test)]

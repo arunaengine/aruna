@@ -59,6 +59,388 @@ const TERMS: &str = "https://w3id.org/aruna/terms/";
 const DESCRIPTOR: &str = "ro-crate-metadata.json";
 pub(crate) const ROOT: &str = "./";
 
+/// Builds the crate of a run: uwe's crate from the run log in a report coordinator where it can,
+/// else one from the records. It always answers a crate; a coordinator failure only warns.
+#[derive(Debug, PartialEq)]
+pub struct BuildCrateOperation {
+    record: WorkflowRunRecord,
+    step: BuildStep,
+}
+
+/// The files of a run's workflow version and its entry file, when the creator still reads them.
+type VersionFiles = Option<(WorkflowSource, String)>;
+
+#[derive(Debug, PartialEq)]
+enum BuildStep {
+    Tasks,
+    Version(Vec<WorkflowTaskRecord>),
+    Log(Box<(Vec<WorkflowTaskRecord>, VersionFiles)>),
+    Report(Vec<WorkflowTaskRecord>),
+}
+
+impl Operation for BuildCrateOperation {
+    type Output = Value;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<Value>, CatalogError> {
+        Ok(Next::Call(IoCall::child(RunTasksOperation::new(
+            self.record.run_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Value>, CatalogError> {
+        let record = &self.record;
+        match std::mem::replace(&mut self.step, BuildStep::Tasks) {
+            BuildStep::Tasks => {
+                let tasks = tasks_answer(result)?;
+                let read = GetVersionOperation::new(
+                    &creator_auth(record),
+                    record.workflow_id,
+                    record.version,
+                )
+                .with_files();
+                self.step = BuildStep::Version(tasks);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            BuildStep::Version(tasks) => {
+                let source = match result.child::<VersionView, CatalogError>()? {
+                    Ok(view) => (view.files.as_ref())
+                        .map(|files| (files.source(), view.version.entrypoint.clone())),
+                    Err(error) => {
+                        warn!(%error, run = %record.run_id, "the crate names no workflow files");
+                        None
+                    }
+                };
+                let log = LoadLogOperation::new(record.run_id);
+                self.step = BuildStep::Log(Box::new((tasks, source)));
+                Ok(Next::Call(IoCall::child(log)))
+            }
+            BuildStep::Log(parts) => {
+                let (tasks, source) = *parts;
+                let log_pages = pages_answer(result)?;
+                let Some((source, entrypoint)) = source.filter(|_| !log_pages.is_empty()) else {
+                    return self.done(&tasks, None);
+                };
+                let base_uri = area_of(record)
+                    .map(|(bucket, prefix)| format!("s3://{bucket}/{prefix}"))
+                    .unwrap_or_default();
+                let kind = PreflightKind::BuildRunCrate {
+                    run_id: record.run_id.to_string(),
+                    log_pages,
+                    base_uri,
+                    source,
+                    entrypoint,
+                };
+                self.step = BuildStep::Report(tasks);
+                Ok(Next::Call(IoCall::child(ReportCallOperation::new(
+                    record.run_id,
+                    kind,
+                ))))
+            }
+            BuildStep::Report(tasks) => match result.child::<ReportAnswer, CatalogError>()?? {
+                Ok(PreflightResult::BuildRunCrate { metadata_json, .. }) => {
+                    self.done(&tasks, Some(metadata_json))
+                }
+                other => {
+                    warn!(run = %record.run_id, ?other, "uwe built no crate; the records describe the run");
+                    self.done(&tasks, None)
+                }
+            },
+        }
+    }
+}
+
+impl BuildCrateOperation {
+    pub fn new(record: WorkflowRunRecord) -> Self {
+        Self {
+            record,
+            step: BuildStep::Tasks,
+        }
+    }
+
+    fn done(
+        &self,
+        tasks: &[WorkflowTaskRecord],
+        built: Option<Value>,
+    ) -> Result<Next<Value>, CatalogError> {
+        Ok(Next::Done(crate_json(&self.record, tasks, built)))
+    }
+}
+
+/// The crate of a run for a caller who reads it: the stored crate, or one built now for a run
+/// that ended. A run that has not ended has no crate yet.
+#[derive(Debug, PartialEq)]
+pub struct RunCrateOperation {
+    auth: AuthContext,
+    run_id: Ulid,
+    step: ReadStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ReadStep {
+    Access,
+    Stored(Box<WorkflowRunRecord>),
+    Built,
+}
+
+impl Operation for RunCrateOperation {
+    type Output = Value;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<Value>, CatalogError> {
+        let access = RunAccessOperation::new(&self.auth, self.run_id, Need::Read);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Value>, CatalogError> {
+        match std::mem::replace(&mut self.step, ReadStep::Built) {
+            ReadStep::Access => {
+                let (record, _) = access_of(result)?;
+                self.step = ReadStep::Stored(Box::new(record));
+                Ok(Next::Call(IoCall::Read(vec![(
+                    WORKFLOW_CRATE_KEYSPACE,
+                    run_key(self.run_id),
+                )])))
+            }
+            ReadStep::Stored(record) => {
+                if let Some(value) = result.value()? {
+                    let stored = serde_json::from_slice(&value)
+                        .map_err(|error| CatalogError::Storage(error.to_string()))?;
+                    return Ok(Next::Done(stored));
+                }
+                if !record.state.is_terminal() {
+                    return Err(CatalogError::Conflict(format!(
+                        "the run is still {}; its crate is written when it ends",
+                        record.state.as_str()
+                    )));
+                }
+                Ok(Next::Call(IoCall::child(BuildCrateOperation::new(*record))))
+            }
+            ReadStep::Built => Ok(Next::Done(result.child::<Value, CatalogError>()??)),
+        }
+    }
+
+    fn expected_error(error: &CatalogError) -> bool {
+        matches!(error, CatalogError::NotFound | CatalogError::Conflict(_))
+    }
+}
+
+impl RunCrateOperation {
+    pub fn new(auth: &AuthContext, run_id: Ulid) -> Self {
+        Self {
+            auth: auth.clone(),
+            run_id,
+            step: ReadStep::Access,
+        }
+    }
+}
+
+/// How the publication of a run's crate ended, as the run's `provenance_status` names it.
+pub mod status {
+    /// Published as a metadata document of the run's group.
+    pub const WRITTEN: &str = "written";
+    /// Kept on this node only, for a run that has not reached the realm.
+    pub const LOCAL: &str = "local";
+    /// Kept beside the protected run only, readable with the run, never as a group document.
+    pub const PROTECTED: &str = "protected";
+    pub const FAILED: &str = "failed";
+    /// The run's creator may not write metadata documents of the group.
+    pub const DENIED: &str = "denied";
+}
+
+/// Writes the crate of a run that ended, once: it builds and stores the crate, publishes it as a
+/// metadata document of the group as the run's creator and records how that went. A failure of
+/// the publication is recorded on the run and never fails the run itself.
+#[derive(Debug, PartialEq)]
+pub struct WriteProvenanceOperation {
+    run_id: Ulid,
+    node: (NodeId, RealmId),
+    step: WriteStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum WriteStep {
+    Run,
+    Build(Box<WorkflowRunRecord>),
+    Store(Box<WorkflowRunRecord>, Box<Value>),
+    Mint(Box<WorkflowRunRecord>, Box<Value>),
+    Allowed(Box<WorkflowRunRecord>, Box<Value>, Ulid),
+    Create,
+    Record,
+}
+
+type WriteNext = Result<Next<WorkflowRunRecord>, CatalogError>;
+
+impl Operation for WriteProvenanceOperation {
+    type Output = WorkflowRunRecord;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> WriteNext {
+        Ok(Next::Call(super::read_run(self.run_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> WriteNext {
+        match std::mem::replace(&mut self.step, WriteStep::Record) {
+            WriteStep::Run => {
+                let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                let wanted = record.provenance_crate
+                    && record.state.is_terminal()
+                    && record.provenance_status.is_none();
+                if !wanted {
+                    return Ok(Next::Done(record));
+                }
+                self.step = WriteStep::Build(Box::new(record.clone()));
+                Ok(Next::Call(IoCall::child(BuildCrateOperation::new(record))))
+            }
+            WriteStep::Build(record) => {
+                let jsonld = match result.child::<Value, CatalogError>()? {
+                    Ok(jsonld) => jsonld,
+                    Err(error) => {
+                        warn!(%error, run = %self.run_id, "the run crate was not built");
+                        return self.record(status::FAILED, None);
+                    }
+                };
+                let row = (
+                    WORKFLOW_CRATE_KEYSPACE,
+                    run_key(self.run_id),
+                    ByteView::from(jsonld.to_string().into_bytes()),
+                );
+                self.step = WriteStep::Store(record, Box::new(jsonld));
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+            WriteStep::Store(record, jsonld) => {
+                result.done()?;
+                if record.local_only {
+                    return self.record(status::LOCAL, None);
+                }
+                if record.protected {
+                    return self.record(status::PROTECTED, None);
+                }
+                let mint = DocumentMintOperation::job(
+                    self.actor(&record),
+                    record.group_id,
+                    self.document_path(),
+                );
+                self.step = WriteStep::Mint(record, jsonld);
+                Ok(Next::Call(IoCall::child(mint)))
+            }
+            WriteStep::Mint(record, jsonld) => {
+                let document_id = match result.child::<MetaResourceId, CreateDocumentError>()? {
+                    Ok(id) => id.as_ulid(),
+                    Err(error) => {
+                        warn!(%error, run = %self.run_id, "the run crate got no document id");
+                        return self.record(status::FAILED, None);
+                    }
+                };
+                let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+                    auth_context: self.internal(&record),
+                    path: MetadataRegistryRecord::permission_path_for(
+                        &self.node.1,
+                        record.group_id,
+                        &self.document_path(),
+                        document_id,
+                    ),
+                    required_permission: Permission::WRITE,
+                });
+                self.step = WriteStep::Allowed(record, jsonld, document_id);
+                Ok(Next::Call(IoCall::child(check)))
+            }
+            WriteStep::Allowed(record, jsonld, document_id) => {
+                match result.child::<bool, AuthorizationError>()? {
+                    Ok(true) => self.create(&record, &jsonld, document_id),
+                    Ok(false) => self.record(status::DENIED, None),
+                    Err(error) => {
+                        warn!(%error, run = %self.run_id, "the run crate was not authorized");
+                        self.record(status::DENIED, None)
+                    }
+                }
+            }
+            WriteStep::Create => {
+                match result.child::<CreateDocumentResult, MetadataWriteError>()? {
+                    Ok(created) => self.record(status::WRITTEN, Some(created.record.document_id)),
+                    Err(error) => {
+                        warn!(%error, run = %self.run_id, "the run crate was not published");
+                        self.record(status::FAILED, None)
+                    }
+                }
+            }
+            WriteStep::Record => Ok(Next::Done(changed(result)?)),
+        }
+    }
+}
+
+impl WriteProvenanceOperation {
+    pub fn new(run_id: Ulid, node: (NodeId, RealmId)) -> Self {
+        Self {
+            run_id,
+            node,
+            step: WriteStep::Run,
+        }
+    }
+
+    fn document_path(&self) -> String {
+        format!("runs/{}", self.run_id)
+    }
+
+    fn actor(&self, record: &WorkflowRunRecord) -> Actor {
+        Actor {
+            node_id: self.node.0,
+            user_id: record.created_by,
+            realm_id: self.node.1,
+        }
+    }
+
+    fn internal(&self, record: &WorkflowRunRecord) -> AuthContext {
+        creator_auth(record)
+    }
+
+    fn record(&mut self, status: &str, document_id: Option<Ulid>) -> WriteNext {
+        let change = RunChange::Provenance {
+            status: status.to_owned(),
+            document_id,
+        };
+        self.step = WriteStep::Record;
+        Ok(Next::Call(change_call(self.run_id, vec![change])))
+    }
+
+    fn create(
+        &mut self,
+        record: &WorkflowRunRecord,
+        jsonld: &Value,
+        document_id: Ulid,
+    ) -> WriteNext {
+        let mut published = jsonld.clone();
+        if let Some(Value::Array(graph)) = published.get_mut("@graph") {
+            rename(
+                graph,
+                ROOT,
+                &MetadataRegistryRecord::graph_iri_for(document_id),
+            );
+        }
+        let public = (record.output.as_ref())
+            .and_then(|output| output.dataset_json.as_deref())
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .and_then(|dataset| dataset["public"].as_bool())
+            .unwrap_or(false);
+        let create = RouteCreateOperation::new(
+            CreateDocumentOperation::new_generated_id(CreateDocumentConfig {
+                actor: self.actor(record),
+                group_id: record.group_id,
+                document_id,
+                document_path: self.document_path(),
+                public,
+                payload: CreateDocumentPayload::RoCrate {
+                    jsonld: published.to_string(),
+                },
+            }),
+            Some(self.node.0),
+            Some(AuthToken::internal(self.internal(record))),
+        );
+        self.step = WriteStep::Create;
+        Ok(Next::Call(IoCall::child(create)))
+    }
+}
+
 /// The `@id` of a run's workflow action, which the portal links to the run's page.
 pub fn action_id(run_id: Ulid) -> String {
     format!("#workflow-run-{run_id}")
@@ -247,14 +629,6 @@ fn describe_root(graph: &mut Vec<Value>, record: &WorkflowRunRecord, action: &st
     }
 }
 
-fn status_iri(state: RunState) -> &'static str {
-    match state {
-        RunState::Succeeded => "http://schema.org/CompletedActionStatus",
-        RunState::Failed | RunState::Cancelled => "http://schema.org/FailedActionStatus",
-        _ => "http://schema.org/ActiveActionStatus",
-    }
-}
-
 fn describe_action(graph: &mut Vec<Value>, record: &WorkflowRunRecord, action: &str) {
     let inputs = run_inputs(record);
     let mut objects = Vec::new();
@@ -419,6 +793,14 @@ fn describe_task(graph: &mut Vec<Value>, record: &WorkflowRunRecord, task: &Work
     }
 }
 
+fn status_iri(state: RunState) -> &'static str {
+    match state {
+        RunState::Succeeded => "http://schema.org/CompletedActionStatus",
+        RunState::Failed | RunState::Cancelled => "http://schema.org/FailedActionStatus",
+        _ => "http://schema.org/ActiveActionStatus",
+    }
+}
+
 /// The pinned inputs of the run as files on the nodes that hold them.
 fn run_inputs(record: &WorkflowRunRecord) -> Vec<RunFile> {
     let parsed = (record.inputs_json.as_deref())
@@ -499,20 +881,6 @@ fn add_properties(
     ids
 }
 
-fn ensure_type(entity: &mut Value, kind: &str) {
-    if has_type(entity, kind) {
-        return;
-    }
-    match entity.get_mut("@type") {
-        Some(Value::String(existing)) => {
-            let prev = existing.clone();
-            entity["@type"] = json!([prev, kind]);
-        }
-        Some(Value::Array(items)) => items.push(json!(kind)),
-        _ => entity["@type"] = json!(kind),
-    }
-}
-
 fn ensure_instrument(
     graph: &mut Vec<Value>,
     action: &str,
@@ -539,6 +907,20 @@ fn ensure_instrument(
     set_missing(software, "name", json!(name));
     set_missing(software, "softwareVersion", json!(version.to_string()));
     fallback.to_owned()
+}
+
+fn ensure_type(entity: &mut Value, kind: &str) {
+    if has_type(entity, kind) {
+        return;
+    }
+    match entity.get_mut("@type") {
+        Some(Value::String(existing)) => {
+            let prev = existing.clone();
+            entity["@type"] = json!([prev, kind]);
+        }
+        Some(Value::Array(items)) => items.push(json!(kind)),
+        _ => entity["@type"] = json!(kind),
+    }
 }
 
 fn has_type(entity: &Value, expected: &str) -> bool {
@@ -626,387 +1008,5 @@ fn rename_value(value: &mut Value, old: &str, new: &str) {
             }
         }
         _ => {}
-    }
-}
-
-/// The files of a run's workflow version and its entry file, when the creator still reads them.
-type VersionFiles = Option<(WorkflowSource, String)>;
-
-#[derive(Debug, PartialEq)]
-enum BuildStep {
-    Tasks,
-    Version(Vec<WorkflowTaskRecord>),
-    Log(Box<(Vec<WorkflowTaskRecord>, VersionFiles)>),
-    Report(Vec<WorkflowTaskRecord>),
-}
-
-/// Builds the crate of a run: uwe's crate from the run log in a report coordinator where it can,
-/// else one from the records. It always answers a crate; a coordinator failure only warns.
-#[derive(Debug, PartialEq)]
-pub struct BuildCrateOperation {
-    record: WorkflowRunRecord,
-    step: BuildStep,
-}
-
-impl BuildCrateOperation {
-    pub fn new(record: WorkflowRunRecord) -> Self {
-        Self {
-            record,
-            step: BuildStep::Tasks,
-        }
-    }
-
-    fn done(
-        &self,
-        tasks: &[WorkflowTaskRecord],
-        built: Option<Value>,
-    ) -> Result<Next<Value>, CatalogError> {
-        Ok(Next::Done(crate_json(&self.record, tasks, built)))
-    }
-}
-
-impl Operation for BuildCrateOperation {
-    type Output = Value;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<Value>, CatalogError> {
-        Ok(Next::Call(IoCall::child(RunTasksOperation::new(
-            self.record.run_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Value>, CatalogError> {
-        let record = &self.record;
-        match std::mem::replace(&mut self.step, BuildStep::Tasks) {
-            BuildStep::Tasks => {
-                let tasks = tasks_answer(result)?;
-                let read = GetVersionOperation::new(
-                    &creator_auth(record),
-                    record.workflow_id,
-                    record.version,
-                )
-                .with_files();
-                self.step = BuildStep::Version(tasks);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            BuildStep::Version(tasks) => {
-                let source = match result.child::<VersionView, CatalogError>()? {
-                    Ok(view) => (view.files.as_ref())
-                        .map(|files| (files.source(), view.version.entrypoint.clone())),
-                    Err(error) => {
-                        warn!(%error, run = %record.run_id, "the crate names no workflow files");
-                        None
-                    }
-                };
-                let log = LoadLogOperation::new(record.run_id);
-                self.step = BuildStep::Log(Box::new((tasks, source)));
-                Ok(Next::Call(IoCall::child(log)))
-            }
-            BuildStep::Log(parts) => {
-                let (tasks, source) = *parts;
-                let log_pages = pages_answer(result)?;
-                let Some((source, entrypoint)) = source.filter(|_| !log_pages.is_empty()) else {
-                    return self.done(&tasks, None);
-                };
-                let base_uri = area_of(record)
-                    .map(|(bucket, prefix)| format!("s3://{bucket}/{prefix}"))
-                    .unwrap_or_default();
-                let kind = PreflightKind::BuildRunCrate {
-                    run_id: record.run_id.to_string(),
-                    log_pages,
-                    base_uri,
-                    source,
-                    entrypoint,
-                };
-                self.step = BuildStep::Report(tasks);
-                Ok(Next::Call(IoCall::child(ReportCallOperation::new(
-                    record.run_id,
-                    kind,
-                ))))
-            }
-            BuildStep::Report(tasks) => match result.child::<ReportAnswer, CatalogError>()?? {
-                Ok(PreflightResult::BuildRunCrate { metadata_json, .. }) => {
-                    self.done(&tasks, Some(metadata_json))
-                }
-                other => {
-                    warn!(run = %record.run_id, ?other, "uwe built no crate; the records describe the run");
-                    self.done(&tasks, None)
-                }
-            },
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ReadStep {
-    Access,
-    Stored(Box<WorkflowRunRecord>),
-    Built,
-}
-
-/// The crate of a run for a caller who reads it: the stored crate, or one built now for a run
-/// that ended. A run that has not ended has no crate yet.
-#[derive(Debug, PartialEq)]
-pub struct RunCrateOperation {
-    auth: AuthContext,
-    run_id: Ulid,
-    step: ReadStep,
-}
-
-impl RunCrateOperation {
-    pub fn new(auth: &AuthContext, run_id: Ulid) -> Self {
-        Self {
-            auth: auth.clone(),
-            run_id,
-            step: ReadStep::Access,
-        }
-    }
-}
-
-impl Operation for RunCrateOperation {
-    type Output = Value;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<Value>, CatalogError> {
-        let access = RunAccessOperation::new(&self.auth, self.run_id, Need::Read);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Value>, CatalogError> {
-        match std::mem::replace(&mut self.step, ReadStep::Built) {
-            ReadStep::Access => {
-                let (record, _) = access_of(result)?;
-                self.step = ReadStep::Stored(Box::new(record));
-                Ok(Next::Call(IoCall::Read(vec![(
-                    WORKFLOW_CRATE_KEYSPACE,
-                    run_key(self.run_id),
-                )])))
-            }
-            ReadStep::Stored(record) => {
-                if let Some(value) = result.value()? {
-                    let stored = serde_json::from_slice(&value)
-                        .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                    return Ok(Next::Done(stored));
-                }
-                if !record.state.is_terminal() {
-                    return Err(CatalogError::Conflict(format!(
-                        "the run is still {}; its crate is written when it ends",
-                        record.state.as_str()
-                    )));
-                }
-                Ok(Next::Call(IoCall::child(BuildCrateOperation::new(*record))))
-            }
-            ReadStep::Built => Ok(Next::Done(result.child::<Value, CatalogError>()??)),
-        }
-    }
-
-    fn expected_error(error: &CatalogError) -> bool {
-        matches!(error, CatalogError::NotFound | CatalogError::Conflict(_))
-    }
-}
-
-/// How the publication of a run's crate ended, as the run's `provenance_status` names it.
-pub mod status {
-    /// Published as a metadata document of the run's group.
-    pub const WRITTEN: &str = "written";
-    /// Kept on this node only, for a run that has not reached the realm.
-    pub const LOCAL: &str = "local";
-    /// Kept beside the protected run only, readable with the run, never as a group document.
-    pub const PROTECTED: &str = "protected";
-    pub const FAILED: &str = "failed";
-    /// The run's creator may not write metadata documents of the group.
-    pub const DENIED: &str = "denied";
-}
-
-#[derive(Debug, PartialEq)]
-enum WriteStep {
-    Run,
-    Build(Box<WorkflowRunRecord>),
-    Store(Box<WorkflowRunRecord>, Box<Value>),
-    Mint(Box<WorkflowRunRecord>, Box<Value>),
-    Allowed(Box<WorkflowRunRecord>, Box<Value>, Ulid),
-    Create,
-    Record,
-}
-
-/// Writes the crate of a run that ended, once: it builds and stores the crate, publishes it as a
-/// metadata document of the group as the run's creator and records how that went. A failure of
-/// the publication is recorded on the run and never fails the run itself.
-#[derive(Debug, PartialEq)]
-pub struct WriteProvenanceOperation {
-    run_id: Ulid,
-    node: (NodeId, RealmId),
-    step: WriteStep,
-}
-
-type WriteNext = Result<Next<WorkflowRunRecord>, CatalogError>;
-
-impl WriteProvenanceOperation {
-    pub fn new(run_id: Ulid, node: (NodeId, RealmId)) -> Self {
-        Self {
-            run_id,
-            node,
-            step: WriteStep::Run,
-        }
-    }
-
-    fn document_path(&self) -> String {
-        format!("runs/{}", self.run_id)
-    }
-
-    fn actor(&self, record: &WorkflowRunRecord) -> Actor {
-        Actor {
-            node_id: self.node.0,
-            user_id: record.created_by,
-            realm_id: self.node.1,
-        }
-    }
-
-    fn internal(&self, record: &WorkflowRunRecord) -> AuthContext {
-        creator_auth(record)
-    }
-
-    fn record(&mut self, status: &str, document_id: Option<Ulid>) -> WriteNext {
-        let change = RunChange::Provenance {
-            status: status.to_owned(),
-            document_id,
-        };
-        self.step = WriteStep::Record;
-        Ok(Next::Call(change_call(self.run_id, vec![change])))
-    }
-
-    fn create(
-        &mut self,
-        record: &WorkflowRunRecord,
-        jsonld: &Value,
-        document_id: Ulid,
-    ) -> WriteNext {
-        let mut published = jsonld.clone();
-        if let Some(Value::Array(graph)) = published.get_mut("@graph") {
-            rename(
-                graph,
-                ROOT,
-                &MetadataRegistryRecord::graph_iri_for(document_id),
-            );
-        }
-        let public = (record.output.as_ref())
-            .and_then(|output| output.dataset_json.as_deref())
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .and_then(|dataset| dataset["public"].as_bool())
-            .unwrap_or(false);
-        let create = RouteCreateOperation::new(
-            CreateDocumentOperation::new_generated_id(CreateDocumentConfig {
-                actor: self.actor(record),
-                group_id: record.group_id,
-                document_id,
-                document_path: self.document_path(),
-                public,
-                payload: CreateDocumentPayload::RoCrate {
-                    jsonld: published.to_string(),
-                },
-            }),
-            Some(self.node.0),
-            Some(AuthToken::internal(self.internal(record))),
-        );
-        self.step = WriteStep::Create;
-        Ok(Next::Call(IoCall::child(create)))
-    }
-}
-
-impl Operation for WriteProvenanceOperation {
-    type Output = WorkflowRunRecord;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> WriteNext {
-        Ok(Next::Call(super::read_run(self.run_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> WriteNext {
-        match std::mem::replace(&mut self.step, WriteStep::Record) {
-            WriteStep::Run => {
-                let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
-                let wanted = record.provenance_crate
-                    && record.state.is_terminal()
-                    && record.provenance_status.is_none();
-                if !wanted {
-                    return Ok(Next::Done(record));
-                }
-                self.step = WriteStep::Build(Box::new(record.clone()));
-                Ok(Next::Call(IoCall::child(BuildCrateOperation::new(record))))
-            }
-            WriteStep::Build(record) => {
-                let jsonld = match result.child::<Value, CatalogError>()? {
-                    Ok(jsonld) => jsonld,
-                    Err(error) => {
-                        warn!(%error, run = %self.run_id, "the run crate was not built");
-                        return self.record(status::FAILED, None);
-                    }
-                };
-                let row = (
-                    WORKFLOW_CRATE_KEYSPACE,
-                    run_key(self.run_id),
-                    ByteView::from(jsonld.to_string().into_bytes()),
-                );
-                self.step = WriteStep::Store(record, Box::new(jsonld));
-                Ok(Next::Call(IoCall::Write(vec![row])))
-            }
-            WriteStep::Store(record, jsonld) => {
-                result.done()?;
-                if record.local_only {
-                    return self.record(status::LOCAL, None);
-                }
-                if record.protected {
-                    return self.record(status::PROTECTED, None);
-                }
-                let mint = DocumentMintOperation::job(
-                    self.actor(&record),
-                    record.group_id,
-                    self.document_path(),
-                );
-                self.step = WriteStep::Mint(record, jsonld);
-                Ok(Next::Call(IoCall::child(mint)))
-            }
-            WriteStep::Mint(record, jsonld) => {
-                let document_id = match result.child::<MetaResourceId, CreateDocumentError>()? {
-                    Ok(id) => id.as_ulid(),
-                    Err(error) => {
-                        warn!(%error, run = %self.run_id, "the run crate got no document id");
-                        return self.record(status::FAILED, None);
-                    }
-                };
-                let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-                    auth_context: self.internal(&record),
-                    path: MetadataRegistryRecord::permission_path_for(
-                        &self.node.1,
-                        record.group_id,
-                        &self.document_path(),
-                        document_id,
-                    ),
-                    required_permission: Permission::WRITE,
-                });
-                self.step = WriteStep::Allowed(record, jsonld, document_id);
-                Ok(Next::Call(IoCall::child(check)))
-            }
-            WriteStep::Allowed(record, jsonld, document_id) => {
-                match result.child::<bool, AuthorizationError>()? {
-                    Ok(true) => self.create(&record, &jsonld, document_id),
-                    Ok(false) => self.record(status::DENIED, None),
-                    Err(error) => {
-                        warn!(%error, run = %self.run_id, "the run crate was not authorized");
-                        self.record(status::DENIED, None)
-                    }
-                }
-            }
-            WriteStep::Create => {
-                match result.child::<CreateDocumentResult, MetadataWriteError>()? {
-                    Ok(created) => self.record(status::WRITTEN, Some(created.record.document_id)),
-                    Err(error) => {
-                        warn!(%error, run = %self.run_id, "the run crate was not published");
-                        self.record(status::FAILED, None)
-                    }
-                }
-            }
-            WriteStep::Record => Ok(Next::Done(changed(result)?)),
-        }
     }
 }

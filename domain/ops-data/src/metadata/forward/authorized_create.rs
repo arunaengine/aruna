@@ -70,150 +70,6 @@ impl From<aruna_core::calls::IoError> for CreateAuthorizedError {
     }
 }
 
-type CreateTurn = Result<Next<MetadataRegistryRecord>, CreateAuthorizedError>;
-
-/// Attributes the permission check that started at `started_ms` to the request's
-/// "permission" stage, as the API reports it.
-fn permission_stage(started_ms: u64, now_ms: u64) {
-    let elapsed = Duration::from_millis(now_ms.saturating_sub(started_ms));
-    record_stage("permission", elapsed);
-}
-
-/// The realm config, or why the create cannot go on without it.
-fn read_config(result: IoResult) -> Result<RealmConfigDocument, CreateAuthorizedError> {
-    (result.child::<RealmConfigDocument, GetConfigError>()?).map_err(|error| {
-        config_unavailable(&error);
-        MetadataApiError::ServiceUnavailable.into()
-    })
-}
-
-/// The created record, after the watch event of the create is queued and the drain armed; a
-/// failed queue write only warns and never affects the create.
-fn emitted(
-    realm_id: RealmId,
-    user: aruna_core::user::id::UserId,
-    created: CreateDocumentResult,
-) -> CreateTurn {
-    let record = created.record;
-    let event = WatchEvent::metadata_created(
-        realm_id,
-        user,
-        record.group_id,
-        record.document_id,
-        &record.document_path,
-        created.event_id,
-    );
-    let calls = match watch_event_entry(&event) {
-        Ok(entry) => vec![
-            IoCall::Write(vec![entry]),
-            IoCall::from(schedule_watch_drain()),
-        ],
-        Err(error) => {
-            warn!(%error, "The create's watch event could not be queued");
-            Vec::new()
-        }
-    };
-    Ok(Next::Then {
-        output: record,
-        calls,
-    })
-}
-
-/// Sends the create of `document_id` to the holders of its bucket, or to the `pinned` one only,
-/// and checks the record the answering holder returns.
-#[derive(Debug, PartialEq)]
-pub struct ForwardCreateOperation {
-    local_node: Option<NodeId>,
-    realm_config: RealmConfigDocument,
-    config: CreateDocumentConfig,
-    pinned: Option<NodeId>,
-    auth_token: Option<AuthToken>,
-    commit_message: Option<String>,
-    placement: Option<aruna_core::structs::placement::record::PlacementRef>,
-}
-
-impl ForwardCreateOperation {
-    pub fn new(
-        (local_node, realm_config): (Option<NodeId>, RealmConfigDocument),
-        (config, pinned): (CreateDocumentConfig, Option<NodeId>),
-        (auth_token, commit_message): (Option<AuthToken>, Option<String>),
-    ) -> Self {
-        Self {
-            local_node,
-            realm_config,
-            config,
-            pinned,
-            auth_token,
-            commit_message,
-            placement: None,
-        }
-    }
-}
-
-impl Operation for ForwardCreateOperation {
-    type Output = CreateDocumentResult;
-    type Error = MetadataWriteError;
-
-    fn first(&mut self) -> Result<Next<CreateDocumentResult>, MetadataWriteError> {
-        let document_id = self.config.document_id;
-        let (placement, mut holders) =
-            create_forward_holders(&self.realm_config, &self.config, document_id).ok_or_else(
-                || {
-                    MetadataWriteError::Undeliverable(
-                        "document id has no resolvable metadata placement".to_string(),
-                    )
-                },
-            )?;
-        if let Some(pinned) = self.pinned {
-            holders = vec![pinned];
-        }
-        let config_digest = (self.realm_config.digest())
-            .map_err(|error| MetadataWriteError::Undeliverable(error.to_string()))?;
-        let message = MetadataTransportMessage::ForwardCreateDocument {
-            auth_token: self.auth_token.clone(),
-            config_digest,
-            group_id: self.config.group_id,
-            document_id,
-            document_path: self.config.document_path.clone(),
-            public: self.config.public,
-            payload: self.config.payload.clone(),
-            commit_message: self.commit_message.clone(),
-        };
-        self.placement = Some(placement);
-        let forward =
-            ForwardHoldersOperation::new(self.local_node, &holders, &message, None, false);
-        Ok(Next::Call(IoCall::child(forward)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<CreateDocumentResult>, MetadataWriteError> {
-        let response = result.child::<MetadataTransportMessage, HolderWriteError>()??;
-        let document_id = self.config.document_id;
-        let placement = self.placement.as_ref().ok_or_else(|| {
-            MetadataWriteError::Undeliverable("the create was not sent".to_string())
-        })?;
-        match response {
-            MetadataTransportMessage::ForwardedRecord { record }
-                if create_record_matches(&self.config, document_id, placement, &record) =>
-            {
-                Ok(Next::Done(CreateDocumentResult {
-                    event_id: record.last_event_id,
-                    record: *record,
-                }))
-            }
-            MetadataTransportMessage::ForwardedRecord { .. } => {
-                Err(MetadataWriteError::Undeliverable(
-                    "holder returned a metadata create record for another document".to_string(),
-                ))
-            }
-            MetadataTransportMessage::ForwardedProfileValidation { findings } => Err(
-                CreateDocumentError::MetadataError(MetadataError::ProfileValidation(findings))
-                    .into(),
-            ),
-            other => Err(unexpected_response(other)),
-        }
-    }
-}
-
 /// The document a caller asks to create in a group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocumentCreate {
@@ -222,13 +78,6 @@ pub struct DocumentCreate {
     pub public: bool,
     pub payload: CreateDocumentPayload,
     pub commit_message: Option<String>,
-}
-
-#[derive(Debug, PartialEq)]
-enum AuthorizedStage {
-    Config,
-    Authorize,
-    Route,
 }
 
 /// The metadata create of REST and MCP: normalizes the path, mints the document id, checks a
@@ -248,6 +97,55 @@ pub struct AuthorizedCreateOperation {
     now_ms: u64,
     permission_started_ms: u64,
     ids: IdMint,
+}
+
+#[derive(Debug, PartialEq)]
+enum AuthorizedStage {
+    Config,
+    Authorize,
+    Route,
+}
+
+type CreateTurn = Result<Next<MetadataRegistryRecord>, CreateAuthorizedError>;
+
+impl Operation for AuthorizedCreateOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = CreateAuthorizedError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> CreateTurn {
+        if self.create.path.is_empty() {
+            return Err(CreateAuthorizedError::EmptyPath);
+        }
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> CreateTurn {
+        match self.stage {
+            AuthorizedStage::Config => {
+                let config = read_config(result)?;
+                self.configured(config)
+            }
+            AuthorizedStage::Authorize => {
+                permission_stage(self.permission_started_ms, self.now_ms);
+                result.child::<(), AuthorizeError>()??;
+                self.route()
+            }
+            AuthorizedStage::Route => {
+                let created = result.child::<CreateDocumentResult, MetadataWriteError>()??;
+                emitted(self.realm_id, self.auth.user_id, created)
+            }
+        }
+    }
 }
 
 impl AuthorizedCreateOperation {
@@ -350,53 +248,6 @@ impl AuthorizedCreateOperation {
     }
 }
 
-impl Operation for AuthorizedCreateOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = CreateAuthorizedError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> CreateTurn {
-        if self.create.path.is_empty() {
-            return Err(CreateAuthorizedError::EmptyPath);
-        }
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> CreateTurn {
-        match self.stage {
-            AuthorizedStage::Config => {
-                let config = read_config(result)?;
-                self.configured(config)
-            }
-            AuthorizedStage::Authorize => {
-                permission_stage(self.permission_started_ms, self.now_ms);
-                result.child::<(), AuthorizeError>()??;
-                self.route()
-            }
-            AuthorizedStage::Route => {
-                let created = result.child::<CreateDocumentResult, MetadataWriteError>()??;
-                emitted(self.realm_id, self.auth.user_id, created)
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum PinnedStage {
-    Authorize,
-    Config,
-    Create,
-}
-
 /// Creates a pinned document on its target only, authorized on the document's own path, so a
 /// retry meets the holder's replay of an accepted create. Emits the watch event like REST.
 #[derive(Debug, PartialEq)]
@@ -411,48 +262,11 @@ pub struct PinnedCreateOperation {
     permission_started_ms: u64,
 }
 
-impl PinnedCreateOperation {
-    /// `local_node` is this node on the network, if it has one.
-    pub fn new(
-        (actor, local_node): (Actor, Option<NodeId>),
-        (auth, extras): (AuthContext, PolicyRequestExtras),
-        create: PinnedCreate,
-    ) -> Self {
-        Self {
-            actor,
-            auth,
-            extras,
-            create,
-            local_node,
-            stage: PinnedStage::Authorize,
-            now_ms: 0,
-            permission_started_ms: 0,
-        }
-    }
-
-    fn config(&self) -> CreateDocumentConfig {
-        CreateDocumentConfig {
-            actor: self.actor.clone(),
-            group_id: self.create.group_id,
-            document_id: self.create.document_id,
-            document_path: self.create.path.clone(),
-            public: false,
-            payload: self.create.payload.clone(),
-        }
-    }
-
-    fn create(&mut self) -> CreateTurn {
-        if self.create.target != self.actor.node_id {
-            self.stage = PinnedStage::Config;
-            let config = GetConfigOperation::new(self.actor.realm_id);
-            return Ok(Next::Call(IoCall::child(config)));
-        }
-        let operation = CreateDocumentOperation::new_generated_id(self.config())
-            .with_message(self.create.message.clone());
-        self.stage = PinnedStage::Create;
-        let entry = CreateEntryOperation::new(operation, self.local_node);
-        Ok(Next::Call(IoCall::child(entry)))
-    }
+#[derive(Debug, PartialEq)]
+enum PinnedStage {
+    Authorize,
+    Config,
+    Create,
 }
 
 impl Operation for PinnedCreateOperation {
@@ -510,6 +324,192 @@ impl Operation for PinnedCreateOperation {
             }
         }
     }
+}
+
+impl PinnedCreateOperation {
+    /// `local_node` is this node on the network, if it has one.
+    pub fn new(
+        (actor, local_node): (Actor, Option<NodeId>),
+        (auth, extras): (AuthContext, PolicyRequestExtras),
+        create: PinnedCreate,
+    ) -> Self {
+        Self {
+            actor,
+            auth,
+            extras,
+            create,
+            local_node,
+            stage: PinnedStage::Authorize,
+            now_ms: 0,
+            permission_started_ms: 0,
+        }
+    }
+
+    fn config(&self) -> CreateDocumentConfig {
+        CreateDocumentConfig {
+            actor: self.actor.clone(),
+            group_id: self.create.group_id,
+            document_id: self.create.document_id,
+            document_path: self.create.path.clone(),
+            public: false,
+            payload: self.create.payload.clone(),
+        }
+    }
+
+    fn create(&mut self) -> CreateTurn {
+        if self.create.target != self.actor.node_id {
+            self.stage = PinnedStage::Config;
+            let config = GetConfigOperation::new(self.actor.realm_id);
+            return Ok(Next::Call(IoCall::child(config)));
+        }
+        let operation = CreateDocumentOperation::new_generated_id(self.config())
+            .with_message(self.create.message.clone());
+        self.stage = PinnedStage::Create;
+        let entry = CreateEntryOperation::new(operation, self.local_node);
+        Ok(Next::Call(IoCall::child(entry)))
+    }
+}
+
+/// Sends the create of `document_id` to the holders of its bucket, or to the `pinned` one only,
+/// and checks the record the answering holder returns.
+#[derive(Debug, PartialEq)]
+pub struct ForwardCreateOperation {
+    local_node: Option<NodeId>,
+    realm_config: RealmConfigDocument,
+    config: CreateDocumentConfig,
+    pinned: Option<NodeId>,
+    auth_token: Option<AuthToken>,
+    commit_message: Option<String>,
+    placement: Option<aruna_core::structs::placement::record::PlacementRef>,
+}
+
+impl Operation for ForwardCreateOperation {
+    type Output = CreateDocumentResult;
+    type Error = MetadataWriteError;
+
+    fn first(&mut self) -> Result<Next<CreateDocumentResult>, MetadataWriteError> {
+        let document_id = self.config.document_id;
+        let (placement, mut holders) =
+            create_forward_holders(&self.realm_config, &self.config, document_id).ok_or_else(
+                || {
+                    MetadataWriteError::Undeliverable(
+                        "document id has no resolvable metadata placement".to_string(),
+                    )
+                },
+            )?;
+        if let Some(pinned) = self.pinned {
+            holders = vec![pinned];
+        }
+        let config_digest = (self.realm_config.digest())
+            .map_err(|error| MetadataWriteError::Undeliverable(error.to_string()))?;
+        let message = MetadataTransportMessage::ForwardCreateDocument {
+            auth_token: self.auth_token.clone(),
+            config_digest,
+            group_id: self.config.group_id,
+            document_id,
+            document_path: self.config.document_path.clone(),
+            public: self.config.public,
+            payload: self.config.payload.clone(),
+            commit_message: self.commit_message.clone(),
+        };
+        self.placement = Some(placement);
+        let forward =
+            ForwardHoldersOperation::new(self.local_node, &holders, &message, None, false);
+        Ok(Next::Call(IoCall::child(forward)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<CreateDocumentResult>, MetadataWriteError> {
+        let response = result.child::<MetadataTransportMessage, HolderWriteError>()??;
+        let document_id = self.config.document_id;
+        let placement = self.placement.as_ref().ok_or_else(|| {
+            MetadataWriteError::Undeliverable("the create was not sent".to_string())
+        })?;
+        match response {
+            MetadataTransportMessage::ForwardedRecord { record }
+                if create_record_matches(&self.config, document_id, placement, &record) =>
+            {
+                Ok(Next::Done(CreateDocumentResult {
+                    event_id: record.last_event_id,
+                    record: *record,
+                }))
+            }
+            MetadataTransportMessage::ForwardedRecord { .. } => {
+                Err(MetadataWriteError::Undeliverable(
+                    "holder returned a metadata create record for another document".to_string(),
+                ))
+            }
+            MetadataTransportMessage::ForwardedProfileValidation { findings } => Err(
+                CreateDocumentError::MetadataError(MetadataError::ProfileValidation(findings))
+                    .into(),
+            ),
+            other => Err(unexpected_response(other)),
+        }
+    }
+}
+
+impl ForwardCreateOperation {
+    pub fn new(
+        (local_node, realm_config): (Option<NodeId>, RealmConfigDocument),
+        (config, pinned): (CreateDocumentConfig, Option<NodeId>),
+        (auth_token, commit_message): (Option<AuthToken>, Option<String>),
+    ) -> Self {
+        Self {
+            local_node,
+            realm_config,
+            config,
+            pinned,
+            auth_token,
+            commit_message,
+            placement: None,
+        }
+    }
+}
+
+/// Attributes the permission check that started at `started_ms` to the request's
+/// "permission" stage, as the API reports it.
+fn permission_stage(started_ms: u64, now_ms: u64) {
+    let elapsed = Duration::from_millis(now_ms.saturating_sub(started_ms));
+    record_stage("permission", elapsed);
+}
+
+/// The realm config, or why the create cannot go on without it.
+fn read_config(result: IoResult) -> Result<RealmConfigDocument, CreateAuthorizedError> {
+    (result.child::<RealmConfigDocument, GetConfigError>()?).map_err(|error| {
+        config_unavailable(&error);
+        MetadataApiError::ServiceUnavailable.into()
+    })
+}
+
+/// The created record, after the watch event of the create is queued and the drain armed; a
+/// failed queue write only warns and never affects the create.
+fn emitted(
+    realm_id: RealmId,
+    user: aruna_core::user::id::UserId,
+    created: CreateDocumentResult,
+) -> CreateTurn {
+    let record = created.record;
+    let event = WatchEvent::metadata_created(
+        realm_id,
+        user,
+        record.group_id,
+        record.document_id,
+        &record.document_path,
+        created.event_id,
+    );
+    let calls = match watch_event_entry(&event) {
+        Ok(entry) => vec![
+            IoCall::Write(vec![entry]),
+            IoCall::from(schedule_watch_drain()),
+        ],
+        Err(error) => {
+            warn!(%error, "The create's watch event could not be queued");
+            Vec::new()
+        }
+    };
+    Ok(Next::Then {
+        output: record,
+        calls,
+    })
 }
 
 #[cfg(test)]

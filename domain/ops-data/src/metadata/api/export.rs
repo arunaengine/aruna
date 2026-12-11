@@ -19,242 +19,15 @@ use crate::metadata::revision_read::RawDisplayOperation;
 use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView, RoCrateExportView};
 
-type ExportTurn = Result<Next<ExportMetadataResult>, MetadataApiError>;
-
-/// The output of an embedded step once it finished, or the turn that passes its call on.
-fn embedded<T, U>(turn: Next<T>) -> Result<T, Next<U>> {
-    match turn {
-        Next::Done(output) | Next::Then { output, .. } => Ok(output),
-        Next::Call(call) => Err(Next::Call(call)),
-        Next::Wait => Err(Next::Wait),
-    }
-}
-
-fn graph_effect(effect: MetadataEffect) -> IoCall {
-    metadata_call(effect)
-}
-
-/// The answer of a graph export, or why there is none.
-fn exported(result: IoResult) -> Result<MetadataEvent, MetadataApiError> {
-    match result.event()? {
-        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(map_event_error(error)),
-        Event::Metadata(event) => Ok(event),
-        other => Err(MetadataApiError::Internal(format!(
-            "unexpected metadata export event: {}",
-            other.label()
-        ))),
-    }
-}
-
-fn materialized(result: IoResult) -> Result<(), MetadataApiError> {
-    match result.child::<bool, StorageReadError>()? {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(MetadataApiError::ServiceUnavailable),
-        Err(error) => Err(MetadataApiError::Internal(error.to_string())),
-    }
-}
-
-fn live(result: IoResult) -> Result<MetadataRegistryRecord, MetadataApiError> {
-    result
-        .child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??
-        .ok_or(MetadataApiError::NotFound)
-}
-
-pub(super) fn raw_identity_matches(
-    record: &MetadataRegistryRecord,
-    realm_id: RealmId,
-    document_id: Ulid,
-) -> bool {
-    record.realm_id == realm_id && record.document_id == document_id
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum VisibleStage {
-    Record,
-    Readable,
-    Materialized,
-}
-
-/// A live document the caller may read whose graph matches its record.
+/// Exports one document in the asked view after the caller's read check: the full or summary
+/// RO-Crate, one page of it, or its raw revision.
 #[derive(Debug, PartialEq)]
-pub struct VisibleRecordOperation {
-    realm_id: RealmId,
-    request: GetVisibleRequest,
-    stage: VisibleStage,
-    record: Option<MetadataRegistryRecord>,
-}
-
-impl VisibleRecordOperation {
-    pub fn new(realm_id: RealmId, request: GetVisibleRequest) -> Self {
-        Self {
-            realm_id,
-            request,
-            stage: VisibleStage::Record,
-            record: None,
-        }
-    }
-}
-
-impl Operation for VisibleRecordOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<MetadataRegistryRecord>, MetadataApiError> {
-        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
-            self.request.document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<MetadataRegistryRecord>, MetadataApiError> {
-        match self.stage {
-            VisibleStage::Record => {
-                let record = live(result)?;
-                let readable = RecordReadableOperation::new(
-                    self.realm_id,
-                    self.request.auth.clone(),
-                    record.clone(),
-                );
-                self.record = Some(record);
-                self.stage = VisibleStage::Readable;
-                Ok(Next::Call(IoCall::child(readable)))
-            }
-            VisibleStage::Readable => {
-                result.child::<(), MetadataApiError>()??;
-                let record = self.record.as_ref().ok_or(MetadataApiError::NotFound)?;
-                self.stage = VisibleStage::Materialized;
-                Ok(Next::Call(IoCall::child(RecordMaterializedOperation::new(
-                    record,
-                ))))
-            }
-            VisibleStage::Materialized => {
-                materialized(result)?;
-                let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
-                Ok(Next::Done(record))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum RawStage {
-    Record(LiveRecordOperation),
-    Readable(RecordReadableOperation),
-    Raw(RawDisplayOperation),
-}
-
-/// The raw view of a document, read from one storage snapshot: the record, the caller's read
-/// permission and the raw revision all describe the same moment.
-#[derive(Debug, PartialEq)]
-pub struct RawExportOperation {
+pub struct ExportOperation {
     realm_id: RealmId,
     request: ExportMetadataRequest,
-    stage: RawStage,
+    stage: ExportStage,
     record: Option<MetadataRegistryRecord>,
-    now_ms: u64,
-}
-
-impl RawExportOperation {
-    pub fn new(realm_id: RealmId, request: ExportMetadataRequest) -> Self {
-        Self {
-            stage: RawStage::Record(LiveRecordOperation::new(request.document_id)),
-            realm_id,
-            request,
-            record: None,
-            now_ms: 0,
-        }
-    }
-
-    fn record_turn(&mut self, turn: Next<Option<MetadataRegistryRecord>>) -> ExportTurn {
-        let record = match embedded(turn) {
-            Ok(record) => record.ok_or(MetadataApiError::NotFound)?,
-            Err(pending) => return Ok(pending),
-        };
-        if !raw_identity_matches(&record, self.realm_id, self.request.document_id) {
-            return Err(MetadataApiError::NotFound);
-        }
-        let mut readable =
-            RecordReadableOperation::new(self.realm_id, self.request.auth.clone(), record.clone());
-        self.record = Some(record);
-        readable.stamp(self.now_ms);
-        let turn = readable.first()?;
-        self.stage = RawStage::Readable(readable);
-        self.readable_turn(turn)
-    }
-
-    fn readable_turn(&mut self, turn: Next<()>) -> ExportTurn {
-        if let Err(pending) = embedded::<(), ExportMetadataResult>(turn) {
-            return Ok(pending);
-        }
-        let mut raw = RawDisplayOperation::new(self.request.document_id);
-        let turn = raw.first().map_err(raw_error)?;
-        self.stage = RawStage::Raw(raw);
-        self.raw_turn(turn)
-    }
-
-    fn raw_turn(&mut self, turn: Next<Option<MetadataRawView>>) -> ExportTurn {
-        let raw = match embedded(turn) {
-            Ok(raw) => raw.ok_or(MetadataApiError::NotFound)?,
-            Err(pending) => return Ok(pending),
-        };
-        let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
-        let dataset_digest = raw.revision.dataset_digest;
-        Ok(Next::Done(ExportMetadataResult::Raw {
-            record,
-            raw,
-            dataset_digest,
-        }))
-    }
-}
-
-fn raw_error(error: RawReadError) -> MetadataApiError {
-    match error {
-        RawReadError::LimitExceeded(_) => MetadataApiError::ServiceUnavailable,
-        error => MetadataApiError::Internal(error.to_string()),
-    }
-}
-
-impl Operation for RawExportOperation {
-    type Output = ExportMetadataResult;
-    type Error = MetadataApiError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
-
-    /// The embedded read check times the caller's permission on the runner's clock.
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        if let RawStage::Readable(readable) = &mut self.stage {
-            readable.stamp(now_ms);
-        }
-    }
-
-    fn first(&mut self) -> ExportTurn {
-        let RawStage::Record(record) = &mut self.stage else {
-            return Err(MetadataApiError::Internal(
-                "the raw export was started".into(),
-            ));
-        };
-        let turn = record.first()?;
-        self.record_turn(turn)
-    }
-
-    fn next(&mut self, result: IoResult) -> ExportTurn {
-        match &mut self.stage {
-            RawStage::Record(record) => {
-                let turn = record.next(result)?;
-                self.record_turn(turn)
-            }
-            RawStage::Readable(readable) => {
-                let turn = readable.next(result)?;
-                self.readable_turn(turn)
-            }
-            RawStage::Raw(raw) => {
-                let turn = raw.next(result).map_err(raw_error)?;
-                self.raw_turn(turn)
-            }
-        }
-    }
+    jsonld: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -270,15 +43,69 @@ enum ExportStage {
     Rematerialized,
 }
 
-/// Exports one document in the asked view after the caller's read check: the full or summary
-/// RO-Crate, one page of it, or its raw revision.
-#[derive(Debug, PartialEq)]
-pub struct ExportOperation {
-    realm_id: RealmId,
-    request: ExportMetadataRequest,
-    stage: ExportStage,
-    record: Option<MetadataRegistryRecord>,
-    jsonld: Option<String>,
+type ExportTurn = Result<Next<ExportMetadataResult>, MetadataApiError>;
+
+impl Operation for ExportOperation {
+    type Output = ExportMetadataResult;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> ExportTurn {
+        if self.request.view == RoCrateExportView::Raw {
+            self.stage = ExportStage::Raw;
+            let raw = RawExportOperation::new(self.realm_id, self.request.clone());
+            return Ok(Next::Call(IoCall::child(raw)));
+        }
+        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
+            self.request.document_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ExportTurn {
+        match self.stage {
+            ExportStage::Raw => Ok(Next::Done(
+                result.child::<ExportMetadataResult, MetadataApiError>()??,
+            )),
+            ExportStage::Record => {
+                let record = live(result)?;
+                let readable = RecordReadableOperation::new(
+                    self.realm_id,
+                    self.request.auth.clone(),
+                    record.clone(),
+                );
+                self.record = Some(record);
+                self.stage = ExportStage::Readable;
+                Ok(Next::Call(IoCall::child(readable)))
+            }
+            ExportStage::Readable => {
+                result.child::<(), MetadataApiError>()??;
+                self.stage = ExportStage::Materialized;
+                Ok(Next::Call(IoCall::child(RecordMaterializedOperation::new(
+                    self.record()?,
+                ))))
+            }
+            ExportStage::Materialized => {
+                materialized(result)?;
+                self.export()
+            }
+            ExportStage::Export => self.exported(result),
+            ExportStage::Recheck => {
+                let current = live(result)?;
+                if current.last_event_id != self.record()?.last_event_id {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                }
+                self.stage = ExportStage::Rematerialized;
+                Ok(Next::Call(IoCall::child(RecordMaterializedOperation::new(
+                    &current,
+                ))))
+            }
+            ExportStage::Rematerialized => {
+                materialized(result)?;
+                let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
+                let jsonld = self.jsonld.take().unwrap_or_default();
+                Ok(Next::Done(ExportMetadataResult::Full { jsonld, record }))
+            }
+        }
+    }
 }
 
 impl ExportOperation {
@@ -359,27 +186,35 @@ impl ExportOperation {
     }
 }
 
-impl Operation for ExportOperation {
-    type Output = ExportMetadataResult;
+/// A live document the caller may read whose graph matches its record.
+#[derive(Debug, PartialEq)]
+pub struct VisibleRecordOperation {
+    realm_id: RealmId,
+    request: GetVisibleRequest,
+    stage: VisibleStage,
+    record: Option<MetadataRegistryRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VisibleStage {
+    Record,
+    Readable,
+    Materialized,
+}
+
+impl Operation for VisibleRecordOperation {
+    type Output = MetadataRegistryRecord;
     type Error = MetadataApiError;
 
-    fn first(&mut self) -> ExportTurn {
-        if self.request.view == RoCrateExportView::Raw {
-            self.stage = ExportStage::Raw;
-            let raw = RawExportOperation::new(self.realm_id, self.request.clone());
-            return Ok(Next::Call(IoCall::child(raw)));
-        }
+    fn first(&mut self) -> Result<Next<MetadataRegistryRecord>, MetadataApiError> {
         Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
             self.request.document_id,
         ))))
     }
 
-    fn next(&mut self, result: IoResult) -> ExportTurn {
+    fn next(&mut self, result: IoResult) -> Result<Next<MetadataRegistryRecord>, MetadataApiError> {
         match self.stage {
-            ExportStage::Raw => Ok(Next::Done(
-                result.child::<ExportMetadataResult, MetadataApiError>()??,
-            )),
-            ExportStage::Record => {
+            VisibleStage::Record => {
                 let record = live(result)?;
                 let readable = RecordReadableOperation::new(
                     self.realm_id,
@@ -387,38 +222,149 @@ impl Operation for ExportOperation {
                     record.clone(),
                 );
                 self.record = Some(record);
-                self.stage = ExportStage::Readable;
+                self.stage = VisibleStage::Readable;
                 Ok(Next::Call(IoCall::child(readable)))
             }
-            ExportStage::Readable => {
+            VisibleStage::Readable => {
                 result.child::<(), MetadataApiError>()??;
-                self.stage = ExportStage::Materialized;
+                let record = self.record.as_ref().ok_or(MetadataApiError::NotFound)?;
+                self.stage = VisibleStage::Materialized;
                 Ok(Next::Call(IoCall::child(RecordMaterializedOperation::new(
-                    self.record()?,
+                    record,
                 ))))
             }
-            ExportStage::Materialized => {
-                materialized(result)?;
-                self.export()
-            }
-            ExportStage::Export => self.exported(result),
-            ExportStage::Recheck => {
-                let current = live(result)?;
-                if current.last_event_id != self.record()?.last_event_id {
-                    return Err(MetadataApiError::ServiceUnavailable);
-                }
-                self.stage = ExportStage::Rematerialized;
-                Ok(Next::Call(IoCall::child(RecordMaterializedOperation::new(
-                    &current,
-                ))))
-            }
-            ExportStage::Rematerialized => {
+            VisibleStage::Materialized => {
                 materialized(result)?;
                 let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
-                let jsonld = self.jsonld.take().unwrap_or_default();
-                Ok(Next::Done(ExportMetadataResult::Full { jsonld, record }))
+                Ok(Next::Done(record))
             }
         }
+    }
+}
+
+impl VisibleRecordOperation {
+    pub fn new(realm_id: RealmId, request: GetVisibleRequest) -> Self {
+        Self {
+            realm_id,
+            request,
+            stage: VisibleStage::Record,
+            record: None,
+        }
+    }
+}
+
+/// The raw view of a document, read from one storage snapshot: the record, the caller's read
+/// permission and the raw revision all describe the same moment.
+#[derive(Debug, PartialEq)]
+pub struct RawExportOperation {
+    realm_id: RealmId,
+    request: ExportMetadataRequest,
+    stage: RawStage,
+    record: Option<MetadataRegistryRecord>,
+    now_ms: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum RawStage {
+    Record(LiveRecordOperation),
+    Readable(RecordReadableOperation),
+    Raw(RawDisplayOperation),
+}
+
+impl Operation for RawExportOperation {
+    type Output = ExportMetadataResult;
+    type Error = MetadataApiError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    /// The embedded read check times the caller's permission on the runner's clock.
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        if let RawStage::Readable(readable) = &mut self.stage {
+            readable.stamp(now_ms);
+        }
+    }
+
+    fn first(&mut self) -> ExportTurn {
+        let RawStage::Record(record) = &mut self.stage else {
+            return Err(MetadataApiError::Internal(
+                "the raw export was started".into(),
+            ));
+        };
+        let turn = record.first()?;
+        self.record_turn(turn)
+    }
+
+    fn next(&mut self, result: IoResult) -> ExportTurn {
+        match &mut self.stage {
+            RawStage::Record(record) => {
+                let turn = record.next(result)?;
+                self.record_turn(turn)
+            }
+            RawStage::Readable(readable) => {
+                let turn = readable.next(result)?;
+                self.readable_turn(turn)
+            }
+            RawStage::Raw(raw) => {
+                let turn = raw.next(result).map_err(raw_error)?;
+                self.raw_turn(turn)
+            }
+        }
+    }
+}
+
+impl RawExportOperation {
+    pub fn new(realm_id: RealmId, request: ExportMetadataRequest) -> Self {
+        Self {
+            stage: RawStage::Record(LiveRecordOperation::new(request.document_id)),
+            realm_id,
+            request,
+            record: None,
+            now_ms: 0,
+        }
+    }
+
+    fn record_turn(&mut self, turn: Next<Option<MetadataRegistryRecord>>) -> ExportTurn {
+        let record = match embedded(turn) {
+            Ok(record) => record.ok_or(MetadataApiError::NotFound)?,
+            Err(pending) => return Ok(pending),
+        };
+        if !raw_identity_matches(&record, self.realm_id, self.request.document_id) {
+            return Err(MetadataApiError::NotFound);
+        }
+        let mut readable =
+            RecordReadableOperation::new(self.realm_id, self.request.auth.clone(), record.clone());
+        self.record = Some(record);
+        readable.stamp(self.now_ms);
+        let turn = readable.first()?;
+        self.stage = RawStage::Readable(readable);
+        self.readable_turn(turn)
+    }
+
+    fn readable_turn(&mut self, turn: Next<()>) -> ExportTurn {
+        if let Err(pending) = embedded::<(), ExportMetadataResult>(turn) {
+            return Ok(pending);
+        }
+        let mut raw = RawDisplayOperation::new(self.request.document_id);
+        let turn = raw.first().map_err(raw_error)?;
+        self.stage = RawStage::Raw(raw);
+        self.raw_turn(turn)
+    }
+
+    fn raw_turn(&mut self, turn: Next<Option<MetadataRawView>>) -> ExportTurn {
+        let raw = match embedded(turn) {
+            Ok(raw) => raw.ok_or(MetadataApiError::NotFound)?,
+            Err(pending) => return Ok(pending),
+        };
+        let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
+        let dataset_digest = raw.revision.dataset_digest;
+        Ok(Next::Done(ExportMetadataResult::Raw {
+            record,
+            raw,
+            dataset_digest,
+        }))
     }
 }
 
@@ -428,15 +374,6 @@ impl Operation for ExportOperation {
 pub struct SummaryOperation {
     graph_iri: String,
     cursor: Ulid,
-}
-
-impl SummaryOperation {
-    pub fn new(graph_iri: &str, cursor: Ulid) -> Self {
-        Self {
-            graph_iri: graph_iri.to_string(),
-            cursor,
-        }
-    }
 }
 
 impl Operation for SummaryOperation {
@@ -458,6 +395,69 @@ impl Operation for SummaryOperation {
                 other.label()
             ))),
         }
+    }
+}
+
+impl SummaryOperation {
+    pub fn new(graph_iri: &str, cursor: Ulid) -> Self {
+        Self {
+            graph_iri: graph_iri.to_string(),
+            cursor,
+        }
+    }
+}
+
+/// The answer of a graph export, or why there is none.
+fn exported(result: IoResult) -> Result<MetadataEvent, MetadataApiError> {
+    match result.event()? {
+        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(map_event_error(error)),
+        Event::Metadata(event) => Ok(event),
+        other => Err(MetadataApiError::Internal(format!(
+            "unexpected metadata export event: {}",
+            other.label()
+        ))),
+    }
+}
+
+fn graph_effect(effect: MetadataEffect) -> IoCall {
+    metadata_call(effect)
+}
+
+fn live(result: IoResult) -> Result<MetadataRegistryRecord, MetadataApiError> {
+    result
+        .child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??
+        .ok_or(MetadataApiError::NotFound)
+}
+
+fn materialized(result: IoResult) -> Result<(), MetadataApiError> {
+    match result.child::<bool, StorageReadError>()? {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(MetadataApiError::ServiceUnavailable),
+        Err(error) => Err(MetadataApiError::Internal(error.to_string())),
+    }
+}
+
+/// The output of an embedded step once it finished, or the turn that passes its call on.
+fn embedded<T, U>(turn: Next<T>) -> Result<T, Next<U>> {
+    match turn {
+        Next::Done(output) | Next::Then { output, .. } => Ok(output),
+        Next::Call(call) => Err(Next::Call(call)),
+        Next::Wait => Err(Next::Wait),
+    }
+}
+
+pub(super) fn raw_identity_matches(
+    record: &MetadataRegistryRecord,
+    realm_id: RealmId,
+    document_id: Ulid,
+) -> bool {
+    record.realm_id == realm_id && record.document_id == document_id
+}
+
+fn raw_error(error: RawReadError) -> MetadataApiError {
+    match error {
+        RawReadError::LimitExceeded(_) => MetadataApiError::ServiceUnavailable,
+        error => MetadataApiError::Internal(error.to_string()),
     }
 }
 

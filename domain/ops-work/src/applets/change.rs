@@ -160,6 +160,241 @@ pub struct HostMoves {
     pub remove: Vec<String>,
 }
 
+/// Checks the caller's rights, then applies the change in one write transaction on the host
+/// node. A stale `expected` revision is a conflict, so two editors never overwrite each other.
+#[derive(Debug, PartialEq)]
+pub struct ChangeAppletOperation {
+    auth: AuthContext,
+    disabled_features: BTreeSet<Feature>,
+    applet_id: Ulid,
+    change: Option<AppletChange>,
+    expected: Option<u64>,
+    local: NodeId,
+    /// The account and role follow the record after the write.
+    identity: bool,
+    step: ChangeStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ChangeStep {
+    Access,
+    Feature,
+    Write,
+    Identity,
+}
+
+impl Operation for ChangeAppletOperation {
+    type Output = Applet;
+    type Error = AppletError;
+
+    fn first(&mut self) -> Result<Next<Applet>, AppletError> {
+        let need = self.change.as_ref().map_or(Need::Write, AppletChange::need);
+        let access = AppletAccessOperation::new(&self.auth, self.applet_id, need);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
+        match std::mem::replace(&mut self.step, ChangeStep::Write) {
+            ChangeStep::Access => {
+                let applet = result.child::<Applet, AppletError>()??;
+                if applet.host_node != self.local {
+                    return Err(AppletError::Elsewhere(applet.host_node));
+                }
+                if self
+                    .change
+                    .as_ref()
+                    .is_some_and(AppletChange::requires_feature)
+                {
+                    self.step = ChangeStep::Feature;
+                    return Ok(Next::Call(feature_call(
+                        self.auth.realm_id,
+                        applet.group_id,
+                        &self.disabled_features,
+                    )));
+                }
+                self.write_call()
+            }
+            ChangeStep::Feature => {
+                feature_answer(result)?;
+                self.write_call()
+            }
+            ChangeStep::Write => {
+                let applet = result.child::<Applet, AppletError>()??;
+                let needed = applet.account.is_some() || !applet.grants.is_empty();
+                if !(self.identity && needed) {
+                    return Ok(Next::Done(applet));
+                }
+                let sync = SyncIdentityOperation::new(&applet, (self.local, self.auth.realm_id));
+                self.step = ChangeStep::Identity;
+                Ok(Next::Call(IoCall::child(sync)))
+            }
+            ChangeStep::Identity => result.child::<Applet, AppletError>()?.map(Next::Done),
+        }
+    }
+
+    fn expected_error(error: &AppletError) -> bool {
+        !matches!(error, AppletError::Storage(_))
+    }
+}
+
+impl ChangeAppletOperation {
+    pub fn new(
+        auth: &AuthContext,
+        (applet_id, expected): (Ulid, Option<u64>),
+        change: AppletChange,
+        local: NodeId,
+    ) -> Self {
+        Self {
+            auth: auth.clone(),
+            disabled_features: BTreeSet::new(),
+            applet_id,
+            identity: change.moves_identity(),
+            change: Some(change),
+            expected,
+            local,
+            step: ChangeStep::Access,
+        }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
+    }
+
+    fn write_call(&mut self) -> Result<Next<Applet>, AppletError> {
+        let write = WriteChangeOperation {
+            applet_id: self.applet_id,
+            expected: self.expected,
+            change: self.change.take().ok_or(AppletError::NotFound)?,
+            actor: self.auth.user_id,
+            now_ms: 0,
+            record: None,
+            deletes: Vec::new(),
+            writes: Vec::new(),
+            checking: false,
+        };
+        let seed = self.applet_id.to_bytes();
+        self.step = ChangeStep::Write;
+        Ok(Next::Call(IoCall::retry(write, &seed)))
+    }
+}
+
+/// Reads the record, applies one change and writes it with its host rows in one transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteChangeOperation {
+    applet_id: Ulid,
+    expected: Option<u64>,
+    change: AppletChange,
+    actor: UserId,
+    now_ms: u64,
+    record: Option<Applet>,
+    deletes: Vec<String>,
+    writes: Vec<(KeySpace, Key, Value)>,
+    checking: bool,
+}
+
+impl Operation for WriteChangeOperation {
+    type Output = Applet;
+    type Error = AppletError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<Applet>, AppletError> {
+        Ok(Next::Call(read_applet(self.applet_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
+        if self.checking {
+            self.checking = false;
+            let values = result.values()?;
+            let candidates = std::mem::take(&mut self.deletes);
+            for (host, row) in candidates.into_iter().zip(values) {
+                let owned =
+                    super::host_answer(row)?.is_some_and(|row| row.applet_id == self.applet_id);
+                if owned {
+                    self.deletes.push(host);
+                }
+            }
+            let writes = std::mem::take(&mut self.writes);
+            return Ok(Next::Call(IoCall::Write(writes)));
+        }
+        if let Some(record) = self.record.take() {
+            result.done()?;
+            if self.deletes.is_empty() {
+                return Ok(Next::Done(record));
+            }
+            // Only host rows owned by this applet are deleted, in the same transaction.
+            let deletes = (std::mem::take(&mut self.deletes).iter())
+                .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
+                .collect();
+            self.record = Some(record);
+            return Ok(Next::Call(IoCall::Delete(deletes)));
+        }
+        let mut applet = applet_answer(result)?.ok_or(AppletError::NotFound)?;
+        if self
+            .expected
+            .is_some_and(|expected| expected != applet.revision)
+        {
+            return Err(AppletError::Conflict(
+                "the applet changed meanwhile; read it again".into(),
+            ));
+        }
+        let notifies = self.change.notifies();
+        let moves = apply(&mut applet, self.change.clone(), self.actor, self.now_ms)?;
+        let mut writes = record_rows(&applet)?;
+        if notifies || !moves.add.is_empty() || !moves.remove.is_empty() {
+            writes.push(notice_row(&applet, &moves, self.now_ms)?);
+        }
+        for host in &moves.add {
+            let row = HostRow {
+                applet_id: applet.applet_id,
+                kind: HostKind::Custom,
+            };
+            writes.push(host_row(host, row)?);
+        }
+        self.record = Some(applet);
+        self.deletes = moves.remove;
+        if !self.deletes.is_empty() {
+            let reads = self
+                .deletes
+                .iter()
+                .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
+                .collect();
+            self.writes = writes;
+            self.checking = true;
+            return Ok(Next::Call(IoCall::Read(reads)));
+        }
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn expected_error(error: &AppletError) -> bool {
+        !matches!(error, AppletError::Storage(_))
+    }
+}
+
+impl WriteChangeOperation {
+    /// A change the node makes itself, such as a domain check or a captured version.
+    pub fn node(applet_id: Ulid, change: AppletChange, actor: UserId) -> Self {
+        Self {
+            applet_id,
+            expected: None,
+            change,
+            actor,
+            now_ms: 0,
+            record: None,
+            deletes: Vec::new(),
+            writes: Vec::new(),
+            checking: false,
+        }
+    }
+}
+
 /// Applies `change` to `applet` as `actor` at `now_ms`. Answers the host rows it moves.
 pub fn apply(
     applet: &mut Applet,
@@ -334,241 +569,6 @@ fn add_version(applet: &mut Applet, entry: VersionRef) -> Result<(), AppletError
     }
     applet.versions.push(entry);
     Ok(())
-}
-
-#[derive(Debug, PartialEq)]
-enum ChangeStep {
-    Access,
-    Feature,
-    Write,
-    Identity,
-}
-
-/// Checks the caller's rights, then applies the change in one write transaction on the host
-/// node. A stale `expected` revision is a conflict, so two editors never overwrite each other.
-#[derive(Debug, PartialEq)]
-pub struct ChangeAppletOperation {
-    auth: AuthContext,
-    disabled_features: BTreeSet<Feature>,
-    applet_id: Ulid,
-    change: Option<AppletChange>,
-    expected: Option<u64>,
-    local: NodeId,
-    /// The account and role follow the record after the write.
-    identity: bool,
-    step: ChangeStep,
-}
-
-impl ChangeAppletOperation {
-    pub fn new(
-        auth: &AuthContext,
-        (applet_id, expected): (Ulid, Option<u64>),
-        change: AppletChange,
-        local: NodeId,
-    ) -> Self {
-        Self {
-            auth: auth.clone(),
-            disabled_features: BTreeSet::new(),
-            applet_id,
-            identity: change.moves_identity(),
-            change: Some(change),
-            expected,
-            local,
-            step: ChangeStep::Access,
-        }
-    }
-
-    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
-        self.disabled_features = disabled;
-        self
-    }
-
-    fn write_call(&mut self) -> Result<Next<Applet>, AppletError> {
-        let write = WriteChangeOperation {
-            applet_id: self.applet_id,
-            expected: self.expected,
-            change: self.change.take().ok_or(AppletError::NotFound)?,
-            actor: self.auth.user_id,
-            now_ms: 0,
-            record: None,
-            deletes: Vec::new(),
-            writes: Vec::new(),
-            checking: false,
-        };
-        let seed = self.applet_id.to_bytes();
-        self.step = ChangeStep::Write;
-        Ok(Next::Call(IoCall::retry(write, &seed)))
-    }
-}
-
-impl Operation for ChangeAppletOperation {
-    type Output = Applet;
-    type Error = AppletError;
-
-    fn first(&mut self) -> Result<Next<Applet>, AppletError> {
-        let need = self.change.as_ref().map_or(Need::Write, AppletChange::need);
-        let access = AppletAccessOperation::new(&self.auth, self.applet_id, need);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
-        match std::mem::replace(&mut self.step, ChangeStep::Write) {
-            ChangeStep::Access => {
-                let applet = result.child::<Applet, AppletError>()??;
-                if applet.host_node != self.local {
-                    return Err(AppletError::Elsewhere(applet.host_node));
-                }
-                if self
-                    .change
-                    .as_ref()
-                    .is_some_and(AppletChange::requires_feature)
-                {
-                    self.step = ChangeStep::Feature;
-                    return Ok(Next::Call(feature_call(
-                        self.auth.realm_id,
-                        applet.group_id,
-                        &self.disabled_features,
-                    )));
-                }
-                self.write_call()
-            }
-            ChangeStep::Feature => {
-                feature_answer(result)?;
-                self.write_call()
-            }
-            ChangeStep::Write => {
-                let applet = result.child::<Applet, AppletError>()??;
-                let needed = applet.account.is_some() || !applet.grants.is_empty();
-                if !(self.identity && needed) {
-                    return Ok(Next::Done(applet));
-                }
-                let sync = SyncIdentityOperation::new(&applet, (self.local, self.auth.realm_id));
-                self.step = ChangeStep::Identity;
-                Ok(Next::Call(IoCall::child(sync)))
-            }
-            ChangeStep::Identity => result.child::<Applet, AppletError>()?.map(Next::Done),
-        }
-    }
-
-    fn expected_error(error: &AppletError) -> bool {
-        !matches!(error, AppletError::Storage(_))
-    }
-}
-
-/// Reads the record, applies one change and writes it with its host rows in one transaction.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WriteChangeOperation {
-    applet_id: Ulid,
-    expected: Option<u64>,
-    change: AppletChange,
-    actor: UserId,
-    now_ms: u64,
-    record: Option<Applet>,
-    deletes: Vec<String>,
-    writes: Vec<(KeySpace, Key, Value)>,
-    checking: bool,
-}
-
-impl WriteChangeOperation {
-    /// A change the node makes itself, such as a domain check or a captured version.
-    pub fn node(applet_id: Ulid, change: AppletChange, actor: UserId) -> Self {
-        Self {
-            applet_id,
-            expected: None,
-            change,
-            actor,
-            now_ms: 0,
-            record: None,
-            deletes: Vec::new(),
-            writes: Vec::new(),
-            checking: false,
-        }
-    }
-}
-
-impl Operation for WriteChangeOperation {
-    type Output = Applet;
-    type Error = AppletError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<Applet>, AppletError> {
-        Ok(Next::Call(read_applet(self.applet_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
-        if self.checking {
-            self.checking = false;
-            let values = result.values()?;
-            let candidates = std::mem::take(&mut self.deletes);
-            for (host, row) in candidates.into_iter().zip(values) {
-                let owned =
-                    super::host_answer(row)?.is_some_and(|row| row.applet_id == self.applet_id);
-                if owned {
-                    self.deletes.push(host);
-                }
-            }
-            let writes = std::mem::take(&mut self.writes);
-            return Ok(Next::Call(IoCall::Write(writes)));
-        }
-        if let Some(record) = self.record.take() {
-            result.done()?;
-            if self.deletes.is_empty() {
-                return Ok(Next::Done(record));
-            }
-            // Only host rows owned by this applet are deleted, in the same transaction.
-            let deletes = (std::mem::take(&mut self.deletes).iter())
-                .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
-                .collect();
-            self.record = Some(record);
-            return Ok(Next::Call(IoCall::Delete(deletes)));
-        }
-        let mut applet = applet_answer(result)?.ok_or(AppletError::NotFound)?;
-        if self
-            .expected
-            .is_some_and(|expected| expected != applet.revision)
-        {
-            return Err(AppletError::Conflict(
-                "the applet changed meanwhile; read it again".into(),
-            ));
-        }
-        let notifies = self.change.notifies();
-        let moves = apply(&mut applet, self.change.clone(), self.actor, self.now_ms)?;
-        let mut writes = record_rows(&applet)?;
-        if notifies || !moves.add.is_empty() || !moves.remove.is_empty() {
-            writes.push(notice_row(&applet, &moves, self.now_ms)?);
-        }
-        for host in &moves.add {
-            let row = HostRow {
-                applet_id: applet.applet_id,
-                kind: HostKind::Custom,
-            };
-            writes.push(host_row(host, row)?);
-        }
-        self.record = Some(applet);
-        self.deletes = moves.remove;
-        if !self.deletes.is_empty() {
-            let reads = self
-                .deletes
-                .iter()
-                .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
-                .collect();
-            self.writes = writes;
-            self.checking = true;
-            return Ok(Next::Call(IoCall::Read(reads)));
-        }
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    fn expected_error(error: &AppletError) -> bool {
-        !matches!(error, AppletError::Storage(_))
-    }
 }
 
 #[cfg(test)]

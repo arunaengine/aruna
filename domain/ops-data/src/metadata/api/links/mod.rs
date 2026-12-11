@@ -40,83 +40,6 @@ use crate::metadata::object_version::{ObjectVersion, ObjectVersionError, ObjectV
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 
-/// The output of a local link child; its API error reads as the node's read error.
-fn local_part<T: 'static>(event: Event) -> Result<T, MetadataReadError> {
-    let Event::Child(outcome) = event else {
-        return Err(MetadataReadError::Unavailable);
-    };
-    let part = outcome.take::<T, MetadataApiError>();
-    part.ok_or(MetadataReadError::Unavailable)?
-        .map_err(read_error)
-}
-
-fn child_effect<O>(operation: O) -> Effect
-where
-    O: Operation + Send + 'static,
-    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
-    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
-{
-    Effect::SubOperation(boxed_suboperation(operation, |result| {
-        Event::Child(ChildOutcome::new(result))
-    }))
-}
-
-/// How the set preview asks each node for its first page of the set's postings.
-#[derive(Debug, PartialEq)]
-struct PreviewCalls {
-    realm_id: RealmId,
-    auth: Option<AuthContext>,
-    auth_token: Option<AuthToken>,
-    set_id: Ulid,
-    limit: usize,
-}
-
-impl NodeCalls for PreviewCalls {
-    type Part = SetPreviewPage;
-
-    fn local(&self, _node: NodeId) -> Effect {
-        let caller = (self.realm_id, self.auth.clone());
-        child_effect(SetPreviewOperation::new(
-            caller,
-            self.set_id,
-            None,
-            self.limit,
-        ))
-    }
-
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
-        let message = MetadataTransportMessage::SetPreview {
-            auth_token: self.auth_token.clone(),
-            set_id: self.set_id,
-            limit: self.limit,
-        };
-        peer_request(node, &message, timeout)
-    }
-
-    fn read(
-        &self,
-        node: NodeId,
-        local: bool,
-        event: Event,
-    ) -> Result<SetPreviewPage, MetadataReadError> {
-        if local {
-            return local_part(event);
-        }
-        match peer_answer(node, event)? {
-            MetadataTransportMessage::SetPreviewResults { result } => result.map(|page| *page),
-            _ => Err(MetadataReadError::Unavailable),
-        }
-    }
-
-    fn record(&self, span: &Span, result: &Result<SetPreviewPage, MetadataReadError>) {
-        let outcome = match result {
-            Ok(_) => "ok",
-            Err(_) => "error",
-        };
-        span.record("result", outcome);
-    }
-}
-
 /// Every metadata node's first page of the documents that link `set_id`, merged.
 #[derive(Debug, PartialEq)]
 pub struct SetPreviewFanout {
@@ -144,10 +67,6 @@ pub fn set_preview_distributed(
         local_node,
         calls: Some(calls),
     }
-}
-
-fn distributed_scope() -> MetadataFanoutScope {
-    MetadataFanoutScope::new(Some(ApiQueryMode::Distributed), None, true)
 }
 
 impl Operation for SetPreviewFanout {
@@ -178,63 +97,6 @@ impl Operation for SetPreviewFanout {
             .map_or(LINKS_MAX_LIMIT, |calls| calls.limit);
         let pages = parts.into_iter().map(|(_, page)| page);
         Ok(Next::Done(merge_previews(pages, nodes, limit)))
-    }
-}
-
-/// How the links fanout asks each node's reverse index.
-#[derive(Debug, PartialEq)]
-struct LinkCalls {
-    realm_id: RealmId,
-    auth: Option<AuthContext>,
-    auth_token: Option<AuthToken>,
-    request: LinkNodeRequest,
-}
-
-impl NodeCalls for LinkCalls {
-    type Part = LinkNodePage;
-
-    fn local(&self, _node: NodeId) -> Effect {
-        let request = self.request.clone();
-        child_effect(LinksLocalOperation::new(
-            self.realm_id,
-            self.auth.clone(),
-            request,
-        ))
-    }
-
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
-        let message = MetadataTransportMessage::DataLinks {
-            auth_token: self.auth_token.clone(),
-            request: Box::new(self.request.clone()),
-        };
-        peer_request(node, &message, timeout)
-    }
-
-    fn read(
-        &self,
-        node: NodeId,
-        local: bool,
-        event: Event,
-    ) -> Result<LinkNodePage, MetadataReadError> {
-        if local {
-            return local_part(event);
-        }
-        match peer_answer(node, event)? {
-            MetadataTransportMessage::DataLinkResults { result } => result.map(|page| *page),
-            _ => Err(MetadataReadError::Unavailable),
-        }
-    }
-
-    fn record(&self, span: &Span, result: &Result<LinkNodePage, MetadataReadError>) {
-        match result {
-            Ok(page) => {
-                span.record("result", "ok");
-                span.record("hit_count", page.documents.len() as u64);
-            }
-            Err(_) => {
-                span.record("result", "error");
-            }
-        }
     }
 }
 
@@ -294,11 +156,14 @@ impl Operation for LinksFanout {
     }
 }
 
-fn bucket_error(error: GetBucketError) -> MetadataApiError {
-    match error {
-        GetBucketError::NotFound => MetadataApiError::NotFound,
-        other => MetadataApiError::Internal(other.to_string()),
-    }
+/// Resolves a bucket or prefix identifier to the bucket that holds its files. A set this node
+/// has no record of yet resolves without a bucket name.
+#[derive(Debug, PartialEq)]
+pub struct ResolvePartOperation {
+    node_id: NodeId,
+    link: DataLink,
+    prefix: String,
+    stage: ResolveStage,
 }
 
 #[derive(Debug, PartialEq)]
@@ -319,16 +184,6 @@ enum ResolveStage {
     Held(Box<PartTarget>, Ulid),
 }
 
-/// Resolves a bucket or prefix identifier to the bucket that holds its files. A set this node
-/// has no record of yet resolves without a bucket name.
-#[derive(Debug, PartialEq)]
-pub struct ResolvePartOperation {
-    node_id: NodeId,
-    link: DataLink,
-    prefix: String,
-    stage: ResolveStage,
-}
-
 /// The bucket that holds the files `link` names, as seen from `node_id`.
 pub fn resolve_part(node_id: NodeId, link: DataLink) -> ResolvePartOperation {
     ResolvePartOperation {
@@ -336,61 +191,6 @@ pub fn resolve_part(node_id: NodeId, link: DataLink) -> ResolvePartOperation {
         link,
         prefix: String::new(),
         stage: ResolveStage::Start,
-    }
-}
-
-impl ResolvePartOperation {
-    fn owned(
-        &self,
-        (realm_id, owner): (RealmId, NodeId),
-        bucket: String,
-        local: Option<BucketInfo>,
-    ) -> PartTarget {
-        let read_paths = (local.iter())
-            .map(|info| read_path(realm_id, info.group_id, owner, &bucket, &self.prefix))
-            .collect();
-        PartTarget {
-            link: self.link.clone(),
-            held_here: local.is_some(),
-            bucket: Some(bucket),
-            prefix: self.prefix.clone(),
-            node_id: Some(owner),
-            read_paths,
-        }
-    }
-
-    fn set(
-        &mut self,
-        (realm_id, set_id): (RealmId, Ulid),
-        value: Option<Vec<u8>>,
-    ) -> Result<Next<PartTarget>, MetadataApiError> {
-        let record = value.and_then(|value| DistributionView::from_bytes(&value).ok());
-        let config = record.map(|view| view.snapshot().config.clone());
-        let read_paths = config.iter().flat_map(|config| {
-            config.members.iter().map(|member| {
-                let group = config.owner_group;
-                read_path(
-                    realm_id,
-                    group,
-                    member.node_id,
-                    &config.bucket,
-                    &self.prefix,
-                )
-            })
-        });
-        let target = PartTarget {
-            link: self.link.clone(),
-            read_paths: read_paths.collect(),
-            bucket: config.map(|config| config.bucket),
-            prefix: self.prefix.clone(),
-            node_id: None,
-            held_here: false,
-        };
-        let Some(bucket) = target.bucket.clone() else {
-            return Ok(Next::Done(target));
-        };
-        self.stage = ResolveStage::Held(Box::new(target), set_id);
-        Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))))
     }
 }
 
@@ -458,11 +258,58 @@ impl Operation for ResolvePartOperation {
     }
 }
 
-/// The path whose READ lists `prefix` of a bucket, or the whole bucket.
-fn read_path(realm: RealmId, group: GroupId, node: NodeId, bucket: &str, prefix: &str) -> String {
-    match prefix.is_empty() {
-        true => bucket_permission_path(realm, group, node, bucket),
-        false => object_permission_path(realm, group, node, bucket, prefix),
+impl ResolvePartOperation {
+    fn owned(
+        &self,
+        (realm_id, owner): (RealmId, NodeId),
+        bucket: String,
+        local: Option<BucketInfo>,
+    ) -> PartTarget {
+        let read_paths = (local.iter())
+            .map(|info| read_path(realm_id, info.group_id, owner, &bucket, &self.prefix))
+            .collect();
+        PartTarget {
+            link: self.link.clone(),
+            held_here: local.is_some(),
+            bucket: Some(bucket),
+            prefix: self.prefix.clone(),
+            node_id: Some(owner),
+            read_paths,
+        }
+    }
+
+    fn set(
+        &mut self,
+        (realm_id, set_id): (RealmId, Ulid),
+        value: Option<Vec<u8>>,
+    ) -> Result<Next<PartTarget>, MetadataApiError> {
+        let record = value.and_then(|value| DistributionView::from_bytes(&value).ok());
+        let config = record.map(|view| view.snapshot().config.clone());
+        let read_paths = config.iter().flat_map(|config| {
+            config.members.iter().map(|member| {
+                let group = config.owner_group;
+                read_path(
+                    realm_id,
+                    group,
+                    member.node_id,
+                    &config.bucket,
+                    &self.prefix,
+                )
+            })
+        });
+        let target = PartTarget {
+            link: self.link.clone(),
+            read_paths: read_paths.collect(),
+            bucket: config.map(|config| config.bucket),
+            prefix: self.prefix.clone(),
+            node_id: None,
+            held_here: false,
+        };
+        let Some(bucket) = target.bucket.clone() else {
+            return Ok(Next::Done(target));
+        };
+        self.stage = ResolveStage::Held(Box::new(target), set_id);
+        Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))))
     }
 }
 
@@ -528,21 +375,6 @@ impl Operation for PartOfOperation {
         let node = (self.realm_id, self.node_id);
         let links = links_distributed(node, auth, bearer_token, request);
         Ok(Next::Call(IoCall::child(links)))
-    }
-}
-
-/// A distributed bucket is named by its set, an ordinary one by this node and its name.
-fn bucket_scope(realm_id: RealmId, node_id: NodeId, bucket: &str, info: &BucketInfo) -> LinkScope {
-    match &info.distribution {
-        Some(binding) => LinkScope::Set {
-            realm_id,
-            set_id: binding.set_id,
-        },
-        None => LinkScope::Node {
-            realm_id,
-            node_id,
-            bucket: bucket.to_string(),
-        },
     }
 }
 
@@ -622,6 +454,174 @@ impl Operation for FileQueriesOperation {
         }
         Ok(Next::Done(queries))
     }
+}
+
+/// How the set preview asks each node for its first page of the set's postings.
+#[derive(Debug, PartialEq)]
+struct PreviewCalls {
+    realm_id: RealmId,
+    auth: Option<AuthContext>,
+    auth_token: Option<AuthToken>,
+    set_id: Ulid,
+    limit: usize,
+}
+
+impl NodeCalls for PreviewCalls {
+    type Part = SetPreviewPage;
+
+    fn local(&self, _node: NodeId) -> Effect {
+        let caller = (self.realm_id, self.auth.clone());
+        child_effect(SetPreviewOperation::new(
+            caller,
+            self.set_id,
+            None,
+            self.limit,
+        ))
+    }
+
+    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+        let message = MetadataTransportMessage::SetPreview {
+            auth_token: self.auth_token.clone(),
+            set_id: self.set_id,
+            limit: self.limit,
+        };
+        peer_request(node, &message, timeout)
+    }
+
+    fn read(
+        &self,
+        node: NodeId,
+        local: bool,
+        event: Event,
+    ) -> Result<SetPreviewPage, MetadataReadError> {
+        if local {
+            return local_part(event);
+        }
+        match peer_answer(node, event)? {
+            MetadataTransportMessage::SetPreviewResults { result } => result.map(|page| *page),
+            _ => Err(MetadataReadError::Unavailable),
+        }
+    }
+
+    fn record(&self, span: &Span, result: &Result<SetPreviewPage, MetadataReadError>) {
+        let outcome = match result {
+            Ok(_) => "ok",
+            Err(_) => "error",
+        };
+        span.record("result", outcome);
+    }
+}
+
+/// How the links fanout asks each node's reverse index.
+#[derive(Debug, PartialEq)]
+struct LinkCalls {
+    realm_id: RealmId,
+    auth: Option<AuthContext>,
+    auth_token: Option<AuthToken>,
+    request: LinkNodeRequest,
+}
+
+impl NodeCalls for LinkCalls {
+    type Part = LinkNodePage;
+
+    fn local(&self, _node: NodeId) -> Effect {
+        let request = self.request.clone();
+        child_effect(LinksLocalOperation::new(
+            self.realm_id,
+            self.auth.clone(),
+            request,
+        ))
+    }
+
+    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+        let message = MetadataTransportMessage::DataLinks {
+            auth_token: self.auth_token.clone(),
+            request: Box::new(self.request.clone()),
+        };
+        peer_request(node, &message, timeout)
+    }
+
+    fn read(
+        &self,
+        node: NodeId,
+        local: bool,
+        event: Event,
+    ) -> Result<LinkNodePage, MetadataReadError> {
+        if local {
+            return local_part(event);
+        }
+        match peer_answer(node, event)? {
+            MetadataTransportMessage::DataLinkResults { result } => result.map(|page| *page),
+            _ => Err(MetadataReadError::Unavailable),
+        }
+    }
+
+    fn record(&self, span: &Span, result: &Result<LinkNodePage, MetadataReadError>) {
+        match result {
+            Ok(page) => {
+                span.record("result", "ok");
+                span.record("hit_count", page.documents.len() as u64);
+            }
+            Err(_) => {
+                span.record("result", "error");
+            }
+        }
+    }
+}
+
+fn distributed_scope() -> MetadataFanoutScope {
+    MetadataFanoutScope::new(Some(ApiQueryMode::Distributed), None, true)
+}
+
+/// The path whose READ lists `prefix` of a bucket, or the whole bucket.
+fn read_path(realm: RealmId, group: GroupId, node: NodeId, bucket: &str, prefix: &str) -> String {
+    match prefix.is_empty() {
+        true => bucket_permission_path(realm, group, node, bucket),
+        false => object_permission_path(realm, group, node, bucket, prefix),
+    }
+}
+
+fn bucket_error(error: GetBucketError) -> MetadataApiError {
+    match error {
+        GetBucketError::NotFound => MetadataApiError::NotFound,
+        other => MetadataApiError::Internal(other.to_string()),
+    }
+}
+
+/// A distributed bucket is named by its set, an ordinary one by this node and its name.
+fn bucket_scope(realm_id: RealmId, node_id: NodeId, bucket: &str, info: &BucketInfo) -> LinkScope {
+    match &info.distribution {
+        Some(binding) => LinkScope::Set {
+            realm_id,
+            set_id: binding.set_id,
+        },
+        None => LinkScope::Node {
+            realm_id,
+            node_id,
+            bucket: bucket.to_string(),
+        },
+    }
+}
+
+/// The output of a local link child; its API error reads as the node's read error.
+fn local_part<T: 'static>(event: Event) -> Result<T, MetadataReadError> {
+    let Event::Child(outcome) = event else {
+        return Err(MetadataReadError::Unavailable);
+    };
+    let part = outcome.take::<T, MetadataApiError>();
+    part.ok_or(MetadataReadError::Unavailable)?
+        .map_err(read_error)
+}
+
+fn child_effect<O>(operation: O) -> Effect
+where
+    O: Operation + Send + 'static,
+    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
+    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
+{
+    Effect::SubOperation(boxed_suboperation(operation, |result| {
+        Event::Child(ChildOutcome::new(result))
+    }))
 }
 
 #[cfg(test)]

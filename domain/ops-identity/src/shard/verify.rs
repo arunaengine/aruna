@@ -58,37 +58,6 @@ pub struct ShardVerificationSummary {
     pub unverified: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShardVerdict {
-    Known,
-    Verified,
-    Open,
-}
-
-fn verification_key(realm_id: RealmId, placement: &PlacementRef) -> Key {
-    placement_key(realm_id, placement)
-}
-
-/// The shards this node holds with their co-holders in rank order, so the first
-/// reachable co-holder is the highest-ranked one.
-fn held_shards(config: &RealmConfigDocument, node_id: NodeId) -> Vec<(PlacementRef, Vec<NodeId>)> {
-    (config.strategies.iter())
-        .flat_map(|strategy| {
-            (0..strategy.shard_count).filter_map(move |shard| {
-                let placement = PlacementRef {
-                    strategy_id: strategy.strategy_id,
-                    shard,
-                };
-                let holders = resolve_shard_holders(config, &placement);
-                holders.contains(&node_id).then(|| {
-                    let others = holders.into_iter().filter(|peer| *peer != node_id);
-                    (placement, others.collect())
-                })
-            })
-        })
-        .collect()
-}
-
 /// Reconciles every newly held shard against the first reachable co-holder in
 /// rank order, comparing digest and entries, then retrying via anti-entropy.
 /// Verified markers skip, so it is idempotent across restarts.
@@ -97,37 +66,6 @@ pub struct VerifyHeldOperation {
     node_id: NodeId,
     realm_id: RealmId,
     verifying: bool,
-}
-
-impl VerifyHeldOperation {
-    pub fn new(node_id: NodeId, realm_id: RealmId) -> Self {
-        Self {
-            node_id,
-            realm_id,
-            verifying: false,
-        }
-    }
-
-    fn verify_all(&mut self, config: &RealmConfigDocument) -> Next<ShardVerificationSummary> {
-        let shards = held_shards(config, self.node_id);
-        if shards.is_empty() {
-            return Next::Done(ShardVerificationSummary::default());
-        }
-        self.verifying = true;
-        let members = (shards.into_iter())
-            .map(|(placement, co_holders)| {
-                let verify = VerifyShardOperation::new(self.realm_id, placement, co_holders);
-                Effect::SubOperation(boxed_suboperation(verify, |result| {
-                    Event::Child(ChildOutcome::new(result))
-                }))
-            })
-            .collect();
-        Next::Call(IoCall::Group(EffectGroup {
-            members,
-            limit: VERIFICATION_CONCURRENCY_LIMIT,
-            form: GroupForm::All { deadline: None },
-        }))
-    }
 }
 
 impl Operation for VerifyHeldOperation {
@@ -177,197 +115,36 @@ impl Operation for VerifyHeldOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum VerifyStage {
-    Known,
-    SoleExists,
-    SoleManifest,
-    Converge,
-    Mark,
-}
-
-type VerifyTurn = Result<Next<ShardVerdict>, IoError>;
-
-/// Verifies one shard unless a marker says it already was.
-#[derive(Debug, PartialEq)]
-struct VerifyShardOperation {
-    realm_id: RealmId,
-    placement: PlacementRef,
-    co_holders: Vec<NodeId>,
-    now_ms: u64,
-    stage: VerifyStage,
-    against: Option<NodeId>,
-}
-
-impl VerifyShardOperation {
-    fn new(realm_id: RealmId, placement: PlacementRef, co_holders: Vec<NodeId>) -> Self {
+impl VerifyHeldOperation {
+    pub fn new(node_id: NodeId, realm_id: RealmId) -> Self {
         Self {
+            node_id,
             realm_id,
-            placement,
-            co_holders,
-            now_ms: 0,
-            stage: VerifyStage::Known,
-            against: None,
+            verifying: false,
         }
     }
 
-    fn topic(&self) -> irokle::TopicId {
-        shard_topic_id(self.realm_id, &self.placement)
-    }
-
-    fn mark(&mut self, digest: [u8; 32]) -> VerifyTurn {
-        let record = ShardVerificationRecord {
-            placement: self.placement,
-            verified_against: self.against,
-            digest,
-            verified_at_ms: self.now_ms,
-        };
-        self.stage = VerifyStage::Mark;
-        let mark = MarkVerifiedOperation {
-            key: verification_key(self.realm_id, &self.placement),
-            record,
-        };
-        Ok(Next::Call(IoCall::child(mark)))
-    }
-
-    fn verdict(&self) -> ShardVerdict {
-        match self.against {
-            Some(co_holder) => info!(
-                strategy = %self.placement.strategy_id,
-                shard = self.placement.shard,
-                co_holder = %co_holder,
-                "Verified shard against co-holder",
-            ),
-            None => info!(
-                strategy = %self.placement.strategy_id,
-                shard = self.placement.shard,
-                "Verified sole-holder shard",
-            ),
+    fn verify_all(&mut self, config: &RealmConfigDocument) -> Next<ShardVerificationSummary> {
+        let shards = held_shards(config, self.node_id);
+        if shards.is_empty() {
+            return Next::Done(ShardVerificationSummary::default());
         }
-        ShardVerdict::Verified
+        self.verifying = true;
+        let members = (shards.into_iter())
+            .map(|(placement, co_holders)| {
+                let verify = VerifyShardOperation::new(self.realm_id, placement, co_holders);
+                Effect::SubOperation(boxed_suboperation(verify, |result| {
+                    Event::Child(ChildOutcome::new(result))
+                }))
+            })
+            .collect();
+        Next::Call(IoCall::Group(EffectGroup {
+            members,
+            limit: VERIFICATION_CONCURRENCY_LIMIT,
+            form: GroupForm::All { deadline: None },
+        }))
     }
 }
-
-impl Operation for VerifyShardOperation {
-    type Output = ShardVerdict;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> VerifyTurn {
-        let key = verification_key(self.realm_id, &self.placement);
-        Ok(Next::Call(read_row(SHARD_VERIFICATION_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> VerifyTurn {
-        match self.stage {
-            VerifyStage::Known => {
-                if result.value()?.is_some() {
-                    return Ok(Next::Done(ShardVerdict::Known));
-                }
-                // A sole holder converges only after its genesis exists: a genesis-less
-                // topic has an empty fingerprint, so the digest alone is insufficient.
-                if self.co_holders.is_empty() {
-                    self.stage = VerifyStage::SoleExists;
-                    let topics = vec![self.topic()];
-                    return Ok(Next::Call(shard_call(ShardNetEffect::Existing(topics))));
-                }
-                self.stage = VerifyStage::Converge;
-                let converge =
-                    ConvergeOperation::new(self.realm_id, self.placement, &self.co_holders, None);
-                Ok(Next::Call(IoCall::child(converge)))
-            }
-            VerifyStage::SoleExists => match shard_answer(result)? {
-                ShardNetEvent::Existing(topics) if topics.contains(&self.topic()) => {
-                    self.stage = VerifyStage::SoleManifest;
-                    let assemble = AssembleManifestOperation::new(self.realm_id, self.placement);
-                    Ok(Next::Call(IoCall::child(assemble)))
-                }
-                _ => {
-                    debug!(
-                        strategy = %self.placement.strategy_id,
-                        shard = self.placement.shard,
-                        "Sole-holder shard has no local genesis yet; deferring verification"
-                    );
-                    Ok(Next::Done(ShardVerdict::Open))
-                }
-            },
-            VerifyStage::SoleManifest => match result.child::<ShardManifest, ManifestError>()? {
-                Ok(manifest) => self.mark(manifest.digest),
-                Err(error) => {
-                    warn!(error = %error, "Failed to assemble sole-holder shard manifest for verification");
-                    Ok(Next::Done(ShardVerdict::Open))
-                }
-            },
-            VerifyStage::Converge => {
-                match result.child::<Option<(NodeId, [u8; 32])>, IoError>()?? {
-                    Some((co_holder, digest)) => {
-                        self.against = Some(co_holder);
-                        self.mark(digest)
-                    }
-                    None => Ok(Next::Done(ShardVerdict::Open)),
-                }
-            }
-            VerifyStage::Mark => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(error = %error, "Failed to persist shard verification marker");
-                }
-                Ok(Next::Done(self.verdict()))
-            }
-        }
-    }
-}
-
-/// Writes one verification marker.
-#[derive(Debug, PartialEq)]
-struct MarkVerifiedOperation {
-    key: Key,
-    record: ShardVerificationRecord,
-}
-
-impl Operation for MarkVerifiedOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let key = self.key.clone();
-        let row = encoded_row(SHARD_VERIFICATION_KEYSPACE, key, &self.record)?;
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        result.done()?;
-        Ok(Next::Done(()))
-    }
-}
-
-/// Whether the local cursor covers the required barrier join. Vacuous without
-/// a requirement; an undecodable local cursor never satisfies one.
-fn dominates_required(cursor: &[u8], required: Option<&irokle::ActorClock>) -> bool {
-    let Some(required) = required else {
-        return true;
-    };
-    postcard::from_bytes::<irokle::ActorClock>(cursor).is_ok_and(|local| local.dominates(required))
-}
-
-fn manifests_converged(local: &ShardManifest, remote: &ShardManifest) -> bool {
-    local.digest == remote.digest
-        && manifest_entry_digest(&local.entries) == manifest_entry_digest(&remote.entries)
-}
-
-#[derive(Debug, PartialEq)]
-enum ConvergeStage {
-    Fetch,
-    Local,
-    Exists(Box<ShardManifest>),
-    Pull,
-    Refetch,
-}
-
-type ConvergeOutput = Option<(NodeId, [u8; 32])>;
-type ConvergeTurn = Result<Next<ConvergeOutput>, IoError>;
 
 /// Reconciles the local shard copy against the first reachable co-holder, returning it with
 /// the digest a completion proof commits to, or `None`. With `required`, the local cursor must
@@ -385,61 +162,17 @@ pub struct ConvergeOperation {
     stage: ConvergeStage,
 }
 
-impl ConvergeOperation {
-    pub fn new(
-        realm_id: RealmId,
-        placement: PlacementRef,
-        co_holders: &[NodeId],
-        required: Option<irokle::ActorClock>,
-    ) -> Self {
-        Self {
-            realm_id,
-            placement,
-            co_holders: co_holders.iter().rev().copied().collect(),
-            required,
-            holder: None,
-            remote: None,
-            attempts: 0,
-            stage: ConvergeStage::Fetch,
-        }
-    }
-
-    fn topic(&self) -> irokle::TopicId {
-        shard_topic_id(self.realm_id, &self.placement)
-    }
-
-    fn fetch(&self, peer: NodeId) -> IoCall {
-        IoCall::child(FetchManifestOperation::new(
-            peer,
-            self.realm_id,
-            self.placement,
-        ))
-    }
-
-    fn next_holder(&mut self) -> ConvergeTurn {
-        let Some(peer) = self.co_holders.pop() else {
-            return Ok(Next::Done(None));
-        };
-        self.holder = Some(peer);
-        self.attempts = 0;
-        self.stage = ConvergeStage::Fetch;
-        Ok(Next::Call(self.fetch(peer)))
-    }
-
-    fn assemble(&mut self, remote: ShardManifest) -> ConvergeTurn {
-        self.remote = Some(remote);
-        self.stage = ConvergeStage::Local;
-        let assemble = AssembleManifestOperation::new(self.realm_id, self.placement);
-        Ok(Next::Call(IoCall::child(assemble)))
-    }
-
-    fn holder(&self) -> Result<NodeId, IoError> {
-        self.holder.ok_or(IoError::Unexpected {
-            expected: "a co-holder",
-            got: "none",
-        })
-    }
+#[derive(Debug, PartialEq)]
+enum ConvergeStage {
+    Fetch,
+    Local,
+    Exists(Box<ShardManifest>),
+    Pull,
+    Refetch,
 }
+
+type ConvergeOutput = Option<(NodeId, [u8; 32])>;
+type ConvergeTurn = Result<Next<ConvergeOutput>, IoError>;
 
 impl Operation for ConvergeOperation {
     type Output = ConvergeOutput;
@@ -515,13 +248,60 @@ impl Operation for ConvergeOperation {
     }
 }
 
-/// Deletes a shard's verification marker (e.g. when the local node leaves the
-/// shard's holder set), so a later re-entry re-verifies from scratch.
-pub fn forget_verification(realm_id: RealmId, placement: &PlacementRef) -> IoCall {
-    IoCall::Delete(vec![(
-        SHARD_VERIFICATION_KEYSPACE,
-        verification_key(realm_id, placement),
-    )])
+impl ConvergeOperation {
+    pub fn new(
+        realm_id: RealmId,
+        placement: PlacementRef,
+        co_holders: &[NodeId],
+        required: Option<irokle::ActorClock>,
+    ) -> Self {
+        Self {
+            realm_id,
+            placement,
+            co_holders: co_holders.iter().rev().copied().collect(),
+            required,
+            holder: None,
+            remote: None,
+            attempts: 0,
+            stage: ConvergeStage::Fetch,
+        }
+    }
+
+    fn topic(&self) -> irokle::TopicId {
+        shard_topic_id(self.realm_id, &self.placement)
+    }
+
+    fn fetch(&self, peer: NodeId) -> IoCall {
+        IoCall::child(FetchManifestOperation::new(
+            peer,
+            self.realm_id,
+            self.placement,
+        ))
+    }
+
+    fn next_holder(&mut self) -> ConvergeTurn {
+        let Some(peer) = self.co_holders.pop() else {
+            return Ok(Next::Done(None));
+        };
+        self.holder = Some(peer);
+        self.attempts = 0;
+        self.stage = ConvergeStage::Fetch;
+        Ok(Next::Call(self.fetch(peer)))
+    }
+
+    fn assemble(&mut self, remote: ShardManifest) -> ConvergeTurn {
+        self.remote = Some(remote);
+        self.stage = ConvergeStage::Local;
+        let assemble = AssembleManifestOperation::new(self.realm_id, self.placement);
+        Ok(Next::Call(IoCall::child(assemble)))
+    }
+
+    fn holder(&self) -> Result<NodeId, IoError> {
+        self.holder.ok_or(IoError::Unexpected {
+            expected: "a co-holder",
+            got: "none",
+        })
+    }
 }
 
 /// Topic ids of every shard the local node has durably verified in `realm_id`.
@@ -532,17 +312,6 @@ pub struct VerifiedTopicsOperation {
     realm_id: RealmId,
     pages: PrefixPages,
     topics: BTreeSet<irokle::TopicId>,
-}
-
-impl VerifiedTopicsOperation {
-    pub fn new(realm_id: RealmId) -> Self {
-        let prefix = placement_prefix(realm_id);
-        Self {
-            realm_id,
-            pages: PrefixPages::new(SHARD_VERIFICATION_KEYSPACE, prefix, SHARD_PAGE_SIZE),
-            topics: BTreeSet::new(),
-        }
-    }
 }
 
 impl Operation for VerifiedTopicsOperation {
@@ -567,18 +336,21 @@ impl Operation for VerifiedTopicsOperation {
     }
 }
 
+impl VerifiedTopicsOperation {
+    pub fn new(realm_id: RealmId) -> Self {
+        let prefix = placement_prefix(realm_id);
+        Self {
+            realm_id,
+            pages: PrefixPages::new(SHARD_VERIFICATION_KEYSPACE, prefix, SHARD_PAGE_SIZE),
+            topics: BTreeSet::new(),
+        }
+    }
+}
+
 /// Whether the local node has a persisted verification marker for a shard.
 #[derive(Debug, PartialEq)]
 pub struct ShardVerifiedOperation {
     key: Key,
-}
-
-impl ShardVerifiedOperation {
-    pub fn new(realm_id: RealmId, placement: &PlacementRef) -> Self {
-        Self {
-            key: verification_key(realm_id, placement),
-        }
-    }
 }
 
 impl Operation for ShardVerifiedOperation {
@@ -593,6 +365,234 @@ impl Operation for ShardVerifiedOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
         Ok(Next::Done(result.value()?.is_some()))
     }
+}
+
+impl ShardVerifiedOperation {
+    pub fn new(realm_id: RealmId, placement: &PlacementRef) -> Self {
+        Self {
+            key: verification_key(realm_id, placement),
+        }
+    }
+}
+
+/// Deletes a shard's verification marker (e.g. when the local node leaves the
+/// shard's holder set), so a later re-entry re-verifies from scratch.
+pub fn forget_verification(realm_id: RealmId, placement: &PlacementRef) -> IoCall {
+    IoCall::Delete(vec![(
+        SHARD_VERIFICATION_KEYSPACE,
+        verification_key(realm_id, placement),
+    )])
+}
+
+/// Verifies one shard unless a marker says it already was.
+#[derive(Debug, PartialEq)]
+struct VerifyShardOperation {
+    realm_id: RealmId,
+    placement: PlacementRef,
+    co_holders: Vec<NodeId>,
+    now_ms: u64,
+    stage: VerifyStage,
+    against: Option<NodeId>,
+}
+
+#[derive(Debug, PartialEq)]
+enum VerifyStage {
+    Known,
+    SoleExists,
+    SoleManifest,
+    Converge,
+    Mark,
+}
+
+type VerifyTurn = Result<Next<ShardVerdict>, IoError>;
+
+impl Operation for VerifyShardOperation {
+    type Output = ShardVerdict;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> VerifyTurn {
+        let key = verification_key(self.realm_id, &self.placement);
+        Ok(Next::Call(read_row(SHARD_VERIFICATION_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> VerifyTurn {
+        match self.stage {
+            VerifyStage::Known => {
+                if result.value()?.is_some() {
+                    return Ok(Next::Done(ShardVerdict::Known));
+                }
+                // A sole holder converges only after its genesis exists: a genesis-less
+                // topic has an empty fingerprint, so the digest alone is insufficient.
+                if self.co_holders.is_empty() {
+                    self.stage = VerifyStage::SoleExists;
+                    let topics = vec![self.topic()];
+                    return Ok(Next::Call(shard_call(ShardNetEffect::Existing(topics))));
+                }
+                self.stage = VerifyStage::Converge;
+                let converge =
+                    ConvergeOperation::new(self.realm_id, self.placement, &self.co_holders, None);
+                Ok(Next::Call(IoCall::child(converge)))
+            }
+            VerifyStage::SoleExists => match shard_answer(result)? {
+                ShardNetEvent::Existing(topics) if topics.contains(&self.topic()) => {
+                    self.stage = VerifyStage::SoleManifest;
+                    let assemble = AssembleManifestOperation::new(self.realm_id, self.placement);
+                    Ok(Next::Call(IoCall::child(assemble)))
+                }
+                _ => {
+                    debug!(
+                        strategy = %self.placement.strategy_id,
+                        shard = self.placement.shard,
+                        "Sole-holder shard has no local genesis yet; deferring verification"
+                    );
+                    Ok(Next::Done(ShardVerdict::Open))
+                }
+            },
+            VerifyStage::SoleManifest => match result.child::<ShardManifest, ManifestError>()? {
+                Ok(manifest) => self.mark(manifest.digest),
+                Err(error) => {
+                    warn!(error = %error, "Failed to assemble sole-holder shard manifest for verification");
+                    Ok(Next::Done(ShardVerdict::Open))
+                }
+            },
+            VerifyStage::Converge => {
+                match result.child::<Option<(NodeId, [u8; 32])>, IoError>()?? {
+                    Some((co_holder, digest)) => {
+                        self.against = Some(co_holder);
+                        self.mark(digest)
+                    }
+                    None => Ok(Next::Done(ShardVerdict::Open)),
+                }
+            }
+            VerifyStage::Mark => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(error = %error, "Failed to persist shard verification marker");
+                }
+                Ok(Next::Done(self.verdict()))
+            }
+        }
+    }
+}
+
+impl VerifyShardOperation {
+    fn new(realm_id: RealmId, placement: PlacementRef, co_holders: Vec<NodeId>) -> Self {
+        Self {
+            realm_id,
+            placement,
+            co_holders,
+            now_ms: 0,
+            stage: VerifyStage::Known,
+            against: None,
+        }
+    }
+
+    fn topic(&self) -> irokle::TopicId {
+        shard_topic_id(self.realm_id, &self.placement)
+    }
+
+    fn mark(&mut self, digest: [u8; 32]) -> VerifyTurn {
+        let record = ShardVerificationRecord {
+            placement: self.placement,
+            verified_against: self.against,
+            digest,
+            verified_at_ms: self.now_ms,
+        };
+        self.stage = VerifyStage::Mark;
+        let mark = MarkVerifiedOperation {
+            key: verification_key(self.realm_id, &self.placement),
+            record,
+        };
+        Ok(Next::Call(IoCall::child(mark)))
+    }
+
+    fn verdict(&self) -> ShardVerdict {
+        match self.against {
+            Some(co_holder) => info!(
+                strategy = %self.placement.strategy_id,
+                shard = self.placement.shard,
+                co_holder = %co_holder,
+                "Verified shard against co-holder",
+            ),
+            None => info!(
+                strategy = %self.placement.strategy_id,
+                shard = self.placement.shard,
+                "Verified sole-holder shard",
+            ),
+        }
+        ShardVerdict::Verified
+    }
+}
+
+/// Writes one verification marker.
+#[derive(Debug, PartialEq)]
+struct MarkVerifiedOperation {
+    key: Key,
+    record: ShardVerificationRecord,
+}
+
+impl Operation for MarkVerifiedOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        let key = self.key.clone();
+        let row = encoded_row(SHARD_VERIFICATION_KEYSPACE, key, &self.record)?;
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        result.done()?;
+        Ok(Next::Done(()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShardVerdict {
+    Known,
+    Verified,
+    Open,
+}
+
+/// The shards this node holds with their co-holders in rank order, so the first
+/// reachable co-holder is the highest-ranked one.
+fn held_shards(config: &RealmConfigDocument, node_id: NodeId) -> Vec<(PlacementRef, Vec<NodeId>)> {
+    (config.strategies.iter())
+        .flat_map(|strategy| {
+            (0..strategy.shard_count).filter_map(move |shard| {
+                let placement = PlacementRef {
+                    strategy_id: strategy.strategy_id,
+                    shard,
+                };
+                let holders = resolve_shard_holders(config, &placement);
+                holders.contains(&node_id).then(|| {
+                    let others = holders.into_iter().filter(|peer| *peer != node_id);
+                    (placement, others.collect())
+                })
+            })
+        })
+        .collect()
+}
+
+/// Whether the local cursor covers the required barrier join. Vacuous without
+/// a requirement; an undecodable local cursor never satisfies one.
+fn dominates_required(cursor: &[u8], required: Option<&irokle::ActorClock>) -> bool {
+    let Some(required) = required else {
+        return true;
+    };
+    postcard::from_bytes::<irokle::ActorClock>(cursor).is_ok_and(|local| local.dominates(required))
+}
+
+fn manifests_converged(local: &ShardManifest, remote: &ShardManifest) -> bool {
+    local.digest == remote.digest
+        && manifest_entry_digest(&local.entries) == manifest_entry_digest(&remote.entries)
+}
+
+fn verification_key(realm_id: RealmId, placement: &PlacementRef) -> Key {
+    placement_key(realm_id, placement)
 }
 
 #[cfg(test)]

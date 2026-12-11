@@ -27,119 +27,6 @@ use aruna_core::structs::storage::distribution::request::PublishRefusal;
 use aruna_core::structs::storage::replication_queue::schedule_blob_drain;
 use aruna_ops_identity::forward::transport::{peer_answer, peer_call};
 
-type Revision = Result<DistributionRevision, PublishRefusal>;
-
-fn no_transport() -> PublishRefusal {
-    PublishRefusal::Unavailable("net transport unavailable".to_string())
-}
-
-/// The first row of the catch-up keyspace, read outside any transaction.
-fn waiting_read() -> IoCall {
-    let page = IoCall::Page {
-        space: CATCH_UP_KEYSPACE,
-        prefix: Key::from(Vec::new()),
-        after: None,
-        limit: 1,
-    };
-    outside_call(page)
-}
-
-/// Accepts one request on this node, the set's publisher, retrying storage conflicts, and
-/// wakes the replication drain when a set waits for its bootstrap.
-#[derive(Debug, PartialEq)]
-pub struct PublishLocalOperation {
-    ids: NodeRealm,
-    set_id: Ulid,
-    request_id: Ulid,
-    request: Option<DistributionRequest>,
-    auth_context: Option<AuthContext>,
-    revision: Option<DistributionRevision>,
-}
-
-impl PublishLocalOperation {
-    pub fn new(
-        ids: NodeRealm,
-        (set_id, request_id): (Ulid, Ulid),
-        request: DistributionRequest,
-        auth_context: Option<AuthContext>,
-    ) -> Self {
-        Self {
-            ids,
-            set_id,
-            request_id,
-            request: Some(request),
-            auth_context,
-            revision: None,
-        }
-    }
-}
-
-impl Operation for PublishLocalOperation {
-    type Output = DistributionRevision;
-    type Error = PublishRefusal;
-
-    fn first(&mut self) -> Result<Next<DistributionRevision>, PublishRefusal> {
-        let (node_id, realm_id) = self.ids.ok_or_else(no_transport)?;
-        let request = self.request.take().ok_or(IoError::Unfinished)?;
-        let config = PublishConfig {
-            realm_id,
-            node_id,
-            set_id: self.set_id,
-            request_id: self.request_id,
-            request,
-            auth_context: self.auth_context.take(),
-        };
-        let build = move || PublishOperation::new(config.clone());
-        let seed = self.request_id.to_bytes();
-        Ok(Next::Call(IoCall::retry_with(build, &seed)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<DistributionRevision>, PublishRefusal> {
-        let Some(output) = self.revision.take() else {
-            let revision = result.child::<DistributionRevision, PublishError>()??;
-            self.revision = Some(revision);
-            return Ok(Next::Call(waiting_read()));
-        };
-        // The change is committed, so a failed look only skips the wake-up.
-        let waiting = matches!(
-            outside_answer(result),
-            Ok(IoResult::Page { rows, .. }) if !rows.is_empty()
-        );
-        Ok(match waiting {
-            true => Next::Then {
-                output,
-                calls: vec![IoCall::from(schedule_blob_drain())],
-            },
-            false => Next::Done(output),
-        })
-    }
-}
-
-/// What a publisher's node answered a sent request.
-fn sent_answer(publisher: NodeId, result: IoResult) -> Result<Revision, IoError> {
-    Ok(match peer_answer(result)? {
-        Ok(MetadataTransportMessage::DistributionAccepted { result }) => result,
-        Ok(other) => Err(PublishRefusal::Unavailable(format!(
-            "the publisher answered {}",
-            transport_message_kind(&other)
-        ))),
-        Err(error) => Err(unreachable_publisher(publisher, &error)),
-    })
-}
-
-fn unreachable_publisher(publisher: NodeId, error: &str) -> PublishRefusal {
-    warn!(%publisher, %error, "The distributed bucket publisher is unreachable");
-    PublishRefusal::Unavailable(format!("publisher node {publisher} is unreachable"))
-}
-
-/// The call that sends `message` to the publisher, or the refusal when it cannot be sent.
-fn send_call(
-    publisher: NodeId,
-    message: &MetadataTransportMessage,
-) -> Result<IoCall, PublishRefusal> {
-    peer_call(publisher, message).map_err(|error| unreachable_publisher(publisher, &error))
-}
-
 /// Hands a member's statement to the publisher; one it already embedded counts as done.
 #[derive(Debug, PartialEq)]
 pub struct SubmitOperation {
@@ -147,17 +34,6 @@ pub struct SubmitOperation {
     publisher: NodeId,
     statement: Option<SignedStatement>,
     sent: bool,
-}
-
-impl SubmitOperation {
-    pub fn new(ids: NodeRealm, publisher: NodeId, statement: SignedStatement) -> Self {
-        Self {
-            ids,
-            publisher,
-            statement: Some(statement),
-            sent: false,
-        }
-    }
 }
 
 impl Operation for SubmitOperation {
@@ -191,6 +67,17 @@ impl Operation for SubmitOperation {
     }
 }
 
+impl SubmitOperation {
+    pub fn new(ids: NodeRealm, publisher: NodeId, statement: SignedStatement) -> Self {
+        Self {
+            ids,
+            publisher,
+            statement: Some(statement),
+            sent: false,
+        }
+    }
+}
+
 /// Sends an admin request to the set's publisher: accepted here when this node publishes,
 /// otherwise forwarded with the caller's bearer token, which the publisher checks again.
 #[derive(Debug, PartialEq)]
@@ -204,27 +91,6 @@ pub struct SendAdminOperation {
     sent: bool,
     now_ms: u64,
     mint: IdMint,
-}
-
-impl SendAdminOperation {
-    pub fn new(
-        (ids, publisher): (NodeRealm, NodeId),
-        set_id: Ulid,
-        (auth, bearer): (AuthContext, Option<AuthToken>),
-        request: DistributionRequest,
-    ) -> Self {
-        Self {
-            now_ms: 0,
-            mint: IdMint::default(),
-            ids,
-            publisher,
-            set_id,
-            auth,
-            bearer,
-            request: Some(request),
-            sent: false,
-        }
-    }
 }
 
 impl Operation for SendAdminOperation {
@@ -268,6 +134,27 @@ impl Operation for SendAdminOperation {
     }
 }
 
+impl SendAdminOperation {
+    pub fn new(
+        (ids, publisher): (NodeRealm, NodeId),
+        set_id: Ulid,
+        (auth, bearer): (AuthContext, Option<AuthToken>),
+        request: DistributionRequest,
+    ) -> Self {
+        Self {
+            now_ms: 0,
+            mint: IdMint::default(),
+            ids,
+            publisher,
+            set_id,
+            auth,
+            bearer,
+            request: Some(request),
+            sent: false,
+        }
+    }
+}
+
 /// How signing a statement and handing it to the publisher ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Stated {
@@ -283,16 +170,6 @@ pub struct StateOperation {
     ids: NodeRealm,
     publisher: NodeId,
     claim: Option<StatementClaim>,
-}
-
-impl StateOperation {
-    pub fn new(ids: NodeRealm, publisher: NodeId, claim: StatementClaim) -> Self {
-        Self {
-            ids,
-            publisher,
-            claim: Some(claim),
-        }
-    }
 }
 
 impl Operation for StateOperation {
@@ -329,6 +206,129 @@ impl Operation for StateOperation {
             StatementSignEvent::Unavailable(reason) => Ok(Next::Done(Stated::Unsigned(reason))),
         }
     }
+}
+
+impl StateOperation {
+    pub fn new(ids: NodeRealm, publisher: NodeId, claim: StatementClaim) -> Self {
+        Self {
+            ids,
+            publisher,
+            claim: Some(claim),
+        }
+    }
+}
+
+/// Accepts one request on this node, the set's publisher, retrying storage conflicts, and
+/// wakes the replication drain when a set waits for its bootstrap.
+#[derive(Debug, PartialEq)]
+pub struct PublishLocalOperation {
+    ids: NodeRealm,
+    set_id: Ulid,
+    request_id: Ulid,
+    request: Option<DistributionRequest>,
+    auth_context: Option<AuthContext>,
+    revision: Option<DistributionRevision>,
+}
+
+impl Operation for PublishLocalOperation {
+    type Output = DistributionRevision;
+    type Error = PublishRefusal;
+
+    fn first(&mut self) -> Result<Next<DistributionRevision>, PublishRefusal> {
+        let (node_id, realm_id) = self.ids.ok_or_else(no_transport)?;
+        let request = self.request.take().ok_or(IoError::Unfinished)?;
+        let config = PublishConfig {
+            realm_id,
+            node_id,
+            set_id: self.set_id,
+            request_id: self.request_id,
+            request,
+            auth_context: self.auth_context.take(),
+        };
+        let build = move || PublishOperation::new(config.clone());
+        let seed = self.request_id.to_bytes();
+        Ok(Next::Call(IoCall::retry_with(build, &seed)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<DistributionRevision>, PublishRefusal> {
+        let Some(output) = self.revision.take() else {
+            let revision = result.child::<DistributionRevision, PublishError>()??;
+            self.revision = Some(revision);
+            return Ok(Next::Call(waiting_read()));
+        };
+        // The change is committed, so a failed look only skips the wake-up.
+        let waiting = matches!(
+            outside_answer(result),
+            Ok(IoResult::Page { rows, .. }) if !rows.is_empty()
+        );
+        Ok(match waiting {
+            true => Next::Then {
+                output,
+                calls: vec![IoCall::from(schedule_blob_drain())],
+            },
+            false => Next::Done(output),
+        })
+    }
+}
+
+impl PublishLocalOperation {
+    pub fn new(
+        ids: NodeRealm,
+        (set_id, request_id): (Ulid, Ulid),
+        request: DistributionRequest,
+        auth_context: Option<AuthContext>,
+    ) -> Self {
+        Self {
+            ids,
+            set_id,
+            request_id,
+            request: Some(request),
+            auth_context,
+            revision: None,
+        }
+    }
+}
+
+type Revision = Result<DistributionRevision, PublishRefusal>;
+
+fn no_transport() -> PublishRefusal {
+    PublishRefusal::Unavailable("net transport unavailable".to_string())
+}
+
+/// The call that sends `message` to the publisher, or the refusal when it cannot be sent.
+fn send_call(
+    publisher: NodeId,
+    message: &MetadataTransportMessage,
+) -> Result<IoCall, PublishRefusal> {
+    peer_call(publisher, message).map_err(|error| unreachable_publisher(publisher, &error))
+}
+
+/// What a publisher's node answered a sent request.
+fn sent_answer(publisher: NodeId, result: IoResult) -> Result<Revision, IoError> {
+    Ok(match peer_answer(result)? {
+        Ok(MetadataTransportMessage::DistributionAccepted { result }) => result,
+        Ok(other) => Err(PublishRefusal::Unavailable(format!(
+            "the publisher answered {}",
+            transport_message_kind(&other)
+        ))),
+        Err(error) => Err(unreachable_publisher(publisher, &error)),
+    })
+}
+
+fn unreachable_publisher(publisher: NodeId, error: &str) -> PublishRefusal {
+    warn!(%publisher, %error, "The distributed bucket publisher is unreachable");
+    PublishRefusal::Unavailable(format!("publisher node {publisher} is unreachable"))
+}
+
+/// The first row of the catch-up keyspace, read outside any transaction.
+fn waiting_read() -> IoCall {
+    let page = IoCall::Page {
+        space: CATCH_UP_KEYSPACE,
+        prefix: Key::from(Vec::new()),
+        after: None,
+        limit: 1,
+    };
+    outside_call(page)
 }
 
 #[cfg(test)]

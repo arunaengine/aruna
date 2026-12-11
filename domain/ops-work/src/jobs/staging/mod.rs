@@ -37,6 +37,51 @@ use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 /// Queue rows one cleanup pass deletes.
 const QUEUE_CLEANUP_PAGE: usize = 256;
 
+/// Reads a staging store row or page and decodes it; a failure carries its message.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct StagingStoreError(pub String);
+
+impl From<IoError> for StagingStoreError {
+    fn from(error: IoError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Stores the checkpoint a job submitted as `job_id` starts from, before it can run.
+#[derive(Debug, PartialEq)]
+pub struct SeedCheckpointOperation {
+    job_id: JobId,
+    checkpoint: StagingJobCheckpoint,
+}
+
+impl Operation for SeedCheckpointOperation {
+    type Output = ();
+    type Error = StagingStoreError;
+
+    fn first(&mut self) -> Result<Next<()>, StagingStoreError> {
+        let value = postcard::to_allocvec(&self.checkpoint)
+            .map_err(|error| StagingStoreError(error.to_string()))?;
+        let row = (
+            STAGING_STATE_KEYSPACE,
+            checkpoint_key(self.job_id, None),
+            ByteView::from(value),
+        );
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, StagingStoreError> {
+        result.done()?;
+        Ok(Next::Done(()))
+    }
+}
+
+impl SeedCheckpointOperation {
+    pub fn new(job_id: JobId, checkpoint: StagingJobCheckpoint) -> Self {
+        Self { job_id, checkpoint }
+    }
+}
+
 /// What every operation of one staging run knows about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StagingRun {
@@ -82,190 +127,6 @@ impl StagingRun {
     }
 }
 
-/// The answer to [`StagingRun::commit_call`].
-fn committed(result: IoResult) -> Result<(), String> {
-    let written = result.child::<(), JobMutationError>();
-    written
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
-}
-
-/// The live destination bucket, only while it is still the one the job was submitted for.
-fn pinned(spec: &StagingJobSpec, result: IoResult) -> Result<BucketInfo, ItemFailure> {
-    let found = result.child::<BucketInfo, GetBucketError>()?;
-    let bucket_info = match found {
-        Ok(bucket_info) => bucket_info,
-        Err(GetBucketError::NotFound) => {
-            return Err(ItemFailure::Stage(
-                "destination bucket no longer exists".to_string(),
-            ));
-        }
-        Err(error) => return Err(ItemFailure::System(error.to_string())),
-    };
-    if bucket_info.identity() != spec.bucket_identity {
-        return Err(ItemFailure::Lasting(
-            "destination bucket was replaced after job submission".to_string(),
-        ));
-    }
-    Ok(bucket_info)
-}
-
-/// Reads a staging store row or page and decodes it; a failure carries its message.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct StagingStoreError(pub String);
-
-impl From<IoError> for StagingStoreError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
-}
-
-/// Stores the checkpoint a job submitted as `job_id` starts from, before it can run.
-#[derive(Debug, PartialEq)]
-pub struct SeedCheckpointOperation {
-    job_id: JobId,
-    checkpoint: StagingJobCheckpoint,
-}
-
-impl SeedCheckpointOperation {
-    pub fn new(job_id: JobId, checkpoint: StagingJobCheckpoint) -> Self {
-        Self { job_id, checkpoint }
-    }
-}
-
-impl Operation for SeedCheckpointOperation {
-    type Output = ();
-    type Error = StagingStoreError;
-
-    fn first(&mut self) -> Result<Next<()>, StagingStoreError> {
-        let value = postcard::to_allocvec(&self.checkpoint)
-            .map_err(|error| StagingStoreError(error.to_string()))?;
-        let row = (
-            STAGING_STATE_KEYSPACE,
-            checkpoint_key(self.job_id, None),
-            ByteView::from(value),
-        );
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, StagingStoreError> {
-        result.done()?;
-        Ok(Next::Done(()))
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ClearStep {
-    Page,
-    Delete,
-}
-
-/// Deletes every row of `key_space` below `prefix`, page by page.
-#[derive(Debug, PartialEq)]
-struct ClearRowsOperation {
-    key_space: KeySpace,
-    prefix: Key,
-    step: ClearStep,
-}
-
-impl ClearRowsOperation {
-    fn new(key_space: KeySpace, prefix: Key) -> Self {
-        Self {
-            key_space,
-            prefix,
-            step: ClearStep::Page,
-        }
-    }
-
-    fn page(&mut self) -> Next<()> {
-        self.step = ClearStep::Page;
-        Next::Call(IoCall::Page {
-            space: self.key_space,
-            prefix: self.prefix.clone(),
-            after: None,
-            limit: QUEUE_CLEANUP_PAGE,
-        })
-    }
-}
-
-impl Operation for ClearRowsOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(self.page())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        match self.step {
-            ClearStep::Page => {
-                let (rows, _) = result.page()?;
-                if rows.is_empty() {
-                    return Ok(Next::Done(()));
-                }
-                self.step = ClearStep::Delete;
-                let space = self.key_space;
-                let deletes = (rows.into_iter()).map(|(key, _)| (space, key)).collect();
-                Ok(Next::Call(IoCall::Delete(deletes)))
-            }
-            ClearStep::Delete => {
-                result.done()?;
-                Ok(self.page())
-            }
-        }
-    }
-}
-
-/// Deletes the job's queue and manifest rows; rows a failed pass leaves stay until the next run
-/// and do not change the outcome.
-#[derive(Debug, PartialEq)]
-struct ClearQueueOperation {
-    job_id: JobId,
-    spaces: Vec<&'static str>,
-}
-
-impl ClearQueueOperation {
-    fn new(job_id: JobId) -> Self {
-        Self {
-            job_id,
-            spaces: vec![STAGING_MANIFEST_KEYSPACE, STAGING_QUEUE_KEYSPACE],
-        }
-    }
-
-    fn clear_next(&mut self) -> Next<()> {
-        match self.spaces.pop() {
-            Some(space) => {
-                let prefix = ByteView::from(self.job_id.to_bytes().to_vec());
-                Next::Call(IoCall::child(ClearRowsOperation::new(space, prefix)))
-            }
-            None => Next::Done(()),
-        }
-    }
-}
-
-impl Operation for ClearQueueOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(self.clear_next())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if let Err(error) = result.child::<(), IoError>()? {
-            warn!(job_id = %self.job_id, error = %error, "Staging job row cleanup failed");
-        }
-        Ok(self.clear_next())
-    }
-}
-
-pub(super) fn queue_key(job_id: JobId, position: u64) -> Key {
-    let mut key = job_id.to_bytes().to_vec();
-    key.extend_from_slice(&position.to_be_bytes());
-    ByteView::from(key)
-}
-
 /// How one item or file failed.
 #[derive(Debug, PartialEq)]
 pub(super) enum ItemFailure {
@@ -307,6 +168,145 @@ impl From<ItemFailure> for PageFailure {
             | ItemFailure::Lasting(message) => Self::Permanent(message),
         }
     }
+}
+
+pub(super) fn queue_key(job_id: JobId, position: u64) -> Key {
+    let mut key = job_id.to_bytes().to_vec();
+    key.extend_from_slice(&position.to_be_bytes());
+    ByteView::from(key)
+}
+
+/// Deletes the job's queue and manifest rows; rows a failed pass leaves stay until the next run
+/// and do not change the outcome.
+#[derive(Debug, PartialEq)]
+struct ClearQueueOperation {
+    job_id: JobId,
+    spaces: Vec<&'static str>,
+}
+
+impl Operation for ClearQueueOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(self.clear_next())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        if let Err(error) = result.child::<(), IoError>()? {
+            warn!(job_id = %self.job_id, error = %error, "Staging job row cleanup failed");
+        }
+        Ok(self.clear_next())
+    }
+}
+
+impl ClearQueueOperation {
+    fn new(job_id: JobId) -> Self {
+        Self {
+            job_id,
+            spaces: vec![STAGING_MANIFEST_KEYSPACE, STAGING_QUEUE_KEYSPACE],
+        }
+    }
+
+    fn clear_next(&mut self) -> Next<()> {
+        match self.spaces.pop() {
+            Some(space) => {
+                let prefix = ByteView::from(self.job_id.to_bytes().to_vec());
+                Next::Call(IoCall::child(ClearRowsOperation::new(space, prefix)))
+            }
+            None => Next::Done(()),
+        }
+    }
+}
+
+/// Deletes every row of `key_space` below `prefix`, page by page.
+#[derive(Debug, PartialEq)]
+struct ClearRowsOperation {
+    key_space: KeySpace,
+    prefix: Key,
+    step: ClearStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ClearStep {
+    Page,
+    Delete,
+}
+
+impl Operation for ClearRowsOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(self.page())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        match self.step {
+            ClearStep::Page => {
+                let (rows, _) = result.page()?;
+                if rows.is_empty() {
+                    return Ok(Next::Done(()));
+                }
+                self.step = ClearStep::Delete;
+                let space = self.key_space;
+                let deletes = (rows.into_iter()).map(|(key, _)| (space, key)).collect();
+                Ok(Next::Call(IoCall::Delete(deletes)))
+            }
+            ClearStep::Delete => {
+                result.done()?;
+                Ok(self.page())
+            }
+        }
+    }
+}
+
+impl ClearRowsOperation {
+    fn new(key_space: KeySpace, prefix: Key) -> Self {
+        Self {
+            key_space,
+            prefix,
+            step: ClearStep::Page,
+        }
+    }
+
+    fn page(&mut self) -> Next<()> {
+        self.step = ClearStep::Page;
+        Next::Call(IoCall::Page {
+            space: self.key_space,
+            prefix: self.prefix.clone(),
+            after: None,
+            limit: QUEUE_CLEANUP_PAGE,
+        })
+    }
+}
+
+/// The answer to [`StagingRun::commit_call`].
+fn committed(result: IoResult) -> Result<(), String> {
+    let written = result.child::<(), JobMutationError>();
+    written
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+/// The live destination bucket, only while it is still the one the job was submitted for.
+fn pinned(spec: &StagingJobSpec, result: IoResult) -> Result<BucketInfo, ItemFailure> {
+    let found = result.child::<BucketInfo, GetBucketError>()?;
+    let bucket_info = match found {
+        Ok(bucket_info) => bucket_info,
+        Err(GetBucketError::NotFound) => {
+            return Err(ItemFailure::Stage(
+                "destination bucket no longer exists".to_string(),
+            ));
+        }
+        Err(error) => return Err(ItemFailure::System(error.to_string())),
+    };
+    if bucket_info.identity() != spec.bucket_identity {
+        return Err(ItemFailure::Lasting(
+            "destination bucket was replaced after job submission".to_string(),
+        ));
+    }
+    Ok(bucket_info)
 }
 
 #[cfg(test)]

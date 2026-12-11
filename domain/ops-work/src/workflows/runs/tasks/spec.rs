@@ -47,55 +47,9 @@ pub(super) fn attempt_folder(record: &WorkflowRunRecord, name: &str) -> Option<(
     Some((bucket, format!("{prefix}tasks/{name}/")))
 }
 
-fn container_path(work: &str, path: &str) -> String {
-    match path.starts_with('/') {
-        true => path.to_owned(),
-        false => format!("{}/{path}", work.trim_end_matches('/')),
-    }
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-fn input(path: String, source: InputSource) -> InputSelection {
-    InputSelection {
-        source,
-        source_node_id: None,
-        dest_key: path.clone(),
-        mode: InputMode::Snapshot,
-        container_path: Some(path),
-        name: None,
-        description: None,
-    }
-}
-
-fn folder_output(folder: &str, destination: OutputDestination) -> OutputSelection {
-    let folder = folder.trim_end_matches('/');
-    OutputSelection {
-        container_path: format!("{folder}/**"),
-        path_prefix: Some(folder.to_owned()),
-        destination_node_id: None,
-        destination,
-        name: None,
-        description: None,
-    }
-}
-
 /// The prefix of an attempt's work folder in the run area of the node that runs it.
 pub(super) fn work_prefix(record: &WorkflowRunRecord, name: &str) -> String {
     format!("{}/tasks/{name}/work", record.run_id)
-}
-
-/// The tags that pin a task to a site or a node: the task's own, else its step's, else the
-/// run's. They are required labels, so a named site or node never falls back to another.
-fn placement_tags(record: &WorkflowRunRecord, request: &StartTask) -> Vec<(String, String)> {
-    let settings = request.step_settings.as_ref();
-    site_tags(
-        request.site.clone(),
-        settings,
-        record.placement_site.clone(),
-    )
 }
 
 /// The required label tags of a site the task names, else its step's, else the run's, and of
@@ -119,20 +73,6 @@ pub(crate) fn site_tags(
         tags.push((label(NODE_LABEL_KEY), node));
     }
     tags
-}
-
-fn cap_limit<T: Copy + Ord + std::fmt::Display>(
-    label: &str,
-    asked: Option<T>,
-    limit: Option<T>,
-) -> Result<Option<T>, ContractError> {
-    match (asked, limit) {
-        (Some(asked), Some(limit)) if asked > limit => Err(ContractError::Denied {
-            message: format!("task requests {asked} {label}, exceeding the run limit of {limit}"),
-        }),
-        (None, Some(limit)) => Ok(Some(limit)),
-        (asked, _) => Ok(asked),
-    }
 }
 
 /// The child job spec of one attempt: the wrapper as an inline file, the direct and staged
@@ -364,37 +304,6 @@ pub fn task_spec(
     })
 }
 
-/// Extracts secret-free command arguments from `spec_json`, replacing any leaked placeholders.
-fn task_command(request: &StartTask) -> Vec<String> {
-    (request.spec_json.get("arguments"))
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .map(|arg| {
-            let mut clean = arg.to_owned();
-            for secret in &request.secret_placeholders {
-                if !secret.placeholder.is_empty() && clean.contains(&secret.placeholder) {
-                    clean = clean.replace(&secret.placeholder, "[REDACTED]");
-                }
-            }
-            clean
-        })
-        .collect()
-}
-
-/// Resolves the container image reference named by the task.
-fn task_image(request: &StartTask) -> Option<String> {
-    request.image.clone().or_else(|| {
-        request
-            .spec_json
-            .get("image")
-            .and_then(|image| image.get("reference"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    })
-}
-
 /// Extracts a pinned `<algorithm>:<hex>` manifest digest from an image reference.
 pub(crate) fn image_digest(image: &str) -> Option<String> {
     let (_, digest) = image.rsplit_once('@')?;
@@ -462,4 +371,95 @@ pub(crate) fn task_record(
         stdout_tail: Vec::new(),
         stderr_tail: Vec::new(),
     }
+}
+
+fn input(path: String, source: InputSource) -> InputSelection {
+    InputSelection {
+        source,
+        source_node_id: None,
+        dest_key: path.clone(),
+        mode: InputMode::Snapshot,
+        container_path: Some(path),
+        name: None,
+        description: None,
+    }
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The tags that pin a task to a site or a node: the task's own, else its step's, else the
+/// run's. They are required labels, so a named site or node never falls back to another.
+fn placement_tags(record: &WorkflowRunRecord, request: &StartTask) -> Vec<(String, String)> {
+    let settings = request.step_settings.as_ref();
+    site_tags(
+        request.site.clone(),
+        settings,
+        record.placement_site.clone(),
+    )
+}
+
+fn cap_limit<T: Copy + Ord + std::fmt::Display>(
+    label: &str,
+    asked: Option<T>,
+    limit: Option<T>,
+) -> Result<Option<T>, ContractError> {
+    match (asked, limit) {
+        (Some(asked), Some(limit)) if asked > limit => Err(ContractError::Denied {
+            message: format!("task requests {asked} {label}, exceeding the run limit of {limit}"),
+        }),
+        (None, Some(limit)) => Ok(Some(limit)),
+        (asked, _) => Ok(asked),
+    }
+}
+
+fn folder_output(folder: &str, destination: OutputDestination) -> OutputSelection {
+    let folder = folder.trim_end_matches('/');
+    OutputSelection {
+        container_path: format!("{folder}/**"),
+        path_prefix: Some(folder.to_owned()),
+        destination_node_id: None,
+        destination,
+        name: None,
+        description: None,
+    }
+}
+
+fn container_path(work: &str, path: &str) -> String {
+    match path.starts_with('/') {
+        true => path.to_owned(),
+        false => format!("{}/{path}", work.trim_end_matches('/')),
+    }
+}
+
+/// Resolves the container image reference named by the task.
+fn task_image(request: &StartTask) -> Option<String> {
+    request.image.clone().or_else(|| {
+        request
+            .spec_json
+            .get("image")
+            .and_then(|image| image.get("reference"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+/// Extracts secret-free command arguments from `spec_json`, replacing any leaked placeholders.
+fn task_command(request: &StartTask) -> Vec<String> {
+    (request.spec_json.get("arguments"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|arg| {
+            let mut clean = arg.to_owned();
+            for secret in &request.secret_placeholders {
+                if !secret.placeholder.is_empty() && clean.contains(&secret.placeholder) {
+                    clean = clean.replace(&secret.placeholder, "[REDACTED]");
+                }
+            }
+            clean
+        })
+        .collect()
 }

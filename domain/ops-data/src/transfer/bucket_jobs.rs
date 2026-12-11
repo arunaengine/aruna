@@ -25,6 +25,17 @@ use aruna_core::types::{Key, Value};
 use std::collections::VecDeque;
 use thiserror::Error;
 
+/// The job rows kept per bucket, in the order `Rows::parse` takes them.
+const SPACES: [&str; 7] = [
+    COMPRESSION_MIGRATION_KEYSPACE,
+    RENAME_MOVE_KEYSPACE,
+    RENAME_TOTAL_KEYSPACE,
+    LINKED_JOB_KEYSPACE,
+    TRANSITION_KEYSPACE,
+    STORAGE_CHECK_KEYSPACE,
+    PURGE_FENCE_KEYSPACE,
+];
+
 #[derive(Debug, Error, PartialEq)]
 pub enum ActiveJobError {
     #[error(transparent)]
@@ -77,16 +88,120 @@ impl ActiveJob {
     }
 }
 
-/// The job rows kept per bucket, in the order `Rows::parse` takes them.
-const SPACES: [&str; 7] = [
-    COMPRESSION_MIGRATION_KEYSPACE,
-    RENAME_MOVE_KEYSPACE,
-    RENAME_TOTAL_KEYSPACE,
-    LINKED_JOB_KEYSPACE,
-    TRANSITION_KEYSPACE,
-    STORAGE_CHECK_KEYSPACE,
-    PURGE_FENCE_KEYSPACE,
-];
+/// The job that runs or is paused on `bucket`: the one its job rows tell, else a running purge,
+/// else a running import run of one of the bucket's rules among `imports`.
+#[derive(Debug, PartialEq)]
+pub struct ActiveJobOperation {
+    bucket: String,
+    rules: VecDeque<BackendImport>,
+    step: JobStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JobStep {
+    Rows,
+    PurgeRecord(JobId),
+    PurgePaused(u64),
+    LastRun,
+}
+
+type JobTurn = Result<Next<Option<ActiveJob>>, ActiveJobError>;
+
+impl Operation for ActiveJobOperation {
+    type Output = Option<ActiveJob>;
+    type Error = ActiveJobError;
+
+    fn first(&mut self) -> JobTurn {
+        let key: Key = self.bucket.as_bytes().to_vec().into();
+        let reads = SPACES.map(|space| (space, key.clone())).into();
+        self.call(JobStep::Rows, IoCall::Read(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> JobTurn {
+        match self.step {
+            JobStep::Rows => self.rows_read(result.values()?),
+            JobStep::PurgeRecord(job_id) => self.purge_read(job_id, result.value()?),
+            // A purge counts no failures: a failure retries or ends the whole job.
+            JobStep::PurgePaused(done) => {
+                let paused = result.child::<bool, PauseError>()??;
+                Ok(Next::Done(Some(ActiveJob {
+                    paused,
+                    ..ActiveJob::running(JobKind::Purge, done, 0)
+                })))
+            }
+            JobStep::LastRun => self.run_read(result.child::<Option<LastRun>, ImportRuleError>()??),
+        }
+    }
+}
+
+impl ActiveJobOperation {
+    pub fn new(bucket: &str, imports: &[BackendImport]) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            rules: (imports.iter())
+                .filter(|rule| rule.bucket == bucket)
+                .cloned()
+                .collect(),
+            step: JobStep::Rows,
+        }
+    }
+
+    fn call(&mut self, step: JobStep, call: IoCall) -> JobTurn {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn rows_read(&mut self, values: Vec<Option<Value>>) -> JobTurn {
+        let rows = match Rows::parse(values) {
+            Ok(rows) => rows,
+            // A job row that cannot be read hides the bucket's job, never the whole listing.
+            Err(error) => {
+                tracing::warn!(bucket = %self.bucket, %error, "A job row of the bucket cannot be read");
+                return Ok(Next::Done(None));
+            }
+        };
+        if let Some(job) = rows.active() {
+            return Ok(Next::Done(Some(job)));
+        }
+        match rows.fence {
+            Some(fence) => {
+                let read = read_row(JOB_KEYSPACE, job_record_key(fence.job_id));
+                self.call(JobStep::PurgeRecord(fence.job_id), read)
+            }
+            None => self.next_rule(),
+        }
+    }
+
+    /// The purge holding the bucket's write fence while its job runs. A malformed job row is
+    /// retained for offline recovery and reads as absent.
+    fn purge_read(&mut self, job_id: JobId, value: Option<Value>) -> JobTurn {
+        let record = value.and_then(|value| JobRecord::from_bytes(&value).ok());
+        let Some(record) = record.filter(|record| is_running(record.state)) else {
+            return self.next_rule();
+        };
+        let paused = PausedOperation::new(job_id.as_ulid());
+        let done = record.progress.current;
+        self.call(JobStep::PurgePaused(done), IoCall::child(paused))
+    }
+
+    fn next_rule(&mut self) -> JobTurn {
+        let Some(rule) = self.rules.pop_front() else {
+            return Ok(Next::Done(None));
+        };
+        let run = LastRunOperation::new(&rule);
+        self.call(JobStep::LastRun, IoCall::child(run))
+    }
+
+    fn run_read(&mut self, run: Option<LastRun>) -> JobTurn {
+        let Some(run) = run.filter(|run| is_running(run.state)) else {
+            return self.next_rule();
+        };
+        let counts = run.checkpoint;
+        let done = counts.imported.saturating_add(counts.skipped);
+        let job = ActiveJob::running(JobKind::Import, done, counts.failed);
+        Ok(Next::Done(Some(job)))
+    }
+}
 
 #[derive(Default)]
 struct Rows {
@@ -172,121 +287,6 @@ impl Rows {
         let check = (self.check.as_ref()).filter(|check| check.finished_at_ms.is_none())?;
         let done = check.checked.saturating_sub(check.failed);
         Some(ActiveJob::running(JobKind::Check, done, check.failed))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum JobStep {
-    Rows,
-    PurgeRecord(JobId),
-    PurgePaused(u64),
-    LastRun,
-}
-
-type JobTurn = Result<Next<Option<ActiveJob>>, ActiveJobError>;
-
-/// The job that runs or is paused on `bucket`: the one its job rows tell, else a running purge,
-/// else a running import run of one of the bucket's rules among `imports`.
-#[derive(Debug, PartialEq)]
-pub struct ActiveJobOperation {
-    bucket: String,
-    rules: VecDeque<BackendImport>,
-    step: JobStep,
-}
-
-impl ActiveJobOperation {
-    pub fn new(bucket: &str, imports: &[BackendImport]) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            rules: (imports.iter())
-                .filter(|rule| rule.bucket == bucket)
-                .cloned()
-                .collect(),
-            step: JobStep::Rows,
-        }
-    }
-
-    fn call(&mut self, step: JobStep, call: IoCall) -> JobTurn {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn rows_read(&mut self, values: Vec<Option<Value>>) -> JobTurn {
-        let rows = match Rows::parse(values) {
-            Ok(rows) => rows,
-            // A job row that cannot be read hides the bucket's job, never the whole listing.
-            Err(error) => {
-                tracing::warn!(bucket = %self.bucket, %error, "A job row of the bucket cannot be read");
-                return Ok(Next::Done(None));
-            }
-        };
-        if let Some(job) = rows.active() {
-            return Ok(Next::Done(Some(job)));
-        }
-        match rows.fence {
-            Some(fence) => {
-                let read = read_row(JOB_KEYSPACE, job_record_key(fence.job_id));
-                self.call(JobStep::PurgeRecord(fence.job_id), read)
-            }
-            None => self.next_rule(),
-        }
-    }
-
-    /// The purge holding the bucket's write fence while its job runs. A malformed job row is
-    /// retained for offline recovery and reads as absent.
-    fn purge_read(&mut self, job_id: JobId, value: Option<Value>) -> JobTurn {
-        let record = value.and_then(|value| JobRecord::from_bytes(&value).ok());
-        let Some(record) = record.filter(|record| is_running(record.state)) else {
-            return self.next_rule();
-        };
-        let paused = PausedOperation::new(job_id.as_ulid());
-        let done = record.progress.current;
-        self.call(JobStep::PurgePaused(done), IoCall::child(paused))
-    }
-
-    fn next_rule(&mut self) -> JobTurn {
-        let Some(rule) = self.rules.pop_front() else {
-            return Ok(Next::Done(None));
-        };
-        let run = LastRunOperation::new(&rule);
-        self.call(JobStep::LastRun, IoCall::child(run))
-    }
-
-    fn run_read(&mut self, run: Option<LastRun>) -> JobTurn {
-        let Some(run) = run.filter(|run| is_running(run.state)) else {
-            return self.next_rule();
-        };
-        let counts = run.checkpoint;
-        let done = counts.imported.saturating_add(counts.skipped);
-        let job = ActiveJob::running(JobKind::Import, done, counts.failed);
-        Ok(Next::Done(Some(job)))
-    }
-}
-
-impl Operation for ActiveJobOperation {
-    type Output = Option<ActiveJob>;
-    type Error = ActiveJobError;
-
-    fn first(&mut self) -> JobTurn {
-        let key: Key = self.bucket.as_bytes().to_vec().into();
-        let reads = SPACES.map(|space| (space, key.clone())).into();
-        self.call(JobStep::Rows, IoCall::Read(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> JobTurn {
-        match self.step {
-            JobStep::Rows => self.rows_read(result.values()?),
-            JobStep::PurgeRecord(job_id) => self.purge_read(job_id, result.value()?),
-            // A purge counts no failures: a failure retries or ends the whole job.
-            JobStep::PurgePaused(done) => {
-                let paused = result.child::<bool, PauseError>()??;
-                Ok(Next::Done(Some(ActiveJob {
-                    paused,
-                    ..ActiveJob::running(JobKind::Purge, done, 0)
-                })))
-            }
-            JobStep::LastRun => self.run_read(result.child::<Option<LastRun>, ImportRuleError>()??),
-        }
     }
 }
 

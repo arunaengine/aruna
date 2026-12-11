@@ -34,133 +34,6 @@ use super::{
     scan_answer, to_text,
 };
 
-/// A stored tool with its definition read.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolView {
-    pub record: ToolRecord,
-    pub definition: Value,
-}
-
-impl ToolView {
-    fn of(record: ToolRecord) -> Result<Self, CatalogError> {
-        let definition = from_text(&record.definition)?;
-        Ok(Self { record, definition })
-    }
-
-    /// The language of the tool's source, as the portal names it.
-    pub fn language(&self) -> Option<&'static str> {
-        tool_language(&self.definition)
-    }
-
-    /// Whether a port of the tool takes or gives `format`.
-    fn has_format(&self, format: &str) -> bool {
-        let named = |port: &Value| {
-            let terms = port["format"]["terms"].as_array().into_iter().flatten();
-            let taken = port["formats"].as_array().into_iter().flatten();
-            terms.chain(taken).any(|term| term == format)
-        };
-        let ports = ["inputs", "outputs"].map(|side| self.definition[side].as_array());
-        ports.into_iter().flatten().flatten().any(named)
-    }
-}
-
-/// The language of a definition's source: a workflow language, `container` or `other`.
-pub fn tool_language(definition: &Value) -> Option<&'static str> {
-    match definition["source"]["kind"].as_str()? {
-        "nf_core" | "nextflow" => Some("nextflow"),
-        "snakemake" => Some("snakemake"),
-        "cwl" => Some("cwl"),
-        "wdl" => Some("wdl"),
-        "galaxy" => Some("galaxy"),
-        "argo" => Some("argo"),
-        "container" => Some("container"),
-        _ => Some("other"),
-    }
-}
-
-/// A definition's id, version and title, which every tool needs.
-fn named(definition: &Value) -> Result<(String, String, String), CatalogError> {
-    let text = |field: &str| {
-        (definition[field].as_str())
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| CatalogError::Invalid(format!("a tool definition needs its {field}")))
-    };
-    Ok((text("id")?, text("version")?, text("title")?))
-}
-
-fn curation_of(definition: &Value) -> ToolCuration {
-    match definition["curation"].as_str() {
-        Some("curated") => ToolCuration::Curated,
-        Some("imported") => ToolCuration::Imported,
-        _ => ToolCuration::Unchecked,
-    }
-}
-
-/// A record of a definition in a group, with the files its source names.
-fn record_of(
-    group_id: GroupId,
-    definition: &Value,
-    files: Vec<StoredFile>,
-    (created_by, now_ms): (aruna_core::user::id::UserId, u64),
-) -> Result<ToolRecord, CatalogError> {
-    let (tool_id, version, title) = named(definition)?;
-    let size: u64 = files.iter().map(|file| file.content.len() as u64).sum();
-    if size > MAX_SOURCE_BYTES {
-        return Err(CatalogError::Invalid(
-            "the files of the tool are too large".into(),
-        ));
-    }
-    Ok(ToolRecord {
-        tool_id,
-        version,
-        group_id,
-        title,
-        curation: curation_of(definition),
-        definition: to_text(definition)?,
-        files,
-        created_by,
-        created_at_ms: now_ms,
-    })
-}
-
-/// What a tool list keeps.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolFilter {
-    pub group_id: Option<GroupId>,
-    pub language: Option<String>,
-    pub format: Option<String>,
-    pub curation: Option<ToolCuration>,
-    pub text: Option<String>,
-}
-
-impl ToolFilter {
-    fn keeps(&self, tool: &ToolView) -> bool {
-        let words = self.text.as_deref().map(str::to_lowercase);
-        let described = |words: &str| {
-            let title = tool.record.title.to_lowercase();
-            let description = tool.definition["description"].as_str().unwrap_or_default();
-            title.contains(words)
-                || tool.record.tool_id.to_lowercase().contains(words)
-                || description.to_lowercase().contains(words)
-        };
-        (self.language.as_deref()).is_none_or(|language| tool.language() == Some(language))
-            && (self.format.as_deref()).is_none_or(|format| tool.has_format(format))
-            && self
-                .curation
-                .is_none_or(|curation| curation == tool.record.curation)
-            && words.as_deref().is_none_or(described)
-    }
-}
-
-/// One page of tools, the key to continue after, and how many match in all.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolPage {
-    pub items: Vec<ToolView>,
-    pub next: Option<Key>,
-    pub total: usize,
-}
-
 /// The tools of the groups the caller may read, filtered, in key order.
 #[derive(Debug, PartialEq)]
 pub struct ListToolsOperation {
@@ -218,60 +91,6 @@ impl Operation for ListToolsOperation {
         let (items, next, total) = page_of(readable.collect(), self.after.as_ref(), self.limit);
         Ok(Next::Done(ToolPage { items, next, total }))
     }
-}
-
-/// Stores tool records, replacing a group's earlier copy of the same tool version when asked.
-#[derive(Debug, PartialEq)]
-struct StoreToolsOperation {
-    records: Vec<ToolRecord>,
-    replace: bool,
-    written: bool,
-}
-
-impl Operation for StoreToolsOperation {
-    type Output = ();
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<()>, CatalogError> {
-        let keys = (self.records.iter())
-            .map(|tool| {
-                let key = tool_key(&tool.tool_id, &tool.version, tool.group_id);
-                (WORKFLOW_TOOL_KEYSPACE, key)
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Read(keys)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
-        if self.written {
-            result.done()?;
-            return Ok(Next::Done(()));
-        }
-        let stored = result.values()?;
-        if !self.replace && stored.iter().any(Option::is_some) {
-            return Err(CatalogError::Conflict(
-                "the group's catalog holds this tool version already".into(),
-            ));
-        }
-        let mut rows = Vec::with_capacity(self.records.len());
-        for tool in &self.records {
-            let key = tool_key(&tool.tool_id, &tool.version, tool.group_id);
-            rows.push((WORKFLOW_TOOL_KEYSPACE, key, tool.to_bytes()?.into()));
-        }
-        self.written = true;
-        Ok(Next::Call(IoCall::Write(rows)))
-    }
-
-    fn transaction(&self) -> aruna_core::operation::TransactionMode {
-        aruna_core::operation::TransactionMode::Write
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CreateToolStep {
-    Access,
-    Feature,
-    Store,
 }
 
 /// Adds a tool definition to the catalog of a group the caller may write.
@@ -365,47 +184,6 @@ impl Operation for CreateToolOperation {
                 | CatalogError::Conflict(_)
                 | CatalogError::Invalid(_)
         )
-    }
-}
-
-/// The groups' copies of one tool version and the caller's access to each group.
-#[derive(Debug, PartialEq)]
-struct ToolCopiesOperation {
-    auth: AuthContext,
-    tool_id: String,
-    version: String,
-    copies: Option<Vec<(Key, ToolRecord)>>,
-}
-
-impl Operation for ToolCopiesOperation {
-    type Output = Vec<(Key, ToolRecord, Access)>;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, CatalogError> {
-        let prefix = tool_version_prefix(&self.tool_id, &self.version);
-        Ok(Next::Call(IoCall::child(
-            ScanOperation::<ToolRecord>::below(prefix),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
-        let Some(copies) = self.copies.take() else {
-            let copies = scan_answer::<ToolRecord>(result)?;
-            if copies.is_empty() {
-                return Err(CatalogError::NotFound);
-            }
-            let groups: Vec<GroupId> = copies.iter().map(|(_, tool)| tool.group_id).collect();
-            self.copies = Some(copies);
-            return Ok(Next::Call(IoCall::child(GroupAccessOperation::new(
-                &self.auth, groups,
-            ))));
-        };
-        let access = access_answer(result)?;
-        let seen = (copies.into_iter()).filter_map(|(key, tool)| {
-            let granted = access.get(&tool.group_id).copied().unwrap_or_default();
-            granted.read.then_some((key, tool, granted))
-        });
-        Ok(Next::Done(seen.collect()))
     }
 }
 
@@ -504,41 +282,6 @@ impl Operation for DeleteToolOperation {
     }
 }
 
-/// Where tool definitions are extracted from.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ExtractSource {
-    Workflow {
-        workflow_id: Ulid,
-        version: u32,
-    },
-    Files {
-        files: Vec<SourceFile>,
-        entrypoint: String,
-        language: StoredWorkflowLanguage,
-    },
-    Git {
-        git: GitInput,
-        language: Option<StoredWorkflowLanguage>,
-    },
-}
-
-/// The extracted tools and what the extraction found.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ExtractReport {
-    pub tools: Vec<ToolView>,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-#[derive(Debug, PartialEq)]
-enum ExtractStage {
-    Access,
-    Feature,
-    Version,
-    Git(Option<String>, Option<StoredWorkflowLanguage>),
-    Extract(WorkflowSource),
-    Store(Vec<ToolRecord>),
-}
-
 /// Extracts the tool definitions of a workflow; with `save` they join the group's catalog, each
 /// with the file its source names, below a folder of its own.
 #[derive(Debug, PartialEq)]
@@ -568,47 +311,6 @@ impl ExtractToolsOperation {
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
         self
-    }
-
-    fn extract(
-        &mut self,
-        source: WorkflowSource,
-        entrypoint: String,
-        language: Option<StoredWorkflowLanguage>,
-    ) -> Result<Next<ExtractReport>, CatalogError> {
-        self.stage = ExtractStage::Extract(source.clone());
-        Ok(Next::Call(preflight_call(PreflightKind::ExtractTools {
-            source,
-            language: language.and_then(StoredWorkflowLanguage::contract),
-            entrypoint,
-        })?))
-    }
-
-    /// The records of the definitions, each source address moved below `<id>/<version>/`.
-    fn records(
-        &self,
-        source: &WorkflowSource,
-        tools: &[Value],
-    ) -> Result<Vec<ToolRecord>, CatalogError> {
-        let mut records = Vec::with_capacity(tools.len());
-        for tool in tools {
-            let mut definition = tool.clone();
-            let (id, version, _) = named(&definition)?;
-            let mut files = Vec::new();
-            let address = definition["source"]["address"].as_str().map(str::to_owned);
-            if let Some(file) = address.as_deref().and_then(|address| source.file(address)) {
-                let path = format!("{id}/{version}/{}", file.path);
-                definition["source"]["address"] = Value::String(path.clone());
-                files.push(StoredFile {
-                    path,
-                    content: file.content.clone(),
-                    executable: file.executable,
-                });
-            }
-            let stamp = (self.auth.user_id, self.now_ms);
-            records.push(record_of(self.group_id, &definition, files, stamp)?);
-        }
-        Ok(records)
     }
 }
 
@@ -734,31 +436,47 @@ impl Operation for ExtractToolsOperation {
     }
 }
 
-/// The port a suggestion starts from, in uwe's tool-definition terms.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PortQuery {
-    pub direction: SuggestDirection,
-    pub kind: Value,
-    pub cardinality: Value,
-    pub formats: Vec<String>,
-    pub conditions: Vec<Value>,
-    pub limit: u32,
-}
+impl ExtractToolsOperation {
+    fn extract(
+        &mut self,
+        source: WorkflowSource,
+        entrypoint: String,
+        language: Option<StoredWorkflowLanguage>,
+    ) -> Result<Next<ExtractReport>, CatalogError> {
+        self.stage = ExtractStage::Extract(source.clone());
+        Ok(Next::Call(preflight_call(PreflightKind::ExtractTools {
+            source,
+            language: language.and_then(StoredWorkflowLanguage::contract),
+            entrypoint,
+        })?))
+    }
 
-/// A tool port that fits the query, with how well.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SuggestionView {
-    pub tool: ToolView,
-    pub port: String,
-    pub fit: String,
-    pub scatter: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum SuggestStage {
-    Scan,
-    Access(Vec<ToolRecord>),
-    Suggest(BTreeMap<(String, String), ToolRecord>),
+    /// The records of the definitions, each source address moved below `<id>/<version>/`.
+    fn records(
+        &self,
+        source: &WorkflowSource,
+        tools: &[Value],
+    ) -> Result<Vec<ToolRecord>, CatalogError> {
+        let mut records = Vec::with_capacity(tools.len());
+        for tool in tools {
+            let mut definition = tool.clone();
+            let (id, version, _) = named(&definition)?;
+            let mut files = Vec::new();
+            let address = definition["source"]["address"].as_str().map(str::to_owned);
+            if let Some(file) = address.as_deref().and_then(|address| source.file(address)) {
+                let path = format!("{id}/{version}/{}", file.path);
+                definition["source"]["address"] = Value::String(path.clone());
+                files.push(StoredFile {
+                    path,
+                    content: file.content.clone(),
+                    executable: file.executable,
+                });
+            }
+            let stamp = (self.auth.user_id, self.now_ms);
+            records.push(record_of(self.group_id, &definition, files, stamp)?);
+        }
+        Ok(records)
+    }
 }
 
 /// Suggests tools of a group, or of every group the caller reads, that can follow an output or
@@ -864,4 +582,288 @@ impl Operation for SuggestToolsOperation {
     fn expected_error(error: &CatalogError) -> bool {
         matches!(error, CatalogError::Forbidden | CatalogError::Invalid(_))
     }
+}
+
+/// A stored tool with its definition read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolView {
+    pub record: ToolRecord,
+    pub definition: Value,
+}
+
+impl ToolView {
+    fn of(record: ToolRecord) -> Result<Self, CatalogError> {
+        let definition = from_text(&record.definition)?;
+        Ok(Self { record, definition })
+    }
+
+    /// The language of the tool's source, as the portal names it.
+    pub fn language(&self) -> Option<&'static str> {
+        tool_language(&self.definition)
+    }
+
+    /// Whether a port of the tool takes or gives `format`.
+    fn has_format(&self, format: &str) -> bool {
+        let named = |port: &Value| {
+            let terms = port["format"]["terms"].as_array().into_iter().flatten();
+            let taken = port["formats"].as_array().into_iter().flatten();
+            terms.chain(taken).any(|term| term == format)
+        };
+        let ports = ["inputs", "outputs"].map(|side| self.definition[side].as_array());
+        ports.into_iter().flatten().flatten().any(named)
+    }
+}
+
+/// What a tool list keeps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolFilter {
+    pub group_id: Option<GroupId>,
+    pub language: Option<String>,
+    pub format: Option<String>,
+    pub curation: Option<ToolCuration>,
+    pub text: Option<String>,
+}
+
+impl ToolFilter {
+    fn keeps(&self, tool: &ToolView) -> bool {
+        let words = self.text.as_deref().map(str::to_lowercase);
+        let described = |words: &str| {
+            let title = tool.record.title.to_lowercase();
+            let description = tool.definition["description"].as_str().unwrap_or_default();
+            title.contains(words)
+                || tool.record.tool_id.to_lowercase().contains(words)
+                || description.to_lowercase().contains(words)
+        };
+        (self.language.as_deref()).is_none_or(|language| tool.language() == Some(language))
+            && (self.format.as_deref()).is_none_or(|format| tool.has_format(format))
+            && self
+                .curation
+                .is_none_or(|curation| curation == tool.record.curation)
+            && words.as_deref().is_none_or(described)
+    }
+}
+
+/// One page of tools, the key to continue after, and how many match in all.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolPage {
+    pub items: Vec<ToolView>,
+    pub next: Option<Key>,
+    pub total: usize,
+}
+
+/// Where tool definitions are extracted from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtractSource {
+    Workflow {
+        workflow_id: Ulid,
+        version: u32,
+    },
+    Files {
+        files: Vec<SourceFile>,
+        entrypoint: String,
+        language: StoredWorkflowLanguage,
+    },
+    Git {
+        git: GitInput,
+        language: Option<StoredWorkflowLanguage>,
+    },
+}
+
+/// The extracted tools and what the extraction found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractReport {
+    pub tools: Vec<ToolView>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The port a suggestion starts from, in uwe's tool-definition terms.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortQuery {
+    pub direction: SuggestDirection,
+    pub kind: Value,
+    pub cardinality: Value,
+    pub formats: Vec<String>,
+    pub conditions: Vec<Value>,
+    pub limit: u32,
+}
+
+/// A tool port that fits the query, with how well.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestionView {
+    pub tool: ToolView,
+    pub port: String,
+    pub fit: String,
+    pub scatter: bool,
+}
+
+/// The language of a definition's source: a workflow language, `container` or `other`.
+pub fn tool_language(definition: &Value) -> Option<&'static str> {
+    match definition["source"]["kind"].as_str()? {
+        "nf_core" | "nextflow" => Some("nextflow"),
+        "snakemake" => Some("snakemake"),
+        "cwl" => Some("cwl"),
+        "wdl" => Some("wdl"),
+        "galaxy" => Some("galaxy"),
+        "argo" => Some("argo"),
+        "container" => Some("container"),
+        _ => Some("other"),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum CreateToolStep {
+    Access,
+    Feature,
+    Store,
+}
+
+#[derive(Debug, PartialEq)]
+enum ExtractStage {
+    Access,
+    Feature,
+    Version,
+    Git(Option<String>, Option<StoredWorkflowLanguage>),
+    Extract(WorkflowSource),
+    Store(Vec<ToolRecord>),
+}
+
+#[derive(Debug, PartialEq)]
+enum SuggestStage {
+    Scan,
+    Access(Vec<ToolRecord>),
+    Suggest(BTreeMap<(String, String), ToolRecord>),
+}
+
+/// Stores tool records, replacing a group's earlier copy of the same tool version when asked.
+#[derive(Debug, PartialEq)]
+struct StoreToolsOperation {
+    records: Vec<ToolRecord>,
+    replace: bool,
+    written: bool,
+}
+
+impl Operation for StoreToolsOperation {
+    type Output = ();
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<()>, CatalogError> {
+        let keys = (self.records.iter())
+            .map(|tool| {
+                let key = tool_key(&tool.tool_id, &tool.version, tool.group_id);
+                (WORKFLOW_TOOL_KEYSPACE, key)
+            })
+            .collect();
+        Ok(Next::Call(IoCall::Read(keys)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
+        if self.written {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        let stored = result.values()?;
+        if !self.replace && stored.iter().any(Option::is_some) {
+            return Err(CatalogError::Conflict(
+                "the group's catalog holds this tool version already".into(),
+            ));
+        }
+        let mut rows = Vec::with_capacity(self.records.len());
+        for tool in &self.records {
+            let key = tool_key(&tool.tool_id, &tool.version, tool.group_id);
+            rows.push((WORKFLOW_TOOL_KEYSPACE, key, tool.to_bytes()?.into()));
+        }
+        self.written = true;
+        Ok(Next::Call(IoCall::Write(rows)))
+    }
+
+    fn transaction(&self) -> aruna_core::operation::TransactionMode {
+        aruna_core::operation::TransactionMode::Write
+    }
+}
+
+/// The groups' copies of one tool version and the caller's access to each group.
+#[derive(Debug, PartialEq)]
+struct ToolCopiesOperation {
+    auth: AuthContext,
+    tool_id: String,
+    version: String,
+    copies: Option<Vec<(Key, ToolRecord)>>,
+}
+
+impl Operation for ToolCopiesOperation {
+    type Output = Vec<(Key, ToolRecord, Access)>;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, CatalogError> {
+        let prefix = tool_version_prefix(&self.tool_id, &self.version);
+        Ok(Next::Call(IoCall::child(
+            ScanOperation::<ToolRecord>::below(prefix),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
+        let Some(copies) = self.copies.take() else {
+            let copies = scan_answer::<ToolRecord>(result)?;
+            if copies.is_empty() {
+                return Err(CatalogError::NotFound);
+            }
+            let groups: Vec<GroupId> = copies.iter().map(|(_, tool)| tool.group_id).collect();
+            self.copies = Some(copies);
+            return Ok(Next::Call(IoCall::child(GroupAccessOperation::new(
+                &self.auth, groups,
+            ))));
+        };
+        let access = access_answer(result)?;
+        let seen = (copies.into_iter()).filter_map(|(key, tool)| {
+            let granted = access.get(&tool.group_id).copied().unwrap_or_default();
+            granted.read.then_some((key, tool, granted))
+        });
+        Ok(Next::Done(seen.collect()))
+    }
+}
+
+/// A definition's id, version and title, which every tool needs.
+fn named(definition: &Value) -> Result<(String, String, String), CatalogError> {
+    let text = |field: &str| {
+        (definition[field].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| CatalogError::Invalid(format!("a tool definition needs its {field}")))
+    };
+    Ok((text("id")?, text("version")?, text("title")?))
+}
+
+fn curation_of(definition: &Value) -> ToolCuration {
+    match definition["curation"].as_str() {
+        Some("curated") => ToolCuration::Curated,
+        Some("imported") => ToolCuration::Imported,
+        _ => ToolCuration::Unchecked,
+    }
+}
+
+/// A record of a definition in a group, with the files its source names.
+fn record_of(
+    group_id: GroupId,
+    definition: &Value,
+    files: Vec<StoredFile>,
+    (created_by, now_ms): (aruna_core::user::id::UserId, u64),
+) -> Result<ToolRecord, CatalogError> {
+    let (tool_id, version, title) = named(definition)?;
+    let size: u64 = files.iter().map(|file| file.content.len() as u64).sum();
+    if size > MAX_SOURCE_BYTES {
+        return Err(CatalogError::Invalid(
+            "the files of the tool are too large".into(),
+        ));
+    }
+    Ok(ToolRecord {
+        tool_id,
+        version,
+        group_id,
+        title,
+        curation: curation_of(definition),
+        definition: to_text(definition)?,
+        files,
+        created_by,
+        created_at_ms: now_ms,
+    })
 }

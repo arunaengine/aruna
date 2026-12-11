@@ -25,6 +25,38 @@ use aruna_core::install_work::RequestContext;
 /// Query or header pairs by name and value.
 type Pairs<'a> = &'a [(String, String)];
 
+/// Sends one request of a plugin connection and answers what the service said.
+#[derive(Debug, PartialEq)]
+pub struct SendConnection(Option<ConnectionCall>);
+
+impl Operation for SendConnection {
+    type Output = ConnectionAnswer;
+    type Error = ConnectionError;
+
+    fn first(&mut self) -> Result<Next<ConnectionAnswer>, ConnectionError> {
+        let call = self.0.take().ok_or(IoError::Unfinished)?;
+        let effect = OutboundEffect::Connection(Box::new(call));
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Outbound(
+            effect,
+        )))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ConnectionAnswer>, ConnectionError> {
+        let Event::Outbound(OutboundEvent::ConnectionAnswered { result }) = result.event()? else {
+            let expected = "OutboundEvent::ConnectionAnswered";
+            let got = "another event";
+            return Err(IoError::Unexpected { expected, got }.into());
+        };
+        Ok(Next::Done(result?))
+    }
+}
+
+impl SendConnection {
+    pub fn new(request: OutgoingRequest, body: Vec<u8>) -> Self {
+        Self(Some(ConnectionCall { request, body }))
+    }
+}
+
 /// The request a run asks for, with the connection's address resolved from the settings the run
 /// was admitted with; a work row keeps it, so its job needs no run. No credential header is kept.
 pub(crate) fn request_context(
@@ -83,19 +115,6 @@ pub fn outgoing(
     Ok((outgoing, connection.auth.clone()))
 }
 
-fn method_named(name: &str) -> Option<Method> {
-    use Method::{Delete, Get, Head, Patch, Post, Put};
-    [Get, Head, Post, Put, Patch, Delete]
-        .into_iter()
-        .find(|method| method.as_str() == name)
-}
-
-/// Whether a guest may set header `name`: a valid name and no credential, which the host owns.
-fn guest_header(name: &str) -> bool {
-    let credential = ["authorization", "cookie", "proxy-authorization"];
-    header_name(name) && !credential.contains(&name.to_ascii_lowercase().as_str())
-}
-
 /// The manifest's name of a method the guest called.
 pub fn declared_method(
     method: aruna_plugin_contract::calls::Method,
@@ -124,19 +143,6 @@ pub fn whole_text(reply: &Response) -> String {
 /// The stored reply of a sent request whose answer did not fit the call.
 pub fn too_large(status: u16) -> String {
     serde_json::json!({ "status": status, "too_large": true }).to_string()
-}
-
-/// The refusal a stored too-large marker answers with, every time it is replayed.
-fn refuse_large(value: &Value) -> Result<(), HostError> {
-    if value.get("too_large").and_then(Value::as_bool) != Some(true) {
-        return Ok(());
-    }
-    let status = value
-        .get("status")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let message = format!("the answer with status {status} is larger than the call allows");
-    Err(HostError::new(ErrorKind::Limit, message))
 }
 
 /// A whole answer read back from its stored form; a stored too-large marker is refused.
@@ -171,36 +177,30 @@ fn invalid(why: &str) -> HostError {
     HostError::new(ErrorKind::Invalid, why)
 }
 
-/// Sends one request of a plugin connection and answers what the service said.
-#[derive(Debug, PartialEq)]
-pub struct SendConnection(Option<ConnectionCall>);
-
-impl SendConnection {
-    pub fn new(request: OutgoingRequest, body: Vec<u8>) -> Self {
-        Self(Some(ConnectionCall { request, body }))
-    }
+/// Whether a guest may set header `name`: a valid name and no credential, which the host owns.
+fn guest_header(name: &str) -> bool {
+    let credential = ["authorization", "cookie", "proxy-authorization"];
+    header_name(name) && !credential.contains(&name.to_ascii_lowercase().as_str())
 }
 
-impl Operation for SendConnection {
-    type Output = ConnectionAnswer;
-    type Error = ConnectionError;
+fn method_named(name: &str) -> Option<Method> {
+    use Method::{Delete, Get, Head, Patch, Post, Put};
+    [Get, Head, Post, Put, Patch, Delete]
+        .into_iter()
+        .find(|method| method.as_str() == name)
+}
 
-    fn first(&mut self) -> Result<Next<ConnectionAnswer>, ConnectionError> {
-        let call = self.0.take().ok_or(IoError::Unfinished)?;
-        let effect = OutboundEffect::Connection(Box::new(call));
-        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Outbound(
-            effect,
-        )))))
+/// The refusal a stored too-large marker answers with, every time it is replayed.
+fn refuse_large(value: &Value) -> Result<(), HostError> {
+    if value.get("too_large").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
     }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ConnectionAnswer>, ConnectionError> {
-        let Event::Outbound(OutboundEvent::ConnectionAnswered { result }) = result.event()? else {
-            let expected = "OutboundEvent::ConnectionAnswered";
-            let got = "another event";
-            return Err(IoError::Unexpected { expected, got }.into());
-        };
-        Ok(Next::Done(result?))
-    }
+    let status = value
+        .get("status")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let message = format!("the answer with status {status} is larger than the call allows");
+    Err(HostError::new(ErrorKind::Limit, message))
 }
 
 #[cfg(test)]

@@ -197,27 +197,125 @@ impl From<IoError> for SuccessorError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MintState {
-    ReadMutation,
-    ReadIntent,
-    ReadHead,
-    ReadBucket,
-    /// Reads a distributed bucket's record: only the key's coordinator writes the successor.
-    ReadRecord,
-    ReadVersion,
-    ReadSuccessor,
-    ScanCopies,
-    WriteRecords,
-    DeleteWatch,
-    ReadQuota,
-    EnforceQuota,
-    UpdateUsage,
-    Done,
+/// The realm-admin mutation: one transaction, one durably assigned successor.
+#[derive(Debug, PartialEq)]
+pub struct MintSuccessorOperation {
+    mint: SuccessorMint,
+    state: OperationState,
+    rolled_back: bool,
 }
 
-/// The next call of a mint, or `None` once its outcome is decided.
-type Step = Result<Option<IoCall>, SuccessorError>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperationState {
+    CheckPurgeFence,
+    Minting,
+}
+
+type Turn = Result<Next<SuccessorOutcome>, SuccessorError>;
+
+impl Operation for MintSuccessorOperation {
+    type Output = SuccessorOutcome;
+    type Error = SuccessorError;
+
+    fn first(&mut self) -> Turn {
+        self.state = OperationState::CheckPurgeFence;
+        let bucket = &self.mint.plan.context.bucket;
+        Ok(Next::Call(read_row(
+            PURGE_FENCE_KEYSPACE,
+            fence_key(bucket),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            OperationState::CheckPurgeFence => {
+                let context = &self.mint.plan.context;
+                check_fence_row(result.value()?.as_deref(), &context.bucket, &context.key)?;
+                self.state = OperationState::Minting;
+                Ok(Next::Call(self.mint.start_calls()?))
+            }
+            OperationState::Minting => {
+                let step = self.mint.step_calls(result)?;
+                self.minted(step)
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.mint.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(
+                &self.mint.plan.context.bucket,
+                vec![self.mint.plan.context.key.clone()],
+            )
+            .into_iter()
+            .collect();
+        }
+        Vec::new()
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            SuccessorError::HeadConflict { .. }
+                | SuccessorError::BucketChanged
+                | SuccessorError::DefaultChanged { .. }
+                | SuccessorError::MutationConflict(_)
+                | SuccessorError::VersionCollision(_)
+                | SuccessorError::IntentConflict
+                | SuccessorError::HeadDeleted
+                | SuccessorError::VersionMissing
+                | SuccessorError::Purge(PurgeFenceError::Suspended)
+        )
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.mint.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint.ids = IdMint::new(entropy);
+    }
+}
+
+impl MintSuccessorOperation {
+    pub fn new(plan: SuccessorPlan) -> Self {
+        Self {
+            mint: SuccessorMint::new(plan),
+            state: OperationState::CheckPurgeFence,
+            rolled_back: false,
+        }
+    }
+
+    fn minted(&mut self, step: Option<IoCall>) -> Turn {
+        match step {
+            Some(call) => Ok(Next::Call(call)),
+            None => {
+                let outcome = self.mint.outcome().cloned();
+                let outcome = outcome.ok_or(SuccessorError::InvalidEvent)?;
+                if self.mint.head_written
+                    && let Some(observe) = crate::s3::observe_heads(
+                        &self.mint.plan.context.bucket,
+                        vec![self.mint.plan.context.key.clone()],
+                    )
+                {
+                    return Ok(Next::Then {
+                        output: outcome,
+                        calls: vec![observe],
+                    });
+                }
+                Ok(Next::Done(outcome))
+            }
+        }
+    }
+}
 
 /// Embedded state machine so the single-object mutation and a bulk pass share
 /// one implementation and one commit boundary.
@@ -247,6 +345,28 @@ pub struct SuccessorMint {
     watch_present: bool,
     head_written: bool,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MintState {
+    ReadMutation,
+    ReadIntent,
+    ReadHead,
+    ReadBucket,
+    /// Reads a distributed bucket's record: only the key's coordinator writes the successor.
+    ReadRecord,
+    ReadVersion,
+    ReadSuccessor,
+    ScanCopies,
+    WriteRecords,
+    DeleteWatch,
+    ReadQuota,
+    EnforceQuota,
+    UpdateUsage,
+    Done,
+}
+
+/// The next call of a mint, or `None` once its outcome is decided.
+type Step = Result<Option<IoCall>, SuccessorError>;
 
 impl SuccessorMint {
     pub fn new(plan: SuccessorPlan) -> Self {
@@ -795,27 +915,6 @@ impl SuccessorMint {
     }
 }
 
-/// The successor is a second stored version of the same bytes: it books its own
-/// size, the head only moves between live versions so the object count holds,
-/// and nothing new is stored, so no `stored_*` counter and no quota gate apply.
-fn successor_usage(successor: &BlobVersion, location: Option<&BackendLocation>) -> UsageDelta {
-    match &successor.state {
-        BlobVersionState::Reference {
-            cached_metadata, ..
-        } => UsageDelta {
-            referenced_bytes: i128::from(cached_metadata.content_length),
-            ..Default::default()
-        },
-        BlobVersionState::Materialized { .. } | BlobVersionState::PendingContent { .. } => {
-            UsageDelta {
-                logical_bytes: location.map_or(0, |location| i128::from(location.blob_size)),
-                ..Default::default()
-            }
-        }
-        BlobVersionState::Deleted => UsageDelta::default(),
-    }
-}
-
 /// A row may back the successor only when it is this node's registration of
 /// exactly these bytes under the predecessor's own refs. The successor's own
 /// compliance is decided by the placement gate, not by this row.
@@ -856,123 +955,24 @@ fn successor_version(
     successor
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OperationState {
-    CheckPurgeFence,
-    Minting,
-}
-
-/// The realm-admin mutation: one transaction, one durably assigned successor.
-#[derive(Debug, PartialEq)]
-pub struct MintSuccessorOperation {
-    mint: SuccessorMint,
-    state: OperationState,
-    rolled_back: bool,
-}
-
-type Turn = Result<Next<SuccessorOutcome>, SuccessorError>;
-
-impl MintSuccessorOperation {
-    pub fn new(plan: SuccessorPlan) -> Self {
-        Self {
-            mint: SuccessorMint::new(plan),
-            state: OperationState::CheckPurgeFence,
-            rolled_back: false,
-        }
-    }
-
-    fn minted(&mut self, step: Option<IoCall>) -> Turn {
-        match step {
-            Some(call) => Ok(Next::Call(call)),
-            None => {
-                let outcome = self.mint.outcome().cloned();
-                let outcome = outcome.ok_or(SuccessorError::InvalidEvent)?;
-                if self.mint.head_written
-                    && let Some(observe) = crate::s3::observe_heads(
-                        &self.mint.plan.context.bucket,
-                        vec![self.mint.plan.context.key.clone()],
-                    )
-                {
-                    return Ok(Next::Then {
-                        output: outcome,
-                        calls: vec![observe],
-                    });
-                }
-                Ok(Next::Done(outcome))
+/// The successor is a second stored version of the same bytes: it books its own
+/// size, the head only moves between live versions so the object count holds,
+/// and nothing new is stored, so no `stored_*` counter and no quota gate apply.
+fn successor_usage(successor: &BlobVersion, location: Option<&BackendLocation>) -> UsageDelta {
+    match &successor.state {
+        BlobVersionState::Reference {
+            cached_metadata, ..
+        } => UsageDelta {
+            referenced_bytes: i128::from(cached_metadata.content_length),
+            ..Default::default()
+        },
+        BlobVersionState::Materialized { .. } | BlobVersionState::PendingContent { .. } => {
+            UsageDelta {
+                logical_bytes: location.map_or(0, |location| i128::from(location.blob_size)),
+                ..Default::default()
             }
         }
-    }
-}
-
-impl Operation for MintSuccessorOperation {
-    type Output = SuccessorOutcome;
-    type Error = SuccessorError;
-
-    fn first(&mut self) -> Turn {
-        self.state = OperationState::CheckPurgeFence;
-        let bucket = &self.mint.plan.context.bucket;
-        Ok(Next::Call(read_row(
-            PURGE_FENCE_KEYSPACE,
-            fence_key(bucket),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            OperationState::CheckPurgeFence => {
-                let context = &self.mint.plan.context;
-                check_fence_row(result.value()?.as_deref(), &context.bucket, &context.key)?;
-                self.state = OperationState::Minting;
-                Ok(Next::Call(self.mint.start_calls()?))
-            }
-            OperationState::Minting => {
-                let step = self.mint.step_calls(result)?;
-                self.minted(step)
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.mint.head_written && !self.rolled_back {
-            return crate::s3::observe_heads(
-                &self.mint.plan.context.bucket,
-                vec![self.mint.plan.context.key.clone()],
-            )
-            .into_iter()
-            .collect();
-        }
-        Vec::new()
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            SuccessorError::HeadConflict { .. }
-                | SuccessorError::BucketChanged
-                | SuccessorError::DefaultChanged { .. }
-                | SuccessorError::MutationConflict(_)
-                | SuccessorError::VersionCollision(_)
-                | SuccessorError::IntentConflict
-                | SuccessorError::HeadDeleted
-                | SuccessorError::VersionMissing
-                | SuccessorError::Purge(PurgeFenceError::Suspended)
-        )
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.mint.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint.ids = IdMint::new(entropy);
+        BlobVersionState::Deleted => UsageDelta::default(),
     }
 }
 

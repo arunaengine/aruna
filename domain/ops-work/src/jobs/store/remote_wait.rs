@@ -24,40 +24,6 @@ const REMOTE_PREFIX: u8 = b'r';
 /// Prefix of an owed wake: waiting node, job, key reference.
 const DELIVERY_PREFIX: u8 = b'd';
 
-fn registration_key(key: BucketKeyRef, waiter: NodeId, job_id: JobId) -> Key {
-    ByteView::from(
-        [
-            &[REMOTE_PREFIX][..],
-            &key.key(),
-            waiter.as_bytes(),
-            &job_id.to_bytes(),
-        ]
-        .concat(),
-    )
-}
-
-fn delivery_key(waiter: NodeId, job_id: JobId, key: BucketKeyRef) -> Key {
-    ByteView::from(
-        [
-            &[DELIVERY_PREFIX][..],
-            waiter.as_bytes(),
-            &job_id.to_bytes(),
-            &key.key(),
-        ]
-        .concat(),
-    )
-}
-
-/// Waiting node, job and key of a delivery row.
-fn parse_delivery(row: &[u8]) -> Option<(NodeId, JobId, BucketKeyRef)> {
-    let rest = row.strip_prefix(&[DELIVERY_PREFIX])?;
-    let (node, rest) = rest.split_first_chunk::<32>()?;
-    let (job, rest) = rest.split_first_chunk::<16>()?;
-    let waiter = NodeId::from_bytes(node).ok()?;
-    let key = BucketKeyRef::from_key(rest).ok()?;
-    Some((waiter, JobId::from_bytes(*job), key))
-}
-
 /// One wake owed to a waiting node, with the user its node vouched for at registration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwedWake {
@@ -71,6 +37,23 @@ pub struct OwedWake {
 #[derive(Debug, PartialEq)]
 pub struct WaitRowOperation {
     call: Option<Result<IoCall, JobMutationError>>,
+}
+
+impl Operation for WaitRowOperation {
+    type Output = ();
+    type Error = JobMutationError;
+
+    fn first(&mut self) -> Result<Next<()>, JobMutationError> {
+        let call = self.call.take().unwrap_or(Err(not_finished()))?;
+        Ok(Next::Call(call))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, JobMutationError> {
+        match result {
+            IoResult::Done => Ok(Next::Done(())),
+            other => Err(unexpected(&other)),
+        }
+    }
 }
 
 impl WaitRowOperation {
@@ -93,23 +76,6 @@ impl WaitRowOperation {
     }
 }
 
-impl Operation for WaitRowOperation {
-    type Output = ();
-    type Error = JobMutationError;
-
-    fn first(&mut self) -> Result<Next<()>, JobMutationError> {
-        let call = self.call.take().unwrap_or(Err(not_finished()))?;
-        Ok(Next::Call(call))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, JobMutationError> {
-        match result {
-            IoResult::Done => Ok(Next::Done(())),
-            other => Err(unexpected(&other)),
-        }
-    }
-}
-
 /// Turns one page of registrations on `key` into owed wakes, atomically per page.
 /// Reports whether a further page may exist.
 #[derive(Debug, PartialEq)]
@@ -126,41 +92,6 @@ enum QueuePhase {
     Page,
     Write,
     Delete,
-}
-
-impl QueueWakesOperation {
-    pub fn new(key: BucketKeyRef) -> Self {
-        Self {
-            key,
-            phase: QueuePhase::Page,
-            full: false,
-            pending: Vec::new(),
-        }
-    }
-
-    fn prefix(&self) -> Key {
-        ByteView::from([&[REMOTE_PREFIX][..], &self.key.key()].concat())
-    }
-
-    /// The owed wakes and cleared registrations of one page of registration rows.
-    fn rewrite(&self, rows: &[(Key, Value)]) -> (JobWrites, JobDeletes) {
-        let prefix = self.prefix();
-        let mut writes = Vec::new();
-        let mut deletes = Vec::new();
-        for (row, value) in rows {
-            let rest = &row[prefix.len().min(row.len())..];
-            let parsed = rest.split_first_chunk::<32>().and_then(|(node, job)| {
-                let job: [u8; 16] = job.try_into().ok()?;
-                Some((NodeId::from_bytes(node).ok()?, JobId::from_bytes(job)))
-            });
-            if let Some((waiter, job_id)) = parsed {
-                let owed = delivery_key(waiter, job_id, self.key);
-                writes.push((KEY_WAIT_KEYSPACE, owed, value.clone()));
-            }
-            deletes.push((KEY_WAIT_KEYSPACE, row.clone()));
-        }
-        (writes, deletes)
-    }
 }
 
 impl Operation for QueueWakesOperation {
@@ -205,6 +136,41 @@ impl Operation for QueueWakesOperation {
     }
 }
 
+impl QueueWakesOperation {
+    pub fn new(key: BucketKeyRef) -> Self {
+        Self {
+            key,
+            phase: QueuePhase::Page,
+            full: false,
+            pending: Vec::new(),
+        }
+    }
+
+    fn prefix(&self) -> Key {
+        ByteView::from([&[REMOTE_PREFIX][..], &self.key.key()].concat())
+    }
+
+    /// The owed wakes and cleared registrations of one page of registration rows.
+    fn rewrite(&self, rows: &[(Key, Value)]) -> (JobWrites, JobDeletes) {
+        let prefix = self.prefix();
+        let mut writes = Vec::new();
+        let mut deletes = Vec::new();
+        for (row, value) in rows {
+            let rest = &row[prefix.len().min(row.len())..];
+            let parsed = rest.split_first_chunk::<32>().and_then(|(node, job)| {
+                let job: [u8; 16] = job.try_into().ok()?;
+                Some((NodeId::from_bytes(node).ok()?, JobId::from_bytes(job)))
+            });
+            if let Some((waiter, job_id)) = parsed {
+                let owed = delivery_key(waiter, job_id, self.key);
+                writes.push((KEY_WAIT_KEYSPACE, owed, value.clone()));
+            }
+            deletes.push((KEY_WAIT_KEYSPACE, row.clone()));
+        }
+        (writes, deletes)
+    }
+}
+
 /// Owed wakes of one page and the cursor of the next page.
 pub type OwedPage = (Vec<OwedWake>, Option<Key>);
 
@@ -213,12 +179,6 @@ pub type OwedPage = (Vec<OwedWake>, Option<Key>);
 #[derive(Debug, PartialEq)]
 pub struct OwedWakesOperation {
     start_after: Option<Key>,
-}
-
-impl OwedWakesOperation {
-    pub fn new(start_after: Option<Key>) -> Self {
-        Self { start_after }
-    }
 }
 
 impl Operation for OwedWakesOperation {
@@ -242,6 +202,36 @@ impl Operation for OwedWakesOperation {
     }
 }
 
+impl OwedWakesOperation {
+    pub fn new(start_after: Option<Key>) -> Self {
+        Self { start_after }
+    }
+}
+
+fn registration_key(key: BucketKeyRef, waiter: NodeId, job_id: JobId) -> Key {
+    ByteView::from(
+        [
+            &[REMOTE_PREFIX][..],
+            &key.key(),
+            waiter.as_bytes(),
+            &job_id.to_bytes(),
+        ]
+        .concat(),
+    )
+}
+
+fn delivery_key(waiter: NodeId, job_id: JobId, key: BucketKeyRef) -> Key {
+    ByteView::from(
+        [
+            &[DELIVERY_PREFIX][..],
+            waiter.as_bytes(),
+            &job_id.to_bytes(),
+            &key.key(),
+        ]
+        .concat(),
+    )
+}
+
 fn owed_page(rows: &[(Key, Value)]) -> OwedPage {
     let next = (rows.len() == WAKE_PAGE)
         .then(|| rows.last().map(|(row, _)| row.clone()))
@@ -260,6 +250,16 @@ fn owed_page(rows: &[(Key, Value)]) -> OwedPage {
         })
         .collect();
     (owed, next)
+}
+
+/// Waiting node, job and key of a delivery row.
+fn parse_delivery(row: &[u8]) -> Option<(NodeId, JobId, BucketKeyRef)> {
+    let rest = row.strip_prefix(&[DELIVERY_PREFIX])?;
+    let (node, rest) = rest.split_first_chunk::<32>()?;
+    let (job, rest) = rest.split_first_chunk::<16>()?;
+    let waiter = NodeId::from_bytes(node).ok()?;
+    let key = BucketKeyRef::from_key(rest).ok()?;
+    Some((waiter, JobId::from_bytes(*job), key))
 }
 
 fn unexpected(result: &IoResult) -> JobMutationError {

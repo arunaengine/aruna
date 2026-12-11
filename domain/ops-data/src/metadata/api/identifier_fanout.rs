@@ -25,7 +25,61 @@ use crate::metadata::secondary_ids::merge_matches;
 use aruna_core::metadata::api::IdentifierMatch;
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 
+/// The merged readable matches of every node, and whether any node failed to answer.
+#[derive(Debug, PartialEq)]
+pub struct IdentifierFanoutOperation {
+    realm_id: RealmId,
+    local_node: NodeId,
+    calls: Option<LookupCalls>,
+}
+
 type Matches = Vec<IdentifierMatch>;
+
+impl Operation for IdentifierFanoutOperation {
+    type Output = (Matches, bool);
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> Result<Next<(Matches, bool)>, MetadataApiError> {
+        let calls = (self.calls.take())
+            .ok_or_else(|| MetadataApiError::Internal("lookup already started".to_string()))?;
+        let scope = MetadataFanoutScope::new(Some(ApiQueryMode::Distributed), None, true);
+        let fanout = NodeFanoutOperation::new(
+            (self.realm_id, self.local_node),
+            scope,
+            MetadataFanoutOperation::IdentifierLookup,
+            calls,
+        );
+        Ok(Next::Call(IoCall::child(fanout)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<(Matches, bool)>, MetadataApiError> {
+        let (parts, stats) = result.child::<FanoutParts<Matches>, MetadataApiError>()??;
+        let matches = merge_matches(parts.into_iter().flat_map(|(_, matches)| matches));
+        Ok(Next::Done((
+            matches,
+            stats.nodes_failed > 0 || stats.discovery_failed,
+        )))
+    }
+}
+
+/// The lookup of `query` across the realm for a caller with `auth` here and `bearer` to forward.
+pub fn lookup_identifier_distributed(
+    (realm_id, local_node): (RealmId, NodeId),
+    (auth, bearer): (Option<AuthContext>, Option<String>),
+    query: IdentifierQuery,
+) -> IdentifierFanoutOperation {
+    let calls = LookupCalls {
+        realm_id,
+        auth,
+        auth_token: fanout_bearer(bearer.as_deref()),
+        query,
+    };
+    IdentifierFanoutOperation {
+        realm_id,
+        local_node,
+        calls: Some(calls),
+    }
+}
 
 /// How the lookup asks each node's reverse index.
 #[derive(Debug, PartialEq)]
@@ -77,60 +131,6 @@ impl NodeCalls for LookupCalls {
                 span.record("result", "error");
             }
         }
-    }
-}
-
-/// The merged readable matches of every node, and whether any node failed to answer.
-#[derive(Debug, PartialEq)]
-pub struct IdentifierFanoutOperation {
-    realm_id: RealmId,
-    local_node: NodeId,
-    calls: Option<LookupCalls>,
-}
-
-/// The lookup of `query` across the realm for a caller with `auth` here and `bearer` to forward.
-pub fn lookup_identifier_distributed(
-    (realm_id, local_node): (RealmId, NodeId),
-    (auth, bearer): (Option<AuthContext>, Option<String>),
-    query: IdentifierQuery,
-) -> IdentifierFanoutOperation {
-    let calls = LookupCalls {
-        realm_id,
-        auth,
-        auth_token: fanout_bearer(bearer.as_deref()),
-        query,
-    };
-    IdentifierFanoutOperation {
-        realm_id,
-        local_node,
-        calls: Some(calls),
-    }
-}
-
-impl Operation for IdentifierFanoutOperation {
-    type Output = (Matches, bool);
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<(Matches, bool)>, MetadataApiError> {
-        let calls = (self.calls.take())
-            .ok_or_else(|| MetadataApiError::Internal("lookup already started".to_string()))?;
-        let scope = MetadataFanoutScope::new(Some(ApiQueryMode::Distributed), None, true);
-        let fanout = NodeFanoutOperation::new(
-            (self.realm_id, self.local_node),
-            scope,
-            MetadataFanoutOperation::IdentifierLookup,
-            calls,
-        );
-        Ok(Next::Call(IoCall::child(fanout)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<(Matches, bool)>, MetadataApiError> {
-        let (parts, stats) = result.child::<FanoutParts<Matches>, MetadataApiError>()??;
-        let matches = merge_matches(parts.into_iter().flat_map(|(_, matches)| matches));
-        Ok(Next::Done((
-            matches,
-            stats.nodes_failed > 0 || stats.discovery_failed,
-        )))
     }
 }
 

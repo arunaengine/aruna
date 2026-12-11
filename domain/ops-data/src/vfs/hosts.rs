@@ -17,97 +17,6 @@ use ulid::Ulid;
 
 use super::{STATE_PAGE, VfsError, record_of, revoke_call, state_page, state_read, state_row};
 
-/// Whether `text` is a network in CIDR notation, such as `10.0.0.0/8` or `fd00::/8`.
-pub fn valid_network(text: &str) -> bool {
-    let Some((address, prefix)) = text.split_once('/') else {
-        return false;
-    };
-    let (Ok(address), Ok(prefix)) = (address.parse::<IpAddr>(), prefix.parse::<u8>()) else {
-        return false;
-    };
-    match address {
-        IpAddr::V4(_) => prefix <= 32,
-        IpAddr::V6(_) => prefix <= 128,
-    }
-}
-
-pub(crate) fn check_networks(networks: &[String]) -> Result<(), VfsError> {
-    match networks.iter().all(|network| valid_network(network)) {
-        true => Ok(()),
-        false => Err(VfsError::InvalidName),
-    }
-}
-
-/// A host's proof of possession must name one of its accepted certificate keys.
-fn check_proof(fingerprints: &[[u8; 32]], proven: &[u8; 32]) -> Result<(), VfsError> {
-    match fingerprints.contains(proven) {
-        true => Ok(()),
-        false => Err(VfsError::Denied),
-    }
-}
-
-/// A new enrollment names exactly the one key whose possession it proved.
-fn check_single(fingerprints: &[[u8; 32]], proven: &[u8; 32]) -> Result<(), VfsError> {
-    match fingerprints == [*proven] {
-        true => Ok(()),
-        false => Err(VfsError::Denied),
-    }
-}
-
-/// Pages through every host row; a key an unrevoked other host holds refuses with `Exists`.
-/// The pages are read inside the writing transaction, so a concurrent claim conflicts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct KeyScan {
-    after: Option<Key>,
-}
-
-impl KeyScan {
-    fn page(&self) -> IoCall {
-        state_page(vec![HOST_TAG], self.after.clone(), STATE_PAGE)
-    }
-
-    /// Whether every host row was read.
-    fn read(&mut self, result: IoResult, own: Ulid, keys: &[[u8; 32]]) -> Result<bool, VfsError> {
-        let (rows, next) = result.page()?;
-        let full = rows.len() >= STATE_PAGE;
-        for (key, value) in rows {
-            self.after = Some(key);
-            let Some(host) = record_of::<EnrolledHostRecord>(Some(&value))? else {
-                continue;
-            };
-            let live = host.host_id != own && host.revoked_at_ms.is_none();
-            if live && host.fingerprints.iter().any(|held| keys.contains(held)) {
-                return Err(VfsError::Exists);
-            }
-        }
-        Ok(next.is_none() || !full)
-    }
-}
-
-/// The host row of `host_id`, live and owned by `caller`.
-pub(crate) fn owned_host(
-    value: Option<&Value>,
-    caller: UserId,
-) -> Result<EnrolledHostRecord, VfsError> {
-    let host = record_of::<EnrolledHostRecord>(value)?.ok_or(VfsError::NotFound)?;
-    if host.revoked_at_ms.is_some() {
-        return Err(VfsError::NotFound);
-    }
-    match host.owner == caller {
-        true => Ok(host),
-        false => Err(VfsError::Denied),
-    }
-}
-
-/// The host row of `host_id`, live and enrolled as a trusted worker pool.
-pub(crate) fn pool_host(value: Option<&Value>) -> Result<EnrolledHostRecord, VfsError> {
-    let host = record_of::<EnrolledHostRecord>(value)?.ok_or(VfsError::NotFound)?;
-    match host.worker_pool && host.revoked_at_ms.is_none() {
-        true => Ok(host),
-        false => Err(VfsError::Denied),
-    }
-}
-
 /// A new NFS client host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrollInput {
@@ -117,13 +26,6 @@ pub struct EnrollInput {
     pub proven: [u8; 32],
     pub allowed_networks: Vec<String>,
     pub worker_pool: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EnrollStep {
-    Scan,
-    Row,
-    Written,
 }
 
 /// Enrolls a host for its verified owner with the one key it proved; one transaction checks
@@ -138,17 +40,11 @@ pub struct EnrollHostOperation {
     scan: KeyScan,
 }
 
-impl EnrollHostOperation {
-    pub fn new(input: EnrollInput) -> Self {
-        Self {
-            input,
-            ids: IdMint::default(),
-            now_ms: 0,
-            host: None,
-            step: EnrollStep::Scan,
-            scan: KeyScan::default(),
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnrollStep {
+    Scan,
+    Row,
+    Written,
 }
 
 impl Operation for EnrollHostOperation {
@@ -211,6 +107,19 @@ impl Operation for EnrollHostOperation {
     }
 }
 
+impl EnrollHostOperation {
+    pub fn new(input: EnrollInput) -> Self {
+        Self {
+            input,
+            ids: IdMint::default(),
+            now_ms: 0,
+            host: None,
+            step: EnrollStep::Scan,
+            scan: KeyScan::default(),
+        }
+    }
+}
+
 /// What a host change does to the row of its verified owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostChange {
@@ -221,13 +130,6 @@ pub enum HostChange {
     },
     /// Ends the host and every connection and grant it holds.
     Revoke,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChangeStep {
-    Row,
-    Scan,
-    Written,
 }
 
 /// Changes a host for its verified owner only, then revokes the live grants it held. A
@@ -243,31 +145,17 @@ pub struct HostChangeOperation {
     scan: KeyScan,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChangeStep {
+    Row,
+    Scan,
+    Written,
+}
+
 /// Rotates the certificate keys of a host; see [`HostChangeOperation`].
 pub type RotateHostOperation = HostChangeOperation;
 /// Revokes a host; see [`HostChangeOperation`].
 pub type RevokeHostOperation = HostChangeOperation;
-
-impl HostChangeOperation {
-    pub fn new(host_id: Ulid, caller: UserId, change: HostChange) -> Self {
-        Self {
-            host_id,
-            caller,
-            change,
-            now_ms: 0,
-            host: None,
-            step: ChangeStep::Row,
-            scan: KeyScan::default(),
-        }
-    }
-
-    fn write_host(&mut self) -> Result<Next<EnrolledHostRecord>, VfsError> {
-        let host = self.host.as_ref().ok_or(VfsError::Conflict)?;
-        let write = state_row(&VfsKey::Host(self.host_id), host)?;
-        self.step = ChangeStep::Written;
-        Ok(Next::Call(IoCall::Write(vec![write])))
-    }
-}
 
 impl Operation for HostChangeOperation {
     type Output = EnrolledHostRecord;
@@ -337,17 +225,32 @@ impl Operation for HostChangeOperation {
     }
 }
 
+impl HostChangeOperation {
+    pub fn new(host_id: Ulid, caller: UserId, change: HostChange) -> Self {
+        Self {
+            host_id,
+            caller,
+            change,
+            now_ms: 0,
+            host: None,
+            step: ChangeStep::Row,
+            scan: KeyScan::default(),
+        }
+    }
+
+    fn write_host(&mut self) -> Result<Next<EnrolledHostRecord>, VfsError> {
+        let host = self.host.as_ref().ok_or(VfsError::Conflict)?;
+        let write = state_row(&VfsKey::Host(self.host_id), host)?;
+        self.step = ChangeStep::Written;
+        Ok(Next::Call(IoCall::Write(vec![write])))
+    }
+}
+
 /// Reads one host of its owner.
 #[derive(Debug, PartialEq)]
 pub struct GetHostOperation {
     host_id: Ulid,
     caller: UserId,
-}
-
-impl GetHostOperation {
-    pub fn new(host_id: Ulid, caller: UserId) -> Self {
-        Self { host_id, caller }
-    }
 }
 
 impl Operation for GetHostOperation {
@@ -368,16 +271,16 @@ impl Operation for GetHostOperation {
     }
 }
 
+impl GetHostOperation {
+    pub fn new(host_id: Ulid, caller: UserId) -> Self {
+        Self { host_id, caller }
+    }
+}
+
 /// Reads one host row whoever owns it; `None` when it was never enrolled.
 #[derive(Debug, PartialEq)]
 pub struct LookupHostOperation {
     host_id: Ulid,
-}
-
-impl LookupHostOperation {
-    pub fn new(host_id: Ulid) -> Self {
-        Self { host_id }
-    }
 }
 
 impl Operation for LookupHostOperation {
@@ -394,26 +297,18 @@ impl Operation for LookupHostOperation {
     }
 }
 
+impl LookupHostOperation {
+    pub fn new(host_id: Ulid) -> Self {
+        Self { host_id }
+    }
+}
+
 /// One page of a caller's rows and where the next one starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminPage<T> {
     pub items: Vec<T>,
     pub next: Option<Ulid>,
 }
-
-/// Pages through the rows of one tag, keeping those matching owner and optional host filter.
-#[derive(Debug, PartialEq)]
-pub struct OwnedRowsOperation<T> {
-    tag: u8,
-    caller: UserId,
-    host_id: Option<Ulid>,
-    after: Option<Ulid>,
-    limit: usize,
-    found: Vec<T>,
-}
-
-/// Lists a caller's hosts; see [`OwnedRowsOperation`].
-pub type ListHostsOperation = OwnedRowsOperation<EnrolledHostRecord>;
 
 /// The owner and host of a listed row.
 pub trait OwnedRow: VfsRecord {
@@ -456,25 +351,19 @@ impl OwnedRow for NfsMountBinding {
     }
 }
 
-impl<T: OwnedRow> OwnedRowsOperation<T> {
-    pub fn new(caller: UserId, host_id: Option<Ulid>, after: Option<Ulid>, limit: usize) -> Self {
-        Self {
-            tag: T::TAG,
-            caller,
-            host_id,
-            after,
-            limit: limit.clamp(1, STATE_PAGE),
-            found: Vec::new(),
-        }
-    }
-
-    fn page(&self) -> IoCall {
-        let after = self
-            .after
-            .map(|id| Key::from([&[self.tag][..], &id.to_bytes()].concat()));
-        state_page(vec![self.tag], after, self.limit)
-    }
+/// Pages through the rows of one tag, keeping those matching owner and optional host filter.
+#[derive(Debug, PartialEq)]
+pub struct OwnedRowsOperation<T> {
+    tag: u8,
+    caller: UserId,
+    host_id: Option<Ulid>,
+    after: Option<Ulid>,
+    limit: usize,
+    found: Vec<T>,
 }
+
+/// Lists a caller's hosts; see [`OwnedRowsOperation`].
+pub type ListHostsOperation = OwnedRowsOperation<EnrolledHostRecord>;
 
 impl<T> Operation for OwnedRowsOperation<T>
 where
@@ -512,24 +401,31 @@ where
     }
 }
 
+impl<T: OwnedRow> OwnedRowsOperation<T> {
+    pub fn new(caller: UserId, host_id: Option<Ulid>, after: Option<Ulid>, limit: usize) -> Self {
+        Self {
+            tag: T::TAG,
+            caller,
+            host_id,
+            after,
+            limit: limit.clamp(1, STATE_PAGE),
+            found: Vec::new(),
+        }
+    }
+
+    fn page(&self) -> IoCall {
+        let after = self
+            .after
+            .map(|id| Key::from([&[self.tag][..], &id.to_bytes()].concat()));
+        state_page(vec![self.tag], after, self.limit)
+    }
+}
+
 /// Finds the first unrevoked enrolled host carrying a certificate SPKI SHA-256 fingerprint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindHostOperation {
     fingerprint: [u8; 32],
     after: Option<Key>,
-}
-
-impl FindHostOperation {
-    pub fn new(fingerprint: [u8; 32]) -> Self {
-        Self {
-            fingerprint,
-            after: None,
-        }
-    }
-
-    fn page(&self) -> IoCall {
-        state_page(vec![HOST_TAG], self.after.clone(), STATE_PAGE)
-    }
 }
 
 impl Operation for FindHostOperation {
@@ -559,24 +455,16 @@ impl Operation for FindHostOperation {
     }
 }
 
-/// Whether `network` in CIDR notation contains `address`.
-fn network_holds(network: &str, address: IpAddr) -> bool {
-    let Some((base, prefix)) = network.split_once('/') else {
-        return false;
-    };
-    let (Ok(base), Ok(prefix)) = (base.parse::<IpAddr>(), prefix.parse::<u32>()) else {
-        return false;
-    };
-    match (base, address) {
-        (IpAddr::V4(base), IpAddr::V4(address)) if prefix <= 32 => {
-            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
-            u32::from(base) & mask == u32::from(address) & mask
+impl FindHostOperation {
+    pub fn new(fingerprint: [u8; 32]) -> Self {
+        Self {
+            fingerprint,
+            after: None,
         }
-        (IpAddr::V6(base), IpAddr::V6(address)) if prefix <= 128 => {
-            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
-            u128::from(base) & mask == u128::from(address) & mask
-        }
-        _ => false,
+    }
+
+    fn page(&self) -> IoCall {
+        state_page(vec![HOST_TAG], self.after.clone(), STATE_PAGE)
     }
 }
 
@@ -587,20 +475,6 @@ pub struct LoopbackHostOperation {
     peer: IpAddr,
     after: Option<Key>,
     found: Option<EnrolledHostRecord>,
-}
-
-impl LoopbackHostOperation {
-    pub fn new(peer: IpAddr) -> Self {
-        Self {
-            peer,
-            after: None,
-            found: None,
-        }
-    }
-
-    fn page(&self) -> IoCall {
-        state_page(vec![HOST_TAG], self.after.clone(), STATE_PAGE)
-    }
 }
 
 impl Operation for LoopbackHostOperation {
@@ -636,6 +510,132 @@ impl Operation for LoopbackHostOperation {
             return Ok(Next::Done(self.found.take()));
         }
         Ok(Next::Call(self.page()))
+    }
+}
+
+impl LoopbackHostOperation {
+    pub fn new(peer: IpAddr) -> Self {
+        Self {
+            peer,
+            after: None,
+            found: None,
+        }
+    }
+
+    fn page(&self) -> IoCall {
+        state_page(vec![HOST_TAG], self.after.clone(), STATE_PAGE)
+    }
+}
+
+/// Whether `text` is a network in CIDR notation, such as `10.0.0.0/8` or `fd00::/8`.
+pub fn valid_network(text: &str) -> bool {
+    let Some((address, prefix)) = text.split_once('/') else {
+        return false;
+    };
+    let (Ok(address), Ok(prefix)) = (address.parse::<IpAddr>(), prefix.parse::<u8>()) else {
+        return false;
+    };
+    match address {
+        IpAddr::V4(_) => prefix <= 32,
+        IpAddr::V6(_) => prefix <= 128,
+    }
+}
+
+pub(crate) fn check_networks(networks: &[String]) -> Result<(), VfsError> {
+    match networks.iter().all(|network| valid_network(network)) {
+        true => Ok(()),
+        false => Err(VfsError::InvalidName),
+    }
+}
+
+/// The host row of `host_id`, live and owned by `caller`.
+pub(crate) fn owned_host(
+    value: Option<&Value>,
+    caller: UserId,
+) -> Result<EnrolledHostRecord, VfsError> {
+    let host = record_of::<EnrolledHostRecord>(value)?.ok_or(VfsError::NotFound)?;
+    if host.revoked_at_ms.is_some() {
+        return Err(VfsError::NotFound);
+    }
+    match host.owner == caller {
+        true => Ok(host),
+        false => Err(VfsError::Denied),
+    }
+}
+
+/// The host row of `host_id`, live and enrolled as a trusted worker pool.
+pub(crate) fn pool_host(value: Option<&Value>) -> Result<EnrolledHostRecord, VfsError> {
+    let host = record_of::<EnrolledHostRecord>(value)?.ok_or(VfsError::NotFound)?;
+    match host.worker_pool && host.revoked_at_ms.is_none() {
+        true => Ok(host),
+        false => Err(VfsError::Denied),
+    }
+}
+
+/// Pages through every host row; a key an unrevoked other host holds refuses with `Exists`.
+/// The pages are read inside the writing transaction, so a concurrent claim conflicts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KeyScan {
+    after: Option<Key>,
+}
+
+impl KeyScan {
+    fn page(&self) -> IoCall {
+        state_page(vec![HOST_TAG], self.after.clone(), STATE_PAGE)
+    }
+
+    /// Whether every host row was read.
+    fn read(&mut self, result: IoResult, own: Ulid, keys: &[[u8; 32]]) -> Result<bool, VfsError> {
+        let (rows, next) = result.page()?;
+        let full = rows.len() >= STATE_PAGE;
+        for (key, value) in rows {
+            self.after = Some(key);
+            let Some(host) = record_of::<EnrolledHostRecord>(Some(&value))? else {
+                continue;
+            };
+            let live = host.host_id != own && host.revoked_at_ms.is_none();
+            if live && host.fingerprints.iter().any(|held| keys.contains(held)) {
+                return Err(VfsError::Exists);
+            }
+        }
+        Ok(next.is_none() || !full)
+    }
+}
+
+/// A new enrollment names exactly the one key whose possession it proved.
+fn check_single(fingerprints: &[[u8; 32]], proven: &[u8; 32]) -> Result<(), VfsError> {
+    match fingerprints == [*proven] {
+        true => Ok(()),
+        false => Err(VfsError::Denied),
+    }
+}
+
+/// A host's proof of possession must name one of its accepted certificate keys.
+fn check_proof(fingerprints: &[[u8; 32]], proven: &[u8; 32]) -> Result<(), VfsError> {
+    match fingerprints.contains(proven) {
+        true => Ok(()),
+        false => Err(VfsError::Denied),
+    }
+}
+
+/// Whether `network` in CIDR notation contains `address`.
+fn network_holds(network: &str, address: IpAddr) -> bool {
+    let Some((base, prefix)) = network.split_once('/') else {
+        return false;
+    };
+    let (Ok(base), Ok(prefix)) = (base.parse::<IpAddr>(), prefix.parse::<u32>()) else {
+        return false;
+    };
+    match (base, address) {
+        (IpAddr::V4(base), IpAddr::V4(address)) if prefix <= 32 => {
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            u32::from(base) & mask == u32::from(address) & mask
+        }
+        (IpAddr::V6(base), IpAddr::V6(address)) if prefix <= 128 => {
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            u128::from(base) & mask == u128::from(address) & mask
+        }
+        _ => false,
     }
 }
 

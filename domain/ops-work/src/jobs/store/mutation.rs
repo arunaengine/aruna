@@ -34,19 +34,120 @@ use tracing::warn;
 /// The page size of the report rows a settled report digests.
 const REPORT_PAGE: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    Read,
-    Guard,
-    Digest,
-    Fence,
-    Write,
-    Delete,
-    Obligations,
-    CrateRead,
-    CrateWrite,
-    DedupRead,
-    DedupDelete,
+/// A mutation without a guard names this guard type.
+pub(crate) type NoGuard = fn(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>;
+
+type Mutated = Result<Next<JobRecord>, JobMutationError>;
+
+/// One job mutation in its own write transaction. A lost conflict is retried by the caller with
+/// a fresh run, so the closures run again on the current row.
+pub(crate) struct MutateJobOperation<F, G>(MutateJobCalls<F, G>);
+
+impl<F, G> Operation for MutateJobOperation<F, G>
+where
+    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError> + Send,
+    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError> + Send,
+{
+    type Output = JobRecord;
+    type Error = JobMutationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Mutated {
+        self.0.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Mutated {
+        self.0.next(result)
+    }
+}
+
+impl<F, G> MutateJobOperation<F, G>
+where
+    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError>,
+    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>,
+{
+    pub(crate) fn new(job_id: JobId, mutate: F, guard: Option<G>) -> Self {
+        Self(MutateJobCalls::new(job_id, mutate, guard))
+    }
+}
+
+impl<F, G> std::fmt::Debug for MutateJobOperation<F, G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<F, G> PartialEq for MutateJobOperation<F, G> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+/// [`MutateJobOperation`], answering the final row and whether the change was written.
+pub(crate) struct ChangeJobOperation<F, G>(MutateJobCalls<F, G>);
+
+impl<F, G> Operation for ChangeJobOperation<F, G>
+where
+    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError> + Send,
+    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError> + Send,
+{
+    type Output = (JobRecord, bool);
+    type Error = JobMutationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<(JobRecord, bool)>, JobMutationError> {
+        let next = self.0.first()?;
+        self.answered(next)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<(JobRecord, bool)>, JobMutationError> {
+        let next = self.0.next(result)?;
+        self.answered(next)
+    }
+}
+
+impl<F> ChangeJobOperation<F, NoGuard>
+where
+    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError>,
+{
+    pub(crate) fn new(job_id: JobId, mutate: F) -> Self {
+        Self(MutateJobCalls::new(job_id, mutate, None))
+    }
+}
+
+impl<F, G> ChangeJobOperation<F, G>
+where
+    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError>,
+    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>,
+{
+    pub(crate) fn guarded(job_id: JobId, mutate: F, guard: G) -> Self {
+        Self(MutateJobCalls::new(job_id, mutate, Some(guard)))
+    }
+
+    fn answered(&self, next: Next<JobRecord>) -> Result<Next<(JobRecord, bool)>, JobMutationError> {
+        match next {
+            Next::Done(record) => Ok(Next::Done((record, self.0.persisted()))),
+            other => forward(other),
+        }
+    }
+}
+
+impl<F, G> std::fmt::Debug for ChangeJobOperation<F, G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<F, G> PartialEq for ChangeJobOperation<F, G> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 /// The calls of one job mutation: read the row, apply `mutate`, check `guard` against the
@@ -64,27 +165,20 @@ pub(crate) struct MutateJobCalls<F, G> {
     step: Step,
 }
 
-impl<F, G> std::fmt::Debug for MutateJobCalls<F, G> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MutateJobCalls")
-            .field("job_id", &self.job_id)
-            .field("step", &self.step)
-            .finish_non_exhaustive()
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Read,
+    Guard,
+    Digest,
+    Fence,
+    Write,
+    Delete,
+    Obligations,
+    CrateRead,
+    CrateWrite,
+    DedupRead,
+    DedupDelete,
 }
-
-/// Two mutations are equal when they stand at the same place; closures are not compared.
-impl<F, G> PartialEq for MutateJobCalls<F, G> {
-    fn eq(&self, other: &Self) -> bool {
-        self.job_id == other.job_id
-            && self.old == other.old
-            && self.record == other.record
-            && self.terminal_deletes == other.terminal_deletes
-            && self.step == other.step
-    }
-}
-
-type Mutated = Result<Next<JobRecord>, JobMutationError>;
 
 impl<F, G> MutateJobCalls<F, G>
 where
@@ -428,6 +522,56 @@ where
     }
 }
 
+impl<F, G> std::fmt::Debug for MutateJobCalls<F, G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MutateJobCalls")
+            .field("job_id", &self.job_id)
+            .field("step", &self.step)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two mutations are equal when they stand at the same place; closures are not compared.
+impl<F, G> PartialEq for MutateJobCalls<F, G> {
+    fn eq(&self, other: &Self) -> bool {
+        self.job_id == other.job_id
+            && self.old == other.old
+            && self.record == other.record
+            && self.terminal_deletes == other.terminal_deletes
+            && self.step == other.step
+    }
+}
+
+/// Forwards a call of folded job mutation calls; only calls and the outcome come from them.
+pub(crate) fn forward<T>(next: Next<JobRecord>) -> Result<Next<T>, JobMutationError> {
+    match next {
+        Next::Call(call) => Ok(Next::Call(call)),
+        other => Err(JobMutationError::Storage(format!(
+            "job mutation calls ended early: {}",
+            match other {
+                Next::Wait => "Next::Wait",
+                _ => "an outcome",
+            }
+        ))),
+    }
+}
+
+/// The read of one job row.
+pub(super) fn record_read(job_id: JobId) -> IoCall {
+    IoCall::Read(vec![(JOB_KEYSPACE, job_record_key(job_id))])
+}
+
+/// The job record of a row read; a malformed row reads as missing and is kept.
+pub(super) fn read_record(job_id: JobId, value: Option<Value>) -> Option<JobRecord> {
+    value.and_then(|bytes| match JobRecord::from_bytes(&bytes) {
+        Ok(record) => Some(record),
+        Err(error) => {
+            warn!(job_id = %job_id, error = %error, "Malformed job record retained");
+            None
+        }
+    })
+}
+
 /// The run crate a settled execution owes: its writer job and a pending crate status.
 fn crate_obligation(record: &JobRecord) -> Result<JobWrites, JobMutationError> {
     let JobPayload::Execution(spec) = &record.payload else {
@@ -486,22 +630,6 @@ fn cleanup_obligation(record: &JobRecord) -> Result<JobWrites, JobMutationError>
     job_insert_entries(&child).map_err(|error| JobMutationError::Storage(error.to_string()))
 }
 
-/// The read of one job row.
-pub(super) fn record_read(job_id: JobId) -> IoCall {
-    IoCall::Read(vec![(JOB_KEYSPACE, job_record_key(job_id))])
-}
-
-/// The job record of a row read; a malformed row reads as missing and is kept.
-pub(super) fn read_record(job_id: JobId, value: Option<Value>) -> Option<JobRecord> {
-    value.and_then(|bytes| match JobRecord::from_bytes(&bytes) {
-        Ok(record) => Some(record),
-        Err(error) => {
-            warn!(job_id = %job_id, error = %error, "Malformed job record retained");
-            None
-        }
-    })
-}
-
 fn missing() -> JobMutationError {
     JobMutationError::Storage("job mutation lost its record".to_string())
 }
@@ -511,134 +639,6 @@ fn unexpected(result: &IoResult) -> JobMutationError {
         "unexpected job mutation result: {}",
         result.label()
     ))
-}
-
-/// One job mutation in its own write transaction. A lost conflict is retried by the caller with
-/// a fresh run, so the closures run again on the current row.
-pub(crate) struct MutateJobOperation<F, G>(MutateJobCalls<F, G>);
-
-impl<F, G> std::fmt::Debug for MutateJobOperation<F, G> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl<F, G> PartialEq for MutateJobOperation<F, G> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<F, G> MutateJobOperation<F, G>
-where
-    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError>,
-    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>,
-{
-    pub(crate) fn new(job_id: JobId, mutate: F, guard: Option<G>) -> Self {
-        Self(MutateJobCalls::new(job_id, mutate, guard))
-    }
-}
-
-impl<F, G> Operation for MutateJobOperation<F, G>
-where
-    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError> + Send,
-    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError> + Send,
-{
-    type Output = JobRecord;
-    type Error = JobMutationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Mutated {
-        self.0.first()
-    }
-
-    fn next(&mut self, result: IoResult) -> Mutated {
-        self.0.next(result)
-    }
-}
-
-/// [`MutateJobOperation`], answering the final row and whether the change was written.
-pub(crate) struct ChangeJobOperation<F, G>(MutateJobCalls<F, G>);
-
-impl<F, G> std::fmt::Debug for ChangeJobOperation<F, G> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl<F, G> PartialEq for ChangeJobOperation<F, G> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<F> ChangeJobOperation<F, NoGuard>
-where
-    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError>,
-{
-    pub(crate) fn new(job_id: JobId, mutate: F) -> Self {
-        Self(MutateJobCalls::new(job_id, mutate, None))
-    }
-}
-
-impl<F, G> ChangeJobOperation<F, G>
-where
-    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError>,
-    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>,
-{
-    pub(crate) fn guarded(job_id: JobId, mutate: F, guard: G) -> Self {
-        Self(MutateJobCalls::new(job_id, mutate, Some(guard)))
-    }
-
-    fn answered(&self, next: Next<JobRecord>) -> Result<Next<(JobRecord, bool)>, JobMutationError> {
-        match next {
-            Next::Done(record) => Ok(Next::Done((record, self.0.persisted()))),
-            other => forward(other),
-        }
-    }
-}
-
-impl<F, G> Operation for ChangeJobOperation<F, G>
-where
-    F: FnMut(&mut JobRecord) -> Result<JobMutation, JobMutationError> + Send,
-    G: FnMut(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError> + Send,
-{
-    type Output = (JobRecord, bool);
-    type Error = JobMutationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<(JobRecord, bool)>, JobMutationError> {
-        let next = self.0.first()?;
-        self.answered(next)
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<(JobRecord, bool)>, JobMutationError> {
-        let next = self.0.next(result)?;
-        self.answered(next)
-    }
-}
-
-/// A mutation without a guard names this guard type.
-pub(crate) type NoGuard = fn(&JobRecord, Option<&AttemptControl>) -> Result<(), JobMutationError>;
-
-/// Forwards a call of folded job mutation calls; only calls and the outcome come from them.
-pub(crate) fn forward<T>(next: Next<JobRecord>) -> Result<Next<T>, JobMutationError> {
-    match next {
-        Next::Call(call) => Ok(Next::Call(call)),
-        other => Err(JobMutationError::Storage(format!(
-            "job mutation calls ended early: {}",
-            match other {
-                Next::Wait => "Next::Wait",
-                _ => "an outcome",
-            }
-        ))),
-    }
 }
 
 /// Rows of an in-memory store, by key space and key.

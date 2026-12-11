@@ -27,38 +27,109 @@ use super::versions::{
 use super::{GitError, MergeConflict, pending};
 use aruna_core::git::GitNode;
 
+/// The version a merge produced and whether the target simply moved forward.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merged {
+    pub version: String,
+    pub fast_forward: bool,
+}
+
+/// Merges a branch, tag or version into a branch. Metadata properties both sides changed
+/// differently refuse the merge. A merge into main also updates the metadata document.
+pub fn merge(
+    node: &GitNode,
+    auth: &AuthContext,
+    id: Ulid,
+    source: &str,
+    into: &str,
+    options: WriteOptions,
+) -> MergeOperation {
+    MergeOperation {
+        node: node.clone(),
+        auth: auth.clone(),
+        id,
+        source: source.to_string(),
+        into: into.to_string(),
+        options: Some(options),
+        expected_source: None,
+        step: MergeStep::Open,
+        opened: None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct MergeOperation {
+    node: GitNode,
+    auth: AuthContext,
+    id: Ulid,
+    source: String,
+    into: String,
+    options: Option<WriteOptions>,
+    expected_source: Option<String>,
+    step: MergeStep,
+    opened: Option<Opened>,
+}
+
+/// What the pending call of a merge answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MergeStep {
+    Open,
+    Resolve,
+    Merge,
+}
+
 type Document = MetadataRegistryRecord;
 type Opened = (Document, Projection);
 
-/// Packs the objects of `commit` that no current ref reaches.
-fn pack_call(auth: &AuthContext, id: Ulid, projection: &Projection, commit: &str) -> IoCall {
-    let effect = GitEffect::Pack {
-        document_id: id,
-        include: vec![commit.to_string()],
-        exclude: projection.state.refs.values().cloned().collect(),
-    };
-    let read = store_read(effect, auth.user_id, |event| match event {
-        GitEvent::Packed(pack) => Ok(pack),
-        _ => Err(GitError::Unavailable),
-    });
-    IoCall::child(read)
+type MergeTurn = Result<Next<Merged>, GitError>;
+
+impl Operation for MergeOperation {
+    type Output = Merged;
+    type Error = GitError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::GitRepository(self.id))
+    }
+
+    fn first(&mut self) -> MergeTurn {
+        let run = open(&self.node, &self.auth, self.id, Permission::WRITE);
+        Ok(Next::Call(IoCall::child(run)))
+    }
+
+    fn next(&mut self, result: IoResult) -> MergeTurn {
+        match self.step {
+            MergeStep::Open => {
+                self.opened = Some(result.child::<Opened, GitError>()??);
+                self.step = MergeStep::Resolve;
+                let read = resolve(&self.auth, self.id, &self.source);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            MergeStep::Resolve => {
+                let source = result.child::<String, GitError>()??;
+                expect(Some(&source), self.expected_source.as_deref())?;
+                let (document, projection) = self.opened.take().ok_or(IoError::Unfinished)?;
+                let options = self.options.take().ok_or(IoError::Unfinished)?;
+                let scope = MergeScope {
+                    node: self.node.clone(),
+                    auth: self.auth.clone(),
+                    document,
+                    projection,
+                };
+                self.step = MergeStep::Merge;
+                let run = merge_into(scope, source, &self.into, options, Vec::new());
+                Ok(Next::Call(IoCall::child(run)))
+            }
+            MergeStep::Merge => Ok(Next::Done(result.child::<Merged, GitError>()??)),
+        }
+    }
 }
 
-fn changed_paths(changes: Vec<FileChange>) -> Vec<String> {
-    changes.into_iter().map(|change| change.path).collect()
-}
-
-/// What the pending call of editing a draft answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EditStep {
-    Open,
-    Linked,
-    Edit,
-    Diff,
-    Pack,
-    Record,
-    Log,
-    Tags,
+impl MergeOperation {
+    /// Refuses the merge as stale when the source no longer names `expected`.
+    pub fn with_expected_source(mut self, expected: Option<String>) -> Self {
+        self.expected_source = expected;
+        self
+    }
 }
 
 /// Replaces a draft branch's metadata with `jsonld` as a new version on that branch.
@@ -106,19 +177,20 @@ pub struct EditOperation {
     info: Option<CommitInfo>,
 }
 
-type EditTurn = Result<Next<Version>, GitError>;
-
-impl EditOperation {
-    fn opened(&self) -> Result<&Opened, IoError> {
-        self.opened.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn read_log(&mut self) -> EditTurn {
-        self.step = EditStep::Log;
-        let read = log(&self.auth, self.id, (&self.new, None), 0, 1);
-        Ok(Next::Call(IoCall::child(read)))
-    }
+/// What the pending call of editing a draft answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EditStep {
+    Open,
+    Linked,
+    Edit,
+    Diff,
+    Pack,
+    Record,
+    Log,
+    Tags,
 }
+
+type EditTurn = Result<Next<Version>, GitError>;
 
 impl Operation for EditOperation {
     type Output = Version;
@@ -245,68 +317,46 @@ impl Operation for EditOperation {
     }
 }
 
-/// The version a merge produced and whether the target simply moved forward.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Merged {
-    pub version: String,
-    pub fast_forward: bool,
+impl EditOperation {
+    fn opened(&self) -> Result<&Opened, IoError> {
+        self.opened.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn read_log(&mut self) -> EditTurn {
+        self.step = EditStep::Log;
+        let read = log(&self.auth, self.id, (&self.new, None), 0, 1);
+        Ok(Next::Call(IoCall::child(read)))
+    }
 }
 
-/// What the pending call of a merge answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MergeStep {
-    Open,
-    Resolve,
-    Merge,
-}
-
-/// Merges a branch, tag or version into a branch. Metadata properties both sides changed
-/// differently refuse the merge. A merge into main also updates the metadata document.
-pub fn merge(
+/// Merges a kept conflict into its branch and removes it in the same record.
+pub fn resolve_conflict(
     node: &GitNode,
     auth: &AuthContext,
-    id: Ulid,
-    source: &str,
-    into: &str,
-    options: WriteOptions,
-) -> MergeOperation {
-    MergeOperation {
+    (id, conflict): (Ulid, Ulid),
+    expected: Option<String>,
+) -> ResolveConflictOperation {
+    ResolveConflictOperation {
         node: node.clone(),
         auth: auth.clone(),
         id,
-        source: source.to_string(),
-        into: into.to_string(),
-        options: Some(options),
-        expected_source: None,
-        step: MergeStep::Open,
-        opened: None,
+        conflict,
+        expected,
+        opened: false,
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub struct MergeOperation {
+pub struct ResolveConflictOperation {
     node: GitNode,
     auth: AuthContext,
     id: Ulid,
-    source: String,
-    into: String,
-    options: Option<WriteOptions>,
-    expected_source: Option<String>,
-    step: MergeStep,
-    opened: Option<Opened>,
+    conflict: Ulid,
+    expected: Option<String>,
+    opened: bool,
 }
 
-impl MergeOperation {
-    /// Refuses the merge as stale when the source no longer names `expected`.
-    pub fn with_expected_source(mut self, expected: Option<String>) -> Self {
-        self.expected_source = expected;
-        self
-    }
-}
-
-type MergeTurn = Result<Next<Merged>, GitError>;
-
-impl Operation for MergeOperation {
+impl Operation for ResolveConflictOperation {
     type Output = Merged;
     type Error = GitError;
 
@@ -320,77 +370,41 @@ impl Operation for MergeOperation {
     }
 
     fn next(&mut self, result: IoResult) -> MergeTurn {
-        match self.step {
-            MergeStep::Open => {
-                self.opened = Some(result.child::<Opened, GitError>()??);
-                self.step = MergeStep::Resolve;
-                let read = resolve(&self.auth, self.id, &self.source);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            MergeStep::Resolve => {
-                let source = result.child::<String, GitError>()??;
-                expect(Some(&source), self.expected_source.as_deref())?;
-                let (document, projection) = self.opened.take().ok_or(IoError::Unfinished)?;
-                let options = self.options.take().ok_or(IoError::Unfinished)?;
-                let scope = MergeScope {
-                    node: self.node.clone(),
-                    auth: self.auth.clone(),
-                    document,
-                    projection,
-                };
-                self.step = MergeStep::Merge;
-                let run = merge_into(scope, source, &self.into, options, Vec::new());
-                Ok(Next::Call(IoCall::child(run)))
-            }
-            MergeStep::Merge => Ok(Next::Done(result.child::<Merged, GitError>()??)),
+        if self.opened {
+            return Ok(Next::Done(result.child::<Merged, GitError>()??));
         }
-    }
-}
-
-/// The opened repository a merge works on.
-#[derive(Debug, PartialEq)]
-struct MergeScope {
-    node: GitNode,
-    auth: AuthContext,
-    document: Document,
-    projection: Projection,
-}
-
-/// What the pending call of merging into a branch answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IntoStep {
-    Start,
-    Base,
-    BaseCrate,
-    OursCrate,
-    TheirsCrate,
-    Merge,
-    Diff,
-    Pack,
-    Record,
-    Pending,
-}
-
-fn merge_into(
-    scope: MergeScope,
-    source: String,
-    into: &str,
-    options: WriteOptions,
-    updates: Vec<RefUpdate>,
-) -> MergeIntoOperation {
-    MergeIntoOperation {
-        scope,
-        source,
-        into: into.to_string(),
-        options,
-        updates,
-        step: IntoStep::Start,
-        name: String::new(),
-        target: String::new(),
-        crates: Vec::new(),
-        new: String::new(),
-        fast_forward: false,
-        bytes: Bytes::new(),
+        self.opened = true;
+        let (document, projection) = result.child::<Opened, GitError>()??;
+        let conflict = self.conflict;
+        let (name, kept) = (projection.state.refs.iter())
+            .find_map(|(name, target)| {
+                parse_conflict(name, target)
+                    .filter(|parsed| parsed.id == conflict)
+                    .map(|parsed| (name.clone(), parsed))
+            })
+            .ok_or(GitError::NotFound)?;
+        let Some(branch) = kept.branch else {
+            return Err(GitError::Refused(
+                "a kept tag can only be discarded; tags never move".into(),
+            ));
+        };
+        let discard = RefUpdate {
+            name,
+            old: kept.version.clone(),
+            new: ZERO_OID.into(),
+        };
+        let options = WriteOptions {
+            message: Some(format!("Merge kept conflict {conflict} into {branch}")),
+            expected: self.expected.take(),
+        };
+        let scope = MergeScope {
+            node: self.node.clone(),
+            auth: self.auth.clone(),
+            document,
+            projection,
+        };
+        let run = merge_into(scope, kept.version, &branch, options, vec![discard]);
+        Ok(Next::Call(IoCall::child(run)))
     }
 }
 
@@ -410,99 +424,19 @@ struct MergeIntoOperation {
     bytes: Bytes,
 }
 
-impl MergeIntoOperation {
-    fn id(&self) -> Ulid {
-        self.scope.document.document_id
-    }
-
-    fn read_crate(&mut self, step: IntoStep, commit: String) -> MergeTurn {
-        self.step = step;
-        let read = rocrate(&self.scope.auth, self.id(), &commit);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    /// Asks Git to merge; called once the metadata of both sides raised no conflict.
-    fn merge(&mut self) -> MergeTurn {
-        let auth = &self.scope.auth;
-        let summary =
-            (self.options.message.take()).unwrap_or_else(|| format!("Merge into {}", self.into));
-        let effect = GitEffect::Merge {
-            document_id: self.id(),
-            target: self.target.clone(),
-            source: self.source.clone(),
-            message: format!("{}\n\nAruna-User: {}\n", plain(&summary), auth.user_id),
-        };
-        let actor = auth.user_id;
-        self.step = IntoStep::Merge;
-        Ok(Next::Call(git_call(effect, actor)))
-    }
-
-    fn check_crates(&mut self) -> MergeTurn {
-        let crates: [Value; 3] = std::mem::take(&mut self.crates)
-            .try_into()
-            .map_err(|_| IoError::Unfinished)?;
-        let [base, ours, theirs] = crates;
-        let properties = property_conflicts(&base, &theirs, &ours);
-        if !properties.is_empty() {
-            return Err(GitError::MergeConflict(Box::new(MergeConflict {
-                files: Vec::new(),
-                properties,
-            })));
-        }
-        self.merge()
-    }
-
-    /// A commit without readable metadata cannot conflict, so Git decides alone.
-    fn with_crate(&mut self, result: IoResult, next: Option<(IntoStep, String)>) -> MergeTurn {
-        let found = result.child::<Option<Value>, GitError>()?.ok().flatten();
-        let Some(value) = found else {
-            return self.merge();
-        };
-        self.crates.push(value);
-        match next {
-            Some((step, commit)) => self.read_crate(step, commit),
-            None => self.check_crates(),
-        }
-    }
-
-    fn record(&mut self) -> MergeTurn {
-        let moved = self.new != self.target;
-        let made = match self.fast_forward || !moved {
-            true => Vec::new(),
-            false => vec![self.new.clone()],
-        };
-        if self.updates.is_empty() {
-            return self.finish();
-        }
-        let scope = &self.scope;
-        let merge = self.follows().then(|| PendingMerge {
-            user_id: scope.auth.user_id,
-            old: self.target.clone(),
-            new: self.new.clone(),
-        });
-        let record = record_made(
-            scope.node.node(),
-            &scope.auth,
-            &scope.document,
-            std::mem::take(&mut self.updates),
-            (std::mem::take(&mut self.bytes), Vec::new()),
-            (made, merge),
-        );
-        self.step = IntoStep::Record;
-        Ok(Next::Call(IoCall::child(record)))
-    }
-
-    /// Merged metadata follows the recorded merge, so a failed record changes nothing.
-    fn follows(&self) -> bool {
-        self.into == "main" && self.new != self.target
-    }
-
-    fn finish(&mut self) -> MergeTurn {
-        Ok(Next::Done(Merged {
-            version: std::mem::take(&mut self.new),
-            fast_forward: self.fast_forward,
-        }))
-    }
+/// What the pending call of merging into a branch answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntoStep {
+    Start,
+    Base,
+    BaseCrate,
+    OursCrate,
+    TheirsCrate,
+    Merge,
+    Diff,
+    Pack,
+    Record,
+    Pending,
 }
 
 impl Operation for MergeIntoOperation {
@@ -605,83 +539,149 @@ impl Operation for MergeIntoOperation {
     }
 }
 
-/// Merges a kept conflict into its branch and removes it in the same record.
-pub fn resolve_conflict(
-    node: &GitNode,
-    auth: &AuthContext,
-    (id, conflict): (Ulid, Ulid),
-    expected: Option<String>,
-) -> ResolveConflictOperation {
-    ResolveConflictOperation {
-        node: node.clone(),
-        auth: auth.clone(),
-        id,
-        conflict,
-        expected,
-        opened: false,
+impl MergeIntoOperation {
+    fn id(&self) -> Ulid {
+        self.scope.document.document_id
+    }
+
+    fn read_crate(&mut self, step: IntoStep, commit: String) -> MergeTurn {
+        self.step = step;
+        let read = rocrate(&self.scope.auth, self.id(), &commit);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Asks Git to merge; called once the metadata of both sides raised no conflict.
+    fn merge(&mut self) -> MergeTurn {
+        let auth = &self.scope.auth;
+        let summary =
+            (self.options.message.take()).unwrap_or_else(|| format!("Merge into {}", self.into));
+        let effect = GitEffect::Merge {
+            document_id: self.id(),
+            target: self.target.clone(),
+            source: self.source.clone(),
+            message: format!("{}\n\nAruna-User: {}\n", plain(&summary), auth.user_id),
+        };
+        let actor = auth.user_id;
+        self.step = IntoStep::Merge;
+        Ok(Next::Call(git_call(effect, actor)))
+    }
+
+    fn check_crates(&mut self) -> MergeTurn {
+        let crates: [Value; 3] = std::mem::take(&mut self.crates)
+            .try_into()
+            .map_err(|_| IoError::Unfinished)?;
+        let [base, ours, theirs] = crates;
+        let properties = property_conflicts(&base, &theirs, &ours);
+        if !properties.is_empty() {
+            return Err(GitError::MergeConflict(Box::new(MergeConflict {
+                files: Vec::new(),
+                properties,
+            })));
+        }
+        self.merge()
+    }
+
+    /// A commit without readable metadata cannot conflict, so Git decides alone.
+    fn with_crate(&mut self, result: IoResult, next: Option<(IntoStep, String)>) -> MergeTurn {
+        let found = result.child::<Option<Value>, GitError>()?.ok().flatten();
+        let Some(value) = found else {
+            return self.merge();
+        };
+        self.crates.push(value);
+        match next {
+            Some((step, commit)) => self.read_crate(step, commit),
+            None => self.check_crates(),
+        }
+    }
+
+    fn record(&mut self) -> MergeTurn {
+        let moved = self.new != self.target;
+        let made = match self.fast_forward || !moved {
+            true => Vec::new(),
+            false => vec![self.new.clone()],
+        };
+        if self.updates.is_empty() {
+            return self.finish();
+        }
+        let scope = &self.scope;
+        let merge = self.follows().then(|| PendingMerge {
+            user_id: scope.auth.user_id,
+            old: self.target.clone(),
+            new: self.new.clone(),
+        });
+        let record = record_made(
+            scope.node.node(),
+            &scope.auth,
+            &scope.document,
+            std::mem::take(&mut self.updates),
+            (std::mem::take(&mut self.bytes), Vec::new()),
+            (made, merge),
+        );
+        self.step = IntoStep::Record;
+        Ok(Next::Call(IoCall::child(record)))
+    }
+
+    /// Merged metadata follows the recorded merge, so a failed record changes nothing.
+    fn follows(&self) -> bool {
+        self.into == "main" && self.new != self.target
+    }
+
+    fn finish(&mut self) -> MergeTurn {
+        Ok(Next::Done(Merged {
+            version: std::mem::take(&mut self.new),
+            fast_forward: self.fast_forward,
+        }))
     }
 }
 
+/// The opened repository a merge works on.
 #[derive(Debug, PartialEq)]
-pub struct ResolveConflictOperation {
+struct MergeScope {
     node: GitNode,
     auth: AuthContext,
-    id: Ulid,
-    conflict: Ulid,
-    expected: Option<String>,
-    opened: bool,
+    document: Document,
+    projection: Projection,
 }
 
-impl Operation for ResolveConflictOperation {
-    type Output = Merged;
-    type Error = GitError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::GitRepository(self.id))
+fn merge_into(
+    scope: MergeScope,
+    source: String,
+    into: &str,
+    options: WriteOptions,
+    updates: Vec<RefUpdate>,
+) -> MergeIntoOperation {
+    MergeIntoOperation {
+        scope,
+        source,
+        into: into.to_string(),
+        options,
+        updates,
+        step: IntoStep::Start,
+        name: String::new(),
+        target: String::new(),
+        crates: Vec::new(),
+        new: String::new(),
+        fast_forward: false,
+        bytes: Bytes::new(),
     }
+}
 
-    fn first(&mut self) -> MergeTurn {
-        let run = open(&self.node, &self.auth, self.id, Permission::WRITE);
-        Ok(Next::Call(IoCall::child(run)))
-    }
+/// Packs the objects of `commit` that no current ref reaches.
+fn pack_call(auth: &AuthContext, id: Ulid, projection: &Projection, commit: &str) -> IoCall {
+    let effect = GitEffect::Pack {
+        document_id: id,
+        include: vec![commit.to_string()],
+        exclude: projection.state.refs.values().cloned().collect(),
+    };
+    let read = store_read(effect, auth.user_id, |event| match event {
+        GitEvent::Packed(pack) => Ok(pack),
+        _ => Err(GitError::Unavailable),
+    });
+    IoCall::child(read)
+}
 
-    fn next(&mut self, result: IoResult) -> MergeTurn {
-        if self.opened {
-            return Ok(Next::Done(result.child::<Merged, GitError>()??));
-        }
-        self.opened = true;
-        let (document, projection) = result.child::<Opened, GitError>()??;
-        let conflict = self.conflict;
-        let (name, kept) = (projection.state.refs.iter())
-            .find_map(|(name, target)| {
-                parse_conflict(name, target)
-                    .filter(|parsed| parsed.id == conflict)
-                    .map(|parsed| (name.clone(), parsed))
-            })
-            .ok_or(GitError::NotFound)?;
-        let Some(branch) = kept.branch else {
-            return Err(GitError::Refused(
-                "a kept tag can only be discarded; tags never move".into(),
-            ));
-        };
-        let discard = RefUpdate {
-            name,
-            old: kept.version.clone(),
-            new: ZERO_OID.into(),
-        };
-        let options = WriteOptions {
-            message: Some(format!("Merge kept conflict {conflict} into {branch}")),
-            expected: self.expected.take(),
-        };
-        let scope = MergeScope {
-            node: self.node.clone(),
-            auth: self.auth.clone(),
-            document,
-            projection,
-        };
-        let run = merge_into(scope, kept.version, &branch, options, vec![discard]);
-        Ok(Next::Call(IoCall::child(run)))
-    }
+fn changed_paths(changes: Vec<FileChange>) -> Vec<String> {
+    changes.into_iter().map(|change| change.path).collect()
 }
 
 #[cfg(test)]

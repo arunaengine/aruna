@@ -51,55 +51,6 @@ impl From<IoError> for RunEnd {
     }
 }
 
-fn stop(error: impl ToString) -> RunEnd {
-    RunEnd(retryable(error))
-}
-
-fn lost() -> RunEnd {
-    stop("the import run lost its state")
-}
-
-/// The earlier write patterns and the discovery rules stored for one rule.
-fn rule_extras(
-    earlier: Option<Value>,
-    discovery: Option<Value>,
-) -> Result<(Vec<String>, Vec<DiscoveryRule>), RunEnd> {
-    let earlier = read_patterns(earlier.as_deref()).map_err(stop)?;
-    let discovery = discovery
-        .map(|value| DiscoveryRules::from_bytes(&value))
-        .transpose()
-        .map_err(stop)?;
-    Ok((
-        earlier,
-        discovery.map_or_else(Vec::new, |rules| rules.rules),
-    ))
-}
-
-fn extras_call(rule: &BackendImport) -> IoCall {
-    read_call([
-        (IMPORT_PATTERN_KEYSPACE, object_prefix(rule.import_id)),
-        (
-            IMPORT_DISCOVERY_KEYSPACE,
-            import_key(rule.group_id, rule.import_id),
-        ),
-    ])
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    Rule,
-    Extras,
-    Backend,
-    Bucket,
-    Creation,
-    Allowed,
-    Routing,
-    Quota,
-    Gate,
-    Rules,
-    Shared,
-}
-
 /// Everything a page of the run is checked against, read again for each page.
 #[derive(Debug, PartialEq)]
 pub(super) struct PrepareRunOperation {
@@ -120,57 +71,19 @@ pub(super) struct PrepareRunOperation {
     step: Step,
 }
 
-impl PrepareRunOperation {
-    pub(super) fn new(job: ImportJob) -> Self {
-        Self {
-            job,
-            now_ms: 0,
-            rule: None,
-            earlier: Vec::new(),
-            discovery: Vec::new(),
-            backend: None,
-            bucket: None,
-            incarnation: 0,
-            routing: None,
-            quota: None,
-            gate: None,
-            pages: None,
-            others: Vec::new(),
-            shared: Vec::new(),
-            step: Step::Rule,
-        }
-    }
-
-    fn rule(&self) -> Result<&BackendImport, RunEnd> {
-        self.rule.as_ref().ok_or_else(lost)
-    }
-
-    fn next_shared(&mut self) -> Result<Next<ImportRun>, RunEnd> {
-        match self.others.last() {
-            Some(other) => {
-                self.step = Step::Shared;
-                Ok(Next::Call(extras_call(other)))
-            }
-            None => self.finish(),
-        }
-    }
-
-    fn finish(&mut self) -> Result<Next<ImportRun>, RunEnd> {
-        Ok(Next::Done(ImportRun {
-            rule: self.rule.take().ok_or_else(lost)?,
-            earlier: std::mem::take(&mut self.earlier),
-            backend: self.backend.take().ok_or_else(lost)?,
-            bucket: self.bucket.take().ok_or_else(lost)?,
-            incarnation: self.incarnation,
-            routing: self.routing.take().ok_or_else(lost)?,
-            quota: self.quota,
-            gate: self.gate.take(),
-            intents: BTreeMap::new(),
-            discovery: std::mem::take(&mut self.discovery),
-            shared: std::mem::take(&mut self.shared),
-            page: PageReads::default(),
-        }))
-    }
+#[derive(Debug, PartialEq)]
+enum Step {
+    Rule,
+    Extras,
+    Backend,
+    Bucket,
+    Creation,
+    Allowed,
+    Routing,
+    Quota,
+    Gate,
+    Rules,
+    Shared,
 }
 
 impl Operation for PrepareRunOperation {
@@ -326,4 +239,91 @@ impl Operation for PrepareRunOperation {
             }
         }
     }
+}
+
+impl PrepareRunOperation {
+    pub(super) fn new(job: ImportJob) -> Self {
+        Self {
+            job,
+            now_ms: 0,
+            rule: None,
+            earlier: Vec::new(),
+            discovery: Vec::new(),
+            backend: None,
+            bucket: None,
+            incarnation: 0,
+            routing: None,
+            quota: None,
+            gate: None,
+            pages: None,
+            others: Vec::new(),
+            shared: Vec::new(),
+            step: Step::Rule,
+        }
+    }
+
+    fn rule(&self) -> Result<&BackendImport, RunEnd> {
+        self.rule.as_ref().ok_or_else(lost)
+    }
+
+    fn next_shared(&mut self) -> Result<Next<ImportRun>, RunEnd> {
+        match self.others.last() {
+            Some(other) => {
+                self.step = Step::Shared;
+                Ok(Next::Call(extras_call(other)))
+            }
+            None => self.finish(),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Next<ImportRun>, RunEnd> {
+        Ok(Next::Done(ImportRun {
+            rule: self.rule.take().ok_or_else(lost)?,
+            earlier: std::mem::take(&mut self.earlier),
+            backend: self.backend.take().ok_or_else(lost)?,
+            bucket: self.bucket.take().ok_or_else(lost)?,
+            incarnation: self.incarnation,
+            routing: self.routing.take().ok_or_else(lost)?,
+            quota: self.quota,
+            gate: self.gate.take(),
+            intents: BTreeMap::new(),
+            discovery: std::mem::take(&mut self.discovery),
+            shared: std::mem::take(&mut self.shared),
+            page: PageReads::default(),
+        }))
+    }
+}
+
+fn extras_call(rule: &BackendImport) -> IoCall {
+    read_call([
+        (IMPORT_PATTERN_KEYSPACE, object_prefix(rule.import_id)),
+        (
+            IMPORT_DISCOVERY_KEYSPACE,
+            import_key(rule.group_id, rule.import_id),
+        ),
+    ])
+}
+
+/// The earlier write patterns and the discovery rules stored for one rule.
+fn rule_extras(
+    earlier: Option<Value>,
+    discovery: Option<Value>,
+) -> Result<(Vec<String>, Vec<DiscoveryRule>), RunEnd> {
+    let earlier = read_patterns(earlier.as_deref()).map_err(stop)?;
+    let discovery = discovery
+        .map(|value| DiscoveryRules::from_bytes(&value))
+        .transpose()
+        .map_err(stop)?;
+    Ok((
+        earlier,
+        discovery.map_or_else(Vec::new, |rules| rules.rules),
+    ))
+}
+
+fn lost() -> RunEnd {
+    stop("the import run lost its state")
+}
+
+fn stop(error: impl ToString) -> RunEnd {
+    RunEnd(retryable(error))
 }

@@ -94,66 +94,11 @@ pub struct LinkNode {
 
 type LinkTurn<T> = Result<Next<T>, LinkError>;
 
-fn staging_error(error: StagingSourceError) -> LinkError {
-    match error {
-        StagingSourceError::AccessDenied => LinkError::Denied,
-        StagingSourceError::NotFound => LinkError::NotFound,
-        StagingSourceError::ConditionFailed => LinkError::PreconditionFailed,
-        other => LinkError::Unavailable(other.to_string()),
-    }
-}
-
-fn unavailable(error: impl std::fmt::Display) -> LinkError {
-    LinkError::Unavailable(error.to_string())
-}
-
-/// The verified caller a delegation carries; the read fills in what it binds. A signed-out
-/// caller has no credential to bound it, so its own validity does and the target checks READ.
-fn delegation(caller: &LinkCaller, target: NodeId, now_secs: u64) -> DelegationInput {
-    let (credential_id, group_id, expiry) = caller.credential.clone();
-    let expiry = match caller.auth.user_id.is_nil() {
-        true => now_secs.saturating_add(MAX_VALID_SECS),
-        false => expiry,
-    };
-    DelegationInput {
-        set_id: Ulid::nil(),
-        range_id: Ulid::nil(),
-        target,
-        user_id: caller.auth.user_id,
-        group_id,
-        credential_id,
-        restrictions: caller.auth.path_restrictions.clone(),
-        credential_expiry: expiry,
-        operation: String::new(),
-        bucket: String::new(),
-        key: String::new(),
-        copy_source: None,
-        request_digest: [0; 32],
-        payload: Payload::Empty,
-    }
-}
-
 /// Whether the caller may read the target, evaluated here from the target's recorded group and
 /// the replicated roles and policies; the target's node checks again on every byte read.
 #[derive(Debug, PartialEq)]
 pub struct AuthorizeTargetOperation {
     check: Option<AuthorizeOperation>,
-}
-
-impl AuthorizeTargetOperation {
-    pub fn new(auth: &AuthContext, target: &LinkTarget, operation: &str) -> Self {
-        let arn = &target.arn;
-        let path = object_permission_path(
-            auth.realm_id,
-            target.group_id,
-            arn.node_id,
-            &arn.bucket,
-            &arn.key,
-        );
-        let extras = PolicyRequestExtras::operation(operation);
-        let check = AuthorizeOperation::new(auth.realm_id, auth, &path, &Permission::READ, extras);
-        Self { check: Some(check) }
-    }
 }
 
 impl Operation for AuthorizeTargetOperation {
@@ -177,6 +122,22 @@ impl Operation for AuthorizeTargetOperation {
     }
 }
 
+impl AuthorizeTargetOperation {
+    pub fn new(auth: &AuthContext, target: &LinkTarget, operation: &str) -> Self {
+        let arn = &target.arn;
+        let path = object_permission_path(
+            auth.realm_id,
+            target.group_id,
+            arn.node_id,
+            &arn.bucket,
+            &arn.key,
+        );
+        let extras = PolicyRequestExtras::operation(operation);
+        let check = AuthorizeOperation::new(auth.realm_id, auth, &path, &Permission::READ, extras);
+        Self { check: Some(check) }
+    }
+}
+
 /// Whether the caller may HEAD the target: checked here and, for a target on another node, by
 /// that node in one delegated HEAD.
 #[derive(Debug, PartialEq)]
@@ -186,18 +147,6 @@ pub struct HeadTargetOperation {
     node: LinkNode,
     now_ms: u64,
     asking: bool,
-}
-
-impl HeadTargetOperation {
-    pub fn new(caller: &LinkCaller, target: &LinkTarget, node: LinkNode) -> Self {
-        Self {
-            caller: caller.clone(),
-            target: target.clone(),
-            node,
-            now_ms: 0,
-            asking: false,
-        }
-    }
 }
 
 impl Operation for HeadTargetOperation {
@@ -231,18 +180,22 @@ impl Operation for HeadTargetOperation {
     }
 }
 
+impl HeadTargetOperation {
+    pub fn new(caller: &LinkCaller, target: &LinkTarget, node: LinkNode) -> Self {
+        Self {
+            caller: caller.clone(),
+            target: target.clone(),
+            node,
+            now_ms: 0,
+            asking: false,
+        }
+    }
+}
+
 /// Whether a listing may show a link: the caller may read its target.
 #[derive(Debug, PartialEq)]
 pub struct TargetVisibleOperation {
     head: Option<HeadTargetOperation>,
-}
-
-impl TargetVisibleOperation {
-    pub fn new(caller: &LinkCaller, target: &LinkTarget, node: LinkNode) -> Self {
-        Self {
-            head: Some(HeadTargetOperation::new(caller, target, node)),
-        }
-    }
 }
 
 impl Operation for TargetVisibleOperation {
@@ -263,11 +216,12 @@ impl Operation for TargetVisibleOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum ReadTargetStep {
-    Authorize,
-    Local,
-    Remote,
+impl TargetVisibleOperation {
+    pub fn new(caller: &LinkCaller, target: &LinkTarget, node: LinkNode) -> Self {
+        Self {
+            head: Some(HeadTargetOperation::new(caller, target, node)),
+        }
+    }
 }
 
 /// The target's bytes, or `range` of them, at its exact version. A target on another node is
@@ -281,6 +235,48 @@ pub struct ReadTargetOperation {
     require_bound: bool,
     now_ms: u64,
     step: ReadTargetStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ReadTargetStep {
+    Authorize,
+    Local,
+    Remote,
+}
+
+impl Operation for ReadTargetOperation {
+    type Output = ByteStream;
+    type Error = LinkError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> LinkTurn<ByteStream> {
+        let check = AuthorizeTargetOperation::new(&self.caller.auth, &self.target, READ_OPERATION);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> LinkTurn<ByteStream> {
+        match self.step {
+            ReadTargetStep::Authorize => {
+                result.child::<(), LinkError>()??;
+                self.read()
+            }
+            ReadTargetStep::Local => {
+                let read = result.child::<GetObjectResult, GetObjectError>()?;
+                let read = read.map_err(unavailable)?;
+                if self.require_bound && !read.reference_byte_bound() {
+                    return Err(LinkError::PreconditionFailed);
+                }
+                Ok(Next::Done(read.blob))
+            }
+            ReadTargetStep::Remote => {
+                let read = result.child::<DelegatedBody, StagingSourceError>()?;
+                Ok(Next::Done(read.map_err(staging_error)?.blob))
+            }
+        }
+    }
 }
 
 impl ReadTargetOperation {
@@ -335,41 +331,6 @@ impl ReadTargetOperation {
     }
 }
 
-impl Operation for ReadTargetOperation {
-    type Output = ByteStream;
-    type Error = LinkError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> LinkTurn<ByteStream> {
-        let check = AuthorizeTargetOperation::new(&self.caller.auth, &self.target, READ_OPERATION);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> LinkTurn<ByteStream> {
-        match self.step {
-            ReadTargetStep::Authorize => {
-                result.child::<(), LinkError>()??;
-                self.read()
-            }
-            ReadTargetStep::Local => {
-                let read = result.child::<GetObjectResult, GetObjectError>()?;
-                let read = read.map_err(unavailable)?;
-                if self.require_bound && !read.reference_byte_bound() {
-                    return Err(LinkError::PreconditionFailed);
-                }
-                Ok(Next::Done(read.blob))
-            }
-            ReadTargetStep::Remote => {
-                let read = result.child::<DelegatedBody, StagingSourceError>()?;
-                Ok(Next::Done(read.map_err(staging_error)?.blob))
-            }
-        }
-    }
-}
-
 /// Where a link should point: a node, a bucket and key there, and maybe an exact version.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkSource {
@@ -377,30 +338,6 @@ pub struct LinkSource {
     pub bucket: String,
     pub key: String,
     pub version: Option<Ulid>,
-}
-
-/// A source on this node as a link records it.
-fn local_metadata(head: &HeadObjectResult, version: Ulid) -> SourceMetadata {
-    let (location, source) = (head.location.as_ref(), head.source_metadata.as_ref());
-    SourceMetadata {
-        content_length: (location.map(|location| location.blob_size))
-            .or_else(|| source.map(|source| source.content_length))
-            .unwrap_or_default(),
-        content_type: (head.metadata.get(CONTENT_TYPE_KEY).cloned())
-            .or_else(|| source.and_then(|source| source.content_type.clone())),
-        etag: Some(version.to_string()),
-        last_modified: head.version_created_at,
-        source_version: None,
-        digests: Default::default(),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CreateLinkStep {
-    Access,
-    Head(GroupId),
-    Remote(VersionedObjectArn),
-    Write,
 }
 
 /// Writes a link at a destination to the source's exact version, for a caller who may read that
@@ -420,77 +357,12 @@ pub struct CreateLinkOperation {
     condition: WritePrecondition,
 }
 
-impl CreateLinkOperation {
-    pub fn new(
-        caller: &LinkCaller,
-        (bucket, key, group_id): (&str, &str, GroupId),
-        node: LinkNode,
-        source: LinkSource,
-    ) -> Self {
-        Self {
-            caller: caller.clone(),
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            group_id,
-            node,
-            source,
-            fresh: Ulid::nil(),
-            now_ms: 0,
-            ids: IdMint::default(),
-            step: CreateLinkStep::Access,
-            condition: WritePrecondition::default(),
-        }
-    }
-
-    pub fn with_condition(mut self, condition: WritePrecondition) -> Self {
-        self.condition = condition;
-        self
-    }
-
-    /// A source on another node, described by that node for the caller in one delegated HEAD.
-    fn ask_remote(&mut self) -> LinkTurn<Ulid> {
-        let source = &self.source;
-        let version = source.version.ok_or_else(|| {
-            LinkError::Invalid("a link to another node names the exact version".to_string())
-        })?;
-        let arn = VersionedObjectArn {
-            realm_id: self.caller.auth.realm_id,
-            node_id: source.node_id,
-            bucket: source.bucket.clone(),
-            key: source.key.clone(),
-            version,
-        };
-        let caller = delegation(&self.caller, arn.node_id, self.now_ms / 1000);
-        let read = delegated_read(self.node.ids, caller, &arn, None, true);
-        self.step = CreateLinkStep::Remote(arn);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn write(&mut self, target: LinkTarget, metadata: SourceMetadata) -> LinkTurn<Ulid> {
-        let caller = &self.caller;
-        let write = ReferenceWrite {
-            job_id: None,
-            preassigned_version_id: None,
-            group_id: self.group_id,
-            user_id: caller.auth.user_id,
-            realm_id: caller.auth.realm_id,
-            node_id: self.node.local,
-            bucket: self.bucket.clone(),
-            key: self.key.clone(),
-            expected_bucket: None,
-            version_source: target.binding(),
-            metadata,
-            inherited_policies: Vec::new(),
-            connector_guard: None,
-            restrictions: caller.auth.path_restrictions.clone(),
-            mirror_guards: Vec::new(),
-        };
-        let now = UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        self.step = CreateLinkStep::Write;
-        let write = WriteReferenceOperation::new(write, now, self.fresh)
-            .with_condition(self.condition.clone());
-        Ok(Next::Call(IoCall::child(write)))
-    }
+#[derive(Debug, PartialEq)]
+enum CreateLinkStep {
+    Access,
+    Head(GroupId),
+    Remote(VersionedObjectArn),
+    Write,
 }
 
 impl Operation for CreateLinkOperation {
@@ -590,24 +462,76 @@ impl Operation for CreateLinkOperation {
     }
 }
 
-/// One exact version read from the holder for a caller this node verified itself, bound by a
-/// D33 delegation to this operation, version and range.
-pub fn delegated_read(
-    ids: Option<(NodeId, RealmId)>,
-    caller: DelegationInput,
-    arn: &VersionedObjectArn,
-    range: Option<Range<u64>>,
-    head: bool,
-) -> DelegatedReadOperation {
-    DelegatedReadOperation {
-        now_ms: 0,
-        mint: IdMint::default(),
-        ids,
-        caller: Some(caller),
-        arn: arn.clone(),
-        range,
-        head,
-        require_bound: false,
+impl CreateLinkOperation {
+    pub fn new(
+        caller: &LinkCaller,
+        (bucket, key, group_id): (&str, &str, GroupId),
+        node: LinkNode,
+        source: LinkSource,
+    ) -> Self {
+        Self {
+            caller: caller.clone(),
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            group_id,
+            node,
+            source,
+            fresh: Ulid::nil(),
+            now_ms: 0,
+            ids: IdMint::default(),
+            step: CreateLinkStep::Access,
+            condition: WritePrecondition::default(),
+        }
+    }
+
+    pub fn with_condition(mut self, condition: WritePrecondition) -> Self {
+        self.condition = condition;
+        self
+    }
+
+    /// A source on another node, described by that node for the caller in one delegated HEAD.
+    fn ask_remote(&mut self) -> LinkTurn<Ulid> {
+        let source = &self.source;
+        let version = source.version.ok_or_else(|| {
+            LinkError::Invalid("a link to another node names the exact version".to_string())
+        })?;
+        let arn = VersionedObjectArn {
+            realm_id: self.caller.auth.realm_id,
+            node_id: source.node_id,
+            bucket: source.bucket.clone(),
+            key: source.key.clone(),
+            version,
+        };
+        let caller = delegation(&self.caller, arn.node_id, self.now_ms / 1000);
+        let read = delegated_read(self.node.ids, caller, &arn, None, true);
+        self.step = CreateLinkStep::Remote(arn);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn write(&mut self, target: LinkTarget, metadata: SourceMetadata) -> LinkTurn<Ulid> {
+        let caller = &self.caller;
+        let write = ReferenceWrite {
+            job_id: None,
+            preassigned_version_id: None,
+            group_id: self.group_id,
+            user_id: caller.auth.user_id,
+            realm_id: caller.auth.realm_id,
+            node_id: self.node.local,
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            expected_bucket: None,
+            version_source: target.binding(),
+            metadata,
+            inherited_policies: Vec::new(),
+            connector_guard: None,
+            restrictions: caller.auth.path_restrictions.clone(),
+            mirror_guards: Vec::new(),
+        };
+        let now = UNIX_EPOCH + Duration::from_millis(self.now_ms);
+        self.step = CreateLinkStep::Write;
+        let write = WriteReferenceOperation::new(write, now, self.fresh)
+            .with_condition(self.condition.clone());
+        Ok(Next::Call(IoCall::child(write)))
     }
 }
 
@@ -621,13 +545,6 @@ pub struct DelegatedReadOperation {
     require_bound: bool,
     now_ms: u64,
     mint: IdMint,
-}
-
-impl DelegatedReadOperation {
-    pub fn require_bound(mut self, required: bool) -> Self {
-        self.require_bound = required;
-        self
-    }
 }
 
 impl Operation for DelegatedReadOperation {
@@ -688,6 +605,89 @@ impl Operation for DelegatedReadOperation {
             }
             .into()),
         }
+    }
+}
+
+impl DelegatedReadOperation {
+    pub fn require_bound(mut self, required: bool) -> Self {
+        self.require_bound = required;
+        self
+    }
+}
+
+/// One exact version read from the holder for a caller this node verified itself, bound by a
+/// D33 delegation to this operation, version and range.
+pub fn delegated_read(
+    ids: Option<(NodeId, RealmId)>,
+    caller: DelegationInput,
+    arn: &VersionedObjectArn,
+    range: Option<Range<u64>>,
+    head: bool,
+) -> DelegatedReadOperation {
+    DelegatedReadOperation {
+        now_ms: 0,
+        mint: IdMint::default(),
+        ids,
+        caller: Some(caller),
+        arn: arn.clone(),
+        range,
+        head,
+        require_bound: false,
+    }
+}
+
+fn unavailable(error: impl std::fmt::Display) -> LinkError {
+    LinkError::Unavailable(error.to_string())
+}
+
+/// The verified caller a delegation carries; the read fills in what it binds. A signed-out
+/// caller has no credential to bound it, so its own validity does and the target checks READ.
+fn delegation(caller: &LinkCaller, target: NodeId, now_secs: u64) -> DelegationInput {
+    let (credential_id, group_id, expiry) = caller.credential.clone();
+    let expiry = match caller.auth.user_id.is_nil() {
+        true => now_secs.saturating_add(MAX_VALID_SECS),
+        false => expiry,
+    };
+    DelegationInput {
+        set_id: Ulid::nil(),
+        range_id: Ulid::nil(),
+        target,
+        user_id: caller.auth.user_id,
+        group_id,
+        credential_id,
+        restrictions: caller.auth.path_restrictions.clone(),
+        credential_expiry: expiry,
+        operation: String::new(),
+        bucket: String::new(),
+        key: String::new(),
+        copy_source: None,
+        request_digest: [0; 32],
+        payload: Payload::Empty,
+    }
+}
+
+fn staging_error(error: StagingSourceError) -> LinkError {
+    match error {
+        StagingSourceError::AccessDenied => LinkError::Denied,
+        StagingSourceError::NotFound => LinkError::NotFound,
+        StagingSourceError::ConditionFailed => LinkError::PreconditionFailed,
+        other => LinkError::Unavailable(other.to_string()),
+    }
+}
+
+/// A source on this node as a link records it.
+fn local_metadata(head: &HeadObjectResult, version: Ulid) -> SourceMetadata {
+    let (location, source) = (head.location.as_ref(), head.source_metadata.as_ref());
+    SourceMetadata {
+        content_length: (location.map(|location| location.blob_size))
+            .or_else(|| source.map(|source| source.content_length))
+            .unwrap_or_default(),
+        content_type: (head.metadata.get(CONTENT_TYPE_KEY).cloned())
+            .or_else(|| source.and_then(|source| source.content_type.clone())),
+        etag: Some(version.to_string()),
+        last_modified: head.version_created_at,
+        source_version: None,
+        digests: Default::default(),
     }
 }
 

@@ -40,6 +40,56 @@ use aruna_ops_identity::placement::policy::forward::ApplyPolicyOperation;
 use aruna_ops_identity::placement::policy::transport::{PolicyAnswer, ServePolicyOperation};
 use aruna_ops_identity::users::vault::route::{ApplyVaultOperation, ServeVaultOperation};
 
+/// Checks the caller of a forwarded audit page, then serves this node's page for it.
+#[derive(Debug, PartialEq)]
+pub struct PeerAuditOperation {
+    peer: NodeId,
+    local: (NodeId, RealmId),
+    request: Option<AuditPageRequest>,
+    checked: bool,
+}
+
+type AuditTurn = Result<Next<AuditPageResponse>, MetadataReadError>;
+
+impl Operation for PeerAuditOperation {
+    type Output = AuditPageResponse;
+    type Error = MetadataReadError;
+
+    fn first(&mut self) -> AuditTurn {
+        let (_, realm_id) = self.local;
+        let token: Option<AuthToken> =
+            (self.request.as_ref()).and_then(|request| request.auth_token.clone());
+        let check = ReadPeerOperation::new((self.peer, realm_id), token, false);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AuditTurn {
+        if self.checked {
+            return Ok(Next::Done(
+                result.child::<AuditPageResponse, MetadataReadError>()??,
+            ));
+        }
+        self.checked = true;
+        let caller = result.child::<Option<AuthContext>, MetadataReadError>()??;
+        let auth = caller.ok_or(MetadataReadError::Unauthorized)?;
+        let request = self.request.take().ok_or(MetadataReadError::Unavailable)?;
+        let (node, realm_id) = self.local;
+        let serve = ServeAuditOperation::new((realm_id, node), auth, request);
+        Ok(Next::Call(IoCall::child(serve)))
+    }
+}
+
+impl PeerAuditOperation {
+    pub fn new(peer: NodeId, local: (NodeId, RealmId), request: AuditPageRequest) -> Self {
+        Self {
+            peer,
+            local,
+            request: Some(request),
+            checked: false,
+        }
+    }
+}
+
 /// How a forwarded request's child outcome becomes the reply.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ForwardReply {
@@ -87,26 +137,6 @@ impl ForwardReply {
                 result: audit_page(result)?,
             },
         })
-    }
-}
-
-// The page the audit group answered; a page not served by the deadline is unavailable.
-fn audit_page(result: IoResult) -> Result<Result<AuditPageResponse, MetadataReadError>, IoError> {
-    let IoResult::Group(GroupEvent::Finished { results }) = result else {
-        return Err(IoError::Unexpected {
-            expected: "the audit group",
-            got: result.label(),
-        });
-    };
-    match results.into_iter().next() {
-        Some(GroupResult::Done(event)) => match *event {
-            Event::Child(outcome) => IoResult::Child(outcome).child(),
-            other => Err(IoError::Unexpected {
-                expected: "the audit page",
-                got: other.label(),
-            }),
-        },
-        _ => Ok(Err(MetadataReadError::Unavailable)),
     }
 }
 
@@ -255,52 +285,22 @@ fn audit_group(peer: NodeId, local: (NodeId, RealmId), request: AuditPageRequest
     })
 }
 
-/// Checks the caller of a forwarded audit page, then serves this node's page for it.
-#[derive(Debug, PartialEq)]
-pub struct PeerAuditOperation {
-    peer: NodeId,
-    local: (NodeId, RealmId),
-    request: Option<AuditPageRequest>,
-    checked: bool,
-}
-
-impl PeerAuditOperation {
-    pub fn new(peer: NodeId, local: (NodeId, RealmId), request: AuditPageRequest) -> Self {
-        Self {
-            peer,
-            local,
-            request: Some(request),
-            checked: false,
-        }
-    }
-}
-
-type AuditTurn = Result<Next<AuditPageResponse>, MetadataReadError>;
-
-impl Operation for PeerAuditOperation {
-    type Output = AuditPageResponse;
-    type Error = MetadataReadError;
-
-    fn first(&mut self) -> AuditTurn {
-        let (_, realm_id) = self.local;
-        let token: Option<AuthToken> =
-            (self.request.as_ref()).and_then(|request| request.auth_token.clone());
-        let check = ReadPeerOperation::new((self.peer, realm_id), token, false);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AuditTurn {
-        if self.checked {
-            return Ok(Next::Done(
-                result.child::<AuditPageResponse, MetadataReadError>()??,
-            ));
-        }
-        self.checked = true;
-        let caller = result.child::<Option<AuthContext>, MetadataReadError>()??;
-        let auth = caller.ok_or(MetadataReadError::Unauthorized)?;
-        let request = self.request.take().ok_or(MetadataReadError::Unavailable)?;
-        let (node, realm_id) = self.local;
-        let serve = ServeAuditOperation::new((realm_id, node), auth, request);
-        Ok(Next::Call(IoCall::child(serve)))
+// The page the audit group answered; a page not served by the deadline is unavailable.
+fn audit_page(result: IoResult) -> Result<Result<AuditPageResponse, MetadataReadError>, IoError> {
+    let IoResult::Group(GroupEvent::Finished { results }) = result else {
+        return Err(IoError::Unexpected {
+            expected: "the audit group",
+            got: result.label(),
+        });
+    };
+    match results.into_iter().next() {
+        Some(GroupResult::Done(event)) => match *event {
+            Event::Child(outcome) => IoResult::Child(outcome).child(),
+            other => Err(IoError::Unexpected {
+                expected: "the audit page",
+                got: other.label(),
+            }),
+        },
+        _ => Ok(Err(MetadataReadError::Unavailable)),
     }
 }
