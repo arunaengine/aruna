@@ -47,15 +47,6 @@ const CLEAR_BATCH: usize = 1024;
 /// How soon the drain looks again while a bootstrap waits for its jobs.
 pub const BOOTSTRAP_POLL: Duration = Duration::from_secs(5);
 
-/// Where the next drain goes on, kept by the input between drains; a restart begins anew.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CatchUpCursors {
-    /// The set after which the next drain continues.
-    pub set_after: Option<Vec<u8>>,
-    /// The range each walk of a set and member continues at, so later ranges get their turn.
-    pub turns: HashMap<(Ulid, Ulid), usize>,
-}
-
 /// The ranges walks of a set and member continue at next.
 type Turns = Vec<((Ulid, Ulid), usize)>;
 
@@ -65,17 +56,13 @@ type Walked = (Outcome, usize, Turns);
 /// Whether a bootstrap still waits, and where the next drain goes on.
 pub type Waited = (bool, CatchUpCursors);
 
-fn failed(error: impl std::fmt::Display) -> BlobQueueError {
-    BlobQueueError::UnexpectedEvent(error.to_string())
-}
-
-fn catch_up_page(after: Option<Vec<u8>>, limit: usize) -> IoCall {
-    IoCall::Page {
-        space: CATCH_UP_KEYSPACE,
-        prefix: Key::from(Vec::new()),
-        after: after.map(Into::into),
-        limit,
-    }
+/// Where the next drain goes on, kept by the input between drains; a restart begins anew.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatchUpCursors {
+    /// The set after which the next drain continues.
+    pub set_after: Option<Vec<u8>>,
+    /// The range each walk of a set and member continues at, so later ranges get their turn.
+    pub turns: HashMap<(Ulid, Ulid), usize>,
 }
 
 /// Whether any set still waits for its bootstrap here.
@@ -122,14 +109,6 @@ impl Operation for WakeBootstrapOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum DrainStep {
-    Page,
-    Dropped,
-    Walk(Key, Value, Ulid),
-    Settled,
-}
-
 /// Works on the sets that name catching-up members, within the drain's page budget. Outputs
 /// whether some bootstrap still waits, so the drain looks again soon.
 #[derive(Debug, PartialEq)]
@@ -142,42 +121,12 @@ pub struct ProcessBootstrapOperation {
     step: DrainStep,
 }
 
-impl ProcessBootstrapOperation {
-    pub fn new(serving: Option<(NodeId, RealmId)>, cursors: CatchUpCursors) -> Self {
-        Self {
-            serving,
-            cursors,
-            budget: PAGE_BUDGET,
-            waiting: false,
-            rows: VecDeque::new(),
-            step: DrainStep::Page,
-        }
-    }
-
-    fn done(&mut self, waiting: bool) -> Turn<Waited> {
-        Ok(Next::Done((waiting, std::mem::take(&mut self.cursors))))
-    }
-
-    fn next_set(&mut self) -> Turn<Waited> {
-        let Some((key, seen)) = self.rows.pop_front() else {
-            return self.done(self.waiting);
-        };
-        let set_id = <[u8; 16]>::try_from(&key[..]).map(Ulid::from_bytes);
-        let (Ok(set_id), Some((local, realm_id))) = (set_id, self.serving) else {
-            self.step = DrainStep::Dropped;
-            let row = (CATCH_UP_KEYSPACE, key);
-            return Ok(Next::Call(IoCall::Delete(vec![row])));
-        };
-        let walk = SetWalk {
-            realm_id,
-            local,
-            set_id,
-        };
-        let turns = self.cursors.turns.clone();
-        let run = SetWalkOperation::new(walk, self.serving, self.budget, turns);
-        self.step = DrainStep::Walk(key, seen, set_id);
-        Ok(Next::Call(IoCall::child(run)))
-    }
+#[derive(Debug, PartialEq)]
+enum DrainStep {
+    Page,
+    Dropped,
+    Walk(Key, Value, Ulid),
+    Settled,
 }
 
 impl Operation for ProcessBootstrapOperation {
@@ -244,51 +193,42 @@ impl Operation for ProcessBootstrapOperation {
     }
 }
 
-/// What a drain left of one set's bootstraps on this node.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Outcome {
-    /// Nothing is left to do; the set's row goes.
-    Settled,
-    /// A walk waits for its jobs or the drain's budget; the drain looks again soon.
-    Waiting,
-    /// The catch-up was stated; the record that makes the member ready settles the set.
-    Stated,
-}
-
-impl Outcome {
-    fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Waiting, _) | (_, Self::Waiting) => Self::Waiting,
-            (Self::Stated, _) | (_, Self::Stated) => Self::Stated,
-            (Self::Settled, Self::Settled) => Self::Settled,
+impl ProcessBootstrapOperation {
+    pub fn new(serving: Option<(NodeId, RealmId)>, cursors: CatchUpCursors) -> Self {
+        Self {
+            serving,
+            cursors,
+            budget: PAGE_BUDGET,
+            waiting: false,
+            rows: VecDeque::new(),
+            step: DrainStep::Page,
         }
     }
-}
 
-/// One set's bootstraps as seen by this node.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SetWalk {
-    realm_id: RealmId,
-    local: NodeId,
-    set_id: Ulid,
-}
+    fn done(&mut self, waiting: bool) -> Turn<Waited> {
+        Ok(Next::Done((waiting, std::mem::take(&mut self.cursors))))
+    }
 
-/// The record and the member of this node a set's walks run under.
-#[derive(Debug, PartialEq)]
-struct WalkScope {
-    walk: SetWalk,
-    serving: Option<(NodeId, RealmId)>,
-    snapshot: DistributionSnapshot,
-    local: DistributionMember,
-}
-
-#[derive(Debug, PartialEq)]
-enum SetStep {
-    Record,
-    Bucket,
-    Departed,
-    Clear,
-    Part,
+    fn next_set(&mut self) -> Turn<Waited> {
+        let Some((key, seen)) = self.rows.pop_front() else {
+            return self.done(self.waiting);
+        };
+        let set_id = <[u8; 16]>::try_from(&key[..]).map(Ulid::from_bytes);
+        let (Ok(set_id), Some((local, realm_id))) = (set_id, self.serving) else {
+            self.step = DrainStep::Dropped;
+            let row = (CATCH_UP_KEYSPACE, key);
+            return Ok(Next::Call(IoCall::Delete(vec![row])));
+        };
+        let walk = SetWalk {
+            realm_id,
+            local,
+            set_id,
+        };
+        let turns = self.cursors.turns.clone();
+        let run = SetWalkOperation::new(walk, self.serving, self.budget, turns);
+        self.step = DrainStep::Walk(key, seen, set_id);
+        Ok(Next::Call(IoCall::child(run)))
+    }
 }
 
 /// Runs the walks of one set: the members catching up and the new range copies.
@@ -305,6 +245,58 @@ struct SetWalkOperation {
     targets: VecDeque<DistributionMember>,
     fills: VecDeque<RangeFill>,
     outcome: Outcome,
+}
+
+#[derive(Debug, PartialEq)]
+enum SetStep {
+    Record,
+    Bucket,
+    Departed,
+    Clear,
+    Part,
+}
+
+impl Operation for SetWalkOperation {
+    type Output = Walked;
+    type Error = BlobQueueError;
+
+    fn first(&mut self) -> Turn<Walked> {
+        let read = ReadRecordOperation::new(self.walk.set_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Walked> {
+        match self.step {
+            SetStep::Record => {
+                let view = result.child::<Option<DistributionView>, RecordError>()?;
+                self.record_read(view.map_err(failed)?)
+            }
+            SetStep::Bucket => self.bucket_read(result.child()?),
+            SetStep::Departed => {
+                (result.child::<bool, BootstrapError>()?).map_err(failed)?;
+                self.next_part()
+            }
+            SetStep::Clear => {
+                let all_read = (result.child::<bool, BootstrapError>()?).map_err(failed)?;
+                let outcome = match all_read {
+                    true => Outcome::Settled,
+                    false => Outcome::Waiting,
+                };
+                Ok(Next::Done((
+                    outcome,
+                    self.budget,
+                    std::mem::take(&mut self.moved),
+                )))
+            }
+            SetStep::Part => {
+                let (outcome, budget, moved) = result.child::<Walked, BlobQueueError>()??;
+                self.outcome = self.outcome.and(outcome);
+                self.budget = budget;
+                self.moved.extend(moved);
+                self.next_part()
+            }
+        }
+    }
 }
 
 impl SetWalkOperation {
@@ -414,68 +406,6 @@ impl SetWalkOperation {
     }
 }
 
-impl Operation for SetWalkOperation {
-    type Output = Walked;
-    type Error = BlobQueueError;
-
-    fn first(&mut self) -> Turn<Walked> {
-        let read = ReadRecordOperation::new(self.walk.set_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Walked> {
-        match self.step {
-            SetStep::Record => {
-                let view = result.child::<Option<DistributionView>, RecordError>()?;
-                self.record_read(view.map_err(failed)?)
-            }
-            SetStep::Bucket => self.bucket_read(result.child()?),
-            SetStep::Departed => {
-                (result.child::<bool, BootstrapError>()?).map_err(failed)?;
-                self.next_part()
-            }
-            SetStep::Clear => {
-                let all_read = (result.child::<bool, BootstrapError>()?).map_err(failed)?;
-                let outcome = match all_read {
-                    true => Outcome::Settled,
-                    false => Outcome::Waiting,
-                };
-                Ok(Next::Done((
-                    outcome,
-                    self.budget,
-                    std::mem::take(&mut self.moved),
-                )))
-            }
-            SetStep::Part => {
-                let (outcome, budget, moved) = result.child::<Walked, BlobQueueError>()??;
-                self.outcome = self.outcome.and(outcome);
-                self.budget = budget;
-                self.moved.extend(moved);
-                self.next_part()
-            }
-        }
-    }
-}
-
-fn read_cursor(key: Vec<u8>) -> IoCall {
-    IoCall::child(ReadCursorOperation::new(key))
-}
-
-fn cursor_answer(result: IoResult) -> Result<Option<BootstrapCursor>, BlobQueueError> {
-    (result.child::<Option<BootstrapCursor>, BootstrapError>()?).map_err(failed)
-}
-
-fn page_answer(result: IoResult) -> Result<PageProgress, BlobQueueError> {
-    (result.child::<PageProgress, BootstrapError>()?).map_err(failed)
-}
-
-#[derive(Debug, PartialEq)]
-enum FillStep {
-    Cursor,
-    Page,
-    Hand,
-}
-
 /// Walks one range for its new copy; when the walk ended, states the copy filled.
 #[derive(Debug, PartialEq)]
 struct FillRangeOperation {
@@ -486,39 +416,11 @@ struct FillRangeOperation {
     step: FillStep,
 }
 
-impl FillRangeOperation {
-    fn new(scope: Arc<WalkScope>, fill: RangeFill, budget: usize) -> Self {
-        Self {
-            scope,
-            fill,
-            budget,
-            now_ms: 0,
-            step: FillStep::Cursor,
-        }
-    }
-
-    fn range(&self) -> Option<&KeyRange> {
-        let ranges = &self.scope.snapshot.config.ranges;
-        ranges
-            .iter()
-            .find(|range| range.range_id == self.fill.range_id)
-    }
-
-    fn hand(&mut self, watermark: u64) -> Turn<Walked> {
-        let scope = self.scope.clone();
-        let range = self.range().ok_or(IoError::Unfinished)?;
-        let walk = scope.walk;
-        let statement = Statement::copy_filled(
-            walk.realm_id,
-            walk.set_id,
-            &scope.local,
-            &self.fill,
-            (range.epoch, watermark),
-        );
-        let hand = HandStatementOperation::new(scope.clone(), statement, self.fill.member_id);
-        self.step = FillStep::Hand;
-        Ok(Next::Call(IoCall::child(hand)))
-    }
+#[derive(Debug, PartialEq)]
+enum FillStep {
+    Cursor,
+    Page,
+    Hand,
 }
 
 impl Operation for FillRangeOperation {
@@ -586,12 +488,39 @@ impl Operation for FillRangeOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum MemberStep {
-    Cursor,
-    Seed,
-    Page,
-    Hand,
+impl FillRangeOperation {
+    fn new(scope: Arc<WalkScope>, fill: RangeFill, budget: usize) -> Self {
+        Self {
+            scope,
+            fill,
+            budget,
+            now_ms: 0,
+            step: FillStep::Cursor,
+        }
+    }
+
+    fn range(&self) -> Option<&KeyRange> {
+        let ranges = &self.scope.snapshot.config.ranges;
+        ranges
+            .iter()
+            .find(|range| range.range_id == self.fill.range_id)
+    }
+
+    fn hand(&mut self, watermark: u64) -> Turn<Walked> {
+        let scope = self.scope.clone();
+        let range = self.range().ok_or(IoError::Unfinished)?;
+        let walk = scope.walk;
+        let statement = Statement::copy_filled(
+            walk.realm_id,
+            walk.set_id,
+            &scope.local,
+            &self.fill,
+            (range.epoch, watermark),
+        );
+        let hand = HandStatementOperation::new(scope.clone(), statement, self.fill.member_id);
+        self.step = FillStep::Hand;
+        Ok(Next::Call(IoCall::child(hand)))
+    }
 }
 
 /// Walks the ranges this node publishes to a member; when every walk ended, states the
@@ -612,6 +541,66 @@ struct WalkMemberOperation {
     /// A range still waits for its jobs, so nothing is stated yet.
     blocked: bool,
     step: MemberStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum MemberStep {
+    Cursor,
+    Seed,
+    Page,
+    Hand,
+}
+
+impl Operation for WalkMemberOperation {
+    type Output = Walked;
+    type Error = BlobQueueError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<Walked> {
+        if self.ranges.is_empty() {
+            return Ok(Next::Done((Outcome::Settled, self.budget, Vec::new())));
+        }
+        let first = self.start % self.ranges.len();
+        self.order = (first..self.ranges.len()).chain(0..first).collect();
+        self.next_range()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Walked> {
+        match self.step {
+            MemberStep::Cursor => {
+                let intent = self.target.intent;
+                let own = cursor_answer(result)?.filter(|cursor| cursor.intent == intent);
+                if own.is_some() {
+                    return self.cursor_known(own);
+                }
+                let range = self.ranges[self.current].clone();
+                let seed = SeedChildOperation::new(self.scope.clone(), &self.target, range);
+                self.step = MemberStep::Seed;
+                Ok(Next::Call(IoCall::child(seed)))
+            }
+            MemberStep::Seed => {
+                let cursor = result.child::<Option<BootstrapCursor>, BlobQueueError>()??;
+                self.cursor_known(cursor)
+            }
+            MemberStep::Page => match page_answer(result)? {
+                PageProgress::Done { watermark } => {
+                    self.watermark = self.watermark.min(watermark);
+                    self.next_range()
+                }
+                PageProgress::Waiting | PageProgress::Queued(_) => {
+                    self.blocked = true;
+                    self.next_range()
+                }
+            },
+            MemberStep::Hand => {
+                let outcome = result.child::<Outcome, BlobQueueError>()??;
+                Ok(Next::Done((outcome, self.budget, self.moved())))
+            }
+        }
+    }
 }
 
 impl WalkMemberOperation {
@@ -713,65 +702,6 @@ impl WalkMemberOperation {
     }
 }
 
-impl Operation for WalkMemberOperation {
-    type Output = Walked;
-    type Error = BlobQueueError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn<Walked> {
-        if self.ranges.is_empty() {
-            return Ok(Next::Done((Outcome::Settled, self.budget, Vec::new())));
-        }
-        let first = self.start % self.ranges.len();
-        self.order = (first..self.ranges.len()).chain(0..first).collect();
-        self.next_range()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Walked> {
-        match self.step {
-            MemberStep::Cursor => {
-                let intent = self.target.intent;
-                let own = cursor_answer(result)?.filter(|cursor| cursor.intent == intent);
-                if own.is_some() {
-                    return self.cursor_known(own);
-                }
-                let range = self.ranges[self.current].clone();
-                let seed = SeedChildOperation::new(self.scope.clone(), &self.target, range);
-                self.step = MemberStep::Seed;
-                Ok(Next::Call(IoCall::child(seed)))
-            }
-            MemberStep::Seed => {
-                let cursor = result.child::<Option<BootstrapCursor>, BlobQueueError>()??;
-                self.cursor_known(cursor)
-            }
-            MemberStep::Page => match page_answer(result)? {
-                PageProgress::Done { watermark } => {
-                    self.watermark = self.watermark.min(watermark);
-                    self.next_range()
-                }
-                PageProgress::Waiting | PageProgress::Queued(_) => {
-                    self.blocked = true;
-                    self.next_range()
-                }
-            },
-            MemberStep::Hand => {
-                let outcome = result.child::<Outcome, BlobQueueError>()??;
-                Ok(Next::Done((outcome, self.budget, self.moved())))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum SeedStep {
-    Own,
-    Ancestor(Ulid),
-    Stored(Box<BootstrapCursor>),
-}
-
 /// A split child of a walked range continues from its ancestor's cursor instead of walking
 /// again from the start; the derived cursor is stored for the page that follows. Only a child
 /// without a cursor of its own is seeded, so an ancestor never resets its progress.
@@ -784,6 +714,42 @@ struct SeedChildOperation {
     /// Ancestors still to look at; a lineage never exceeds the retired ranges.
     left: usize,
     step: SeedStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum SeedStep {
+    Own,
+    Ancestor(Ulid),
+    Stored(Box<BootstrapCursor>),
+}
+
+impl Operation for SeedChildOperation {
+    type Output = Option<BootstrapCursor>;
+    type Error = BlobQueueError;
+
+    fn first(&mut self) -> Turn<Option<BootstrapCursor>> {
+        Ok(Next::Call(read_cursor(self.key(self.range.range_id))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Option<BootstrapCursor>> {
+        match std::mem::replace(&mut self.step, SeedStep::Own) {
+            SeedStep::Own => {
+                // A cursor of a former intent starts over in the page, never from an ancestor.
+                if cursor_answer(result)?.is_some() {
+                    return Ok(Next::Done(None));
+                }
+                self.read_ancestor(self.range.lineage)
+            }
+            SeedStep::Ancestor(id) => {
+                let cursor = cursor_answer(result)?;
+                self.ancestor_read(id, cursor)
+            }
+            SeedStep::Stored(child) => {
+                result.done()?;
+                Ok(Next::Done(Some(*child)))
+            }
+        }
+    }
 }
 
 impl SeedChildOperation {
@@ -833,35 +799,6 @@ impl SeedChildOperation {
     }
 }
 
-impl Operation for SeedChildOperation {
-    type Output = Option<BootstrapCursor>;
-    type Error = BlobQueueError;
-
-    fn first(&mut self) -> Turn<Option<BootstrapCursor>> {
-        Ok(Next::Call(read_cursor(self.key(self.range.range_id))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Option<BootstrapCursor>> {
-        match std::mem::replace(&mut self.step, SeedStep::Own) {
-            SeedStep::Own => {
-                // A cursor of a former intent starts over in the page, never from an ancestor.
-                if cursor_answer(result)?.is_some() {
-                    return Ok(Next::Done(None));
-                }
-                self.read_ancestor(self.range.lineage)
-            }
-            SeedStep::Ancestor(id) => {
-                let cursor = cursor_answer(result)?;
-                self.ancestor_read(id, cursor)
-            }
-            SeedStep::Stored(child) => {
-                result.done()?;
-                Ok(Next::Done(Some(*child)))
-            }
-        }
-    }
-}
-
 /// Signs a statement about the walks for a member and hands it to the publisher.
 #[derive(Debug, PartialEq)]
 struct HandStatementOperation {
@@ -869,17 +806,6 @@ struct HandStatementOperation {
     statement: Option<Statement>,
     member_id: Ulid,
     submitted: bool,
-}
-
-impl HandStatementOperation {
-    fn new(scope: Arc<WalkScope>, statement: Statement, member_id: Ulid) -> Self {
-        Self {
-            scope,
-            statement: Some(statement),
-            member_id,
-            submitted: false,
-        }
-    }
 }
 
 impl Operation for HandStatementOperation {
@@ -919,6 +845,80 @@ impl Operation for HandStatementOperation {
         let submit = SubmitOperation::new(self.scope.serving, publisher, signed);
         Ok(Next::Call(IoCall::child(submit)))
     }
+}
+
+impl HandStatementOperation {
+    fn new(scope: Arc<WalkScope>, statement: Statement, member_id: Ulid) -> Self {
+        Self {
+            scope,
+            statement: Some(statement),
+            member_id,
+            submitted: false,
+        }
+    }
+}
+
+/// What a drain left of one set's bootstraps on this node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Outcome {
+    /// Nothing is left to do; the set's row goes.
+    Settled,
+    /// A walk waits for its jobs or the drain's budget; the drain looks again soon.
+    Waiting,
+    /// The catch-up was stated; the record that makes the member ready settles the set.
+    Stated,
+}
+
+impl Outcome {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Waiting, _) | (_, Self::Waiting) => Self::Waiting,
+            (Self::Stated, _) | (_, Self::Stated) => Self::Stated,
+            (Self::Settled, Self::Settled) => Self::Settled,
+        }
+    }
+}
+
+/// One set's bootstraps as seen by this node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SetWalk {
+    realm_id: RealmId,
+    local: NodeId,
+    set_id: Ulid,
+}
+
+/// The record and the member of this node a set's walks run under.
+#[derive(Debug, PartialEq)]
+struct WalkScope {
+    walk: SetWalk,
+    serving: Option<(NodeId, RealmId)>,
+    snapshot: DistributionSnapshot,
+    local: DistributionMember,
+}
+
+fn failed(error: impl std::fmt::Display) -> BlobQueueError {
+    BlobQueueError::UnexpectedEvent(error.to_string())
+}
+
+fn catch_up_page(after: Option<Vec<u8>>, limit: usize) -> IoCall {
+    IoCall::Page {
+        space: CATCH_UP_KEYSPACE,
+        prefix: Key::from(Vec::new()),
+        after: after.map(Into::into),
+        limit,
+    }
+}
+
+fn read_cursor(key: Vec<u8>) -> IoCall {
+    IoCall::child(ReadCursorOperation::new(key))
+}
+
+fn cursor_answer(result: IoResult) -> Result<Option<BootstrapCursor>, BlobQueueError> {
+    (result.child::<Option<BootstrapCursor>, BootstrapError>()?).map_err(failed)
+}
+
+fn page_answer(result: IoResult) -> Result<PageProgress, BlobQueueError> {
+    (result.child::<PageProgress, BootstrapError>()?).map_err(failed)
 }
 
 #[cfg(test)]
