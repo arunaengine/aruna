@@ -36,17 +36,6 @@ const BUCKET_MEMORY: usize = 1024;
 /// The node state row that keeps the refresh position across restarts.
 const REFRESH_CURSOR_KEY: &[u8] = b"holder_refresh_cursor";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RefreshState {
-    Schedule,
-    ReadCursor,
-    ReadPage,
-    ReadOwners,
-    ReadBuckets,
-    Publish,
-    SaveCursor,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum RefreshHoldersError {
     #[error(transparent)]
@@ -89,6 +78,57 @@ pub struct RefreshHoldersOperation {
     /// Whether a bucket of this node is distributed.
     distributed: HashMap<String, bool>,
     refreshed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefreshState {
+    Schedule,
+    ReadCursor,
+    ReadPage,
+    ReadOwners,
+    ReadBuckets,
+    Publish,
+    SaveCursor,
+}
+
+impl Operation for RefreshHoldersOperation {
+    type Output = usize;
+    type Error = RefreshHoldersError;
+
+    fn first(&mut self) -> RefreshTurn {
+        let reset = Effect::Task(TaskEffect::ResetTimer {
+            key: TaskKey::RefreshBlobHolders,
+            after: Duration::from_millis(self.limits.holder_refresh_ms),
+        });
+        self.call(RefreshState::Schedule, reset.into())
+    }
+
+    fn next(&mut self, result: IoResult) -> RefreshTurn {
+        match self.state {
+            RefreshState::Schedule => self.timer_set(result.event()?),
+            RefreshState::ReadCursor => {
+                let cursor = result.value()?;
+                self.read_page(cursor.map(|value| Key::from(value.to_vec())))
+            }
+            RefreshState::ReadPage => {
+                let (values, next) = result.page()?;
+                self.page_read(values, next)
+            }
+            RefreshState::ReadOwners => {
+                let (values, next) = result.page()?;
+                self.owners_read(values, next.is_some())
+            }
+            RefreshState::ReadBuckets => self.buckets_read(result.values()?),
+            RefreshState::Publish => self.published(result.event()?),
+            RefreshState::SaveCursor => {
+                result.done()?;
+                match self.next_start.take() {
+                    Some(start) => self.read_page(Some(start)),
+                    None => Ok(Next::Done(self.refreshed)),
+                }
+            }
+        }
+    }
 }
 
 impl RefreshHoldersOperation {
@@ -257,46 +297,6 @@ impl RefreshHoldersOperation {
     }
 }
 
-impl Operation for RefreshHoldersOperation {
-    type Output = usize;
-    type Error = RefreshHoldersError;
-
-    fn first(&mut self) -> RefreshTurn {
-        let reset = Effect::Task(TaskEffect::ResetTimer {
-            key: TaskKey::RefreshBlobHolders,
-            after: Duration::from_millis(self.limits.holder_refresh_ms),
-        });
-        self.call(RefreshState::Schedule, reset.into())
-    }
-
-    fn next(&mut self, result: IoResult) -> RefreshTurn {
-        match self.state {
-            RefreshState::Schedule => self.timer_set(result.event()?),
-            RefreshState::ReadCursor => {
-                let cursor = result.value()?;
-                self.read_page(cursor.map(|value| Key::from(value.to_vec())))
-            }
-            RefreshState::ReadPage => {
-                let (values, next) = result.page()?;
-                self.page_read(values, next)
-            }
-            RefreshState::ReadOwners => {
-                let (values, next) = result.page()?;
-                self.owners_read(values, next.is_some())
-            }
-            RefreshState::ReadBuckets => self.buckets_read(result.values()?),
-            RefreshState::Publish => self.published(result.event()?),
-            RefreshState::SaveCursor => {
-                result.done()?;
-                match self.next_start.take() {
-                    Some(start) => self.read_page(Some(start)),
-                    None => Ok(Next::Done(self.refreshed)),
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum GetHoldersError {
     #[error(transparent)]
@@ -325,27 +325,6 @@ pub struct GetHoldersOperation {
     key: DhtKeyId,
     realm_id: RealmId,
     self_node_id: NodeId,
-}
-
-impl GetHoldersOperation {
-    pub fn new(blake3: [u8; 32], realm_id: RealmId, self_node_id: NodeId) -> Self {
-        Self {
-            key: DhtKeyId::from_bytes(blake3),
-            realm_id,
-            self_node_id,
-        }
-    }
-
-    fn holders(&self, values: Vec<DhtEntry>) -> Vec<NodeId> {
-        let mut holders = values
-            .into_iter()
-            .map(|entry| entry.node_id)
-            .filter(|node_id| *node_id != self.self_node_id)
-            .collect::<Vec<_>>();
-        holders.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-        holders.dedup();
-        holders
-    }
 }
 
 impl Operation for GetHoldersOperation {
@@ -379,6 +358,27 @@ impl Operation for GetHoldersOperation {
     }
 }
 
+impl GetHoldersOperation {
+    pub fn new(blake3: [u8; 32], realm_id: RealmId, self_node_id: NodeId) -> Self {
+        Self {
+            key: DhtKeyId::from_bytes(blake3),
+            realm_id,
+            self_node_id,
+        }
+    }
+
+    fn holders(&self, values: Vec<DhtEntry>) -> Vec<NodeId> {
+        let mut holders = values
+            .into_iter()
+            .map(|entry| entry.node_id)
+            .filter(|node_id| *node_id != self.self_node_id)
+            .collect::<Vec<_>>();
+        holders.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+        holders.dedup();
+        holders
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum HoldersStage {
     Config,
@@ -394,17 +394,6 @@ pub struct HoldersTimerOperation {
     node_id: NodeId,
     limits: RoCrateLimits,
     stage: HoldersStage,
-}
-
-impl HoldersTimerOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId, limits: RoCrateLimits) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            limits,
-            stage: HoldersStage::Config,
-        }
-    }
 }
 
 impl Operation for HoldersTimerOperation {
@@ -436,6 +425,17 @@ impl Operation for HoldersTimerOperation {
         self.stage = HoldersStage::Refresh;
         let refresh = RefreshHoldersOperation::new(self.realm_id, self.limits.clone());
         Ok(Next::Call(IoCall::child(refresh)))
+    }
+}
+
+impl HoldersTimerOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId, limits: RoCrateLimits) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            limits,
+            stage: HoldersStage::Config,
+        }
     }
 }
 
