@@ -23,12 +23,6 @@ use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::load_config::config_unavailable;
 
-#[derive(Debug, PartialEq)]
-enum ListStage {
-    Config,
-    Gather { partial: bool },
-}
-
 /// Gathers the group's audit trail from every eligible realm node within `wait` and merges the
 /// pages: its own keyspace while the realm authorizes it, the others over the control transport.
 /// Membership and its digest are eventual candidates, which each peer revalidates.
@@ -40,6 +34,40 @@ pub struct AuditListOperation {
     request: ListAuditRequest,
     wait: Duration,
     stage: ListStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum ListStage {
+    Config,
+    Gather { partial: bool },
+}
+
+impl Operation for AuditListOperation {
+    type Output = AuditAggregate;
+    type Error = ListAuditError;
+
+    fn first(&mut self) -> Result<Next<AuditAggregate>, ListAuditError> {
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AuditAggregate>, ListAuditError> {
+        match self.stage {
+            ListStage::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                self.gather(config.inspect_err(config_unavailable).ok())
+            }
+            ListStage::Gather { partial } => {
+                let mut aggregate = result.child::<AuditAggregate, ListAuditError>()??;
+                aggregate.partial |= partial;
+                if aggregate.partial {
+                    aggregate.next_cursor = None;
+                }
+                Ok(Next::Done(aggregate))
+            }
+        }
+    }
 }
 
 impl AuditListOperation {
@@ -142,41 +170,6 @@ impl AuditListOperation {
     }
 }
 
-impl Operation for AuditListOperation {
-    type Output = AuditAggregate;
-    type Error = ListAuditError;
-
-    fn first(&mut self) -> Result<Next<AuditAggregate>, ListAuditError> {
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AuditAggregate>, ListAuditError> {
-        match self.stage {
-            ListStage::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                self.gather(config.inspect_err(config_unavailable).ok())
-            }
-            ListStage::Gather { partial } => {
-                let mut aggregate = result.child::<AuditAggregate, ListAuditError>()??;
-                aggregate.partial |= partial;
-                if aggregate.partial {
-                    aggregate.next_cursor = None;
-                }
-                Ok(Next::Done(aggregate))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ServeStage {
-    Config,
-    Authorize,
-    Page,
-}
-
 /// Serves a peer's request for this node's local audit page after re-checking the caller's
 /// group-admin authority. `auth` is the caller the peer's forwarded token stands for.
 #[derive(Debug, PartialEq)]
@@ -188,20 +181,11 @@ pub struct ServeAuditOperation {
     stage: ServeStage,
 }
 
-impl ServeAuditOperation {
-    pub fn new(
-        (realm_id, local_node): (RealmId, NodeId),
-        auth: AuthContext,
-        request: AuditPageRequest,
-    ) -> Self {
-        Self {
-            realm_id,
-            local_node,
-            auth,
-            request,
-            stage: ServeStage::Config,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum ServeStage {
+    Config,
+    Authorize,
+    Page,
 }
 
 impl Operation for ServeAuditOperation {
@@ -266,6 +250,22 @@ impl Operation for ServeAuditOperation {
                 page.map(Next::Done)
                     .map_err(|_| MetadataReadError::Unavailable)
             }
+        }
+    }
+}
+
+impl ServeAuditOperation {
+    pub fn new(
+        (realm_id, local_node): (RealmId, NodeId),
+        auth: AuthContext,
+        request: AuditPageRequest,
+    ) -> Self {
+        Self {
+            realm_id,
+            local_node,
+            auth,
+            request,
+            stage: ServeStage::Config,
         }
     }
 }
