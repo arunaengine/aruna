@@ -67,6 +67,18 @@ use aruna_ops_identity::realm::mutate_placement::node_kind;
 /// How long a forwarded listing waits for the holder of a range.
 const HOLDER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Ranges one page of a distributed bucket's heads visits at most.
+const MAX_PAGE_RANGES: usize = 64;
+
+/// The node and realm a pull or listing is served on.
+pub type ServingNode = (NodeId, RealmId);
+
+/// Guard rows and receipt keys of one fenced write.
+type FenceRows = (
+    Vec<(&'static str, Key, Option<Value>)>,
+    Vec<(&'static str, Key)>,
+);
+
 /// Why a pull or listing operation ended without its answer: the refusal for the device, or a
 /// lost storage conflict the runner may retry.
 #[derive(Debug, PartialEq)]
@@ -100,48 +112,6 @@ impl From<IoError> for PullError {
     }
 }
 
-/// The node and realm a pull or listing is served on.
-pub type ServingNode = (NodeId, RealmId);
-
-/// A failed step whose cause the device need not know.
-fn unavailable<E>(_: E) -> SyncRefusal {
-    SyncRefusal::Unavailable
-}
-
-fn forward_refusal(error: ForwardAuthError) -> SyncRefusal {
-    match error {
-        ForwardAuthError::Unauthorized | ForwardAuthError::Forbidden => SyncRefusal::Unauthorized,
-        ForwardAuthError::Unavailable(_) => SyncRefusal::Unavailable,
-    }
-}
-
-/// The owner the device forwards for. A User peer is owner-bound, so the binding is checked
-/// rather than trusted; a pull carries no binding proof, so the owner's WRITE permission is the
-/// authority, exactly as for S3.
-fn caller(peer: NodeId, realm_id: RealmId, auth_token: AuthToken) -> IoCall {
-    IoCall::child(ForwardedCallerOperation::owner_token(
-        peer, realm_id, auth_token,
-    ))
-}
-
-fn called(result: IoResult) -> Result<AuthContext, SyncRefusal> {
-    let caller = result.child::<AuthContext, ForwardAuthError>();
-    caller
-        .map_err(|_| SyncRefusal::Unavailable)?
-        .map_err(forward_refusal)
-}
-
-/// The device may only ask for a version it serves itself: a peer must not make this node read
-/// another node's object under its own authority.
-fn own_source(peer: NodeId, request: &SyncPull) -> Result<(), SyncRefusal> {
-    match request.source.node_id == peer {
-        true => Ok(()),
-        false => Err(SyncRefusal::Invalid(
-            "a sync pull must name the requesting device".to_string(),
-        )),
-    }
-}
-
 /// The owner of a pull `peer` forwards, checked to name `peer` as its source.
 #[derive(Debug, PartialEq)]
 pub struct PullCallerOperation {
@@ -149,21 +119,6 @@ pub struct PullCallerOperation {
     realm_id: RealmId,
     auth_token: Option<AuthToken>,
     request: SyncPull,
-}
-
-impl PullCallerOperation {
-    pub fn new(
-        (peer, realm_id): (NodeId, RealmId),
-        auth_token: AuthToken,
-        request: SyncPull,
-    ) -> Self {
-        Self {
-            peer,
-            realm_id,
-            auth_token: Some(auth_token),
-            request,
-        }
-    }
 }
 
 impl Operation for PullCallerOperation {
@@ -182,19 +137,26 @@ impl Operation for PullCallerOperation {
     }
 }
 
+impl PullCallerOperation {
+    pub fn new(
+        (peer, realm_id): (NodeId, RealmId),
+        auth_token: AuthToken,
+        request: SyncPull,
+    ) -> Self {
+        Self {
+            peer,
+            realm_id,
+            auth_token: Some(auth_token),
+            request,
+        }
+    }
+}
+
 /// The version this device's exact source already produced here, if any. Its receipt commits
 /// with it, so a later unrelated write cannot make a replay mint a second copy.
 #[derive(Debug, PartialEq)]
 pub struct ReceiptOperation {
     key: Option<Key>,
-}
-
-impl ReceiptOperation {
-    pub fn new(request: &SyncPull) -> Self {
-        Self {
-            key: receipt_of(request).ok(),
-        }
-    }
 }
 
 impl Operation for ReceiptOperation {
@@ -215,10 +177,11 @@ impl Operation for ReceiptOperation {
     }
 }
 
-fn replay_ack(version_id: Ulid) -> SyncPullAck {
-    SyncPullAck {
-        version_id,
-        already_applied: true,
+impl ReceiptOperation {
+    pub fn new(request: &SyncPull) -> Self {
+        Self {
+            key: receipt_of(request).ok(),
+        }
     }
 }
 
@@ -231,15 +194,6 @@ pub enum Admission {
     Admitted(BucketInfo),
 }
 
-#[derive(Debug, PartialEq)]
-enum AdmitStage {
-    Receipt,
-    Bucket,
-    Guard(BucketInfo),
-    Route(BucketInfo),
-    Write(BucketInfo),
-}
-
 /// Admits one pull of the authorized owner: a replay answers with its receipt; otherwise the
 /// target bucket must exist, accept client writes, be coordinated here and be writable.
 #[derive(Debug, PartialEq)]
@@ -250,15 +204,13 @@ pub struct AdmitPullOperation {
     stage: AdmitStage,
 }
 
-impl AdmitPullOperation {
-    pub fn new(node_id: NodeId, auth: AuthContext, request: SyncPull) -> Self {
-        Self {
-            node_id,
-            auth,
-            request,
-            stage: AdmitStage::Receipt,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum AdmitStage {
+    Receipt,
+    Bucket,
+    Guard(BucketInfo),
+    Route(BucketInfo),
+    Write(BucketInfo),
 }
 
 impl Operation for AdmitPullOperation {
@@ -320,172 +272,22 @@ impl Operation for AdmitPullOperation {
 }
 
 impl AdmitPullOperation {
+    pub fn new(node_id: NodeId, auth: AuthContext, request: SyncPull) -> Self {
+        Self {
+            node_id,
+            auth,
+            request,
+            stage: AdmitStage::Receipt,
+        }
+    }
+}
+
+impl AdmitPullOperation {
     fn authorize(&mut self, bucket: BucketInfo) -> Result<Next<Admission>, PullError> {
         let check = write_authorization(&self.auth, self.node_id, &bucket, &self.request);
         self.stage = AdmitStage::Write(bucket);
         Ok(Next::Call(IoCall::child(check)))
     }
-}
-
-/// Reads the target bucket. Only a bucket that is really absent is `NotFound`: the drain parks
-/// that permanently, so a storage or decoding failure has to stay retryable instead.
-fn read_bucket(result: IoResult, bucket: &str) -> Result<BucketInfo, SyncRefusal> {
-    let read = result
-        .child::<BucketInfo, GetBucketError>()
-        .map_err(|_| SyncRefusal::Unavailable)?;
-    read.map_err(|error| {
-        debug!(error = %error, bucket = %bucket, "A sync pull could not read its target bucket");
-        bucket_refusal(error)
-    })
-}
-
-/// A pull writes like a client, so a bucket that is read-only for clients refuses it too.
-fn guard_refusal(error: BucketGuardError, bucket: &str) -> SyncRefusal {
-    match error {
-        BucketGuardError::ReadOnly(_) | BucketGuardError::TableBucket(_) => SyncRefusal::Forbidden,
-        error => {
-            debug!(error = %error, bucket = %bucket, "A sync pull could not check its target bucket");
-            SyncRefusal::Unavailable
-        }
-    }
-}
-
-/// Only the coordinator of the key's range writes a distributed bucket; the device takes the
-/// pull there, since the pull reads the device's bytes under its own peer identity.
-fn route_refusal(route: Result<WriteRoute, GuardError>) -> Result<(), SyncRefusal> {
-    match route {
-        Ok(WriteRoute::Local { .. }) => Ok(()),
-        Ok(WriteRoute::Forward { node_id, .. }) => Err(SyncRefusal::Coordinator(node_id)),
-        Err(
-            GuardError::RecordMissing(_)
-            | GuardError::Unreadable(_)
-            | GuardError::Route(
-                RouteError::Pending(_) | RouteError::Moving(_) | RouteError::StaleRange(_),
-            ),
-        ) => Err(SyncRefusal::Unavailable),
-        Err(error) => Err(SyncRefusal::Invalid(error.to_string())),
-    }
-}
-
-/// A bucket that is not there is permanent; everything else is this node's problem and must not
-/// park the device's upload.
-fn bucket_refusal(error: GetBucketError) -> SyncRefusal {
-    match error {
-        GetBucketError::NotFound => SyncRefusal::NotFound,
-        _ => SyncRefusal::Unavailable,
-    }
-}
-
-/// The WRITE check of a pull, judged as the put or delete it performs.
-fn write_authorization(
-    auth: &AuthContext,
-    node_id: NodeId,
-    bucket: &BucketInfo,
-    request: &SyncPull,
-) -> AuthorizeOperation {
-    let operation = match request.deleted {
-        true => "s3.DeleteObject",
-        false => "s3.PutObject",
-    };
-    let (bucket_name, key) = (&request.target_bucket, &request.target_key);
-    let path = object_permission_path(auth.realm_id, bucket.group_id, node_id, bucket_name, key);
-    authorization(auth, path, Permission::WRITE, operation)
-}
-
-/// The READ check of a listing, judged as the version listing an S3 client would make.
-fn read_authorization(
-    auth: &AuthContext,
-    node_id: NodeId,
-    group_id: GroupId,
-    bucket: &str,
-) -> AuthorizeOperation {
-    let path = bucket_permission_path(auth.realm_id, group_id, node_id, bucket);
-    authorization(auth, path, Permission::READ, "s3.ListObjectVersions")
-}
-
-/// The same boundary the equivalent S3 request passes: RBAC first, then the realm and group
-/// request policies. A pull is an ordinary write by the owner, so a policy that denies their
-/// put or delete denies this too.
-fn authorization(
-    auth: &AuthContext,
-    path: String,
-    permission: Permission,
-    operation: &'static str,
-) -> AuthorizeOperation {
-    let extras = PolicyRequestExtras::operation(operation);
-    AuthorizeOperation::new(auth.realm_id, auth, &path, &permission, extras)
-}
-
-type PullBody = BackendStream<Result<bytes::Bytes, StreamError>>;
-
-/// Why a device read failed. Bytes that do not answer for the hash the upload named are the
-/// request's own fault: retrying re-reads the same mismatch, so the row is parked for the owner
-/// instead. Everything else is infrastructure.
-fn read_refusal(error: &BaoReadError) -> SyncRefusal {
-    match error {
-        BaoReadError::Refused(BaoReadRefusal::HashMismatch) => SyncRefusal::Invalid(
-            "the device version no longer carries the bytes this pull named".to_string(),
-        ),
-        _ => SyncRefusal::Unavailable,
-    }
-}
-
-/// The device version a realm version came from and the device that published it. The local
-/// path stays on the device.
-fn pull_tags(request: &SyncPull) -> HashMap<String, String> {
-    HashMap::from([
-        (
-            SYNC_VERSION_TAG.to_string(),
-            request.source.version.to_string(),
-        ),
-        (
-            ORIGIN_DEVICE_TAG.to_string(),
-            request.source.node_id.to_string(),
-        ),
-    ])
-}
-
-/// An upload this node received from the authenticated device that published the version.
-fn pull_origin(node_id: NodeId, request: &SyncPull) -> VersionOrigin {
-    VersionOrigin::Upload {
-        node_id,
-        device: Some(request.source.node_id.to_string()),
-        client: Some(UploadClient::Device),
-    }
-}
-
-/// The receipt row of this device version: absent until the version or marker commits.
-pub fn receipt_of(request: &SyncPull) -> Result<Key, SyncRefusal> {
-    request
-        .receipt_key()
-        .map(Key::from)
-        .map_err(|error| SyncRefusal::Invalid(error.to_string()))
-}
-
-/// Guard rows and receipt keys of one fenced write.
-type FenceRows = (
-    Vec<(&'static str, Key, Option<Value>)>,
-    Vec<(&'static str, Key)>,
-);
-
-/// The receipt must still be absent in the write's transaction, which then records it.
-fn pull_fence(request: &SyncPull) -> Result<FenceRows, SyncRefusal> {
-    let key = receipt_of(request)?;
-    let space = SYNC_RECEIPT_KEYSPACE;
-    Ok((vec![(space, key.clone(), None)], vec![(space, key)]))
-}
-
-#[derive(Debug, PartialEq)]
-enum CommitStage {
-    Start,
-    Replay,
-    Deleted,
-    Read,
-    Routing(Box<PullBody>),
-    Quota(Box<PullBody>, RoutingSnapshot),
-    Written,
-    /// A step failed; an overlapping pull of the same version may have committed first.
-    Failed(SyncRefusal),
 }
 
 /// Commits one admitted pull as the owner's own write: a delete marker, or the device's exact
@@ -501,107 +303,22 @@ pub struct CommitPullOperation {
     stage: CommitStage,
 }
 
-type CommitTurn = Result<Next<SyncPullAck>, PullError>;
-
-impl CommitPullOperation {
-    /// `routing` is this node's storage routing, which the write is placed by.
-    pub fn new(
-        node: (NodeId, NodeRouting),
-        (auth, bucket): (AuthContext, BucketInfo),
-        request: SyncPull,
-        bytes_done: PullProgress,
-    ) -> Self {
-        Self {
-            node,
-            auth,
-            bucket,
-            request,
-            bytes_done,
-            stage: CommitStage::Start,
-        }
-    }
-
-    fn failed(&mut self, refusal: SyncRefusal) -> CommitTurn {
-        self.stage = CommitStage::Failed(refusal);
-        Ok(Next::Call(IoCall::child(ReceiptOperation::new(
-            &self.request,
-        ))))
-    }
-
-    fn delete(&mut self) -> CommitTurn {
-        let (guards, receipts) = match pull_fence(&self.request) {
-            Ok(fence) => fence,
-            Err(refusal) => return self.failed(refusal),
-        };
-        let input = DeleteObjectInput {
-            bucket: self.request.target_bucket.clone(),
-            key: self.request.target_key.clone(),
-            version_id: None,
-            group_id: self.bucket.group_id,
-            realm_id: self.auth.realm_id,
-            node_id: self.node.0,
-            deleted_by: self.auth.user_id,
-        };
-        // The marker carries the device version it came from, and the receipt committed with
-        // it makes a retried delete the same one.
-        let delete = DeleteObjectOperation::new(input)
-            .with_metadata(pull_tags(&self.request))
-            .with_fence(guards, receipts);
-        self.stage = CommitStage::Deleted;
-        Ok(Next::Call(IoCall::child(delete)))
-    }
-
-    fn read(&mut self) -> CommitTurn {
-        let read = BaoReadRequest {
-            auth_context: self.auth.clone(),
-            realm_id: self.auth.realm_id,
-            target: BaoReadTarget::ExactVersion(self.request.source.clone()),
-            expected_blake3: self.request.blake3,
-            metadata_only: false,
-            destination: None,
-            known_refs: Vec::new(),
-            range: None,
-            disallow_encrypted: false,
-        };
-        self.stage = CommitStage::Read;
-        let read = ManagedReadOperation::new(self.request.source.node_id, read);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn put(&mut self, blob: PullBody, routing: RoutingSnapshot, quota: Option<u64>) -> CommitTurn {
-        let (guards, receipts) = match pull_fence(&self.request) {
-            Ok(fence) => fence,
-            Err(refusal) => return self.failed(refusal),
-        };
-        let (auth, request) = (&self.auth, &self.request);
-        let node_id = self.node.0;
-        let put = PutObjectOperation::new(PutObjectConfig {
-            user_id: auth.user_id,
-            group_id: self.bucket.group_id,
-            realm_id: auth.realm_id,
-            node_id,
-            request: PutObjectInput {
-                bucket: request.target_bucket.clone(),
-                key: request.target_key.clone(),
-                content_length: Some(request.size),
-                body: Some(blob),
-            },
-            expected_checksums: Vec::new(),
-            checksum_type: None,
-            exists: false,
-            version_source: None,
-            preassigned_version_id: None,
-            quota_ceiling: quota,
-            routing,
-        })
-        .with_bucket_guard(self.bucket.clone())
-        .with_metadata(pull_tags(request))
-        .with_version_origin(Some(pull_origin(node_id, request)))
-        .with_fence(guards, receipts);
-        self.stage = CommitStage::Written;
-        Ok(Next::Call(IoCall::child(put)))
-    }
+#[derive(Debug, PartialEq)]
+enum CommitStage {
+    Start,
+    Replay,
+    Deleted,
+    Read,
+    Routing(Box<PullBody>),
+    Quota(Box<PullBody>, RoutingSnapshot),
+    Written,
+    /// A step failed; an overlapping pull of the same version may have committed first.
+    Failed(SyncRefusal),
 }
+
+type PullBody = BackendStream<Result<bytes::Bytes, StreamError>>;
+
+type CommitTurn = Result<Next<SyncPullAck>, PullError>;
 
 impl Operation for CommitPullOperation {
     type Output = SyncPullAck;
@@ -743,15 +460,105 @@ impl Operation for CommitPullOperation {
     }
 }
 
-/// Logs a refused pull and answers with the refusal.
-pub fn refused(peer: NodeId, request: &SyncPull, refusal: SyncRefusal) -> SyncRefusal {
-    let bucket = &request.target_bucket;
-    warn!(peer = %peer, bucket = %bucket, refusal = refusal_kind(&refusal), "Refused a synced-folder pull");
-    refusal
-}
+impl CommitPullOperation {
+    /// `routing` is this node's storage routing, which the write is placed by.
+    pub fn new(
+        node: (NodeId, NodeRouting),
+        (auth, bucket): (AuthContext, BucketInfo),
+        request: SyncPull,
+        bytes_done: PullProgress,
+    ) -> Self {
+        Self {
+            node,
+            auth,
+            bucket,
+            request,
+            bytes_done,
+            stage: CommitStage::Start,
+        }
+    }
 
-/// Ranges one page of a distributed bucket's heads visits at most.
-const MAX_PAGE_RANGES: usize = 64;
+    fn failed(&mut self, refusal: SyncRefusal) -> CommitTurn {
+        self.stage = CommitStage::Failed(refusal);
+        Ok(Next::Call(IoCall::child(ReceiptOperation::new(
+            &self.request,
+        ))))
+    }
+
+    fn delete(&mut self) -> CommitTurn {
+        let (guards, receipts) = match pull_fence(&self.request) {
+            Ok(fence) => fence,
+            Err(refusal) => return self.failed(refusal),
+        };
+        let input = DeleteObjectInput {
+            bucket: self.request.target_bucket.clone(),
+            key: self.request.target_key.clone(),
+            version_id: None,
+            group_id: self.bucket.group_id,
+            realm_id: self.auth.realm_id,
+            node_id: self.node.0,
+            deleted_by: self.auth.user_id,
+        };
+        // The marker carries the device version it came from, and the receipt committed with
+        // it makes a retried delete the same one.
+        let delete = DeleteObjectOperation::new(input)
+            .with_metadata(pull_tags(&self.request))
+            .with_fence(guards, receipts);
+        self.stage = CommitStage::Deleted;
+        Ok(Next::Call(IoCall::child(delete)))
+    }
+
+    fn read(&mut self) -> CommitTurn {
+        let read = BaoReadRequest {
+            auth_context: self.auth.clone(),
+            realm_id: self.auth.realm_id,
+            target: BaoReadTarget::ExactVersion(self.request.source.clone()),
+            expected_blake3: self.request.blake3,
+            metadata_only: false,
+            destination: None,
+            known_refs: Vec::new(),
+            range: None,
+            disallow_encrypted: false,
+        };
+        self.stage = CommitStage::Read;
+        let read = ManagedReadOperation::new(self.request.source.node_id, read);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn put(&mut self, blob: PullBody, routing: RoutingSnapshot, quota: Option<u64>) -> CommitTurn {
+        let (guards, receipts) = match pull_fence(&self.request) {
+            Ok(fence) => fence,
+            Err(refusal) => return self.failed(refusal),
+        };
+        let (auth, request) = (&self.auth, &self.request);
+        let node_id = self.node.0;
+        let put = PutObjectOperation::new(PutObjectConfig {
+            user_id: auth.user_id,
+            group_id: self.bucket.group_id,
+            realm_id: auth.realm_id,
+            node_id,
+            request: PutObjectInput {
+                bucket: request.target_bucket.clone(),
+                key: request.target_key.clone(),
+                content_length: Some(request.size),
+                body: Some(blob),
+            },
+            expected_checksums: Vec::new(),
+            checksum_type: None,
+            exists: false,
+            version_source: None,
+            preassigned_version_id: None,
+            quota_ceiling: quota,
+            routing,
+        })
+        .with_bucket_guard(self.bucket.clone())
+        .with_metadata(pull_tags(request))
+        .with_version_origin(Some(pull_origin(node_id, request)))
+        .with_fence(guards, receipts);
+        self.stage = CommitStage::Written;
+        Ok(Next::Call(IoCall::child(put)))
+    }
+}
 
 /// One device listing of a bucket's heads.
 #[derive(Clone, Debug, PartialEq)]
@@ -760,15 +567,6 @@ pub struct SetListing {
     pub prefix: String,
     pub cursor: Option<SyncListCursor>,
     pub limit: SyncPageLimit,
-}
-
-#[derive(Debug, PartialEq)]
-enum HeadsStage {
-    Caller,
-    Bucket,
-    Read(BucketInfo),
-    Plain,
-    Set,
 }
 
 /// One bounded listing of the current heads under a bucket prefix for the owner `peer` forwards.
@@ -784,28 +582,13 @@ pub struct ListHeadsOperation {
     stage: HeadsStage,
 }
 
-impl ListHeadsOperation {
-    pub fn new(
-        peer: NodeId,
-        node: ServingNode,
-        auth_token: AuthToken,
-        listing: SetListing,
-    ) -> Self {
-        Self {
-            peer,
-            node,
-            auth_token: Some(auth_token),
-            auth: None,
-            bucket: listing.bucket.clone(),
-            prefix: listing.prefix.clone(),
-            listing: Some(listing),
-            stage: HeadsStage::Caller,
-        }
-    }
-
-    fn listing(&mut self) -> Result<SetListing, SyncRefusal> {
-        self.listing.take().ok_or(SyncRefusal::Unavailable)
-    }
+#[derive(Debug, PartialEq)]
+enum HeadsStage {
+    Caller,
+    Bucket,
+    Read(BucketInfo),
+    Plain,
+    Set,
 }
 
 type HeadsTurn = Result<Next<SyncVersionPage>, PullError>;
@@ -886,13 +669,28 @@ impl Operation for ListHeadsOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum SetStage {
-    View,
-    Fence(DistributionView),
-    Range,
-    Holder,
-    Forwarded(NodeId),
+impl ListHeadsOperation {
+    pub fn new(
+        peer: NodeId,
+        node: ServingNode,
+        auth_token: AuthToken,
+        listing: SetListing,
+    ) -> Self {
+        Self {
+            peer,
+            node,
+            auth_token: Some(auth_token),
+            auth: None,
+            bucket: listing.bucket.clone(),
+            prefix: listing.prefix.clone(),
+            listing: Some(listing),
+            stage: HeadsStage::Caller,
+        }
+    }
+
+    fn listing(&mut self) -> Result<SetListing, SyncRefusal> {
+        self.listing.take().ok_or(SyncRefusal::Unavailable)
+    }
 }
 
 /// One page of a distributed bucket's heads in key order, range by range from this member's
@@ -913,6 +711,90 @@ pub struct SetHeadsOperation {
     version_marker: Option<Ulid>,
     heads: Vec<RemoteHead>,
     stage: SetStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum SetStage {
+    View,
+    Fence(DistributionView),
+    Range,
+    Holder,
+    Forwarded(NodeId),
+}
+
+impl Operation for SetHeadsOperation {
+    type Output = SyncVersionPage;
+    type Error = PullError;
+
+    fn first(&mut self) -> HeadsTurn {
+        Ok(Next::Call(IoCall::child(bound_view(&self.binding))))
+    }
+
+    fn next(&mut self, result: IoResult) -> HeadsTurn {
+        match std::mem::replace(&mut self.stage, SetStage::Range) {
+            SetStage::View => {
+                let view = result
+                    .child::<DistributionView, GuardError>()
+                    .map_err(unavailable)?;
+                let view = view.map_err(unavailable)?;
+                self.stage = SetStage::Fence(view);
+                Ok(Next::Call(IoCall::child(local_fence(self.binding.set_id))))
+            }
+            SetStage::Fence(view) => {
+                let fence = result
+                    .child::<LocalFence, GuardError>()
+                    .map_err(unavailable)?;
+                self.fence = fence.map_err(unavailable)?;
+                let start = self.marker.clone().unwrap_or_default();
+                let prefix = self.prefix().unwrap_or_default();
+                let listed = view.snapshot().listed_ranges(&prefix).into_iter();
+                self.ranges = listed
+                    .filter(|range| {
+                        range
+                            .upper
+                            .as_deref()
+                            .is_none_or(|upper| start.as_str() < upper)
+                    })
+                    .cloned()
+                    .collect();
+                self.view = Some(view);
+                self.range()
+            }
+            SetStage::Range => {
+                let listed = result.child::<ListVersionsResult, InventoryVersionsError>();
+                let listed = listed.map_err(unavailable)?.map_err(unavailable)?;
+                let prefix = self.listing.prefix.clone();
+                let heads = listed
+                    .items
+                    .iter()
+                    .filter_map(|item| head_of(item, &prefix));
+                self.heads.extend(heads);
+                if listed.is_truncated {
+                    let next = SyncListCursor {
+                        key: listed.next_key_marker.unwrap_or_default(),
+                        version_id: listed.next_version_marker,
+                    };
+                    return self.page(Some(next));
+                }
+                self.range()
+            }
+            SetStage::Holder => {
+                let config = result
+                    .child::<RealmConfigDocument, GetConfigError>()
+                    .map_err(unavailable)?;
+                let config = config
+                    .inspect_err(aruna_ops_identity::realm::load_config::config_unavailable)
+                    .map_err(unavailable)?;
+                self.holder(config)
+            }
+            SetStage::Forwarded(holder) => match peer_reply(holder, result).map_err(unavailable)? {
+                Ok(MetadataTransportMessage::ForwardedVersions { result }) => {
+                    Ok(Next::Done(result?))
+                }
+                _ => Err(SyncRefusal::Unavailable.into()),
+            },
+        }
+    }
 }
 
 impl SetHeadsOperation {
@@ -1032,79 +914,197 @@ impl SetHeadsOperation {
     }
 }
 
-impl Operation for SetHeadsOperation {
-    type Output = SyncVersionPage;
-    type Error = PullError;
+/// The receipt row of this device version: absent until the version or marker commits.
+pub fn receipt_of(request: &SyncPull) -> Result<Key, SyncRefusal> {
+    request
+        .receipt_key()
+        .map(Key::from)
+        .map_err(|error| SyncRefusal::Invalid(error.to_string()))
+}
 
-    fn first(&mut self) -> HeadsTurn {
-        Ok(Next::Call(IoCall::child(bound_view(&self.binding))))
+/// Logs a refused pull and answers with the refusal.
+pub fn refused(peer: NodeId, request: &SyncPull, refusal: SyncRefusal) -> SyncRefusal {
+    let bucket = &request.target_bucket;
+    warn!(peer = %peer, bucket = %bucket, refusal = refusal_kind(&refusal), "Refused a synced-folder pull");
+    refusal
+}
+
+/// A failed step whose cause the device need not know.
+fn unavailable<E>(_: E) -> SyncRefusal {
+    SyncRefusal::Unavailable
+}
+
+/// The owner the device forwards for. A User peer is owner-bound, so the binding is checked
+/// rather than trusted; a pull carries no binding proof, so the owner's WRITE permission is the
+/// authority, exactly as for S3.
+fn caller(peer: NodeId, realm_id: RealmId, auth_token: AuthToken) -> IoCall {
+    IoCall::child(ForwardedCallerOperation::owner_token(
+        peer, realm_id, auth_token,
+    ))
+}
+
+fn called(result: IoResult) -> Result<AuthContext, SyncRefusal> {
+    let caller = result.child::<AuthContext, ForwardAuthError>();
+    caller
+        .map_err(|_| SyncRefusal::Unavailable)?
+        .map_err(forward_refusal)
+}
+
+fn forward_refusal(error: ForwardAuthError) -> SyncRefusal {
+    match error {
+        ForwardAuthError::Unauthorized | ForwardAuthError::Forbidden => SyncRefusal::Unauthorized,
+        ForwardAuthError::Unavailable(_) => SyncRefusal::Unavailable,
     }
+}
 
-    fn next(&mut self, result: IoResult) -> HeadsTurn {
-        match std::mem::replace(&mut self.stage, SetStage::Range) {
-            SetStage::View => {
-                let view = result
-                    .child::<DistributionView, GuardError>()
-                    .map_err(unavailable)?;
-                let view = view.map_err(unavailable)?;
-                self.stage = SetStage::Fence(view);
-                Ok(Next::Call(IoCall::child(local_fence(self.binding.set_id))))
-            }
-            SetStage::Fence(view) => {
-                let fence = result
-                    .child::<LocalFence, GuardError>()
-                    .map_err(unavailable)?;
-                self.fence = fence.map_err(unavailable)?;
-                let start = self.marker.clone().unwrap_or_default();
-                let prefix = self.prefix().unwrap_or_default();
-                let listed = view.snapshot().listed_ranges(&prefix).into_iter();
-                self.ranges = listed
-                    .filter(|range| {
-                        range
-                            .upper
-                            .as_deref()
-                            .is_none_or(|upper| start.as_str() < upper)
-                    })
-                    .cloned()
-                    .collect();
-                self.view = Some(view);
-                self.range()
-            }
-            SetStage::Range => {
-                let listed = result.child::<ListVersionsResult, InventoryVersionsError>();
-                let listed = listed.map_err(unavailable)?.map_err(unavailable)?;
-                let prefix = self.listing.prefix.clone();
-                let heads = listed
-                    .items
-                    .iter()
-                    .filter_map(|item| head_of(item, &prefix));
-                self.heads.extend(heads);
-                if listed.is_truncated {
-                    let next = SyncListCursor {
-                        key: listed.next_key_marker.unwrap_or_default(),
-                        version_id: listed.next_version_marker,
-                    };
-                    return self.page(Some(next));
-                }
-                self.range()
-            }
-            SetStage::Holder => {
-                let config = result
-                    .child::<RealmConfigDocument, GetConfigError>()
-                    .map_err(unavailable)?;
-                let config = config
-                    .inspect_err(aruna_ops_identity::realm::load_config::config_unavailable)
-                    .map_err(unavailable)?;
-                self.holder(config)
-            }
-            SetStage::Forwarded(holder) => match peer_reply(holder, result).map_err(unavailable)? {
-                Ok(MetadataTransportMessage::ForwardedVersions { result }) => {
-                    Ok(Next::Done(result?))
-                }
-                _ => Err(SyncRefusal::Unavailable.into()),
-            },
+/// The device may only ask for a version it serves itself: a peer must not make this node read
+/// another node's object under its own authority.
+fn own_source(peer: NodeId, request: &SyncPull) -> Result<(), SyncRefusal> {
+    match request.source.node_id == peer {
+        true => Ok(()),
+        false => Err(SyncRefusal::Invalid(
+            "a sync pull must name the requesting device".to_string(),
+        )),
+    }
+}
+
+fn replay_ack(version_id: Ulid) -> SyncPullAck {
+    SyncPullAck {
+        version_id,
+        already_applied: true,
+    }
+}
+
+/// Reads the target bucket. Only a bucket that is really absent is `NotFound`: the drain parks
+/// that permanently, so a storage or decoding failure has to stay retryable instead.
+fn read_bucket(result: IoResult, bucket: &str) -> Result<BucketInfo, SyncRefusal> {
+    let read = result
+        .child::<BucketInfo, GetBucketError>()
+        .map_err(|_| SyncRefusal::Unavailable)?;
+    read.map_err(|error| {
+        debug!(error = %error, bucket = %bucket, "A sync pull could not read its target bucket");
+        bucket_refusal(error)
+    })
+}
+
+/// A pull writes like a client, so a bucket that is read-only for clients refuses it too.
+fn guard_refusal(error: BucketGuardError, bucket: &str) -> SyncRefusal {
+    match error {
+        BucketGuardError::ReadOnly(_) | BucketGuardError::TableBucket(_) => SyncRefusal::Forbidden,
+        error => {
+            debug!(error = %error, bucket = %bucket, "A sync pull could not check its target bucket");
+            SyncRefusal::Unavailable
         }
     }
+}
+
+/// Only the coordinator of the key's range writes a distributed bucket; the device takes the
+/// pull there, since the pull reads the device's bytes under its own peer identity.
+fn route_refusal(route: Result<WriteRoute, GuardError>) -> Result<(), SyncRefusal> {
+    match route {
+        Ok(WriteRoute::Local { .. }) => Ok(()),
+        Ok(WriteRoute::Forward { node_id, .. }) => Err(SyncRefusal::Coordinator(node_id)),
+        Err(
+            GuardError::RecordMissing(_)
+            | GuardError::Unreadable(_)
+            | GuardError::Route(
+                RouteError::Pending(_) | RouteError::Moving(_) | RouteError::StaleRange(_),
+            ),
+        ) => Err(SyncRefusal::Unavailable),
+        Err(error) => Err(SyncRefusal::Invalid(error.to_string())),
+    }
+}
+
+/// A bucket that is not there is permanent; everything else is this node's problem and must not
+/// park the device's upload.
+fn bucket_refusal(error: GetBucketError) -> SyncRefusal {
+    match error {
+        GetBucketError::NotFound => SyncRefusal::NotFound,
+        _ => SyncRefusal::Unavailable,
+    }
+}
+
+/// The WRITE check of a pull, judged as the put or delete it performs.
+fn write_authorization(
+    auth: &AuthContext,
+    node_id: NodeId,
+    bucket: &BucketInfo,
+    request: &SyncPull,
+) -> AuthorizeOperation {
+    let operation = match request.deleted {
+        true => "s3.DeleteObject",
+        false => "s3.PutObject",
+    };
+    let (bucket_name, key) = (&request.target_bucket, &request.target_key);
+    let path = object_permission_path(auth.realm_id, bucket.group_id, node_id, bucket_name, key);
+    authorization(auth, path, Permission::WRITE, operation)
+}
+
+/// The READ check of a listing, judged as the version listing an S3 client would make.
+fn read_authorization(
+    auth: &AuthContext,
+    node_id: NodeId,
+    group_id: GroupId,
+    bucket: &str,
+) -> AuthorizeOperation {
+    let path = bucket_permission_path(auth.realm_id, group_id, node_id, bucket);
+    authorization(auth, path, Permission::READ, "s3.ListObjectVersions")
+}
+
+/// The same boundary the equivalent S3 request passes: RBAC first, then the realm and group
+/// request policies. A pull is an ordinary write by the owner, so a policy that denies their
+/// put or delete denies this too.
+fn authorization(
+    auth: &AuthContext,
+    path: String,
+    permission: Permission,
+    operation: &'static str,
+) -> AuthorizeOperation {
+    let extras = PolicyRequestExtras::operation(operation);
+    AuthorizeOperation::new(auth.realm_id, auth, &path, &permission, extras)
+}
+
+/// Why a device read failed. Bytes that do not answer for the hash the upload named are the
+/// request's own fault: retrying re-reads the same mismatch, so the row is parked for the owner
+/// instead. Everything else is infrastructure.
+fn read_refusal(error: &BaoReadError) -> SyncRefusal {
+    match error {
+        BaoReadError::Refused(BaoReadRefusal::HashMismatch) => SyncRefusal::Invalid(
+            "the device version no longer carries the bytes this pull named".to_string(),
+        ),
+        _ => SyncRefusal::Unavailable,
+    }
+}
+
+/// The device version a realm version came from and the device that published it. The local
+/// path stays on the device.
+fn pull_tags(request: &SyncPull) -> HashMap<String, String> {
+    HashMap::from([
+        (
+            SYNC_VERSION_TAG.to_string(),
+            request.source.version.to_string(),
+        ),
+        (
+            ORIGIN_DEVICE_TAG.to_string(),
+            request.source.node_id.to_string(),
+        ),
+    ])
+}
+
+/// An upload this node received from the authenticated device that published the version.
+fn pull_origin(node_id: NodeId, request: &SyncPull) -> VersionOrigin {
+    VersionOrigin::Upload {
+        node_id,
+        device: Some(request.source.node_id.to_string()),
+        client: Some(UploadClient::Device),
+    }
+}
+
+/// The receipt must still be absent in the write's transaction, which then records it.
+fn pull_fence(request: &SyncPull) -> Result<FenceRows, SyncRefusal> {
+    let key = receipt_of(request)?;
+    let space = SYNC_RECEIPT_KEYSPACE;
+    Ok((vec![(space, key.clone(), None)], vec![(space, key)]))
 }
 
 /// The listing prefix a bound folder maps to, always ending in a separator so a sibling
