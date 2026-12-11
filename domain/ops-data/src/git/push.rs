@@ -26,31 +26,11 @@ use super::publish::PublishRecordOperation;
 use super::state::reduce;
 use super::{GitError, objects, records};
 
-type Document = MetadataRegistryRecord;
-
 const MAX_ITEMS: usize = 100_000;
 
 /// The request and pack of a push body.
 pub fn decode(body: Bytes) -> Result<(PushRequest, Bytes), GitError> {
     decode_push(body).ok_or(GitError::Invalid)
-}
-
-fn objects_in(pack: &[u8]) -> u32 {
-    pack.get(8..12)
-        .and_then(|count| <[u8; 4]>::try_from(count).ok())
-        .map_or(0, u32::from_be_bytes)
-}
-
-/// What the pending call of accepting a push answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AcceptStep {
-    Open,
-    Key,
-    Scan,
-    Served,
-    Copy,
-    Sequence,
-    Publish,
 }
 
 /// Runs inside the receive hook of a push that already holds the repository, so it must not
@@ -99,7 +79,57 @@ pub struct AcceptPushOperation {
     merge: Option<PendingMerge>,
 }
 
+/// What the pending call of accepting a push answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AcceptStep {
+    Open,
+    Key,
+    Scan,
+    Served,
+    Copy,
+    Sequence,
+    Publish,
+}
+
 type AcceptTurn = Result<Next<GitRecord>, GitError>;
+
+type Document = MetadataRegistryRecord;
+
+impl Operation for AcceptPushOperation {
+    type Output = GitRecord;
+    type Error = GitError;
+
+    fn first(&mut self) -> AcceptTurn {
+        let open = self.open.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(open)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AcceptTurn {
+        match self.step {
+            AcceptStep::Open => {
+                self.document = Some(result.child::<Repository, GitError>()??.0);
+                self.step = AcceptStep::Key;
+                Ok(Next::Call(push_key_call(self.id, &self.proof)))
+            }
+            AcceptStep::Key => self.key_checked(push_key_answer(result)?),
+            AcceptStep::Scan => {
+                let records = result.child::<Vec<GitRecord>, GitError>()??;
+                self.state = Some(reduce(&records, &Ancestry::new()).0);
+                self.step = AcceptStep::Served;
+                Ok(Next::Call(served_call(self.id)))
+            }
+            AcceptStep::Served => self.check_refs(served_answer(result)?),
+            AcceptStep::Copy => {
+                let copy = result.child::<Option<StoredObject>, GitError>()??;
+                let valid = self.asked.take().ok_or(IoError::Unfinished)?;
+                self.keep(copy, valid)?;
+                self.next_object()
+            }
+            AcceptStep::Sequence => self.publish(Some(sequence_answer(result)?)),
+            AcceptStep::Publish => Ok(Next::Done(result.child::<GitRecord, GitError>()??)),
+        }
+    }
+}
 
 impl AcceptPushOperation {
     fn key_checked(&mut self, valid: bool) -> AcceptTurn {
@@ -199,39 +229,98 @@ impl AcceptPushOperation {
     }
 }
 
-impl Operation for AcceptPushOperation {
+/// Like [`record_publish`] for a pack this node made itself, outside a Git transfer: its cache
+/// holds the objects already. A push must not use it, since the transfer holds the repository.
+pub(super) fn record_made(
+    node: Option<NodeId>,
+    auth: &AuthContext,
+    document: &Document,
+    refs: Vec<RefUpdate>,
+    written: (Bytes, Vec<StoredObject>),
+    (made, merge): (Vec<String>, Option<PendingMerge>),
+) -> RecordMadeOperation {
+    RecordMadeOperation {
+        node,
+        auth: auth.clone(),
+        document: document.clone(),
+        refs,
+        written: Some(written),
+        made,
+        merge,
+        step: MadeStep::Sequence,
+        record: None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct RecordMadeOperation {
+    node: Option<NodeId>,
+    auth: AuthContext,
+    document: Document,
+    refs: Vec<RefUpdate>,
+    written: Option<(Bytes, Vec<StoredObject>)>,
+    made: Vec<String>,
+    merge: Option<PendingMerge>,
+    step: MadeStep,
+    record: Option<GitRecord>,
+}
+
+/// What the pending call of recording a made pack answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MadeStep {
+    Sequence,
+    Publish,
+    Mark,
+}
+
+impl Operation for RecordMadeOperation {
     type Output = GitRecord;
     type Error = GitError;
 
-    fn first(&mut self) -> AcceptTurn {
-        let open = self.open.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(open)))
+    fn first(&mut self) -> Result<Next<GitRecord>, GitError> {
+        match self.merge {
+            Some(_) => Ok(Next::Call(sequence_call())),
+            None => self.publish(None),
+        }
     }
 
-    fn next(&mut self, result: IoResult) -> AcceptTurn {
+    fn next(&mut self, result: IoResult) -> Result<Next<GitRecord>, GitError> {
         match self.step {
-            AcceptStep::Open => {
-                self.document = Some(result.child::<Repository, GitError>()??.0);
-                self.step = AcceptStep::Key;
-                Ok(Next::Call(push_key_call(self.id, &self.proof)))
+            MadeStep::Sequence => self.publish(Some(sequence_answer(result)?)),
+            MadeStep::Publish => {
+                let record = result.child::<GitRecord, GitError>()??;
+                let GitChange::Objects {
+                    pack: Some(pack), ..
+                } = &record.change
+                else {
+                    return Ok(Next::Done(record));
+                };
+                let mark = objects::mark_imported((record.document_id, self.auth.user_id), pack);
+                self.record = Some(record);
+                self.step = MadeStep::Mark;
+                Ok(Next::Call(IoCall::child(mark)))
             }
-            AcceptStep::Key => self.key_checked(push_key_answer(result)?),
-            AcceptStep::Scan => {
-                let records = result.child::<Vec<GitRecord>, GitError>()??;
-                self.state = Some(reduce(&records, &Ancestry::new()).0);
-                self.step = AcceptStep::Served;
-                Ok(Next::Call(served_call(self.id)))
+            MadeStep::Mark => {
+                result.child::<(), IoError>()?.ok();
+                Ok(Next::Done(self.record.take().ok_or(IoError::Unfinished)?))
             }
-            AcceptStep::Served => self.check_refs(served_answer(result)?),
-            AcceptStep::Copy => {
-                let copy = result.child::<Option<StoredObject>, GitError>()??;
-                let valid = self.asked.take().ok_or(IoError::Unfinished)?;
-                self.keep(copy, valid)?;
-                self.next_object()
-            }
-            AcceptStep::Sequence => self.publish(Some(sequence_answer(result)?)),
-            AcceptStep::Publish => Ok(Next::Done(result.child::<GitRecord, GitError>()??)),
         }
+    }
+}
+
+impl RecordMadeOperation {
+    fn publish(&mut self, sequence: Option<Ulid>) -> Result<Next<GitRecord>, GitError> {
+        let merge = self.merge.take().zip(sequence);
+        let publish = record_publish(
+            self.node,
+            &self.auth,
+            &self.document,
+            std::mem::take(&mut self.refs),
+            self.written.take().ok_or(IoError::Unfinished)?,
+            (std::mem::take(&mut self.made), merge),
+        )?;
+        self.step = MadeStep::Publish;
+        Ok(Next::Call(IoCall::child(publish)))
     }
 }
 
@@ -289,99 +378,10 @@ pub(super) fn record_publish(
     ))
 }
 
-/// What the pending call of recording a made pack answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MadeStep {
-    Sequence,
-    Publish,
-    Mark,
-}
-
-/// Like [`record_publish`] for a pack this node made itself, outside a Git transfer: its cache
-/// holds the objects already. A push must not use it, since the transfer holds the repository.
-pub(super) fn record_made(
-    node: Option<NodeId>,
-    auth: &AuthContext,
-    document: &Document,
-    refs: Vec<RefUpdate>,
-    written: (Bytes, Vec<StoredObject>),
-    (made, merge): (Vec<String>, Option<PendingMerge>),
-) -> RecordMadeOperation {
-    RecordMadeOperation {
-        node,
-        auth: auth.clone(),
-        document: document.clone(),
-        refs,
-        written: Some(written),
-        made,
-        merge,
-        step: MadeStep::Sequence,
-        record: None,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct RecordMadeOperation {
-    node: Option<NodeId>,
-    auth: AuthContext,
-    document: Document,
-    refs: Vec<RefUpdate>,
-    written: Option<(Bytes, Vec<StoredObject>)>,
-    made: Vec<String>,
-    merge: Option<PendingMerge>,
-    step: MadeStep,
-    record: Option<GitRecord>,
-}
-
-impl RecordMadeOperation {
-    fn publish(&mut self, sequence: Option<Ulid>) -> Result<Next<GitRecord>, GitError> {
-        let merge = self.merge.take().zip(sequence);
-        let publish = record_publish(
-            self.node,
-            &self.auth,
-            &self.document,
-            std::mem::take(&mut self.refs),
-            self.written.take().ok_or(IoError::Unfinished)?,
-            (std::mem::take(&mut self.made), merge),
-        )?;
-        self.step = MadeStep::Publish;
-        Ok(Next::Call(IoCall::child(publish)))
-    }
-}
-
-impl Operation for RecordMadeOperation {
-    type Output = GitRecord;
-    type Error = GitError;
-
-    fn first(&mut self) -> Result<Next<GitRecord>, GitError> {
-        match self.merge {
-            Some(_) => Ok(Next::Call(sequence_call())),
-            None => self.publish(None),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<GitRecord>, GitError> {
-        match self.step {
-            MadeStep::Sequence => self.publish(Some(sequence_answer(result)?)),
-            MadeStep::Publish => {
-                let record = result.child::<GitRecord, GitError>()??;
-                let GitChange::Objects {
-                    pack: Some(pack), ..
-                } = &record.change
-                else {
-                    return Ok(Next::Done(record));
-                };
-                let mark = objects::mark_imported((record.document_id, self.auth.user_id), pack);
-                self.record = Some(record);
-                self.step = MadeStep::Mark;
-                Ok(Next::Call(IoCall::child(mark)))
-            }
-            MadeStep::Mark => {
-                result.child::<(), IoError>()?.ok();
-                Ok(Next::Done(self.record.take().ok_or(IoError::Unfinished)?))
-            }
-        }
-    }
+fn objects_in(pack: &[u8]) -> u32 {
+    pack.get(8..12)
+        .and_then(|count| <[u8; 4]>::try_from(count).ok())
+        .map_or(0, u32::from_be_bytes)
 }
 
 #[cfg(test)]
