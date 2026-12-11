@@ -27,6 +27,19 @@ use aruna_ops_data::connectors::get_connector::{
     GetSourceError, GetSourceInput, GetSourceOperation, GetSourceResult,
 };
 
+type Turn = Result<Next<JobRunOutcome>, StagingStoreError>;
+
+/// Walks a staging job to its end. A cancel or shutdown is checked before every step, and a
+/// failure of a table import while the job stops is that stop's outcome and spends no attempt.
+#[derive(Debug, PartialEq)]
+pub struct StagingJobOperation {
+    run: StagingRun,
+    checkpoint: Option<StagingJobCheckpoint>,
+    ahead: Option<Ahead>,
+    gzip: Option<GzipStream>,
+    step: Step,
+}
+
 #[derive(Debug, PartialEq)]
 enum Step {
     Read,
@@ -56,15 +69,138 @@ enum Ending {
     Failed(JobRunOutcome),
 }
 
-/// Walks a staging job to its end. A cancel or shutdown is checked before every step, and a
-/// failure of a table import while the job stops is that stop's outcome and spends no attempt.
-#[derive(Debug, PartialEq)]
-pub struct StagingJobOperation {
-    run: StagingRun,
-    checkpoint: Option<StagingJobCheckpoint>,
-    ahead: Option<Ahead>,
-    gzip: Option<GzipStream>,
-    step: Step,
+impl Operation for StagingJobOperation {
+    type Output = JobRunOutcome;
+    type Error = StagingStoreError;
+
+    fn first(&mut self) -> Turn {
+        if self.run.spec.strategy == StagingStrategy::Sync {
+            return self.end(permanent("sync is not a staging job strategy"));
+        }
+        Ok(Next::Call(main_read(self.run.job_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Stops) {
+            Step::Read => {
+                let stored = match decode_main(result) {
+                    Ok(stored) => stored,
+                    Err(error) => return self.end(retryable(error.to_string())),
+                };
+                let checkpoint = stored.unwrap_or_else(|| initial_checkpoint(&self.run.spec));
+                let flat_known = checkpoint.flat.is_some();
+                self.checkpoint = Some(checkpoint);
+                if flat_known {
+                    return self.commit(Step::Seed);
+                }
+                self.step = Step::Connector;
+                let spec = &self.run.spec;
+                Ok(Next::Call(IoCall::child(GetSourceOperation::new(
+                    GetSourceInput {
+                        group_id: spec.group_id,
+                        connector_id: spec.connector_id,
+                    },
+                ))))
+            }
+            Step::Connector => match result.child::<GetSourceResult, GetSourceError>()? {
+                Ok(source) => {
+                    let mut checkpoint = self.take_checkpoint()?;
+                    checkpoint.flat = Some(source.connector.kind.lists_flat());
+                    self.checkpoint = Some(checkpoint);
+                    self.commit(Step::Seed)
+                }
+                Err(error) => self.clear(Ending::Failed(permanent(error.to_string()))),
+            },
+            Step::Seed => match committed(result) {
+                Ok(()) => Ok(self.turn()),
+                Err(error) => self.end(retryable(error)),
+            },
+            Step::Stops => {
+                let stops = stops_of(result)?;
+                if stops.cancelled {
+                    return self.clear(Ending::Settled(JobRunOutcome::Cancelled));
+                }
+                if stops.shutdown {
+                    return Ok(Next::Done(JobRunOutcome::Interrupted));
+                }
+                self.decide(true)
+            }
+            Step::Item => match result.child::<StagingJobCheckpoint, PageFailure>()? {
+                Ok(checkpoint) => {
+                    self.checkpoint = Some(checkpoint);
+                    self.commit(Step::ItemCommit)
+                }
+                Err(failure) => self.failure(failure),
+            },
+            Step::ItemCommit => match committed(result) {
+                Ok(()) => self.progress(true, Step::Progress),
+                Err(error) => self.end(retryable(error)),
+            },
+            Step::Progress => {
+                reported(result)?;
+                Ok(self.turn())
+            }
+            Step::Lanes => match result.child::<LanesEnd, PageFailure>()? {
+                Ok(end) => {
+                    self.checkpoint = Some(end.main);
+                    match end.finished {
+                        // Every prefix is walked, so the walk below finds nothing left.
+                        true => self.decide(false),
+                        false => Ok(self.turn()),
+                    }
+                }
+                Err(failure) => self.failure(failure),
+            },
+            Step::Table => match result.child::<TableStepEnd, PageFailure>()? {
+                Ok(end) => {
+                    self.gzip = end.kept;
+                    self.page_done(end.checkpoint)
+                }
+                Err(failure) => self.failure(failure),
+            },
+            Step::Queue => {
+                let directory = match parse_queued(result) {
+                    Ok(directory) => directory,
+                    Err(error) => return self.end(retryable(error)),
+                };
+                let mut checkpoint = self.take_checkpoint()?;
+                start_queued_walk(&mut checkpoint, directory);
+                self.checkpoint = Some(checkpoint);
+                Ok(self.turn())
+            }
+            Step::Manifest => match result.child::<StagingJobCheckpoint, PageFailure>()? {
+                Ok(checkpoint) => self.page_done(checkpoint),
+                Err(failure) => self.failure(failure),
+            },
+            Step::Walk => match result.child::<WalkedPage, PageFailure>()? {
+                Ok(walked) => {
+                    self.ahead = walked.ahead;
+                    self.page_done(walked.checkpoint)
+                }
+                Err(failure) => self.failure(failure),
+            },
+            Step::Finish => match committed(result) {
+                Ok(()) => self.progress(false, Step::Finished),
+                Err(error) => self.end(retryable(error)),
+            },
+            Step::Finished => {
+                reported(result)?;
+                self.clear(Ending::Settled(self.succeeded()?))
+            }
+            Step::Clear(ending) => {
+                // A failed cleanup is logged by the clear; it never changes the outcome.
+                (result.child::<(), IoError>()?).map_err(StagingStoreError::from)?;
+                match *ending {
+                    Ending::Settled(outcome) => Ok(Next::Done(outcome)),
+                    Ending::Failed(outcome) => self.end(outcome),
+                }
+            }
+            Step::StopCheck(outcome) => match stopped_outcome(stops_of(result)?, *outcome) {
+                Ok(outcome) => Ok(Next::Done(outcome)),
+                Err(ending) => self.clear(ending),
+            },
+        }
+    }
 }
 
 impl StagingJobOperation {
@@ -242,8 +378,6 @@ impl StagingJobOperation {
     }
 }
 
-type Turn = Result<Next<JobRunOutcome>, StagingStoreError>;
-
 fn job_call(effect: JobEffect) -> IoCall {
     IoCall::Effect(Box::new(Effect::Job(effect)))
 }
@@ -291,140 +425,6 @@ pub(super) fn reported(result: IoResult) -> Result<(), IoError> {
             expected: "the recorded progress",
             got: other.label(),
         }),
-    }
-}
-
-impl Operation for StagingJobOperation {
-    type Output = JobRunOutcome;
-    type Error = StagingStoreError;
-
-    fn first(&mut self) -> Turn {
-        if self.run.spec.strategy == StagingStrategy::Sync {
-            return self.end(permanent("sync is not a staging job strategy"));
-        }
-        Ok(Next::Call(main_read(self.run.job_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Stops) {
-            Step::Read => {
-                let stored = match decode_main(result) {
-                    Ok(stored) => stored,
-                    Err(error) => return self.end(retryable(error.to_string())),
-                };
-                let checkpoint = stored.unwrap_or_else(|| initial_checkpoint(&self.run.spec));
-                let flat_known = checkpoint.flat.is_some();
-                self.checkpoint = Some(checkpoint);
-                if flat_known {
-                    return self.commit(Step::Seed);
-                }
-                self.step = Step::Connector;
-                let spec = &self.run.spec;
-                Ok(Next::Call(IoCall::child(GetSourceOperation::new(
-                    GetSourceInput {
-                        group_id: spec.group_id,
-                        connector_id: spec.connector_id,
-                    },
-                ))))
-            }
-            Step::Connector => match result.child::<GetSourceResult, GetSourceError>()? {
-                Ok(source) => {
-                    let mut checkpoint = self.take_checkpoint()?;
-                    checkpoint.flat = Some(source.connector.kind.lists_flat());
-                    self.checkpoint = Some(checkpoint);
-                    self.commit(Step::Seed)
-                }
-                Err(error) => self.clear(Ending::Failed(permanent(error.to_string()))),
-            },
-            Step::Seed => match committed(result) {
-                Ok(()) => Ok(self.turn()),
-                Err(error) => self.end(retryable(error)),
-            },
-            Step::Stops => {
-                let stops = stops_of(result)?;
-                if stops.cancelled {
-                    return self.clear(Ending::Settled(JobRunOutcome::Cancelled));
-                }
-                if stops.shutdown {
-                    return Ok(Next::Done(JobRunOutcome::Interrupted));
-                }
-                self.decide(true)
-            }
-            Step::Item => match result.child::<StagingJobCheckpoint, PageFailure>()? {
-                Ok(checkpoint) => {
-                    self.checkpoint = Some(checkpoint);
-                    self.commit(Step::ItemCommit)
-                }
-                Err(failure) => self.failure(failure),
-            },
-            Step::ItemCommit => match committed(result) {
-                Ok(()) => self.progress(true, Step::Progress),
-                Err(error) => self.end(retryable(error)),
-            },
-            Step::Progress => {
-                reported(result)?;
-                Ok(self.turn())
-            }
-            Step::Lanes => match result.child::<LanesEnd, PageFailure>()? {
-                Ok(end) => {
-                    self.checkpoint = Some(end.main);
-                    match end.finished {
-                        // Every prefix is walked, so the walk below finds nothing left.
-                        true => self.decide(false),
-                        false => Ok(self.turn()),
-                    }
-                }
-                Err(failure) => self.failure(failure),
-            },
-            Step::Table => match result.child::<TableStepEnd, PageFailure>()? {
-                Ok(end) => {
-                    self.gzip = end.kept;
-                    self.page_done(end.checkpoint)
-                }
-                Err(failure) => self.failure(failure),
-            },
-            Step::Queue => {
-                let directory = match parse_queued(result) {
-                    Ok(directory) => directory,
-                    Err(error) => return self.end(retryable(error)),
-                };
-                let mut checkpoint = self.take_checkpoint()?;
-                start_queued_walk(&mut checkpoint, directory);
-                self.checkpoint = Some(checkpoint);
-                Ok(self.turn())
-            }
-            Step::Manifest => match result.child::<StagingJobCheckpoint, PageFailure>()? {
-                Ok(checkpoint) => self.page_done(checkpoint),
-                Err(failure) => self.failure(failure),
-            },
-            Step::Walk => match result.child::<WalkedPage, PageFailure>()? {
-                Ok(walked) => {
-                    self.ahead = walked.ahead;
-                    self.page_done(walked.checkpoint)
-                }
-                Err(failure) => self.failure(failure),
-            },
-            Step::Finish => match committed(result) {
-                Ok(()) => self.progress(false, Step::Finished),
-                Err(error) => self.end(retryable(error)),
-            },
-            Step::Finished => {
-                reported(result)?;
-                self.clear(Ending::Settled(self.succeeded()?))
-            }
-            Step::Clear(ending) => {
-                // A failed cleanup is logged by the clear; it never changes the outcome.
-                (result.child::<(), IoError>()?).map_err(StagingStoreError::from)?;
-                match *ending {
-                    Ending::Settled(outcome) => Ok(Next::Done(outcome)),
-                    Ending::Failed(outcome) => self.end(outcome),
-                }
-            }
-            Step::StopCheck(outcome) => match stopped_outcome(stops_of(result)?, *outcome) {
-                Ok(outcome) => Ok(Next::Done(outcome)),
-                Err(ending) => self.clear(ending),
-            },
-        }
     }
 }
 
