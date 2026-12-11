@@ -47,28 +47,7 @@ pub const PUBLISH_DEFER_AFTER: Duration = Duration::from_secs(15);
 /// Delay between passes while entries are still due.
 pub const PUBLISH_CONTINUE_AFTER: Duration = Duration::from_millis(250);
 
-fn queue_page(after: Option<Key>, limit: usize) -> IoCall {
-    outside_call(IoCall::Page {
-        space: DEVICE_INTAKE_KEYSPACE,
-        prefix: Key::from(Vec::new()),
-        after,
-        limit,
-    })
-}
-
 type QueueRows = (Vec<(Key, Value)>, Option<Key>);
-
-fn queue_rows(result: IoResult) -> Result<QueueRows, IoError> {
-    outside_answer(result)?.page()
-}
-
-/// What the pending call of a drain pass answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DrainStep {
-    Config,
-    Page,
-    Forward,
-}
 
 /// Forwards every due entry of the whole queue, oldest first. The scan pages past entries it
 /// skips, so published and parked ones cannot starve the tail.
@@ -95,45 +74,15 @@ pub struct DrainPublishOperation {
     rechecked: bool,
 }
 
-type DrainTurn = Result<Next<DrainOutcome>, IoError>;
-
-impl DrainPublishOperation {
-    fn page(&mut self) -> DrainTurn {
-        self.step = DrainStep::Page;
-        let call = queue_page(self.after.take(), PUBLISH_PAGE_SIZE);
-        Ok(Next::Call(call))
-    }
-
-    fn paged(&mut self, (rows, next): QueueRows) -> DrainTurn {
-        let now_ms = self.now_ms;
-        self.due = (rows.iter())
-            .filter_map(|(_, bytes)| PublishEntry::from_bytes(bytes).ok())
-            .filter(|entry| entry.is_due(now_ms))
-            .collect();
-        self.after = next;
-        self.advance()
-    }
-
-    /// Forwards the next due entry. A failed claim still asks for another pass: the entry may
-    /// have advanced rather than the queue being empty.
-    fn advance(&mut self) -> DrainTurn {
-        if let Some(entry) = self.due.pop_front() {
-            let (node_id, realm_id) = self.ids.ok_or(IoError::Unfinished)?;
-            let config = self.config.clone().ok_or(IoError::Unfinished)?;
-            let forward = ForwardEntryOperation::new((realm_id, node_id), config, entry);
-            self.rechecked = true;
-            self.step = DrainStep::Forward;
-            return Ok(Next::Call(IoCall::child(forward)));
-        }
-        if self.after.is_some() {
-            return self.page();
-        }
-        Ok(Next::Done(match self.rechecked {
-            true => DrainOutcome::Recheck,
-            false => DrainOutcome::Idle,
-        }))
-    }
+/// What the pending call of a drain pass answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainStep {
+    Config,
+    Page,
+    Forward,
 }
+
+type DrainTurn = Result<Next<DrainOutcome>, IoError>;
 
 impl Operation for DrainPublishOperation {
     type Output = DrainOutcome;
@@ -177,20 +126,63 @@ impl Operation for DrainPublishOperation {
     }
 }
 
-/// What the pending call of forwarding one entry answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ForwardStep {
-    Retry,
-    Claim,
-    Fence,
-    Refused,
-    Apply,
-    Reject,
-    ReadReplica,
-    StoreReplica,
-    Create,
-    Track,
-    Stored,
+impl DrainPublishOperation {
+    fn page(&mut self) -> DrainTurn {
+        self.step = DrainStep::Page;
+        let call = queue_page(self.after.take(), PUBLISH_PAGE_SIZE);
+        Ok(Next::Call(call))
+    }
+
+    fn paged(&mut self, (rows, next): QueueRows) -> DrainTurn {
+        let now_ms = self.now_ms;
+        self.due = (rows.iter())
+            .filter_map(|(_, bytes)| PublishEntry::from_bytes(bytes).ok())
+            .filter(|entry| entry.is_due(now_ms))
+            .collect();
+        self.after = next;
+        self.advance()
+    }
+
+    /// Forwards the next due entry. A failed claim still asks for another pass: the entry may
+    /// have advanced rather than the queue being empty.
+    fn advance(&mut self) -> DrainTurn {
+        if let Some(entry) = self.due.pop_front() {
+            let (node_id, realm_id) = self.ids.ok_or(IoError::Unfinished)?;
+            let config = self.config.clone().ok_or(IoError::Unfinished)?;
+            let forward = ForwardEntryOperation::new((realm_id, node_id), config, entry);
+            self.rechecked = true;
+            self.step = DrainStep::Forward;
+            return Ok(Next::Call(IoCall::child(forward)));
+        }
+        if self.after.is_some() {
+            return self.page();
+        }
+        Ok(Next::Done(match self.rechecked {
+            true => DrainOutcome::Recheck,
+            false => DrainOutcome::Idle,
+        }))
+    }
+}
+
+/// Whether the publish queue holds any entry, so a starting node re-arms the drain.
+pub fn publish_pending() -> PublishPendingOperation {
+    PublishPendingOperation
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PublishPendingOperation;
+
+impl Operation for PublishPendingOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        Ok(Next::Call(queue_page(None, 1)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        Ok(Next::Done(!queue_rows(result)?.0.is_empty()))
+    }
 }
 
 /// Claims one due entry and forwards it. The entry is `Publishing` by then, so the owner cannot
@@ -210,7 +202,135 @@ pub(super) struct ForwardEntryOperation {
     ids: IdMint,
 }
 
+/// What the pending call of forwarding one entry answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForwardStep {
+    Retry,
+    Claim,
+    Fence,
+    Refused,
+    Apply,
+    Reject,
+    ReadReplica,
+    StoreReplica,
+    Create,
+    Track,
+    Stored,
+}
+
 type ForwardTurn = Result<Next<()>, IoError>;
+
+impl Operation for ForwardEntryOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    /// Mints the entry's realm document id when it has none and claims it as `Publishing`. The
+    /// minted id is stored before the forward, so a crash re-forwards the same id and the
+    /// holder's create fence dedups it.
+    fn first(&mut self) -> ForwardTurn {
+        let entry = &self.entry;
+        self.document_id = match (&entry.kind, &entry.state) {
+            // An edit already names its document; nothing is minted for it.
+            (PublishKind::Edit { document_id, .. }, _) => *document_id,
+            (_, PublishState::Publishing { document_id, .. }) => *document_id,
+            _ => {
+                let actor = self.actor();
+                let (group, path) = (entry.group_id, &entry.document_path);
+                let (ids, now_ms) = (&mut self.ids, self.now_ms);
+                match mint_forward_document(&self.config, &actor, group, path, ids, now_ms) {
+                    Ok(minted) => minted.as_ulid(),
+                    // Placement or configuration is not settled yet; try again later.
+                    Err(error) => {
+                        let next = retry_state(self.now_ms, self.attempts, error.to_string());
+                        return self.claim(next, ForwardStep::Retry);
+                    }
+                }
+            }
+        };
+        let next = PublishState::Publishing {
+            document_id: self.document_id,
+            due_at_ms: self.now_ms,
+            attempts: self.attempts,
+        };
+        self.claim(next, ForwardStep::Claim)
+    }
+
+    fn next(&mut self, result: IoResult) -> ForwardTurn {
+        match self.step {
+            ForwardStep::Retry => {
+                result.child::<bool, ClaimError>()?.ok();
+                Ok(Next::Done(()))
+            }
+            // An uncommitted claim stops the forward: the entry was deleted or advanced.
+            ForwardStep::Claim => {
+                if !result.child::<bool, ClaimError>()?.unwrap_or(false) {
+                    return Ok(Next::Done(()));
+                }
+                self.step = ForwardStep::Fence;
+                let key = publish_key(self.entry.draft_id);
+                Ok(Next::Call(outside_call(read_row(
+                    DEVICE_FENCE_KEYSPACE,
+                    key,
+                ))))
+            }
+            ForwardStep::Fence => self.fenced(outside_answer(result).and_then(IoResult::value)),
+            ForwardStep::Refused => {
+                let actor = result.child::<Option<MetadataActor>, DeviceEditError>()?;
+                self.apply(actor)
+            }
+            ForwardStep::Apply => {
+                self.applied(result.child::<MetadataRegistryRecord, MetadataWriteError>()?)
+            }
+            ForwardStep::Reject => {
+                if !matches!(result.child::<bool, IoError>()?, Ok(true)) {
+                    let document_id = self.document_id;
+                    warn!(%document_id, "Could not record a refused offline edit");
+                }
+                self.settled()
+            }
+            // Records that the realm has seen one of this replica's edits.
+            ForwardStep::ReadReplica => {
+                let replica = result.child::<Option<ReplicaRecord>, IoError>()?;
+                let Ok(Some(mut replica)) = replica else {
+                    return self.settled();
+                };
+                replica.pending_edits = replica.pending_edits.saturating_sub(1);
+                self.step = ForwardStep::StoreReplica;
+                Ok(Next::Call(IoCall::child(store_replica(&replica))))
+            }
+            ForwardStep::StoreReplica => {
+                result.child::<(), IoError>()?.ok();
+                self.settled()
+            }
+            ForwardStep::Create => {
+                self.created(result.child::<CreateDocumentResult, MetadataWriteError>()?)
+            }
+            // Keeps a document this device created readable and editable here.
+            ForwardStep::Track => {
+                if let Err(error) = result.child::<(), SelectionError>()? {
+                    let document_id = self.document_id;
+                    warn!(%document_id, %error, "Failed to track a created document");
+                }
+                self.settled()
+            }
+            ForwardStep::Stored => {
+                if let Err(error) = outside_answer(result).and_then(IoResult::done) {
+                    let draft_id = self.entry.draft_id;
+                    warn!(%error, %draft_id, "Failed to store a queued draft");
+                }
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
 
 impl ForwardEntryOperation {
     fn new(
@@ -419,116 +539,17 @@ impl ForwardEntryOperation {
     }
 }
 
-impl Operation for ForwardEntryOperation {
-    type Output = ();
-    type Error = IoError;
+fn queue_page(after: Option<Key>, limit: usize) -> IoCall {
+    outside_call(IoCall::Page {
+        space: DEVICE_INTAKE_KEYSPACE,
+        prefix: Key::from(Vec::new()),
+        after,
+        limit,
+    })
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    /// Mints the entry's realm document id when it has none and claims it as `Publishing`. The
-    /// minted id is stored before the forward, so a crash re-forwards the same id and the
-    /// holder's create fence dedups it.
-    fn first(&mut self) -> ForwardTurn {
-        let entry = &self.entry;
-        self.document_id = match (&entry.kind, &entry.state) {
-            // An edit already names its document; nothing is minted for it.
-            (PublishKind::Edit { document_id, .. }, _) => *document_id,
-            (_, PublishState::Publishing { document_id, .. }) => *document_id,
-            _ => {
-                let actor = self.actor();
-                let (group, path) = (entry.group_id, &entry.document_path);
-                let (ids, now_ms) = (&mut self.ids, self.now_ms);
-                match mint_forward_document(&self.config, &actor, group, path, ids, now_ms) {
-                    Ok(minted) => minted.as_ulid(),
-                    // Placement or configuration is not settled yet; try again later.
-                    Err(error) => {
-                        let next = retry_state(self.now_ms, self.attempts, error.to_string());
-                        return self.claim(next, ForwardStep::Retry);
-                    }
-                }
-            }
-        };
-        let next = PublishState::Publishing {
-            document_id: self.document_id,
-            due_at_ms: self.now_ms,
-            attempts: self.attempts,
-        };
-        self.claim(next, ForwardStep::Claim)
-    }
-
-    fn next(&mut self, result: IoResult) -> ForwardTurn {
-        match self.step {
-            ForwardStep::Retry => {
-                result.child::<bool, ClaimError>()?.ok();
-                Ok(Next::Done(()))
-            }
-            // An uncommitted claim stops the forward: the entry was deleted or advanced.
-            ForwardStep::Claim => {
-                if !result.child::<bool, ClaimError>()?.unwrap_or(false) {
-                    return Ok(Next::Done(()));
-                }
-                self.step = ForwardStep::Fence;
-                let key = publish_key(self.entry.draft_id);
-                Ok(Next::Call(outside_call(read_row(
-                    DEVICE_FENCE_KEYSPACE,
-                    key,
-                ))))
-            }
-            ForwardStep::Fence => self.fenced(outside_answer(result).and_then(IoResult::value)),
-            ForwardStep::Refused => {
-                let actor = result.child::<Option<MetadataActor>, DeviceEditError>()?;
-                self.apply(actor)
-            }
-            ForwardStep::Apply => {
-                self.applied(result.child::<MetadataRegistryRecord, MetadataWriteError>()?)
-            }
-            ForwardStep::Reject => {
-                if !matches!(result.child::<bool, IoError>()?, Ok(true)) {
-                    let document_id = self.document_id;
-                    warn!(%document_id, "Could not record a refused offline edit");
-                }
-                self.settled()
-            }
-            // Records that the realm has seen one of this replica's edits.
-            ForwardStep::ReadReplica => {
-                let replica = result.child::<Option<ReplicaRecord>, IoError>()?;
-                let Ok(Some(mut replica)) = replica else {
-                    return self.settled();
-                };
-                replica.pending_edits = replica.pending_edits.saturating_sub(1);
-                self.step = ForwardStep::StoreReplica;
-                Ok(Next::Call(IoCall::child(store_replica(&replica))))
-            }
-            ForwardStep::StoreReplica => {
-                result.child::<(), IoError>()?.ok();
-                self.settled()
-            }
-            ForwardStep::Create => {
-                self.created(result.child::<CreateDocumentResult, MetadataWriteError>()?)
-            }
-            // Keeps a document this device created readable and editable here.
-            ForwardStep::Track => {
-                if let Err(error) = result.child::<(), SelectionError>()? {
-                    let document_id = self.document_id;
-                    warn!(%document_id, %error, "Failed to track a created document");
-                }
-                self.settled()
-            }
-            ForwardStep::Stored => {
-                if let Err(error) = outside_answer(result).and_then(IoResult::done) {
-                    let draft_id = self.entry.draft_id;
-                    warn!(%error, %draft_id, "Failed to store a queued draft");
-                }
-                Ok(Next::Done(()))
-            }
-        }
-    }
+fn queue_rows(result: IoResult) -> Result<QueueRows, IoError> {
+    outside_answer(result)?.page()
 }
 
 /// Authorization, target and payload verdicts do not improve by waiting.
@@ -574,27 +595,6 @@ fn publishing_retry(now_ms: u64, document_id: Ulid, attempts: u32, reason: Strin
         document_id,
         due_at_ms: retry_due_at(now_ms, attempts),
         attempts,
-    }
-}
-
-/// Whether the publish queue holds any entry, so a starting node re-arms the drain.
-pub fn publish_pending() -> PublishPendingOperation {
-    PublishPendingOperation
-}
-
-#[derive(Debug, PartialEq)]
-pub struct PublishPendingOperation;
-
-impl Operation for PublishPendingOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        Ok(Next::Call(queue_page(None, 1)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        Ok(Next::Done(!queue_rows(result)?.0.is_empty()))
     }
 }
 
