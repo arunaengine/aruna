@@ -39,17 +39,6 @@ pub enum Source {
     },
 }
 
-#[derive(Debug, PartialEq)]
-enum ReleaseStep {
-    Access,
-    Feature,
-    Tree,
-    Bucket,
-    File,
-    Manifest,
-    Record,
-}
-
 /// Copies a release into the held bucket of the applet's host node as version `next_version`.
 /// The caller needs WRITE on the group's data and on the held bucket.
 #[derive(Debug, PartialEq)]
@@ -68,6 +57,130 @@ pub struct ReleaseOperation {
     version: u32,
     now_ms: u64,
     step: ReleaseStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ReleaseStep {
+    Access,
+    Feature,
+    Tree,
+    Bucket,
+    File,
+    Manifest,
+    Record,
+}
+
+impl Operation for ReleaseOperation {
+    type Output = VersionRef;
+    type Error = AppletError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<VersionRef>, AppletError> {
+        let access = AppletAccessOperation::new(&self.auth, self.applet_id, Need::Publish);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<VersionRef>, AppletError> {
+        match self.step {
+            ReleaseStep::Access => {
+                let applet = result.child::<Applet, AppletError>()??;
+                if Some(applet.host_node) != self.node.node() {
+                    return Err(AppletError::Elsewhere(applet.host_node));
+                }
+                self.version = applet.next_version();
+                let group_id = applet.group_id;
+                self.applet = Some(applet);
+                self.step = ReleaseStep::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    group_id,
+                    &self.disabled_features,
+                )))
+            }
+            ReleaseStep::Feature => {
+                feature_answer(result)?;
+                let repository = self.applet()?.repository;
+                match self
+                    .source
+                    .take()
+                    .ok_or(AppletError::from(IoError::Unfinished))?
+                {
+                    Source::Files { commit, files } => {
+                        self.commit = commit;
+                        self.files(files)
+                    }
+                    Source::Commit { revision, root } => {
+                        let repository = repository.ok_or_else(|| {
+                            AppletError::Invalid("the applet has no repository".into())
+                        })?;
+                        let read = read_tree(
+                            &self.node,
+                            &self.auth,
+                            (repository, &revision),
+                            &root,
+                            Some(MAX_SITE_BYTES),
+                        );
+                        self.step = ReleaseStep::Tree;
+                        Ok(Next::Call(IoCall::child(read)))
+                    }
+                }
+            }
+            ReleaseStep::Tree => {
+                let tree = result.child::<Tree, GitError>()?.map_err(git_error)?;
+                self.commit = Some(tree.commit);
+                let files = (tree.files.into_iter())
+                    .filter_map(|(path, bytes)| Some((path, bytes?)))
+                    .collect();
+                self.files(files)
+            }
+            ReleaseStep::Bucket => {
+                let bucket = result.child::<BucketInfo, GitError>()?.map_err(git_error)?;
+                self.bucket = Some(bucket);
+                self.next_file()
+            }
+            ReleaseStep::File => {
+                let stored = result
+                    .child::<StoredObject, GitError>()?
+                    .map_err(git_error)?;
+                let entry = self
+                    .stored
+                    .last_mut()
+                    .ok_or(AppletError::from(IoError::Unfinished))?;
+                entry.1 = Some(stored);
+                self.next_file()
+            }
+            ReleaseStep::Manifest => {
+                let stored = result
+                    .child::<StoredObject, GitError>()?
+                    .map_err(git_error)?;
+                let entry = VersionRef {
+                    version: self.version,
+                    commit: self.commit.clone(),
+                    manifest: pinned(&stored),
+                    state: VersionState::Private,
+                    created_by: self.auth.user_id,
+                    created_at_ms: self.now_ms,
+                    approved_by: None,
+                };
+                let change = AppletChange::AddVersion(Box::new(entry));
+                let write = WriteChangeOperation::node(self.applet_id, change, self.auth.user_id);
+                self.step = ReleaseStep::Record;
+                Ok(Next::Call(IoCall::retry(write, &self.applet_id.to_bytes())))
+            }
+            ReleaseStep::Record => {
+                let applet = result.child::<Applet, AppletError>()??;
+                let entry = applet.version(self.version).cloned();
+                Ok(Next::Done(entry.ok_or(AppletError::NotFound)?))
+            }
+        }
+    }
+
+    fn expected_error(error: &AppletError) -> bool {
+        !matches!(error, AppletError::Storage(_))
+    }
 }
 
 impl ReleaseOperation {
@@ -246,118 +359,5 @@ pub(crate) fn git_error(error: GitError) -> AppletError {
         GitError::Authorization(_) => AppletError::Forbidden,
         GitError::Refused(reason) => AppletError::Invalid(reason),
         other => AppletError::Storage(other.to_string()),
-    }
-}
-
-impl Operation for ReleaseOperation {
-    type Output = VersionRef;
-    type Error = AppletError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<VersionRef>, AppletError> {
-        let access = AppletAccessOperation::new(&self.auth, self.applet_id, Need::Publish);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<VersionRef>, AppletError> {
-        match self.step {
-            ReleaseStep::Access => {
-                let applet = result.child::<Applet, AppletError>()??;
-                if Some(applet.host_node) != self.node.node() {
-                    return Err(AppletError::Elsewhere(applet.host_node));
-                }
-                self.version = applet.next_version();
-                let group_id = applet.group_id;
-                self.applet = Some(applet);
-                self.step = ReleaseStep::Feature;
-                Ok(Next::Call(feature_call(
-                    self.auth.realm_id,
-                    group_id,
-                    &self.disabled_features,
-                )))
-            }
-            ReleaseStep::Feature => {
-                feature_answer(result)?;
-                let repository = self.applet()?.repository;
-                match self
-                    .source
-                    .take()
-                    .ok_or(AppletError::from(IoError::Unfinished))?
-                {
-                    Source::Files { commit, files } => {
-                        self.commit = commit;
-                        self.files(files)
-                    }
-                    Source::Commit { revision, root } => {
-                        let repository = repository.ok_or_else(|| {
-                            AppletError::Invalid("the applet has no repository".into())
-                        })?;
-                        let read = read_tree(
-                            &self.node,
-                            &self.auth,
-                            (repository, &revision),
-                            &root,
-                            Some(MAX_SITE_BYTES),
-                        );
-                        self.step = ReleaseStep::Tree;
-                        Ok(Next::Call(IoCall::child(read)))
-                    }
-                }
-            }
-            ReleaseStep::Tree => {
-                let tree = result.child::<Tree, GitError>()?.map_err(git_error)?;
-                self.commit = Some(tree.commit);
-                let files = (tree.files.into_iter())
-                    .filter_map(|(path, bytes)| Some((path, bytes?)))
-                    .collect();
-                self.files(files)
-            }
-            ReleaseStep::Bucket => {
-                let bucket = result.child::<BucketInfo, GitError>()?.map_err(git_error)?;
-                self.bucket = Some(bucket);
-                self.next_file()
-            }
-            ReleaseStep::File => {
-                let stored = result
-                    .child::<StoredObject, GitError>()?
-                    .map_err(git_error)?;
-                let entry = self
-                    .stored
-                    .last_mut()
-                    .ok_or(AppletError::from(IoError::Unfinished))?;
-                entry.1 = Some(stored);
-                self.next_file()
-            }
-            ReleaseStep::Manifest => {
-                let stored = result
-                    .child::<StoredObject, GitError>()?
-                    .map_err(git_error)?;
-                let entry = VersionRef {
-                    version: self.version,
-                    commit: self.commit.clone(),
-                    manifest: pinned(&stored),
-                    state: VersionState::Private,
-                    created_by: self.auth.user_id,
-                    created_at_ms: self.now_ms,
-                    approved_by: None,
-                };
-                let change = AppletChange::AddVersion(Box::new(entry));
-                let write = WriteChangeOperation::node(self.applet_id, change, self.auth.user_id);
-                self.step = ReleaseStep::Record;
-                Ok(Next::Call(IoCall::retry(write, &self.applet_id.to_bytes())))
-            }
-            ReleaseStep::Record => {
-                let applet = result.child::<Applet, AppletError>()??;
-                let entry = applet.version(self.version).cloned();
-                Ok(Next::Done(entry.ok_or(AppletError::NotFound)?))
-            }
-        }
-    }
-
-    fn expected_error(error: &AppletError) -> bool {
-        !matches!(error, AppletError::Storage(_))
     }
 }
