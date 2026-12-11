@@ -36,26 +36,6 @@ mod scheduler;
 
 use scheduler::{Scheduler, env_script, job_phase, job_script, write_mode, write_private};
 
-/// Written before `sbatch`, so an interrupted submit is found again by the job's name.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SubmitRecord {
-    job_name: String,
-    /// Local time `sacct -S` searches from.
-    since: String,
-}
-
-/// The job id `sbatch` returned.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct JobRecord {
-    job_id: String,
-}
-
-enum Lookup {
-    Found(String),
-    Missing,
-    Multiple(Vec<String>),
-}
-
 pub struct SlurmBackend {
     config: SlurmConfig,
     state: StateRoot,
@@ -186,31 +166,17 @@ impl SlurmBackend {
     }
 }
 
-/// A status, or `None` for an attempt that was never submitted.
-fn existing(
-    result: Result<AttemptStatus, BackendError>,
-) -> Result<Option<AttemptStatus>, BackendError> {
-    match result {
-        Ok(status) => Ok(Some(status)),
-        Err(BackendError::NotFound(_)) => Ok(None),
-        Err(error) => Err(error),
+impl SlurmBackend {
+    /// The workspace root of a terminal attempt.
+    async fn terminal_root(&self, context: &FenceContext) -> Result<PathBuf, BackendError> {
+        if !self.attempt_status(context).await?.is_terminal() {
+            return Err(BackendError::InvalidSpec(
+                "attempt is not terminal".to_string(),
+            ));
+        }
+        let root = self.state.attempt_dir(context).join("workspace/root");
+        root.canonicalize().map_err(io_error)
     }
-}
-
-/// The deterministic Slurm job name of one attempt epoch.
-fn job_name(context: &FenceContext) -> String {
-    format!(
-        "{}-e{}",
-        context.attempt.external_name(),
-        context.attempt_epoch
-    )
-}
-
-fn several_jobs(ids: &[String]) -> BackendError {
-    BackendError::Conflict(format!(
-        "several Slurm jobs carry this attempt's name: {}",
-        ids.join(", ")
-    ))
 }
 
 #[async_trait]
@@ -479,17 +445,51 @@ impl ExecutorBackend for SlurmBackend {
     }
 }
 
-impl SlurmBackend {
-    /// The workspace root of a terminal attempt.
-    async fn terminal_root(&self, context: &FenceContext) -> Result<PathBuf, BackendError> {
-        if !self.attempt_status(context).await?.is_terminal() {
-            return Err(BackendError::InvalidSpec(
-                "attempt is not terminal".to_string(),
-            ));
-        }
-        let root = self.state.attempt_dir(context).join("workspace/root");
-        root.canonicalize().map_err(io_error)
+/// Written before `sbatch`, so an interrupted submit is found again by the job's name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SubmitRecord {
+    job_name: String,
+    /// Local time `sacct -S` searches from.
+    since: String,
+}
+
+/// The job id `sbatch` returned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JobRecord {
+    job_id: String,
+}
+
+enum Lookup {
+    Found(String),
+    Missing,
+    Multiple(Vec<String>),
+}
+
+/// A status, or `None` for an attempt that was never submitted.
+fn existing(
+    result: Result<AttemptStatus, BackendError>,
+) -> Result<Option<AttemptStatus>, BackendError> {
+    match result {
+        Ok(status) => Ok(Some(status)),
+        Err(BackendError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
     }
+}
+
+/// The deterministic Slurm job name of one attempt epoch.
+fn job_name(context: &FenceContext) -> String {
+    format!(
+        "{}-e{}",
+        context.attempt.external_name(),
+        context.attempt_epoch
+    )
+}
+
+fn several_jobs(ids: &[String]) -> BackendError {
+    BackendError::Conflict(format!(
+        "several Slurm jobs carry this attempt's name: {}",
+        ids.join(", ")
+    ))
 }
 
 #[cfg(test)]
