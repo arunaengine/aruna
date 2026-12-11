@@ -31,6 +31,152 @@ use crate::federation::import::{ImportError, RecheckImportOperation};
 use crate::jobs::run_rows::{SettledRowsOperation, state_row};
 use crate::jobs::store::mutation_error::JobMutationError;
 
+/// The checkpoint and the plan a validated source leaves.
+#[derive(Debug, PartialEq)]
+pub(super) struct Validated {
+    pub(super) checkpoint: ImportCheckpoint,
+    pub(super) plan: ImportPlan,
+}
+
+/// Checks the import's targets, plans its entries and stores the plan.
+#[derive(Debug, PartialEq)]
+pub(super) struct ValidateSourceOperation {
+    run: ImportRun,
+    checkpoint: ImportCheckpoint,
+    plan: Option<ImportPlan>,
+    now_ms: u64,
+    step: Step,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Bucket,
+    BucketAllowed(BucketInfo),
+    MetadataAllowed(BucketInfo),
+    Federated(BucketInfo),
+    Signature,
+    Plan,
+}
+
+impl Operation for ValidateSourceOperation {
+    type Output = Validated;
+    type Error = ImportFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<Validated>, ImportFailure> {
+        Ok(Next::Call(bucket_call(&self.run.spec.target.bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Validated>, ImportFailure> {
+        let spec = self.run.spec.clone();
+        match std::mem::replace(&mut self.step, Step::Plan) {
+            Step::Bucket => {
+                let bucket = bucket_result(&spec.target.bucket, result)?;
+                let path = bucket_permission_path(
+                    spec.auth_context.realm_id,
+                    bucket.group_id,
+                    self.run.owner_node,
+                    &spec.target.bucket,
+                );
+                self.step = Step::BucketAllowed(bucket);
+                let check = permission_call(&spec.auth_context, path, Permission::WRITE);
+                Ok(Next::Call(check))
+            }
+            Step::BucketAllowed(bucket) => {
+                permission_result(result)?;
+                self.step = Step::MetadataAllowed(bucket);
+                Ok(Next::Call(metadata_permission_call(&self.run)))
+            }
+            Step::MetadataAllowed(bucket) => {
+                permission_result(result)?;
+                self.step = Step::Federated(bucket);
+                Ok(Next::Call(federated_call(&self.run, self.now_ms)))
+            }
+            Step::Federated(bucket) => {
+                federated_result(result)?;
+                self.plan(bucket)
+            }
+            Step::Signature => {
+                written(result)?;
+                self.store_plan()
+            }
+            Step::Plan => {
+                (result.child::<(), JobMutationError>()?)
+                    .map_err(|error| ImportFailure::Retryable(error.to_string()))?;
+                let plan = self.plan.take().ok_or_else(lost_plan)?;
+                let mut checkpoint = self.checkpoint.clone();
+                checkpoint.inspection = None;
+                checkpoint.metadata_json = None;
+                checkpoint.entries_total = plan.entries.len() as u64;
+                checkpoint.phase = ImportPhase::Write;
+                Ok(Next::Done(Validated { checkpoint, plan }))
+            }
+        }
+    }
+}
+
+impl ValidateSourceOperation {
+    pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint) -> Self {
+        Self {
+            run,
+            checkpoint,
+            plan: None,
+            now_ms: 0,
+            step: Step::Bucket,
+        }
+    }
+
+    /// Plans the entries once every target check passed.
+    fn plan(&mut self, bucket: BucketInfo) -> Result<Next<Validated>, ImportFailure> {
+        ensure_valid_path(&self.run.spec)?;
+        let inspection = (self.checkpoint.inspection.as_ref())
+            .ok_or_else(|| ImportFailure::Permanent("archive inspection is missing".into()))?;
+        let jsonld = (self.checkpoint.metadata_json.as_ref())
+            .ok_or_else(|| ImportFailure::Permanent("RO-Crate metadata is missing".into()))?;
+        let hint = bucket.distribution.as_ref().map(|binding| binding.hint());
+        let entries = plan_entries(&self.run, inspection, jsonld, (self.now_ms, hint))?;
+        self.plan = Some(ImportPlan {
+            metadata_json: jsonld.clone(),
+            entries,
+        });
+        match signature_entry(inspection) {
+            Some(signature) => {
+                let row = ImportReportRow {
+                    entry_key: format!("signature/{}", signature.path),
+                    code: ReasonCode::SignatureDropped,
+                    message: Some("detached signature is not retained after rewriting".to_string()),
+                    detail: ImportReportDetail {
+                        archive_path: signature.archive_path.clone(),
+                        target_key: None,
+                        version_id: None,
+                        blake3: None,
+                        size: None,
+                        arn: None,
+                        w3id: None,
+                        validation: None,
+                    },
+                };
+                self.step = Step::Signature;
+                Ok(Next::Call(system_write(&self.run, &row)?))
+            }
+            None => self.store_plan(),
+        }
+    }
+
+    fn store_plan(&mut self) -> Result<Next<Validated>, ImportFailure> {
+        let plan = self.plan.as_ref().ok_or_else(lost_plan)?;
+        let key = rocrate_plan_key(self.run.job_id);
+        let row = state_row(key, plan).map_err(ImportFailure::Retryable)?;
+        self.step = Step::Plan;
+        let (job_id, token) = (self.run.job_id, self.run.claim_token);
+        let rows = SettledRowsOperation::new(job_id, token, vec![row], Vec::new());
+        Ok(Next::Call(IoCall::child(rows)))
+    }
+}
+
 /// The call that rechecks an import of another realm: its binding and policies still hold.
 pub(super) fn federated_call(run: &ImportRun, now_ms: u64) -> IoCall {
     let now = now_ms / 1000;
@@ -95,14 +241,8 @@ pub(super) fn inspected(result: IoResult) -> Result<(ArchiveInspection, String),
     }
 }
 
-/// The version id planned for entry `index`, carrying the destination's set hint.
-fn planned_version(run: &ImportRun, now_ms: u64, index: u64, hint: Option<SetHint>) -> Ulid {
-    let random = (u128::from(run.seed) << 32) | u128::from(index);
-    let fresh = Ulid::from_parts(now_ms, random);
-    match hint {
-        Some(hint) => with_hint(fresh, hint),
-        None => fresh,
-    }
+fn lost_plan() -> ImportFailure {
+    ImportFailure::Retryable("the import plan was lost".to_string())
 }
 
 /// Matches the archive to the crate: each file entity names one payload, and every payload gets
@@ -170,153 +310,13 @@ fn plan_entries(
     Ok(entries)
 }
 
-/// The checkpoint and the plan a validated source leaves.
-#[derive(Debug, PartialEq)]
-pub(super) struct Validated {
-    pub(super) checkpoint: ImportCheckpoint,
-    pub(super) plan: ImportPlan,
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    Bucket,
-    BucketAllowed(BucketInfo),
-    MetadataAllowed(BucketInfo),
-    Federated(BucketInfo),
-    Signature,
-    Plan,
-}
-
-/// Checks the import's targets, plans its entries and stores the plan.
-#[derive(Debug, PartialEq)]
-pub(super) struct ValidateSourceOperation {
-    run: ImportRun,
-    checkpoint: ImportCheckpoint,
-    plan: Option<ImportPlan>,
-    now_ms: u64,
-    step: Step,
-}
-
-impl ValidateSourceOperation {
-    pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint) -> Self {
-        Self {
-            run,
-            checkpoint,
-            plan: None,
-            now_ms: 0,
-            step: Step::Bucket,
-        }
-    }
-
-    /// Plans the entries once every target check passed.
-    fn plan(&mut self, bucket: BucketInfo) -> Result<Next<Validated>, ImportFailure> {
-        ensure_valid_path(&self.run.spec)?;
-        let inspection = (self.checkpoint.inspection.as_ref())
-            .ok_or_else(|| ImportFailure::Permanent("archive inspection is missing".into()))?;
-        let jsonld = (self.checkpoint.metadata_json.as_ref())
-            .ok_or_else(|| ImportFailure::Permanent("RO-Crate metadata is missing".into()))?;
-        let hint = bucket.distribution.as_ref().map(|binding| binding.hint());
-        let entries = plan_entries(&self.run, inspection, jsonld, (self.now_ms, hint))?;
-        self.plan = Some(ImportPlan {
-            metadata_json: jsonld.clone(),
-            entries,
-        });
-        match signature_entry(inspection) {
-            Some(signature) => {
-                let row = ImportReportRow {
-                    entry_key: format!("signature/{}", signature.path),
-                    code: ReasonCode::SignatureDropped,
-                    message: Some("detached signature is not retained after rewriting".to_string()),
-                    detail: ImportReportDetail {
-                        archive_path: signature.archive_path.clone(),
-                        target_key: None,
-                        version_id: None,
-                        blake3: None,
-                        size: None,
-                        arn: None,
-                        w3id: None,
-                        validation: None,
-                    },
-                };
-                self.step = Step::Signature;
-                Ok(Next::Call(system_write(&self.run, &row)?))
-            }
-            None => self.store_plan(),
-        }
-    }
-
-    fn store_plan(&mut self) -> Result<Next<Validated>, ImportFailure> {
-        let plan = self.plan.as_ref().ok_or_else(lost_plan)?;
-        let key = rocrate_plan_key(self.run.job_id);
-        let row = state_row(key, plan).map_err(ImportFailure::Retryable)?;
-        self.step = Step::Plan;
-        let (job_id, token) = (self.run.job_id, self.run.claim_token);
-        let rows = SettledRowsOperation::new(job_id, token, vec![row], Vec::new());
-        Ok(Next::Call(IoCall::child(rows)))
-    }
-}
-
-fn lost_plan() -> ImportFailure {
-    ImportFailure::Retryable("the import plan was lost".to_string())
-}
-
-impl Operation for ValidateSourceOperation {
-    type Output = Validated;
-    type Error = ImportFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<Validated>, ImportFailure> {
-        Ok(Next::Call(bucket_call(&self.run.spec.target.bucket)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Validated>, ImportFailure> {
-        let spec = self.run.spec.clone();
-        match std::mem::replace(&mut self.step, Step::Plan) {
-            Step::Bucket => {
-                let bucket = bucket_result(&spec.target.bucket, result)?;
-                let path = bucket_permission_path(
-                    spec.auth_context.realm_id,
-                    bucket.group_id,
-                    self.run.owner_node,
-                    &spec.target.bucket,
-                );
-                self.step = Step::BucketAllowed(bucket);
-                let check = permission_call(&spec.auth_context, path, Permission::WRITE);
-                Ok(Next::Call(check))
-            }
-            Step::BucketAllowed(bucket) => {
-                permission_result(result)?;
-                self.step = Step::MetadataAllowed(bucket);
-                Ok(Next::Call(metadata_permission_call(&self.run)))
-            }
-            Step::MetadataAllowed(bucket) => {
-                permission_result(result)?;
-                self.step = Step::Federated(bucket);
-                Ok(Next::Call(federated_call(&self.run, self.now_ms)))
-            }
-            Step::Federated(bucket) => {
-                federated_result(result)?;
-                self.plan(bucket)
-            }
-            Step::Signature => {
-                written(result)?;
-                self.store_plan()
-            }
-            Step::Plan => {
-                (result.child::<(), JobMutationError>()?)
-                    .map_err(|error| ImportFailure::Retryable(error.to_string()))?;
-                let plan = self.plan.take().ok_or_else(lost_plan)?;
-                let mut checkpoint = self.checkpoint.clone();
-                checkpoint.inspection = None;
-                checkpoint.metadata_json = None;
-                checkpoint.entries_total = plan.entries.len() as u64;
-                checkpoint.phase = ImportPhase::Write;
-                Ok(Next::Done(Validated { checkpoint, plan }))
-            }
-        }
+/// The version id planned for entry `index`, carrying the destination's set hint.
+fn planned_version(run: &ImportRun, now_ms: u64, index: u64, hint: Option<SetHint>) -> Ulid {
+    let random = (u128::from(run.seed) << 32) | u128::from(index);
+    let fresh = Ulid::from_parts(now_ms, random);
+    match hint {
+        Some(hint) => with_hint(fresh, hint),
+        None => fresh,
     }
 }
 
