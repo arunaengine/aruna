@@ -53,17 +53,76 @@ impl Target {
     }
 }
 
-/// The manifest trigger a journaled event kind starts, when plugins subscribe to it.
-pub(crate) fn event_trigger(kind: SourceKind) -> Option<TriggerKind> {
-    Some(match kind {
-        SourceKind::DatasetCreated => TriggerKind::DatasetCreated,
-        SourceKind::DataUploaded => TriggerKind::DataUploaded,
-        SourceKind::DatasetUpdated => TriggerKind::DatasetUpdated,
-        SourceKind::SyncCompleted => TriggerKind::SyncCompleted,
-        SourceKind::SyncFailed => TriggerKind::SyncFailed,
-        SourceKind::JobFinished => TriggerKind::JobFinished,
-        SourceKind::AppletSubmission | SourceKind::RunFinished => return None,
-    })
+/// Matches every pending journal row with at most `bound` forward rows per install, a page per
+/// transaction; answers how many rows were read.
+#[derive(Debug, PartialEq)]
+pub struct MatchJournal {
+    targets: Vec<Target>,
+    keep: bool,
+    now_ms: u64,
+    bound: usize,
+    read: usize,
+    /// The size of the scanned page while its match runs; `None` while scanning.
+    scanned: Option<usize>,
+}
+
+impl Operation for MatchJournal {
+    type Output = usize;
+    type Error = StoreError;
+
+    fn first(&mut self) -> Result<Next<usize>, StoreError> {
+        Ok(Next::Call(self.scan()))
+    }
+
+    fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
+        let Some(scanned) = self.scanned else {
+            let (rows, _) = page_of(answer)?;
+            if rows.is_empty() {
+                return Ok(Next::Done(self.read));
+            }
+            self.scanned = Some(rows.len());
+            let keys = rows.into_iter().map(|(key, _)| key).collect();
+            return Ok(Next::Call(self.page(keys)));
+        };
+        self.read += answer.child::<usize, StoreError>()??;
+        Ok(match scanned < JOURNAL_PAGE {
+            true => Next::Done(self.read),
+            false => Next::Call(self.scan()),
+        })
+    }
+}
+
+impl MatchJournal {
+    pub fn new((targets, keep): (Vec<Target>, bool), now_ms: u64, bound: usize) -> Self {
+        Self {
+            targets,
+            keep,
+            now_ms,
+            bound,
+            read: 0,
+            scanned: None,
+        }
+    }
+
+    /// Scans the next pending page outside any transaction, so rows journaled meanwhile never
+    /// conflict the match.
+    fn scan(&mut self) -> IoCall {
+        self.scanned = None;
+        page_call(
+            EVENT_JOURNAL_KEYSPACE,
+            vec![PENDING_ROW],
+            None,
+            JOURNAL_PAGE,
+        )
+    }
+
+    /// Matches the scanned keys; a page that loses a conflict runs again after a backoff.
+    fn page(&self, keys: Vec<Vec<u8>>) -> IoCall {
+        let (targets, keep, now_ms, bound) =
+            (self.targets.clone(), self.keep, self.now_ms, self.bound);
+        let build = move || match_page((&targets[..], keep), now_ms, bound, keys.clone());
+        IoCall::retry_with(build, &now_ms.to_le_bytes())
+    }
 }
 
 /// The pending rows `keys` in one transaction, each queued for the installs it matches with at
@@ -112,6 +171,70 @@ struct PendingRow {
     key: Vec<u8>,
     event: Option<SourceEvent>,
     installs: Vec<(Ulid, u64)>,
+}
+
+impl Operation for MatchPage {
+    type Output = usize;
+    type Error = StoreError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<usize>, StoreError> {
+        let keys = (self.keys.iter()).map(|key| (EVENT_JOURNAL_KEYSPACE, key.clone()));
+        Ok(Next::Call(read_call(keys.collect())))
+    }
+
+    fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
+        match std::mem::replace(&mut self.phase, MatchPhase::Deleting(0)) {
+            MatchPhase::Reading => {
+                // A row another page matched meanwhile is gone; it is not matched twice.
+                let keys = std::mem::take(&mut self.keys).into_iter();
+                let rows: Rows = (keys.zip(all_values(answer)?))
+                    .filter_map(|(key, value)| Some((key, value?)))
+                    .collect();
+                if rows.is_empty() {
+                    return Ok(Next::Done(0));
+                }
+                let rows = self.pending(rows);
+                let installs = (rows.iter())
+                    .flat_map(|row| row.installs.iter().map(|(install_id, _)| *install_id))
+                    .collect();
+                let counting = Counting::new(installs, self.bound);
+                match counting.ask() {
+                    Some(ask) => {
+                        self.phase = MatchPhase::Counting(rows, counting);
+                        Ok(Next::Call(ask))
+                    }
+                    None => self.matched(rows, BTreeMap::new()),
+                }
+            }
+            MatchPhase::Counting(rows, mut counting) => {
+                counting.take(answer)?;
+                match counting.ask() {
+                    Some(ask) => {
+                        self.phase = MatchPhase::Counting(rows, counting);
+                        Ok(Next::Call(ask))
+                    }
+                    None => self.matched(rows, counting.counted()),
+                }
+            }
+            MatchPhase::Gaps(outbox, done, read) => {
+                let values = all_values(answer)?;
+                self.write(outbox.rows(values)?, done, read)
+            }
+            MatchPhase::Writing(done_keys, read) => {
+                done(answer)?;
+                self.phase = MatchPhase::Deleting(read);
+                Ok(Next::Call(delete_call(done_keys)))
+            }
+            MatchPhase::Deleting(read) => {
+                done(answer)?;
+                Ok(Next::Done(read))
+            }
+        }
+    }
 }
 
 impl MatchPage {
@@ -198,70 +321,6 @@ impl MatchPage {
         }
         self.phase = MatchPhase::Writing(done, read);
         Ok(Next::Call(IoCall::Write(rows)))
-    }
-}
-
-impl Operation for MatchPage {
-    type Output = usize;
-    type Error = StoreError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<usize>, StoreError> {
-        let keys = (self.keys.iter()).map(|key| (EVENT_JOURNAL_KEYSPACE, key.clone()));
-        Ok(Next::Call(read_call(keys.collect())))
-    }
-
-    fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
-        match std::mem::replace(&mut self.phase, MatchPhase::Deleting(0)) {
-            MatchPhase::Reading => {
-                // A row another page matched meanwhile is gone; it is not matched twice.
-                let keys = std::mem::take(&mut self.keys).into_iter();
-                let rows: Rows = (keys.zip(all_values(answer)?))
-                    .filter_map(|(key, value)| Some((key, value?)))
-                    .collect();
-                if rows.is_empty() {
-                    return Ok(Next::Done(0));
-                }
-                let rows = self.pending(rows);
-                let installs = (rows.iter())
-                    .flat_map(|row| row.installs.iter().map(|(install_id, _)| *install_id))
-                    .collect();
-                let counting = Counting::new(installs, self.bound);
-                match counting.ask() {
-                    Some(ask) => {
-                        self.phase = MatchPhase::Counting(rows, counting);
-                        Ok(Next::Call(ask))
-                    }
-                    None => self.matched(rows, BTreeMap::new()),
-                }
-            }
-            MatchPhase::Counting(rows, mut counting) => {
-                counting.take(answer)?;
-                match counting.ask() {
-                    Some(ask) => {
-                        self.phase = MatchPhase::Counting(rows, counting);
-                        Ok(Next::Call(ask))
-                    }
-                    None => self.matched(rows, counting.counted()),
-                }
-            }
-            MatchPhase::Gaps(outbox, done, read) => {
-                let values = all_values(answer)?;
-                self.write(outbox.rows(values)?, done, read)
-            }
-            MatchPhase::Writing(done_keys, read) => {
-                done(answer)?;
-                self.phase = MatchPhase::Deleting(read);
-                Ok(Next::Call(delete_call(done_keys)))
-            }
-            MatchPhase::Deleting(read) => {
-                done(answer)?;
-                Ok(Next::Done(read))
-            }
-        }
     }
 }
 
@@ -439,76 +498,17 @@ impl Outbox {
     }
 }
 
-/// Matches every pending journal row with at most `bound` forward rows per install, a page per
-/// transaction; answers how many rows were read.
-#[derive(Debug, PartialEq)]
-pub struct MatchJournal {
-    targets: Vec<Target>,
-    keep: bool,
-    now_ms: u64,
-    bound: usize,
-    read: usize,
-    /// The size of the scanned page while its match runs; `None` while scanning.
-    scanned: Option<usize>,
-}
-
-impl MatchJournal {
-    pub fn new((targets, keep): (Vec<Target>, bool), now_ms: u64, bound: usize) -> Self {
-        Self {
-            targets,
-            keep,
-            now_ms,
-            bound,
-            read: 0,
-            scanned: None,
-        }
-    }
-
-    /// Scans the next pending page outside any transaction, so rows journaled meanwhile never
-    /// conflict the match.
-    fn scan(&mut self) -> IoCall {
-        self.scanned = None;
-        page_call(
-            EVENT_JOURNAL_KEYSPACE,
-            vec![PENDING_ROW],
-            None,
-            JOURNAL_PAGE,
-        )
-    }
-
-    /// Matches the scanned keys; a page that loses a conflict runs again after a backoff.
-    fn page(&self, keys: Vec<Vec<u8>>) -> IoCall {
-        let (targets, keep, now_ms, bound) =
-            (self.targets.clone(), self.keep, self.now_ms, self.bound);
-        let build = move || match_page((&targets[..], keep), now_ms, bound, keys.clone());
-        IoCall::retry_with(build, &now_ms.to_le_bytes())
-    }
-}
-
-impl Operation for MatchJournal {
-    type Output = usize;
-    type Error = StoreError;
-
-    fn first(&mut self) -> Result<Next<usize>, StoreError> {
-        Ok(Next::Call(self.scan()))
-    }
-
-    fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
-        let Some(scanned) = self.scanned else {
-            let (rows, _) = page_of(answer)?;
-            if rows.is_empty() {
-                return Ok(Next::Done(self.read));
-            }
-            self.scanned = Some(rows.len());
-            let keys = rows.into_iter().map(|(key, _)| key).collect();
-            return Ok(Next::Call(self.page(keys)));
-        };
-        self.read += answer.child::<usize, StoreError>()??;
-        Ok(match scanned < JOURNAL_PAGE {
-            true => Next::Done(self.read),
-            false => Next::Call(self.scan()),
-        })
-    }
+/// The manifest trigger a journaled event kind starts, when plugins subscribe to it.
+pub(crate) fn event_trigger(kind: SourceKind) -> Option<TriggerKind> {
+    Some(match kind {
+        SourceKind::DatasetCreated => TriggerKind::DatasetCreated,
+        SourceKind::DataUploaded => TriggerKind::DataUploaded,
+        SourceKind::DatasetUpdated => TriggerKind::DatasetUpdated,
+        SourceKind::SyncCompleted => TriggerKind::SyncCompleted,
+        SourceKind::SyncFailed => TriggerKind::SyncFailed,
+        SourceKind::JobFinished => TriggerKind::JobFinished,
+        SourceKind::AppletSubmission | SourceKind::RunFinished => return None,
+    })
 }
 
 #[cfg(test)]
