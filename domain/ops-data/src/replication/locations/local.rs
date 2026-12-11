@@ -42,24 +42,6 @@ use ulid::Ulid;
 
 type Turn = Result<Next<LocalSummary>, LocationSummaryError>;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SummaryState {
-    Init,
-    ReadRealm,
-    ReadBucket,
-    Snapshot,
-    ReadPolicy,
-    ReadHead,
-    ReadVersion,
-    ReadLocation,
-    ReadCopyOrigin,
-    CheckManagedCopy,
-    ReadBackend,
-    SendSummary,
-    SendDenial,
-    Close,
-}
-
 /// A local answer, plus the content hash that never goes on the wire and the
 /// bucket record the answer was authorized against. The hash is what lets the
 /// caller ask the durable holder index which other nodes store these bytes.
@@ -100,6 +82,80 @@ pub struct LocationSummaryOperation {
     pending_copy: Option<(ManagedCopyKey, BackendLocation)>,
     /// The answer sent on the stream, returned once the stream is closed.
     answer: Option<LocalSummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SummaryState {
+    Init,
+    ReadRealm,
+    ReadBucket,
+    Snapshot,
+    ReadPolicy,
+    ReadHead,
+    ReadVersion,
+    ReadLocation,
+    ReadCopyOrigin,
+    CheckManagedCopy,
+    ReadBackend,
+    SendSummary,
+    SendDenial,
+    Close,
+}
+
+impl Operation for LocationSummaryOperation {
+    type Output = LocalSummary;
+    type Error = LocationSummaryError;
+
+    fn first(&mut self) -> Turn {
+        if self.snapshot {
+            return self.read_policy();
+        }
+        let user_id = self.request.auth_context.user_id;
+        if self.request.auth_context.realm_id != self.request.realm_id
+            || (user_id.is_nil() && user_id.realm_id != self.request.realm_id)
+        {
+            return self.deny();
+        }
+        match self.peer {
+            Some(_) => self.read_realm(),
+            None => self.read_bucket(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            SummaryState::Init => self.first(),
+            SummaryState::ReadRealm => self.accept_realm(result.value()?),
+            SummaryState::ReadBucket => self.accept_bucket(result.value()?),
+            SummaryState::Snapshot => {
+                self.accept_snapshot(result.child::<LocalSummary, LocationSummaryError>()?)
+            }
+            SummaryState::ReadPolicy => self.accept_policy(result.values()?),
+            SummaryState::ReadHead => self.accept_head(result.value()?),
+            SummaryState::ReadVersion => self.accept_version(result.value()?),
+            SummaryState::ReadLocation => self.accept_location(result.value()?),
+            SummaryState::ReadCopyOrigin => self.accept_copy_origin(result.value()?),
+            SummaryState::CheckManagedCopy => self.accept_managed_copy(result.values()?),
+            SummaryState::ReadBackend => self.accept_backend(result.value()?),
+            SummaryState::SendSummary | SummaryState::SendDenial => {
+                self.accept_sent(result.event()?)
+            }
+            SummaryState::Close => self.accept_closed(result.event()?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        match self.snapshot {
+            true => TransactionMode::ReadSnapshot,
+            false => TransactionMode::None,
+        }
+    }
+
+    /// A failed run closes the stream it still holds.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let close = |stream_id| Effect::blob(BlobEffect::CloseConnection { stream_id }).into();
+        self.stream_id.take().map(close).into_iter().collect()
+    }
 }
 
 impl LocationSummaryOperation {
@@ -586,62 +642,6 @@ impl LocationSummaryOperation {
             *name = Some(record.name);
         }
         self.finish_snapshot()
-    }
-}
-
-impl Operation for LocationSummaryOperation {
-    type Output = LocalSummary;
-    type Error = LocationSummaryError;
-
-    fn first(&mut self) -> Turn {
-        if self.snapshot {
-            return self.read_policy();
-        }
-        let user_id = self.request.auth_context.user_id;
-        if self.request.auth_context.realm_id != self.request.realm_id
-            || (user_id.is_nil() && user_id.realm_id != self.request.realm_id)
-        {
-            return self.deny();
-        }
-        match self.peer {
-            Some(_) => self.read_realm(),
-            None => self.read_bucket(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            SummaryState::Init => self.first(),
-            SummaryState::ReadRealm => self.accept_realm(result.value()?),
-            SummaryState::ReadBucket => self.accept_bucket(result.value()?),
-            SummaryState::Snapshot => {
-                self.accept_snapshot(result.child::<LocalSummary, LocationSummaryError>()?)
-            }
-            SummaryState::ReadPolicy => self.accept_policy(result.values()?),
-            SummaryState::ReadHead => self.accept_head(result.value()?),
-            SummaryState::ReadVersion => self.accept_version(result.value()?),
-            SummaryState::ReadLocation => self.accept_location(result.value()?),
-            SummaryState::ReadCopyOrigin => self.accept_copy_origin(result.value()?),
-            SummaryState::CheckManagedCopy => self.accept_managed_copy(result.values()?),
-            SummaryState::ReadBackend => self.accept_backend(result.value()?),
-            SummaryState::SendSummary | SummaryState::SendDenial => {
-                self.accept_sent(result.event()?)
-            }
-            SummaryState::Close => self.accept_closed(result.event()?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        match self.snapshot {
-            true => TransactionMode::ReadSnapshot,
-            false => TransactionMode::None,
-        }
-    }
-
-    /// A failed run closes the stream it still holds.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let close = |stream_id| Effect::blob(BlobEffect::CloseConnection { stream_id }).into();
-        self.stream_id.take().map(close).into_iter().collect()
     }
 }
 
