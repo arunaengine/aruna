@@ -24,6 +24,21 @@ use aruna_core::types::Value;
 use thiserror::Error;
 use ulid::Ulid;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AbortUploadInput {
+    pub bucket: String,
+    pub key: String,
+    pub upload_id: Ulid,
+    /// Wall clock (epoch ms) an in-progress completion lease is judged against.
+    pub now_ms: u64,
+}
+
+impl AbortUploadInput {
+    fn upload_key(&self) -> Vec<u8> {
+        self.upload_id.to_bytes().to_vec()
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum AbortUploadState {
     /// Marks the upload aborting in its own transaction.
@@ -76,23 +91,6 @@ impl From<IoError> for AbortUploadError {
     }
 }
 
-type Turn<T> = Result<Next<T>, AbortUploadError>;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AbortUploadInput {
-    pub bucket: String,
-    pub key: String,
-    pub upload_id: Ulid,
-    /// Wall clock (epoch ms) an in-progress completion lease is judged against.
-    pub now_ms: u64,
-}
-
-impl AbortUploadInput {
-    fn upload_key(&self) -> Vec<u8> {
-        self.upload_id.to_bytes().to_vec()
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub struct AbortUploadOperation {
     input: AbortUploadInput,
@@ -102,6 +100,61 @@ pub struct AbortUploadOperation {
     skip_status_check: bool,
     resume_abort: bool,
     cleanup: WriteCleanup<AbortUploadError>,
+}
+
+type Turn<T> = Result<Next<T>, AbortUploadError>;
+
+impl Operation for AbortUploadOperation {
+    type Output = ();
+    type Error = AbortUploadError;
+
+    fn first(&mut self) -> Turn<()> {
+        self.state = AbortUploadState::MarkUpload;
+        let mark = MarkAborting {
+            input: self.input.clone(),
+            check: self.check(),
+            record: None,
+        };
+        Ok(Next::Call(IoCall::child(mark)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        match self.state {
+            AbortUploadState::MarkUpload => {
+                match result.child::<MultipartUpload, AbortUploadError>()? {
+                    Ok(record) => self.marked(record),
+                    // A commit that may have applied leaves the upload aborting: reopen it.
+                    Err(AbortUploadError::StorageError(error)) if !error.proves_no_commit() => {
+                        self.reset(error.into())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            AbortUploadState::AbortBackendUpload => self.backend_aborted(result.event()?),
+            AbortUploadState::ReadUploadParts => self.upload_parts_read(result),
+            AbortUploadState::DeleteUploadRecords => {
+                match result.child::<(), AbortUploadError>()? {
+                    Ok(()) => self.deleted(),
+                    Err(error) => self.reset(error),
+                }
+            }
+            AbortUploadState::ResetUpload => {
+                result.child::<(), AbortUploadError>()??;
+                let error = self.cleanup.take_error();
+                Err(error.unwrap_or(AbortUploadError::AbortUploadFailed))
+            }
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            AbortUploadError::NoSuchUpload
+                | AbortUploadError::UploadTargetMismatch
+                | AbortUploadError::UploadNotOpen
+                | AbortUploadError::CompletionInProgress
+        )
+    }
 }
 
 impl AbortUploadOperation {
@@ -212,59 +265,6 @@ impl AbortUploadOperation {
     }
 }
 
-impl Operation for AbortUploadOperation {
-    type Output = ();
-    type Error = AbortUploadError;
-
-    fn first(&mut self) -> Turn<()> {
-        self.state = AbortUploadState::MarkUpload;
-        let mark = MarkAborting {
-            input: self.input.clone(),
-            check: self.check(),
-            record: None,
-        };
-        Ok(Next::Call(IoCall::child(mark)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        match self.state {
-            AbortUploadState::MarkUpload => {
-                match result.child::<MultipartUpload, AbortUploadError>()? {
-                    Ok(record) => self.marked(record),
-                    // A commit that may have applied leaves the upload aborting: reopen it.
-                    Err(AbortUploadError::StorageError(error)) if !error.proves_no_commit() => {
-                        self.reset(error.into())
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            AbortUploadState::AbortBackendUpload => self.backend_aborted(result.event()?),
-            AbortUploadState::ReadUploadParts => self.upload_parts_read(result),
-            AbortUploadState::DeleteUploadRecords => {
-                match result.child::<(), AbortUploadError>()? {
-                    Ok(()) => self.deleted(),
-                    Err(error) => self.reset(error),
-                }
-            }
-            AbortUploadState::ResetUpload => {
-                result.child::<(), AbortUploadError>()??;
-                let error = self.cleanup.take_error();
-                Err(error.unwrap_or(AbortUploadError::AbortUploadFailed))
-            }
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            AbortUploadError::NoSuchUpload
-                | AbortUploadError::UploadTargetMismatch
-                | AbortUploadError::UploadNotOpen
-                | AbortUploadError::CompletionInProgress
-        )
-    }
-}
-
 /// Marks the upload aborting in one transaction; its output is the record it wrote. A failure
 /// before the commit is never a storage error, so the caller reopens only after the commit.
 #[derive(Debug, PartialEq)]
@@ -311,6 +311,17 @@ impl Operation for MarkAborting {
     }
 }
 
+/// Deletes the upload's records and queues its part blobs for cleanup in one transaction.
+#[derive(Debug, PartialEq)]
+struct DeleteRecords {
+    now_ms: u64,
+    ids: IdMint,
+    input: AbortUploadInput,
+    parts: Vec<MultipartPart>,
+    step: DeleteStep,
+    inventory: Option<InventoryUpdate>,
+}
+
 #[derive(Debug, PartialEq)]
 enum DeleteStep {
     /// Reads the record in the delete transaction, so only the delete that finds it counts.
@@ -323,15 +334,48 @@ enum DeleteStep {
     WriteCleanup,
 }
 
-/// Deletes the upload's records and queues its part blobs for cleanup in one transaction.
-#[derive(Debug, PartialEq)]
-struct DeleteRecords {
-    now_ms: u64,
-    ids: IdMint,
-    input: AbortUploadInput,
-    parts: Vec<MultipartPart>,
-    step: DeleteStep,
-    inventory: Option<InventoryUpdate>,
+impl Operation for DeleteRecords {
+    type Output = ();
+    type Error = AbortUploadError;
+
+    fn first(&mut self) -> Turn<()> {
+        Ok(Next::Call(read_row(
+            UPLOAD_KEYSPACE,
+            self.input.upload_key(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        match self.step {
+            DeleteStep::ReadRecord => self.record_read(result.value()?),
+            DeleteStep::ReadBinding => self.binding_read(result.value()?),
+            DeleteStep::CountUpload => {
+                result.done()?;
+                self.upload_counted()
+            }
+            DeleteStep::CountInventory => self.inventory_counted(result),
+            DeleteStep::DeleteRecords => {
+                result.done()?;
+                self.cleanup_records()
+            }
+            DeleteStep::WriteCleanup => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl DeleteRecords {
@@ -415,50 +459,6 @@ impl DeleteRecords {
         }
         self.step = DeleteStep::WriteCleanup;
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for DeleteRecords {
-    type Output = ();
-    type Error = AbortUploadError;
-
-    fn first(&mut self) -> Turn<()> {
-        Ok(Next::Call(read_row(
-            UPLOAD_KEYSPACE,
-            self.input.upload_key(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        match self.step {
-            DeleteStep::ReadRecord => self.record_read(result.value()?),
-            DeleteStep::ReadBinding => self.binding_read(result.value()?),
-            DeleteStep::CountUpload => {
-                result.done()?;
-                self.upload_counted()
-            }
-            DeleteStep::CountInventory => self.inventory_counted(result),
-            DeleteStep::DeleteRecords => {
-                result.done()?;
-                self.cleanup_records()
-            }
-            DeleteStep::WriteCleanup => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 
