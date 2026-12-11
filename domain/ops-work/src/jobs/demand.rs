@@ -43,15 +43,6 @@ pub enum DemandError {
     MalformedKey,
 }
 
-#[derive(Debug, PartialEq)]
-enum DemandState {
-    Page,
-    Project(JobFamilyId),
-    Spec,
-}
-
-type Step = Result<Next<ComputeDemandSnapshot>, DemandError>;
-
 /// Bounded logical admission demand this node observes: admitted, nonterminal request
 /// families with their group and resources (replicas dedupe by family). Truncation is
 /// per group, so one busy group never understates another group's view.
@@ -68,6 +59,73 @@ pub struct DemandSnapshotOperation {
     family: Option<JobFamilyId>,
     state: DemandState,
     now_ms: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum DemandState {
+    Page,
+    Project(JobFamilyId),
+    Spec,
+}
+
+type Step = Result<Next<ComputeDemandSnapshot>, DemandError>;
+
+impl Operation for DemandSnapshotOperation {
+    type Output = ComputeDemandSnapshot;
+    type Error = DemandError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Step {
+        self.page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match std::mem::replace(&mut self.state, DemandState::Page) {
+            DemandState::Page => {
+                let IoResult::Page { rows, .. } = result else {
+                    return Err(unexpected("IoResult::Page", &result));
+                };
+                self.full = rows.len() >= SNAPSHOT_PAGE_SIZE;
+                self.rows = rows.into();
+                self.judge()
+            }
+            DemandState::Project(family) => {
+                let projected = result.child::<ProjectedFamily, RecordStoreError>()??;
+                // A truncated projection proves nothing about the terminal state, so
+                // the family keeps counting as demand (overshoot is the safe side).
+                if projected.truncated {
+                    return self.read_spec(family);
+                }
+                match nonterminal(projected.projection.as_ref()) {
+                    Some(family) => self.read_spec(family),
+                    None => self.judge(),
+                }
+            }
+            DemandState::Spec => {
+                let IoResult::Page { rows, .. } = result else {
+                    return Err(unexpected("IoResult::Page", &result));
+                };
+                let spec = rows.iter().find_map(|(_, value)| {
+                    let envelope = from_bytes::<JobRecordEnvelope>(value.as_ref()).ok()?;
+                    match envelope.record {
+                        JobFamilyRecord::Spec(spec) => Some(spec),
+                        _ => None,
+                    }
+                });
+                match spec {
+                    Some(spec) => {
+                        let run = spec.payload.tags.get(WORKFLOW_RUN_TAG);
+                        self.keep(spec.group_id, spec.resources, run.map(String::as_str))
+                    }
+                    None => self.family = None,
+                }
+                self.judge()
+            }
+        }
+    }
 }
 
 impl DemandSnapshotOperation {
@@ -190,64 +248,6 @@ impl DemandSnapshotOperation {
             epoch: self.epoch,
             groups,
             truncated,
-        }
-    }
-}
-
-impl Operation for DemandSnapshotOperation {
-    type Output = ComputeDemandSnapshot;
-    type Error = DemandError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Step {
-        self.page()
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match std::mem::replace(&mut self.state, DemandState::Page) {
-            DemandState::Page => {
-                let IoResult::Page { rows, .. } = result else {
-                    return Err(unexpected("IoResult::Page", &result));
-                };
-                self.full = rows.len() >= SNAPSHOT_PAGE_SIZE;
-                self.rows = rows.into();
-                self.judge()
-            }
-            DemandState::Project(family) => {
-                let projected = result.child::<ProjectedFamily, RecordStoreError>()??;
-                // A truncated projection proves nothing about the terminal state, so
-                // the family keeps counting as demand (overshoot is the safe side).
-                if projected.truncated {
-                    return self.read_spec(family);
-                }
-                match nonterminal(projected.projection.as_ref()) {
-                    Some(family) => self.read_spec(family),
-                    None => self.judge(),
-                }
-            }
-            DemandState::Spec => {
-                let IoResult::Page { rows, .. } = result else {
-                    return Err(unexpected("IoResult::Page", &result));
-                };
-                let spec = rows.iter().find_map(|(_, value)| {
-                    let envelope = from_bytes::<JobRecordEnvelope>(value.as_ref()).ok()?;
-                    match envelope.record {
-                        JobFamilyRecord::Spec(spec) => Some(spec),
-                        _ => None,
-                    }
-                });
-                match spec {
-                    Some(spec) => {
-                        let run = spec.payload.tags.get(WORKFLOW_RUN_TAG);
-                        self.keep(spec.group_id, spec.resources, run.map(String::as_str))
-                    }
-                    None => self.family = None,
-                }
-                self.judge()
-            }
         }
     }
 }
