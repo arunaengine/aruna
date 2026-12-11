@@ -67,68 +67,6 @@ pub struct PreparedTask {
     pub nfs_mounts: NfsBindings,
 }
 
-/// The bucket a run works inside, empty when it owns none.
-pub(super) fn job_bucket(record: &JobRecord) -> String {
-    record.workspace_bucket.clone().unwrap_or_default()
-}
-
-/// The names the mount driver reads the run credential under.
-fn insert_mount_secrets(
-    secrets: &mut BTreeMap<String, Secret>,
-    access_key: String,
-    secret: String,
-) {
-    secrets.insert("access_key_id".to_string(), Secret::new(access_key));
-    secrets.insert("secret_access_key".to_string(), Secret::new(secret));
-}
-
-/// A binding the host or storage may still take later retries; a refused one fails the job.
-fn share_error(error: VfsError) -> JobError {
-    let message = format!("the attempt's NFS binding failed: {error}");
-    match error {
-        VfsError::Conflict | VfsError::Unavailable(_) | VfsError::Storage(_) | VfsError::Vfs(_) => {
-            JobError::retryable(message)
-        }
-        _ => JobError::permanent(message),
-    }
-}
-
-/// The binding id of one attempt's share on `host_id`, the same for every preparation of
-/// that attempt, so a retried volume names the binding the first preparation created.
-fn binding_id(host_id: Ulid, job_id: JobId, attempt: u32, session: bool) -> Ulid {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"aruna-worker-nfs-mount-v1");
-    hasher.update(&host_id.to_bytes());
-    hasher.update(&job_id.to_bytes());
-    hasher.update(&attempt.to_be_bytes());
-    let role: &[u8] = if session { b"session" } else { b"input" };
-    hasher.update(role);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-    Ulid::from_bytes(id)
-}
-
-#[derive(Debug, PartialEq)]
-enum PrepareStep {
-    Access,
-    TaskConfig,
-    TaskReservation(Box<RealmConfigDocument>),
-    TaskFamily(Box<RealmConfigDocument>),
-    TaskAdmit,
-    Facts,
-    Endpoint,
-    Inputs,
-    Cached,
-    InputCredential,
-    SessionCredential { view: bool },
-    VaultSecrets,
-    InputShare,
-    SessionScope,
-    SessionShare,
-}
-
-type PrepareNext = Result<Next<PreparedTask>, JobError>;
-
 /// Builds the inputs and credentials of one attempt, for its first submit and every recovery,
 /// so a resubmit carries the credential the first one minted. Mounted inputs are read through
 /// the run's input view; nothing is copied, so an adopted attempt restages the same way.
@@ -153,6 +91,152 @@ pub struct PrepareAttemptOperation {
     prepared: Option<PreparedTask>,
     now_ms: u64,
     step: PrepareStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum PrepareStep {
+    Access,
+    TaskConfig,
+    TaskReservation(Box<RealmConfigDocument>),
+    TaskFamily(Box<RealmConfigDocument>),
+    TaskAdmit,
+    Facts,
+    Endpoint,
+    Inputs,
+    Cached,
+    InputCredential,
+    SessionCredential { view: bool },
+    VaultSecrets,
+    InputShare,
+    SessionScope,
+    SessionShare,
+}
+
+type PrepareNext = Result<Next<PreparedTask>, JobError>;
+
+impl Operation for PrepareAttemptOperation {
+    type Output = PreparedTask;
+    type Error = JobError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> PrepareNext {
+        // A `None`-mode run touches no bucket, so it has nothing to authorize.
+        if self.check_workspace && self.record.workspace_mode == WorkspaceMode::Existing {
+            let access = WorkspaceAccessOperation::existing(self.run, &self.bucket);
+            return self.call(PrepareStep::Access, IoCall::child(access));
+        }
+        self.start()
+    }
+
+    fn next(&mut self, result: IoResult) -> PrepareNext {
+        match self.step {
+            PrepareStep::Access => {
+                result.child::<(), JobError>()??;
+                self.start()
+            }
+            PrepareStep::TaskConfig => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|_| JobError::retryable("realm config unavailable"))?;
+                let held = HeldReservations::of_job(self.record.job_id);
+                let step = PrepareStep::TaskReservation(Box::new(config));
+                self.call(step, IoCall::child(held))
+            }
+            PrepareStep::TaskReservation(ref config) => {
+                let config = (**config).clone();
+                let held = result.child::<Vec<JobReservationRecord>, LifecycleError>()?;
+                let held = held.map_err(|error| JobError::retryable(error.to_string()))?;
+                self.task_family(config, held)
+            }
+            PrepareStep::TaskFamily(ref config) => {
+                let config = (**config).clone();
+                let family = result.child::<Option<JobFamilyId>, JobRouteError>()?;
+                let family = family.map_err(|error| JobError::retryable(error.to_string()))?;
+                let Some(family) = family else {
+                    return Err(JobError::retryable(
+                        "the plugin task's family is not here yet",
+                    ));
+                };
+                self.task_admit(config, family)
+            }
+            PrepareStep::TaskAdmit => match result.child::<PluginInstall, ScreenError>()? {
+                Ok(_) => self.read_facts(),
+                Err(error @ (ScreenError::Pending | ScreenError::Unavailable(_))) => {
+                    Err(JobError::retryable(error.to_string()))
+                }
+                Err(error) => Err(JobError::permanent(error.to_string())),
+            },
+            PrepareStep::Facts => {
+                let ComputeAnswer::Selected(Some(facts)) = compute_answer(result)? else {
+                    return self.read_endpoint(None);
+                };
+                let name = facts.name.clone();
+                // The selected backend runs the attempt, so its NFS host serves the bindings.
+                self.nfs = facts.nfs_share.map(|share| (share, facts.run_as));
+                // Mounts and sessions follow a backend the run is pinned to.
+                if self.spec.backend.is_some() || self.spec.executor_constraint.is_some() {
+                    self.facts = Some(facts);
+                }
+                self.read_endpoint(Some(name))
+            }
+            PrepareStep::Endpoint => {
+                if let ComputeAnswer::Endpoint(address) = compute_answer(result)? {
+                    self.address = address;
+                }
+                self.load_inputs()
+            }
+            PrepareStep::Inputs => {
+                let inputs = result.child::<Vec<TaskInput>, JobError>()??;
+                self.inputs_loaded(inputs)
+            }
+            PrepareStep::Cached => {
+                let cached = result
+                    .child::<BTreeSet<String>, ViewError>()?
+                    .map_err(|error| JobError::retryable(error.to_string()))?;
+                self.mounts_known(cached)
+            }
+            PrepareStep::InputCredential => {
+                let credential = result.child::<WorkspaceCredential, JobError>()??;
+                self.share_key = credential.access_key.clone();
+                if let Some(prepared) = self.prepared.as_mut() {
+                    let (access_key, secret) = (credential.access_key, credential.secret);
+                    insert_mount_secrets(&mut prepared.secrets, access_key, secret);
+                }
+                self.bind_shares()
+            }
+            PrepareStep::SessionCredential { view } => {
+                let credential = result.child::<WorkspaceCredential, JobError>()??;
+                self.session_minted(credential, view)
+            }
+            PrepareStep::VaultSecrets => {
+                let released = result.child::<BTreeMap<String, Secret>, JobError>()??;
+                let mut prepared = self.prepared.take().ok_or_else(|| {
+                    JobError::retryable("the attempt preparation lost its inputs")
+                })?;
+                prepared.vault_env = released;
+                Ok(Next::Done(prepared))
+            }
+            PrepareStep::InputShare => {
+                let binding = result.child::<NfsMountBinding, VfsError>()?;
+                self.share_bound(binding.map_err(share_error)?, false)
+            }
+            PrepareStep::SessionScope => {
+                let scope = result
+                    .child::<BucketScope, VfsError>()?
+                    .map_err(share_error)?;
+                let target = NfsMountTarget::for_bucket(&scope.bucket, scope.incarnation)
+                    .map_err(|error| JobError::permanent(error.to_string()))?;
+                let create = self.share_mount(target)?;
+                self.call(PrepareStep::SessionShare, IoCall::child(create))
+            }
+            PrepareStep::SessionShare => {
+                let binding = result.child::<NfsMountBinding, VfsError>()?;
+                self.share_bound(binding.map_err(share_error)?, true)
+            }
+        }
+    }
 }
 
 impl PrepareAttemptOperation {
@@ -498,131 +582,6 @@ impl PrepareAttemptOperation {
     }
 }
 
-impl Operation for PrepareAttemptOperation {
-    type Output = PreparedTask;
-    type Error = JobError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> PrepareNext {
-        // A `None`-mode run touches no bucket, so it has nothing to authorize.
-        if self.check_workspace && self.record.workspace_mode == WorkspaceMode::Existing {
-            let access = WorkspaceAccessOperation::existing(self.run, &self.bucket);
-            return self.call(PrepareStep::Access, IoCall::child(access));
-        }
-        self.start()
-    }
-
-    fn next(&mut self, result: IoResult) -> PrepareNext {
-        match self.step {
-            PrepareStep::Access => {
-                result.child::<(), JobError>()??;
-                self.start()
-            }
-            PrepareStep::TaskConfig => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|_| JobError::retryable("realm config unavailable"))?;
-                let held = HeldReservations::of_job(self.record.job_id);
-                let step = PrepareStep::TaskReservation(Box::new(config));
-                self.call(step, IoCall::child(held))
-            }
-            PrepareStep::TaskReservation(ref config) => {
-                let config = (**config).clone();
-                let held = result.child::<Vec<JobReservationRecord>, LifecycleError>()?;
-                let held = held.map_err(|error| JobError::retryable(error.to_string()))?;
-                self.task_family(config, held)
-            }
-            PrepareStep::TaskFamily(ref config) => {
-                let config = (**config).clone();
-                let family = result.child::<Option<JobFamilyId>, JobRouteError>()?;
-                let family = family.map_err(|error| JobError::retryable(error.to_string()))?;
-                let Some(family) = family else {
-                    return Err(JobError::retryable(
-                        "the plugin task's family is not here yet",
-                    ));
-                };
-                self.task_admit(config, family)
-            }
-            PrepareStep::TaskAdmit => match result.child::<PluginInstall, ScreenError>()? {
-                Ok(_) => self.read_facts(),
-                Err(error @ (ScreenError::Pending | ScreenError::Unavailable(_))) => {
-                    Err(JobError::retryable(error.to_string()))
-                }
-                Err(error) => Err(JobError::permanent(error.to_string())),
-            },
-            PrepareStep::Facts => {
-                let ComputeAnswer::Selected(Some(facts)) = compute_answer(result)? else {
-                    return self.read_endpoint(None);
-                };
-                let name = facts.name.clone();
-                // The selected backend runs the attempt, so its NFS host serves the bindings.
-                self.nfs = facts.nfs_share.map(|share| (share, facts.run_as));
-                // Mounts and sessions follow a backend the run is pinned to.
-                if self.spec.backend.is_some() || self.spec.executor_constraint.is_some() {
-                    self.facts = Some(facts);
-                }
-                self.read_endpoint(Some(name))
-            }
-            PrepareStep::Endpoint => {
-                if let ComputeAnswer::Endpoint(address) = compute_answer(result)? {
-                    self.address = address;
-                }
-                self.load_inputs()
-            }
-            PrepareStep::Inputs => {
-                let inputs = result.child::<Vec<TaskInput>, JobError>()??;
-                self.inputs_loaded(inputs)
-            }
-            PrepareStep::Cached => {
-                let cached = result
-                    .child::<BTreeSet<String>, ViewError>()?
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                self.mounts_known(cached)
-            }
-            PrepareStep::InputCredential => {
-                let credential = result.child::<WorkspaceCredential, JobError>()??;
-                self.share_key = credential.access_key.clone();
-                if let Some(prepared) = self.prepared.as_mut() {
-                    let (access_key, secret) = (credential.access_key, credential.secret);
-                    insert_mount_secrets(&mut prepared.secrets, access_key, secret);
-                }
-                self.bind_shares()
-            }
-            PrepareStep::SessionCredential { view } => {
-                let credential = result.child::<WorkspaceCredential, JobError>()??;
-                self.session_minted(credential, view)
-            }
-            PrepareStep::VaultSecrets => {
-                let released = result.child::<BTreeMap<String, Secret>, JobError>()??;
-                let mut prepared = self.prepared.take().ok_or_else(|| {
-                    JobError::retryable("the attempt preparation lost its inputs")
-                })?;
-                prepared.vault_env = released;
-                Ok(Next::Done(prepared))
-            }
-            PrepareStep::InputShare => {
-                let binding = result.child::<NfsMountBinding, VfsError>()?;
-                self.share_bound(binding.map_err(share_error)?, false)
-            }
-            PrepareStep::SessionScope => {
-                let scope = result
-                    .child::<BucketScope, VfsError>()?
-                    .map_err(share_error)?;
-                let target = NfsMountTarget::for_bucket(&scope.bucket, scope.incarnation)
-                    .map_err(|error| JobError::permanent(error.to_string()))?;
-                let create = self.share_mount(target)?;
-                self.call(PrepareStep::SessionShare, IoCall::child(create))
-            }
-            PrepareStep::SessionShare => {
-                let binding = result.child::<NfsMountBinding, VfsError>()?;
-                self.share_bound(binding.map_err(share_error)?, true)
-            }
-        }
-    }
-}
-
 pub fn build_task_spec(
     spec: &ExecutionSpec,
     attempt: &AttemptRef,
@@ -696,6 +655,47 @@ pub fn build_task_spec(
             .chain(spec.tags.get(PLUGIN_REPORT_TAG).cloned())
             .collect(),
     }
+}
+
+/// The bucket a run works inside, empty when it owns none.
+pub(super) fn job_bucket(record: &JobRecord) -> String {
+    record.workspace_bucket.clone().unwrap_or_default()
+}
+
+/// The names the mount driver reads the run credential under.
+fn insert_mount_secrets(
+    secrets: &mut BTreeMap<String, Secret>,
+    access_key: String,
+    secret: String,
+) {
+    secrets.insert("access_key_id".to_string(), Secret::new(access_key));
+    secrets.insert("secret_access_key".to_string(), Secret::new(secret));
+}
+
+/// A binding the host or storage may still take later retries; a refused one fails the job.
+fn share_error(error: VfsError) -> JobError {
+    let message = format!("the attempt's NFS binding failed: {error}");
+    match error {
+        VfsError::Conflict | VfsError::Unavailable(_) | VfsError::Storage(_) | VfsError::Vfs(_) => {
+            JobError::retryable(message)
+        }
+        _ => JobError::permanent(message),
+    }
+}
+
+/// The binding id of one attempt's share on `host_id`, the same for every preparation of
+/// that attempt, so a retried volume names the binding the first preparation created.
+fn binding_id(host_id: Ulid, job_id: JobId, attempt: u32, session: bool) -> Ulid {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"aruna-worker-nfs-mount-v1");
+    hasher.update(&host_id.to_bytes());
+    hasher.update(&job_id.to_bytes());
+    hasher.update(&attempt.to_be_bytes());
+    let role: &[u8] = if session { b"session" } else { b"input" };
+    hasher.update(role);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    Ulid::from_bytes(id)
 }
 
 #[cfg(test)]
