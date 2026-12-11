@@ -53,37 +53,6 @@ pub const UPLOAD_CONTINUE_AFTER: Duration = Duration::from_millis(250);
 /// Uploads forwarded at once. Each one holds a single realm pull and its polls.
 const UPLOADS_IN_FLIGHT: usize = 8;
 
-/// The upload outbox as the page drain runs it.
-#[derive(Debug, PartialEq)]
-struct UploadQueue {
-    realm_id: RealmId,
-    node_id: NodeId,
-}
-
-impl DrainQueue for UploadQueue {
-    type Entry = SyncUpload;
-
-    fn page(&self) -> (&'static str, usize) {
-        (SYNC_UPLOAD_KEYSPACE, SYNC_PAGE_SIZE)
-    }
-
-    fn entry(&self, value: &Value) -> Option<SyncUpload> {
-        SyncUpload::from_bytes(value).ok()
-    }
-
-    fn forward(&self, upload: SyncUpload) -> Effect {
-        forward_member(ForwardUploadOperation::new(
-            self.realm_id,
-            self.node_id,
-            upload,
-        ))
-    }
-
-    fn rechecks(&self, outcome: ChildOutcome) -> bool {
-        outcome_rechecks::<IoError>(outcome)
-    }
-}
-
 /// Forwards every due upload, oldest folder first. A realm that limits a device's concurrent
 /// requests gets no more uploads at once.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,16 +68,6 @@ pub fn drain_sync_outbox(ids: Option<(NodeId, RealmId)>) -> DrainOutboxOperation
         now_ms: 0,
         ids,
         draining: false,
-    }
-}
-
-impl DrainOutboxOperation {
-    fn limit(config: Option<RealmConfigDocument>) -> usize {
-        config
-            .and_then(|config| config.quota.device_concurrent_pulls)
-            .map_or(UPLOADS_IN_FLIGHT, |limit| {
-                UPLOADS_IN_FLIGHT.min(limit as usize)
-            })
     }
 }
 
@@ -140,65 +99,99 @@ impl Operation for DrainOutboxOperation {
     }
 }
 
-/// The pull that asks the folder's realm node for this upload's exact local version.
-fn pull_of(
-    (realm_id, node_id): (RealmId, NodeId),
-    folder: &SyncedFolder,
-    upload: &SyncUpload,
-) -> Result<SyncPull, String> {
-    let source = VersionedObjectArn::new(
-        realm_id,
-        node_id,
-        folder.local_bucket.clone(),
-        upload.relative.clone(),
-        upload.local_version.unwrap_or_default(),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(SyncPull {
-        source,
-        blake3: upload.blake3,
-        size: upload.size,
-        target_bucket: folder.remote.bucket.clone(),
-        target_key: folder.remote.remote_key(&upload.relative),
-        deleted: upload.deleted,
-    })
+impl DrainOutboxOperation {
+    fn limit(config: Option<RealmConfigDocument>) -> usize {
+        config
+            .and_then(|config| config.quota.device_concurrent_pulls)
+            .map_or(UPLOADS_IN_FLIGHT, |limit| {
+                UPLOADS_IN_FLIGHT.min(limit as usize)
+            })
+    }
 }
 
-fn owner_token(realm_id: RealmId, folder: &SyncedFolder) -> AuthToken {
-    AuthToken::internal(AuthContext {
-        user_id: folder.created_by,
-        realm_id,
-        path_restrictions: None,
-        session: None,
-    })
+/// The local file this device published as a realm version, if it did.
+#[derive(Debug, PartialEq)]
+pub struct LocalOriginOperation {
+    version_id: Ulid,
 }
 
-fn upload_row(upload: &SyncUpload) -> (&'static str, Key) {
-    (
-        SYNC_UPLOAD_KEYSPACE,
-        base_key(upload.folder_id, &upload.relative),
-    )
+/// The read of a version's local origin; see [`LocalOriginOperation`].
+pub fn local_origin(version_id: Ulid) -> LocalOriginOperation {
+    LocalOriginOperation { version_id }
 }
 
-fn store_call(upload: &SyncUpload, next: UploadState) -> IoCall {
-    IoCall::child(StoreUploadOperation::new(upload.clone(), next, true))
+impl Operation for LocalOriginOperation {
+    type Output = Option<LocalOrigin>;
+    type Error = FolderError;
+
+    fn first(&mut self) -> Result<Next<Option<LocalOrigin>>, FolderError> {
+        let key = self.version_id.to_bytes().to_vec();
+        Ok(Next::Call(read_row(SYNC_ORIGIN_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<LocalOrigin>>, FolderError> {
+        let origin = result.value()?.map(|bytes| LocalOrigin::from_bytes(&bytes));
+        let origin = origin.transpose().map_err(|_| FolderError::Unavailable)?;
+        Ok(Next::Done(origin))
+    }
 }
 
-fn stored(result: IoResult) -> Result<bool, IoError> {
-    Ok(result.child::<bool, StoreUploadError>()?.unwrap_or(false))
+/// Makes every backed-off upload due now and re-arms retryable failures, for an explicit
+/// owner-requested sync. A running pull keeps its polls.
+#[derive(Debug, PartialEq)]
+pub struct RequeueUploadsOperation {
+    now_ms: u64,
+    scanned: bool,
+    uploads: VecDeque<SyncUpload>,
 }
 
-/// What the pending call of one forwarded upload answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UploadStep {
-    Folder,
-    Drop,
-    Claim,
-    Answer,
-    Progress,
-    Delay,
-    Settle,
-    Parked,
+impl Operation for RequeueUploadsOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        let scan = ScanRowsOperation::new(SYNC_UPLOAD_KEYSPACE, None, SYNC_PAGE_SIZE);
+        Ok(Next::Call(IoCall::child(scan)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        if self.scanned {
+            stored(result)?;
+            return self.next_upload();
+        }
+        self.scanned = true;
+        match result.child::<Vec<Value>, ScanRowsError>()? {
+            Ok(rows) => {
+                self.uploads = (rows.iter())
+                    .filter_map(|bytes| SyncUpload::from_bytes(bytes).ok())
+                    .collect();
+                self.next_upload()
+            }
+            Err(error) => {
+                warn!(%error, "Failed to scan the folder uploads");
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
+
+impl RequeueUploadsOperation {
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            now_ms,
+            scanned: false,
+            uploads: VecDeque::new(),
+        }
+    }
+
+    fn next_upload(&mut self) -> Result<Next<()>, IoError> {
+        while let Some(upload) = self.uploads.pop_front() {
+            if let Some(state) = requeued(&upload.state, self.now_ms) {
+                return Ok(Next::Call(store_call(&upload, state)));
+            }
+        }
+        Ok(Next::Done(()))
+    }
 }
 
 /// Forwards one due upload: claims it, runs the pull, and stores how the pull ended. The row
@@ -214,7 +207,84 @@ struct ForwardUploadOperation {
     now_ms: u64,
 }
 
+/// What the pending call of one forwarded upload answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UploadStep {
+    Folder,
+    Drop,
+    Claim,
+    Answer,
+    Progress,
+    Delay,
+    Settle,
+    Parked,
+}
+
 type Forwarding = Result<Next<ForwardOutcome>, IoError>;
+
+impl Operation for ForwardUploadOperation {
+    type Output = ForwardOutcome;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Forwarding {
+        let key = folder_key(self.upload.folder_id).to_vec();
+        let read = read_row(SYNCED_FOLDER_KEYSPACE, key);
+        Ok(Next::Call(outside_call(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Forwarding {
+        let recheck = Ok(Next::Done(ForwardOutcome::Recheck));
+        match self.step {
+            UploadStep::Folder => {
+                let stored = outside_answer(result).and_then(IoResult::value)?;
+                let folder = stored.and_then(|bytes| SyncedFolder::from_bytes(&bytes).ok());
+                self.foldered(folder)
+            }
+            UploadStep::Drop => {
+                if outside_answer(result).is_err() {
+                    let relative = &self.upload.relative;
+                    warn!(%relative, "Failed to drop an orphaned upload row");
+                }
+                Ok(Next::Done(ForwardOutcome::Settled))
+            }
+            UploadStep::Claim => {
+                let claimed = stored(result)?;
+                if !claimed {
+                    return Ok(Next::Done(ForwardOutcome::Settled));
+                }
+                self.state_kept(true);
+                let step = self.walk()?.request();
+                self.follow(step)
+            }
+            UploadStep::Answer => {
+                let step = self.walk()?.answered(result)?;
+                self.follow(step)
+            }
+            UploadStep::Progress => {
+                let kept = stored(result)?;
+                self.state_kept(kept);
+                let step = self.walk()?.wait();
+                self.follow(step)
+            }
+            UploadStep::Delay => {
+                let step = self.walk()?.poll();
+                self.follow(step)
+            }
+            UploadStep::Settle => {
+                result.child::<(), IoError>()?.ok();
+                recheck
+            }
+            UploadStep::Parked => {
+                stored(result)?;
+                recheck
+            }
+        }
+    }
+}
 
 impl ForwardUploadOperation {
     fn new(realm_id: RealmId, node_id: NodeId, upload: SyncUpload) -> Self {
@@ -338,82 +408,6 @@ impl ForwardUploadOperation {
     }
 }
 
-impl Operation for ForwardUploadOperation {
-    type Output = ForwardOutcome;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Forwarding {
-        let key = folder_key(self.upload.folder_id).to_vec();
-        let read = read_row(SYNCED_FOLDER_KEYSPACE, key);
-        Ok(Next::Call(outside_call(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Forwarding {
-        let recheck = Ok(Next::Done(ForwardOutcome::Recheck));
-        match self.step {
-            UploadStep::Folder => {
-                let stored = outside_answer(result).and_then(IoResult::value)?;
-                let folder = stored.and_then(|bytes| SyncedFolder::from_bytes(&bytes).ok());
-                self.foldered(folder)
-            }
-            UploadStep::Drop => {
-                if outside_answer(result).is_err() {
-                    let relative = &self.upload.relative;
-                    warn!(%relative, "Failed to drop an orphaned upload row");
-                }
-                Ok(Next::Done(ForwardOutcome::Settled))
-            }
-            UploadStep::Claim => {
-                let claimed = stored(result)?;
-                if !claimed {
-                    return Ok(Next::Done(ForwardOutcome::Settled));
-                }
-                self.state_kept(true);
-                let step = self.walk()?.request();
-                self.follow(step)
-            }
-            UploadStep::Answer => {
-                let step = self.walk()?.answered(result)?;
-                self.follow(step)
-            }
-            UploadStep::Progress => {
-                let kept = stored(result)?;
-                self.state_kept(kept);
-                let step = self.walk()?.wait();
-                self.follow(step)
-            }
-            UploadStep::Delay => {
-                let step = self.walk()?.poll();
-                self.follow(step)
-            }
-            UploadStep::Settle => {
-                result.child::<(), IoError>()?.ok();
-                recheck
-            }
-            UploadStep::Parked => {
-                stored(result)?;
-                recheck
-            }
-        }
-    }
-}
-
-/// Authorization and target verdicts do not improve by waiting.
-fn permanent(refusal: &SyncRefusal) -> bool {
-    // Invalid covers a device serve refused for its bytes: retrying cannot help.
-    matches!(
-        refusal,
-        SyncRefusal::Unauthorized
-            | SyncRefusal::Forbidden
-            | SyncRefusal::NotFound
-            | SyncRefusal::Invalid(_)
-    )
-}
-
 /// Records the realm version as the entry's new base and drops the outbox row in one
 /// transaction, so an acknowledged pull is never forwarded twice; a row the owner must still
 /// answer keeps its reported state.
@@ -432,28 +426,6 @@ enum SettleStep {
     Rows,
     Write,
     Delete,
-}
-
-impl SettleUploadOperation {
-    fn new(upload: SyncUpload, ack: SyncPullAck) -> Self {
-        Self {
-            now_ms: 0,
-            upload,
-            ack,
-            step: SettleStep::Rows,
-            holds: false,
-        }
-    }
-
-    fn base_key(&self) -> Key {
-        base_key(self.upload.folder_id, &self.upload.relative)
-    }
-
-    fn committed(&self) -> Next<()> {
-        let (relative, version) = (&self.upload.relative, self.ack.version_id);
-        info!(%relative, %version, "Published a synced file");
-        Next::Done(())
-    }
 }
 
 impl Operation for SettleUploadOperation {
@@ -516,6 +488,119 @@ impl Operation for SettleUploadOperation {
     }
 }
 
+impl SettleUploadOperation {
+    fn new(upload: SyncUpload, ack: SyncPullAck) -> Self {
+        Self {
+            now_ms: 0,
+            upload,
+            ack,
+            step: SettleStep::Rows,
+            holds: false,
+        }
+    }
+
+    fn base_key(&self) -> Key {
+        base_key(self.upload.folder_id, &self.upload.relative)
+    }
+
+    fn committed(&self) -> Next<()> {
+        let (relative, version) = (&self.upload.relative, self.ack.version_id);
+        info!(%relative, %version, "Published a synced file");
+        Next::Done(())
+    }
+}
+
+/// The upload outbox as the page drain runs it.
+#[derive(Debug, PartialEq)]
+struct UploadQueue {
+    realm_id: RealmId,
+    node_id: NodeId,
+}
+
+impl DrainQueue for UploadQueue {
+    type Entry = SyncUpload;
+
+    fn page(&self) -> (&'static str, usize) {
+        (SYNC_UPLOAD_KEYSPACE, SYNC_PAGE_SIZE)
+    }
+
+    fn entry(&self, value: &Value) -> Option<SyncUpload> {
+        SyncUpload::from_bytes(value).ok()
+    }
+
+    fn forward(&self, upload: SyncUpload) -> Effect {
+        forward_member(ForwardUploadOperation::new(
+            self.realm_id,
+            self.node_id,
+            upload,
+        ))
+    }
+
+    fn rechecks(&self, outcome: ChildOutcome) -> bool {
+        outcome_rechecks::<IoError>(outcome)
+    }
+}
+
+/// The pull that asks the folder's realm node for this upload's exact local version.
+fn pull_of(
+    (realm_id, node_id): (RealmId, NodeId),
+    folder: &SyncedFolder,
+    upload: &SyncUpload,
+) -> Result<SyncPull, String> {
+    let source = VersionedObjectArn::new(
+        realm_id,
+        node_id,
+        folder.local_bucket.clone(),
+        upload.relative.clone(),
+        upload.local_version.unwrap_or_default(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(SyncPull {
+        source,
+        blake3: upload.blake3,
+        size: upload.size,
+        target_bucket: folder.remote.bucket.clone(),
+        target_key: folder.remote.remote_key(&upload.relative),
+        deleted: upload.deleted,
+    })
+}
+
+fn owner_token(realm_id: RealmId, folder: &SyncedFolder) -> AuthToken {
+    AuthToken::internal(AuthContext {
+        user_id: folder.created_by,
+        realm_id,
+        path_restrictions: None,
+        session: None,
+    })
+}
+
+fn upload_row(upload: &SyncUpload) -> (&'static str, Key) {
+    (
+        SYNC_UPLOAD_KEYSPACE,
+        base_key(upload.folder_id, &upload.relative),
+    )
+}
+
+fn store_call(upload: &SyncUpload, next: UploadState) -> IoCall {
+    IoCall::child(StoreUploadOperation::new(upload.clone(), next, true))
+}
+
+fn stored(result: IoResult) -> Result<bool, IoError> {
+    Ok(result.child::<bool, StoreUploadError>()?.unwrap_or(false))
+}
+
+/// Authorization and target verdicts do not improve by waiting.
+fn permanent(refusal: &SyncRefusal) -> bool {
+    // Invalid covers a device serve refused for its bytes: retrying cannot help.
+    matches!(
+        refusal,
+        SyncRefusal::Unauthorized
+            | SyncRefusal::Forbidden
+            | SyncRefusal::NotFound
+            | SyncRefusal::Invalid(_)
+    )
+}
+
 /// Which local file the acknowledged version came from, kept on this device only. A delete
 /// leaves no file to name.
 fn origin_row(upload: &SyncUpload, ack: &SyncPullAck) -> Option<(&'static str, Key, Value)> {
@@ -530,33 +615,6 @@ fn origin_row(upload: &SyncUpload, ack: &SyncPullAck) -> Option<(&'static str, K
         .flatten()?;
     let key = ack.version_id.to_bytes().to_vec().into();
     Some((SYNC_ORIGIN_KEYSPACE, key, bytes.into()))
-}
-
-/// The local file this device published as a realm version, if it did.
-#[derive(Debug, PartialEq)]
-pub struct LocalOriginOperation {
-    version_id: Ulid,
-}
-
-/// The read of a version's local origin; see [`LocalOriginOperation`].
-pub fn local_origin(version_id: Ulid) -> LocalOriginOperation {
-    LocalOriginOperation { version_id }
-}
-
-impl Operation for LocalOriginOperation {
-    type Output = Option<LocalOrigin>;
-    type Error = FolderError;
-
-    fn first(&mut self) -> Result<Next<Option<LocalOrigin>>, FolderError> {
-        let key = self.version_id.to_bytes().to_vec();
-        Ok(Next::Call(read_row(SYNC_ORIGIN_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<LocalOrigin>>, FolderError> {
-        let origin = result.value()?.map(|bytes| LocalOrigin::from_bytes(&bytes));
-        let origin = origin.transpose().map_err(|_| FolderError::Unavailable)?;
-        Ok(Next::Done(origin))
-    }
 }
 
 /// The base one acknowledged pull leaves behind. A pending entry keeps the
@@ -615,64 +673,6 @@ fn settled_base(
             local: (!upload.deleted).then_some(local),
             remote: Some(remote),
         },
-    }
-}
-
-/// Makes every backed-off upload due now and re-arms retryable failures, for an explicit
-/// owner-requested sync. A running pull keeps its polls.
-#[derive(Debug, PartialEq)]
-pub struct RequeueUploadsOperation {
-    now_ms: u64,
-    scanned: bool,
-    uploads: VecDeque<SyncUpload>,
-}
-
-impl RequeueUploadsOperation {
-    pub fn new(now_ms: u64) -> Self {
-        Self {
-            now_ms,
-            scanned: false,
-            uploads: VecDeque::new(),
-        }
-    }
-
-    fn next_upload(&mut self) -> Result<Next<()>, IoError> {
-        while let Some(upload) = self.uploads.pop_front() {
-            if let Some(state) = requeued(&upload.state, self.now_ms) {
-                return Ok(Next::Call(store_call(&upload, state)));
-            }
-        }
-        Ok(Next::Done(()))
-    }
-}
-
-impl Operation for RequeueUploadsOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let scan = ScanRowsOperation::new(SYNC_UPLOAD_KEYSPACE, None, SYNC_PAGE_SIZE);
-        Ok(Next::Call(IoCall::child(scan)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if self.scanned {
-            stored(result)?;
-            return self.next_upload();
-        }
-        self.scanned = true;
-        match result.child::<Vec<Value>, ScanRowsError>()? {
-            Ok(rows) => {
-                self.uploads = (rows.iter())
-                    .filter_map(|bytes| SyncUpload::from_bytes(bytes).ok())
-                    .collect();
-                self.next_upload()
-            }
-            Err(error) => {
-                warn!(%error, "Failed to scan the folder uploads");
-                Ok(Next::Done(()))
-            }
-        }
     }
 }
 
