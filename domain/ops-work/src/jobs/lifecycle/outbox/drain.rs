@@ -66,14 +66,147 @@ enum Phase {
 
 type Step = Result<Next<bool>, LifecycleError>;
 
-/// The page of outbox entries after `after`.
-fn scan(after: Option<Key>, limit: usize) -> Step {
-    Ok(Next::Call(IoCall::Page {
-        space: FAMILY_OUTBOX_KEYSPACE,
-        prefix: Key::from(Vec::new()),
-        after,
-        limit,
-    }))
+impl Operation for DrainOutboxOperation {
+    type Output = bool;
+    type Error = LifecycleError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Step {
+        let config = DocumentTarget::RealmConfig {
+            realm_id: self.realm_id,
+        };
+        let (space, key) = (config.storage_keyspace(), config.storage_key());
+        Ok(Next::Call(aruna_core::rows::read_row(space, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match std::mem::replace(&mut self.phase, Phase::WriteCursor) {
+            Phase::Config => {
+                let realm = single(result)?.map(|value| RealmConfigDocument::from_bytes(&value));
+                match realm {
+                    Some(Ok(realm)) => {
+                        self.realm = Some(Box::new(realm));
+                        self.phase = Phase::Cursor;
+                        Ok(Next::Call(IoCall::Read(vec![(
+                            NODE_STATE_KEYSPACE,
+                            Self::cursor_key(),
+                        )])))
+                    }
+                    Some(Err(error)) => {
+                        warn!(error = %error, "Job family outbox realm config read failed");
+                        Ok(Next::Done(true))
+                    }
+                    None => {
+                        warn!("Job family outbox realm config is missing");
+                        Ok(Next::Done(true))
+                    }
+                }
+            }
+            Phase::Cursor => {
+                let cursor = single(result)?;
+                self.phase = Phase::Scan;
+                scan(cursor, OUTBOX_DRAIN_BATCH)
+            }
+            Phase::Scan => {
+                let IoResult::Page { rows, next } = result else {
+                    return Err(unfit("outbox page"));
+                };
+                self.entries = rows.into_iter().map(|(key, _)| key).collect();
+                self.next_cursor = next;
+                self.next_entry()
+            }
+            Phase::Record(key) => match stored_frame(single(result)?.as_deref()) {
+                Some(frame) => self.offer(key, frame),
+                None => self.next_entry(),
+            },
+            Phase::Clear => match result {
+                IoResult::Done => self.next_entry(),
+                _ => Err(unfit("outbox delete")),
+            },
+            Phase::Publish(mut publish) => {
+                let step = publish.next(result);
+                match step {
+                    Ok(Next::Done(PublishOutcome::SpecNeeded)) => {
+                        return self.load_spec(publish.config);
+                    }
+                    Ok(Next::Done(PublishOutcome::Stale)) => {
+                        let envelope = publish.config.record.into_inner();
+                        return self.expire_stale(envelope);
+                    }
+                    _ => {}
+                }
+                self.phase = Phase::Publish(publish);
+                self.after_publish(step)
+            }
+            Phase::Launch(mut config) => {
+                let Some(launch) = stored_frame(single(result)?.as_deref()) else {
+                    return self.publish(*config);
+                };
+                let JobFamilyRecord::Launch(intent) = &launch.envelope().record else {
+                    return self.publish(*config);
+                };
+                let budget = budget_key(&config.key.family, intent.scheduler_node_id);
+                config.attached.push(launch);
+                self.read_bundled(Phase::Budget(config), budget)
+            }
+            Phase::Budget(mut config) => {
+                config
+                    .attached
+                    .extend(stored_frame(single(result)?.as_deref()));
+                self.publish(*config)
+            }
+            Phase::Spec(mut config) => {
+                let specs = result.child::<Vec<JobRecordEnvelope>, FamilyReadError>();
+                let specs = match specs {
+                    Ok(Ok(specs)) => specs,
+                    Ok(Err(error)) => {
+                        warn!(error = %error, "The spec of a queued record is unreadable");
+                        return self.next_entry();
+                    }
+                    Err(_) => return Err(unfit("the specs of a family")),
+                };
+                match bound_spec(config.record.envelope(), specs) {
+                    Some(spec) => {
+                        config.attached.push(spec);
+                        self.publish(*config)
+                    }
+                    None => self.next_entry(),
+                }
+            }
+            Phase::StaleSpec(claim) => {
+                let specs = result.child::<Vec<JobRecordEnvelope>, FamilyReadError>();
+                let Ok(Ok(specs)) = specs else {
+                    warn!("The spec of a stale claim is unreadable");
+                    return self.next_entry();
+                };
+                let spec = bound_spec(&claim, specs).map(JobRecordFrame::into_inner);
+                match spec.map(|envelope| envelope.record) {
+                    Some(JobFamilyRecord::Spec(spec)) => self.expire(*spec),
+                    _ => self.next_entry(),
+                }
+            }
+            Phase::Expiring => {
+                if let Err(error) = result.child::<(), JobRouteError>()? {
+                    warn!(error = %error, "Expiry cancel of a stale spec was not published");
+                }
+                self.next_entry()
+            }
+            Phase::WriteCursor => match result {
+                IoResult::Done => {
+                    self.phase = Phase::Rescan;
+                    scan(None, 1)
+                }
+                _ => Err(unfit("cursor write")),
+            },
+            Phase::Rescan => match result {
+                IoResult::Page { rows, .. } => Ok(Next::Done(!rows.is_empty())),
+                _ => Err(unfit("outbox rescan")),
+            },
+        }
+    }
 }
 
 impl DrainOutboxOperation {
@@ -222,6 +355,16 @@ impl DrainOutboxOperation {
     }
 }
 
+/// The page of outbox entries after `after`.
+fn scan(after: Option<Key>, limit: usize) -> Step {
+    Ok(Next::Call(IoCall::Page {
+        space: FAMILY_OUTBOX_KEYSPACE,
+        prefix: Key::from(Vec::new()),
+        after,
+        limit,
+    }))
+}
+
 /// The key of the launch a receipt binds: a holder admits both, and the scheduler's budget, even
 /// after the scheduler lost holder authority before its launch reached that holder.
 fn launch_key(envelope: &JobRecordEnvelope) -> Option<JobRecordKey> {
@@ -264,149 +407,6 @@ fn single(result: IoResult) -> Result<Option<aruna_core::types::Value>, Lifecycl
             expected: "one row",
             got: "another result",
         }),
-    }
-}
-
-impl Operation for DrainOutboxOperation {
-    type Output = bool;
-    type Error = LifecycleError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Step {
-        let config = DocumentTarget::RealmConfig {
-            realm_id: self.realm_id,
-        };
-        let (space, key) = (config.storage_keyspace(), config.storage_key());
-        Ok(Next::Call(aruna_core::rows::read_row(space, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match std::mem::replace(&mut self.phase, Phase::WriteCursor) {
-            Phase::Config => {
-                let realm = single(result)?.map(|value| RealmConfigDocument::from_bytes(&value));
-                match realm {
-                    Some(Ok(realm)) => {
-                        self.realm = Some(Box::new(realm));
-                        self.phase = Phase::Cursor;
-                        Ok(Next::Call(IoCall::Read(vec![(
-                            NODE_STATE_KEYSPACE,
-                            Self::cursor_key(),
-                        )])))
-                    }
-                    Some(Err(error)) => {
-                        warn!(error = %error, "Job family outbox realm config read failed");
-                        Ok(Next::Done(true))
-                    }
-                    None => {
-                        warn!("Job family outbox realm config is missing");
-                        Ok(Next::Done(true))
-                    }
-                }
-            }
-            Phase::Cursor => {
-                let cursor = single(result)?;
-                self.phase = Phase::Scan;
-                scan(cursor, OUTBOX_DRAIN_BATCH)
-            }
-            Phase::Scan => {
-                let IoResult::Page { rows, next } = result else {
-                    return Err(unfit("outbox page"));
-                };
-                self.entries = rows.into_iter().map(|(key, _)| key).collect();
-                self.next_cursor = next;
-                self.next_entry()
-            }
-            Phase::Record(key) => match stored_frame(single(result)?.as_deref()) {
-                Some(frame) => self.offer(key, frame),
-                None => self.next_entry(),
-            },
-            Phase::Clear => match result {
-                IoResult::Done => self.next_entry(),
-                _ => Err(unfit("outbox delete")),
-            },
-            Phase::Publish(mut publish) => {
-                let step = publish.next(result);
-                match step {
-                    Ok(Next::Done(PublishOutcome::SpecNeeded)) => {
-                        return self.load_spec(publish.config);
-                    }
-                    Ok(Next::Done(PublishOutcome::Stale)) => {
-                        let envelope = publish.config.record.into_inner();
-                        return self.expire_stale(envelope);
-                    }
-                    _ => {}
-                }
-                self.phase = Phase::Publish(publish);
-                self.after_publish(step)
-            }
-            Phase::Launch(mut config) => {
-                let Some(launch) = stored_frame(single(result)?.as_deref()) else {
-                    return self.publish(*config);
-                };
-                let JobFamilyRecord::Launch(intent) = &launch.envelope().record else {
-                    return self.publish(*config);
-                };
-                let budget = budget_key(&config.key.family, intent.scheduler_node_id);
-                config.attached.push(launch);
-                self.read_bundled(Phase::Budget(config), budget)
-            }
-            Phase::Budget(mut config) => {
-                config
-                    .attached
-                    .extend(stored_frame(single(result)?.as_deref()));
-                self.publish(*config)
-            }
-            Phase::Spec(mut config) => {
-                let specs = result.child::<Vec<JobRecordEnvelope>, FamilyReadError>();
-                let specs = match specs {
-                    Ok(Ok(specs)) => specs,
-                    Ok(Err(error)) => {
-                        warn!(error = %error, "The spec of a queued record is unreadable");
-                        return self.next_entry();
-                    }
-                    Err(_) => return Err(unfit("the specs of a family")),
-                };
-                match bound_spec(config.record.envelope(), specs) {
-                    Some(spec) => {
-                        config.attached.push(spec);
-                        self.publish(*config)
-                    }
-                    None => self.next_entry(),
-                }
-            }
-            Phase::StaleSpec(claim) => {
-                let specs = result.child::<Vec<JobRecordEnvelope>, FamilyReadError>();
-                let Ok(Ok(specs)) = specs else {
-                    warn!("The spec of a stale claim is unreadable");
-                    return self.next_entry();
-                };
-                let spec = bound_spec(&claim, specs).map(JobRecordFrame::into_inner);
-                match spec.map(|envelope| envelope.record) {
-                    Some(JobFamilyRecord::Spec(spec)) => self.expire(*spec),
-                    _ => self.next_entry(),
-                }
-            }
-            Phase::Expiring => {
-                if let Err(error) = result.child::<(), JobRouteError>()? {
-                    warn!(error = %error, "Expiry cancel of a stale spec was not published");
-                }
-                self.next_entry()
-            }
-            Phase::WriteCursor => match result {
-                IoResult::Done => {
-                    self.phase = Phase::Rescan;
-                    scan(None, 1)
-                }
-                _ => Err(unfit("cursor write")),
-            },
-            Phase::Rescan => match result {
-                IoResult::Page { rows, .. } => Ok(Next::Done(!rows.is_empty())),
-                _ => Err(unfit("outbox rescan")),
-            },
-        }
     }
 }
 
