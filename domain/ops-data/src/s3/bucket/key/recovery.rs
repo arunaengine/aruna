@@ -28,15 +28,6 @@ use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecoveryStep {
-    ReadBucket,
-    ReadGrants,
-    ReadCopies,
-    ReadMarker,
-    WriteRows,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum RecoveryNoticeError {
     #[error(transparent)]
@@ -73,22 +64,6 @@ pub struct RecoveryInput {
     pub now_ms: u64,
 }
 
-/// The ready holders and ready holders with a recovery code the holders were last told about.
-fn marker(ready: (usize, usize)) -> Vec<u8> {
-    [
-        (ready.0 as u64).to_be_bytes(),
-        (ready.1 as u64).to_be_bytes(),
-    ]
-    .concat()
-}
-
-fn parse_marker(value: &[u8]) -> Option<(usize, usize)> {
-    let (holders, recovery) = value.split_at_checked(8)?;
-    let holders = u64::from_be_bytes(holders.try_into().ok()?);
-    let recovery = u64::from_be_bytes(recovery.try_into().ok()?);
-    Some((holders as usize, recovery as usize))
-}
-
 /// Checks one vault-locked bucket in one transaction and wakes the outbox drain after the
 /// commit when it told a holder.
 #[derive(Debug, PartialEq)]
@@ -102,6 +77,59 @@ pub struct RecoveryNoticeOperation {
     copies: Vec<SealedCopy>,
     told: Vec<UserId>,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryStep {
+    ReadBucket,
+    ReadGrants,
+    ReadCopies,
+    ReadMarker,
+    WriteRows,
+}
+
+impl Operation for RecoveryNoticeOperation {
+    type Output = Vec<UserId>;
+    type Error = RecoveryNoticeError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Step {
+        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.step {
+            RecoveryStep::ReadBucket => self.read_grants(keyless(result.values()?)),
+            RecoveryStep::ReadGrants => {
+                let key = self.key.ok_or(RecoveryNoticeError::NotFinished)?;
+                let (values, _) = result.page()?;
+                self.grants = decode(&values, BucketHolder::from_bytes)?;
+                self.scan(RecoveryStep::ReadCopies, KEY_COPY_KEYSPACE, key.key())
+            }
+            RecoveryStep::ReadCopies => {
+                let key = self.key.ok_or(RecoveryNoticeError::NotFinished)?;
+                let (values, _) = result.page()?;
+                self.copies = decode(&SealedCopy::user_rows(values), SealedCopy::from_bytes)?;
+                self.step = RecoveryStep::ReadMarker;
+                let marker = key.bucket_id.to_bytes().to_vec();
+                Ok(Next::Call(read_row(BUCKET_RECOVERY_KEYSPACE, marker)))
+            }
+            RecoveryStep::ReadMarker => self.decide(result.value()?),
+            RecoveryStep::WriteRows => {
+                result.done()?;
+                Ok(self.finish())
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl RecoveryNoticeOperation {
@@ -204,6 +232,22 @@ impl RecoveryNoticeOperation {
     }
 }
 
+/// The ready holders and ready holders with a recovery code the holders were last told about.
+fn marker(ready: (usize, usize)) -> Vec<u8> {
+    [
+        (ready.0 as u64).to_be_bytes(),
+        (ready.1 as u64).to_be_bytes(),
+    ]
+    .concat()
+}
+
+fn parse_marker(value: &[u8]) -> Option<(usize, usize)> {
+    let (holders, recovery) = value.split_at_checked(8)?;
+    let holders = u64::from_be_bytes(holders.try_into().ok()?);
+    let recovery = u64::from_be_bytes(recovery.try_into().ok()?);
+    Some((holders as usize, recovery as usize))
+}
+
 fn decode<T>(
     values: &[(Key, Value)],
     parse: impl Fn(&[u8]) -> Result<T, ConversionError>,
@@ -212,50 +256,6 @@ fn decode<T>(
         .iter()
         .map(|(_, value)| parse(value.as_ref()))
         .collect()
-}
-
-impl Operation for RecoveryNoticeOperation {
-    type Output = Vec<UserId>;
-    type Error = RecoveryNoticeError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Step {
-        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.step {
-            RecoveryStep::ReadBucket => self.read_grants(keyless(result.values()?)),
-            RecoveryStep::ReadGrants => {
-                let key = self.key.ok_or(RecoveryNoticeError::NotFinished)?;
-                let (values, _) = result.page()?;
-                self.grants = decode(&values, BucketHolder::from_bytes)?;
-                self.scan(RecoveryStep::ReadCopies, KEY_COPY_KEYSPACE, key.key())
-            }
-            RecoveryStep::ReadCopies => {
-                let key = self.key.ok_or(RecoveryNoticeError::NotFinished)?;
-                let (values, _) = result.page()?;
-                self.copies = decode(&SealedCopy::user_rows(values), SealedCopy::from_bytes)?;
-                self.step = RecoveryStep::ReadMarker;
-                let marker = key.bucket_id.to_bytes().to_vec();
-                Ok(Next::Call(read_row(BUCKET_RECOVERY_KEYSPACE, marker)))
-            }
-            RecoveryStep::ReadMarker => self.decide(result.value()?),
-            RecoveryStep::WriteRows => {
-                result.done()?;
-                Ok(self.finish())
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
 }
 
 #[cfg(test)]
