@@ -259,14 +259,6 @@ pub(crate) fn checked_files(
     Ok(source.files)
 }
 
-fn text_file(path: &str, text: String) -> SourceFile {
-    SourceFile {
-        path: path.into(),
-        content: text.into_bytes(),
-        executable: false,
-    }
-}
-
 /// The report of uwe's support check, with every refused part and problem as a diagnostic.
 pub fn support_report(runnable: bool, report: &Value) -> CheckReport {
     let mut diagnostics = Vec::new();
@@ -321,18 +313,6 @@ pub fn catalog_tools(tools: &[ToolRecord]) -> Result<(Vec<Value>, WorkflowSource
     Ok((definitions, WorkflowSource { files }))
 }
 
-#[derive(Debug, PartialEq)]
-enum PrepareStage {
-    Tools,
-    Objects,
-    Git(Option<String>),
-    Lower,
-    Check,
-    Inspect,
-    Select,
-    Pin { backend: String },
-}
-
 /// Resolves a source to files and checks them: a composed text is lowered with the group's
 /// tools, any other workflow is checked and inspected. Images are pinned on this node's backend.
 #[derive(Debug, PartialEq)]
@@ -347,6 +327,139 @@ pub struct PrepareVersionOperation {
     schema: Option<Value>,
     unpinned: Vec<String>,
     stage: PrepareStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum PrepareStage {
+    Tools,
+    Objects,
+    Git(Option<String>),
+    Lower,
+    Check,
+    Inspect,
+    Select,
+    Pin { backend: String },
+}
+
+impl Operation for PrepareVersionOperation {
+    type Output = Prepared;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<Prepared>, CatalogError> {
+        let source = self.source.take().ok_or(IoError::Unfinished)?;
+        self.start(source)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Prepared>, CatalogError> {
+        match std::mem::replace(&mut self.stage, PrepareStage::Check) {
+            PrepareStage::Tools => {
+                let tools: Vec<ToolRecord> = scan_answer(result)?
+                    .into_iter()
+                    .map(|(_, tool)| tool)
+                    .collect();
+                let (catalog_tools, tool_files) = catalog_tools(&tools)?;
+                self.stage = PrepareStage::Lower;
+                Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
+                    uwe_yaml: self.prepared.uwe_yaml.clone().unwrap_or_default(),
+                    catalog_tools,
+                    tool_files,
+                })?))
+            }
+            PrepareStage::Objects => {
+                let (files, entrypoint) =
+                    result.child::<(Vec<SourceFile>, String), CatalogError>()??;
+                let files = checked_files(files, &entrypoint)?;
+                self.check_known(files, entrypoint)
+            }
+            PrepareStage::Git(explicit) => {
+                let fetched = git_fetch_answer(result)?;
+                let (commit, files) = git_source_files(fetched);
+                let entrypoint = infer_entrypoint(explicit.as_deref(), &files)?;
+                let files = checked_files(files, &entrypoint)?;
+                self.prepared.commit = Some(commit);
+                self.check_known(files, entrypoint)
+            }
+            PrepareStage::Lower => {
+                let lowering = match preflight_answer(result)?.map_err(refused)? {
+                    PreflightResult::LowerComposed(lowering) => lowering,
+                    _ => return Err(super::unexpected("PreflightResult::LowerComposed")),
+                };
+                self.report = lowering_report(&lowering);
+                self.graph = Some(GraphView {
+                    graph: lowering.graph.clone(),
+                    complete: true,
+                });
+                let Some(wir) = lowering.wir_json else {
+                    return self.finish();
+                };
+                // The lowered wir sits beside the text, so the version can be inspected and run.
+                self.prepared
+                    .files
+                    .push(text_file(WIR_ENTRY, to_text(&wir)?).into());
+                self.inspect(Some(StoredWorkflowLanguage::Wir), WIR_ENTRY)
+            }
+            PrepareStage::Check => {
+                let (runnable, report_json, images) =
+                    match preflight_answer(result)?.map_err(refused)? {
+                        PreflightResult::Check {
+                            runnable,
+                            report_json,
+                            images,
+                        } => (runnable, report_json, images),
+                        _ => return Err(super::unexpected("PreflightResult::Check")),
+                    };
+                self.report = support_report(runnable, &report_json);
+                let detected =
+                    (report_json["language"].as_str()).and_then(StoredWorkflowLanguage::parse);
+                self.prepared.language = self.prepared.language.or(detected);
+                self.unpinned = images;
+                let entrypoint = self.prepared.entrypoint.clone();
+                self.inspect(self.prepared.language, &entrypoint)
+            }
+            PrepareStage::Inspect => {
+                match preflight_answer(result)? {
+                    Ok(PreflightResult::Inspect { form_json, graph }) => {
+                        self.schema = Some(form_json["schema"].clone());
+                        if self.graph.is_none() {
+                            self.graph = Some(GraphView {
+                                graph,
+                                complete: false,
+                            });
+                        }
+                    }
+                    Ok(_) => return Err(super::unexpected("PreflightResult::Inspect")),
+                    Err(error @ aruna_core::workflow::WorkflowError::Refused(_)) => {
+                        let message = format!("the inputs could not be read: {error}");
+                        self.report
+                            .diagnostics
+                            .push(diagnostic(Severity::Warning, message));
+                    }
+                    Err(error) => return Err(CatalogError::Coordinator(error)),
+                }
+                self.select()
+            }
+            PrepareStage::Select => match compute_answer(result)? {
+                ComputeAnswer::Selected(Some(facts)) => self.pin_next(facts.name),
+                _ => self.finish(),
+            },
+            PrepareStage::Pin { backend } => {
+                let image = self.unpinned.pop().ok_or(IoError::Unfinished)?;
+                match compute_answer(result)? {
+                    ComputeAnswer::Image(Ok(pinned)) => {
+                        self.prepared.images.insert(image, pinned);
+                    }
+                    ComputeAnswer::Image(Err(error)) => {
+                        let message = format!("the image {image} stays unpinned: {error}");
+                        self.report
+                            .diagnostics
+                            .push(diagnostic(Severity::Warning, message));
+                    }
+                    _ => return Err(super::unexpected("ComputeAnswer::Image")),
+                }
+                self.pin_next(backend)
+            }
+        }
+    }
 }
 
 impl PrepareVersionOperation {
@@ -535,124 +648,11 @@ fn language_mismatch() -> CatalogError {
     )
 }
 
-impl Operation for PrepareVersionOperation {
-    type Output = Prepared;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> Result<Next<Prepared>, CatalogError> {
-        let source = self.source.take().ok_or(IoError::Unfinished)?;
-        self.start(source)
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Prepared>, CatalogError> {
-        match std::mem::replace(&mut self.stage, PrepareStage::Check) {
-            PrepareStage::Tools => {
-                let tools: Vec<ToolRecord> = scan_answer(result)?
-                    .into_iter()
-                    .map(|(_, tool)| tool)
-                    .collect();
-                let (catalog_tools, tool_files) = catalog_tools(&tools)?;
-                self.stage = PrepareStage::Lower;
-                Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
-                    uwe_yaml: self.prepared.uwe_yaml.clone().unwrap_or_default(),
-                    catalog_tools,
-                    tool_files,
-                })?))
-            }
-            PrepareStage::Objects => {
-                let (files, entrypoint) =
-                    result.child::<(Vec<SourceFile>, String), CatalogError>()??;
-                let files = checked_files(files, &entrypoint)?;
-                self.check_known(files, entrypoint)
-            }
-            PrepareStage::Git(explicit) => {
-                let fetched = git_fetch_answer(result)?;
-                let (commit, files) = git_source_files(fetched);
-                let entrypoint = infer_entrypoint(explicit.as_deref(), &files)?;
-                let files = checked_files(files, &entrypoint)?;
-                self.prepared.commit = Some(commit);
-                self.check_known(files, entrypoint)
-            }
-            PrepareStage::Lower => {
-                let lowering = match preflight_answer(result)?.map_err(refused)? {
-                    PreflightResult::LowerComposed(lowering) => lowering,
-                    _ => return Err(super::unexpected("PreflightResult::LowerComposed")),
-                };
-                self.report = lowering_report(&lowering);
-                self.graph = Some(GraphView {
-                    graph: lowering.graph.clone(),
-                    complete: true,
-                });
-                let Some(wir) = lowering.wir_json else {
-                    return self.finish();
-                };
-                // The lowered wir sits beside the text, so the version can be inspected and run.
-                self.prepared
-                    .files
-                    .push(text_file(WIR_ENTRY, to_text(&wir)?).into());
-                self.inspect(Some(StoredWorkflowLanguage::Wir), WIR_ENTRY)
-            }
-            PrepareStage::Check => {
-                let (runnable, report_json, images) =
-                    match preflight_answer(result)?.map_err(refused)? {
-                        PreflightResult::Check {
-                            runnable,
-                            report_json,
-                            images,
-                        } => (runnable, report_json, images),
-                        _ => return Err(super::unexpected("PreflightResult::Check")),
-                    };
-                self.report = support_report(runnable, &report_json);
-                let detected =
-                    (report_json["language"].as_str()).and_then(StoredWorkflowLanguage::parse);
-                self.prepared.language = self.prepared.language.or(detected);
-                self.unpinned = images;
-                let entrypoint = self.prepared.entrypoint.clone();
-                self.inspect(self.prepared.language, &entrypoint)
-            }
-            PrepareStage::Inspect => {
-                match preflight_answer(result)? {
-                    Ok(PreflightResult::Inspect { form_json, graph }) => {
-                        self.schema = Some(form_json["schema"].clone());
-                        if self.graph.is_none() {
-                            self.graph = Some(GraphView {
-                                graph,
-                                complete: false,
-                            });
-                        }
-                    }
-                    Ok(_) => return Err(super::unexpected("PreflightResult::Inspect")),
-                    Err(error @ aruna_core::workflow::WorkflowError::Refused(_)) => {
-                        let message = format!("the inputs could not be read: {error}");
-                        self.report
-                            .diagnostics
-                            .push(diagnostic(Severity::Warning, message));
-                    }
-                    Err(error) => return Err(CatalogError::Coordinator(error)),
-                }
-                self.select()
-            }
-            PrepareStage::Select => match compute_answer(result)? {
-                ComputeAnswer::Selected(Some(facts)) => self.pin_next(facts.name),
-                _ => self.finish(),
-            },
-            PrepareStage::Pin { backend } => {
-                let image = self.unpinned.pop().ok_or(IoError::Unfinished)?;
-                match compute_answer(result)? {
-                    ComputeAnswer::Image(Ok(pinned)) => {
-                        self.prepared.images.insert(image, pinned);
-                    }
-                    ComputeAnswer::Image(Err(error)) => {
-                        let message = format!("the image {image} stays unpinned: {error}");
-                        self.report
-                            .diagnostics
-                            .push(diagnostic(Severity::Warning, message));
-                    }
-                    _ => return Err(super::unexpected("ComputeAnswer::Image")),
-                }
-                self.pin_next(backend)
-            }
-        }
+fn text_file(path: &str, text: String) -> SourceFile {
+    SourceFile {
+        path: path.into(),
+        content: text.into_bytes(),
+        executable: false,
     }
 }
 
@@ -686,84 +686,6 @@ pub struct ObjectFilesOperation {
     files: Vec<SourceFile>,
     read_bytes: u64,
     stage: ObjectStage,
-}
-
-impl ObjectFilesOperation {
-    pub fn new(auth: &AuthContext, node_id: NodeId, input: ObjectsInput) -> Self {
-        Self {
-            auth: auth.clone(),
-            node_id,
-            input,
-            group_id: None,
-            keys: Vec::new(),
-            next_token: None,
-            files: Vec::new(),
-            read_bytes: 0,
-            stage: ObjectStage::Bucket,
-        }
-    }
-
-    fn list(
-        &mut self,
-        token: Option<ListContinuationToken>,
-    ) -> Result<Next<ObjectFiles>, CatalogError> {
-        self.stage = ObjectStage::List;
-        let group_id = self.group_id.ok_or(IoError::Unfinished)?;
-        let room = (MAX_GIT_FILES + 1).saturating_sub(self.files.len());
-        let page_size = room.clamp(1, ListBucketOperation::DEFAULT_MAX_KEYS);
-        let list = ListBucketOperation::new(ListBucketInput {
-            bucket: self.input.bucket.clone(),
-            group_id,
-            continuation_token: token,
-            max_keys: Some(page_size),
-            prefix: self.input.prefix.clone(),
-            delimiter: None,
-            start_after: None,
-        });
-        Ok(Next::Call(IoCall::child(list)))
-    }
-
-    /// Checks READ on the next key, continues to the next page, or ends with the files read.
-    fn next_key(&mut self) -> Result<Next<ObjectFiles>, CatalogError> {
-        let Some(key) = self.keys.last() else {
-            if let Some(token) = self.next_token.take() {
-                return self.list(Some(token));
-            }
-            if self.files.is_empty() {
-                return Err(CatalogError::Invalid(
-                    "no object holds a workflow file".into(),
-                ));
-            }
-            let entrypoint = infer_entrypoint(self.input.entrypoint.as_deref(), &self.files)?;
-            return Ok(Next::Done((std::mem::take(&mut self.files), entrypoint)));
-        };
-        let group_id = self.group_id.ok_or(IoError::Unfinished)?;
-        let path = object_permission_path(
-            self.auth.realm_id,
-            group_id,
-            self.node_id,
-            &self.input.bucket,
-            key,
-        );
-        self.stage = ObjectStage::Allowed;
-        let check = AuthorizeOperation::new(
-            self.auth.realm_id,
-            &self.auth,
-            &path,
-            &Permission::READ,
-            PolicyRequestExtras::rest(),
-        );
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    /// The file path of a key: the key below the prefix.
-    fn path_of(&self, key: &str) -> String {
-        let prefix = self.input.prefix.as_deref().unwrap_or_default();
-        key.strip_prefix(prefix)
-            .unwrap_or(key)
-            .trim_start_matches('/')
-            .to_owned()
-    }
 }
 
 type ObjectFiles = (Vec<SourceFile>, String);
@@ -892,6 +814,84 @@ impl Operation for ObjectFilesOperation {
                 self.next_key()
             }
         }
+    }
+}
+
+impl ObjectFilesOperation {
+    pub fn new(auth: &AuthContext, node_id: NodeId, input: ObjectsInput) -> Self {
+        Self {
+            auth: auth.clone(),
+            node_id,
+            input,
+            group_id: None,
+            keys: Vec::new(),
+            next_token: None,
+            files: Vec::new(),
+            read_bytes: 0,
+            stage: ObjectStage::Bucket,
+        }
+    }
+
+    fn list(
+        &mut self,
+        token: Option<ListContinuationToken>,
+    ) -> Result<Next<ObjectFiles>, CatalogError> {
+        self.stage = ObjectStage::List;
+        let group_id = self.group_id.ok_or(IoError::Unfinished)?;
+        let room = (MAX_GIT_FILES + 1).saturating_sub(self.files.len());
+        let page_size = room.clamp(1, ListBucketOperation::DEFAULT_MAX_KEYS);
+        let list = ListBucketOperation::new(ListBucketInput {
+            bucket: self.input.bucket.clone(),
+            group_id,
+            continuation_token: token,
+            max_keys: Some(page_size),
+            prefix: self.input.prefix.clone(),
+            delimiter: None,
+            start_after: None,
+        });
+        Ok(Next::Call(IoCall::child(list)))
+    }
+
+    /// Checks READ on the next key, continues to the next page, or ends with the files read.
+    fn next_key(&mut self) -> Result<Next<ObjectFiles>, CatalogError> {
+        let Some(key) = self.keys.last() else {
+            if let Some(token) = self.next_token.take() {
+                return self.list(Some(token));
+            }
+            if self.files.is_empty() {
+                return Err(CatalogError::Invalid(
+                    "no object holds a workflow file".into(),
+                ));
+            }
+            let entrypoint = infer_entrypoint(self.input.entrypoint.as_deref(), &self.files)?;
+            return Ok(Next::Done((std::mem::take(&mut self.files), entrypoint)));
+        };
+        let group_id = self.group_id.ok_or(IoError::Unfinished)?;
+        let path = object_permission_path(
+            self.auth.realm_id,
+            group_id,
+            self.node_id,
+            &self.input.bucket,
+            key,
+        );
+        self.stage = ObjectStage::Allowed;
+        let check = AuthorizeOperation::new(
+            self.auth.realm_id,
+            &self.auth,
+            &path,
+            &Permission::READ,
+            PolicyRequestExtras::rest(),
+        );
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    /// The file path of a key: the key below the prefix.
+    fn path_of(&self, key: &str) -> String {
+        let prefix = self.input.prefix.as_deref().unwrap_or_default();
+        key.strip_prefix(prefix)
+            .unwrap_or(key)
+            .trim_start_matches('/')
+            .to_owned()
     }
 }
 
