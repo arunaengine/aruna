@@ -14,27 +14,11 @@ use aruna_core::types::{Key, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ExpiryCandidate {
-    index_key: Key,
-    owner_key: Option<Vec<u8>>,
-    access_key: String,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PurgeSessionsResult {
     pub scanned: usize,
     pub purged: usize,
     pub removed: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PurgePhase {
-    Scan,
-    Sessions,
-    Owners,
-    Write,
-    Delete,
 }
 
 #[derive(Debug, PartialEq)]
@@ -46,6 +30,60 @@ pub struct PurgeSessionsOperation {
     deletes: Vec<(&'static str, Key)>,
     result: PurgeSessionsResult,
     phase: PurgePhase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PurgePhase {
+    Scan,
+    Sessions,
+    Owners,
+    Write,
+    Delete,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExpiryCandidate {
+    index_key: Key,
+    owner_key: Option<Vec<u8>>,
+    access_key: String,
+}
+
+impl Operation for PurgeSessionsOperation {
+    type Output = PurgeSessionsResult;
+    type Error = S3SessionError;
+
+    fn first(&mut self) -> Result<Next<PurgeSessionsResult>, S3SessionError> {
+        expiry_secs(self.now).map_err(|_| S3SessionError::InvalidExpiry)?;
+        Ok(Next::Call(IoCall::Page {
+            space: SESSION_EXPIRY_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: None,
+            limit: PURGE_BATCH,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PurgeSessionsResult>, S3SessionError> {
+        match self.phase {
+            PurgePhase::Scan => self.expiry_scanned(result.page()?.0),
+            PurgePhase::Sessions => self.sessions_read(result.values()?),
+            PurgePhase::Owners => self.owners_read(result.values()?),
+            PurgePhase::Write => {
+                result.done()?;
+                self.phase = PurgePhase::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            PurgePhase::Delete => {
+                result.done()?;
+                Ok(Next::Done(self.result.clone()))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl PurgeSessionsOperation {
@@ -185,44 +223,6 @@ impl PurgeSessionsOperation {
                 .push((S3_SESSION_KEYSPACE, candidate.access_key.as_bytes().into()));
         }
         self.delete_index(candidate.index_key.clone());
-    }
-}
-
-impl Operation for PurgeSessionsOperation {
-    type Output = PurgeSessionsResult;
-    type Error = S3SessionError;
-
-    fn first(&mut self) -> Result<Next<PurgeSessionsResult>, S3SessionError> {
-        expiry_secs(self.now).map_err(|_| S3SessionError::InvalidExpiry)?;
-        Ok(Next::Call(IoCall::Page {
-            space: SESSION_EXPIRY_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: None,
-            limit: PURGE_BATCH,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PurgeSessionsResult>, S3SessionError> {
-        match self.phase {
-            PurgePhase::Scan => self.expiry_scanned(result.page()?.0),
-            PurgePhase::Sessions => self.sessions_read(result.values()?),
-            PurgePhase::Owners => self.owners_read(result.values()?),
-            PurgePhase::Write => {
-                result.done()?;
-                self.phase = PurgePhase::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            PurgePhase::Delete => {
-                result.done()?;
-                Ok(Next::Done(self.result.clone()))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
