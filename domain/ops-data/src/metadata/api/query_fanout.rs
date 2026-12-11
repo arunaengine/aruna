@@ -37,311 +37,10 @@ use aruna_core::metadata::protocol::{
     MetadataTransportMessage, encode_message, metadata_read_error, peer_call, peer_reply,
 };
 
-/// Where one partition query runs.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Partition {
-    /// This node's graphs of the realm, under the caller's own authority.
-    Local(RealmId, Option<AuthContext>),
-    /// A peer, under the forwarded credential.
-    Remote {
-        node: NodeId,
-        auth_token: Option<AuthToken>,
-    },
-}
-
-fn merge_call(job: MergeJob, budget: Duration) -> IoCall {
-    let effect = MetadataEffect::MergeRows { job, budget };
-    metadata_call(effect)
-}
-
-/// The merged rows or tie count of a [`merge_call`].
-fn merged(result: IoResult) -> Result<MergeOutput, MergeError> {
-    match result
-        .event()
-        .map_err(|error| MergeError::Failed(error.to_string()))?
-    {
-        Event::Metadata(MetadataEvent::RowsMerged { result }) => result,
-        Event::Metadata(MetadataEvent::Error { error, .. }) => {
-            Err(MergeError::Failed(error.to_string()))
-        }
-        other => Err(MergeError::Failed(other.label().to_string())),
-    }
-}
-
-fn merge_error(error: MergeError) -> MetadataApiError {
-    match error {
-        MergeError::TooLarge => MetadataApiError::BadRequest,
-        MergeError::Refused(message) => MetadataApiError::InvalidQuery(message),
-        MergeError::Cancelled => MetadataApiError::ServiceUnavailable,
-        MergeError::Failed(message) => MetadataApiError::Internal(message),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum TieStage {
-    /// The query as asked, without a tie margin.
-    Plain,
-    /// The query with this margin past its `LIMIT`.
-    Fetch { margin: usize, fetch: usize },
-    /// The tie count of the rows that came back for this margin.
-    Ties {
-        margin: usize,
-        fetch: usize,
-        rows: Vec<SolutionRow>,
-    },
-}
-
-/// Runs one partition's ordered query and keeps every row past its `LIMIT` that orders equal to
-/// the last row inside it, refetching with a doubling margin, so no partition cuts a tie.
-#[derive(Debug, PartialEq)]
-pub struct TieFetchOperation {
-    partition: Partition,
-    graph_iris: Option<Vec<String>>,
-    query: String,
-    /// The `LIMIT` of an ordered query whose ties must stay whole.
-    limit: Option<usize>,
-    deadline_ms: u64,
-    now_ms: u64,
-    stage: TieStage,
-}
-
-impl TieFetchOperation {
-    pub(super) fn new(
-        partition: Partition,
-        (graph_iris, query): (Option<Vec<String>>, String),
-        limit: Option<usize>,
-        deadline_ms: u64,
-    ) -> Self {
-        Self {
-            partition,
-            graph_iris,
-            query,
-            limit: limit.filter(|limit| *limit > 0),
-            deadline_ms,
-            now_ms: 0,
-            stage: TieStage::Plain,
-        }
-    }
-
-    fn remaining(&self) -> Duration {
-        Duration::from_millis(self.deadline_ms.saturating_sub(self.now_ms))
-    }
-
-    fn run(&self, sparql: String) -> Result<IoCall, MetadataReadError> {
-        Ok(match &self.partition {
-            Partition::Local(realm_id, auth) => {
-                let caller = (*realm_id, auth.clone());
-                IoCall::child(LocalQueryOperation::new(
-                    caller,
-                    self.graph_iris.clone(),
-                    sparql,
-                ))
-            }
-            Partition::Remote { node, auth_token } => {
-                let message = MetadataTransportMessage::QueryGraphs {
-                    auth_token: auth_token.clone(),
-                    graph_iris: self.graph_iris.clone(),
-                    sparql,
-                };
-                let frame = encode_message(&message).map_err(|_| MetadataReadError::Unavailable)?;
-                peer_call(*node, frame, self.remaining())
-            }
-        })
-    }
-
-    fn answer(&self, result: IoResult) -> Result<MetadataQueryResults, MetadataReadError> {
-        match &self.partition {
-            Partition::Local(..) => (result.child::<MetadataQueryResults, MetadataError>()?)
-                .map_err(metadata_read_error),
-            Partition::Remote { node, .. } => match peer_reply(*node, result)? {
-                Ok(MetadataTransportMessage::QueryResults { result }) => result,
-                _ => Err(MetadataReadError::Unavailable),
-            },
-        }
-    }
-
-    /// The fetch with `margin` rows past the limit, or the plain query once no margin is left.
-    fn fetch(&mut self, margin: usize) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
-        let Some(limit) = self.limit else {
-            return self.plain();
-        };
-        // Craqle refuses results over its row limit, so fetches stop there and keep what fits.
-        let fetch = limit.saturating_add(margin).min(QUERY_MAX_ROWS).max(limit);
-        if fetch == limit {
-            return self.plain();
-        }
-        let Ok(mut parsed) = spargebra::SparqlParser::new().parse_query(&self.query) else {
-            return self.plain();
-        };
-        let spargebra::Query::Select {
-            pattern: spargebra::algebra::GraphPattern::Slice { length, .. },
-            ..
-        } = &mut parsed
-        else {
-            return self.plain();
-        };
-        *length = Some(fetch);
-        self.stage = TieStage::Fetch { margin, fetch };
-        Ok(Next::Call(self.run(parsed.to_string())?))
-    }
-
-    fn plain(&mut self) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
-        self.stage = TieStage::Plain;
-        Ok(Next::Call(self.run(self.query.clone())?))
-    }
-}
-
-impl Operation for TieFetchOperation {
-    type Output = MetadataQueryResults;
-    type Error = MetadataReadError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
-        self.fetch(1)
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
-        match std::mem::replace(&mut self.stage, TieStage::Plain) {
-            TieStage::Plain => Ok(Next::Done(self.answer(result)?)),
-            TieStage::Fetch { margin, fetch } => {
-                let limit = self.limit.unwrap_or(0);
-                let rows = match self.answer(result)? {
-                    MetadataQueryResults::Solutions(rows) if rows.len() > limit => rows,
-                    other => return Ok(Next::Done(other)),
-                };
-                let job = MergeJob::Ties {
-                    partition: self.query.clone(),
-                    rows: rows[limit - 1..].to_vec(),
-                };
-                self.stage = TieStage::Ties {
-                    margin,
-                    fetch,
-                    rows,
-                };
-                Ok(Next::Call(merge_call(job, self.remaining())))
-            }
-            TieStage::Ties {
-                margin,
-                fetch,
-                mut rows,
-            } => {
-                let Ok(MergeOutput::Tied(tied)) = merged(result) else {
-                    return Err(MetadataReadError::Unavailable);
-                };
-                let limit = self.limit.unwrap_or(0);
-                let kept = limit - 1 + tied;
-                if kept < rows.len() || rows.len() < fetch || fetch == QUERY_MAX_ROWS {
-                    rows.truncate(kept);
-                    return Ok(Next::Done(MetadataQueryResults::Solutions(rows)));
-                }
-                self.fetch(margin.saturating_mul(2))
-            }
-        }
-    }
-}
-
-/// Both sides' fanout as one: a node either side could not ask counts as failed.
-fn merge_stats(left: MetadataFanoutStats, right: MetadataFanoutStats) -> MetadataFanoutStats {
-    let mut failed_partitions = left.failed_partitions;
-    for node_id in right.failed_partitions {
-        if !failed_partitions.contains(&node_id) {
-            failed_partitions.push(node_id);
-        }
-    }
-    let mut omitted = left.omitted;
-    for node_id in right.omitted {
-        if !omitted.contains(&node_id) {
-            omitted.push(node_id);
-        }
-    }
-    MetadataFanoutStats {
-        nodes_queried: left.nodes_queried.max(right.nodes_queried),
-        nodes_failed: (left.nodes_failed.max(right.nodes_failed)).max(failed_partitions.len()),
-        failed_partitions,
-        discovery_failed: left.discovery_failed || right.discovery_failed,
-        omitted,
-    }
-}
-
-/// How the query fanout asks each node: a tie fetch here or at a peer.
-#[derive(Debug, PartialEq)]
-struct QueryCalls {
-    realm_id: RealmId,
-    auth: Option<AuthContext>,
-    auth_token: Option<AuthToken>,
-    graph_iris: Option<Vec<String>>,
-    partition: String,
-    ties: Option<usize>,
-    deadline_ms: u64,
-}
-
-impl QueryCalls {
-    fn fetch(&self, partition: Partition) -> Effect {
-        let query = (self.graph_iris.clone(), self.partition.clone());
-        let fetch = TieFetchOperation::new(partition, query, self.ties, self.deadline_ms);
-        Effect::SubOperation(boxed_suboperation(fetch, |result| {
-            Event::Child(ChildOutcome::new(result))
-        }))
-    }
-}
-
-impl NodeCalls for QueryCalls {
-    type Part = MetadataQueryResults;
-
-    fn local(&self, _node: NodeId) -> Effect {
-        self.fetch(Partition::Local(self.realm_id, self.auth.clone()))
-    }
-
-    // Each fetch of a tie refetch asks within what is left of the query deadline.
-    fn remote(&self, node: NodeId, _timeout: Duration) -> Effect {
-        let auth_token = self.auth_token.clone();
-        self.fetch(Partition::Remote { node, auth_token })
-    }
-
-    fn read(
-        &self,
-        _node: NodeId,
-        _local: bool,
-        event: Event,
-    ) -> Result<MetadataQueryResults, MetadataReadError> {
-        match event {
-            Event::Child(outcome) => outcome
-                .take::<MetadataQueryResults, MetadataReadError>()
-                .ok_or(MetadataReadError::Unavailable)?,
-            _ => Err(MetadataReadError::Unavailable),
-        }
-    }
-
-    fn record(&self, span: &Span, result: &Result<MetadataQueryResults, MetadataReadError>) {
-        record_query_result(span, result);
-    }
-}
-
-type QueryAnswer = MetadataQueryExecution;
-
-fn execution(results: MetadataQueryResults, fanout_stats: MetadataFanoutStats) -> QueryAnswer {
-    MetadataQueryExecution {
-        results,
-        fanout_stats,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DistributedStage {
-    Start,
-    Plan,
-    Join,
-    Joined(MetadataFanoutStats),
-    Cache,
-    Fanout,
-    Ordered(MetadataFanoutStats),
-}
-
 /// The caller of a distributed query: its own authority here and the bearer it forwards.
 pub type QueryCaller = (Option<AuthContext>, Option<String>);
+
+type QueryAnswer = MetadataQueryExecution;
 
 /// Runs one query across the realm. A bounded join no partition answers alone runs each side
 /// across the realm and joins them; otherwise each node answers for its own graphs and the parts
@@ -366,27 +65,95 @@ pub struct DistributedQueryOperation {
     stage: DistributedStage,
 }
 
-/// Shows whether a bearer is forwarded, never its value.
-impl std::fmt::Debug for DistributedQueryOperation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DistributedQueryOperation")
-            .field("realm_id", &self.realm_id)
-            .field("local_node", &self.local_node)
-            .field("caller", &(&self.caller.0, hidden_token(&self.caller.1)))
-            .field("graph_iris", &self.graph_iris)
-            .field("query", &self.query)
-            .field("scope", &self.scope)
-            .field("validate", &self.validate)
-            .field("deadline_ms", &self.deadline_ms)
-            .field("now_ms", &self.now_ms)
-            .field("form", &self.form)
-            .field("select_limit", &self.select_limit)
-            .field("ordered", &self.ordered)
-            .field("cache_key", &self.cache_key)
-            .field("cache_stamp", &self.cache_stamp)
-            .field("stage", &self.stage)
-            .finish()
+#[derive(Debug, PartialEq)]
+enum DistributedStage {
+    Start,
+    Plan,
+    Join,
+    Joined(MetadataFanoutStats),
+    Cache,
+    Fanout,
+    Ordered(MetadataFanoutStats),
+}
+
+impl Operation for DistributedQueryOperation {
+    type Output = QueryAnswer;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
+        self.deadline_ms
+            .get_or_insert(now_ms.saturating_add(budget));
+    }
+
+    fn first(&mut self) -> Result<Next<QueryAnswer>, MetadataApiError> {
+        if self.validate {
+            ensure_query_form(&self.query)?;
+        }
+        let distributed = self.mode() == ApiQueryMode::Distributed;
+        if distributed && self.graph_iris.is_none() && !query_union_safe(&self.query) {
+            return self.join();
+        }
+        let form = query_form(&self.query).ok_or(MetadataApiError::BadRequest)?;
+        self.form = Some(form);
+        self.select_limit = match form {
+            MetadataQueryForm::Select => query_select_limit(&self.query),
+            MetadataQueryForm::Ask => None,
+        };
+        // Remote partitions authorize on the forwarded credential, so entries are partitioned
+        // by credential digest.
+        let (auth, bearer) = (&self.caller.0, self.caller.1.as_deref());
+        self.cache_key = credential_digest(auth.as_ref(), bearer)
+            .filter(|_| !self.scope.discovery_failed)
+            .map(|credential| {
+                remote_key(&RemoteKeyInput {
+                    distributed,
+                    realm_id: self.realm_id,
+                    credential: &credential,
+                    graph_iris: self.graph_iris.as_deref(),
+                    sparql: &self.query,
+                    allow_partial: self.scope.allow_partial,
+                    target_nodes: self.scope.target_nodes.as_deref(),
+                })
+                .bytes()
+            });
+        let Some(key) = self.cache_key else {
+            return self.fanout();
+        };
+        self.stage = DistributedStage::Cache;
+        let read = MetadataEffect::QueryCacheGet { key };
+        Ok(Next::Call(metadata_call(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<QueryAnswer>, MetadataApiError> {
+        match std::mem::replace(&mut self.stage, DistributedStage::Start) {
+            DistributedStage::Start => {
+                Err(MetadataApiError::Internal("query not started".to_string()))
+            }
+            DistributedStage::Plan => self.planned(result),
+            DistributedStage::Join => self.sides_answered(result),
+            DistributedStage::Joined(stats) => match merged(result).map_err(merge_error)? {
+                MergeOutput::Rows(rows) => Ok(Next::Done(execution(rows, stats))),
+                MergeOutput::Tied(_) | MergeOutput::Sides(_) => {
+                    Err(MetadataApiError::ServiceUnavailable)
+                }
+            },
+            DistributedStage::Cache => self.cache_read(result),
+            DistributedStage::Fanout => {
+                let parts =
+                    result.child::<FanoutParts<MetadataQueryResults>, MetadataApiError>()??;
+                self.parts(parts)
+            }
+            DistributedStage::Ordered(stats) => {
+                let MergeOutput::Rows(rows) = merged(result).map_err(merge_error)? else {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                };
+                let form = self.form.ok_or(MetadataApiError::BadRequest)?;
+                let results = aggregate_query_results(vec![rows], form, self.select_limit)?;
+                Ok(self.answered(results, stats))
+            }
+        }
     }
 }
 
@@ -612,84 +379,317 @@ impl DistributedQueryOperation {
     }
 }
 
-impl Operation for DistributedQueryOperation {
-    type Output = QueryAnswer;
-    type Error = MetadataApiError;
+/// Shows whether a bearer is forwarded, never its value.
+impl std::fmt::Debug for DistributedQueryOperation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DistributedQueryOperation")
+            .field("realm_id", &self.realm_id)
+            .field("local_node", &self.local_node)
+            .field("caller", &(&self.caller.0, hidden_token(&self.caller.1)))
+            .field("graph_iris", &self.graph_iris)
+            .field("query", &self.query)
+            .field("scope", &self.scope)
+            .field("validate", &self.validate)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("now_ms", &self.now_ms)
+            .field("form", &self.form)
+            .field("select_limit", &self.select_limit)
+            .field("ordered", &self.ordered)
+            .field("cache_key", &self.cache_key)
+            .field("cache_stamp", &self.cache_stamp)
+            .field("stage", &self.stage)
+            .finish()
+    }
+}
+
+/// Where one partition query runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Partition {
+    /// This node's graphs of the realm, under the caller's own authority.
+    Local(RealmId, Option<AuthContext>),
+    /// A peer, under the forwarded credential.
+    Remote {
+        node: NodeId,
+        auth_token: Option<AuthToken>,
+    },
+}
+
+/// Runs one partition's ordered query and keeps every row past its `LIMIT` that orders equal to
+/// the last row inside it, refetching with a doubling margin, so no partition cuts a tie.
+#[derive(Debug, PartialEq)]
+pub struct TieFetchOperation {
+    partition: Partition,
+    graph_iris: Option<Vec<String>>,
+    query: String,
+    /// The `LIMIT` of an ordered query whose ties must stay whole.
+    limit: Option<usize>,
+    deadline_ms: u64,
+    now_ms: u64,
+    stage: TieStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum TieStage {
+    /// The query as asked, without a tie margin.
+    Plain,
+    /// The query with this margin past its `LIMIT`.
+    Fetch { margin: usize, fetch: usize },
+    /// The tie count of the rows that came back for this margin.
+    Ties {
+        margin: usize,
+        fetch: usize,
+        rows: Vec<SolutionRow>,
+    },
+}
+
+impl Operation for TieFetchOperation {
+    type Output = MetadataQueryResults;
+    type Error = MetadataReadError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
-        self.deadline_ms
-            .get_or_insert(now_ms.saturating_add(budget));
     }
 
-    fn first(&mut self) -> Result<Next<QueryAnswer>, MetadataApiError> {
-        if self.validate {
-            ensure_query_form(&self.query)?;
-        }
-        let distributed = self.mode() == ApiQueryMode::Distributed;
-        if distributed && self.graph_iris.is_none() && !query_union_safe(&self.query) {
-            return self.join();
-        }
-        let form = query_form(&self.query).ok_or(MetadataApiError::BadRequest)?;
-        self.form = Some(form);
-        self.select_limit = match form {
-            MetadataQueryForm::Select => query_select_limit(&self.query),
-            MetadataQueryForm::Ask => None,
-        };
-        // Remote partitions authorize on the forwarded credential, so entries are partitioned
-        // by credential digest.
-        let (auth, bearer) = (&self.caller.0, self.caller.1.as_deref());
-        self.cache_key = credential_digest(auth.as_ref(), bearer)
-            .filter(|_| !self.scope.discovery_failed)
-            .map(|credential| {
-                remote_key(&RemoteKeyInput {
-                    distributed,
-                    realm_id: self.realm_id,
-                    credential: &credential,
-                    graph_iris: self.graph_iris.as_deref(),
-                    sparql: &self.query,
-                    allow_partial: self.scope.allow_partial,
-                    target_nodes: self.scope.target_nodes.as_deref(),
-                })
-                .bytes()
-            });
-        let Some(key) = self.cache_key else {
-            return self.fanout();
-        };
-        self.stage = DistributedStage::Cache;
-        let read = MetadataEffect::QueryCacheGet { key };
-        Ok(Next::Call(metadata_call(read)))
+    fn first(&mut self) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
+        self.fetch(1)
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<QueryAnswer>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, DistributedStage::Start) {
-            DistributedStage::Start => {
-                Err(MetadataApiError::Internal("query not started".to_string()))
-            }
-            DistributedStage::Plan => self.planned(result),
-            DistributedStage::Join => self.sides_answered(result),
-            DistributedStage::Joined(stats) => match merged(result).map_err(merge_error)? {
-                MergeOutput::Rows(rows) => Ok(Next::Done(execution(rows, stats))),
-                MergeOutput::Tied(_) | MergeOutput::Sides(_) => {
-                    Err(MetadataApiError::ServiceUnavailable)
-                }
-            },
-            DistributedStage::Cache => self.cache_read(result),
-            DistributedStage::Fanout => {
-                let parts =
-                    result.child::<FanoutParts<MetadataQueryResults>, MetadataApiError>()??;
-                self.parts(parts)
-            }
-            DistributedStage::Ordered(stats) => {
-                let MergeOutput::Rows(rows) = merged(result).map_err(merge_error)? else {
-                    return Err(MetadataApiError::ServiceUnavailable);
+    fn next(&mut self, result: IoResult) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
+        match std::mem::replace(&mut self.stage, TieStage::Plain) {
+            TieStage::Plain => Ok(Next::Done(self.answer(result)?)),
+            TieStage::Fetch { margin, fetch } => {
+                let limit = self.limit.unwrap_or(0);
+                let rows = match self.answer(result)? {
+                    MetadataQueryResults::Solutions(rows) if rows.len() > limit => rows,
+                    other => return Ok(Next::Done(other)),
                 };
-                let form = self.form.ok_or(MetadataApiError::BadRequest)?;
-                let results = aggregate_query_results(vec![rows], form, self.select_limit)?;
-                Ok(self.answered(results, stats))
+                let job = MergeJob::Ties {
+                    partition: self.query.clone(),
+                    rows: rows[limit - 1..].to_vec(),
+                };
+                self.stage = TieStage::Ties {
+                    margin,
+                    fetch,
+                    rows,
+                };
+                Ok(Next::Call(merge_call(job, self.remaining())))
+            }
+            TieStage::Ties {
+                margin,
+                fetch,
+                mut rows,
+            } => {
+                let Ok(MergeOutput::Tied(tied)) = merged(result) else {
+                    return Err(MetadataReadError::Unavailable);
+                };
+                let limit = self.limit.unwrap_or(0);
+                let kept = limit - 1 + tied;
+                if kept < rows.len() || rows.len() < fetch || fetch == QUERY_MAX_ROWS {
+                    rows.truncate(kept);
+                    return Ok(Next::Done(MetadataQueryResults::Solutions(rows)));
+                }
+                self.fetch(margin.saturating_mul(2))
             }
         }
+    }
+}
+
+impl TieFetchOperation {
+    pub(super) fn new(
+        partition: Partition,
+        (graph_iris, query): (Option<Vec<String>>, String),
+        limit: Option<usize>,
+        deadline_ms: u64,
+    ) -> Self {
+        Self {
+            partition,
+            graph_iris,
+            query,
+            limit: limit.filter(|limit| *limit > 0),
+            deadline_ms,
+            now_ms: 0,
+            stage: TieStage::Plain,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        Duration::from_millis(self.deadline_ms.saturating_sub(self.now_ms))
+    }
+
+    fn run(&self, sparql: String) -> Result<IoCall, MetadataReadError> {
+        Ok(match &self.partition {
+            Partition::Local(realm_id, auth) => {
+                let caller = (*realm_id, auth.clone());
+                IoCall::child(LocalQueryOperation::new(
+                    caller,
+                    self.graph_iris.clone(),
+                    sparql,
+                ))
+            }
+            Partition::Remote { node, auth_token } => {
+                let message = MetadataTransportMessage::QueryGraphs {
+                    auth_token: auth_token.clone(),
+                    graph_iris: self.graph_iris.clone(),
+                    sparql,
+                };
+                let frame = encode_message(&message).map_err(|_| MetadataReadError::Unavailable)?;
+                peer_call(*node, frame, self.remaining())
+            }
+        })
+    }
+
+    fn answer(&self, result: IoResult) -> Result<MetadataQueryResults, MetadataReadError> {
+        match &self.partition {
+            Partition::Local(..) => (result.child::<MetadataQueryResults, MetadataError>()?)
+                .map_err(metadata_read_error),
+            Partition::Remote { node, .. } => match peer_reply(*node, result)? {
+                Ok(MetadataTransportMessage::QueryResults { result }) => result,
+                _ => Err(MetadataReadError::Unavailable),
+            },
+        }
+    }
+
+    /// The fetch with `margin` rows past the limit, or the plain query once no margin is left.
+    fn fetch(&mut self, margin: usize) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
+        let Some(limit) = self.limit else {
+            return self.plain();
+        };
+        // Craqle refuses results over its row limit, so fetches stop there and keep what fits.
+        let fetch = limit.saturating_add(margin).min(QUERY_MAX_ROWS).max(limit);
+        if fetch == limit {
+            return self.plain();
+        }
+        let Ok(mut parsed) = spargebra::SparqlParser::new().parse_query(&self.query) else {
+            return self.plain();
+        };
+        let spargebra::Query::Select {
+            pattern: spargebra::algebra::GraphPattern::Slice { length, .. },
+            ..
+        } = &mut parsed
+        else {
+            return self.plain();
+        };
+        *length = Some(fetch);
+        self.stage = TieStage::Fetch { margin, fetch };
+        Ok(Next::Call(self.run(parsed.to_string())?))
+    }
+
+    fn plain(&mut self) -> Result<Next<MetadataQueryResults>, MetadataReadError> {
+        self.stage = TieStage::Plain;
+        Ok(Next::Call(self.run(self.query.clone())?))
+    }
+}
+
+/// How the query fanout asks each node: a tie fetch here or at a peer.
+#[derive(Debug, PartialEq)]
+struct QueryCalls {
+    realm_id: RealmId,
+    auth: Option<AuthContext>,
+    auth_token: Option<AuthToken>,
+    graph_iris: Option<Vec<String>>,
+    partition: String,
+    ties: Option<usize>,
+    deadline_ms: u64,
+}
+
+impl QueryCalls {
+    fn fetch(&self, partition: Partition) -> Effect {
+        let query = (self.graph_iris.clone(), self.partition.clone());
+        let fetch = TieFetchOperation::new(partition, query, self.ties, self.deadline_ms);
+        Effect::SubOperation(boxed_suboperation(fetch, |result| {
+            Event::Child(ChildOutcome::new(result))
+        }))
+    }
+}
+
+impl NodeCalls for QueryCalls {
+    type Part = MetadataQueryResults;
+
+    fn local(&self, _node: NodeId) -> Effect {
+        self.fetch(Partition::Local(self.realm_id, self.auth.clone()))
+    }
+
+    // Each fetch of a tie refetch asks within what is left of the query deadline.
+    fn remote(&self, node: NodeId, _timeout: Duration) -> Effect {
+        let auth_token = self.auth_token.clone();
+        self.fetch(Partition::Remote { node, auth_token })
+    }
+
+    fn read(
+        &self,
+        _node: NodeId,
+        _local: bool,
+        event: Event,
+    ) -> Result<MetadataQueryResults, MetadataReadError> {
+        match event {
+            Event::Child(outcome) => outcome
+                .take::<MetadataQueryResults, MetadataReadError>()
+                .ok_or(MetadataReadError::Unavailable)?,
+            _ => Err(MetadataReadError::Unavailable),
+        }
+    }
+
+    fn record(&self, span: &Span, result: &Result<MetadataQueryResults, MetadataReadError>) {
+        record_query_result(span, result);
+    }
+}
+
+fn merge_call(job: MergeJob, budget: Duration) -> IoCall {
+    let effect = MetadataEffect::MergeRows { job, budget };
+    metadata_call(effect)
+}
+
+/// The merged rows or tie count of a [`merge_call`].
+fn merged(result: IoResult) -> Result<MergeOutput, MergeError> {
+    match result
+        .event()
+        .map_err(|error| MergeError::Failed(error.to_string()))?
+    {
+        Event::Metadata(MetadataEvent::RowsMerged { result }) => result,
+        Event::Metadata(MetadataEvent::Error { error, .. }) => {
+            Err(MergeError::Failed(error.to_string()))
+        }
+        other => Err(MergeError::Failed(other.label().to_string())),
+    }
+}
+
+fn merge_error(error: MergeError) -> MetadataApiError {
+    match error {
+        MergeError::TooLarge => MetadataApiError::BadRequest,
+        MergeError::Refused(message) => MetadataApiError::InvalidQuery(message),
+        MergeError::Cancelled => MetadataApiError::ServiceUnavailable,
+        MergeError::Failed(message) => MetadataApiError::Internal(message),
+    }
+}
+
+/// Both sides' fanout as one: a node either side could not ask counts as failed.
+fn merge_stats(left: MetadataFanoutStats, right: MetadataFanoutStats) -> MetadataFanoutStats {
+    let mut failed_partitions = left.failed_partitions;
+    for node_id in right.failed_partitions {
+        if !failed_partitions.contains(&node_id) {
+            failed_partitions.push(node_id);
+        }
+    }
+    let mut omitted = left.omitted;
+    for node_id in right.omitted {
+        if !omitted.contains(&node_id) {
+            omitted.push(node_id);
+        }
+    }
+    MetadataFanoutStats {
+        nodes_queried: left.nodes_queried.max(right.nodes_queried),
+        nodes_failed: (left.nodes_failed.max(right.nodes_failed)).max(failed_partitions.len()),
+        failed_partitions,
+        discovery_failed: left.discovery_failed || right.discovery_failed,
+        omitted,
+    }
+}
+
+fn execution(results: MetadataQueryResults, fanout_stats: MetadataFanoutStats) -> QueryAnswer {
+    MetadataQueryExecution {
+        results,
+        fanout_stats,
     }
 }
 
