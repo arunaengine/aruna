@@ -76,10 +76,6 @@ pub use prepare::{PreparePutError, PreparePutInput, PreparePutOperation, Prepare
 #[path = "abe.rs"]
 pub mod abe;
 
-fn seal_error(error: BucketKeyError) -> PutObjectError {
-    PutObjectError::ConversionError(ConversionError::BucketKey(error))
-}
-
 /// Bounded retries for an SSI conflict on the metadata commit. Concurrent
 /// writes in one group contend on the shared usage counters, which is a
 /// refused transaction, not a failed request. Each retry waits a jittered backoff.
@@ -501,6 +497,235 @@ pub struct PutObjectOperation {
     marker_watch: bool,
     watches_deleted: bool,
     rolled_back: bool,
+}
+
+impl Operation for PutObjectOperation {
+    type Output = PutObjectResult;
+    type Error = PutObjectError;
+
+    fn first(&mut self) -> Turn {
+        match self.publishing {
+            true => self.read_publication(),
+            false => self.begin(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match &self.state {
+            PutObjectState::Init => self.first(),
+            PutObjectState::ReadPreassignedVersion => {
+                self.handle_preassigned_version(result.value()?)
+            }
+            PutObjectState::ReadPreassignedLocation => {
+                self.handle_preassigned_location(result.value()?)
+            }
+            PutObjectState::ReadPreassignedCopy => self.handle_preassigned_copy(result.values()?),
+            PutObjectState::ReadGateBucket => self.handle_gate_bucket(result.value()?),
+            PutObjectState::PolicyGate => self.gate_passed(result),
+            PutObjectState::ReadRecord => self.record_checked(result.values()?),
+            PutObjectState::CheckPurgeWrite => self.write_fence_checked(result.value()?),
+            PutObjectState::ReadSealSettings => self.seal_settings_read(result.value()?),
+            PutObjectState::ReadSealKey => self.seal_key_read(result.value()?),
+            PutObjectState::ReadAbe => self.abe_read(result.values()?, false),
+            PutObjectState::FenceAbe => self.abe_read(result.values()?, true),
+            PutObjectState::WriteEnvelope => {
+                result.done()?;
+                self.write_copy_owner()
+            }
+            PutObjectState::WriteBlob => self.handle_write_finished(result.event()?),
+            PutObjectState::Publish => self.published(result),
+            PutObjectState::PublishBackoff => match result {
+                IoResult::Woke => self.start_publish(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            PutObjectState::CheckCreateHead => self.create_head_read(result.value()?),
+            PutObjectState::CheckCreateLiveness => self.create_liveness_read(result.value()?),
+            PutObjectState::CheckCreateLocation => self.create_location_read(result.value()?),
+            PutObjectState::ReadPlainOwner => self.plain_owner(result.value()?),
+            PutObjectState::StatPlain => self.plain_stat(result.event()?),
+            PutObjectState::WritePlainRecords => {
+                result.done()?;
+                self.plain_written()
+            }
+            PutObjectState::RetireIntents => {
+                result.done()?;
+                self.finish_publish()
+            }
+            PutObjectState::ReadImportRule => self.import_rule_read(result.values()?),
+            PutObjectState::WriteIntent => self.intent_written(result),
+            PutObjectState::SyncIntent => self.intent_synced(result),
+            PutObjectState::DropIntent => {
+                result.done()?;
+                self.call(PutObjectState::SyncDroppedIntent, IoCall::Sync)
+            }
+            PutObjectState::SyncDroppedIntent => {
+                result.done()?;
+                self.written_intent.clear();
+                Err(if self.create_only {
+                    PutObjectError::ObjectExists
+                } else {
+                    PutObjectError::BlobWriteFailed(BlobError::PathTaken)
+                })
+            }
+            PutObjectState::MarkRefusedIntent => self.refused_intent_written(result),
+            PutObjectState::SyncRefusedIntent => {
+                result.done()?;
+                self.state = PutObjectState::Error;
+                Err(self
+                    .refused_error
+                    .take()
+                    .unwrap_or(PutObjectError::PreconditionFailed))
+            }
+            PutObjectState::ReadTrail => self.trail_read(result),
+            PutObjectState::ReadRules => self.rules_read(result.page()?),
+            PutObjectState::ReadReaders => self.readers_read(result.page()?),
+            PutObjectState::WriteEvidence => self.evidence_written(result),
+            PutObjectState::ReadHistory => self.history_read(result.value()?),
+            PutObjectState::WriteCleanupRow => {
+                result.done()?;
+                self.finish_publish()
+            }
+            PutObjectState::CheckPurgeFence => self.publication_checked(result.values()?),
+            PutObjectState::CheckBucket => self.handle_bucket_checked(result.values()?),
+            PutObjectState::CheckSealFence => self.seal_fence_checked(result.value()?),
+            PutObjectState::FenceBackend => self.handle_backend_fenced(result.value()?),
+            PutObjectState::CheckHashLookup => self.hash_checked(result.value()?),
+            PutObjectState::ReadDedupHead
+            | PutObjectState::ReadDedupVersion
+            | PutObjectState::ReadDedupLocation
+            | PutObjectState::ReadDedupProvider
+            | PutObjectState::ReadDedupClaim => self.dedup_read(result.value()?),
+            PutObjectState::ReadObjectLookup => self.object_lookup_read(result.values()?),
+            PutObjectState::ReadLivenessVersion => self.liveness_read(result.value()?),
+            PutObjectState::ReadLivenessLocation => self.liveness_location_read(result.value()?),
+            PutObjectState::WriteBlobHead => {
+                result.done()?;
+                self.write_path_index()
+            }
+            PutObjectState::WritePathIndex => {
+                result.done()?;
+                self.write_version()
+            }
+            PutObjectState::CreateVersionRecord => {
+                result.done()?;
+                self.store_envelope()
+            }
+            PutObjectState::WriteCopyOwner => {
+                result.done()?;
+                self.register_managed_copy()
+            }
+            PutObjectState::RegisterManagedCopy => {
+                result.done()?;
+                match self.keep_head {
+                    true => self.charge_usage(),
+                    false => self.write_obligation(),
+                }
+            }
+            PutObjectState::WriteReplicationObligation => {
+                result.done()?;
+                self.charge_usage()
+            }
+            PutObjectState::EnforceQuota => self.handle_enforce_quota(result),
+            PutObjectState::UpdateUsage => self.handle_usage_update(result),
+            PutObjectState::RowGuards => self.guards_answered(result),
+            PutObjectState::RowFence => self.fence_answered(result),
+            PutObjectState::DeleteWatches => {
+                result.done()?;
+                self.write_cleanup_row()
+            }
+            PutObjectState::ReadSourceHead => self.source_head_read(result.values()?),
+            PutObjectState::ReadSourceVersion => self.source_version_read(result.value()?),
+            PutObjectState::WriteSource => {
+                result.done()?;
+                self.start_source_usage()
+            }
+            PutObjectState::SourceUsage => self.source_usage_step(result),
+            PutObjectState::WriteMarkerBlob => self.marker_written(result.event()?),
+            PutObjectState::ReadMarkerRows => self.marker_rows_read(result.values()?),
+            PutObjectState::WriteMarkerRows => {
+                result.done()?;
+                self.start_marker_usage()
+            }
+            PutObjectState::MarkerUsage => self.marker_usage_step(result),
+            PutObjectState::Error => Err(PutObjectError::InvalidOperationState),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        match self.publishing {
+            true => TransactionMode::Write,
+            false => TransactionMode::None,
+        }
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    /// Rolls the written bytes back, or leaves them to reconciliation when the publish outcome
+    /// is unknown, and releases their reservation, in order before the run ends. The version
+    /// transaction leaves all of it to its parent.
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.publishing {
+            if !self.rolled_back {
+                let bucket = &self.config.request.bucket;
+                return crate::s3::observe_heads(bucket, self.changed_heads())
+                    .into_iter()
+                    .collect();
+            }
+            return Vec::new();
+        }
+        // The publish was cut off: its commit may have applied.
+        if self.state == PutObjectState::Publish {
+            self.marker_reconcile = self.marker_location.take();
+        }
+        if self.state == PutObjectState::Publish
+            && !self.adopted
+            && let Some(location) = self.written_location.take()
+        {
+            self.reconcile_location = Some(location);
+        }
+        let mut calls = Vec::new();
+        if let Some(location) = self.marker_reconcile.take() {
+            let (id, fresh) = (location.ulid, self.ids.mint(self.now_ms));
+            let work = self.reconcile_work(location);
+            calls.extend(work.ok().and_then(|work| Self::cleanup_row(&work, fresh)));
+            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
+        }
+        if let Some(location) = self.marker_location.take() {
+            calls.push(IoCall::child(RollbackWrite::new(location)));
+        }
+        if let Some(location) = self.reconcile_location.take() {
+            let work = self.reconcile_work(location);
+            let fresh = self.ids.mint(self.now_ms);
+            calls.extend(
+                work.ok()
+                    .as_ref()
+                    .and_then(|work| Self::cleanup_row(work, fresh)),
+            );
+        }
+        if let Some(location) = self.written_location.take()
+            && !self.adopted
+        {
+            calls.push(IoCall::child(RollbackWrite::new(location)));
+        }
+        if let Some(id) = self.cleanup.take_release() {
+            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
+        }
+        calls
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl PutObjectOperation {
@@ -1277,233 +1502,8 @@ impl PutObjectOperation {
     }
 }
 
-impl Operation for PutObjectOperation {
-    type Output = PutObjectResult;
-    type Error = PutObjectError;
-
-    fn first(&mut self) -> Turn {
-        match self.publishing {
-            true => self.read_publication(),
-            false => self.begin(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match &self.state {
-            PutObjectState::Init => self.first(),
-            PutObjectState::ReadPreassignedVersion => {
-                self.handle_preassigned_version(result.value()?)
-            }
-            PutObjectState::ReadPreassignedLocation => {
-                self.handle_preassigned_location(result.value()?)
-            }
-            PutObjectState::ReadPreassignedCopy => self.handle_preassigned_copy(result.values()?),
-            PutObjectState::ReadGateBucket => self.handle_gate_bucket(result.value()?),
-            PutObjectState::PolicyGate => self.gate_passed(result),
-            PutObjectState::ReadRecord => self.record_checked(result.values()?),
-            PutObjectState::CheckPurgeWrite => self.write_fence_checked(result.value()?),
-            PutObjectState::ReadSealSettings => self.seal_settings_read(result.value()?),
-            PutObjectState::ReadSealKey => self.seal_key_read(result.value()?),
-            PutObjectState::ReadAbe => self.abe_read(result.values()?, false),
-            PutObjectState::FenceAbe => self.abe_read(result.values()?, true),
-            PutObjectState::WriteEnvelope => {
-                result.done()?;
-                self.write_copy_owner()
-            }
-            PutObjectState::WriteBlob => self.handle_write_finished(result.event()?),
-            PutObjectState::Publish => self.published(result),
-            PutObjectState::PublishBackoff => match result {
-                IoResult::Woke => self.start_publish(),
-                other => Err(IoError::Unexpected {
-                    expected: "IoResult::Woke",
-                    got: other.label(),
-                }
-                .into()),
-            },
-            PutObjectState::CheckCreateHead => self.create_head_read(result.value()?),
-            PutObjectState::CheckCreateLiveness => self.create_liveness_read(result.value()?),
-            PutObjectState::CheckCreateLocation => self.create_location_read(result.value()?),
-            PutObjectState::ReadPlainOwner => self.plain_owner(result.value()?),
-            PutObjectState::StatPlain => self.plain_stat(result.event()?),
-            PutObjectState::WritePlainRecords => {
-                result.done()?;
-                self.plain_written()
-            }
-            PutObjectState::RetireIntents => {
-                result.done()?;
-                self.finish_publish()
-            }
-            PutObjectState::ReadImportRule => self.import_rule_read(result.values()?),
-            PutObjectState::WriteIntent => self.intent_written(result),
-            PutObjectState::SyncIntent => self.intent_synced(result),
-            PutObjectState::DropIntent => {
-                result.done()?;
-                self.call(PutObjectState::SyncDroppedIntent, IoCall::Sync)
-            }
-            PutObjectState::SyncDroppedIntent => {
-                result.done()?;
-                self.written_intent.clear();
-                Err(if self.create_only {
-                    PutObjectError::ObjectExists
-                } else {
-                    PutObjectError::BlobWriteFailed(BlobError::PathTaken)
-                })
-            }
-            PutObjectState::MarkRefusedIntent => self.refused_intent_written(result),
-            PutObjectState::SyncRefusedIntent => {
-                result.done()?;
-                self.state = PutObjectState::Error;
-                Err(self
-                    .refused_error
-                    .take()
-                    .unwrap_or(PutObjectError::PreconditionFailed))
-            }
-            PutObjectState::ReadTrail => self.trail_read(result),
-            PutObjectState::ReadRules => self.rules_read(result.page()?),
-            PutObjectState::ReadReaders => self.readers_read(result.page()?),
-            PutObjectState::WriteEvidence => self.evidence_written(result),
-            PutObjectState::ReadHistory => self.history_read(result.value()?),
-            PutObjectState::WriteCleanupRow => {
-                result.done()?;
-                self.finish_publish()
-            }
-            PutObjectState::CheckPurgeFence => self.publication_checked(result.values()?),
-            PutObjectState::CheckBucket => self.handle_bucket_checked(result.values()?),
-            PutObjectState::CheckSealFence => self.seal_fence_checked(result.value()?),
-            PutObjectState::FenceBackend => self.handle_backend_fenced(result.value()?),
-            PutObjectState::CheckHashLookup => self.hash_checked(result.value()?),
-            PutObjectState::ReadDedupHead
-            | PutObjectState::ReadDedupVersion
-            | PutObjectState::ReadDedupLocation
-            | PutObjectState::ReadDedupProvider
-            | PutObjectState::ReadDedupClaim => self.dedup_read(result.value()?),
-            PutObjectState::ReadObjectLookup => self.object_lookup_read(result.values()?),
-            PutObjectState::ReadLivenessVersion => self.liveness_read(result.value()?),
-            PutObjectState::ReadLivenessLocation => self.liveness_location_read(result.value()?),
-            PutObjectState::WriteBlobHead => {
-                result.done()?;
-                self.write_path_index()
-            }
-            PutObjectState::WritePathIndex => {
-                result.done()?;
-                self.write_version()
-            }
-            PutObjectState::CreateVersionRecord => {
-                result.done()?;
-                self.store_envelope()
-            }
-            PutObjectState::WriteCopyOwner => {
-                result.done()?;
-                self.register_managed_copy()
-            }
-            PutObjectState::RegisterManagedCopy => {
-                result.done()?;
-                match self.keep_head {
-                    true => self.charge_usage(),
-                    false => self.write_obligation(),
-                }
-            }
-            PutObjectState::WriteReplicationObligation => {
-                result.done()?;
-                self.charge_usage()
-            }
-            PutObjectState::EnforceQuota => self.handle_enforce_quota(result),
-            PutObjectState::UpdateUsage => self.handle_usage_update(result),
-            PutObjectState::RowGuards => self.guards_answered(result),
-            PutObjectState::RowFence => self.fence_answered(result),
-            PutObjectState::DeleteWatches => {
-                result.done()?;
-                self.write_cleanup_row()
-            }
-            PutObjectState::ReadSourceHead => self.source_head_read(result.values()?),
-            PutObjectState::ReadSourceVersion => self.source_version_read(result.value()?),
-            PutObjectState::WriteSource => {
-                result.done()?;
-                self.start_source_usage()
-            }
-            PutObjectState::SourceUsage => self.source_usage_step(result),
-            PutObjectState::WriteMarkerBlob => self.marker_written(result.event()?),
-            PutObjectState::ReadMarkerRows => self.marker_rows_read(result.values()?),
-            PutObjectState::WriteMarkerRows => {
-                result.done()?;
-                self.start_marker_usage()
-            }
-            PutObjectState::MarkerUsage => self.marker_usage_step(result),
-            PutObjectState::Error => Err(PutObjectError::InvalidOperationState),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        match self.publishing {
-            true => TransactionMode::Write,
-            false => TransactionMode::None,
-        }
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    /// Rolls the written bytes back, or leaves them to reconciliation when the publish outcome
-    /// is unknown, and releases their reservation, in order before the run ends. The version
-    /// transaction leaves all of it to its parent.
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.publishing {
-            if !self.rolled_back {
-                let bucket = &self.config.request.bucket;
-                return crate::s3::observe_heads(bucket, self.changed_heads())
-                    .into_iter()
-                    .collect();
-            }
-            return Vec::new();
-        }
-        // The publish was cut off: its commit may have applied.
-        if self.state == PutObjectState::Publish {
-            self.marker_reconcile = self.marker_location.take();
-        }
-        if self.state == PutObjectState::Publish
-            && !self.adopted
-            && let Some(location) = self.written_location.take()
-        {
-            self.reconcile_location = Some(location);
-        }
-        let mut calls = Vec::new();
-        if let Some(location) = self.marker_reconcile.take() {
-            let (id, fresh) = (location.ulid, self.ids.mint(self.now_ms));
-            let work = self.reconcile_work(location);
-            calls.extend(work.ok().and_then(|work| Self::cleanup_row(&work, fresh)));
-            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
-        }
-        if let Some(location) = self.marker_location.take() {
-            calls.push(IoCall::child(RollbackWrite::new(location)));
-        }
-        if let Some(location) = self.reconcile_location.take() {
-            let work = self.reconcile_work(location);
-            let fresh = self.ids.mint(self.now_ms);
-            calls.extend(
-                work.ok()
-                    .as_ref()
-                    .and_then(|work| Self::cleanup_row(work, fresh)),
-            );
-        }
-        if let Some(location) = self.written_location.take()
-            && !self.adopted
-        {
-            calls.push(IoCall::child(RollbackWrite::new(location)));
-        }
-        if let Some(id) = self.cleanup.take_release() {
-            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
-        }
-        calls
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+fn seal_error(error: BucketKeyError) -> PutObjectError {
+    PutObjectError::ConversionError(ConversionError::BucketKey(error))
 }
 
 #[cfg(test)]
