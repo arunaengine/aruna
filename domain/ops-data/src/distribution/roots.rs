@@ -55,25 +55,6 @@ pub enum RootsError {
     NotFinished,
 }
 
-/// What the pending call of a pass answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum State {
-    Page,
-    Resolve,
-    Check,
-    Mark,
-}
-
-type RootsNext = Result<Next<RootsOutcome>, RootsError>;
-
-/// What the walk does once the running probe ends.
-#[derive(Debug, PartialEq)]
-enum Resume {
-    /// Records the row whose unchecked root started the probe, then walks on.
-    Row(Key, Value, [u8; 32]),
-    End,
-}
-
 /// Whether every source root this node recorded for the set is checked: readable through
 /// this node's connector of it and allowed for the set's group. One run reads one page of the
 /// sweep and reports `Done(true)` only when a whole sweep found every root checked.
@@ -94,6 +75,80 @@ pub struct RootsCheckOperation {
     all_checked: bool,
     probing: Option<([u8; 32], RootEntry)>,
     then: Option<Resume>,
+}
+
+/// What the pending call of a pass answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Page,
+    Resolve,
+    Check,
+    Mark,
+}
+
+type RootsNext = Result<Next<RootsOutcome>, RootsError>;
+
+/// What the walk does once the running probe ends.
+#[derive(Debug, PartialEq)]
+enum Resume {
+    /// Records the row whose unchecked root started the probe, then walks on.
+    Row(Key, Value, [u8; 32]),
+    End,
+}
+
+impl Operation for RootsCheckOperation {
+    type Output = RootsOutcome;
+    type Error = RootsError;
+
+    fn first(&mut self) -> RootsNext {
+        Ok(Next::Call(IoCall::Page {
+            space: SOURCE_ROOT_KEYSPACE,
+            prefix: self.set_id.to_bytes().to_vec().into(),
+            after: self.after.clone().map(Key::from),
+            limit: ROOT_PAGE,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> RootsNext {
+        match self.state {
+            State::Page => {
+                let (rows, _) = result.page()?;
+                self.full = rows.len() == ROOT_PAGE;
+                self.rows = rows.into();
+                self.walk()
+            }
+            State::Resolve => {
+                match result.child::<ResolvedSourceAccess, SourceResolutionError>()? {
+                    Ok(access) => {
+                        self.state = State::Check;
+                        let check = StagingSourceEffect::Check { access };
+                        let check = Effect::staging(check);
+                        Ok(Next::Call(IoCall::Effect(Box::new(check))))
+                    }
+                    Err(error) => self.probed(Some(error.to_string())),
+                }
+            }
+            State::Check => match result.event()?.into_staging() {
+                Ok(StagingSourceEvent::CheckResult) => {
+                    let (digest, _) = self.probing.as_ref().ok_or(RootsError::NotFinished)?;
+                    let row = (
+                        SOURCE_ROOT_KEYSPACE,
+                        checked_key(self.set_id, digest).into(),
+                        Vec::new().into(),
+                    );
+                    self.state = State::Mark;
+                    Ok(Next::Call(IoCall::Write(vec![row])))
+                }
+                Ok(StagingSourceEvent::Error { error }) => self.probed(Some(error.to_string())),
+                Ok(other) => Err(RootsError::UnexpectedEvent(other.label())),
+                Err(other) => Err(RootsError::UnexpectedEvent(other.label())),
+            },
+            State::Mark => {
+                result.done()?;
+                self.probed(None)
+            }
+        }
+    }
 }
 
 impl RootsCheckOperation {
@@ -214,61 +269,6 @@ impl RootsCheckOperation {
                 self.walk()
             }
             Some(Resume::End) | None => self.finished(),
-        }
-    }
-}
-
-impl Operation for RootsCheckOperation {
-    type Output = RootsOutcome;
-    type Error = RootsError;
-
-    fn first(&mut self) -> RootsNext {
-        Ok(Next::Call(IoCall::Page {
-            space: SOURCE_ROOT_KEYSPACE,
-            prefix: self.set_id.to_bytes().to_vec().into(),
-            after: self.after.clone().map(Key::from),
-            limit: ROOT_PAGE,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> RootsNext {
-        match self.state {
-            State::Page => {
-                let (rows, _) = result.page()?;
-                self.full = rows.len() == ROOT_PAGE;
-                self.rows = rows.into();
-                self.walk()
-            }
-            State::Resolve => {
-                match result.child::<ResolvedSourceAccess, SourceResolutionError>()? {
-                    Ok(access) => {
-                        self.state = State::Check;
-                        let check = StagingSourceEffect::Check { access };
-                        let check = Effect::staging(check);
-                        Ok(Next::Call(IoCall::Effect(Box::new(check))))
-                    }
-                    Err(error) => self.probed(Some(error.to_string())),
-                }
-            }
-            State::Check => match result.event()?.into_staging() {
-                Ok(StagingSourceEvent::CheckResult) => {
-                    let (digest, _) = self.probing.as_ref().ok_or(RootsError::NotFinished)?;
-                    let row = (
-                        SOURCE_ROOT_KEYSPACE,
-                        checked_key(self.set_id, digest).into(),
-                        Vec::new().into(),
-                    );
-                    self.state = State::Mark;
-                    Ok(Next::Call(IoCall::Write(vec![row])))
-                }
-                Ok(StagingSourceEvent::Error { error }) => self.probed(Some(error.to_string())),
-                Ok(other) => Err(RootsError::UnexpectedEvent(other.label())),
-                Err(other) => Err(RootsError::UnexpectedEvent(other.label())),
-            },
-            State::Mark => {
-                result.done()?;
-                self.probed(None)
-            }
         }
     }
 }
