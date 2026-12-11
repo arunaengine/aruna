@@ -22,66 +22,6 @@ use crate::realm::peer_trust::{PeerTrust, RealmPeerError, ensure_peer_trust};
 
 type Turn = Result<Next<AuthContext>, PeerAuthRefusal>;
 
-fn unavailable(error: MetadataError) -> PeerAuthRefusal {
-    PeerAuthRefusal::Unavailable(error.to_string())
-}
-
-fn net_call(effect: NetEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Net(effect)))
-}
-
-/// The checks of a forwarded bearer token: the stored issuers, and the issuing realm's
-/// revocations once this node serves a realm.
-pub fn forwarded_checks(local_realm: Option<RealmId>, blind: bool) -> TokenChecks {
-    let revocation = match (blind, local_realm) {
-        (false, Some(_)) => RevocationCheck::Realm,
-        _ => RevocationCheck::Skipped,
-    };
-    TokenChecks {
-        trust: IssuerTrust::Stored,
-        revocation,
-        linked_realm: local_realm,
-        keys: IssuerKeys::Net,
-    }
-}
-
-// Whether the realm config names `peer` with the trust the request needs.
-fn peer_configured(
-    config: Option<&[u8]>,
-    (peer, realm_id): (NodeId, RealmId),
-    trust: PeerTrust,
-) -> Result<(), MetadataError> {
-    let Some(bytes) = config else {
-        return Err(MetadataError::InvalidInput(format!(
-            "remote metadata peer `{peer}` is not configured in realm `{realm_id}`"
-        )));
-    };
-    let document = RealmConfigDocument::from_bytes(bytes)
-        .map_err(|error| MetadataError::Backend(error.to_string()))?;
-    ensure_peer_trust(&document, peer, realm_id, trust).map_err(|error| {
-        MetadataError::InvalidInput(match error {
-            RealmPeerError::RealmMismatch { configured, .. } => format!(
-                "realm config `{configured}` does not match remote metadata realm `{realm_id}`"
-            ),
-            RealmPeerError::NotConfigured { .. } => {
-                format!("remote metadata peer `{peer}` is not configured in realm `{realm_id}`")
-            }
-            RealmPeerError::NotTrusted { .. } => format!(
-                "remote metadata peer `{peer}` is not trusted for internal auth in realm `{realm_id}`"
-            ),
-        })
-    })
-}
-
-#[derive(Debug, PartialEq)]
-enum PeerStage {
-    Realm,
-    Bearer,
-    Cutoff { auth: AuthContext, issued: u64 },
-    Config { auth: AuthContext, trust: PeerTrust },
-    Contact(AuthContext),
-}
-
 /// The caller a forwarded token stands for, accepted only from a peer of that caller's realm.
 /// A bearer is verified against the stored issuers and revocations; an internal token, or a
 /// device replay younger than its owner's token cutoff, needs a peer that may vouch for it.
@@ -94,6 +34,66 @@ pub struct WritePeerOperation {
     bound: bool,
     local_realm: Option<RealmId>,
     stage: PeerStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum PeerStage {
+    Realm,
+    Bearer,
+    Cutoff { auth: AuthContext, issued: u64 },
+    Config { auth: AuthContext, trust: PeerTrust },
+    Contact(AuthContext),
+}
+
+impl Operation for WritePeerOperation {
+    type Output = AuthContext;
+    type Error = PeerAuthRefusal;
+
+    fn first(&mut self) -> Turn {
+        Ok(Next::Call(net_call(NetEffect::LocalRealm)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.stage, PeerStage::Realm) {
+            PeerStage::Realm => {
+                let Event::Net(NetEvent::LocalRealm(local_realm)) = result.event()? else {
+                    return Err(unavailable(MetadataError::InvalidEffect));
+                };
+                self.local_realm = local_realm;
+                self.checked()
+            }
+            PeerStage::Bearer => {
+                let claims = result.child::<_, ArunaBearerError>()?;
+                let auth =
+                    (claims.and_then(claims_auth)).map_err(|_| PeerAuthRefusal::Unauthorized)?;
+                let local_realm = self.local_realm("forwarded metadata auth")?;
+                match auth.realm_id == local_realm || self.bound {
+                    true => self.config(auth, PeerTrust::Member),
+                    false => self.accepted(auth),
+                }
+            }
+            PeerStage::Cutoff { auth, issued } => {
+                let cutoff = result.child::<Option<u64>, ArunaBearerError>()?;
+                let cutoff = cutoff
+                    .map_err(|error| unavailable(MetadataError::Backend(error.to_string())))?;
+                match cutoff.is_some_and(|cutoff| issued < cutoff) {
+                    true => Err(PeerAuthRefusal::Unauthorized),
+                    false => self.internal(auth),
+                }
+            }
+            PeerStage::Config { auth, trust } => {
+                let config = result.value()?;
+                peer_configured(config.as_deref(), (self.peer, auth.realm_id), trust)
+                    .map_err(unavailable)?;
+                self.accepted(auth)
+            }
+            // The caller is accepted; a missed contact refresh only dates the peer's liveness.
+            PeerStage::Contact(auth) => {
+                let _ = result.event();
+                Ok(Next::Done(auth))
+            }
+        }
+    }
 }
 
 impl WritePeerOperation {
@@ -193,55 +193,55 @@ impl WritePeerOperation {
     }
 }
 
-impl Operation for WritePeerOperation {
-    type Output = AuthContext;
-    type Error = PeerAuthRefusal;
-
-    fn first(&mut self) -> Turn {
-        Ok(Next::Call(net_call(NetEffect::LocalRealm)))
+/// The checks of a forwarded bearer token: the stored issuers, and the issuing realm's
+/// revocations once this node serves a realm.
+pub fn forwarded_checks(local_realm: Option<RealmId>, blind: bool) -> TokenChecks {
+    let revocation = match (blind, local_realm) {
+        (false, Some(_)) => RevocationCheck::Realm,
+        _ => RevocationCheck::Skipped,
+    };
+    TokenChecks {
+        trust: IssuerTrust::Stored,
+        revocation,
+        linked_realm: local_realm,
+        keys: IssuerKeys::Net,
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.stage, PeerStage::Realm) {
-            PeerStage::Realm => {
-                let Event::Net(NetEvent::LocalRealm(local_realm)) = result.event()? else {
-                    return Err(unavailable(MetadataError::InvalidEffect));
-                };
-                self.local_realm = local_realm;
-                self.checked()
+fn net_call(effect: NetEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Net(effect)))
+}
+
+fn unavailable(error: MetadataError) -> PeerAuthRefusal {
+    PeerAuthRefusal::Unavailable(error.to_string())
+}
+
+// Whether the realm config names `peer` with the trust the request needs.
+fn peer_configured(
+    config: Option<&[u8]>,
+    (peer, realm_id): (NodeId, RealmId),
+    trust: PeerTrust,
+) -> Result<(), MetadataError> {
+    let Some(bytes) = config else {
+        return Err(MetadataError::InvalidInput(format!(
+            "remote metadata peer `{peer}` is not configured in realm `{realm_id}`"
+        )));
+    };
+    let document = RealmConfigDocument::from_bytes(bytes)
+        .map_err(|error| MetadataError::Backend(error.to_string()))?;
+    ensure_peer_trust(&document, peer, realm_id, trust).map_err(|error| {
+        MetadataError::InvalidInput(match error {
+            RealmPeerError::RealmMismatch { configured, .. } => format!(
+                "realm config `{configured}` does not match remote metadata realm `{realm_id}`"
+            ),
+            RealmPeerError::NotConfigured { .. } => {
+                format!("remote metadata peer `{peer}` is not configured in realm `{realm_id}`")
             }
-            PeerStage::Bearer => {
-                let claims = result.child::<_, ArunaBearerError>()?;
-                let auth =
-                    (claims.and_then(claims_auth)).map_err(|_| PeerAuthRefusal::Unauthorized)?;
-                let local_realm = self.local_realm("forwarded metadata auth")?;
-                match auth.realm_id == local_realm || self.bound {
-                    true => self.config(auth, PeerTrust::Member),
-                    false => self.accepted(auth),
-                }
-            }
-            PeerStage::Cutoff { auth, issued } => {
-                let cutoff = result.child::<Option<u64>, ArunaBearerError>()?;
-                let cutoff = cutoff
-                    .map_err(|error| unavailable(MetadataError::Backend(error.to_string())))?;
-                match cutoff.is_some_and(|cutoff| issued < cutoff) {
-                    true => Err(PeerAuthRefusal::Unauthorized),
-                    false => self.internal(auth),
-                }
-            }
-            PeerStage::Config { auth, trust } => {
-                let config = result.value()?;
-                peer_configured(config.as_deref(), (self.peer, auth.realm_id), trust)
-                    .map_err(unavailable)?;
-                self.accepted(auth)
-            }
-            // The caller is accepted; a missed contact refresh only dates the peer's liveness.
-            PeerStage::Contact(auth) => {
-                let _ = result.event();
-                Ok(Next::Done(auth))
-            }
-        }
-    }
+            RealmPeerError::NotTrusted { .. } => format!(
+                "remote metadata peer `{peer}` is not trusted for internal auth in realm `{realm_id}`"
+            ),
+        })
+    })
 }
 
 #[cfg(test)]
