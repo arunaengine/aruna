@@ -40,18 +40,6 @@ pub const DEFAULT_CREDENTIAL_TTL: Duration = Duration::from_secs(24 * 60 * 60 * 
 /// The letters and digits of a new access secret.
 const ACCESS_SECRET_LEN: usize = 30;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CreateStep {
-    Secret,
-    OwnerIndex,
-    Credentials,
-    DeleteStale,
-    TokenPage,
-    TokenDeletes,
-    TokenBuckets,
-    WriteCredentials,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum CreateUserError {
     #[error(transparent)]
@@ -119,56 +107,65 @@ pub struct CreateUserOperation {
     issuer: Option<UserId>,
 }
 
-/// The encrypted buckets a new credential reads with its token, and the audit rows of each.
-#[derive(Debug, Default, PartialEq)]
-struct TokenPlan {
-    buckets: Vec<String>,
-    origin: Option<(RealmId, NodeId)>,
-    now_ms: u64,
-    written: Vec<Row>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateStep {
+    Secret,
+    OwnerIndex,
+    Credentials,
+    DeleteStale,
+    TokenPage,
+    TokenDeletes,
+    TokenBuckets,
+    WriteCredentials,
 }
 
-impl TokenPlan {
-    /// Every bucket must exist in `group` and encrypt; each gets one audit entry.
-    fn check_buckets(
-        &mut self,
-        values: Vec<Option<Value>>,
-        caller: UserId,
-        access_key: &str,
-        (group, ids): (GroupId, &mut IdMint),
-    ) -> Result<(), CreateUserError> {
-        let (_, node_id) = self.origin.ok_or(CreateUserError::CreateAccessFailed)?;
-        let mut values = values.into_iter();
-        for bucket in &self.buckets {
-            let (Some(info), Some(settings)) = (values.next(), values.next()) else {
-                return Err(CreateUserError::CreateAccessFailed);
-            };
-            let Some(info) = info else {
-                return Err(CreateUserError::NoSuchBucket(bucket.clone()));
-            };
-            if BucketInfo::from_bytes(&info)?.group_id != group {
-                return Err(CreateUserError::OtherGroup(bucket.clone()));
-            }
-            let active = BucketEncryption::from_row(settings.as_deref())?.active_key();
-            let key = active.ok_or_else(|| CreateUserError::NotEncrypted(bucket.clone()))?;
-            let audit = BucketAuditRecord {
-                event_id: ids.mint(self.now_ms),
-                bucket_id: key.bucket_id,
-                at_ms: self.now_ms,
-                action: AuditAction::TokenCreated,
-                actor: Some(caller),
-                node_id,
-                generation: Some(key.generation),
-                session_id: None,
-                intent_id: None,
-                sequence: None,
-                deadline_ms: None,
-                reason: Some(format!("token for access key {access_key}")),
-                outcome: AuditOutcome::Applied,
-            };
-            self.written.push(audit_row(&audit)?);
+impl Operation for CreateUserOperation {
+    type Output = (String, Secret, UserAccess);
+    type Error = CreateUserError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> CreateTurn {
+        // Minted once, so a rerun after a conflict keeps the key id.
+        if std::mem::take(&mut self.mint_key) {
+            self.key_id = self.ids.mint(self.now_ms).to_string();
         }
-        Ok(())
+        if let Some(restrictions) = self.config.path_restrictions.as_deref() {
+            validate_restriction_limits(restrictions)?;
+        }
+        self.call(CreateStep::Secret, draw_secret(ACCESS_SECRET_LEN))
+    }
+
+    fn next(&mut self, result: IoResult) -> CreateTurn {
+        match self.step {
+            CreateStep::Secret => self.prepare(drawn_secret(result)?),
+            CreateStep::OwnerIndex => self.index_read(values::<2>(result)?),
+            CreateStep::Credentials => self.credentials_read(result.values()?),
+            CreateStep::DeleteStale => {
+                result.done()?;
+                self.scan_tokens()
+            }
+            CreateStep::TokenPage => self.token_page(result),
+            CreateStep::TokenDeletes => {
+                result.done()?;
+                self.tokens_deleted()
+            }
+            CreateStep::TokenBuckets => self.token_buckets_read(result.values()?),
+            CreateStep::WriteCredentials => {
+                result.done()?;
+                self.finish()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
 }
 
@@ -439,53 +436,56 @@ impl CreateUserOperation {
     }
 }
 
-impl Operation for CreateUserOperation {
-    type Output = (String, Secret, UserAccess);
-    type Error = CreateUserError;
+/// The encrypted buckets a new credential reads with its token, and the audit rows of each.
+#[derive(Debug, Default, PartialEq)]
+struct TokenPlan {
+    buckets: Vec<String>,
+    origin: Option<(RealmId, NodeId)>,
+    now_ms: u64,
+    written: Vec<Row>,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> CreateTurn {
-        // Minted once, so a rerun after a conflict keeps the key id.
-        if std::mem::take(&mut self.mint_key) {
-            self.key_id = self.ids.mint(self.now_ms).to_string();
-        }
-        if let Some(restrictions) = self.config.path_restrictions.as_deref() {
-            validate_restriction_limits(restrictions)?;
-        }
-        self.call(CreateStep::Secret, draw_secret(ACCESS_SECRET_LEN))
-    }
-
-    fn next(&mut self, result: IoResult) -> CreateTurn {
-        match self.step {
-            CreateStep::Secret => self.prepare(drawn_secret(result)?),
-            CreateStep::OwnerIndex => self.index_read(values::<2>(result)?),
-            CreateStep::Credentials => self.credentials_read(result.values()?),
-            CreateStep::DeleteStale => {
-                result.done()?;
-                self.scan_tokens()
+impl TokenPlan {
+    /// Every bucket must exist in `group` and encrypt; each gets one audit entry.
+    fn check_buckets(
+        &mut self,
+        values: Vec<Option<Value>>,
+        caller: UserId,
+        access_key: &str,
+        (group, ids): (GroupId, &mut IdMint),
+    ) -> Result<(), CreateUserError> {
+        let (_, node_id) = self.origin.ok_or(CreateUserError::CreateAccessFailed)?;
+        let mut values = values.into_iter();
+        for bucket in &self.buckets {
+            let (Some(info), Some(settings)) = (values.next(), values.next()) else {
+                return Err(CreateUserError::CreateAccessFailed);
+            };
+            let Some(info) = info else {
+                return Err(CreateUserError::NoSuchBucket(bucket.clone()));
+            };
+            if BucketInfo::from_bytes(&info)?.group_id != group {
+                return Err(CreateUserError::OtherGroup(bucket.clone()));
             }
-            CreateStep::TokenPage => self.token_page(result),
-            CreateStep::TokenDeletes => {
-                result.done()?;
-                self.tokens_deleted()
-            }
-            CreateStep::TokenBuckets => self.token_buckets_read(result.values()?),
-            CreateStep::WriteCredentials => {
-                result.done()?;
-                self.finish()
-            }
+            let active = BucketEncryption::from_row(settings.as_deref())?.active_key();
+            let key = active.ok_or_else(|| CreateUserError::NotEncrypted(bucket.clone()))?;
+            let audit = BucketAuditRecord {
+                event_id: ids.mint(self.now_ms),
+                bucket_id: key.bucket_id,
+                at_ms: self.now_ms,
+                action: AuditAction::TokenCreated,
+                actor: Some(caller),
+                node_id,
+                generation: Some(key.generation),
+                session_id: None,
+                intent_id: None,
+                sequence: None,
+                deadline_ms: None,
+                reason: Some(format!("token for access key {access_key}")),
+                outcome: AuditOutcome::Applied,
+            };
+            self.written.push(audit_row(&audit)?);
         }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
+        Ok(())
     }
 }
 
