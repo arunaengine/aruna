@@ -77,235 +77,6 @@ impl From<IoError> for ListAuditError {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct AuditCursor {
-    version: u8,
-    realm_id: RealmId,
-    config_digest: [u8; 32],
-    group_id: GroupId,
-    document_id: Option<Ulid>,
-    key: Vec<u8>,
-}
-
-fn encode_cursor(
-    realm_id: RealmId,
-    config_digest: [u8; 32],
-    group_id: GroupId,
-    document_id: Option<Ulid>,
-    key: Vec<u8>,
-) -> String {
-    cursor::encode_value(&AuditCursor {
-        version: AUDIT_CURSOR_VERSION,
-        realm_id,
-        config_digest,
-        group_id,
-        document_id,
-        key,
-    })
-    .unwrap_or_default()
-}
-
-pub(super) fn decode_cursor(
-    cursor: &str,
-    realm_id: RealmId,
-    config_digest: [u8; 32],
-    group_id: GroupId,
-    document_id: Option<Ulid>,
-) -> Result<Vec<u8>, ListAuditError> {
-    if cursor.len() > AUDIT_CURSOR_CHARS {
-        return Err(ListAuditError::InvalidCursor);
-    }
-    let bytes = cursor::decode(cursor).map_err(|_| ListAuditError::InvalidCursor)?;
-    if bytes.len() > AUDIT_CURSOR_BYTES {
-        return Err(ListAuditError::InvalidCursor);
-    }
-    let (cursor, rest) = postcard::take_from_bytes::<AuditCursor>(&bytes)
-        .map_err(|_| ListAuditError::InvalidCursor)?;
-    if cursor.version != AUDIT_CURSOR_VERSION
-        || !rest.is_empty()
-        || cursor.realm_id != realm_id
-        || cursor.config_digest != config_digest
-        || cursor.group_id != group_id
-        || cursor.document_id != document_id
-        || cursor.key.len() != AUDIT_KEY_BYTES
-    {
-        return Err(ListAuditError::InvalidCursor);
-    }
-    if !cursor.key.starts_with(&audit_prefix(group_id, document_id)) {
-        return Err(ListAuditError::InvalidCursor);
-    }
-    Ok(cursor.key)
-}
-
-/// The audit rows of a group, or of one document in it.
-fn audit_prefix(group_id: GroupId, document_id: Option<Ulid>) -> Vec<u8> {
-    let mut prefix = group_id.to_bytes().to_vec();
-    if let Some(document_id) = document_id {
-        prefix.extend_from_slice(&document_id.to_bytes());
-    }
-    prefix
-}
-
-fn audit_iter_effect(
-    group_id: GroupId,
-    document_id: Option<Ulid>,
-    start_after: &Option<Vec<u8>>,
-    limit: usize,
-) -> Effect {
-    Effect::Storage(StorageEffect::Iter {
-        key_space: METADATA_AUDIT_KEYSPACE,
-        prefix: Some(audit_prefix(group_id, document_id).into()),
-        start: start_after.clone().map(|key| IterStart::After(key.into())),
-        limit,
-        txn_id: None,
-    })
-}
-
-fn parse_audit_page(
-    values: Vec<(Key, Value)>,
-    next_start_after: Option<Key>,
-    request: &AuditPageRequest,
-) -> Result<AuditPageResponse, ListAuditError> {
-    let mut records = Vec::with_capacity(values.len());
-    for (key, value) in values {
-        let record = postcard::from_bytes::<MetadataAuditRecord>(&value)
-            .map_err(|error| ListAuditError::Storage(error.to_string()))?;
-        records.push(AuditPageEntry {
-            key: key.to_vec(),
-            record,
-        });
-    }
-    let page = AuditPageResponse {
-        records,
-        next_start_after: next_start_after.map(|key| key.to_vec()),
-    };
-    validate_page(request, &page).map_err(|error| ListAuditError::Storage(error.to_string()))?;
-    Ok(page)
-}
-
-/// One node's local audit page as a sans-I/O operation: it reads one page of the audit
-/// keyspace and returns it raw. The serving node runs it to answer a peer.
-#[derive(Debug, PartialEq)]
-pub struct LocalPageOperation {
-    realm_id: RealmId,
-    group_id: GroupId,
-    document_id: Option<Ulid>,
-    start_after: Option<Vec<u8>>,
-    limit: usize,
-}
-
-impl LocalPageOperation {
-    pub fn new(
-        realm_id: RealmId,
-        group_id: GroupId,
-        document_id: Option<Ulid>,
-        start_after: Option<Vec<u8>>,
-        limit: usize,
-    ) -> Self {
-        let limit = limit.clamp(1, AUDIT_PAGE_LIMIT);
-        Self {
-            realm_id,
-            group_id,
-            document_id,
-            start_after,
-            limit,
-        }
-    }
-
-    fn request(&self) -> AuditPageRequest {
-        AuditPageRequest {
-            auth_token: None,
-            config_digest: [0u8; 32],
-            realm_id: self.realm_id,
-            group_id: self.group_id,
-            document_id: self.document_id,
-            start_after: self.start_after.clone(),
-            limit: self.limit,
-        }
-    }
-}
-
-impl Operation for LocalPageOperation {
-    type Output = AuditPageResponse;
-    type Error = ListAuditError;
-
-    fn first(&mut self) -> Result<Next<AuditPageResponse>, ListAuditError> {
-        Ok(Next::Call(IoCall::Page {
-            space: METADATA_AUDIT_KEYSPACE,
-            prefix: audit_prefix(self.group_id, self.document_id).into(),
-            after: self.start_after.clone().map(Key::from),
-            limit: self.limit,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AuditPageResponse>, ListAuditError> {
-        let (values, next) = result.page()?;
-        Ok(Next::Done(parse_audit_page(values, next, &self.request())?))
-    }
-}
-
-fn remember_peer(peers: &mut BTreeSet<NodeId>, node: NodeId) {
-    if peers.len() < MAX_AUDIT_PEERS {
-        peers.insert(node);
-    }
-}
-
-#[derive(Default)]
-struct PeerSelection {
-    selected: Vec<NodeId>,
-    omitted: BTreeSet<NodeId>,
-    missing_count: usize,
-}
-
-fn audit_scope(
-    realm_id: RealmId,
-    local_node: NodeId,
-    group_id: GroupId,
-    document_id: Option<Ulid>,
-    start_after: Option<&[u8]>,
-    limit: usize,
-    config_digest: [u8; 32],
-) -> Vec<u8> {
-    let mut scope = Vec::with_capacity(32 + 32 + 16 + 1 + 16 + 1 + 48 + 8 + 32);
-    scope.extend_from_slice(realm_id.as_bytes());
-    scope.extend_from_slice(local_node.as_bytes());
-    scope.extend_from_slice(&group_id.to_bytes());
-    match document_id {
-        Some(document_id) => {
-            scope.push(1);
-            scope.extend_from_slice(&document_id.to_bytes());
-        }
-        None => scope.push(0),
-    }
-    match start_after {
-        Some(start_after) => {
-            scope.push(1);
-            scope.extend_from_slice(start_after);
-        }
-        None => scope.push(0),
-    }
-    scope.extend_from_slice(&limit.to_be_bytes());
-    scope.extend_from_slice(&config_digest);
-    scope
-}
-
-fn select_peers<I>(peers: I, limit: usize, scope: &[u8]) -> PeerSelection
-where
-    I: IntoIterator<Item = NodeId>,
-{
-    let mut omitted = BTreeSet::new();
-    let mut missing_count = 0usize;
-    let selected = select_top_peers(peers, scope, limit.min(MAX_AUDIT_PEERS), |node| {
-        remember_peer(&mut omitted, node);
-        missing_count = missing_count.saturating_add(1);
-    });
-    PeerSelection {
-        selected,
-        omitted,
-        missing_count,
-    }
-}
-
 /// Gathers a group's audit trail across realm nodes as a sans-I/O operation: it scans the
 /// local keyspace and asks every selected peer in one group, then merges the pages. A member
 /// still running at the group's deadline marks its nodes missing. Node selection is the caller's.
@@ -327,6 +98,51 @@ pub struct ListAuditOperation {
 }
 
 type AuditTurn = Result<Next<AuditAggregate>, ListAuditError>;
+
+impl Operation for ListAuditOperation {
+    type Output = AuditAggregate;
+    type Error = ListAuditError;
+
+    fn first(&mut self) -> AuditTurn {
+        let mut members = Vec::new();
+        if self.include_local {
+            let local = audit_iter_effect(
+                self.group_id,
+                self.document_id,
+                &self.start_after,
+                self.limit,
+            );
+            members.push(local);
+        }
+        members.extend(self.peer_members());
+        if members.is_empty() {
+            return Ok(Next::Done(self.aggregate()));
+        }
+        let limit = usize::from(self.include_local) + AUDIT_FANOUT_CONCURRENCY;
+        let fallback = (!self.peers.is_empty()).then_some(AUDIT_FANOUT_DEADLINE);
+        let form = GroupForm::All {
+            deadline: self.wait.or(fallback),
+        };
+        Ok(Next::Call(IoCall::Group(EffectGroup {
+            members,
+            limit,
+            form,
+        })))
+    }
+
+    fn next(&mut self, result: IoResult) -> AuditTurn {
+        let IoResult::Group(GroupEvent::Finished { results }) = result else {
+            return Err(unexpected_event(result.label()));
+        };
+        let mut results = results.into_iter();
+        if self.include_local {
+            let local = results.next();
+            self.local_result(local.ok_or_else(|| failure("audit group result missing"))?)?;
+        }
+        self.peers_result(results);
+        Ok(Next::Done(self.aggregate()))
+    }
+}
 
 impl ListAuditOperation {
     pub fn new<I>(
@@ -518,57 +334,241 @@ impl ListAuditOperation {
     }
 }
 
+/// One node's local audit page as a sans-I/O operation: it reads one page of the audit
+/// keyspace and returns it raw. The serving node runs it to answer a peer.
+#[derive(Debug, PartialEq)]
+pub struct LocalPageOperation {
+    realm_id: RealmId,
+    group_id: GroupId,
+    document_id: Option<Ulid>,
+    start_after: Option<Vec<u8>>,
+    limit: usize,
+}
+
+impl Operation for LocalPageOperation {
+    type Output = AuditPageResponse;
+    type Error = ListAuditError;
+
+    fn first(&mut self) -> Result<Next<AuditPageResponse>, ListAuditError> {
+        Ok(Next::Call(IoCall::Page {
+            space: METADATA_AUDIT_KEYSPACE,
+            prefix: audit_prefix(self.group_id, self.document_id).into(),
+            after: self.start_after.clone().map(Key::from),
+            limit: self.limit,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AuditPageResponse>, ListAuditError> {
+        let (values, next) = result.page()?;
+        Ok(Next::Done(parse_audit_page(values, next, &self.request())?))
+    }
+}
+
+impl LocalPageOperation {
+    pub fn new(
+        realm_id: RealmId,
+        group_id: GroupId,
+        document_id: Option<Ulid>,
+        start_after: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Self {
+        let limit = limit.clamp(1, AUDIT_PAGE_LIMIT);
+        Self {
+            realm_id,
+            group_id,
+            document_id,
+            start_after,
+            limit,
+        }
+    }
+
+    fn request(&self) -> AuditPageRequest {
+        AuditPageRequest {
+            auth_token: None,
+            config_digest: [0u8; 32],
+            realm_id: self.realm_id,
+            group_id: self.group_id,
+            document_id: self.document_id,
+            start_after: self.start_after.clone(),
+            limit: self.limit,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AuditCursor {
+    version: u8,
+    realm_id: RealmId,
+    config_digest: [u8; 32],
+    group_id: GroupId,
+    document_id: Option<Ulid>,
+    key: Vec<u8>,
+}
+
+#[derive(Default)]
+struct PeerSelection {
+    selected: Vec<NodeId>,
+    omitted: BTreeSet<NodeId>,
+    missing_count: usize,
+}
+
+fn encode_cursor(
+    realm_id: RealmId,
+    config_digest: [u8; 32],
+    group_id: GroupId,
+    document_id: Option<Ulid>,
+    key: Vec<u8>,
+) -> String {
+    cursor::encode_value(&AuditCursor {
+        version: AUDIT_CURSOR_VERSION,
+        realm_id,
+        config_digest,
+        group_id,
+        document_id,
+        key,
+    })
+    .unwrap_or_default()
+}
+
+pub(super) fn decode_cursor(
+    cursor: &str,
+    realm_id: RealmId,
+    config_digest: [u8; 32],
+    group_id: GroupId,
+    document_id: Option<Ulid>,
+) -> Result<Vec<u8>, ListAuditError> {
+    if cursor.len() > AUDIT_CURSOR_CHARS {
+        return Err(ListAuditError::InvalidCursor);
+    }
+    let bytes = cursor::decode(cursor).map_err(|_| ListAuditError::InvalidCursor)?;
+    if bytes.len() > AUDIT_CURSOR_BYTES {
+        return Err(ListAuditError::InvalidCursor);
+    }
+    let (cursor, rest) = postcard::take_from_bytes::<AuditCursor>(&bytes)
+        .map_err(|_| ListAuditError::InvalidCursor)?;
+    if cursor.version != AUDIT_CURSOR_VERSION
+        || !rest.is_empty()
+        || cursor.realm_id != realm_id
+        || cursor.config_digest != config_digest
+        || cursor.group_id != group_id
+        || cursor.document_id != document_id
+        || cursor.key.len() != AUDIT_KEY_BYTES
+    {
+        return Err(ListAuditError::InvalidCursor);
+    }
+    if !cursor.key.starts_with(&audit_prefix(group_id, document_id)) {
+        return Err(ListAuditError::InvalidCursor);
+    }
+    Ok(cursor.key)
+}
+
+fn audit_iter_effect(
+    group_id: GroupId,
+    document_id: Option<Ulid>,
+    start_after: &Option<Vec<u8>>,
+    limit: usize,
+) -> Effect {
+    Effect::Storage(StorageEffect::Iter {
+        key_space: METADATA_AUDIT_KEYSPACE,
+        prefix: Some(audit_prefix(group_id, document_id).into()),
+        start: start_after.clone().map(|key| IterStart::After(key.into())),
+        limit,
+        txn_id: None,
+    })
+}
+
+/// The audit rows of a group, or of one document in it.
+fn audit_prefix(group_id: GroupId, document_id: Option<Ulid>) -> Vec<u8> {
+    let mut prefix = group_id.to_bytes().to_vec();
+    if let Some(document_id) = document_id {
+        prefix.extend_from_slice(&document_id.to_bytes());
+    }
+    prefix
+}
+
+fn parse_audit_page(
+    values: Vec<(Key, Value)>,
+    next_start_after: Option<Key>,
+    request: &AuditPageRequest,
+) -> Result<AuditPageResponse, ListAuditError> {
+    let mut records = Vec::with_capacity(values.len());
+    for (key, value) in values {
+        let record = postcard::from_bytes::<MetadataAuditRecord>(&value)
+            .map_err(|error| ListAuditError::Storage(error.to_string()))?;
+        records.push(AuditPageEntry {
+            key: key.to_vec(),
+            record,
+        });
+    }
+    let page = AuditPageResponse {
+        records,
+        next_start_after: next_start_after.map(|key| key.to_vec()),
+    };
+    validate_page(request, &page).map_err(|error| ListAuditError::Storage(error.to_string()))?;
+    Ok(page)
+}
+
+fn audit_scope(
+    realm_id: RealmId,
+    local_node: NodeId,
+    group_id: GroupId,
+    document_id: Option<Ulid>,
+    start_after: Option<&[u8]>,
+    limit: usize,
+    config_digest: [u8; 32],
+) -> Vec<u8> {
+    let mut scope = Vec::with_capacity(32 + 32 + 16 + 1 + 16 + 1 + 48 + 8 + 32);
+    scope.extend_from_slice(realm_id.as_bytes());
+    scope.extend_from_slice(local_node.as_bytes());
+    scope.extend_from_slice(&group_id.to_bytes());
+    match document_id {
+        Some(document_id) => {
+            scope.push(1);
+            scope.extend_from_slice(&document_id.to_bytes());
+        }
+        None => scope.push(0),
+    }
+    match start_after {
+        Some(start_after) => {
+            scope.push(1);
+            scope.extend_from_slice(start_after);
+        }
+        None => scope.push(0),
+    }
+    scope.extend_from_slice(&limit.to_be_bytes());
+    scope.extend_from_slice(&config_digest);
+    scope
+}
+
+fn select_peers<I>(peers: I, limit: usize, scope: &[u8]) -> PeerSelection
+where
+    I: IntoIterator<Item = NodeId>,
+{
+    let mut omitted = BTreeSet::new();
+    let mut missing_count = 0usize;
+    let selected = select_top_peers(peers, scope, limit.min(MAX_AUDIT_PEERS), |node| {
+        remember_peer(&mut omitted, node);
+        missing_count = missing_count.saturating_add(1);
+    });
+    PeerSelection {
+        selected,
+        omitted,
+        missing_count,
+    }
+}
+
+fn remember_peer(peers: &mut BTreeSet<NodeId>, node: NodeId) {
+    if peers.len() < MAX_AUDIT_PEERS {
+        peers.insert(node);
+    }
+}
+
 fn failure(message: &str) -> ListAuditError {
     ListAuditError::Storage(message.to_string())
 }
 
 fn unexpected_event(label: &str) -> ListAuditError {
     ListAuditError::Storage(format!("unexpected audit event {label}"))
-}
-
-impl Operation for ListAuditOperation {
-    type Output = AuditAggregate;
-    type Error = ListAuditError;
-
-    fn first(&mut self) -> AuditTurn {
-        let mut members = Vec::new();
-        if self.include_local {
-            let local = audit_iter_effect(
-                self.group_id,
-                self.document_id,
-                &self.start_after,
-                self.limit,
-            );
-            members.push(local);
-        }
-        members.extend(self.peer_members());
-        if members.is_empty() {
-            return Ok(Next::Done(self.aggregate()));
-        }
-        let limit = usize::from(self.include_local) + AUDIT_FANOUT_CONCURRENCY;
-        let fallback = (!self.peers.is_empty()).then_some(AUDIT_FANOUT_DEADLINE);
-        let form = GroupForm::All {
-            deadline: self.wait.or(fallback),
-        };
-        Ok(Next::Call(IoCall::Group(EffectGroup {
-            members,
-            limit,
-            form,
-        })))
-    }
-
-    fn next(&mut self, result: IoResult) -> AuditTurn {
-        let IoResult::Group(GroupEvent::Finished { results }) = result else {
-            return Err(unexpected_event(result.label()));
-        };
-        let mut results = results.into_iter();
-        if self.include_local {
-            let local = results.next();
-            self.local_result(local.ok_or_else(|| failure("audit group result missing"))?)?;
-        }
-        self.peers_result(results);
-        Ok(Next::Done(self.aggregate()))
-    }
 }
 
 #[cfg(test)]
