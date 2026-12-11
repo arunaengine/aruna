@@ -42,90 +42,6 @@ pub struct RecoveryConfig {
     pub publish_full_usage: bool,
 }
 
-fn phase_done() -> PhaseOutcome {
-    PhaseOutcome {
-        progress: true,
-        error: None,
-    }
-}
-
-fn phase_failed(error: RecoveryError) -> PhaseOutcome {
-    PhaseOutcome {
-        progress: false,
-        error: Some(error),
-    }
-}
-
-/// Announces this node's realm presence. A user device reads the DHT to locate realm nodes but
-/// never announces itself as one; without a presence record nothing routes work to it.
-#[derive(Debug, PartialEq)]
-pub struct PresencePhaseOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    announcing: bool,
-}
-
-impl PresencePhaseOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            announcing: false,
-        }
-    }
-}
-
-impl Operation for PresencePhaseOperation {
-    type Output = PhaseOutcome;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<PhaseOutcome>, IoError> {
-        let config = GetConfigOperation::new(self.realm_id);
-        Ok(Next::Call(IoCall::child(config)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PhaseOutcome>, IoError> {
-        if self.announcing {
-            return Ok(Next::Done(
-                match result.child::<(), AnnouncePresenceError>()? {
-                    Ok(()) => phase_done(),
-                    Err(error) => {
-                        warn!(error = %error, "Failed to announce realm presence during recovery");
-                        phase_failed(RecoveryError::PeerUnavailable)
-                    }
-                },
-            ));
-        }
-        match result.child::<RealmConfigDocument, GetConfigError>()? {
-            Ok(config) if !sync_eligible_node(&config, self.node_id) => {
-                return Ok(Next::Done(phase_done()));
-            }
-            Ok(_) | Err(GetConfigError::DocumentNotFound) => {}
-            Err(error) => {
-                warn!(realm_id = %self.realm_id, error = %error, "Failed to load realm config for recovery");
-            }
-        }
-        self.announcing = true;
-        let announce = AnnouncePresenceOperation::new(AnnouncePresenceConfig {
-            realm_id: self.realm_id,
-            node_id: self.node_id,
-            schedule_refresh: true,
-        });
-        Ok(Next::Call(IoCall::child(announce)))
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum RecoveryStage {
-    Restore,
-    Placements,
-    Presence,
-    Usage,
-    Waiting,
-}
-
-type RecoveryTurn = Result<Next<()>, IoError>;
-
 /// Repeats bounded recovery passes: restore shard topics, then reconcile placements, announce
 /// presence and publish usage, until nothing is left or `stop` is requested. Every peer failure
 /// is retryable background state and never a start failure.
@@ -149,6 +65,42 @@ pub struct RecoveryOperation {
     attempts: u32,
     pass: RecoveryPass,
     waiting: Duration,
+}
+
+#[derive(Debug, PartialEq)]
+enum RecoveryStage {
+    Restore,
+    Placements,
+    Presence,
+    Usage,
+    Waiting,
+}
+
+type RecoveryTurn = Result<Next<()>, IoError>;
+
+impl Operation for RecoveryOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> RecoveryTurn {
+        info!(event = "startup.recovery.begin", "Remote recovery started");
+        self.started_ms = self.now_ms;
+        self.begin_pass()
+    }
+
+    fn next(&mut self, result: IoResult) -> RecoveryTurn {
+        match self.stage {
+            RecoveryStage::Restore => self.restored(result),
+            RecoveryStage::Placements => self.placements_done(result),
+            RecoveryStage::Presence => self.presence_done(result),
+            RecoveryStage::Usage => self.usage_done(result),
+            RecoveryStage::Waiting => self.wait(),
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl RecoveryOperation {
@@ -395,28 +347,76 @@ impl RecoveryOperation {
     }
 }
 
-impl Operation for RecoveryOperation {
-    type Output = ();
+/// Announces this node's realm presence. A user device reads the DHT to locate realm nodes but
+/// never announces itself as one; without a presence record nothing routes work to it.
+#[derive(Debug, PartialEq)]
+pub struct PresencePhaseOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    announcing: bool,
+}
+
+impl Operation for PresencePhaseOperation {
+    type Output = PhaseOutcome;
     type Error = IoError;
 
-    fn first(&mut self) -> RecoveryTurn {
-        info!(event = "startup.recovery.begin", "Remote recovery started");
-        self.started_ms = self.now_ms;
-        self.begin_pass()
+    fn first(&mut self) -> Result<Next<PhaseOutcome>, IoError> {
+        let config = GetConfigOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(config)))
     }
 
-    fn next(&mut self, result: IoResult) -> RecoveryTurn {
-        match self.stage {
-            RecoveryStage::Restore => self.restored(result),
-            RecoveryStage::Placements => self.placements_done(result),
-            RecoveryStage::Presence => self.presence_done(result),
-            RecoveryStage::Usage => self.usage_done(result),
-            RecoveryStage::Waiting => self.wait(),
+    fn next(&mut self, result: IoResult) -> Result<Next<PhaseOutcome>, IoError> {
+        if self.announcing {
+            return Ok(Next::Done(
+                match result.child::<(), AnnouncePresenceError>()? {
+                    Ok(()) => phase_done(),
+                    Err(error) => {
+                        warn!(error = %error, "Failed to announce realm presence during recovery");
+                        phase_failed(RecoveryError::PeerUnavailable)
+                    }
+                },
+            ));
+        }
+        match result.child::<RealmConfigDocument, GetConfigError>()? {
+            Ok(config) if !sync_eligible_node(&config, self.node_id) => {
+                return Ok(Next::Done(phase_done()));
+            }
+            Ok(_) | Err(GetConfigError::DocumentNotFound) => {}
+            Err(error) => {
+                warn!(realm_id = %self.realm_id, error = %error, "Failed to load realm config for recovery");
+            }
+        }
+        self.announcing = true;
+        let announce = AnnouncePresenceOperation::new(AnnouncePresenceConfig {
+            realm_id: self.realm_id,
+            node_id: self.node_id,
+            schedule_refresh: true,
+        });
+        Ok(Next::Call(IoCall::child(announce)))
+    }
+}
+
+impl PresencePhaseOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            announcing: false,
         }
     }
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+fn phase_done() -> PhaseOutcome {
+    PhaseOutcome {
+        progress: true,
+        error: None,
+    }
+}
+
+fn phase_failed(error: RecoveryError) -> PhaseOutcome {
+    PhaseOutcome {
+        progress: false,
+        error: Some(error),
     }
 }
 
