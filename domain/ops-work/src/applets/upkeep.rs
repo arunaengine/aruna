@@ -27,31 +27,6 @@ const PAGE: usize = 256;
 /// How long a custom domain goes unchecked at most.
 pub const DOMAIN_CHECK_MS: u64 = 3_600_000;
 
-fn notices_page() -> IoCall {
-    IoCall::Page {
-        space: APPLETS_KEYSPACE,
-        prefix: notice_prefix(),
-        after: None,
-        limit: PAGE,
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Task {
-    Prune,
-    Verify(String),
-    Identity,
-    Replicate,
-    Counters(Option<Key>),
-}
-
-#[derive(Debug, PartialEq)]
-enum Phase {
-    Records(Option<Key>),
-    Task(Task),
-    Notices,
-}
-
 /// What one pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpkeepReport {
@@ -71,6 +46,61 @@ pub struct UpkeepOperation {
     tasks: VecDeque<Task>,
     report: UpkeepReport,
     phase: Phase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Task {
+    Prune,
+    Verify(String),
+    Identity,
+    Replicate,
+    Counters(Option<Key>),
+}
+
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Records(Option<Key>),
+    Task(Task),
+    Notices,
+}
+
+impl Operation for UpkeepOperation {
+    type Output = UpkeepReport;
+    type Error = AppletError;
+
+    fn first(&mut self) -> Result<Next<UpkeepReport>, AppletError> {
+        Ok(Next::Call(self.records(None)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<UpkeepReport>, AppletError> {
+        match std::mem::replace(&mut self.phase, Phase::Notices) {
+            Phase::Records(_) => {
+                let (rows, next) = result.page()?;
+                for (_, value) in rows {
+                    self.queue.push_back(Applet::from_bytes(&value)?);
+                }
+                self.more = next;
+                self.advance()
+            }
+            // A delete of ended counters answers with `Done`.
+            Phase::Task(_) if result == IoResult::Done => self.advance(),
+            Phase::Task(task) => self.task_done(task, result),
+            // Old notices were deleted; read the oldest again until none is old.
+            Phase::Notices if result == IoResult::Done => Ok(Next::Call(notices_page())),
+            Phase::Notices => {
+                let cut = notice_start(self.now_ms.saturating_sub(NOTICE_KEEP_MS));
+                let (rows, _) = result.page()?;
+                let old: Vec<_> = (rows.into_iter())
+                    .filter(|(key, _)| *key < cut)
+                    .map(|(key, _)| (APPLETS_KEYSPACE, key))
+                    .collect();
+                if old.is_empty() {
+                    return Ok(Next::Done(self.report));
+                }
+                Ok(Next::Call(IoCall::Delete(old)))
+            }
+        }
+    }
 }
 
 impl UpkeepOperation {
@@ -208,42 +238,12 @@ impl UpkeepOperation {
     }
 }
 
-impl Operation for UpkeepOperation {
-    type Output = UpkeepReport;
-    type Error = AppletError;
-
-    fn first(&mut self) -> Result<Next<UpkeepReport>, AppletError> {
-        Ok(Next::Call(self.records(None)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<UpkeepReport>, AppletError> {
-        match std::mem::replace(&mut self.phase, Phase::Notices) {
-            Phase::Records(_) => {
-                let (rows, next) = result.page()?;
-                for (_, value) in rows {
-                    self.queue.push_back(Applet::from_bytes(&value)?);
-                }
-                self.more = next;
-                self.advance()
-            }
-            // A delete of ended counters answers with `Done`.
-            Phase::Task(_) if result == IoResult::Done => self.advance(),
-            Phase::Task(task) => self.task_done(task, result),
-            // Old notices were deleted; read the oldest again until none is old.
-            Phase::Notices if result == IoResult::Done => Ok(Next::Call(notices_page())),
-            Phase::Notices => {
-                let cut = notice_start(self.now_ms.saturating_sub(NOTICE_KEEP_MS));
-                let (rows, _) = result.page()?;
-                let old: Vec<_> = (rows.into_iter())
-                    .filter(|(key, _)| *key < cut)
-                    .map(|(key, _)| (APPLETS_KEYSPACE, key))
-                    .collect();
-                if old.is_empty() {
-                    return Ok(Next::Done(self.report));
-                }
-                Ok(Next::Call(IoCall::Delete(old)))
-            }
-        }
+fn notices_page() -> IoCall {
+    IoCall::Page {
+        space: APPLETS_KEYSPACE,
+        prefix: notice_prefix(),
+        after: None,
+        limit: PAGE,
     }
 }
 
