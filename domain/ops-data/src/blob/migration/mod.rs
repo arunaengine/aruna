@@ -61,6 +61,9 @@ use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 use aruna_ops_identity::groups::backends::{BackendFenceError, RecordReadError, backend_key};
 use aruna_ops_identity::groups::storage_routing::routing_key;
 
+/// Earlier write patterns of import rules, by import id.
+pub type Earlier = BTreeMap<Ulid, Vec<String>>;
+
 /// Steps of one version migration; errors name the step they stopped in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MigrateState {
@@ -205,6 +208,81 @@ pub struct MigrateVersionOperation {
     /// Set when the commit made the new copy the owner of its location row.
     owns_row: bool,
     usage: Option<UsageCounterUpdate>,
+}
+
+impl Operation for MigrateVersionOperation {
+    type Output = MigrateOutcome;
+    type Error = MigrateVersionError;
+
+    fn first(&mut self) -> Turn {
+        if self.publishing {
+            return self.read_bucket();
+        }
+        let key = self.version_key.to_bytes()?;
+        self.read(MigrateState::ReadVersion, BLOB_VERSIONS_KEYSPACE, key)
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            MigrateState::Init => Err(MigrateVersionError::NotFinished),
+            MigrateState::ReadVersion => self.handle_version(result.value()?),
+            MigrateState::ReadLocation => self.handle_location(result.value()?),
+            MigrateState::FindTarget => self.handle_found(result.value()?),
+            MigrateState::ProbeTarget => self.handle_probe(result.event()?),
+            MigrateState::CheckTaken => self.handle_taken(result.event()?),
+            MigrateState::SettleCopy => self.handle_settled(result.event()?),
+            MigrateState::ReadSource => self.handle_source(result.values()?),
+            MigrateState::CheckLinked => self.handle_linked(result.value()?),
+            MigrateState::ReadPlainOwner => self.handle_owner(result.value()?),
+            MigrateState::StatPlain => self.handle_stat(result.event()?),
+            MigrateState::ReadBlob => self.handle_read(result.event()?),
+            MigrateState::WriteIntent => self.handle_intent(result),
+            MigrateState::SyncIntent => self.handle_synced(result),
+            MigrateState::WriteBlob => self.handle_written(result.event()?),
+            MigrateState::DropIntent | MigrateState::SyncDroppedIntent => {
+                self.handle_dropped(result)
+            }
+            MigrateState::Publish => self.published(result),
+            MigrateState::ReadBucket => self.handle_bucket(result.values()?),
+            MigrateState::ScanRules => self.handle_rules(result.page()?),
+            MigrateState::FenceTarget => self.handle_fence(result.value()?),
+            MigrateState::CheckVersion => self.handle_check(result.value()?),
+            MigrateState::CheckCopy => self.handle_copy(result.value()?),
+            MigrateState::ReadTarget => self.handle_target(result.values()?),
+            MigrateState::ReadPeerIntents => self.handle_peers(result.page()?.0),
+            MigrateState::WriteRows => self.handle_rows(result),
+            MigrateState::RetireIntents => {
+                result.done()?;
+                self.update_usage()
+            }
+            MigrateState::UpdateUsage => self.handle_usage(result),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        match self.publishing {
+            true => TransactionMode::Write,
+            false => TransactionMode::None,
+        }
+    }
+
+    /// A run that ends early releases its copy, which no commit owns, to the cleanup queue. The
+    /// publication leaves that to its parent, which holds the same copy.
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.publishing {
+            return Vec::new();
+        }
+        self.owns_row = false;
+        self.leave_calls()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl MigrateVersionOperation {
@@ -1337,81 +1415,6 @@ impl MigrateVersionOperation {
     }
 }
 
-impl Operation for MigrateVersionOperation {
-    type Output = MigrateOutcome;
-    type Error = MigrateVersionError;
-
-    fn first(&mut self) -> Turn {
-        if self.publishing {
-            return self.read_bucket();
-        }
-        let key = self.version_key.to_bytes()?;
-        self.read(MigrateState::ReadVersion, BLOB_VERSIONS_KEYSPACE, key)
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            MigrateState::Init => Err(MigrateVersionError::NotFinished),
-            MigrateState::ReadVersion => self.handle_version(result.value()?),
-            MigrateState::ReadLocation => self.handle_location(result.value()?),
-            MigrateState::FindTarget => self.handle_found(result.value()?),
-            MigrateState::ProbeTarget => self.handle_probe(result.event()?),
-            MigrateState::CheckTaken => self.handle_taken(result.event()?),
-            MigrateState::SettleCopy => self.handle_settled(result.event()?),
-            MigrateState::ReadSource => self.handle_source(result.values()?),
-            MigrateState::CheckLinked => self.handle_linked(result.value()?),
-            MigrateState::ReadPlainOwner => self.handle_owner(result.value()?),
-            MigrateState::StatPlain => self.handle_stat(result.event()?),
-            MigrateState::ReadBlob => self.handle_read(result.event()?),
-            MigrateState::WriteIntent => self.handle_intent(result),
-            MigrateState::SyncIntent => self.handle_synced(result),
-            MigrateState::WriteBlob => self.handle_written(result.event()?),
-            MigrateState::DropIntent | MigrateState::SyncDroppedIntent => {
-                self.handle_dropped(result)
-            }
-            MigrateState::Publish => self.published(result),
-            MigrateState::ReadBucket => self.handle_bucket(result.values()?),
-            MigrateState::ScanRules => self.handle_rules(result.page()?),
-            MigrateState::FenceTarget => self.handle_fence(result.value()?),
-            MigrateState::CheckVersion => self.handle_check(result.value()?),
-            MigrateState::CheckCopy => self.handle_copy(result.value()?),
-            MigrateState::ReadTarget => self.handle_target(result.values()?),
-            MigrateState::ReadPeerIntents => self.handle_peers(result.page()?.0),
-            MigrateState::WriteRows => self.handle_rows(result),
-            MigrateState::RetireIntents => {
-                result.done()?;
-                self.update_usage()
-            }
-            MigrateState::UpdateUsage => self.handle_usage(result),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        match self.publishing {
-            true => TransactionMode::Write,
-            false => TransactionMode::None,
-        }
-    }
-
-    /// A run that ends early releases its copy, which no commit owns, to the cleanup queue. The
-    /// publication leaves that to its parent, which holds the same copy.
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.publishing {
-            return Vec::new();
-        }
-        self.owns_row = false;
-        self.leave_calls()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
 /// Resolves a move's target as a new write of the key would; a plain path only on the
 /// rule's write backend, as for an upload.
 pub fn place(
@@ -1424,29 +1427,6 @@ pub fn place(
         .filter(|plain| plain.backend == resolved.backend);
     Ok((resolved, plain))
 }
-
-/// The row a version moves away from, or `None` when it already sits at `wanted`.
-/// A linked target also takes a version that already sits at `wanted`, for its file.
-fn source_key(
-    version: &BlobVersion,
-    wanted: impl Fn(&BackendRef) -> (BackendRef, EncodingClass),
-    linked: bool,
-) -> Option<BlobLocationKey> {
-    let BlobVersionState::Materialized {
-        backend, encoding, ..
-    } = &version.state
-    else {
-        return None;
-    };
-    let wanted = wanted(backend);
-    // The gate admitted a governed version for its backend only.
-    let governed = !version.placement_policies.is_empty() && wanted.0 != *backend;
-    let moves = (linked || wanted != (backend.clone(), *encoding)) && !governed;
-    moves.then(|| version.location_key()).flatten()
-}
-
-/// Earlier write patterns of import rules, by import id.
-pub type Earlier = BTreeMap<Ulid, Vec<String>>;
 
 /// Whether a move gives the linked file at `location` the name `plain` of its version: the
 /// file is the version's own copy, and an earlier pattern of the rule named it for the version.
@@ -1474,6 +1454,26 @@ pub fn renames(
         && location.backend == plain.backend
         && matches!(location.format.layout, StoredLayout::Plain(_))
         && target.as_deref() == Some(plain.path.as_str())
+}
+
+/// The row a version moves away from, or `None` when it already sits at `wanted`.
+/// A linked target also takes a version that already sits at `wanted`, for its file.
+fn source_key(
+    version: &BlobVersion,
+    wanted: impl Fn(&BackendRef) -> (BackendRef, EncodingClass),
+    linked: bool,
+) -> Option<BlobLocationKey> {
+    let BlobVersionState::Materialized {
+        backend, encoding, ..
+    } = &version.state
+    else {
+        return None;
+    };
+    let wanted = wanted(backend);
+    // The gate admitted a governed version for its backend only.
+    let governed = !version.placement_policies.is_empty() && wanted.0 != *backend;
+    let moves = (linked || wanted != (backend.clone(), *encoding)) && !governed;
+    moves.then(|| version.location_key()).flatten()
 }
 
 /// Whether a provider file of `size` with `etag` holds the bytes of `old`: the ETag is the
