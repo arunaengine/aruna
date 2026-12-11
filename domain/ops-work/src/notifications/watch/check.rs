@@ -41,6 +41,10 @@ const WATCH_CREATE_OPERATION: &str = "notifications.create_watch";
 const WATCH_LIST_OPERATION: &str = "notifications.list_watches";
 const WATCH_DELIVERY_OPERATION: &str = "notifications.deliver_watch";
 
+type Turn = Result<Next<WatchAuthorization>, WatchCheckError>;
+
+type FilterTurn = Result<Next<AuthorizedWatchSubscriptions>, WatchCheckError>;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum WatchCheckError {
     /// The permission rules could not be evaluated; never a grant.
@@ -55,61 +59,6 @@ pub enum WatchCheckError {
     Io(#[from] IoError),
 }
 
-/// One permission path the caller must hold READ on, for one policy operation name.
-#[derive(Clone, Debug, PartialEq)]
-struct PathCheck {
-    realm_id: RealmId,
-    auth_context: AuthContext,
-    permission_path: String,
-    operation: &'static str,
-}
-
-impl PathCheck {
-    /// The check of an owner's watch scope or event; a token restriction never applies here.
-    fn owner(
-        realm_id: RealmId,
-        owner: UserId,
-        permission_path: String,
-        operation: &'static str,
-    ) -> Self {
-        let auth_context = AuthContext {
-            user_id: owner,
-            realm_id,
-            path_restrictions: None,
-            session: None,
-        };
-        Self {
-            realm_id,
-            auth_context,
-            permission_path,
-            operation,
-        }
-    }
-
-    /// A denial decided before any read: no user owner, a foreign realm or a restricted token.
-    fn refused(&self) -> Option<WatchAuthorization> {
-        let auth = &self.auth_context;
-        let denial = if auth.user_id.is_nil()
-            || auth.user_id.realm_id != self.realm_id
-            || auth.realm_id != self.realm_id
-        {
-            WatchAuthorizationDenial::InvalidOwner
-        } else if auth.path_restrictions.is_some() {
-            WatchAuthorizationDenial::TokenRestricted
-        } else {
-            return None;
-        };
-        Some(WatchAuthorization::Denied(denial))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum CheckState {
-    #[default]
-    Permission,
-    Policy,
-}
-
 /// Runs its path checks in order and answers with the first result that is not `Authorized`.
 /// Missing authorization state is denied to hide existence but marked unavailable, so interest
 /// publication keeps its retry marker.
@@ -121,21 +70,32 @@ pub struct WatchCheckOperation {
     state: CheckState,
 }
 
-type Turn = Result<Next<WatchAuthorization>, WatchCheckError>;
-
-fn denied(denial: WatchAuthorizationDenial) -> WatchCheckOperation {
-    WatchCheckOperation {
-        checks: VecDeque::new(),
-        decided: Some(WatchAuthorization::Denied(denial)),
-        state: CheckState::Permission,
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum CheckState {
+    #[default]
+    Permission,
+    Policy,
 }
 
-fn checking(checks: impl IntoIterator<Item = PathCheck>) -> WatchCheckOperation {
-    WatchCheckOperation {
-        checks: checks.into_iter().collect(),
-        decided: None,
-        state: CheckState::Permission,
+impl Operation for WatchCheckOperation {
+    type Output = WatchAuthorization;
+    type Error = WatchCheckError;
+
+    fn first(&mut self) -> Turn {
+        match self.decided.take() {
+            Some(decided) => Ok(Next::Done(decided)),
+            None => self.next_check(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            CheckState::Permission => self.permitted(result.child::<bool, AuthorizationError>()?),
+            CheckState::Policy => {
+                let loaded = result.child::<PolicyEvaluator, PolicyEnforcementError>()?;
+                self.evaluated(loaded)
+            }
+        }
     }
 }
 
@@ -347,49 +307,6 @@ impl WatchCheckOperation {
     }
 }
 
-fn policy_request(check: &PathCheck) -> aruna_core::request_policy::PolicyRequest {
-    policy_request_with(
-        &check.permission_path,
-        &Permission::READ,
-        Some(&check.auth_context),
-        PolicyRequestExtras::operation(check.operation),
-    )
-}
-
-/// The watch event kind of a watch notice under `prefix`, if it is one.
-fn notice_kind(kind: &NotificationKind, prefix: &str) -> Option<WatchEventKind> {
-    let (event, path) = match kind {
-        NotificationKind::MetadataCreated { path, .. } => (WatchEventKind::MetadataCreated, path),
-        NotificationKind::DataUploaded { path, .. } => (WatchEventKind::DataUploaded, path),
-        NotificationKind::SyncCompleted { path, .. } => (WatchEventKind::SyncCompleted, path),
-        NotificationKind::SyncFailed { path, .. } => (WatchEventKind::SyncFailed, path),
-        _ => return None,
-    };
-    watch_path_matches(event, path, prefix).then_some(event)
-}
-
-impl Operation for WatchCheckOperation {
-    type Output = WatchAuthorization;
-    type Error = WatchCheckError;
-
-    fn first(&mut self) -> Turn {
-        match self.decided.take() {
-            Some(decided) => Ok(Next::Done(decided)),
-            None => self.next_check(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            CheckState::Permission => self.permitted(result.child::<bool, AuthorizationError>()?),
-            CheckState::Policy => {
-                let loaded = result.child::<PolicyEvaluator, PolicyEnforcementError>()?;
-                self.evaluated(loaded)
-            }
-        }
-    }
-}
-
 /// The watches a filter kept, whether it dropped any, and whether a check failed.
 #[derive(Debug, Default, PartialEq)]
 pub struct AuthorizedWatchSubscriptions {
@@ -413,7 +330,31 @@ pub struct WatchFilterOperation {
     outcome: AuthorizedWatchSubscriptions,
 }
 
-type FilterTurn = Result<Next<AuthorizedWatchSubscriptions>, WatchCheckError>;
+impl Operation for WatchFilterOperation {
+    type Output = AuthorizedWatchSubscriptions;
+    type Error = WatchCheckError;
+
+    fn first(&mut self) -> FilterTurn {
+        match self.owner {
+            Some(owner) => {
+                let list = ListWatchesOperation::new(WatchScope::Owner(owner));
+                Ok(Next::Call(IoCall::child(list)))
+            }
+            None => self.next_watch(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> FilterTurn {
+        if self.listing {
+            self.listing = false;
+            let listed = result.child::<WatchPage, WatchSubscriptionError>()??;
+            self.pending = listed.subscriptions.into();
+            return self.next_watch();
+        }
+        let check = result.child::<WatchAuthorization, WatchCheckError>()?;
+        self.checked(check)
+    }
+}
 
 impl WatchFilterOperation {
     pub fn owner(owner: UserId) -> Self {
@@ -492,30 +433,89 @@ impl WatchFilterOperation {
     }
 }
 
-impl Operation for WatchFilterOperation {
-    type Output = AuthorizedWatchSubscriptions;
-    type Error = WatchCheckError;
+/// One permission path the caller must hold READ on, for one policy operation name.
+#[derive(Clone, Debug, PartialEq)]
+struct PathCheck {
+    realm_id: RealmId,
+    auth_context: AuthContext,
+    permission_path: String,
+    operation: &'static str,
+}
 
-    fn first(&mut self) -> FilterTurn {
-        match self.owner {
-            Some(owner) => {
-                let list = ListWatchesOperation::new(WatchScope::Owner(owner));
-                Ok(Next::Call(IoCall::child(list)))
-            }
-            None => self.next_watch(),
+impl PathCheck {
+    /// The check of an owner's watch scope or event; a token restriction never applies here.
+    fn owner(
+        realm_id: RealmId,
+        owner: UserId,
+        permission_path: String,
+        operation: &'static str,
+    ) -> Self {
+        let auth_context = AuthContext {
+            user_id: owner,
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        Self {
+            realm_id,
+            auth_context,
+            permission_path,
+            operation,
         }
     }
 
-    fn next(&mut self, result: IoResult) -> FilterTurn {
-        if self.listing {
-            self.listing = false;
-            let listed = result.child::<WatchPage, WatchSubscriptionError>()??;
-            self.pending = listed.subscriptions.into();
-            return self.next_watch();
-        }
-        let check = result.child::<WatchAuthorization, WatchCheckError>()?;
-        self.checked(check)
+    /// A denial decided before any read: no user owner, a foreign realm or a restricted token.
+    fn refused(&self) -> Option<WatchAuthorization> {
+        let auth = &self.auth_context;
+        let denial = if auth.user_id.is_nil()
+            || auth.user_id.realm_id != self.realm_id
+            || auth.realm_id != self.realm_id
+        {
+            WatchAuthorizationDenial::InvalidOwner
+        } else if auth.path_restrictions.is_some() {
+            WatchAuthorizationDenial::TokenRestricted
+        } else {
+            return None;
+        };
+        Some(WatchAuthorization::Denied(denial))
     }
+}
+
+fn denied(denial: WatchAuthorizationDenial) -> WatchCheckOperation {
+    WatchCheckOperation {
+        checks: VecDeque::new(),
+        decided: Some(WatchAuthorization::Denied(denial)),
+        state: CheckState::Permission,
+    }
+}
+
+fn checking(checks: impl IntoIterator<Item = PathCheck>) -> WatchCheckOperation {
+    WatchCheckOperation {
+        checks: checks.into_iter().collect(),
+        decided: None,
+        state: CheckState::Permission,
+    }
+}
+
+fn policy_request(check: &PathCheck) -> aruna_core::request_policy::PolicyRequest {
+    policy_request_with(
+        &check.permission_path,
+        &Permission::READ,
+        Some(&check.auth_context),
+        PolicyRequestExtras::operation(check.operation),
+    )
+}
+
+/// The watch event kind of a watch notice under `prefix`, if it is one.
+fn notice_kind(kind: &NotificationKind, prefix: &str) -> Option<WatchEventKind> {
+    let (event, path) = match kind {
+        NotificationKind::MetadataCreated { path, .. } => (WatchEventKind::MetadataCreated, path),
+        NotificationKind::DataUploaded { path, .. } => (WatchEventKind::DataUploaded, path),
+        NotificationKind::SyncCompleted { path, .. } => (WatchEventKind::SyncCompleted, path),
+        NotificationKind::SyncFailed { path, .. } => (WatchEventKind::SyncFailed, path),
+        _ => return None,
+    };
+    watch_path_matches(event, path, prefix).then_some(event)
 }
 
 #[cfg(test)]
