@@ -816,18 +816,6 @@ impl AdminDocumentState {
     }
 }
 
-/// The stored form of one membership event; a removal keeps the clock it was made with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum MembershipEvent {
-    Added {
-        dot: AdminDocumentDot,
-    },
-    Removed {
-        dot: AdminDocumentDot,
-        observed: crate::admin_documents::AdminDocumentClock,
-    },
-}
-
 impl AdminDocumentState {
     /// Keeps one infrastructure add or removal event of `node_id` for good, under its own path.
     pub(super) fn record_membership(
@@ -978,5 +966,17 @@ pub enum InstallEntry {
         deletion: bool,
         /// The candidates that hold a record.
         installs: Vec<crate::plugin_installs::PluginInstall>,
+    },
+}
+
+/// The stored form of one membership event; a removal keeps the clock it was made with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum MembershipEvent {
+    Added {
+        dot: AdminDocumentDot,
+    },
+    Removed {
+        dot: AdminDocumentDot,
+        observed: crate::admin_documents::AdminDocumentClock,
     },
 }
