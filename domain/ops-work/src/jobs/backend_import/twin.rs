@@ -25,17 +25,6 @@ use super::{
 use crate::jobs::import_listing::ListingNote;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectResult};
 
-#[derive(Debug, PartialEq)]
-enum Step {
-    Candidates,
-    Hash(Vec<Candidate>),
-    Note,
-    Put(Ulid, u64, bool),
-    Complete,
-}
-
-type Turn = Result<Next<Outcome>, ItemError>;
-
 /// An unmapped file with the bytes of a version of its key is a second copy of that version, so
 /// the copy cleanup can let the key keep one file. A file with other bytes becomes another
 /// version: the newest one is current, an older one joins the history.
@@ -50,6 +39,64 @@ pub(super) struct RegisterTwinOperation {
     index: u64,
     now_ms: u64,
     step: Step,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Candidates,
+    Hash(Vec<Candidate>),
+    Note,
+    Put(Ulid, u64, bool),
+    Complete,
+}
+
+type Turn = Result<Next<Outcome>, ItemError>;
+
+impl Operation for RegisterTwinOperation {
+    type Output = Outcome;
+    type Error = ItemError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn {
+        let candidates = CandidatesOperation::new(&self.run.rule, &self.key, &self.object)?;
+        Ok(Next::Call(IoCall::child(candidates)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Complete) {
+            Step::Candidates => {
+                let candidates = result.child::<Vec<Candidate>, ItemError>()??;
+                self.step = Step::Hash(candidates);
+                let resolved = self.resolved.clone();
+                Ok(Next::Call(hash_call(&self.job, resolved, &self.object)))
+            }
+            Step::Hash(candidates) => {
+                let (location, version, verified) = listed_hash(result, &self.object)?;
+                let object = observed(&self.object, verified);
+                let same = (candidates.into_iter())
+                    .find(|(.., hash)| location.get_blake3() == Some(&hash[..]));
+                match same {
+                    Some((stored, value, version_id, _)) => {
+                        let found = (stored, value, version_id);
+                        self.second_copy(&object, found, (location, version))
+                    }
+                    None => self.add_version(&object, (location, version)),
+                }
+            }
+            Step::Note => Ok(Next::Done(match noted(result)? {
+                true => Outcome::Imported,
+                false => Outcome::Skipped,
+            })),
+            Step::Put(version_id, size, keep_head) => {
+                let put = result.child::<PutObjectResult, PutObjectError>()?;
+                self.put_ended(put, (version_id, size, keep_head))
+            }
+            Step::Complete => Ok(Next::Done(Outcome::Imported)),
+        }
+    }
 }
 
 impl RegisterTwinOperation {
@@ -196,52 +243,5 @@ impl RegisterTwinOperation {
             version_id,
             size,
         )))
-    }
-}
-
-impl Operation for RegisterTwinOperation {
-    type Output = Outcome;
-    type Error = ItemError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn {
-        let candidates = CandidatesOperation::new(&self.run.rule, &self.key, &self.object)?;
-        Ok(Next::Call(IoCall::child(candidates)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Complete) {
-            Step::Candidates => {
-                let candidates = result.child::<Vec<Candidate>, ItemError>()??;
-                self.step = Step::Hash(candidates);
-                let resolved = self.resolved.clone();
-                Ok(Next::Call(hash_call(&self.job, resolved, &self.object)))
-            }
-            Step::Hash(candidates) => {
-                let (location, version, verified) = listed_hash(result, &self.object)?;
-                let object = observed(&self.object, verified);
-                let same = (candidates.into_iter())
-                    .find(|(.., hash)| location.get_blake3() == Some(&hash[..]));
-                match same {
-                    Some((stored, value, version_id, _)) => {
-                        let found = (stored, value, version_id);
-                        self.second_copy(&object, found, (location, version))
-                    }
-                    None => self.add_version(&object, (location, version)),
-                }
-            }
-            Step::Note => Ok(Next::Done(match noted(result)? {
-                true => Outcome::Imported,
-                false => Outcome::Skipped,
-            })),
-            Step::Put(version_id, size, keep_head) => {
-                let put = result.child::<PutObjectResult, PutObjectError>()?;
-                self.put_ended(put, (version_id, size, keep_head))
-            }
-            Step::Complete => Ok(Next::Done(Outcome::Imported)),
-        }
     }
 }
