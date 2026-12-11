@@ -62,10 +62,6 @@ pub enum CollectError {
     Retry(String),
 }
 
-fn retry(error: impl ToString) -> CollectError {
-    CollectError::Retry(error.to_string())
-}
-
 impl From<IoError> for CollectError {
     fn from(error: IoError) -> Self {
         retry(error)
@@ -202,6 +198,24 @@ pub fn select(items: Vec<ListVersionsItem>, kept: &Kept<'_>, grace: Grace) -> Se
     }
 }
 
+/// Collects one table of a table bucket, also one dropped meanwhile, page by page.
+#[derive(Debug, PartialEq)]
+pub struct CollectTableOperation {
+    scope: TableScope,
+    collect: CollectTable,
+    now_ms: u64,
+    step: Step,
+    /// The pointer head row as planned; a commit after it moves the row and fails every purge.
+    head: Option<Value>,
+    protected: BTreeSet<String>,
+    ledger: Ledger,
+    pending: VecDeque<String>,
+    report: CollectReport,
+    /// The unkept versions of the page before, purged once the next page is listed.
+    held: Vec<MembershipQuery>,
+    after: Option<Cursor>,
+}
+
 #[derive(Debug, PartialEq)]
 enum Step {
     Head,
@@ -222,25 +236,103 @@ struct Cursor {
     version: Option<ulid::Ulid>,
 }
 
-/// Collects one table of a table bucket, also one dropped meanwhile, page by page.
-#[derive(Debug, PartialEq)]
-pub struct CollectTableOperation {
-    scope: TableScope,
-    collect: CollectTable,
-    now_ms: u64,
-    step: Step,
-    /// The pointer head row as planned; a commit after it moves the row and fails every purge.
-    head: Option<Value>,
-    protected: BTreeSet<String>,
-    ledger: Ledger,
-    pending: VecDeque<String>,
-    report: CollectReport,
-    /// The unkept versions of the page before, purged once the next page is listed.
-    held: Vec<MembershipQuery>,
-    after: Option<Cursor>,
-}
-
 type Turn = Result<Next<CollectReport>, CollectError>;
+
+impl Operation for CollectTableOperation {
+    type Output = CollectReport;
+    type Error = CollectError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn {
+        let head = HeadRowOperation::new(&self.scope.bucket, &self.pointer())?;
+        self.call(Step::Head, IoCall::child(head))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Drop) {
+            Step::Head => {
+                let head = result
+                    .child::<Option<Value>, ReadTableError>()
+                    .map_err(retry)?;
+                self.head = head?;
+                self.read_pointer()
+            }
+            Step::Pointer => match result.child::<GetObjectResult, GetObjectError>() {
+                Ok(Ok(read)) => {
+                    let collect = BlobEffect::CollectStream {
+                        blob: read.blob,
+                        limit: Some(POINTER_BYTES),
+                    };
+                    self.call(Step::Collect, Effect::blob(collect).into())
+                }
+                Ok(Err(
+                    GetObjectError::NoSuchKey
+                    | GetObjectError::NoSuchVersion
+                    | GetObjectError::DeleteMarker,
+                )) => self.ledger_page(None),
+                Ok(Err(error)) => Err(retry(error)),
+                Err(error) => Err(retry(error)),
+            },
+            Step::Collect => {
+                let bytes = match result.blob().map_err(retry)? {
+                    BlobEvent::StreamCollected { bytes: Ok(bytes) } => bytes,
+                    BlobEvent::StreamCollected { bytes: Err(reason) } => return Err(retry(reason)),
+                    other => return Err(CollectError::Decoding(format!("{other:?}"))),
+                };
+                let live = TablePointer::from_json(&bytes);
+                let live = live.map_err(|error| CollectError::Decoding(error.to_string()))?;
+                let call =
+                    self.scope
+                        .files_call(&self.path(), &live.metadata_location, self.now_ms);
+                self.call(Step::Reach, call)
+            }
+            Step::Reach => {
+                let reached = self.scope.files_read(&self.path(), result)?;
+                self.protected.extend(reached);
+                self.ledger_page(None)
+            }
+            Step::Ledger => {
+                let page = result
+                    .child::<LedgerPage, ReadTableError>()
+                    .map_err(retry)?;
+                let (rows, next) = page?;
+                let grace = self.grace();
+                self.ledger.add(rows, grace);
+                if let Some(after) = next {
+                    return self.ledger_page(Some(after));
+                }
+                let lists = self.ledger.lists.iter();
+                let lists = lists.filter_map(|list| self.scope.key_of(list).map(str::to_string));
+                self.protected.extend(lists.collect::<Vec<_>>());
+                self.pending = self.ledger.metadata.drain(..).collect();
+                self.next_reach()
+            }
+            Step::Retired => {
+                let reached = self.scope.files_read(&self.path(), result)?;
+                self.protected.extend(reached);
+                self.next_reach()
+            }
+            Step::Versions => {
+                let page = result.child::<ListVersionsResult, ListVersionsError>();
+                self.page_read(page.map_err(retry)?.map_err(retry)?)
+            }
+            Step::Purge => {
+                let outcomes =
+                    result.child::<Vec<(MembershipQuery, PurgeOutcome)>, PurgeVersionsError>();
+                self.purged(outcomes.map_err(retry)?.map_err(retry)?)?;
+                self.go_on()
+            }
+            Step::Drop => {
+                let dropped = result.child::<(), ReadTableError>().map_err(retry)?;
+                dropped?;
+                Ok(Next::Done(std::mem::take(&mut self.report)))
+            }
+        }
+    }
+}
 
 impl CollectTableOperation {
     pub fn new(scope: TableScope, collect: CollectTable) -> Self {
@@ -419,100 +511,8 @@ impl CollectTableOperation {
     }
 }
 
-impl Operation for CollectTableOperation {
-    type Output = CollectReport;
-    type Error = CollectError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn {
-        let head = HeadRowOperation::new(&self.scope.bucket, &self.pointer())?;
-        self.call(Step::Head, IoCall::child(head))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Drop) {
-            Step::Head => {
-                let head = result
-                    .child::<Option<Value>, ReadTableError>()
-                    .map_err(retry)?;
-                self.head = head?;
-                self.read_pointer()
-            }
-            Step::Pointer => match result.child::<GetObjectResult, GetObjectError>() {
-                Ok(Ok(read)) => {
-                    let collect = BlobEffect::CollectStream {
-                        blob: read.blob,
-                        limit: Some(POINTER_BYTES),
-                    };
-                    self.call(Step::Collect, Effect::blob(collect).into())
-                }
-                Ok(Err(
-                    GetObjectError::NoSuchKey
-                    | GetObjectError::NoSuchVersion
-                    | GetObjectError::DeleteMarker,
-                )) => self.ledger_page(None),
-                Ok(Err(error)) => Err(retry(error)),
-                Err(error) => Err(retry(error)),
-            },
-            Step::Collect => {
-                let bytes = match result.blob().map_err(retry)? {
-                    BlobEvent::StreamCollected { bytes: Ok(bytes) } => bytes,
-                    BlobEvent::StreamCollected { bytes: Err(reason) } => return Err(retry(reason)),
-                    other => return Err(CollectError::Decoding(format!("{other:?}"))),
-                };
-                let live = TablePointer::from_json(&bytes);
-                let live = live.map_err(|error| CollectError::Decoding(error.to_string()))?;
-                let call =
-                    self.scope
-                        .files_call(&self.path(), &live.metadata_location, self.now_ms);
-                self.call(Step::Reach, call)
-            }
-            Step::Reach => {
-                let reached = self.scope.files_read(&self.path(), result)?;
-                self.protected.extend(reached);
-                self.ledger_page(None)
-            }
-            Step::Ledger => {
-                let page = result
-                    .child::<LedgerPage, ReadTableError>()
-                    .map_err(retry)?;
-                let (rows, next) = page?;
-                let grace = self.grace();
-                self.ledger.add(rows, grace);
-                if let Some(after) = next {
-                    return self.ledger_page(Some(after));
-                }
-                let lists = self.ledger.lists.iter();
-                let lists = lists.filter_map(|list| self.scope.key_of(list).map(str::to_string));
-                self.protected.extend(lists.collect::<Vec<_>>());
-                self.pending = self.ledger.metadata.drain(..).collect();
-                self.next_reach()
-            }
-            Step::Retired => {
-                let reached = self.scope.files_read(&self.path(), result)?;
-                self.protected.extend(reached);
-                self.next_reach()
-            }
-            Step::Versions => {
-                let page = result.child::<ListVersionsResult, ListVersionsError>();
-                self.page_read(page.map_err(retry)?.map_err(retry)?)
-            }
-            Step::Purge => {
-                let outcomes =
-                    result.child::<Vec<(MembershipQuery, PurgeOutcome)>, PurgeVersionsError>();
-                self.purged(outcomes.map_err(retry)?.map_err(retry)?)?;
-                self.go_on()
-            }
-            Step::Drop => {
-                let dropped = result.child::<(), ReadTableError>().map_err(retry)?;
-                dropped?;
-                Ok(Next::Done(std::mem::take(&mut self.report)))
-            }
-        }
-    }
+fn retry(error: impl ToString) -> CollectError {
+    CollectError::Retry(error.to_string())
 }
 
 #[cfg(test)]
