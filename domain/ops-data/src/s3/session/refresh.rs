@@ -29,14 +29,6 @@ pub struct RefreshS3Config {
     pub issued_by: [u8; 32],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RefreshPhase {
-    Secret,
-    Read,
-    Delete,
-    Write,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct RefreshS3Operation {
     config: RefreshS3Config,
@@ -47,6 +39,77 @@ pub struct RefreshS3Operation {
     phase: RefreshPhase,
     ids: IdMint,
     now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefreshPhase {
+    Secret,
+    Read,
+    Delete,
+    Write,
+}
+
+impl Operation for RefreshS3Operation {
+    type Output = S3SessionCredentials;
+    type Error = S3SessionError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<S3SessionCredentials>, S3SessionError> {
+        if !S3Session::valid_access_key(&self.config.access_key) {
+            return Err(S3SessionError::InvalidAccessKey);
+        }
+        let ttl = (self.config.expiry.duration_since(self.config.now))
+            .map_err(|_| S3SessionError::InvalidExpiry)?;
+        if ttl.is_zero() || ttl > SESSION_MAX_TTL {
+            return Err(S3SessionError::InvalidExpiry);
+        }
+        self.phase = RefreshPhase::Secret;
+        Ok(Next::Call(draw_secret(SESSION_SECRETS_LEN)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<S3SessionCredentials>, S3SessionError> {
+        match self.phase {
+            RefreshPhase::Secret => {
+                self.drawn = Some(drawn_secret(result)?);
+                self.phase = RefreshPhase::Read;
+                Ok(Next::Call(IoCall::Read(vec![
+                    (
+                        S3_SESSION_KEYSPACE,
+                        self.config.access_key.as_bytes().into(),
+                    ),
+                    (
+                        SESSION_OWNER_KEYSPACE,
+                        owner_key(self.config.user_identity, self.config.group_id),
+                    ),
+                ])))
+            }
+            RefreshPhase::Read => self.records_read(result.values()?),
+            RefreshPhase::Delete => {
+                result.done()?;
+                self.write()
+            }
+            RefreshPhase::Write => {
+                result.done()?;
+                let pending = self.pending.take().ok_or(S3SessionError::Failed)?;
+                Ok(Next::Done(pending))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        error.expected()
+    }
 }
 
 impl RefreshS3Operation {
@@ -145,69 +208,6 @@ impl RefreshS3Operation {
             ),
             (SESSION_EXPIRY_KEYSPACE, expiry, owner),
         ])))
-    }
-}
-
-impl Operation for RefreshS3Operation {
-    type Output = S3SessionCredentials;
-    type Error = S3SessionError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<S3SessionCredentials>, S3SessionError> {
-        if !S3Session::valid_access_key(&self.config.access_key) {
-            return Err(S3SessionError::InvalidAccessKey);
-        }
-        let ttl = (self.config.expiry.duration_since(self.config.now))
-            .map_err(|_| S3SessionError::InvalidExpiry)?;
-        if ttl.is_zero() || ttl > SESSION_MAX_TTL {
-            return Err(S3SessionError::InvalidExpiry);
-        }
-        self.phase = RefreshPhase::Secret;
-        Ok(Next::Call(draw_secret(SESSION_SECRETS_LEN)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<S3SessionCredentials>, S3SessionError> {
-        match self.phase {
-            RefreshPhase::Secret => {
-                self.drawn = Some(drawn_secret(result)?);
-                self.phase = RefreshPhase::Read;
-                Ok(Next::Call(IoCall::Read(vec![
-                    (
-                        S3_SESSION_KEYSPACE,
-                        self.config.access_key.as_bytes().into(),
-                    ),
-                    (
-                        SESSION_OWNER_KEYSPACE,
-                        owner_key(self.config.user_identity, self.config.group_id),
-                    ),
-                ])))
-            }
-            RefreshPhase::Read => self.records_read(result.values()?),
-            RefreshPhase::Delete => {
-                result.done()?;
-                self.write()
-            }
-            RefreshPhase::Write => {
-                result.done()?;
-                let pending = self.pending.take().ok_or(S3SessionError::Failed)?;
-                Ok(Next::Done(pending))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        error.expected()
     }
 }
 
