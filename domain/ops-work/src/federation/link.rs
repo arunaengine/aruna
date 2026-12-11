@@ -70,35 +70,7 @@ pub enum LinkLoginError {
 
 super::io_failure!(LinkLoginError);
 
-fn user_read(user_id: &UserId) -> (&'static str, ByteView) {
-    (USER_KEYSPACE, ByteView::from(user_id.to_bytes()))
-}
-
-fn config_read(auth: &AuthContext) -> (&'static str, ByteView) {
-    let target = DocumentTarget::RealmConfig {
-        realm_id: auth.realm_id,
-    };
-    (target.storage_keyspace(), target.storage_key())
-}
-
-/// An active account that is not a service account.
-fn usable_account(value: Option<&ByteView>) -> Result<User, LinkLoginError> {
-    let user = value
-        .map(|bytes| User::from_bytes(bytes))
-        .transpose()?
-        .ok_or(LinkLoginError::LocalRefused)?;
-    if user.is_deactivated() || user.service_group().is_some() {
-        return Err(LinkLoginError::LocalRefused);
-    }
-    Ok(user)
-}
-
-fn read_config(value: Option<&ByteView>) -> Result<RealmConfigDocument, LinkLoginError> {
-    value
-        .map(|bytes| RealmConfigDocument::from_bytes(bytes))
-        .transpose()?
-        .ok_or(LinkLoginError::ForeignRefused)
-}
+type LinkTurn = Result<Next<User>, LinkLoginError>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfirmLinkConfig {
@@ -120,6 +92,25 @@ pub struct ConfirmLinkConfig {
 #[derive(Debug, PartialEq)]
 pub struct ConfirmLinkOperation {
     config: ConfirmLinkConfig,
+}
+
+impl Operation for ConfirmLinkOperation {
+    type Output = Signed<LinkConfirmation>;
+    type Error = LinkLoginError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, LinkLoginError> {
+        let config = &self.config;
+        if !fresh_local(&config.auth_context, config.auth_time, config.now) {
+            return Err(LinkLoginError::LocalRefused);
+        }
+        let auth = &config.auth_context;
+        let reads = vec![user_read(&auth.user_id), config_read(auth)];
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, LinkLoginError> {
+        self.sign(result).map(Next::Done)
+    }
 }
 
 impl ConfirmLinkOperation {
@@ -157,45 +148,6 @@ impl ConfirmLinkOperation {
     }
 }
 
-impl Operation for ConfirmLinkOperation {
-    type Output = Signed<LinkConfirmation>;
-    type Error = LinkLoginError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, LinkLoginError> {
-        let config = &self.config;
-        if !fresh_local(&config.auth_context, config.auth_time, config.now) {
-            return Err(LinkLoginError::LocalRefused);
-        }
-        let auth = &config.auth_context;
-        let reads = vec![user_read(&auth.user_id), config_read(auth)];
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, LinkLoginError> {
-        self.sign(result).map(Next::Done)
-    }
-}
-
-/// The link refusal a failed alias change stands for.
-fn link_error(error: UpdateUserError) -> LinkLoginError {
-    match error {
-        UpdateUserError::AliasInactive => LinkLoginError::LocalRefused,
-        UpdateUserError::AliasNotAdmitted => LinkLoginError::ForeignRefused,
-        UpdateUserError::AliasCutOff => LinkLoginError::CutOff,
-        error => error.into(),
-    }
-}
-
-/// Whether a link change lost a transaction conflict that a fresh run may avoid.
-fn lost_conflict(error: &LinkLoginError) -> bool {
-    matches!(
-        error,
-        LinkLoginError::Update(UpdateUserError::StorageError(
-            StorageError::TransactionConflict
-        )) | LinkLoginError::Storage(StorageError::TransactionConflict)
-    )
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkLoginConfig {
     pub actor: Actor,
@@ -213,35 +165,6 @@ pub struct LinkLoginConfig {
 pub struct LinkLoginOperation {
     config: LinkLoginConfig,
 }
-
-impl LinkLoginOperation {
-    pub fn new(config: LinkLoginConfig) -> Self {
-        Self { config }
-    }
-
-    fn input(&self) -> UpdateUserInput {
-        let config = &self.config;
-        let payload = &config.confirmation.payload;
-        UpdateUserInput {
-            actor: config.actor.clone(),
-            auth_context: config.auth_context.clone(),
-            self_realm_id: config.auth_context.realm_id,
-            user_id: config.auth_context.user_id.to_string(),
-            name: None,
-            set_attributes: Default::default(),
-            remove_attributes: Vec::new(),
-            system: false,
-            alias: Some(AliasChange::Add {
-                alias: payload.foreign_user,
-                issued_at: payload.foreign_issued_at,
-                now: config.now,
-            }),
-            subject: None,
-        }
-    }
-}
-
-type LinkTurn = Result<Next<User>, LinkLoginError>;
 
 impl Operation for LinkLoginOperation {
     type Output = User;
@@ -276,6 +199,33 @@ impl Operation for LinkLoginOperation {
     }
 }
 
+impl LinkLoginOperation {
+    pub fn new(config: LinkLoginConfig) -> Self {
+        Self { config }
+    }
+
+    fn input(&self) -> UpdateUserInput {
+        let config = &self.config;
+        let payload = &config.confirmation.payload;
+        UpdateUserInput {
+            actor: config.actor.clone(),
+            auth_context: config.auth_context.clone(),
+            self_realm_id: config.auth_context.realm_id,
+            user_id: config.auth_context.user_id.to_string(),
+            name: None,
+            set_attributes: Default::default(),
+            remove_attributes: Vec::new(),
+            system: false,
+            alias: Some(AliasChange::Add {
+                alias: payload.foreign_user,
+                issued_at: payload.foreign_issued_at,
+                now: config.now,
+            }),
+            subject: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnlinkLoginConfig {
     pub actor: Actor,
@@ -283,6 +233,14 @@ pub struct UnlinkLoginConfig {
     pub user_id: UserId,
     pub alias: UserId,
     pub now: u64,
+}
+
+/// Removes a linked login: the owner or a realm administrator first records the credential
+/// cutoff of the foreign login, then removes the alias through the replicated user document.
+#[derive(Debug, PartialEq)]
+pub struct UnlinkLoginOperation {
+    config: UnlinkLoginConfig,
+    phase: UnlinkPhase,
 }
 
 #[derive(Debug, PartialEq)]
@@ -293,12 +251,60 @@ enum UnlinkPhase {
     Update,
 }
 
-/// Removes a linked login: the owner or a realm administrator first records the credential
-/// cutoff of the foreign login, then removes the alias through the replicated user document.
-#[derive(Debug, PartialEq)]
-pub struct UnlinkLoginOperation {
-    config: UnlinkLoginConfig,
-    phase: UnlinkPhase,
+impl Operation for UnlinkLoginOperation {
+    type Output = User;
+    type Error = LinkLoginError;
+
+    fn first(&mut self) -> LinkTurn {
+        let config = &self.config;
+        let caller = config.auth_context.user_id;
+        if caller.realm_id != config.actor.realm_id
+            || config.user_id.realm_id != config.actor.realm_id
+            || config.auth_context.path_restrictions.is_some()
+        {
+            return Err(LinkLoginError::Unauthorized);
+        }
+        Ok(Next::Call(IoCall::Read(vec![user_read(&config.user_id)])))
+    }
+
+    fn next(&mut self, result: IoResult) -> LinkTurn {
+        match self.phase {
+            UnlinkPhase::Read => {
+                self.linked(result)?;
+                if self.config.auth_context.user_id == self.config.user_id {
+                    return self.cutoff();
+                }
+                let realm_id = self.config.actor.realm_id;
+                self.phase = UnlinkPhase::Authorize;
+                let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+                    auth_context: self.config.auth_context.clone(),
+                    path: format!("/{realm_id}/admin/u/{}", self.config.user_id),
+                    required_permission: Permission::WRITE,
+                });
+                Ok(Next::Call(IoCall::child(check)))
+            }
+            UnlinkPhase::Authorize => match result.child::<bool, AuthorizationError>()? {
+                Ok(true) => self.cutoff(),
+                Ok(false) => Err(LinkLoginError::Unauthorized),
+                Err(error) => Err(error.into()),
+            },
+            UnlinkPhase::Cutoff => {
+                result.child::<RealmConfigDocument, RevokeTokenError>()??;
+                self.update()
+            }
+            UnlinkPhase::Update => {
+                // A lost commit conflict ends the run; the runner reruns it so ownership is reread.
+                let user = result
+                    .child::<User, UpdateUserError>()?
+                    .map_err(link_error)?;
+                Ok(Next::Done(user))
+            }
+        }
+    }
+
+    fn is_conflict(error: &LinkLoginError) -> bool {
+        lost_conflict(error)
+    }
 }
 
 impl UnlinkLoginOperation {
@@ -356,60 +362,54 @@ impl UnlinkLoginOperation {
     }
 }
 
-impl Operation for UnlinkLoginOperation {
-    type Output = User;
-    type Error = LinkLoginError;
+fn user_read(user_id: &UserId) -> (&'static str, ByteView) {
+    (USER_KEYSPACE, ByteView::from(user_id.to_bytes()))
+}
 
-    fn first(&mut self) -> LinkTurn {
-        let config = &self.config;
-        let caller = config.auth_context.user_id;
-        if caller.realm_id != config.actor.realm_id
-            || config.user_id.realm_id != config.actor.realm_id
-            || config.auth_context.path_restrictions.is_some()
-        {
-            return Err(LinkLoginError::Unauthorized);
-        }
-        Ok(Next::Call(IoCall::Read(vec![user_read(&config.user_id)])))
-    }
+fn config_read(auth: &AuthContext) -> (&'static str, ByteView) {
+    let target = DocumentTarget::RealmConfig {
+        realm_id: auth.realm_id,
+    };
+    (target.storage_keyspace(), target.storage_key())
+}
 
-    fn next(&mut self, result: IoResult) -> LinkTurn {
-        match self.phase {
-            UnlinkPhase::Read => {
-                self.linked(result)?;
-                if self.config.auth_context.user_id == self.config.user_id {
-                    return self.cutoff();
-                }
-                let realm_id = self.config.actor.realm_id;
-                self.phase = UnlinkPhase::Authorize;
-                let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-                    auth_context: self.config.auth_context.clone(),
-                    path: format!("/{realm_id}/admin/u/{}", self.config.user_id),
-                    required_permission: Permission::WRITE,
-                });
-                Ok(Next::Call(IoCall::child(check)))
-            }
-            UnlinkPhase::Authorize => match result.child::<bool, AuthorizationError>()? {
-                Ok(true) => self.cutoff(),
-                Ok(false) => Err(LinkLoginError::Unauthorized),
-                Err(error) => Err(error.into()),
-            },
-            UnlinkPhase::Cutoff => {
-                result.child::<RealmConfigDocument, RevokeTokenError>()??;
-                self.update()
-            }
-            UnlinkPhase::Update => {
-                // A lost commit conflict ends the run; the runner reruns it so ownership is reread.
-                let user = result
-                    .child::<User, UpdateUserError>()?
-                    .map_err(link_error)?;
-                Ok(Next::Done(user))
-            }
-        }
+/// An active account that is not a service account.
+fn usable_account(value: Option<&ByteView>) -> Result<User, LinkLoginError> {
+    let user = value
+        .map(|bytes| User::from_bytes(bytes))
+        .transpose()?
+        .ok_or(LinkLoginError::LocalRefused)?;
+    if user.is_deactivated() || user.service_group().is_some() {
+        return Err(LinkLoginError::LocalRefused);
     }
+    Ok(user)
+}
 
-    fn is_conflict(error: &LinkLoginError) -> bool {
-        lost_conflict(error)
+fn read_config(value: Option<&ByteView>) -> Result<RealmConfigDocument, LinkLoginError> {
+    value
+        .map(|bytes| RealmConfigDocument::from_bytes(bytes))
+        .transpose()?
+        .ok_or(LinkLoginError::ForeignRefused)
+}
+
+/// The link refusal a failed alias change stands for.
+fn link_error(error: UpdateUserError) -> LinkLoginError {
+    match error {
+        UpdateUserError::AliasInactive => LinkLoginError::LocalRefused,
+        UpdateUserError::AliasNotAdmitted => LinkLoginError::ForeignRefused,
+        UpdateUserError::AliasCutOff => LinkLoginError::CutOff,
+        error => error.into(),
     }
+}
+
+/// Whether a link change lost a transaction conflict that a fresh run may avoid.
+fn lost_conflict(error: &LinkLoginError) -> bool {
+    matches!(
+        error,
+        LinkLoginError::Update(UpdateUserError::StorageError(
+            StorageError::TransactionConflict
+        )) | LinkLoginError::Storage(StorageError::TransactionConflict)
+    )
 }
 
 #[cfg(test)]
