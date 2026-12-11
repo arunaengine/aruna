@@ -32,12 +32,6 @@ pub const SCAN_BUDGET: usize = 1_000;
 /// The bytes a sealed position adds to its plain one: its tag, nonce and authentication tag.
 const SEALED_OVERHEAD: usize = 1 + 24 + 16;
 
-/// Whether `text` has the shape of a sealed cursor: the mark, then base64 of a sealed position.
-/// One that does not open, as after a restart of the node, is refused, never read as a key.
-pub fn is_sealed(text: &str) -> bool {
-    cursor::position_bytes(text).is_some_and(|sealed| sealed.len() > SEALED_OVERHEAD)
-}
-
 /// Where a listing stands among hidden entries: after the last examined entry, and inside a
 /// common prefix whose shown entry is still sought, with that search's own position.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -206,89 +200,30 @@ pub trait ShowRule: Send + std::fmt::Debug + PartialEq {
     fn groups(&self, prefix: &str) -> bool;
 }
 
-/// This node's records of a bucket, inside `bounds` when given.
+/// One page of the entries a rule admits, from the input's position or a hidden one. A common
+/// prefix shows once an entry below it does. A page that met hidden entries ends after its last
+/// shown one, or sealed when it showed none.
 #[derive(Debug, PartialEq)]
-pub struct RecordSource {
-    pub bounds: Option<(String, Option<String>)>,
-}
-
-impl ListSource for RecordSource {
-    type Object = ListedObject;
-    type Error = ListBucketError;
-
-    fn call(&self, input: &ListBucketInput) -> IoCall {
-        let list = ListBucketOperation::new(input.clone());
-        IoCall::child(match self.bounds.clone() {
-            Some((lower, upper)) => list.with_bounds(lower, upper),
-            None => list,
-        })
-    }
-
-    fn take(&self, result: IoResult) -> Result<Listed<ListedObject>, ListFailure<ListBucketError>> {
-        let listed = result.child::<ListBucketResult, ListBucketError>()?;
-        let listed = listed.map_err(ListFailure::Source)?;
-        Ok(Listed {
-            objects: listed.objects,
-            prefixes: listed.common_prefixes,
-            next: listed.continuation_token,
-        })
-    }
-
-    fn key(object: &ListedObject) -> &str {
-        &object.head.key
-    }
-}
-
-/// The keys and common prefixes a caller may see.
-pub trait ListingKeys: Send + std::fmt::Debug + PartialEq {
-    fn allows(&self, key: &str) -> bool;
-    fn groups(&self, prefix: &str) -> bool;
-}
-
-/// Shows the allowed keys of a local listing, a link only when its caller may read the target.
-#[derive(Debug, PartialEq)]
-pub struct LinkShows<K> {
-    pub keys: K,
-    pub caller: LinkCaller,
-    pub realm_id: RealmId,
-    pub node: LinkNode,
-}
-
-impl<K: ListingKeys> ShowRule for LinkShows<K> {
-    type Object = ListedObject;
-    type Error = LinkError;
-
-    fn shows(&self, object: &ListedObject) -> Shown {
-        if !self.keys.allows(&object.head.key) {
-            return Shown::Decided(false);
-        }
-        let Some(link) = object.link.as_ref() else {
-            return Shown::Decided(true);
-        };
-        match LinkTarget::of(link, self.realm_id) {
-            Some(target) => {
-                let visible = TargetVisibleOperation::new(&self.caller, &target, self.node);
-                Shown::Ask(IoCall::child(visible))
-            }
-            None => Shown::Decided(false),
-        }
-    }
-
-    fn answered(&self, result: IoResult) -> Result<Result<bool, LinkError>, IoError> {
-        result.child::<bool, LinkError>()
-    }
-
-    fn groups(&self, prefix: &str) -> bool {
-        self.keys.groups(prefix)
-    }
-}
-
-/// The token that resumes after `entry`, past its whole group when it is a common prefix.
-pub fn after_entry(bucket: &str, entry: &str, group: bool) -> ListContinuationToken {
-    ListContinuationToken {
-        last_key: format!("{bucket}/{entry}").into_bytes(),
-        last_common_prefix: group.then(|| entry.to_string()),
-    }
+pub struct VisiblePageOperation<S: ListSource, R> {
+    source: S,
+    rule: R,
+    input: ListBucketInput,
+    hidden: Option<HiddenCursor>,
+    /// A sealed cursor the page resumes at, opened before the first listing.
+    opening: Option<Vec<u8>>,
+    bucket: String,
+    max: usize,
+    budget: usize,
+    page: VisiblePage<S::Object>,
+    last: Option<(String, bool)>,
+    entries: VecDeque<Entry<S::Object>>,
+    more: Option<ListContinuationToken>,
+    probe: Option<Probe<S::Object>>,
+    step: VisibleStep<S::Object>,
+    /// The caller's deadline in Unix milliseconds, compared with the runner's stamped time.
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+    witness: Option<SnapshotWitness>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -343,32 +278,6 @@ enum VisibleStep<O> {
     Witness(Option<(Listed<O>, bool)>),
 }
 
-/// One page of the entries a rule admits, from the input's position or a hidden one. A common
-/// prefix shows once an entry below it does. A page that met hidden entries ends after its last
-/// shown one, or sealed when it showed none.
-#[derive(Debug, PartialEq)]
-pub struct VisiblePageOperation<S: ListSource, R> {
-    source: S,
-    rule: R,
-    input: ListBucketInput,
-    hidden: Option<HiddenCursor>,
-    /// A sealed cursor the page resumes at, opened before the first listing.
-    opening: Option<Vec<u8>>,
-    bucket: String,
-    max: usize,
-    budget: usize,
-    page: VisiblePage<S::Object>,
-    last: Option<(String, bool)>,
-    entries: VecDeque<Entry<S::Object>>,
-    more: Option<ListContinuationToken>,
-    probe: Option<Probe<S::Object>>,
-    step: VisibleStep<S::Object>,
-    /// The caller's deadline in Unix milliseconds, compared with the runner's stamped time.
-    deadline_ms: Option<u64>,
-    now_ms: u64,
-    witness: Option<SnapshotWitness>,
-}
-
 type VisibleTurn<S, R> = Result<
     Next<VisiblePage<<S as ListSource>::Object>>,
     VisibleError<<R as ShowRule>::Error, <S as ListSource>::Error>,
@@ -379,6 +288,72 @@ type VisibleStop<S, R> = Result<
     Option<Next<VisiblePage<<S as ListSource>::Object>>>,
     VisibleError<<R as ShowRule>::Error, <S as ListSource>::Error>,
 >;
+
+impl<S, R> Operation for VisiblePageOperation<S, R>
+where
+    S: ListSource,
+    R: ShowRule<Object = S::Object>,
+{
+    type Output = VisiblePage<S::Object>;
+    type Error = VisibleError<R::Error, S::Error>;
+
+    fn first(&mut self) -> VisibleTurn<S, R> {
+        if self.max == 0 {
+            return self.done();
+        }
+        if let Some(sealed) = self.opening.take() {
+            self.step = VisibleStep::Opened;
+            return Ok(Next::Call(
+                Effect::Net(NetEffect::OpenPosition(sealed)).into(),
+            ));
+        }
+        self.start()
+    }
+
+    fn next(&mut self, result: IoResult) -> VisibleTurn<S, R> {
+        match std::mem::replace(&mut self.step, VisibleStep::Page) {
+            VisibleStep::Opened => {
+                let opened = match result.event()? {
+                    Event::Net(NetEvent::PositionOpened(opened)) => opened,
+                    _ => None,
+                };
+                let hidden = opened.and_then(|plain| postcard::from_bytes(&plain).ok());
+                self.hidden = Some(hidden.ok_or(VisibleError::Unopened)?);
+                self.start()
+            }
+            VisibleStep::Sealed => match result.event()? {
+                Event::Net(NetEvent::PositionSealed(Some(sealed))) => {
+                    self.end_at(NextPage::Sealed(cursor::position_text(&sealed)))
+                }
+                _ => Err(VisibleError::Cursor),
+            },
+            VisibleStep::Page => {
+                let list = self.source.take(result)?;
+                self.check_witness(Some((list, false)))
+            }
+            VisibleStep::Object(object, place) => {
+                let shown = self.rule.answered(result)?;
+                self.object_decided(object, place, shown.map_err(VisibleError::Shows)?)
+            }
+            VisibleStep::ProbePage => {
+                let list = self.source.take(result)?;
+                self.check_witness(Some((list, true)))
+            }
+            VisibleStep::ProbeObject => {
+                let shown = self.rule.answered(result)?;
+                let shown = shown.map_err(VisibleError::Shows)?;
+                let probe = self.probe.as_mut().ok_or(IoError::Unfinished)?;
+                let object = probe.current.take().ok_or(IoError::Unfinished)?;
+                self.probe_decided(object, shown)
+            }
+            VisibleStep::Witness(listed) => self.witness_read(result.values()?, listed),
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+}
 
 impl<S, R> VisiblePageOperation<S, R>
 where
@@ -778,69 +753,94 @@ where
     }
 }
 
-impl<S, R> Operation for VisiblePageOperation<S, R>
-where
-    S: ListSource,
-    R: ShowRule<Object = S::Object>,
-{
-    type Output = VisiblePage<S::Object>;
-    type Error = VisibleError<R::Error, S::Error>;
+/// This node's records of a bucket, inside `bounds` when given.
+#[derive(Debug, PartialEq)]
+pub struct RecordSource {
+    pub bounds: Option<(String, Option<String>)>,
+}
 
-    fn first(&mut self) -> VisibleTurn<S, R> {
-        if self.max == 0 {
-            return self.done();
-        }
-        if let Some(sealed) = self.opening.take() {
-            self.step = VisibleStep::Opened;
-            return Ok(Next::Call(
-                Effect::Net(NetEffect::OpenPosition(sealed)).into(),
-            ));
-        }
-        self.start()
+impl ListSource for RecordSource {
+    type Object = ListedObject;
+    type Error = ListBucketError;
+
+    fn call(&self, input: &ListBucketInput) -> IoCall {
+        let list = ListBucketOperation::new(input.clone());
+        IoCall::child(match self.bounds.clone() {
+            Some((lower, upper)) => list.with_bounds(lower, upper),
+            None => list,
+        })
     }
 
-    fn next(&mut self, result: IoResult) -> VisibleTurn<S, R> {
-        match std::mem::replace(&mut self.step, VisibleStep::Page) {
-            VisibleStep::Opened => {
-                let opened = match result.event()? {
-                    Event::Net(NetEvent::PositionOpened(opened)) => opened,
-                    _ => None,
-                };
-                let hidden = opened.and_then(|plain| postcard::from_bytes(&plain).ok());
-                self.hidden = Some(hidden.ok_or(VisibleError::Unopened)?);
-                self.start()
+    fn take(&self, result: IoResult) -> Result<Listed<ListedObject>, ListFailure<ListBucketError>> {
+        let listed = result.child::<ListBucketResult, ListBucketError>()?;
+        let listed = listed.map_err(ListFailure::Source)?;
+        Ok(Listed {
+            objects: listed.objects,
+            prefixes: listed.common_prefixes,
+            next: listed.continuation_token,
+        })
+    }
+
+    fn key(object: &ListedObject) -> &str {
+        &object.head.key
+    }
+}
+
+/// The keys and common prefixes a caller may see.
+pub trait ListingKeys: Send + std::fmt::Debug + PartialEq {
+    fn allows(&self, key: &str) -> bool;
+    fn groups(&self, prefix: &str) -> bool;
+}
+
+/// Shows the allowed keys of a local listing, a link only when its caller may read the target.
+#[derive(Debug, PartialEq)]
+pub struct LinkShows<K> {
+    pub keys: K,
+    pub caller: LinkCaller,
+    pub realm_id: RealmId,
+    pub node: LinkNode,
+}
+
+impl<K: ListingKeys> ShowRule for LinkShows<K> {
+    type Object = ListedObject;
+    type Error = LinkError;
+
+    fn shows(&self, object: &ListedObject) -> Shown {
+        if !self.keys.allows(&object.head.key) {
+            return Shown::Decided(false);
+        }
+        let Some(link) = object.link.as_ref() else {
+            return Shown::Decided(true);
+        };
+        match LinkTarget::of(link, self.realm_id) {
+            Some(target) => {
+                let visible = TargetVisibleOperation::new(&self.caller, &target, self.node);
+                Shown::Ask(IoCall::child(visible))
             }
-            VisibleStep::Sealed => match result.event()? {
-                Event::Net(NetEvent::PositionSealed(Some(sealed))) => {
-                    self.end_at(NextPage::Sealed(cursor::position_text(&sealed)))
-                }
-                _ => Err(VisibleError::Cursor),
-            },
-            VisibleStep::Page => {
-                let list = self.source.take(result)?;
-                self.check_witness(Some((list, false)))
-            }
-            VisibleStep::Object(object, place) => {
-                let shown = self.rule.answered(result)?;
-                self.object_decided(object, place, shown.map_err(VisibleError::Shows)?)
-            }
-            VisibleStep::ProbePage => {
-                let list = self.source.take(result)?;
-                self.check_witness(Some((list, true)))
-            }
-            VisibleStep::ProbeObject => {
-                let shown = self.rule.answered(result)?;
-                let shown = shown.map_err(VisibleError::Shows)?;
-                let probe = self.probe.as_mut().ok_or(IoError::Unfinished)?;
-                let object = probe.current.take().ok_or(IoError::Unfinished)?;
-                self.probe_decided(object, shown)
-            }
-            VisibleStep::Witness(listed) => self.witness_read(result.values()?, listed),
+            None => Shown::Decided(false),
         }
     }
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn answered(&self, result: IoResult) -> Result<Result<bool, LinkError>, IoError> {
+        result.child::<bool, LinkError>()
+    }
+
+    fn groups(&self, prefix: &str) -> bool {
+        self.keys.groups(prefix)
+    }
+}
+
+/// Whether `text` has the shape of a sealed cursor: the mark, then base64 of a sealed position.
+/// One that does not open, as after a restart of the node, is refused, never read as a key.
+pub fn is_sealed(text: &str) -> bool {
+    cursor::position_bytes(text).is_some_and(|sealed| sealed.len() > SEALED_OVERHEAD)
+}
+
+/// The token that resumes after `entry`, past its whole group when it is a common prefix.
+pub fn after_entry(bucket: &str, entry: &str, group: bool) -> ListContinuationToken {
+    ListContinuationToken {
+        last_key: format!("{bucket}/{entry}").into_bytes(),
+        last_common_prefix: group.then(|| entry.to_string()),
     }
 }
 
