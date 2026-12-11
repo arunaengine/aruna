@@ -40,6 +40,169 @@ pub struct HolderCandidate {
     pub bandwidth: u64,
 }
 
+#[derive(Debug, Error, PartialEq)]
+pub enum HolderChoiceError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+}
+
+/// The candidates among `holders`, at most [`MAX_CANDIDATES`] of them looked at: this node's
+/// heartbeat state first, then their info documents, this node's and the realm config in one
+/// batch read. Without a network or with unreadable documents there is no candidate.
+#[derive(Debug, PartialEq)]
+pub struct HolderChoiceOperation {
+    holders: Vec<NodeId>,
+    now_ms: u64,
+    facts: Option<Box<HolderFacts>>,
+}
+
+impl Operation for HolderChoiceOperation {
+    type Output = Vec<HolderCandidate>;
+    type Error = HolderChoiceError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, HolderChoiceError> {
+        let holders = HeartbeatEffect::Holders {
+            holders: self.holders.clone(),
+            now_ms: self.now_ms,
+        };
+        let effect = Effect::Net(NetEffect::Heartbeat(Box::new(holders)));
+        Ok(Next::Call(IoCall::Effect(Box::new(effect))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, HolderChoiceError> {
+        match (self.facts.take(), result) {
+            (None, IoResult::Event(event)) => match *event {
+                Event::Net(NetEvent::Heartbeat(HeartbeatEvent::Holders(facts))) => {
+                    let reads = self.reads(&facts);
+                    self.facts = Some(facts);
+                    Ok(Next::Call(reads))
+                }
+                // Without a network no holder is a candidate.
+                Event::Net(NetEvent::Error(_)) => Ok(Next::Done(Vec::new())),
+                event => Err(IoError::Unexpected {
+                    expected: "HeartbeatEvent::Holders",
+                    got: event.label(),
+                }
+                .into()),
+            },
+            (Some(facts), IoResult::Values(values)) => Ok(Next::Done(self.choose(&facts, values))),
+            _ => Err(IoError::Unexpected {
+                expected: "the holder facts or the documents",
+                got: "another result",
+            }
+            .into()),
+        }
+    }
+}
+
+impl HolderChoiceOperation {
+    pub fn new(holders: &[NodeId], now_ms: u64) -> Self {
+        Self {
+            holders: holders.iter().take(MAX_CANDIDATES).copied().collect(),
+            now_ms,
+            facts: None,
+        }
+    }
+
+    /// The info documents of the holders and this node, then the realm config.
+    fn reads(&self, facts: &HolderFacts) -> IoCall {
+        let config = DocumentTarget::RealmConfig {
+            realm_id: facts.realm_id,
+        };
+        let mut reads: Vec<_> = (self.holders.iter())
+            .chain(std::iter::once(&facts.local))
+            .map(|node_id| {
+                let key = Key::from(node_info_key(*node_id));
+                (NODE_INFO_KEYSPACE, key)
+            })
+            .collect();
+        reads.push((config.storage_keyspace(), config.storage_key()));
+        IoCall::Read(reads)
+    }
+
+    fn choose(&self, facts: &HolderFacts, mut values: Vec<Option<Value>>) -> Vec<HolderCandidate> {
+        let Some(config) = values.pop() else {
+            return Vec::new();
+        };
+        let config = config.and_then(|bytes| match RealmConfigDocument::from_bytes(&bytes) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                warn!(%error, "realm config unreadable for the holder choice");
+                None
+            }
+        });
+        let nodes = self.holders.iter().chain(std::iter::once(&facts.local));
+        let mut documents = BTreeMap::new();
+        for (node_id, value) in nodes.zip(values) {
+            let Some(bytes) = value else {
+                continue;
+            };
+            // An unreadable advertisement leaves no candidate, as a failed read did.
+            match postcard::from_bytes::<NodeInfoDocument>(bytes.as_ref()) {
+                Ok(document) => documents.insert(*node_id, document),
+                Err(_) => return Vec::new(),
+            };
+        }
+        let compute = config.as_ref().map(|config| &config.compute);
+        let location = |node_id: &NodeId| {
+            documents
+                .get(node_id)
+                .and_then(|document| document.labels.get(LOCATION_LABEL_KEY))
+                .map(String::as_str)
+        };
+        let held: BTreeMap<NodeId, &HeldHeartbeat> =
+            facts.held.iter().map(|held| (held.node_id, held)).collect();
+        self.holders
+            .iter()
+            .filter_map(|node_id| {
+                let document = documents.get(node_id)?;
+                let avoided = facts.avoided.contains(node_id);
+                let bandwidth = link_bandwidth(compute, location(node_id), location(&facts.local));
+                candidate(document, held.get(node_id).copied(), avoided, bandwidth)
+            })
+            .collect()
+    }
+}
+
+/// Chooses one holder of `holders` with the entropy the runner gives this run, so replaying the
+/// run's events chooses the same one: of two random fresh candidates, the one with more free
+/// download slots, then more bandwidth. `None` when no holder is a fresh candidate.
+#[derive(Debug, PartialEq)]
+pub struct PickHolderOperation {
+    holders: Vec<NodeId>,
+    now_ms: u64,
+    entropy: u128,
+}
+
+impl Operation for PickHolderOperation {
+    type Output = Option<HolderCandidate>;
+    type Error = HolderChoiceError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.entropy = entropy;
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, HolderChoiceError> {
+        let choice = HolderChoiceOperation::new(&self.holders, self.now_ms);
+        Ok(Next::Call(IoCall::child(choice)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, HolderChoiceError> {
+        let candidates = result.child::<Vec<HolderCandidate>, HolderChoiceError>()??;
+        Ok(Next::Done(pick(candidates, self.entropy)))
+    }
+}
+
+impl PickHolderOperation {
+    pub fn new(holders: &[NodeId], now_ms: u64) -> Self {
+        Self {
+            holders: holders.to_vec(),
+            now_ms,
+            entropy: 0,
+        }
+    }
+}
+
 /// The candidate of a holder: a heartbeat younger than the staleness bound that reports no
 /// slot refusals, from a node that is not leaving and not on the avoid list.
 pub fn candidate(
@@ -112,169 +275,6 @@ fn link_bandwidth(
         .iter()
         .find(|link| link.from == from && link.to == to)
         .map_or(config.pessimistic_per_sec, |link| link.bandwidth_per_sec)
-}
-
-#[derive(Debug, Error, PartialEq)]
-pub enum HolderChoiceError {
-    #[error(transparent)]
-    Io(#[from] IoError),
-}
-
-/// The candidates among `holders`, at most [`MAX_CANDIDATES`] of them looked at: this node's
-/// heartbeat state first, then their info documents, this node's and the realm config in one
-/// batch read. Without a network or with unreadable documents there is no candidate.
-#[derive(Debug, PartialEq)]
-pub struct HolderChoiceOperation {
-    holders: Vec<NodeId>,
-    now_ms: u64,
-    facts: Option<Box<HolderFacts>>,
-}
-
-impl HolderChoiceOperation {
-    pub fn new(holders: &[NodeId], now_ms: u64) -> Self {
-        Self {
-            holders: holders.iter().take(MAX_CANDIDATES).copied().collect(),
-            now_ms,
-            facts: None,
-        }
-    }
-
-    /// The info documents of the holders and this node, then the realm config.
-    fn reads(&self, facts: &HolderFacts) -> IoCall {
-        let config = DocumentTarget::RealmConfig {
-            realm_id: facts.realm_id,
-        };
-        let mut reads: Vec<_> = (self.holders.iter())
-            .chain(std::iter::once(&facts.local))
-            .map(|node_id| {
-                let key = Key::from(node_info_key(*node_id));
-                (NODE_INFO_KEYSPACE, key)
-            })
-            .collect();
-        reads.push((config.storage_keyspace(), config.storage_key()));
-        IoCall::Read(reads)
-    }
-
-    fn choose(&self, facts: &HolderFacts, mut values: Vec<Option<Value>>) -> Vec<HolderCandidate> {
-        let Some(config) = values.pop() else {
-            return Vec::new();
-        };
-        let config = config.and_then(|bytes| match RealmConfigDocument::from_bytes(&bytes) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                warn!(%error, "realm config unreadable for the holder choice");
-                None
-            }
-        });
-        let nodes = self.holders.iter().chain(std::iter::once(&facts.local));
-        let mut documents = BTreeMap::new();
-        for (node_id, value) in nodes.zip(values) {
-            let Some(bytes) = value else {
-                continue;
-            };
-            // An unreadable advertisement leaves no candidate, as a failed read did.
-            match postcard::from_bytes::<NodeInfoDocument>(bytes.as_ref()) {
-                Ok(document) => documents.insert(*node_id, document),
-                Err(_) => return Vec::new(),
-            };
-        }
-        let compute = config.as_ref().map(|config| &config.compute);
-        let location = |node_id: &NodeId| {
-            documents
-                .get(node_id)
-                .and_then(|document| document.labels.get(LOCATION_LABEL_KEY))
-                .map(String::as_str)
-        };
-        let held: BTreeMap<NodeId, &HeldHeartbeat> =
-            facts.held.iter().map(|held| (held.node_id, held)).collect();
-        self.holders
-            .iter()
-            .filter_map(|node_id| {
-                let document = documents.get(node_id)?;
-                let avoided = facts.avoided.contains(node_id);
-                let bandwidth = link_bandwidth(compute, location(node_id), location(&facts.local));
-                candidate(document, held.get(node_id).copied(), avoided, bandwidth)
-            })
-            .collect()
-    }
-}
-
-impl Operation for HolderChoiceOperation {
-    type Output = Vec<HolderCandidate>;
-    type Error = HolderChoiceError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, HolderChoiceError> {
-        let holders = HeartbeatEffect::Holders {
-            holders: self.holders.clone(),
-            now_ms: self.now_ms,
-        };
-        let effect = Effect::Net(NetEffect::Heartbeat(Box::new(holders)));
-        Ok(Next::Call(IoCall::Effect(Box::new(effect))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, HolderChoiceError> {
-        match (self.facts.take(), result) {
-            (None, IoResult::Event(event)) => match *event {
-                Event::Net(NetEvent::Heartbeat(HeartbeatEvent::Holders(facts))) => {
-                    let reads = self.reads(&facts);
-                    self.facts = Some(facts);
-                    Ok(Next::Call(reads))
-                }
-                // Without a network no holder is a candidate.
-                Event::Net(NetEvent::Error(_)) => Ok(Next::Done(Vec::new())),
-                event => Err(IoError::Unexpected {
-                    expected: "HeartbeatEvent::Holders",
-                    got: event.label(),
-                }
-                .into()),
-            },
-            (Some(facts), IoResult::Values(values)) => Ok(Next::Done(self.choose(&facts, values))),
-            _ => Err(IoError::Unexpected {
-                expected: "the holder facts or the documents",
-                got: "another result",
-            }
-            .into()),
-        }
-    }
-}
-
-/// Chooses one holder of `holders` with the entropy the runner gives this run, so replaying the
-/// run's events chooses the same one: of two random fresh candidates, the one with more free
-/// download slots, then more bandwidth. `None` when no holder is a fresh candidate.
-#[derive(Debug, PartialEq)]
-pub struct PickHolderOperation {
-    holders: Vec<NodeId>,
-    now_ms: u64,
-    entropy: u128,
-}
-
-impl PickHolderOperation {
-    pub fn new(holders: &[NodeId], now_ms: u64) -> Self {
-        Self {
-            holders: holders.to_vec(),
-            now_ms,
-            entropy: 0,
-        }
-    }
-}
-
-impl Operation for PickHolderOperation {
-    type Output = Option<HolderCandidate>;
-    type Error = HolderChoiceError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.entropy = entropy;
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, HolderChoiceError> {
-        let choice = HolderChoiceOperation::new(&self.holders, self.now_ms);
-        Ok(Next::Call(IoCall::child(choice)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, HolderChoiceError> {
-        let candidates = result.child::<Vec<HolderCandidate>, HolderChoiceError>()??;
-        Ok(Next::Done(pick(candidates, self.entropy)))
-    }
 }
 
 #[cfg(test)]
