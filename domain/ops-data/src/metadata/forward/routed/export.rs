@@ -40,225 +40,6 @@ use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
 
 type ExportTurn = Result<Next<ExportMetadataResult>, MetadataApiError>;
 
-#[derive(Debug, PartialEq)]
-enum ExportOutcome {
-    Found(ExportMetadataResult),
-    /// At least one holder answered NotFound without full agreement; fail closed without
-    /// falling back to an unselected device replica.
-    Conflict,
-    Error(MetadataApiError),
-}
-
-/// Refuses an export larger than `metadata_bytes`.
-pub fn ensure_export_limit(
-    export: &ExportMetadataResult,
-    metadata_bytes: u64,
-) -> Result<(), MetadataApiError> {
-    let length = match export {
-        ExportMetadataResult::Full { jsonld, .. }
-        | ExportMetadataResult::Summary { jsonld, .. } => jsonld.len(),
-        // A page is read with its cursor, and a reader adds a few bytes around each entity.
-        ExportMetadataResult::Page { page, .. } => {
-            let cursor = page.next_cursor.as_ref().map_or(0, String::len);
-            page.jsonld.len() + cursor + ENTRY_ROOM * page.returned_data_entities
-        }
-        ExportMetadataResult::Raw { raw, .. } => raw.revision.jsonld.len(),
-    };
-    if u64::try_from(length).unwrap_or(u64::MAX) > metadata_bytes {
-        return Err(MetadataApiError::ServiceUnavailable);
-    }
-    Ok(())
-}
-
-/// Exports one document from this node's own copy and halves a page until it fits the byte
-/// bound; a page of one entity that is still too large is refused.
-#[derive(Debug, PartialEq)]
-pub struct ExportWithinOperation {
-    realm_id: RealmId,
-    request: ExportMetadataRequest,
-    metadata_bytes: u64,
-}
-
-impl ExportWithinOperation {
-    pub fn new(realm_id: RealmId, request: ExportMetadataRequest, metadata_bytes: u64) -> Self {
-        Self {
-            realm_id,
-            request,
-            metadata_bytes,
-        }
-    }
-
-    fn export(&self) -> IoCall {
-        IoCall::child(ExportOperation::new(self.realm_id, self.request.clone()))
-    }
-}
-
-impl Operation for ExportWithinOperation {
-    type Output = ExportMetadataResult;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> ExportTurn {
-        Ok(Next::Call(self.export()))
-    }
-
-    fn next(&mut self, result: IoResult) -> ExportTurn {
-        let export = result.child::<ExportMetadataResult, MetadataApiError>()??;
-        let over = ensure_export_limit(&export, self.metadata_bytes);
-        let page = matches!(export, ExportMetadataResult::Page { .. });
-        let limit = self
-            .request
-            .limit
-            .unwrap_or(PAGE_DEFAULT)
-            .clamp(1, PAGE_MAX);
-        match over {
-            Ok(()) => Ok(Next::Done(export)),
-            Err(_) if page && limit > 1 => {
-                self.request.limit = Some(limit / 2);
-                Ok(Next::Call(self.export()))
-            }
-            Err(_) if page => Err(MetadataApiError::TooLarge),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-/// Exports one document from this device's replica. The displayed render is what the device
-/// holds, and the graph views come from the local graph the replica installed.
-#[derive(Debug, PartialEq)]
-pub struct DeviceExportOperation {
-    replica: ReplicaRecord,
-    request: ExportMetadataRequest,
-    checked: bool,
-}
-
-impl DeviceExportOperation {
-    pub fn new(replica: ReplicaRecord, request: ExportMetadataRequest) -> Self {
-        Self {
-            replica,
-            request,
-            checked: false,
-        }
-    }
-
-    fn record(
-        &self,
-    ) -> Result<
-        aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
-        MetadataApiError,
-    > {
-        (self.replica.record.as_deref().cloned()).ok_or(MetadataApiError::ServiceUnavailable)
-    }
-
-    fn graph_view(&mut self) -> ExportTurn {
-        let record = self.record()?;
-        let graph_iri = record.graph_iri.clone();
-        let effect = match self.request.view {
-            RoCrateExportView::Full => {
-                return Ok(Next::Done(ExportMetadataResult::Full {
-                    jsonld: self.replica.displayed_jsonld.clone(),
-                    record,
-                }));
-            }
-            RoCrateExportView::Raw if self.replica.findings == 0 => {
-                return Ok(Next::Done(self.raw(record, None)));
-            }
-            RoCrateExportView::Raw => MetadataEffect::ExportRoCrate { graph_iri },
-            RoCrateExportView::Summary => MetadataEffect::ExportRoCrateSummary { graph_iri },
-            RoCrateExportView::Page => MetadataEffect::ExportRoCratePage {
-                graph_iri,
-                limit: self.request.limit.unwrap_or(100).clamp(1, 1_000),
-                offset: self.request.offset,
-                after: self.request.after.clone(),
-            },
-        };
-        Ok(Next::Call(metadata_call(effect)))
-    }
-
-    fn raw(
-        &self,
-        record: aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
-        merged: Option<String>,
-    ) -> ExportMetadataResult {
-        ExportMetadataResult::Raw {
-            raw: MetadataRawView {
-                revision: device_raw_revision(
-                    &self.replica.displayed_jsonld,
-                    self.replica.dataset_digest,
-                    self.replica.findings,
-                    record.last_event_id,
-                    merged,
-                ),
-                projection_state: MaterializationState::Materialized,
-                projected_event_id: Some(record.last_event_id),
-            },
-            dataset_digest: self.replica.dataset_digest,
-            record,
-        }
-    }
-}
-
-impl Operation for DeviceExportOperation {
-    type Output = ExportMetadataResult;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> ExportTurn {
-        let record = self.record()?;
-        let readable =
-            RecordReadableOperation::new(record.realm_id, self.request.auth.clone(), record);
-        Ok(Next::Call(IoCall::child(readable)))
-    }
-
-    fn next(&mut self, result: IoResult) -> ExportTurn {
-        if !self.checked {
-            result.child::<(), MetadataApiError>()??;
-            self.checked = true;
-            return self.graph_view();
-        }
-        let record = self.record()?;
-        match result.event()? {
-            Event::Metadata(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
-                Ok(Next::Done(self.raw(record, Some(jsonld))))
-            }
-            Event::Metadata(MetadataEvent::RoCrateSummaryResult { jsonld, .. }) => {
-                Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
-            }
-            Event::Metadata(MetadataEvent::RoCratePageResult { page, .. }) => {
-                Ok(Next::Done(ExportMetadataResult::Page {
-                    page: *page,
-                    record,
-                }))
-            }
-            _ => Err(MetadataApiError::ServiceUnavailable),
-        }
-    }
-}
-
-/// Whether a read fills this device's cache: only the owner's own unrestricted read does.
-pub fn owner_reads(
-    config: &RealmConfigDocument,
-    local_node: Option<NodeId>,
-    auth: Option<&AuthContext>,
-) -> bool {
-    let owner = local_node
-        .and_then(|node| node_kind(config, node))
-        .and_then(|kind| kind.owner());
-    auth.is_some_and(|auth| {
-        Some(auth.user_id) == owner && auth.path_restrictions.is_none() && !auth.federated()
-    })
-}
-
-#[derive(Debug, PartialEq)]
-enum RoutedStage {
-    Local,
-    Config,
-    Replica,
-    SoleLocal,
-    Holders,
-    Avoid(Box<ExportOutcome>),
-    Kept,
-    Device,
-}
-
 /// Exports one document directly when this node is the sole holder, or on all holders at once
 /// under one deadline so denials and deletions are never overridden by a lagging replica. A
 /// device answers from its pinned replica while the realm is out of reach.
@@ -276,6 +57,73 @@ pub struct RoutedExportOperation {
     holders: Vec<NodeId>,
     /// The export that answers once this device kept its document.
     kept: Option<ExportMetadataResult>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ExportOutcome {
+    Found(ExportMetadataResult),
+    /// At least one holder answered NotFound without full agreement; fail closed without
+    /// falling back to an unselected device replica.
+    Conflict,
+    Error(MetadataApiError),
+}
+
+#[derive(Debug, PartialEq)]
+enum RoutedStage {
+    Local,
+    Config,
+    Replica,
+    SoleLocal,
+    Holders,
+    Avoid(Box<ExportOutcome>),
+    Kept,
+    Device,
+}
+
+impl Operation for RoutedExportOperation {
+    type Output = ExportMetadataResult;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> ExportTurn {
+        if self.local_node.is_none() {
+            self.stage = RoutedStage::Local;
+            return Ok(Next::Call(self.within()));
+        }
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ExportTurn {
+        match std::mem::replace(&mut self.stage, RoutedStage::Config) {
+            RoutedStage::Local => Ok(Next::Done(
+                result.child::<ExportMetadataResult, MetadataApiError>()??,
+            )),
+            RoutedStage::Config => self.config_read(result),
+            RoutedStage::Replica => self.replica_read(result),
+            RoutedStage::SoleLocal => self.sole_local_answered(result),
+            RoutedStage::Holders => {
+                let IoResult::Group(GroupEvent::Finished { results }) = result else {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                };
+                self.collect(results)
+            }
+            RoutedStage::Avoid(outcome) => self.finish_routed(*outcome),
+            // Keeping is best effort: a full cache or a failed write never fails the export.
+            RoutedStage::Kept => (self.kept.take())
+                .map(Next::Done)
+                .ok_or(MetadataApiError::ServiceUnavailable),
+            RoutedStage::Device => {
+                let export = result.child::<ExportMetadataResult, MetadataApiError>()??;
+                ensure_export_limit(&export, self.metadata_bytes)?;
+                Ok(Next::Done(export))
+            }
+        }
+    }
 }
 
 impl RoutedExportOperation {
@@ -522,50 +370,202 @@ impl RoutedExportOperation {
     }
 }
 
-impl Operation for RoutedExportOperation {
+/// Exports one document from this node's own copy and halves a page until it fits the byte
+/// bound; a page of one entity that is still too large is refused.
+#[derive(Debug, PartialEq)]
+pub struct ExportWithinOperation {
+    realm_id: RealmId,
+    request: ExportMetadataRequest,
+    metadata_bytes: u64,
+}
+
+impl Operation for ExportWithinOperation {
     type Output = ExportMetadataResult;
     type Error = MetadataApiError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
     fn first(&mut self) -> ExportTurn {
-        if self.local_node.is_none() {
-            self.stage = RoutedStage::Local;
-            return Ok(Next::Call(self.within()));
-        }
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
+        Ok(Next::Call(self.export()))
     }
 
     fn next(&mut self, result: IoResult) -> ExportTurn {
-        match std::mem::replace(&mut self.stage, RoutedStage::Config) {
-            RoutedStage::Local => Ok(Next::Done(
-                result.child::<ExportMetadataResult, MetadataApiError>()??,
-            )),
-            RoutedStage::Config => self.config_read(result),
-            RoutedStage::Replica => self.replica_read(result),
-            RoutedStage::SoleLocal => self.sole_local_answered(result),
-            RoutedStage::Holders => {
-                let IoResult::Group(GroupEvent::Finished { results }) = result else {
-                    return Err(MetadataApiError::ServiceUnavailable);
-                };
-                self.collect(results)
+        let export = result.child::<ExportMetadataResult, MetadataApiError>()??;
+        let over = ensure_export_limit(&export, self.metadata_bytes);
+        let page = matches!(export, ExportMetadataResult::Page { .. });
+        let limit = self
+            .request
+            .limit
+            .unwrap_or(PAGE_DEFAULT)
+            .clamp(1, PAGE_MAX);
+        match over {
+            Ok(()) => Ok(Next::Done(export)),
+            Err(_) if page && limit > 1 => {
+                self.request.limit = Some(limit / 2);
+                Ok(Next::Call(self.export()))
             }
-            RoutedStage::Avoid(outcome) => self.finish_routed(*outcome),
-            // Keeping is best effort: a full cache or a failed write never fails the export.
-            RoutedStage::Kept => (self.kept.take())
-                .map(Next::Done)
-                .ok_or(MetadataApiError::ServiceUnavailable),
-            RoutedStage::Device => {
-                let export = result.child::<ExportMetadataResult, MetadataApiError>()??;
-                ensure_export_limit(&export, self.metadata_bytes)?;
-                Ok(Next::Done(export))
-            }
+            Err(_) if page => Err(MetadataApiError::TooLarge),
+            Err(error) => Err(error),
         }
     }
+}
+
+impl ExportWithinOperation {
+    pub fn new(realm_id: RealmId, request: ExportMetadataRequest, metadata_bytes: u64) -> Self {
+        Self {
+            realm_id,
+            request,
+            metadata_bytes,
+        }
+    }
+
+    fn export(&self) -> IoCall {
+        IoCall::child(ExportOperation::new(self.realm_id, self.request.clone()))
+    }
+}
+
+/// Exports one document from this device's replica. The displayed render is what the device
+/// holds, and the graph views come from the local graph the replica installed.
+#[derive(Debug, PartialEq)]
+pub struct DeviceExportOperation {
+    replica: ReplicaRecord,
+    request: ExportMetadataRequest,
+    checked: bool,
+}
+
+impl Operation for DeviceExportOperation {
+    type Output = ExportMetadataResult;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> ExportTurn {
+        let record = self.record()?;
+        let readable =
+            RecordReadableOperation::new(record.realm_id, self.request.auth.clone(), record);
+        Ok(Next::Call(IoCall::child(readable)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ExportTurn {
+        if !self.checked {
+            result.child::<(), MetadataApiError>()??;
+            self.checked = true;
+            return self.graph_view();
+        }
+        let record = self.record()?;
+        match result.event()? {
+            Event::Metadata(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
+                Ok(Next::Done(self.raw(record, Some(jsonld))))
+            }
+            Event::Metadata(MetadataEvent::RoCrateSummaryResult { jsonld, .. }) => {
+                Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
+            }
+            Event::Metadata(MetadataEvent::RoCratePageResult { page, .. }) => {
+                Ok(Next::Done(ExportMetadataResult::Page {
+                    page: *page,
+                    record,
+                }))
+            }
+            _ => Err(MetadataApiError::ServiceUnavailable),
+        }
+    }
+}
+
+impl DeviceExportOperation {
+    pub fn new(replica: ReplicaRecord, request: ExportMetadataRequest) -> Self {
+        Self {
+            replica,
+            request,
+            checked: false,
+        }
+    }
+
+    fn record(
+        &self,
+    ) -> Result<
+        aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
+        MetadataApiError,
+    > {
+        (self.replica.record.as_deref().cloned()).ok_or(MetadataApiError::ServiceUnavailable)
+    }
+
+    fn graph_view(&mut self) -> ExportTurn {
+        let record = self.record()?;
+        let graph_iri = record.graph_iri.clone();
+        let effect = match self.request.view {
+            RoCrateExportView::Full => {
+                return Ok(Next::Done(ExportMetadataResult::Full {
+                    jsonld: self.replica.displayed_jsonld.clone(),
+                    record,
+                }));
+            }
+            RoCrateExportView::Raw if self.replica.findings == 0 => {
+                return Ok(Next::Done(self.raw(record, None)));
+            }
+            RoCrateExportView::Raw => MetadataEffect::ExportRoCrate { graph_iri },
+            RoCrateExportView::Summary => MetadataEffect::ExportRoCrateSummary { graph_iri },
+            RoCrateExportView::Page => MetadataEffect::ExportRoCratePage {
+                graph_iri,
+                limit: self.request.limit.unwrap_or(100).clamp(1, 1_000),
+                offset: self.request.offset,
+                after: self.request.after.clone(),
+            },
+        };
+        Ok(Next::Call(metadata_call(effect)))
+    }
+
+    fn raw(
+        &self,
+        record: aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
+        merged: Option<String>,
+    ) -> ExportMetadataResult {
+        ExportMetadataResult::Raw {
+            raw: MetadataRawView {
+                revision: device_raw_revision(
+                    &self.replica.displayed_jsonld,
+                    self.replica.dataset_digest,
+                    self.replica.findings,
+                    record.last_event_id,
+                    merged,
+                ),
+                projection_state: MaterializationState::Materialized,
+                projected_event_id: Some(record.last_event_id),
+            },
+            dataset_digest: self.replica.dataset_digest,
+            record,
+        }
+    }
+}
+
+/// Refuses an export larger than `metadata_bytes`.
+pub fn ensure_export_limit(
+    export: &ExportMetadataResult,
+    metadata_bytes: u64,
+) -> Result<(), MetadataApiError> {
+    let length = match export {
+        ExportMetadataResult::Full { jsonld, .. }
+        | ExportMetadataResult::Summary { jsonld, .. } => jsonld.len(),
+        // A page is read with its cursor, and a reader adds a few bytes around each entity.
+        ExportMetadataResult::Page { page, .. } => {
+            let cursor = page.next_cursor.as_ref().map_or(0, String::len);
+            page.jsonld.len() + cursor + ENTRY_ROOM * page.returned_data_entities
+        }
+        ExportMetadataResult::Raw { raw, .. } => raw.revision.jsonld.len(),
+    };
+    if u64::try_from(length).unwrap_or(u64::MAX) > metadata_bytes {
+        return Err(MetadataApiError::ServiceUnavailable);
+    }
+    Ok(())
+}
+
+/// Whether a read fills this device's cache: only the owner's own unrestricted read does.
+pub fn owner_reads(
+    config: &RealmConfigDocument,
+    local_node: Option<NodeId>,
+    auth: Option<&AuthContext>,
+) -> bool {
+    let owner = local_node
+        .and_then(|node| node_kind(config, node))
+        .and_then(|kind| kind.owner());
+    auth.is_some_and(|auth| {
+        Some(auth.user_id) == owner && auth.path_restrictions.is_none() && !auth.federated()
+    })
 }
 
 #[cfg(test)]
