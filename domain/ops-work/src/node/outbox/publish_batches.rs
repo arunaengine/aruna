@@ -34,89 +34,6 @@ pub struct PublishedBatches {
     pub deleted: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum PublishStep {
-    Sync,
-    Publish,
-    Window,
-}
-
-/// A sub-batch whose sync runs, by the ordering domains its failure blocks.
-#[derive(Debug, PartialEq)]
-struct Syncing {
-    domains: (Vec<TopicId>, Vec<NodeId>),
-}
-
-/// The publications of `batch` a later drain may rely on: each record with the lineage its
-/// topic had and its row's digest. A record missing either publishes again on a retry.
-fn evidence(batch: &DrainSubBatch) -> Vec<(Vec<u8>, Publication)> {
-    let publication = |index: usize| {
-        let stamp = batch.stamp(index);
-        let (lineage, digest) = (stamp.lineage?, stamp.digest?);
-        Some(Publication { lineage, digest })
-    };
-    (batch.record_keys.iter().enumerate())
-        .filter_map(|(index, key)| Some((key.clone(), publication(index)?)))
-        .collect()
-}
-
-/// Binds each entry of `batch` to the lineage its publish found or appended it on, which its
-/// evidence and its finish guard then hold; an unreported lineage is unknown.
-fn appended_on(mut batch: DrainSubBatch, lineages: &[Option<[u8; 32]>]) -> DrainSubBatch {
-    batch
-        .stamps
-        .resize(batch.record_keys.len(), RowStamp::default());
-    for (index, stamp) in batch.stamps.iter_mut().enumerate() {
-        stamp.lineage = lineages.get(index).copied().flatten();
-    }
-    batch
-}
-
-/// Whether two sub-batches hold records of one topic or one admin origin, so their order counts.
-fn shares_domain(first: &DrainSubBatch, second: &DrainSubBatch) -> bool {
-    let (topics, origins) = first.ordering_domains();
-    let (later_topics, later_origins) = second.ordering_domains();
-    topics.iter().any(|topic| later_topics.contains(topic))
-        || origins.iter().any(|origin| later_origins.contains(origin))
-}
-
-/// Splits the entries of `batch` at `published` into those that wait behind no entry at `retried`
-/// before them by topic or admin origin, and the others, which wait unsynced so no peer receives
-/// them ahead of a retry.
-fn ready_entries(
-    batch: &DrainSubBatch,
-    published: &[usize],
-    retried: &[usize],
-) -> (Vec<usize>, Vec<usize>) {
-    let marked = |indices: &[usize]| {
-        let mut marks = vec![false; batch.topics.len()];
-        for &index in indices {
-            if let Some(mark) = marks.get_mut(index) {
-                *mark = true;
-            }
-        }
-        marks
-    };
-    let (retry, mut ready) = (marked(retried), marked(published));
-    let mut held = HeldDomains::default();
-    for (index, &topic) in batch.topics.iter().enumerate() {
-        let origin = batch.origins.get(index).copied().flatten();
-        if retry[index] {
-            held.hold(topic, origin);
-            ready[index] = false;
-        } else if ready[index] && held.waits(topic, origin) {
-            ready[index] = false;
-        }
-    }
-    let waiting = (published.iter().copied())
-        .filter(|&index| !ready.get(index).is_some_and(|&mark| mark))
-        .collect();
-    let ready = (0..ready.len()).filter(|&index| ready[index]).collect();
-    (ready, waiting)
-}
-
-type PublishTurn = Result<Next<PublishedBatches>, IoError>;
-
 /// The sub-batches of one drain invocation, published and synced in order.
 #[derive(Debug, PartialEq)]
 pub struct PublishBatchesOperation {
@@ -134,6 +51,57 @@ pub struct PublishBatchesOperation {
     ids: IdMint,
     started_ms: u64,
     now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PublishStep {
+    Sync,
+    Publish,
+    Window,
+}
+
+/// A sub-batch whose sync runs, by the ordering domains its failure blocks.
+#[derive(Debug, PartialEq)]
+struct Syncing {
+    domains: (Vec<TopicId>, Vec<NodeId>),
+}
+
+type PublishTurn = Result<Next<PublishedBatches>, IoError>;
+
+impl Operation for PublishBatchesOperation {
+    type Output = PublishedBatches;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> PublishTurn {
+        self.advance()
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishTurn {
+        match (self.step, result) {
+            (PublishStep::Window, IoResult::Group(event)) => self.window(event),
+            (PublishStep::Window, _) => Err(IoError::Unexpected {
+                expected: "a publish window event",
+                got: "another result",
+            }),
+            (PublishStep::Publish, result) => {
+                self.publish_time();
+                self.published(result.event().ok());
+                self.advance()
+            }
+            (PublishStep::Sync, result) => {
+                self.synced(result.child::<FinishedBatch, IoError>().ok());
+                self.advance()
+            }
+        }
+    }
 }
 
 impl PublishBatchesOperation {
@@ -423,40 +391,72 @@ impl PublishBatchesOperation {
     }
 }
 
-impl Operation for PublishBatchesOperation {
-    type Output = PublishedBatches;
-    type Error = IoError;
+/// The publications of `batch` a later drain may rely on: each record with the lineage its
+/// topic had and its row's digest. A record missing either publishes again on a retry.
+fn evidence(batch: &DrainSubBatch) -> Vec<(Vec<u8>, Publication)> {
+    let publication = |index: usize| {
+        let stamp = batch.stamp(index);
+        let (lineage, digest) = (stamp.lineage?, stamp.digest?);
+        Some(Publication { lineage, digest })
+    };
+    (batch.record_keys.iter().enumerate())
+        .filter_map(|(index, key)| Some((key.clone(), publication(index)?)))
+        .collect()
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+/// Binds each entry of `batch` to the lineage its publish found or appended it on, which its
+/// evidence and its finish guard then hold; an unreported lineage is unknown.
+fn appended_on(mut batch: DrainSubBatch, lineages: &[Option<[u8; 32]>]) -> DrainSubBatch {
+    batch
+        .stamps
+        .resize(batch.record_keys.len(), RowStamp::default());
+    for (index, stamp) in batch.stamps.iter_mut().enumerate() {
+        stamp.lineage = lineages.get(index).copied().flatten();
     }
+    batch
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+/// Whether two sub-batches hold records of one topic or one admin origin, so their order counts.
+fn shares_domain(first: &DrainSubBatch, second: &DrainSubBatch) -> bool {
+    let (topics, origins) = first.ordering_domains();
+    let (later_topics, later_origins) = second.ordering_domains();
+    topics.iter().any(|topic| later_topics.contains(topic))
+        || origins.iter().any(|origin| later_origins.contains(origin))
+}
 
-    fn first(&mut self) -> PublishTurn {
-        self.advance()
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishTurn {
-        match (self.step, result) {
-            (PublishStep::Window, IoResult::Group(event)) => self.window(event),
-            (PublishStep::Window, _) => Err(IoError::Unexpected {
-                expected: "a publish window event",
-                got: "another result",
-            }),
-            (PublishStep::Publish, result) => {
-                self.publish_time();
-                self.published(result.event().ok());
-                self.advance()
-            }
-            (PublishStep::Sync, result) => {
-                self.synced(result.child::<FinishedBatch, IoError>().ok());
-                self.advance()
+/// Splits the entries of `batch` at `published` into those that wait behind no entry at `retried`
+/// before them by topic or admin origin, and the others, which wait unsynced so no peer receives
+/// them ahead of a retry.
+fn ready_entries(
+    batch: &DrainSubBatch,
+    published: &[usize],
+    retried: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let marked = |indices: &[usize]| {
+        let mut marks = vec![false; batch.topics.len()];
+        for &index in indices {
+            if let Some(mark) = marks.get_mut(index) {
+                *mark = true;
             }
         }
+        marks
+    };
+    let (retry, mut ready) = (marked(retried), marked(published));
+    let mut held = HeldDomains::default();
+    for (index, &topic) in batch.topics.iter().enumerate() {
+        let origin = batch.origins.get(index).copied().flatten();
+        if retry[index] {
+            held.hold(topic, origin);
+            ready[index] = false;
+        } else if ready[index] && held.waits(topic, origin) {
+            ready[index] = false;
+        }
     }
+    let waiting = (published.iter().copied())
+        .filter(|&index| !ready.get(index).is_some_and(|&mark| mark))
+        .collect();
+    let ready = (0..ready.len()).filter(|&index| ready[index]).collect();
+    (ready, waiting)
 }
 
 #[cfg(test)]
