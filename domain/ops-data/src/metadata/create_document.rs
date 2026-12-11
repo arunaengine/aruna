@@ -52,6 +52,9 @@ use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::storage_entries::create_projection_entries;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
+/// The largest time and the largest nonce of a structured id, both 48 bits wide.
+const FIELD_MAX: u64 = (1 << 48) - 1;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateDocumentConfig {
     pub actor: Actor,
@@ -71,34 +74,6 @@ pub struct CreateDocumentResult {
     pub record: MetadataRegistryRecord,
     /// Durable event id used by projection and replication workers.
     pub event_id: Ulid,
-}
-
-/// Validates metadata create input outside a transaction, then appends the durable create
-/// event in a write child. Success means pipeline acceptance, not materialization or replication.
-#[derive(Debug, PartialEq)]
-pub struct CreateDocumentOperation {
-    pub config: CreateDocumentConfig,
-    skip_existing_check: bool,
-    /// Set when a non-holder forwarded this create; the id was already minted at
-    /// the origin with the blind-hash bucket, so this node keeps it unchanged.
-    pub forwarded: bool,
-    /// Set on a rerun after a lost conflict: it goes straight to the commit, whose fence read
-    /// finds a concurrent identical create.
-    conflict_recheck: bool,
-    stage: CreateStage,
-    pub route_profile_status: Option<ProfileValidationStatus>,
-    /// The author's commit message for the ARC snapshot of this create.
-    message: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum CreateStage {
-    /// Validating the crate against the graph.
-    Validate,
-    /// Checking that no registry row holds the id yet.
-    Existing,
-    /// Waiting for the write child.
-    Commit,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -147,7 +122,66 @@ impl From<IoError> for CreateDocumentError {
     }
 }
 
+/// Validates metadata create input outside a transaction, then appends the durable create
+/// event in a write child. Success means pipeline acceptance, not materialization or replication.
+#[derive(Debug, PartialEq)]
+pub struct CreateDocumentOperation {
+    pub config: CreateDocumentConfig,
+    skip_existing_check: bool,
+    /// Set when a non-holder forwarded this create; the id was already minted at
+    /// the origin with the blind-hash bucket, so this node keeps it unchanged.
+    pub forwarded: bool,
+    /// Set on a rerun after a lost conflict: it goes straight to the commit, whose fence read
+    /// finds a concurrent identical create.
+    conflict_recheck: bool,
+    stage: CreateStage,
+    pub route_profile_status: Option<ProfileValidationStatus>,
+    /// The author's commit message for the ARC snapshot of this create.
+    message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CreateStage {
+    /// Validating the crate against the graph.
+    Validate,
+    /// Checking that no registry row holds the id yet.
+    Existing,
+    /// Waiting for the write child.
+    Commit,
+}
+
 type CreateTurn = Result<Next<CreateDocumentResult>, CreateDocumentError>;
+
+impl Operation for CreateDocumentOperation {
+    type Output = CreateDocumentResult;
+    type Error = CreateDocumentError;
+
+    fn first(&mut self) -> CreateTurn {
+        if self.conflict_recheck {
+            return self.commit();
+        }
+        if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload {
+            profile_path_rule(&self.config.document_path, || crate_is_profile(jsonld))?;
+        }
+        let validation = self.graph_validation_effect();
+        Ok(Next::Call(IoCall::Effect(Box::new(validation))))
+    }
+
+    fn next(&mut self, result: IoResult) -> CreateTurn {
+        match self.stage {
+            CreateStage::Validate => self.validated(result),
+            CreateStage::Existing => self.existing_read(result),
+            CreateStage::Commit => Ok(Next::Done(
+                result.child::<CreateDocumentResult, CreateDocumentError>()??,
+            )),
+        }
+    }
+
+    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<CreateDocumentResult> {
+        self.conflict_recheck = true;
+        AfterConflict::rerun_within(attempt, Self::conflict_retries())
+    }
+}
 
 impl CreateDocumentOperation {
     pub fn new(config: CreateDocumentConfig) -> Self {
@@ -322,55 +356,19 @@ impl CreateDocumentOperation {
     }
 }
 
-impl Operation for CreateDocumentOperation {
-    type Output = CreateDocumentResult;
-    type Error = CreateDocumentError;
-
-    fn first(&mut self) -> CreateTurn {
-        if self.conflict_recheck {
-            return self.commit();
-        }
-        if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload {
-            profile_path_rule(&self.config.document_path, || crate_is_profile(jsonld))?;
-        }
-        let validation = self.graph_validation_effect();
-        Ok(Next::Call(IoCall::Effect(Box::new(validation))))
-    }
-
-    fn next(&mut self, result: IoResult) -> CreateTurn {
-        match self.stage {
-            CreateStage::Validate => self.validated(result),
-            CreateStage::Existing => self.existing_read(result),
-            CreateStage::Commit => Ok(Next::Done(
-                result.child::<CreateDocumentResult, CreateDocumentError>()??,
-            )),
-        }
-    }
-
-    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<CreateDocumentResult> {
-        self.conflict_recheck = true;
-        AfterConflict::rerun_within(attempt, Self::conflict_retries())
-    }
-}
-
-fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
-    CreateDocumentError::Io(IoError::Unexpected {
-        expected,
-        got: event.label(),
-    })
-}
-
-fn graph_iri(config: &CreateDocumentConfig) -> String {
-    MetadataRegistryRecord::graph_iri_for(config.document_id)
-}
-
-fn permission_path(config: &CreateDocumentConfig) -> String {
-    MetadataRegistryRecord::permission_path_for(
-        &config.actor.realm_id,
-        config.group_id,
-        &config.document_path,
-        config.document_id,
-    )
+/// The write transaction of a metadata create: reads its fences, resolves the placement from
+/// the id and appends the create event with all its rows. A matching accepted create is replayed.
+#[derive(Debug, PartialEq)]
+pub struct CreateCommitOperation {
+    config: CreateDocumentConfig,
+    route_profile_status: Option<ProfileValidationStatus>,
+    message: Option<String>,
+    /// The fresh ids of this run.
+    ids: IdMint,
+    stage: CommitStage,
+    pending: Option<Resolved>,
+    created: Option<CreateDocumentResult>,
+    now_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -386,19 +384,38 @@ enum CommitStage {
 /// The placement a create resolved, kept while its persistent id fence is read.
 type Resolved = (RealmConfigDocument, PlacementRef, Vec<NodeId>);
 
-/// The write transaction of a metadata create: reads its fences, resolves the placement from
-/// the id and appends the create event with all its rows. A matching accepted create is replayed.
-#[derive(Debug, PartialEq)]
-pub struct CreateCommitOperation {
-    config: CreateDocumentConfig,
-    route_profile_status: Option<ProfileValidationStatus>,
-    message: Option<String>,
-    /// The fresh ids of this run.
-    ids: IdMint,
-    stage: CommitStage,
-    pending: Option<Resolved>,
-    created: Option<CreateDocumentResult>,
-    now_ms: u64,
+type CommitTurn = Result<Next<CreateDocumentResult>, CreateDocumentError>;
+
+impl Operation for CreateCommitOperation {
+    type Output = CreateDocumentResult;
+    type Error = CreateDocumentError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> CommitTurn {
+        Ok(Next::Call(IoCall::Read(self.fence_reads())))
+    }
+
+    fn next(&mut self, result: IoResult) -> CommitTurn {
+        match self.stage {
+            CommitStage::Fence => self.fence_read(result),
+            CommitStage::PidFence => self.pid_fence_read(result),
+            CommitStage::Write => {
+                result.done()?;
+                Ok(Next::Done(self.created.clone().ok_or(IoError::Unfinished)?))
+            }
+        }
+    }
 }
 
 impl CreateCommitOperation {
@@ -699,40 +716,6 @@ impl CreateCommitOperation {
     }
 }
 
-type CommitTurn = Result<Next<CreateDocumentResult>, CreateDocumentError>;
-
-impl Operation for CreateCommitOperation {
-    type Output = CreateDocumentResult;
-    type Error = CreateDocumentError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> CommitTurn {
-        Ok(Next::Call(IoCall::Read(self.fence_reads())))
-    }
-
-    fn next(&mut self, result: IoResult) -> CommitTurn {
-        match self.stage {
-            CommitStage::Fence => self.fence_read(result),
-            CommitStage::PidFence => self.pid_fence_read(result),
-            CommitStage::Write => {
-                result.done()?;
-                Ok(Next::Done(self.created.clone().ok_or(IoError::Unfinished)?))
-            }
-        }
-    }
-}
-
 pub fn accepted_create_matches(config: &CreateDocumentConfig, event: &MetadataEventRecord) -> bool {
     let normalized_path = MetadataRegistryRecord::normalize_document_path(&config.document_path);
     event.event_id != Ulid::nil()
@@ -832,6 +815,26 @@ pub fn mint_document_for(
     mint_document_id(handle, &placement, ids, now_ms)
 }
 
+fn unexpected(expected: &'static str, event: &Event) -> CreateDocumentError {
+    CreateDocumentError::Io(IoError::Unexpected {
+        expected,
+        got: event.label(),
+    })
+}
+
+fn graph_iri(config: &CreateDocumentConfig) -> String {
+    MetadataRegistryRecord::graph_iri_for(config.document_id)
+}
+
+fn permission_path(config: &CreateDocumentConfig) -> String {
+    MetadataRegistryRecord::permission_path_for(
+        &config.actor.realm_id,
+        config.group_id,
+        &config.document_path,
+        config.document_id,
+    )
+}
+
 /// Resolves the `(handle, placement)` a create's id must embed. The handle comes
 /// from the pre-provisioned binding for `(scope, Metadata, strategy)` (group
 /// scope preferred, realm scope as fallback), and is never allocated here.
@@ -900,20 +903,6 @@ fn create_handle(
         })
 }
 
-fn bucket_from_placement(placement: &PlacementRef) -> Result<BucketId, CreateDocumentError> {
-    let shard = u16::try_from(placement.shard).map_err(|_| {
-        CreateDocumentError::PlacementBindingUnavailable(format!(
-            "bucket {} exceeds the 12-bit id field",
-            placement.shard
-        ))
-    })?;
-    BucketId::new(shard)
-        .map_err(|error| CreateDocumentError::PlacementBindingUnavailable(error.to_string()))
-}
-
-/// The largest time and the largest nonce of a structured id, both 48 bits wide.
-const FIELD_MAX: u64 = (1 << 48) - 1;
-
 /// A document id at `now_ms` with its time and nonce from the run's `ids`. The ids of one run
 /// strictly increase; ids of separate runs differ by their random nonce.
 fn mint_document_id(
@@ -931,6 +920,17 @@ fn mint_document_id(
     let nonce = minted.random() as u64 & FIELD_MAX;
     MetaResourceId::from_parts(minted.timestamp_ms(), handle, bucket, nonce)
         .map_err(|_| overflow(minted.timestamp_ms()).into())
+}
+
+fn bucket_from_placement(placement: &PlacementRef) -> Result<BucketId, CreateDocumentError> {
+    let shard = u16::try_from(placement.shard).map_err(|_| {
+        CreateDocumentError::PlacementBindingUnavailable(format!(
+            "bucket {} exceeds the 12-bit id field",
+            placement.shard
+        ))
+    })?;
+    BucketId::new(shard)
+        .map_err(|error| CreateDocumentError::PlacementBindingUnavailable(error.to_string()))
 }
 
 #[cfg(test)]
