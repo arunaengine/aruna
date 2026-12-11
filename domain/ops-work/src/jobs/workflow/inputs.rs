@@ -48,14 +48,18 @@ use aruna_ops_data::s3::object::get::{
 use aruna_ops_data::s3::object::read_access::{SourceReadError, SourceReadOperation};
 use aruna_ops_data::staging::granted_read::GrantedReadOperation;
 
-/// The creator as admitted: submissions refuse path restricted credentials.
-fn creator_auth(run: &RunIdentity) -> AuthContext {
-    AuthContext {
-        user_id: run.user_id,
-        realm_id: run.realm_id,
-        path_restrictions: None,
-        session: None,
-    }
+/// Finds the bytes of one input: the local copy when this node holds it, and the exact stored
+/// version from a legal holder when it does not.
+#[derive(Debug, PartialEq)]
+pub struct InputSourceOperation {
+    run: RunIdentity,
+    record: Arc<JobRecord>,
+    input: InputSelection,
+    source: SourceObject,
+    /// Why the named object could not be read here; it decides when no holder serves either.
+    failure: Option<GetObjectError>,
+    copies: VecDeque<HashIndex>,
+    step: SourceStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,18 +77,113 @@ enum SourceStep {
 
 type SourceNext = Result<Next<StagedSource>, JobError>;
 
-/// Finds the bytes of one input: the local copy when this node holds it, and the exact stored
-/// version from a legal holder when it does not.
-#[derive(Debug, PartialEq)]
-pub struct InputSourceOperation {
-    run: RunIdentity,
-    record: Arc<JobRecord>,
-    input: InputSelection,
-    source: SourceObject,
-    /// Why the named object could not be read here; it decides when no holder serves either.
-    failure: Option<GetObjectError>,
-    copies: VecDeque<HashIndex>,
-    step: SourceStep,
+impl Operation for InputSourceOperation {
+    type Output = StagedSource;
+    type Error = JobError;
+
+    fn first(&mut self) -> SourceNext {
+        let node_id = self.run.node_id;
+        // A forwarded plan validated the source at its ingress endpoint already; a device
+        // plans nothing, so its own request is the only authority it has.
+        if let Some(holder) = self.input.source_node_id.filter(|node| *node != node_id) {
+            if self.captured().is_some() {
+                return self.remote();
+            }
+            let role = LocalUserOperation::new(self.run.realm_id);
+            return self.call(SourceStep::Role(holder), IoCall::child(role));
+        }
+        let (bucket, key) = (self.source.bucket.clone(), self.source.key.clone());
+        self.authorize(SourceStep::Authorize, &bucket, &key)
+    }
+
+    fn next(&mut self, result: IoResult) -> SourceNext {
+        match std::mem::replace(&mut self.step, SourceStep::Read) {
+            SourceStep::Role(holder) => match result.child::<bool, IoError>()? {
+                Ok(true) => self.device(holder),
+                _ => Err(JobError::permanent("captured inputs are missing")),
+            },
+            SourceStep::Authorize => {
+                let group = result
+                    .child::<GroupId, SourceReadError>()?
+                    .map_err(|error| authorize_error(&self.source, error))?;
+                let read = self.get_call(&self.source, group);
+                self.call(SourceStep::Read, read)
+            }
+            SourceStep::Read => match result.child::<GetObjectResult, GetObjectError>()? {
+                Ok(get) => Ok(Next::Done(StagedSource::from_local(get))),
+                Err(GetObjectError::EncryptedDisallowed) => Err(JobError::permanent(
+                    "encrypted inputs require a protected workflow run",
+                )),
+                Err(failure) => self.local_read_failed(failure),
+            },
+            SourceStep::Copies => {
+                let candidates = result.child::<Vec<HashIndex>, ResolvePathsError>()?;
+                let candidates = candidates.unwrap_or_default();
+                let (realm_id, node_id) = (self.run.realm_id, self.run.node_id);
+                self.copies = local_copies(candidates, realm_id, node_id).into();
+                self.next_copy()
+            }
+            SourceStep::CopyAuthorize(copy) => match result.child::<GroupId, SourceReadError>()? {
+                Ok(group) => {
+                    let read = self.get_call(&copy, group);
+                    self.call(SourceStep::CopyRead, read)
+                }
+                Err(_) => self.next_copy(),
+            },
+            SourceStep::CopyRead => match result.child::<GetObjectResult, GetObjectError>()? {
+                Ok(get) => Ok(Next::Done(StagedSource::from_local(get))),
+                Err(_) => self.next_copy(),
+            },
+            SourceStep::Stage => match result.child::<StagedInput, StageError>()? {
+                Ok(staged) => {
+                    let expected = self.captured().map_or(staged.size, |input| input.bytes);
+                    let source = StagedSource {
+                        blob: staged.blob,
+                        location: None,
+                        size: Some(expected),
+                        served_source: None,
+                    };
+                    self.sized(staged.size, expected, source)
+                }
+                Err(StageError(error)) => self.fail(error),
+            },
+            SourceStep::Granted => match result.child::<GrantedBody, StagingSourceError>()? {
+                Ok(body) => {
+                    let size = body.metadata.content_length;
+                    let expected = self.captured().map_or(size, |input| input.bytes);
+                    let source = StagedSource {
+                        blob: body.blob,
+                        location: None,
+                        size: Some(expected),
+                        served_source: None,
+                    };
+                    self.sized(size, expected, source)
+                }
+                Err(error @ (StagingSourceError::AccessDenied | StagingSourceError::NotFound)) => {
+                    self.fail(JobError::permanent(format!(
+                        "reference input read refused: {error}"
+                    )))
+                }
+                Err(error) => self.fail(JobError::retryable(format!(
+                    "reference input read failed: {error}"
+                ))),
+            },
+            SourceStep::Device(bucket, key) => {
+                match result.child::<BaoReadOutput, BaoReadError>()? {
+                    Ok(BaoReadOutput::Stream { blob, size, .. }) => Ok(Next::Done(StagedSource {
+                        blob,
+                        location: None,
+                        size: Some(size),
+                        served_source: None,
+                    })),
+                    Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => Err(
+                        JobError::retryable(format!("staging {bucket}/{key} received no bytes")),
+                    ),
+                    Err(error) => Err(device_read_error(&bucket, &key, error)),
+                }
+            }
+        }
+    }
 }
 
 impl InputSourceOperation {
@@ -276,140 +375,10 @@ impl InputSourceOperation {
     }
 }
 
-fn authorize_error(source: &SourceObject, error: SourceReadError) -> JobError {
-    match error {
-        SourceReadError::NotFound => {
-            JobError::permanent(format!("input bucket {} not found", source.bucket))
-        }
-        SourceReadError::Denied => JobError::permanent(format!(
-            "input {}/{} access denied",
-            source.bucket, source.key
-        )),
-        SourceReadError::Unavailable(error) => {
-            JobError::retryable(format!("input authorization failed: {error}"))
-        }
-    }
-}
-
-impl Operation for InputSourceOperation {
-    type Output = StagedSource;
-    type Error = JobError;
-
-    fn first(&mut self) -> SourceNext {
-        let node_id = self.run.node_id;
-        // A forwarded plan validated the source at its ingress endpoint already; a device
-        // plans nothing, so its own request is the only authority it has.
-        if let Some(holder) = self.input.source_node_id.filter(|node| *node != node_id) {
-            if self.captured().is_some() {
-                return self.remote();
-            }
-            let role = LocalUserOperation::new(self.run.realm_id);
-            return self.call(SourceStep::Role(holder), IoCall::child(role));
-        }
-        let (bucket, key) = (self.source.bucket.clone(), self.source.key.clone());
-        self.authorize(SourceStep::Authorize, &bucket, &key)
-    }
-
-    fn next(&mut self, result: IoResult) -> SourceNext {
-        match std::mem::replace(&mut self.step, SourceStep::Read) {
-            SourceStep::Role(holder) => match result.child::<bool, IoError>()? {
-                Ok(true) => self.device(holder),
-                _ => Err(JobError::permanent("captured inputs are missing")),
-            },
-            SourceStep::Authorize => {
-                let group = result
-                    .child::<GroupId, SourceReadError>()?
-                    .map_err(|error| authorize_error(&self.source, error))?;
-                let read = self.get_call(&self.source, group);
-                self.call(SourceStep::Read, read)
-            }
-            SourceStep::Read => match result.child::<GetObjectResult, GetObjectError>()? {
-                Ok(get) => Ok(Next::Done(StagedSource::from_local(get))),
-                Err(GetObjectError::EncryptedDisallowed) => Err(JobError::permanent(
-                    "encrypted inputs require a protected workflow run",
-                )),
-                Err(failure) => self.local_read_failed(failure),
-            },
-            SourceStep::Copies => {
-                let candidates = result.child::<Vec<HashIndex>, ResolvePathsError>()?;
-                let candidates = candidates.unwrap_or_default();
-                let (realm_id, node_id) = (self.run.realm_id, self.run.node_id);
-                self.copies = local_copies(candidates, realm_id, node_id).into();
-                self.next_copy()
-            }
-            SourceStep::CopyAuthorize(copy) => match result.child::<GroupId, SourceReadError>()? {
-                Ok(group) => {
-                    let read = self.get_call(&copy, group);
-                    self.call(SourceStep::CopyRead, read)
-                }
-                Err(_) => self.next_copy(),
-            },
-            SourceStep::CopyRead => match result.child::<GetObjectResult, GetObjectError>()? {
-                Ok(get) => Ok(Next::Done(StagedSource::from_local(get))),
-                Err(_) => self.next_copy(),
-            },
-            SourceStep::Stage => match result.child::<StagedInput, StageError>()? {
-                Ok(staged) => {
-                    let expected = self.captured().map_or(staged.size, |input| input.bytes);
-                    let source = StagedSource {
-                        blob: staged.blob,
-                        location: None,
-                        size: Some(expected),
-                        served_source: None,
-                    };
-                    self.sized(staged.size, expected, source)
-                }
-                Err(StageError(error)) => self.fail(error),
-            },
-            SourceStep::Granted => match result.child::<GrantedBody, StagingSourceError>()? {
-                Ok(body) => {
-                    let size = body.metadata.content_length;
-                    let expected = self.captured().map_or(size, |input| input.bytes);
-                    let source = StagedSource {
-                        blob: body.blob,
-                        location: None,
-                        size: Some(expected),
-                        served_source: None,
-                    };
-                    self.sized(size, expected, source)
-                }
-                Err(error @ (StagingSourceError::AccessDenied | StagingSourceError::NotFound)) => {
-                    self.fail(JobError::permanent(format!(
-                        "reference input read refused: {error}"
-                    )))
-                }
-                Err(error) => self.fail(JobError::retryable(format!(
-                    "reference input read failed: {error}"
-                ))),
-            },
-            SourceStep::Device(bucket, key) => {
-                match result.child::<BaoReadOutput, BaoReadError>()? {
-                    Ok(BaoReadOutput::Stream { blob, size, .. }) => Ok(Next::Done(StagedSource {
-                        blob,
-                        location: None,
-                        size: Some(size),
-                        served_source: None,
-                    })),
-                    Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => Err(
-                        JobError::retryable(format!("staging {bucket}/{key} received no bytes")),
-                    ),
-                    Err(error) => Err(device_read_error(&bucket, &key, error)),
-                }
-            }
-        }
-    }
-}
-
 /// Reads the stored root of a source; a root that cannot be read reads as absent.
 #[derive(Debug, PartialEq)]
 pub struct SourceRootOperation {
     digest: [u8; 32],
-}
-
-impl SourceRootOperation {
-    pub fn new(digest: [u8; 32]) -> Self {
-        Self { digest }
-    }
 }
 
 impl Operation for SourceRootOperation {
@@ -426,37 +395,24 @@ impl Operation for SourceRootOperation {
     }
 }
 
-/// The pin of the source that served a reference, with the settings of its source root put
-/// back, so a public source is named by its URL; without its root it stays unnamed.
-pub(super) fn serving_pin(source: &VersionSourceBinding, root: Option<&SourceRoot>) -> SourcePin {
-    let full = root.and_then(|root| RootEntry::hydrate(source, root).ok().flatten());
-    if full.is_none() {
-        warn!("The source root of a served input is missing; its pin names no URL");
+impl SourceRootOperation {
+    pub fn new(digest: [u8; 32]) -> Self {
+        Self { digest }
     }
-    SourcePin::served(&full.as_ref().unwrap_or(source).descriptor)
 }
 
-/// Stores which source served each input of the claim's preparation.
-pub(super) fn keep_served(
-    job_id: JobId,
-    token: Ulid,
+/// Opens one un-consumed stream per declared input that is not mounted, so peak memory stays
+/// bounded by a chunk, and keeps which source served each reference on the job.
+#[derive(Debug, PartialEq)]
+pub struct LoadInputsOperation {
+    run: RunIdentity,
+    record: Arc<JobRecord>,
+    disk_budget: Option<u64>,
+    pending: VecDeque<InputSelection>,
+    files: Vec<TaskInput>,
     served: BTreeMap<String, SourcePin>,
-) -> StoreCall<JobRecord> {
-    change_job(job_id, move |record| {
-        if record.claim.as_ref().map(|claim| claim.claim_token) != Some(token) {
-            return Err(JobMutationError::TokenMismatch);
-        }
-        let mut changed = false;
-        for input in &mut record.captured_inputs {
-            let pin = served.get(&input.destination_key).cloned();
-            changed |= input.served_by != pin;
-            input.served_by = pin;
-        }
-        Ok(match changed {
-            true => JobMutation::Persist,
-            false => JobMutation::Skip,
-        })
-    })
+    total_bytes: u64,
+    step: LoadStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -478,21 +434,38 @@ struct PendingFile {
     source: StagedSource,
 }
 
-/// Opens one un-consumed stream per declared input that is not mounted, so peak memory stays
-/// bounded by a chunk, and keeps which source served each reference on the job.
-#[derive(Debug, PartialEq)]
-pub struct LoadInputsOperation {
-    run: RunIdentity,
-    record: Arc<JobRecord>,
-    disk_budget: Option<u64>,
-    pending: VecDeque<InputSelection>,
-    files: Vec<TaskInput>,
-    served: BTreeMap<String, SourcePin>,
-    total_bytes: u64,
-    step: LoadStep,
-}
-
 type LoadNext = Result<Next<Vec<TaskInput>>, JobError>;
+
+impl Operation for LoadInputsOperation {
+    type Output = Vec<TaskInput>;
+    type Error = JobError;
+
+    fn first(&mut self) -> LoadNext {
+        self.next_input()
+    }
+
+    fn next(&mut self, result: IoResult) -> LoadNext {
+        match std::mem::replace(&mut self.step, LoadStep::Served) {
+            LoadStep::Source(object, dest_key) => {
+                let source = result.child::<StagedSource, JobError>()??;
+                self.found(object, dest_key, source)
+            }
+            LoadStep::Root { file, binding } => {
+                let root = result.child::<Option<SourceRoot>, IoError>()?;
+                let pin = serving_pin(&binding, root.ok().flatten().as_ref());
+                self.add_file(*file, Some(pin))
+            }
+            LoadStep::Served => {
+                result
+                    .child::<JobRecord, JobMutationError>()?
+                    .map_err(|error| {
+                        JobError::retryable(format!("served sources not kept: {error}"))
+                    })?;
+                Ok(Next::Done(std::mem::take(&mut self.files)))
+            }
+        }
+    }
+}
 
 impl LoadInputsOperation {
     pub fn new(
@@ -618,33 +591,60 @@ impl LoadInputsOperation {
     }
 }
 
-impl Operation for LoadInputsOperation {
-    type Output = Vec<TaskInput>;
-    type Error = JobError;
-
-    fn first(&mut self) -> LoadNext {
-        self.next_input()
+/// The pin of the source that served a reference, with the settings of its source root put
+/// back, so a public source is named by its URL; without its root it stays unnamed.
+pub(super) fn serving_pin(source: &VersionSourceBinding, root: Option<&SourceRoot>) -> SourcePin {
+    let full = root.and_then(|root| RootEntry::hydrate(source, root).ok().flatten());
+    if full.is_none() {
+        warn!("The source root of a served input is missing; its pin names no URL");
     }
+    SourcePin::served(&full.as_ref().unwrap_or(source).descriptor)
+}
 
-    fn next(&mut self, result: IoResult) -> LoadNext {
-        match std::mem::replace(&mut self.step, LoadStep::Served) {
-            LoadStep::Source(object, dest_key) => {
-                let source = result.child::<StagedSource, JobError>()??;
-                self.found(object, dest_key, source)
-            }
-            LoadStep::Root { file, binding } => {
-                let root = result.child::<Option<SourceRoot>, IoError>()?;
-                let pin = serving_pin(&binding, root.ok().flatten().as_ref());
-                self.add_file(*file, Some(pin))
-            }
-            LoadStep::Served => {
-                result
-                    .child::<JobRecord, JobMutationError>()?
-                    .map_err(|error| {
-                        JobError::retryable(format!("served sources not kept: {error}"))
-                    })?;
-                Ok(Next::Done(std::mem::take(&mut self.files)))
-            }
+/// Stores which source served each input of the claim's preparation.
+pub(super) fn keep_served(
+    job_id: JobId,
+    token: Ulid,
+    served: BTreeMap<String, SourcePin>,
+) -> StoreCall<JobRecord> {
+    change_job(job_id, move |record| {
+        if record.claim.as_ref().map(|claim| claim.claim_token) != Some(token) {
+            return Err(JobMutationError::TokenMismatch);
+        }
+        let mut changed = false;
+        for input in &mut record.captured_inputs {
+            let pin = served.get(&input.destination_key).cloned();
+            changed |= input.served_by != pin;
+            input.served_by = pin;
+        }
+        Ok(match changed {
+            true => JobMutation::Persist,
+            false => JobMutation::Skip,
+        })
+    })
+}
+
+/// The creator as admitted: submissions refuse path restricted credentials.
+fn creator_auth(run: &RunIdentity) -> AuthContext {
+    AuthContext {
+        user_id: run.user_id,
+        realm_id: run.realm_id,
+        path_restrictions: None,
+        session: None,
+    }
+}
+
+fn authorize_error(source: &SourceObject, error: SourceReadError) -> JobError {
+    match error {
+        SourceReadError::NotFound => {
+            JobError::permanent(format!("input bucket {} not found", source.bucket))
+        }
+        SourceReadError::Denied => JobError::permanent(format!(
+            "input {}/{} access denied",
+            source.bucket, source.key
+        )),
+        SourceReadError::Unavailable(error) => {
+            JobError::retryable(format!("input authorization failed: {error}"))
         }
     }
 }
