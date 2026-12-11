@@ -50,58 +50,18 @@ pub enum Sent {
     Uncertain(String),
 }
 
-/// Sorts a submission answer: only a holder's reading of the request is a refusal.
-pub fn classify(answer: Result<AcceptedSubmission, SubmitJobError>, family: JobFamilyId) -> Sent {
-    match answer {
-        Ok(accepted) => Sent::Accepted {
-            alias: accepted.job_id,
-            family,
-        },
-        Err(
-            error @ (SubmitJobError::InvalidWorkspace(_)
-            | SubmitJobError::QuotaDenied(_)
-            | SubmitJobError::AuthorityDenied
-            | SubmitJobError::InputDenied(_)),
-        ) => Sent::Refused(error.to_string()),
-        Err(error) => Sent::Uncertain(error.to_string()),
-    }
-}
-
-/// A refusal proves the task was not admitted only for the first send of a submission that
-/// never lost an answer before.
-pub fn decide(attempt: u32, uncertain: bool, sent: Sent) -> SendOutcome {
-    match sent {
-        Sent::Accepted { alias, family } => SendOutcome::Dispatch { alias, family },
-        Sent::Refused(reason) if attempt == 1 && !uncertain => SendOutcome::Fail(reason),
-        Sent::Refused(_) | Sent::Uncertain(_) => SendOutcome::Keep,
-    }
-}
-
-/// The stored spec with the inputs of its pages back in place of the paged ones.
-fn expanded(request: &SubmissionRequest, pages: Vec<InputPage>) -> SendSpec {
-    let entries = spec_entries(pages).map_err(|error| unavailable(error.to_string()));
-    let mut spec = request.spec.clone();
-    spec.inputs.retain(|input| input.source.is_inline());
-    spec.inputs.extend(
-        entries
-            .map_err(CallError)?
-            .into_iter()
-            .map(|(input, _)| input),
-    );
-    Ok(spec)
-}
-
-/// Errors before any send: nothing reached a holder, so the call may be made again.
-fn prepare_error(error: SubmitJobError) -> CallError {
-    CallError(match error {
-        SubmitJobError::InvalidWorkspace(reason) => HostError::new(ErrorKind::Invalid, reason),
-        SubmitJobError::InputDenied(reason) => HostError::new(ErrorKind::Denied, reason),
-        other => unavailable(other.to_string()),
-    })
-}
-
-fn stored(error: StoreError) -> CallError {
-    CallError(unavailable(error.detail()))
+/// Sends the reserved task `work_id` once. The first send prepares its spec, refuses marked
+/// inputs and pages; every later one sends the stored request. Each send is marked with its
+/// targets first, goes to exactly those, and records what the answer proves.
+#[derive(Debug, PartialEq)]
+pub struct SendTask {
+    install: PluginInstall,
+    work_id: Ulid,
+    spec: Option<ExecutionSpec>,
+    node: IngressNode,
+    admit_by: u64,
+    phase: SendPhase,
+    mint: IdMint,
 }
 
 #[derive(Debug, PartialEq)]
@@ -123,22 +83,104 @@ enum SendPhase {
     Record,
 }
 
-/// Sends the reserved task `work_id` once. The first send prepares its spec, refuses marked
-/// inputs and pages; every later one sends the stored request. Each send is marked with its
-/// targets first, goes to exactly those, and records what the answer proves.
-#[derive(Debug, PartialEq)]
-pub struct SendTask {
-    install: PluginInstall,
-    work_id: Ulid,
-    spec: Option<ExecutionSpec>,
-    node: IngressNode,
-    admit_by: u64,
-    phase: SendPhase,
-    mint: IdMint,
-}
-
 type SendNext = Result<Next<()>, CallError>;
 type SendSpec = Result<ExecutionSpec, CallError>;
+
+impl Operation for SendTask {
+    type Output = ();
+    type Error = CallError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> SendNext {
+        let (install_id, work_id) = self.ids();
+        Ok(Next::Call(read_call(vec![task_place(install_id, work_id)])))
+    }
+
+    fn next(&mut self, result: IoResult) -> SendNext {
+        match std::mem::replace(&mut self.phase, SendPhase::Record) {
+            SendPhase::Task => {
+                let [task] = values::<1>(result).map_err(stored)?;
+                let task = task.map(|bytes| decode::<TaskRow>(&bytes)).transpose();
+                let task = task.map_err(stored)?.unwrap_or_default();
+                self.admit_by = match task.request {
+                    Some(_) => task.admit_by,
+                    None => self.node.now_ms.saturating_add(ADMIT_WINDOW_MS),
+                };
+                // Past the deadline nothing is sent; the settle pass proves the outcome.
+                if self.node.now_ms > self.admit_by {
+                    return Ok(Next::Done(()));
+                }
+                self.phase = SendPhase::Config(Box::new(task));
+                let read = GetConfigOperation::new(self.node.realm_id);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            SendPhase::Config(task) => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|error| CallError(unavailable(error.to_string())))?;
+                self.configured(*task, config)
+            }
+            SendPhase::Prepare(config) => {
+                let submission = result.child::<TaskSubmission, SubmitJobError>()?;
+                self.check_marks(*config, submission.map_err(prepare_error)?)
+            }
+            SendPhase::Marks(prepared, versions) => {
+                if result.child::<bool, StoreError>()?.map_err(stored)? {
+                    let marked = HostError::new(ErrorKind::Denied, MARKED);
+                    return Err(CallError(marked));
+                }
+                self.next_mark(prepared, versions)
+            }
+            SendPhase::Pages(prepared) => {
+                let manifest = result.child::<Option<PageManifest>, PageReadError>()?;
+                let manifest =
+                    manifest.map_err(|error| CallError(unavailable(error.to_string())))?;
+                self.paged(prepared, manifest)
+            }
+            SendPhase::Load(prepared) => {
+                let pages = result.child::<Vec<InputPage>, PageReadError>()?;
+                let pages = pages.map_err(|error| CallError(unavailable(error.to_string())))?;
+                let spec = expanded(&prepared.1.request, pages)?;
+                self.screen(prepared, spec)
+            }
+            // A refused resend goes out to no holder; the deadline later proves the outcome.
+            SendPhase::Screen(prepared) => match result.child::<PluginInstall, ScreenError>()? {
+                Ok(_) => {
+                    let (config, submission) = *prepared;
+                    self.mark(config, submission)
+                }
+                Err(ScreenError::Unavailable(reason)) => Err(CallError(unavailable(reason))),
+                Err(refused) => Err(CallError(HostError::new(
+                    ErrorKind::Denied,
+                    refused.to_string(),
+                ))),
+            },
+            SendPhase::Mark(prepared) => {
+                let changed = result.child::<Changed, StoreError>()?.map_err(stored)?;
+                match changed.marked {
+                    Some(marked) => self.send(*prepared, marked),
+                    // The work is no longer reserved: nothing is sent.
+                    None => Ok(Next::Done(())),
+                }
+            }
+            // The recording transaction decides: a resend marked meanwhile makes a refusal of
+            // this attempt prove nothing.
+            SendPhase::Send(family, attempt) => {
+                let answer = result.child::<AcceptedSubmission, SubmitJobError>()?;
+                let sent = classify(answer, family);
+                let record = TaskChange::Sent { attempt, sent };
+                let record = change_call(self.ids(), record, self.node.now_ms);
+                Ok(Next::Call(record))
+            }
+            SendPhase::Record => {
+                result.child::<Changed, StoreError>()?.map_err(stored)?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
 
 impl SendTask {
     /// A first send carries the checked `spec`; a resend sends the stored request.
@@ -312,100 +354,58 @@ impl SendTask {
     }
 }
 
-impl Operation for SendTask {
-    type Output = ();
-    type Error = CallError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
+/// Sorts a submission answer: only a holder's reading of the request is a refusal.
+pub fn classify(answer: Result<AcceptedSubmission, SubmitJobError>, family: JobFamilyId) -> Sent {
+    match answer {
+        Ok(accepted) => Sent::Accepted {
+            alias: accepted.job_id,
+            family,
+        },
+        Err(
+            error @ (SubmitJobError::InvalidWorkspace(_)
+            | SubmitJobError::QuotaDenied(_)
+            | SubmitJobError::AuthorityDenied
+            | SubmitJobError::InputDenied(_)),
+        ) => Sent::Refused(error.to_string()),
+        Err(error) => Sent::Uncertain(error.to_string()),
     }
+}
 
-    fn first(&mut self) -> SendNext {
-        let (install_id, work_id) = self.ids();
-        Ok(Next::Call(read_call(vec![task_place(install_id, work_id)])))
+/// A refusal proves the task was not admitted only for the first send of a submission that
+/// never lost an answer before.
+pub fn decide(attempt: u32, uncertain: bool, sent: Sent) -> SendOutcome {
+    match sent {
+        Sent::Accepted { alias, family } => SendOutcome::Dispatch { alias, family },
+        Sent::Refused(reason) if attempt == 1 && !uncertain => SendOutcome::Fail(reason),
+        Sent::Refused(_) | Sent::Uncertain(_) => SendOutcome::Keep,
     }
+}
 
-    fn next(&mut self, result: IoResult) -> SendNext {
-        match std::mem::replace(&mut self.phase, SendPhase::Record) {
-            SendPhase::Task => {
-                let [task] = values::<1>(result).map_err(stored)?;
-                let task = task.map(|bytes| decode::<TaskRow>(&bytes)).transpose();
-                let task = task.map_err(stored)?.unwrap_or_default();
-                self.admit_by = match task.request {
-                    Some(_) => task.admit_by,
-                    None => self.node.now_ms.saturating_add(ADMIT_WINDOW_MS),
-                };
-                // Past the deadline nothing is sent; the settle pass proves the outcome.
-                if self.node.now_ms > self.admit_by {
-                    return Ok(Next::Done(()));
-                }
-                self.phase = SendPhase::Config(Box::new(task));
-                let read = GetConfigOperation::new(self.node.realm_id);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            SendPhase::Config(task) => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|error| CallError(unavailable(error.to_string())))?;
-                self.configured(*task, config)
-            }
-            SendPhase::Prepare(config) => {
-                let submission = result.child::<TaskSubmission, SubmitJobError>()?;
-                self.check_marks(*config, submission.map_err(prepare_error)?)
-            }
-            SendPhase::Marks(prepared, versions) => {
-                if result.child::<bool, StoreError>()?.map_err(stored)? {
-                    let marked = HostError::new(ErrorKind::Denied, MARKED);
-                    return Err(CallError(marked));
-                }
-                self.next_mark(prepared, versions)
-            }
-            SendPhase::Pages(prepared) => {
-                let manifest = result.child::<Option<PageManifest>, PageReadError>()?;
-                let manifest =
-                    manifest.map_err(|error| CallError(unavailable(error.to_string())))?;
-                self.paged(prepared, manifest)
-            }
-            SendPhase::Load(prepared) => {
-                let pages = result.child::<Vec<InputPage>, PageReadError>()?;
-                let pages = pages.map_err(|error| CallError(unavailable(error.to_string())))?;
-                let spec = expanded(&prepared.1.request, pages)?;
-                self.screen(prepared, spec)
-            }
-            // A refused resend goes out to no holder; the deadline later proves the outcome.
-            SendPhase::Screen(prepared) => match result.child::<PluginInstall, ScreenError>()? {
-                Ok(_) => {
-                    let (config, submission) = *prepared;
-                    self.mark(config, submission)
-                }
-                Err(ScreenError::Unavailable(reason)) => Err(CallError(unavailable(reason))),
-                Err(refused) => Err(CallError(HostError::new(
-                    ErrorKind::Denied,
-                    refused.to_string(),
-                ))),
-            },
-            SendPhase::Mark(prepared) => {
-                let changed = result.child::<Changed, StoreError>()?.map_err(stored)?;
-                match changed.marked {
-                    Some(marked) => self.send(*prepared, marked),
-                    // The work is no longer reserved: nothing is sent.
-                    None => Ok(Next::Done(())),
-                }
-            }
-            // The recording transaction decides: a resend marked meanwhile makes a refusal of
-            // this attempt prove nothing.
-            SendPhase::Send(family, attempt) => {
-                let answer = result.child::<AcceptedSubmission, SubmitJobError>()?;
-                let sent = classify(answer, family);
-                let record = TaskChange::Sent { attempt, sent };
-                let record = change_call(self.ids(), record, self.node.now_ms);
-                Ok(Next::Call(record))
-            }
-            SendPhase::Record => {
-                result.child::<Changed, StoreError>()?.map_err(stored)?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
+/// The stored spec with the inputs of its pages back in place of the paged ones.
+fn expanded(request: &SubmissionRequest, pages: Vec<InputPage>) -> SendSpec {
+    let entries = spec_entries(pages).map_err(|error| unavailable(error.to_string()));
+    let mut spec = request.spec.clone();
+    spec.inputs.retain(|input| input.source.is_inline());
+    spec.inputs.extend(
+        entries
+            .map_err(CallError)?
+            .into_iter()
+            .map(|(input, _)| input),
+    );
+    Ok(spec)
+}
+
+/// Errors before any send: nothing reached a holder, so the call may be made again.
+fn prepare_error(error: SubmitJobError) -> CallError {
+    CallError(match error {
+        SubmitJobError::InvalidWorkspace(reason) => HostError::new(ErrorKind::Invalid, reason),
+        SubmitJobError::InputDenied(reason) => HostError::new(ErrorKind::Denied, reason),
+        other => unavailable(other.to_string()),
+    })
+}
+
+fn stored(error: StoreError) -> CallError {
+    CallError(unavailable(error.detail()))
 }
 
 #[cfg(test)]
