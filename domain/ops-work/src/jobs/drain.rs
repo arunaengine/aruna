@@ -86,20 +86,6 @@ impl From<IoError> for DrainError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum DrainStep {
-    DuePage,
-    DueDrop(&'static str),
-    DueRecord { key: Key, job_id: JobId },
-    DueClaim { key: Key, job_id: JobId },
-    LeasePage,
-    LeaseDrop,
-    Requeue { ts: u64, job_id: JobId },
-    LeaseOrphan,
-    DueHead,
-    LeaseHead(Option<Duration>),
-}
-
 /// Claims due jobs within each class's budget and re-queues expired leases. Only records owned
 /// by `owner_node_id` are claimed: a JobId executes on its immutable owner. A job whose class is
 /// saturated is skipped without a write, since claiming it would only release it again.
@@ -120,40 +106,99 @@ pub struct DrainJobsOperation {
     lease_pages: u8,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum DrainStep {
+    DuePage,
+    DueDrop(&'static str),
+    DueRecord { key: Key, job_id: JobId },
+    DueClaim { key: Key, job_id: JobId },
+    LeasePage,
+    LeaseDrop,
+    Requeue { ts: u64, job_id: JobId },
+    LeaseOrphan,
+    DueHead,
+    LeaseHead(Option<Duration>),
+}
+
 type DrainNext = Result<Next<JobDrainResult>, DrainError>;
 
-fn drop_row(key: Key) -> IoCall {
-    let row = (SCHEDULE_INDEX_KEYSPACE, key);
-    IoCall::child(RowBatch::delete(vec![row]))
-}
+impl Operation for DrainJobsOperation {
+    type Output = JobDrainResult;
+    type Error = DrainError;
 
-fn delay(ts: u64, now_ms: u64) -> Duration {
-    Duration::from_millis(ts.saturating_sub(now_ms))
-}
-
-/// A reconciled attempt keeps its expired lease row, which would pin the lease head at zero;
-/// floor only an already-due head, a future one fires on time.
-fn lease_delay(ts: u64, now_ms: u64) -> Duration {
-    let raw = delay(ts, now_ms);
-    if raw.is_zero() {
-        JOB_RECONCILE_REARM
-    } else {
-        raw
+    fn first(&mut self) -> DrainNext {
+        if self.budget.is_empty() {
+            self.result.deferred_saturated = true;
+            return self.sweep();
+        }
+        self.due_page(None)
     }
-}
 
-fn min_delay(due: Option<Duration>, lease: Option<Duration>) -> Option<Duration> {
-    match (due, lease) {
-        (Some(due), Some(lease)) => Some(due.min(lease)),
-        (due, None) => due,
-        (None, lease) => lease,
+    fn next(&mut self, result: IoResult) -> DrainNext {
+        match std::mem::replace(&mut self.step, DrainStep::DuePage) {
+            DrainStep::DuePage => {
+                let page = result.child::<SchedulePage, JobMutationError>()?;
+                self.due_paged(page)
+            }
+            DrainStep::DueDrop(failure) => match result.child::<(), JobMutationError>()? {
+                Ok(()) => self.next_due(),
+                Err(error) => self.stop(failure, error),
+            },
+            DrainStep::DueRecord { key, job_id } => {
+                match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(Some(record)) => self.due_record(key, job_id, record),
+                    // Orphaned index row (record gone or quarantined): drop it so it cannot
+                    // pin the drain timer at zero forever.
+                    Ok(None) => self.drop_due(key, "Failed to drop orphaned job due index row"),
+                    Err(error) => {
+                        warn!(job_id = %job_id, error = %error, "Failed to read due job");
+                        self.result.retry_after_error = true;
+                        self.read_heads()
+                    }
+                }
+            }
+            DrainStep::DueClaim { key, job_id } => {
+                let outcome = result.child::<ClaimOutcome, JobMutationError>()?;
+                self.claimed(key, job_id, outcome)
+            }
+            DrainStep::LeasePage => match result.child::<SchedulePage, JobMutationError>()? {
+                Ok((mut rows, next)) => {
+                    rows.reverse();
+                    self.rows = rows;
+                    self.next_page = next;
+                    self.scan_leases()
+                }
+                Err(error) => self.stop("Failed to scan expired job leases", error),
+            },
+            DrainStep::LeaseDrop => match result.child::<(), JobMutationError>()? {
+                Ok(()) => self.scan_leases(),
+                Err(error) => self.stop("Failed to scan expired job leases", error),
+            },
+            DrainStep::Requeue { ts, job_id } => {
+                let outcome = result.child::<RequeueOutcome, JobMutationError>()?;
+                self.requeued(ts, job_id, outcome)
+            }
+            DrainStep::LeaseOrphan => match result.child::<(), JobMutationError>()? {
+                Ok(()) => self.next_requeue(),
+                Err(error) => self.stop("Failed to drop orphaned job lease index row", error),
+            },
+            DrainStep::DueHead => match schedule_head(result)? {
+                Ok(head) => {
+                    let due = head.map(|(ts, _)| delay(ts, self.now_ms));
+                    let lease = first_schedule_entry(LEASE_INDEX_PREFIX);
+                    self.call(DrainStep::LeaseHead(due), IoCall::child(lease))
+                }
+                Err(error) => self.heads_failed(error),
+            },
+            DrainStep::LeaseHead(due) => match schedule_head(result)? {
+                Ok(head) => {
+                    let lease = head.map(|(ts, _)| lease_delay(ts, self.now_ms));
+                    Self::finish(self.take_result(), min_delay(due, lease))
+                }
+                Err(error) => self.heads_failed(error),
+            },
+        }
     }
-}
-
-type ScheduleHead = Result<Option<(u64, JobId)>, JobMutationError>;
-
-fn schedule_head(result: IoResult) -> Result<ScheduleHead, IoError> {
-    result.child::<Option<(u64, JobId)>, JobMutationError>()
 }
 
 impl DrainJobsOperation {
@@ -388,96 +433,11 @@ impl DrainJobsOperation {
     }
 }
 
-impl Operation for DrainJobsOperation {
-    type Output = JobDrainResult;
-    type Error = DrainError;
-
-    fn first(&mut self) -> DrainNext {
-        if self.budget.is_empty() {
-            self.result.deferred_saturated = true;
-            return self.sweep();
-        }
-        self.due_page(None)
-    }
-
-    fn next(&mut self, result: IoResult) -> DrainNext {
-        match std::mem::replace(&mut self.step, DrainStep::DuePage) {
-            DrainStep::DuePage => {
-                let page = result.child::<SchedulePage, JobMutationError>()?;
-                self.due_paged(page)
-            }
-            DrainStep::DueDrop(failure) => match result.child::<(), JobMutationError>()? {
-                Ok(()) => self.next_due(),
-                Err(error) => self.stop(failure, error),
-            },
-            DrainStep::DueRecord { key, job_id } => {
-                match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(Some(record)) => self.due_record(key, job_id, record),
-                    // Orphaned index row (record gone or quarantined): drop it so it cannot
-                    // pin the drain timer at zero forever.
-                    Ok(None) => self.drop_due(key, "Failed to drop orphaned job due index row"),
-                    Err(error) => {
-                        warn!(job_id = %job_id, error = %error, "Failed to read due job");
-                        self.result.retry_after_error = true;
-                        self.read_heads()
-                    }
-                }
-            }
-            DrainStep::DueClaim { key, job_id } => {
-                let outcome = result.child::<ClaimOutcome, JobMutationError>()?;
-                self.claimed(key, job_id, outcome)
-            }
-            DrainStep::LeasePage => match result.child::<SchedulePage, JobMutationError>()? {
-                Ok((mut rows, next)) => {
-                    rows.reverse();
-                    self.rows = rows;
-                    self.next_page = next;
-                    self.scan_leases()
-                }
-                Err(error) => self.stop("Failed to scan expired job leases", error),
-            },
-            DrainStep::LeaseDrop => match result.child::<(), JobMutationError>()? {
-                Ok(()) => self.scan_leases(),
-                Err(error) => self.stop("Failed to scan expired job leases", error),
-            },
-            DrainStep::Requeue { ts, job_id } => {
-                let outcome = result.child::<RequeueOutcome, JobMutationError>()?;
-                self.requeued(ts, job_id, outcome)
-            }
-            DrainStep::LeaseOrphan => match result.child::<(), JobMutationError>()? {
-                Ok(()) => self.next_requeue(),
-                Err(error) => self.stop("Failed to drop orphaned job lease index row", error),
-            },
-            DrainStep::DueHead => match schedule_head(result)? {
-                Ok(head) => {
-                    let due = head.map(|(ts, _)| delay(ts, self.now_ms));
-                    let lease = first_schedule_entry(LEASE_INDEX_PREFIX);
-                    self.call(DrainStep::LeaseHead(due), IoCall::child(lease))
-                }
-                Err(error) => self.heads_failed(error),
-            },
-            DrainStep::LeaseHead(due) => match schedule_head(result)? {
-                Ok(head) => {
-                    let lease = head.map(|(ts, _)| lease_delay(ts, self.now_ms));
-                    Self::finish(self.take_result(), min_delay(due, lease))
-                }
-                Err(error) => self.heads_failed(error),
-            },
-        }
-    }
-}
-
 /// Moves the drain timer up to the earliest `due/` or `lease/` head; never later.
 #[derive(Debug, PartialEq)]
 pub struct DrainTimerOperation {
     now_ms: u64,
     due: Option<Option<Duration>>,
-}
-
-impl DrainTimerOperation {
-    pub fn new(now_ms: u64) -> Self {
-        Self { now_ms, due: None }
-    }
 }
 
 impl Operation for DrainTimerOperation {
@@ -515,6 +475,46 @@ impl Operation for DrainTimerOperation {
             calls: vec![IoCall::Effect(Box::new(timer))],
         })
     }
+}
+
+impl DrainTimerOperation {
+    pub fn new(now_ms: u64) -> Self {
+        Self { now_ms, due: None }
+    }
+}
+
+type ScheduleHead = Result<Option<(u64, JobId)>, JobMutationError>;
+
+fn drop_row(key: Key) -> IoCall {
+    let row = (SCHEDULE_INDEX_KEYSPACE, key);
+    IoCall::child(RowBatch::delete(vec![row]))
+}
+
+fn delay(ts: u64, now_ms: u64) -> Duration {
+    Duration::from_millis(ts.saturating_sub(now_ms))
+}
+
+/// A reconciled attempt keeps its expired lease row, which would pin the lease head at zero;
+/// floor only an already-due head, a future one fires on time.
+fn lease_delay(ts: u64, now_ms: u64) -> Duration {
+    let raw = delay(ts, now_ms);
+    if raw.is_zero() {
+        JOB_RECONCILE_REARM
+    } else {
+        raw
+    }
+}
+
+fn min_delay(due: Option<Duration>, lease: Option<Duration>) -> Option<Duration> {
+    match (due, lease) {
+        (Some(due), Some(lease)) => Some(due.min(lease)),
+        (due, None) => due,
+        (None, lease) => lease,
+    }
+}
+
+fn schedule_head(result: IoResult) -> Result<ScheduleHead, IoError> {
+    result.child::<Option<(u64, JobId)>, JobMutationError>()
 }
 
 #[cfg(test)]
