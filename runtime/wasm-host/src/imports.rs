@@ -86,33 +86,42 @@ impl Session {
     }
 }
 
-fn unknown(message: &str) -> calls::HostError {
-    calls::HostError::new(calls::ErrorKind::UnknownOutcome, message)
-}
-
-fn fields_len(fields: &[calls::Field]) -> usize {
-    fields.iter().map(|f| f.name.len() + f.value.len()).sum()
-}
-
-fn field_bytes(fields: &[calls::Field]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(fields_len(fields) + fields.len() * 16);
-    for field in fields {
-        for part in [&field.name, &field.value] {
-            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            out.extend_from_slice(part.as_bytes());
-        }
-    }
-    out
-}
-
-fn method_name(method: Method) -> &'static str {
-    match method {
-        Method::Get => "GET",
-        Method::Head => "HEAD",
-        Method::Post => "POST",
-        Method::Put => "PUT",
-        Method::Patch => "PATCH",
-        Method::Delete => "DELETE",
+impl Session {
+    /// A service request as the broker gets it, its size, and its intent when it may change
+    /// remote state.
+    fn outbound(&mut self, request: services::Request) -> (usize, Effect, SendRequest) {
+        let (query, headers) = (node_fields(request.query), node_fields(request.headers));
+        let size = request.service.len()
+            + request.path.len()
+            + fields_len(&query)
+            + fields_len(&headers)
+            + request.body.len();
+        let mutating = !matches!(request.method, Method::Get | Method::Head);
+        let intent = mutating.then(|| {
+            let parts: [&[u8]; 6] = [
+                request.service.as_bytes(),
+                method_name(request.method).as_bytes(),
+                request.path.as_bytes(),
+                &field_bytes(&query),
+                &field_bytes(&headers),
+                &request.body,
+            ];
+            Intent::new(self.next_ordinal(), &parts)
+        });
+        let effect = match &intent {
+            Some(intent) => Effect::Write(intent.clone()),
+            None => Effect::Read,
+        };
+        let outbound = SendRequest {
+            connection: request.service,
+            method: request.method.into(),
+            path: request.path,
+            query,
+            headers,
+            body: request.body,
+            intent,
+        };
+        (size, effect, outbound)
     }
 }
 
@@ -583,25 +592,6 @@ impl jobs::Host for Session {
     }
 }
 
-fn status_size(status: &calls::JobStatus) -> usize {
-    let texts = [&status.id, &status.kind, &status.path, &status.state];
-    let optional = [&status.message, &status.version, &status.report];
-    let body = status.reply_body.as_ref().map_or(0, Vec::len);
-    let fixed: usize = texts.iter().map(|text| text.len()).sum();
-    let rest: usize = optional
-        .iter()
-        .map(|text| text.as_ref().map_or(0, String::len))
-        .sum();
-    fixed + rest + body + fields_len(&status.reply_headers) + 16
-}
-
-fn page_size(page: &calls::ObjectPage) -> usize {
-    let items: usize = (page.objects.iter())
-        .map(|object| object.path.len() + object.version.len() + 8)
-        .sum();
-    items + page.cursor.as_ref().map_or(0, String::len)
-}
-
 impl services::Host for Session {
     async fn send(
         &mut self,
@@ -619,45 +609,6 @@ impl services::Host for Session {
         )
         .await
         .map(|reply| reply.map(Response::from))
-    }
-}
-
-impl Session {
-    /// A service request as the broker gets it, its size, and its intent when it may change
-    /// remote state.
-    fn outbound(&mut self, request: services::Request) -> (usize, Effect, SendRequest) {
-        let (query, headers) = (node_fields(request.query), node_fields(request.headers));
-        let size = request.service.len()
-            + request.path.len()
-            + fields_len(&query)
-            + fields_len(&headers)
-            + request.body.len();
-        let mutating = !matches!(request.method, Method::Get | Method::Head);
-        let intent = mutating.then(|| {
-            let parts: [&[u8]; 6] = [
-                request.service.as_bytes(),
-                method_name(request.method).as_bytes(),
-                request.path.as_bytes(),
-                &field_bytes(&query),
-                &field_bytes(&headers),
-                &request.body,
-            ];
-            Intent::new(self.next_ordinal(), &parts)
-        });
-        let effect = match &intent {
-            Some(intent) => Effect::Write(intent.clone()),
-            None => Effect::Read,
-        };
-        let outbound = SendRequest {
-            connection: request.service,
-            method: request.method.into(),
-            path: request.path,
-            query,
-            headers,
-            body: request.body,
-            intent,
-        };
-        (size, effect, outbound)
     }
 }
 
@@ -772,3 +723,52 @@ impl log::Host for Session {
 }
 
 impl types::Host for Session {}
+
+fn unknown(message: &str) -> calls::HostError {
+    calls::HostError::new(calls::ErrorKind::UnknownOutcome, message)
+}
+
+fn fields_len(fields: &[calls::Field]) -> usize {
+    fields.iter().map(|f| f.name.len() + f.value.len()).sum()
+}
+
+fn field_bytes(fields: &[calls::Field]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fields_len(fields) + fields.len() * 16);
+    for field in fields {
+        for part in [&field.name, &field.value] {
+            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part.as_bytes());
+        }
+    }
+    out
+}
+
+fn method_name(method: Method) -> &'static str {
+    match method {
+        Method::Get => "GET",
+        Method::Head => "HEAD",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Patch => "PATCH",
+        Method::Delete => "DELETE",
+    }
+}
+
+fn status_size(status: &calls::JobStatus) -> usize {
+    let texts = [&status.id, &status.kind, &status.path, &status.state];
+    let optional = [&status.message, &status.version, &status.report];
+    let body = status.reply_body.as_ref().map_or(0, Vec::len);
+    let fixed: usize = texts.iter().map(|text| text.len()).sum();
+    let rest: usize = optional
+        .iter()
+        .map(|text| text.as_ref().map_or(0, String::len))
+        .sum();
+    fixed + rest + body + fields_len(&status.reply_headers) + 16
+}
+
+fn page_size(page: &calls::ObjectPage) -> usize {
+    let items: usize = (page.objects.iter())
+        .map(|object| object.path.len() + object.version.len() + 8)
+        .sum();
+    items + page.cursor.as_ref().map_or(0, String::len)
+}
