@@ -87,93 +87,6 @@ pub struct MetadataDrainResult {
     pub next_due_after: Option<Duration>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct CompletedMaterializationJob {
-    job_key: Vec<u8>,
-    document_job_key: Option<Vec<u8>>,
-    status: Option<MaterializationStatusRecord>,
-    iri_index_writes: Vec<(&'static str, ByteView, ByteView)>,
-    /// Older IRI index and data link rows of the document that this materialization replaces.
-    link_deletes: Vec<(&'static str, ByteView)>,
-    raw_state_write: Option<(&'static str, ByteView, ByteView)>,
-    validation_write: Option<(&'static str, ByteView, ByteView)>,
-    sync: Option<CompletedMaterializationSync>,
-    /// A merge renders the whole merged graph, so its raw state stays valid under a newer status.
-    merge: bool,
-    /// The capture mark the job wrote; the finish that stores the graph marks it ready.
-    capture: Option<CaptureMark>,
-}
-
-impl CompletedMaterializationJob {
-    /// A job that ends without graph rows, with the status it leaves, if any.
-    fn without_rows(job_key: Vec<u8>, document_job_key: Vec<u8>, status: Option<Status>) -> Self {
-        Self {
-            job_key,
-            document_job_key: Some(document_job_key),
-            status,
-            iri_index_writes: Vec::new(),
-            link_deletes: Vec::new(),
-            raw_state_write: None,
-            validation_write: None,
-            sync: None,
-            merge: false,
-            capture: None,
-        }
-    }
-}
-
-type Status = MaterializationStatusRecord;
-
-#[derive(Debug, Clone, PartialEq)]
-struct CompletedMaterializationSync {
-    graph_iri: String,
-    peers: Vec<NodeId>,
-}
-
-/// The outcome of one job attempt, resolved together in the per-batch finish
-/// transaction so a batch of failures costs one transaction, not one each.
-#[derive(Clone, Debug, PartialEq)]
-enum FinishedMaterializationJob {
-    Completed(CompletedMaterializationJob),
-    Rescheduled {
-        job_key: Vec<u8>,
-        job: MetadataMaterializationRecord,
-        status: MaterializationStatusRecord,
-        /// Waits for causal dependencies still in transit, so it retries soon.
-        waiting: bool,
-        /// A merge that later events never make obsolete.
-        merge: bool,
-    },
-    Parked {
-        job_key: Vec<u8>,
-        job: MetadataMaterializationRecord,
-        status: MaterializationStatusRecord,
-    },
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct MaterializationGroupOutcome {
-    finished: Vec<FinishedMaterializationJob>,
-    processed: usize,
-    craqle_elapsed: Duration,
-    error: Option<MetadataMaterializationError>,
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct MaterializationBatchTimings {
-    processed: usize,
-    groups: usize,
-    craqle_elapsed: Duration,
-    finish_elapsed: Duration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MaterializationJobObsolescence {
-    Live,
-    Final,
-    RetryAdvanced,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum MetadataMaterializationError {
     #[error(transparent)]
@@ -237,12 +150,6 @@ pub struct NextTimerOperation {
     now_ms: u64,
 }
 
-impl NextTimerOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 impl Operation for NextTimerOperation {
     type Output = Option<Duration>;
     type Error = MetadataMaterializationError;
@@ -269,6 +176,12 @@ impl Operation for NextTimerOperation {
     }
 }
 
+impl NextTimerOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// The graph groups one drain finishes at once on a host with `cores` logical cores: half of
 /// them, so capacity stays for foreground create and validation traffic.
 pub fn group_concurrency(cores: usize) -> usize {
@@ -277,16 +190,6 @@ pub fn group_concurrency(cores: usize) -> usize {
 
 /// The cores a caller assumes when the host cannot tell how many logical cores it offers.
 pub const UNKNOWN_CORES: usize = 4;
-
-#[derive(Debug, PartialEq)]
-enum BatchStage {
-    Scan,
-    Groups,
-    Commit,
-    Sync(CompletedMaterializationSync),
-    Timer,
-    Captures,
-}
 
 /// One drain pass: materializes the due jobs one document group at a time, `concurrency`
 /// groups at once, then settles them in finish transactions of a bounded size.
@@ -308,6 +211,91 @@ pub struct MaterializationBatchOperation {
     syncs: VecDeque<CompletedMaterializationSync>,
     first_error: Option<MetadataMaterializationError>,
     stage: BatchStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum BatchStage {
+    Scan,
+    Groups,
+    Commit,
+    Sync(CompletedMaterializationSync),
+    Timer,
+    Captures,
+}
+
+impl Operation for MaterializationBatchOperation {
+    type Output = MetadataDrainResult;
+    type Error = MetadataMaterializationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> MaterializationTurn<MetadataDrainResult> {
+        self.started_ms = self.now_ms;
+        let scan = DueJobsOperation::new(self.now_ms, MATERIALIZATION_BATCH_SIZE);
+        Ok(Next::Call(IoCall::child(scan)))
+    }
+
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<MetadataDrainResult> {
+        match std::mem::replace(&mut self.stage, BatchStage::Scan) {
+            BatchStage::Scan => {
+                let (jobs, has_more_due, next_due_ms) =
+                    result.child::<DueJobs, MetadataMaterializationError>()??;
+                self.scan_ms = self.now_ms.saturating_sub(self.started_ms);
+                self.has_more_due = has_more_due;
+                self.next_due_ms = next_due_ms;
+                self.groups(jobs)
+            }
+            BatchStage::Groups => {
+                let finished = self.collect(result);
+                self.finish_started_ms = self.now_ms;
+                self.syncs = dedupe_graph_syncs(&finished).into();
+                let mut finished = finished.into_iter().peekable();
+                while finished.peek().is_some() {
+                    let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
+                    self.chunks.push_back(chunk.collect());
+                }
+                self.finish()
+            }
+            BatchStage::Commit => match result.child::<(), MetadataMaterializationError>() {
+                Ok(Ok(())) => self.finish(),
+                Ok(Err(error)) => self.finish_failed(error),
+                Err(error) => self.finish_failed(error.into()),
+            },
+            // Each sync runs detached without a slot limit, so the drain never waits for one.
+            BatchStage::Sync(sync) => match result.event() {
+                Ok(Event::Task(TaskEvent::BackgroundStarted { started: true })) => self.sync(),
+                other => {
+                    warn!(event = ?other, graph_iri = %sync.graph_iri, "Unexpected metadata graph sync result after materialization");
+                    self.sync()
+                }
+            },
+            BatchStage::Timer => {
+                match result.event() {
+                    Ok(Event::Task(TaskEvent::Error { message, .. })) => {
+                        warn!(%message, "Failed to arm the repository link queue")
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Failed to arm the repository link queue"),
+                }
+                self.stage = BatchStage::Captures;
+                Ok(Next::Call(IoCall::from(schedule_capture_drain())))
+            }
+            // The capture marks stay until the drain took the snapshots, so a missed arming
+            // only waits for the next one or the restart.
+            BatchStage::Captures => {
+                match result.event() {
+                    Ok(Event::Task(TaskEvent::Error { message, .. })) => {
+                        warn!(%message, "Failed to arm the Git capture drain")
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Failed to arm the Git capture drain"),
+                }
+                self.summary()
+            }
+        }
+    }
 }
 
 impl MaterializationBatchOperation {
@@ -489,79 +477,91 @@ impl MaterializationBatchOperation {
     }
 }
 
-impl Operation for MaterializationBatchOperation {
-    type Output = MetadataDrainResult;
-    type Error = MetadataMaterializationError;
+#[derive(Clone, Debug, PartialEq)]
+struct CompletedMaterializationJob {
+    job_key: Vec<u8>,
+    document_job_key: Option<Vec<u8>>,
+    status: Option<MaterializationStatusRecord>,
+    iri_index_writes: Vec<(&'static str, ByteView, ByteView)>,
+    /// Older IRI index and data link rows of the document that this materialization replaces.
+    link_deletes: Vec<(&'static str, ByteView)>,
+    raw_state_write: Option<(&'static str, ByteView, ByteView)>,
+    validation_write: Option<(&'static str, ByteView, ByteView)>,
+    sync: Option<CompletedMaterializationSync>,
+    /// A merge renders the whole merged graph, so its raw state stays valid under a newer status.
+    merge: bool,
+    /// The capture mark the job wrote; the finish that stores the graph marks it ready.
+    capture: Option<CaptureMark>,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> MaterializationTurn<MetadataDrainResult> {
-        self.started_ms = self.now_ms;
-        let scan = DueJobsOperation::new(self.now_ms, MATERIALIZATION_BATCH_SIZE);
-        Ok(Next::Call(IoCall::child(scan)))
-    }
-
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<MetadataDrainResult> {
-        match std::mem::replace(&mut self.stage, BatchStage::Scan) {
-            BatchStage::Scan => {
-                let (jobs, has_more_due, next_due_ms) =
-                    result.child::<DueJobs, MetadataMaterializationError>()??;
-                self.scan_ms = self.now_ms.saturating_sub(self.started_ms);
-                self.has_more_due = has_more_due;
-                self.next_due_ms = next_due_ms;
-                self.groups(jobs)
-            }
-            BatchStage::Groups => {
-                let finished = self.collect(result);
-                self.finish_started_ms = self.now_ms;
-                self.syncs = dedupe_graph_syncs(&finished).into();
-                let mut finished = finished.into_iter().peekable();
-                while finished.peek().is_some() {
-                    let chunk = finished.by_ref().take(MATERIALIZATION_FINISH_CHUNK);
-                    self.chunks.push_back(chunk.collect());
-                }
-                self.finish()
-            }
-            BatchStage::Commit => match result.child::<(), MetadataMaterializationError>() {
-                Ok(Ok(())) => self.finish(),
-                Ok(Err(error)) => self.finish_failed(error),
-                Err(error) => self.finish_failed(error.into()),
-            },
-            // Each sync runs detached without a slot limit, so the drain never waits for one.
-            BatchStage::Sync(sync) => match result.event() {
-                Ok(Event::Task(TaskEvent::BackgroundStarted { started: true })) => self.sync(),
-                other => {
-                    warn!(event = ?other, graph_iri = %sync.graph_iri, "Unexpected metadata graph sync result after materialization");
-                    self.sync()
-                }
-            },
-            BatchStage::Timer => {
-                match result.event() {
-                    Ok(Event::Task(TaskEvent::Error { message, .. })) => {
-                        warn!(%message, "Failed to arm the repository link queue")
-                    }
-                    Ok(_) => {}
-                    Err(error) => warn!(%error, "Failed to arm the repository link queue"),
-                }
-                self.stage = BatchStage::Captures;
-                Ok(Next::Call(IoCall::from(schedule_capture_drain())))
-            }
-            // The capture marks stay until the drain took the snapshots, so a missed arming
-            // only waits for the next one or the restart.
-            BatchStage::Captures => {
-                match result.event() {
-                    Ok(Event::Task(TaskEvent::Error { message, .. })) => {
-                        warn!(%message, "Failed to arm the Git capture drain")
-                    }
-                    Ok(_) => {}
-                    Err(error) => warn!(%error, "Failed to arm the Git capture drain"),
-                }
-                self.summary()
-            }
+impl CompletedMaterializationJob {
+    /// A job that ends without graph rows, with the status it leaves, if any.
+    fn without_rows(job_key: Vec<u8>, document_job_key: Vec<u8>, status: Option<Status>) -> Self {
+        Self {
+            job_key,
+            document_job_key: Some(document_job_key),
+            status,
+            iri_index_writes: Vec::new(),
+            link_deletes: Vec::new(),
+            raw_state_write: None,
+            validation_write: None,
+            sync: None,
+            merge: false,
+            capture: None,
         }
     }
+}
+
+type Status = MaterializationStatusRecord;
+
+#[derive(Debug, Clone, PartialEq)]
+struct CompletedMaterializationSync {
+    graph_iri: String,
+    peers: Vec<NodeId>,
+}
+
+/// The outcome of one job attempt, resolved together in the per-batch finish
+/// transaction so a batch of failures costs one transaction, not one each.
+#[derive(Clone, Debug, PartialEq)]
+enum FinishedMaterializationJob {
+    Completed(CompletedMaterializationJob),
+    Rescheduled {
+        job_key: Vec<u8>,
+        job: MetadataMaterializationRecord,
+        status: MaterializationStatusRecord,
+        /// Waits for causal dependencies still in transit, so it retries soon.
+        waiting: bool,
+        /// A merge that later events never make obsolete.
+        merge: bool,
+    },
+    Parked {
+        job_key: Vec<u8>,
+        job: MetadataMaterializationRecord,
+        status: MaterializationStatusRecord,
+    },
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct MaterializationGroupOutcome {
+    finished: Vec<FinishedMaterializationJob>,
+    processed: usize,
+    craqle_elapsed: Duration,
+    error: Option<MetadataMaterializationError>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct MaterializationBatchTimings {
+    processed: usize,
+    groups: usize,
+    craqle_elapsed: Duration,
+    finish_elapsed: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaterializationJobObsolescence {
+    Live,
+    Final,
+    RetryAdvanced,
 }
 
 fn elapsed(started_ms: u64, now_ms: u64) -> Duration {
@@ -776,6 +776,53 @@ struct CommitFinishOperation {
     stage: CommitStage,
 }
 
+impl Operation for CommitFinishOperation {
+    type Output = ();
+    type Error = MetadataMaterializationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> MaterializationTurn<()> {
+        let statuses = self
+            .documents
+            .iter()
+            .map(|document_id| status_read(*document_id));
+        let dead_letters = (self.parked.iter()).map(|(document_id, event_id)| {
+            let key = dead_letter_key(*document_id, *event_id);
+            (DEAD_LETTER_KEYSPACE, key)
+        });
+        let sequences = (self.captures.iter()).map(|document_id| {
+            let key = ByteView::from(document_id.to_bytes().to_vec());
+            (CAPTURE_SEQUENCE_KEYSPACE, key)
+        });
+        let reads: Vec<_> = statuses.chain(dead_letters).chain(sequences).collect();
+        if reads.is_empty() {
+            return self.plan(Vec::new());
+        }
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<()> {
+        match self.stage {
+            CommitStage::Read => self.plan(result.values()?),
+            CommitStage::Written => {
+                result.done()?;
+                self.delete()
+            }
+            CommitStage::Deleted => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
+
 impl CommitFinishOperation {
     fn new(finished: Vec<FinishedMaterializationJob>) -> Self {
         let documents = finished.iter().map(finished_document_id).collect();
@@ -850,53 +897,6 @@ impl CommitFinishOperation {
         }
         self.stage = CommitStage::Deleted;
         Ok(Next::Call(IoCall::Delete(deletes)))
-    }
-}
-
-impl Operation for CommitFinishOperation {
-    type Output = ();
-    type Error = MetadataMaterializationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> MaterializationTurn<()> {
-        let statuses = self
-            .documents
-            .iter()
-            .map(|document_id| status_read(*document_id));
-        let dead_letters = (self.parked.iter()).map(|(document_id, event_id)| {
-            let key = dead_letter_key(*document_id, *event_id);
-            (DEAD_LETTER_KEYSPACE, key)
-        });
-        let sequences = (self.captures.iter()).map(|document_id| {
-            let key = ByteView::from(document_id.to_bytes().to_vec());
-            (CAPTURE_SEQUENCE_KEYSPACE, key)
-        });
-        let reads: Vec<_> = statuses.chain(dead_letters).chain(sequences).collect();
-        if reads.is_empty() {
-            return self.plan(Vec::new());
-        }
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<()> {
-        match self.stage {
-            CommitStage::Read => self.plan(result.values()?),
-            CommitStage::Written => {
-                result.done()?;
-                self.delete()
-            }
-            CommitStage::Deleted => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
     }
 }
 
@@ -1045,6 +1045,30 @@ struct JobGroupOperation {
     stage: GroupStage,
 }
 
+impl Operation for JobGroupOperation {
+    type Output = MaterializationGroupOutcome;
+    type Error = MetadataMaterializationError;
+
+    fn first(&mut self) -> MaterializationTurn<MaterializationGroupOutcome> {
+        let Some(document_id) = self.jobs.front().map(|(_, job)| job.document_id) else {
+            return self.done();
+        };
+        Ok(Next::Call(IoCall::child(GroupJobsOperation::new(
+            document_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<MaterializationGroupOutcome> {
+        match self.step(result) {
+            Err(error) => {
+                self.outcome.error = Some(error);
+                self.done()
+            }
+            turn => turn,
+        }
+    }
+}
+
 impl JobGroupOperation {
     fn new(jobs: ScannedJobs, node: GitNode) -> Self {
         Self {
@@ -1124,30 +1148,6 @@ impl JobGroupOperation {
     }
 }
 
-impl Operation for JobGroupOperation {
-    type Output = MaterializationGroupOutcome;
-    type Error = MetadataMaterializationError;
-
-    fn first(&mut self) -> MaterializationTurn<MaterializationGroupOutcome> {
-        let Some(document_id) = self.jobs.front().map(|(_, job)| job.document_id) else {
-            return self.done();
-        };
-        Ok(Next::Call(IoCall::child(GroupJobsOperation::new(
-            document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<MaterializationGroupOutcome> {
-        match self.step(result) {
-            Err(error) => {
-                self.outcome.error = Some(error);
-                self.done()
-            }
-            turn => turn,
-        }
-    }
-}
-
 /// Everything a document's group needs to order its own events: its queued jobs
 /// and its status, loaded once instead of once per event.
 #[derive(Debug, Default, PartialEq)]
@@ -1171,33 +1171,6 @@ struct GroupJobsOperation {
     group: GroupJobs,
     malformed: Vec<(&'static str, ByteView)>,
     stage: LoadStage,
-}
-
-impl GroupJobsOperation {
-    fn new(document_id: Ulid) -> Self {
-        Self {
-            document_id,
-            group: GroupJobs::default(),
-            malformed: Vec::new(),
-            stage: LoadStage::Status,
-        }
-    }
-
-    fn page(&mut self, after: Option<Key>) -> MaterializationTurn<GroupJobs> {
-        self.stage = LoadStage::Page;
-        Ok(Next::Call(IoCall::Page {
-            space: DOCUMENT_JOB_KEYSPACE,
-            prefix: Key::from(document_job_prefix(self.document_id)),
-            after,
-            limit: MATERIALIZATION_PAGE_SIZE,
-        }))
-    }
-
-    fn loaded(&mut self) -> MaterializationTurn<GroupJobs> {
-        let mut group = std::mem::take(&mut self.group);
-        group.pending.sort_by_key(|job| job.event_id);
-        Ok(Next::Done(group))
-    }
 }
 
 impl Operation for GroupJobsOperation {
@@ -1245,6 +1218,33 @@ impl Operation for GroupJobsOperation {
                 self.loaded()
             }
         }
+    }
+}
+
+impl GroupJobsOperation {
+    fn new(document_id: Ulid) -> Self {
+        Self {
+            document_id,
+            group: GroupJobs::default(),
+            malformed: Vec::new(),
+            stage: LoadStage::Status,
+        }
+    }
+
+    fn page(&mut self, after: Option<Key>) -> MaterializationTurn<GroupJobs> {
+        self.stage = LoadStage::Page;
+        Ok(Next::Call(IoCall::Page {
+            space: DOCUMENT_JOB_KEYSPACE,
+            prefix: Key::from(document_job_prefix(self.document_id)),
+            after,
+            limit: MATERIALIZATION_PAGE_SIZE,
+        }))
+    }
+
+    fn loaded(&mut self) -> MaterializationTurn<GroupJobs> {
+        let mut group = std::mem::take(&mut self.group);
+        group.pending.sort_by_key(|job| job.event_id);
+        Ok(Next::Done(group))
     }
 }
 
