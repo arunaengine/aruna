@@ -192,6 +192,51 @@ pub struct ExpireResultsOperation {
 type Turn = Result<Next<ExpiryOutcome>, ResultExpiryError>;
 type PurgeOutcomes = Vec<(MembershipQuery, PurgeOutcome)>;
 
+impl Operation for ExpireResultsOperation {
+    type Output = ExpiryOutcome;
+    type Error = ResultExpiryError;
+
+    fn first(&mut self) -> Turn {
+        Ok(Next::Call(IoCall::Page {
+            space: RESULT_EXPIRY_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: self.after.clone(),
+            limit: EXPIRY_PAGE,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Page) {
+            Step::Page => self.page_read(result.page()?),
+            Step::Close(key) => {
+                let intent = result.child::<Option<ResultIntent>, ResultExpiryError>()??;
+                self.closed(key, intent)
+            }
+            Step::Bucket(key, intent, version_id) => {
+                let info = match result.child::<BucketInfo, GetBucketError>()? {
+                    Ok(info) => Some(info),
+                    Err(GetBucketError::NotFound) => None,
+                    Err(error) => {
+                        warn!(%error, "A query result bucket could not be read");
+                        self.outcome.kept += 1;
+                        return self.next_intent();
+                    }
+                };
+                self.bucket_read(key, intent, version_id, info)
+            }
+            Step::Purge(key) => {
+                let outcome = result.child::<PurgeOutcomes, PurgeVersionsError>()?;
+                self.purged(key, outcome)
+            }
+            Step::Drop => {
+                result.done()?;
+                self.outcome.expired += 1;
+                self.next_intent()
+            }
+        }
+    }
+}
+
 impl ExpireResultsOperation {
     pub fn new(
         now_ms: u64,
@@ -315,51 +360,6 @@ impl ExpireResultsOperation {
         ];
         self.step = Step::Drop;
         Ok(Next::Call(IoCall::Delete(deletes)))
-    }
-}
-
-impl Operation for ExpireResultsOperation {
-    type Output = ExpiryOutcome;
-    type Error = ResultExpiryError;
-
-    fn first(&mut self) -> Turn {
-        Ok(Next::Call(IoCall::Page {
-            space: RESULT_EXPIRY_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: self.after.clone(),
-            limit: EXPIRY_PAGE,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Page) {
-            Step::Page => self.page_read(result.page()?),
-            Step::Close(key) => {
-                let intent = result.child::<Option<ResultIntent>, ResultExpiryError>()??;
-                self.closed(key, intent)
-            }
-            Step::Bucket(key, intent, version_id) => {
-                let info = match result.child::<BucketInfo, GetBucketError>()? {
-                    Ok(info) => Some(info),
-                    Err(GetBucketError::NotFound) => None,
-                    Err(error) => {
-                        warn!(%error, "A query result bucket could not be read");
-                        self.outcome.kept += 1;
-                        return self.next_intent();
-                    }
-                };
-                self.bucket_read(key, intent, version_id, info)
-            }
-            Step::Purge(key) => {
-                let outcome = result.child::<PurgeOutcomes, PurgeVersionsError>()?;
-                self.purged(key, outcome)
-            }
-            Step::Drop => {
-                result.done()?;
-                self.outcome.expired += 1;
-                self.next_intent()
-            }
-        }
     }
 }
 
