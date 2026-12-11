@@ -35,60 +35,6 @@ pub struct StageAdmin {
     pub bucket: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdminStep {
-    Authorize,
-    Authority,
-    Work,
-    Done,
-}
-
-/// Admits a bucket admin with permitted copy access on the bucket, then reads its authority.
-#[derive(Debug, PartialEq)]
-struct AdminGate {
-    step: AdminStep,
-    grant: Option<VfsGrant>,
-}
-
-impl AdminGate {
-    fn new() -> Self {
-        Self {
-            step: AdminStep::Authorize,
-            grant: None,
-        }
-    }
-
-    fn first(admin: &StageAdmin) -> IoCall {
-        let request = VfsRequest::new(VfsAccess::Copy, &admin.bucket, None);
-        authorize_call(&admin.context, request)
-    }
-
-    /// The grant, then the bucket and authority rows that name its admins.
-    fn authorized(&mut self, admin: &StageAdmin, result: IoResult) -> Result<IoCall, VfsError> {
-        let grant = grant_of(result)?;
-        let reads = authority_keys(&admin.bucket, admin.context.realm_id, grant.bucket.group_id);
-        self.grant = Some(grant);
-        self.step = AdminStep::Authority;
-        Ok(IoCall::Read(reads))
-    }
-
-    fn admitted(&mut self, admin: &StageAdmin, result: IoResult) -> Result<BucketScope, VfsError> {
-        let grant = self.grant.as_ref().ok_or(VfsError::Denied)?;
-        let values = result.values()?;
-        let state = parse_authority(
-            keyed(&values),
-            admin.context.realm_id,
-            grant.bucket.group_id,
-        )
-        .map_err(|_| VfsError::Denied)?;
-        if !state.admins.contains(&grant.owner) {
-            return Err(VfsError::Denied);
-        }
-        self.step = AdminStep::Work;
-        Ok(BucketScope::new(&admin.bucket, grant.incarnation))
-    }
-}
-
 /// Lists the retained stages of the current bucket incarnation, a page at a time.
 #[derive(Debug, PartialEq)]
 pub struct ListStagesOperation {
@@ -243,17 +189,6 @@ pub struct PublishedStage {
     pub key: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StagePublishStep {
-    Gate,
-    Stage,
-    Target,
-    Prepare,
-    Open,
-    Put,
-    Done,
-}
-
 /// Publishes a retained stage as an admin: admits the target write, prepares quota and routing,
 /// streams the sealed checkpoint directly from the file server adapter, writes the object and
 /// deletes the retained row in one transaction, then queues live replication and drops the file.
@@ -266,6 +201,80 @@ pub struct PublishStageOperation {
     stage: Option<(NfsStageRecord, Value)>,
     target_grant: Option<VfsGrant>,
     prepared: Option<PreparedPut>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagePublishStep {
+    Gate,
+    Stage,
+    Target,
+    Prepare,
+    Open,
+    Put,
+    Done,
+}
+
+impl Operation for PublishStageOperation {
+    type Output = PublishedStage;
+    type Error = VfsError;
+
+    fn first(&mut self) -> Result<Next<PublishedStage>, VfsError> {
+        Ok(Next::Call(AdminGate::first(&self.input.admin)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PublishedStage>, VfsError> {
+        match (self.step, self.gate.step) {
+            (StagePublishStep::Gate, AdminStep::Authorize) => {
+                Ok(Next::Call(self.gate.authorized(&self.input.admin, result)?))
+            }
+            (StagePublishStep::Gate, _) => {
+                let scope = self.gate.admitted(&self.input.admin, result)?;
+                let key = VfsKey::RetainedStage(scope.clone(), self.input.stage_id);
+                self.scope = Some(scope);
+                self.step = StagePublishStep::Stage;
+                Ok(Next::Call(state_read(&[key])?))
+            }
+            (StagePublishStep::Stage, _) => self.stage_read(result),
+            (StagePublishStep::Target, _) => self.target_admitted(result),
+            (StagePublishStep::Prepare, _) => self.prepared(result),
+            (StagePublishStep::Open, _) => self.opened(result),
+            (StagePublishStep::Put, _) => {
+                match result.child::<PutObjectResult, PutObjectError>()? {
+                    Ok(written) => {
+                        self.step = StagePublishStep::Done;
+                        let (stage, _) = self.stage.as_ref().ok_or(VfsError::Conflict)?;
+                        let grant = self.target_grant.as_ref().ok_or(VfsError::Conflict)?;
+                        let key = self.destination(stage);
+                        let remove = vfs_call(VfsEffect::RemoveCheckpoint {
+                            stage_id: stage.stage_id,
+                            generation: stage.generation,
+                        });
+                        let complete = CompletePutOperation::new(CompletePutInput {
+                            realm_id: self.input.admin.context.realm_id,
+                            node_id: self.input.admin.context.node_id,
+                            auth: grant.context.clone(),
+                            group_id: grant.bucket.group_id,
+                            bucket: self.input.admin.bucket.clone(),
+                            key: key.clone(),
+                            version_id: written.version_id,
+                            size_bytes: stage.logical_size,
+                        });
+                        Ok(Next::Then {
+                            output: PublishedStage {
+                                version_id: written.version_id,
+                                key,
+                            },
+                            calls: vec![IoCall::Sync, remove, IoCall::child(complete)],
+                        })
+                    }
+                    Err(error) => {
+                        Err(refusal(&error).unwrap_or(VfsError::Unavailable(error.to_string())))
+                    }
+                }
+            }
+            (StagePublishStep::Done, _) => Err(VfsError::Conflict),
+        }
+    }
 }
 
 impl PublishStageOperation {
@@ -373,69 +382,6 @@ impl PublishStageOperation {
     }
 }
 
-impl Operation for PublishStageOperation {
-    type Output = PublishedStage;
-    type Error = VfsError;
-
-    fn first(&mut self) -> Result<Next<PublishedStage>, VfsError> {
-        Ok(Next::Call(AdminGate::first(&self.input.admin)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PublishedStage>, VfsError> {
-        match (self.step, self.gate.step) {
-            (StagePublishStep::Gate, AdminStep::Authorize) => {
-                Ok(Next::Call(self.gate.authorized(&self.input.admin, result)?))
-            }
-            (StagePublishStep::Gate, _) => {
-                let scope = self.gate.admitted(&self.input.admin, result)?;
-                let key = VfsKey::RetainedStage(scope.clone(), self.input.stage_id);
-                self.scope = Some(scope);
-                self.step = StagePublishStep::Stage;
-                Ok(Next::Call(state_read(&[key])?))
-            }
-            (StagePublishStep::Stage, _) => self.stage_read(result),
-            (StagePublishStep::Target, _) => self.target_admitted(result),
-            (StagePublishStep::Prepare, _) => self.prepared(result),
-            (StagePublishStep::Open, _) => self.opened(result),
-            (StagePublishStep::Put, _) => {
-                match result.child::<PutObjectResult, PutObjectError>()? {
-                    Ok(written) => {
-                        self.step = StagePublishStep::Done;
-                        let (stage, _) = self.stage.as_ref().ok_or(VfsError::Conflict)?;
-                        let grant = self.target_grant.as_ref().ok_or(VfsError::Conflict)?;
-                        let key = self.destination(stage);
-                        let remove = vfs_call(VfsEffect::RemoveCheckpoint {
-                            stage_id: stage.stage_id,
-                            generation: stage.generation,
-                        });
-                        let complete = CompletePutOperation::new(CompletePutInput {
-                            realm_id: self.input.admin.context.realm_id,
-                            node_id: self.input.admin.context.node_id,
-                            auth: grant.context.clone(),
-                            group_id: grant.bucket.group_id,
-                            bucket: self.input.admin.bucket.clone(),
-                            key: key.clone(),
-                            version_id: written.version_id,
-                            size_bytes: stage.logical_size,
-                        });
-                        Ok(Next::Then {
-                            output: PublishedStage {
-                                version_id: written.version_id,
-                                key,
-                            },
-                            calls: vec![IoCall::Sync, remove, IoCall::child(complete)],
-                        })
-                    }
-                    Err(error) => {
-                        Err(refusal(&error).unwrap_or(VfsError::Unavailable(error.to_string())))
-                    }
-                }
-            }
-            (StagePublishStep::Done, _) => Err(VfsError::Conflict),
-        }
-    }
-}
-
 /// Reads one retained stage record for the current bucket incarnation as a bucket admin.
 #[derive(Debug, PartialEq)]
 pub struct GetStageOperation {
@@ -508,6 +454,60 @@ impl Operation for LiveStageOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Option<NfsStageRecord>>, VfsError> {
         let [row] = aruna_core::rows::values::<1>(result)?;
         Ok(Next::Done(record_of::<NfsStageRecord>(row.as_ref())?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdminStep {
+    Authorize,
+    Authority,
+    Work,
+    Done,
+}
+
+/// Admits a bucket admin with permitted copy access on the bucket, then reads its authority.
+#[derive(Debug, PartialEq)]
+struct AdminGate {
+    step: AdminStep,
+    grant: Option<VfsGrant>,
+}
+
+impl AdminGate {
+    fn new() -> Self {
+        Self {
+            step: AdminStep::Authorize,
+            grant: None,
+        }
+    }
+
+    fn first(admin: &StageAdmin) -> IoCall {
+        let request = VfsRequest::new(VfsAccess::Copy, &admin.bucket, None);
+        authorize_call(&admin.context, request)
+    }
+
+    /// The grant, then the bucket and authority rows that name its admins.
+    fn authorized(&mut self, admin: &StageAdmin, result: IoResult) -> Result<IoCall, VfsError> {
+        let grant = grant_of(result)?;
+        let reads = authority_keys(&admin.bucket, admin.context.realm_id, grant.bucket.group_id);
+        self.grant = Some(grant);
+        self.step = AdminStep::Authority;
+        Ok(IoCall::Read(reads))
+    }
+
+    fn admitted(&mut self, admin: &StageAdmin, result: IoResult) -> Result<BucketScope, VfsError> {
+        let grant = self.grant.as_ref().ok_or(VfsError::Denied)?;
+        let values = result.values()?;
+        let state = parse_authority(
+            keyed(&values),
+            admin.context.realm_id,
+            grant.bucket.group_id,
+        )
+        .map_err(|_| VfsError::Denied)?;
+        if !state.admins.contains(&grant.owner) {
+            return Err(VfsError::Denied);
+        }
+        self.step = AdminStep::Work;
+        Ok(BucketScope::new(&admin.bucket, grant.incarnation))
     }
 }
 
