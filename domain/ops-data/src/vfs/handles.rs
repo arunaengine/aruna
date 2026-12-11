@@ -216,14 +216,6 @@ pub fn row_state(row: Option<VfsHandleRow>) -> Result<LiveHandle, VfsError> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResolveStep {
-    Row,
-    Instance,
-    Proof,
-    Probe,
-}
-
 /// Resolves a handle id and validates it against storage: a live binding whose proof still
 /// holds, or a detached instance that still has opens. Reads only.
 #[derive(Debug, PartialEq)]
@@ -232,6 +224,33 @@ pub struct ResolveHandleOperation {
     handle_id: u64,
     step: ResolveStep,
     live: Option<LiveHandle>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveStep {
+    Row,
+    Instance,
+    Proof,
+    Probe,
+}
+
+impl Operation for ResolveHandleOperation {
+    type Output = HandleState;
+    type Error = VfsError;
+
+    fn first(&mut self) -> Result<Next<HandleState>, VfsError> {
+        let key = VfsKey::Handle(self.scope.clone(), self.handle_id);
+        Ok(Next::Call(state_read(&[key])?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<HandleState>, VfsError> {
+        match self.step {
+            ResolveStep::Row => self.row_read(result),
+            ResolveStep::Instance => self.instance_read(result),
+            ResolveStep::Proof => self.proof_read(result),
+            ResolveStep::Probe => self.probed(result),
+        }
+    }
 }
 
 impl ResolveHandleOperation {
@@ -308,25 +327,6 @@ impl ResolveHandleOperation {
     }
 }
 
-impl Operation for ResolveHandleOperation {
-    type Output = HandleState;
-    type Error = VfsError;
-
-    fn first(&mut self) -> Result<Next<HandleState>, VfsError> {
-        let key = VfsKey::Handle(self.scope.clone(), self.handle_id);
-        Ok(Next::Call(state_read(&[key])?))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<HandleState>, VfsError> {
-        match self.step {
-            ResolveStep::Row => self.row_read(result),
-            ResolveStep::Instance => self.instance_read(result),
-            ResolveStep::Proof => self.proof_read(result),
-            ResolveStep::Probe => self.probed(result),
-        }
-    }
-}
-
 /// The facts a new handle row is allocated under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandleClaim {
@@ -349,13 +349,6 @@ pub struct HandleAllocation {
     pub exclusive_create: Option<ExclusiveCreate>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClaimStep {
-    Rows,
-    Existing,
-    Written,
-}
-
 /// Allocates or finds the handle of a name in one write transaction that reads the forward
 /// and reverse rows and the observed identity, so a stale row never attaches to a new life.
 #[derive(Clone, Debug, PartialEq)]
@@ -367,6 +360,50 @@ pub(crate) struct ClaimHandleOperation {
     existing: Option<u64>,
     allocated: Option<HandleAllocation>,
     now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimStep {
+    Rows,
+    Existing,
+    Written,
+}
+
+impl Operation for ClaimHandleOperation {
+    type Output = HandleAllocation;
+    type Error = VfsError;
+
+    fn first(&mut self) -> Result<Next<HandleAllocation>, VfsError> {
+        let scope = &self.claim.scope;
+        let rows = [
+            VfsKey::Name(scope.clone(), self.claim.key.clone()),
+            VfsKey::Boot,
+        ];
+        let IoCall::Read(mut reads) = state_read(&rows)? else {
+            return Err(VfsError::Conflict);
+        };
+        let proof = proof_key(&self.claim.key, &self.claim.identity);
+        reads.extend(name_reads(&scope.bucket, &proof)?);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<HandleAllocation>, VfsError> {
+        match self.step {
+            ClaimStep::Rows => self.rows_read(result),
+            ClaimStep::Existing => self.existing_read(result),
+            ClaimStep::Written => {
+                result.done()?;
+                self.allocated
+                    .take()
+                    .map(Next::Done)
+                    .ok_or(VfsError::Conflict)
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl ClaimHandleOperation {
@@ -468,51 +505,6 @@ impl ClaimHandleOperation {
     }
 }
 
-impl Operation for ClaimHandleOperation {
-    type Output = HandleAllocation;
-    type Error = VfsError;
-
-    fn first(&mut self) -> Result<Next<HandleAllocation>, VfsError> {
-        let scope = &self.claim.scope;
-        let rows = [
-            VfsKey::Name(scope.clone(), self.claim.key.clone()),
-            VfsKey::Boot,
-        ];
-        let IoCall::Read(mut reads) = state_read(&rows)? else {
-            return Err(VfsError::Conflict);
-        };
-        let proof = proof_key(&self.claim.key, &self.claim.identity);
-        reads.extend(name_reads(&scope.bucket, &proof)?);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<HandleAllocation>, VfsError> {
-        match self.step {
-            ClaimStep::Rows => self.rows_read(result),
-            ClaimStep::Existing => self.existing_read(result),
-            ClaimStep::Written => {
-                result.done()?;
-                self.allocated
-                    .take()
-                    .map(Next::Done)
-                    .ok_or(VfsError::Conflict)
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AllocateStep {
-    Permit,
-    Change,
-    Claim,
-    Synced,
-}
-
 /// Allocates a handle lazily: under the namespace permit, one transaction guards the rows and
 /// the observed identity, and a sync makes the id durable before it is returned.
 #[derive(Debug, PartialEq)]
@@ -524,25 +516,12 @@ pub struct AllocateHandleOperation {
     now_ms: u64,
 }
 
-impl AllocateHandleOperation {
-    pub fn new(claim: HandleClaim) -> Self {
-        Self {
-            claim,
-            step: AllocateStep::Permit,
-            held: Held::default(),
-            allocation: None,
-            now_ms: 0,
-        }
-    }
-
-    fn call(
-        &mut self,
-        step: AllocateStep,
-        call: IoCall,
-    ) -> Result<Next<HandleAllocation>, VfsError> {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocateStep {
+    Permit,
+    Change,
+    Claim,
+    Synced,
 }
 
 impl Operation for AllocateHandleOperation {
@@ -601,6 +580,27 @@ impl Operation for AllocateHandleOperation {
     }
 }
 
+impl AllocateHandleOperation {
+    pub fn new(claim: HandleClaim) -> Self {
+        Self {
+            claim,
+            step: AllocateStep::Permit,
+            held: Held::default(),
+            allocation: None,
+            now_ms: 0,
+        }
+    }
+
+    fn call(
+        &mut self,
+        step: AllocateStep,
+        call: IoCall,
+    ) -> Result<Next<HandleAllocation>, VfsError> {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+}
+
 /// The rows that retire `handle_id`: its tombstone, its cookie's old position and the
 /// removal of its reverse row when `name` still holds it.
 pub(crate) fn retire_rows(
@@ -646,13 +646,6 @@ pub fn position_key(live: &LiveHandle) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetireStep {
-    Rows,
-    Written,
-    Deleted,
-}
-
 /// Retires one live handle row in one write transaction, unless it changed meanwhile.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RetireRowOperation {
@@ -663,6 +656,47 @@ pub(crate) struct RetireRowOperation {
     now_ms: u64,
     step: RetireStep,
     deletes: Vec<(&'static str, Key)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetireStep {
+    Rows,
+    Written,
+    Deleted,
+}
+
+impl Operation for RetireRowOperation {
+    type Output = bool;
+    type Error = VfsError;
+
+    fn first(&mut self) -> Result<Next<bool>, VfsError> {
+        let rows = [
+            VfsKey::Handle(self.scope.clone(), self.handle_id),
+            VfsKey::Name(self.scope.clone(), self.expected.key.clone()),
+        ];
+        Ok(Next::Call(state_read(&rows)?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, VfsError> {
+        match self.step {
+            RetireStep::Rows => self.rows_read(result),
+            RetireStep::Written => {
+                result.done()?;
+                self.step = RetireStep::Deleted;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            RetireStep::Deleted => {
+                result.done()?;
+                Ok(Next::Done(true))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl RetireRowOperation {
@@ -704,47 +738,6 @@ impl RetireRowOperation {
     }
 }
 
-impl Operation for RetireRowOperation {
-    type Output = bool;
-    type Error = VfsError;
-
-    fn first(&mut self) -> Result<Next<bool>, VfsError> {
-        let rows = [
-            VfsKey::Handle(self.scope.clone(), self.handle_id),
-            VfsKey::Name(self.scope.clone(), self.expected.key.clone()),
-        ];
-        Ok(Next::Call(state_read(&rows)?))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, VfsError> {
-        match self.step {
-            RetireStep::Rows => self.rows_read(result),
-            RetireStep::Written => {
-                result.done()?;
-                self.step = RetireStep::Deleted;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            RetireStep::Deleted => {
-                result.done()?;
-                Ok(Next::Done(true))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PermitStep {
-    Permit,
-    Child,
-    Synced,
-}
-
 /// Retires a handle under the namespace permit: stale when its object is gone, expired when
 /// a directory exists but its continuity is unknown. Answers whether the row changed.
 #[derive(Debug, PartialEq)]
@@ -755,21 +748,11 @@ pub struct RetireHandleOperation {
     retired: bool,
 }
 
-impl RetireHandleOperation {
-    pub fn new(
-        scope: BucketScope,
-        handle_id: u64,
-        expected: LiveHandle,
-        reason: RetireReason,
-        now_ms: u64,
-    ) -> Self {
-        Self {
-            row: RetireRowOperation::new(scope, handle_id, expected, reason, now_ms),
-            step: PermitStep::Permit,
-            held: Held::default(),
-            retired: false,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermitStep {
+    Permit,
+    Child,
+    Synced,
 }
 
 impl Operation for RetireHandleOperation {
@@ -807,6 +790,23 @@ impl Operation for RetireHandleOperation {
 
     fn abort(&mut self) -> Vec<IoCall> {
         self.held.release()
+    }
+}
+
+impl RetireHandleOperation {
+    pub fn new(
+        scope: BucketScope,
+        handle_id: u64,
+        expected: LiveHandle,
+        reason: RetireReason,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            row: RetireRowOperation::new(scope, handle_id, expected, reason, now_ms),
+            step: PermitStep::Permit,
+            held: Held::default(),
+            retired: false,
+        }
     }
 }
 
@@ -912,27 +912,6 @@ pub struct VfsListing {
     pub sequence: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ListStep {
-    Authorize,
-    Cookie,
-    CookieHandle,
-    Staged,
-    Page,
-    Check,
-    Descendant,
-}
-
-/// A denial hides one entry; any other failure ends the listing.
-fn hidden(error: VfsError) -> Result<(), VfsError> {
-    match error {
-        VfsError::Denied | VfsError::CrossExport => Ok(()),
-        error => Err(error),
-    }
-}
-
-type ListTurn = Result<Next<VfsListing>, VfsError>;
-
 /// Lists one directory: live S3 admission of `s3.ListObjectsV2`, one page of staged names,
 /// then one visible page in exact key order. Every entry is admitted on its own, so a hidden
 /// child adds no name, size or directory.
@@ -955,6 +934,46 @@ pub struct VfsListOperation {
     descendants: BTreeMap<String, Vec<String>>,
     /// The staged keys still to try for the directory being checked.
     probes: VecDeque<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListStep {
+    Authorize,
+    Cookie,
+    CookieHandle,
+    Staged,
+    Page,
+    Check,
+    Descendant,
+}
+
+type ListTurn = Result<Next<VfsListing>, VfsError>;
+
+impl Operation for VfsListOperation {
+    type Output = VfsListing;
+    type Error = VfsError;
+
+    fn first(&mut self) -> ListTurn {
+        let bucket = (self.request.context.bucket_scope())
+            .ok_or(VfsError::Denied)?
+            .0;
+        let mut request = VfsRequest::new(VfsAccess::List, bucket, None);
+        request.prefix = Some(self.prefix());
+        let call = authorize_call(&self.request.context, request);
+        self.call(ListStep::Authorize, call)
+    }
+
+    fn next(&mut self, result: IoResult) -> ListTurn {
+        match self.step {
+            ListStep::Authorize => self.authorized(result),
+            ListStep::Cookie => self.cookie_read(result),
+            ListStep::CookieHandle => self.handle_read(result),
+            ListStep::Staged => self.staged_read(result),
+            ListStep::Page => self.page_read(result),
+            ListStep::Check => self.checked(result),
+            ListStep::Descendant => self.descendant_checked(result),
+        }
+    }
 }
 
 impl VfsListOperation {
@@ -1355,6 +1374,14 @@ impl VfsListOperation {
     }
 }
 
+/// A denial hides one entry; any other failure ends the listing.
+fn hidden(error: VfsError) -> Result<(), VfsError> {
+    match error {
+        VfsError::Denied | VfsError::CrossExport => Ok(()),
+        error => Err(error),
+    }
+}
+
 fn directory_entry(name: &str, staged: bool) -> VfsEntry {
     VfsEntry {
         name: name.to_string(),
@@ -1363,32 +1390,5 @@ fn directory_entry(name: &str, staged: bool) -> VfsEntry {
         version_id: None,
         handle_id: None,
         staged,
-    }
-}
-
-impl Operation for VfsListOperation {
-    type Output = VfsListing;
-    type Error = VfsError;
-
-    fn first(&mut self) -> ListTurn {
-        let bucket = (self.request.context.bucket_scope())
-            .ok_or(VfsError::Denied)?
-            .0;
-        let mut request = VfsRequest::new(VfsAccess::List, bucket, None);
-        request.prefix = Some(self.prefix());
-        let call = authorize_call(&self.request.context, request);
-        self.call(ListStep::Authorize, call)
-    }
-
-    fn next(&mut self, result: IoResult) -> ListTurn {
-        match self.step {
-            ListStep::Authorize => self.authorized(result),
-            ListStep::Cookie => self.cookie_read(result),
-            ListStep::CookieHandle => self.handle_read(result),
-            ListStep::Staged => self.staged_read(result),
-            ListStep::Page => self.page_read(result),
-            ListStep::Check => self.checked(result),
-            ListStep::Descendant => self.descendant_checked(result),
-        }
     }
 }
