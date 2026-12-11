@@ -203,14 +203,6 @@ pub struct PreparedRows {
     pub rows: PageRows,
 }
 
-/// What the page does with one entry, decided against the head inside the transaction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EntryPlan {
-    Register,
-    Unchanged,
-    Kept,
-}
-
 pub fn guard_reads(input: &PageImportInput) -> Result<Vec<(KeySpace, Key)>, ConversionError> {
     let connector = &input.connector;
     let reads = vec![
@@ -234,12 +226,6 @@ pub fn guard_reads(input: &PageImportInput) -> Result<Vec<(KeySpace, Key)>, Conv
         reads.push(crate::s3::watch_entry(&input.bucket, &entry.target_key)?);
     }
     Ok(reads)
-}
-
-fn head_keys(input: &PageImportInput) -> Result<Vec<Vec<u8>>, ConversionError> {
-    (input.entries.iter())
-        .map(|entry| BlobHeadKey::new(&input.bucket, &entry.target_key).to_bytes())
-        .collect()
 }
 
 /// One read of the head rows between the page's smallest and largest key; `None` for an
@@ -378,64 +364,6 @@ pub fn version_reads(
     Ok(reads)
 }
 
-/// A head of this connector's file with the same observation is kept as it is. Any other head
-/// written after the job started, the same file's included, is newer than the listing.
-fn plan_entry(
-    input: &PageImportInput,
-    job_created_ms: u64,
-    entry: &PageEntry,
-    head: Option<&CurrentVersionPointer>,
-    version: Option<&BlobVersion>,
-) -> EntryPlan {
-    let (Some(head), Some(version)) = (head, version) else {
-        return EntryPlan::Register;
-    };
-    if let BlobVersionState::Reference {
-        source,
-        cached_metadata,
-        ..
-    } = &version.state
-        && source.connector_id == Some(input.connector.connector_id)
-        && source.descriptor.source_path == entry.source_path
-        && same_observation(input, entry, (source, cached_metadata))
-        // An import naming no further sources leaves those a key has.
-        && (entry.mirrors.is_empty() || source.mirrors == entry.mirrors)
-        && version.metadata.len() == entry.metadata.len()
-        && (entry.metadata.iter()).all(|(key, value)| version.metadata.get(key) == Some(value))
-    {
-        return EntryPlan::Unchanged;
-    }
-    match head.version_id.timestamp_ms() >= job_created_ms {
-        true => EntryPlan::Kept,
-        false => EntryPlan::Register,
-    }
-}
-
-/// Whether an import saw the file as stored: equal validators, or, when there are none to
-/// compare, as with a size from a table row, the identical observation of the same source.
-fn same_observation(
-    input: &PageImportInput,
-    entry: &PageEntry,
-    (source, stored): (&VersionSourceBinding, &SourceMetadata),
-) -> bool {
-    if stored.compare(&entry.observation) == ObservationMatch::Same {
-        return true;
-    }
-    // A changed connector endpoint or root binds the file anew, so it is no longer unchanged.
-    let connector = &input.connector;
-    let binding = build_source_binding(
-        StagingStrategy::Reference,
-        connector,
-        &entry.observation,
-        entry.source_path.clone(),
-        Some(input.node_id),
-        Some(connector.connector_id),
-    );
-    let first = source.source_at(0);
-    stored == &entry.observation
-        && first.is_some_and(|first| RootEntry::same_source(&first, &binding))
-}
-
 /// Builds the page's rows: versions, heads and connector reference rows of new entries,
 /// the checkpoint with the page's outcome, and the caller's own job rows.
 pub fn page_rows(
@@ -538,12 +466,84 @@ pub fn page_rows(
     })
 }
 
+/// What the page does with one entry, decided against the head inside the transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryPlan {
+    Register,
+    Unchanged,
+    Kept,
+}
+
 /// The rows that register one entry and its inventory change in a distributed bucket.
 type EntryRows = (
     Vec<(KeySpace, Key, Value)>,
     Option<InventoryChange>,
     Option<([u8; 32], SourceRoot)>,
 );
+
+fn head_keys(input: &PageImportInput) -> Result<Vec<Vec<u8>>, ConversionError> {
+    (input.entries.iter())
+        .map(|entry| BlobHeadKey::new(&input.bucket, &entry.target_key).to_bytes())
+        .collect()
+}
+
+/// A head of this connector's file with the same observation is kept as it is. Any other head
+/// written after the job started, the same file's included, is newer than the listing.
+fn plan_entry(
+    input: &PageImportInput,
+    job_created_ms: u64,
+    entry: &PageEntry,
+    head: Option<&CurrentVersionPointer>,
+    version: Option<&BlobVersion>,
+) -> EntryPlan {
+    let (Some(head), Some(version)) = (head, version) else {
+        return EntryPlan::Register;
+    };
+    if let BlobVersionState::Reference {
+        source,
+        cached_metadata,
+        ..
+    } = &version.state
+        && source.connector_id == Some(input.connector.connector_id)
+        && source.descriptor.source_path == entry.source_path
+        && same_observation(input, entry, (source, cached_metadata))
+        // An import naming no further sources leaves those a key has.
+        && (entry.mirrors.is_empty() || source.mirrors == entry.mirrors)
+        && version.metadata.len() == entry.metadata.len()
+        && (entry.metadata.iter()).all(|(key, value)| version.metadata.get(key) == Some(value))
+    {
+        return EntryPlan::Unchanged;
+    }
+    match head.version_id.timestamp_ms() >= job_created_ms {
+        true => EntryPlan::Kept,
+        false => EntryPlan::Register,
+    }
+}
+
+/// Whether an import saw the file as stored: equal validators, or, when there are none to
+/// compare, as with a size from a table row, the identical observation of the same source.
+fn same_observation(
+    input: &PageImportInput,
+    entry: &PageEntry,
+    (source, stored): (&VersionSourceBinding, &SourceMetadata),
+) -> bool {
+    if stored.compare(&entry.observation) == ObservationMatch::Same {
+        return true;
+    }
+    // A changed connector endpoint or root binds the file anew, so it is no longer unchanged.
+    let connector = &input.connector;
+    let binding = build_source_binding(
+        StagingStrategy::Reference,
+        connector,
+        &entry.observation,
+        entry.source_path.clone(),
+        Some(input.node_id),
+        Some(connector.connector_id),
+    );
+    let first = source.source_at(0);
+    stored == &entry.observation
+        && first.is_some_and(|first| RootEntry::same_source(&first, &binding))
+}
 
 fn register_rows(
     input: &PageImportInput,
