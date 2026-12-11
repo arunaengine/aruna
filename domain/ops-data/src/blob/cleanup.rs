@@ -82,32 +82,12 @@ pub struct BlobCleanupOutcome {
     pub more: bool,
 }
 
-/// What one drain pass did with a row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RowOutcome {
-    Done,
-    Failed,
-    /// Not finished, but nothing went wrong: the row waits for a later pass.
-    Kept,
-}
-
-impl From<bool> for RowOutcome {
-    fn from(done: bool) -> Self {
-        match done {
-            true => Self::Done,
-            false => Self::Failed,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DrainStep {
-    Cursor,
-    Page,
-    Backend(Key, Box<BlobCleanupWork>),
-    Work(Key),
-    Deleted,
-    Stored,
+#[derive(Debug, Default, PartialEq)]
+pub struct UploadSweepOutcome {
+    pub aborted: usize,
+    pub failed: usize,
+    /// Completion receipts past their time that the sweep dropped.
+    pub receipts: usize,
 }
 
 /// Pages through the whole queue so persistently failing rows cannot starve the rows behind
@@ -122,6 +102,73 @@ pub struct ProcessCleanupOperation {
     last: Option<Key>,
     more: Option<Key>,
     seen: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum DrainStep {
+    Cursor,
+    Page,
+    Backend(Key, Box<BlobCleanupWork>),
+    Work(Key),
+    Deleted,
+    Stored,
+}
+
+impl Operation for ProcessCleanupOperation {
+    type Output = BlobCleanupOutcome;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> DrainTurn {
+        Ok(Next::Call(read_row(
+            CLEANUP_CURSOR_KEYSPACE,
+            CURSOR_KEY.to_vec(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> DrainTurn {
+        match std::mem::replace(&mut self.step, DrainStep::Stored) {
+            DrainStep::Cursor => self.read_page(result.value()?),
+            DrainStep::Page => {
+                let (rows, next) = result.page()?;
+                self.last = rows.last().map(|(key, _)| key.clone());
+                self.seen += rows.len();
+                self.rows = rows.into();
+                self.more = next;
+                self.next_row()
+            }
+            DrainStep::Backend(key, work) => {
+                // Only a record that is provably absent counts as removed; an unreadable one
+                // leaves the row queued.
+                if result.child::<bool, IoError>()?.unwrap_or(false) {
+                    if let Some(backend) = work_backend(&work) {
+                        error!(backend = %backend, "Dropping blob cleanup for a removed backend");
+                    }
+                    self.row_dropped(key);
+                    return self.next_row();
+                }
+                self.run_work(key, *work)
+            }
+            DrainStep::Work(key) => {
+                let outcome = match result.child::<RowOutcome, MigrationError>()? {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        warn!(%error, "A blob cleanup row failed");
+                        RowOutcome::Failed
+                    }
+                };
+                self.worked(key, outcome);
+                self.next_row()
+            }
+            DrainStep::Deleted => {
+                result.done()?;
+                self.after_deletes()
+            }
+            DrainStep::Stored => {
+                result.done()?;
+                Ok(Next::Done(std::mem::take(&mut self.outcome)))
+            }
+        }
+    }
 }
 
 type DrainTurn = Turn<BlobCleanupOutcome>;
@@ -236,109 +283,6 @@ impl ProcessCleanupOperation {
     }
 }
 
-impl Operation for ProcessCleanupOperation {
-    type Output = BlobCleanupOutcome;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> DrainTurn {
-        Ok(Next::Call(read_row(
-            CLEANUP_CURSOR_KEYSPACE,
-            CURSOR_KEY.to_vec(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> DrainTurn {
-        match std::mem::replace(&mut self.step, DrainStep::Stored) {
-            DrainStep::Cursor => self.read_page(result.value()?),
-            DrainStep::Page => {
-                let (rows, next) = result.page()?;
-                self.last = rows.last().map(|(key, _)| key.clone());
-                self.seen += rows.len();
-                self.rows = rows.into();
-                self.more = next;
-                self.next_row()
-            }
-            DrainStep::Backend(key, work) => {
-                // Only a record that is provably absent counts as removed; an unreadable one
-                // leaves the row queued.
-                if result.child::<bool, IoError>()?.unwrap_or(false) {
-                    if let Some(backend) = work_backend(&work) {
-                        error!(backend = %backend, "Dropping blob cleanup for a removed backend");
-                    }
-                    self.row_dropped(key);
-                    return self.next_row();
-                }
-                self.run_work(key, *work)
-            }
-            DrainStep::Work(key) => {
-                let outcome = match result.child::<RowOutcome, MigrationError>()? {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        warn!(%error, "A blob cleanup row failed");
-                        RowOutcome::Failed
-                    }
-                };
-                self.worked(key, outcome);
-                self.next_row()
-            }
-            DrainStep::Deleted => {
-                result.done()?;
-                self.after_deletes()
-            }
-            DrainStep::Stored => {
-                result.done()?;
-                Ok(Next::Done(std::mem::take(&mut self.outcome)))
-            }
-        }
-    }
-}
-
-/// Whether the record of a tenant backend is absent.
-#[derive(Debug, PartialEq)]
-struct RemovedBackendOperation {
-    backend_id: Ulid,
-}
-
-impl Operation for RemovedBackendOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        let read = read_row(STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id));
-        Ok(Next::Call(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        Ok(Next::Done(result.value()?.is_none()))
-    }
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub struct UploadSweepOutcome {
-    pub aborted: usize,
-    pub failed: usize,
-    /// Completion receipts past their time that the sweep dropped.
-    pub receipts: usize,
-}
-
-/// An upload no client will finish: an `Open` record past its TTL, a `Completing` one whose
-/// lease lapsed long enough ago that its request is gone, or an abort that stopped midway.
-fn stale_upload(record: &MultipartUpload, now_ms: u64) -> bool {
-    let age = record
-        .created_at
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| now_ms.saturating_sub(since.as_millis() as u64))
-        .unwrap_or_default();
-    match record.status {
-        MultipartUploadStatus::Open => age >= OPEN_TTL_MS,
-        MultipartUploadStatus::Completing => record
-            .completing_since_ms
-            .map(|since| now_ms.saturating_sub(since) >= COMPLETING_TTL_MS)
-            .unwrap_or(age >= COMPLETING_TTL_MS),
-        MultipartUploadStatus::Aborting => true,
-    }
-}
-
 /// Reclaims stale multipart uploads, their part rows and their part blobs. The abort operation
 /// owns the transaction, so a refused record stays for the next run instead of leaving
 /// half-deleted state behind.
@@ -357,6 +301,42 @@ pub struct SweepUploadsOperation {
     receipts_later: bool,
     /// Expired receipts the delete in flight removes.
     dropping: Option<usize>,
+}
+
+impl Operation for SweepUploadsOperation {
+    type Output = UploadSweepOutcome;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<UploadSweepOutcome> {
+        Ok(Next::Call(self.pages.call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<UploadSweepOutcome> {
+        if let Some(dropped) = self.dropping.take() {
+            result.done()?;
+            self.outcome.receipts = self.outcome.receipts.saturating_add(dropped);
+            return self.next_receipts();
+        }
+        if self.receipt_pass {
+            let rows = self.receipts.take(result)?;
+            return self.receipts_read(rows);
+        }
+        let Some((upload_id, status)) = self.aborting.take() else {
+            let rows = self.pages.take(result)?;
+            return self.page_read(rows);
+        };
+        match result.child::<(), AbortUploadError>()? {
+            Ok(()) => {
+                self.outcome.aborted = self.outcome.aborted.saturating_add(1);
+                warn!(%upload_id, ?status, "Reclaimed a stale multipart upload");
+            }
+            Err(error) => {
+                self.outcome.failed = self.outcome.failed.saturating_add(1);
+                warn!(%upload_id, error = %error, "Failed to reclaim a stale multipart upload");
+            }
+        }
+        self.next_abort()
+    }
 }
 
 impl SweepUploadsOperation {
@@ -447,45 +427,24 @@ impl SweepUploadsOperation {
     }
 }
 
-impl Operation for SweepUploadsOperation {
-    type Output = UploadSweepOutcome;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<UploadSweepOutcome> {
-        Ok(Next::Call(self.pages.call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<UploadSweepOutcome> {
-        if let Some(dropped) = self.dropping.take() {
-            result.done()?;
-            self.outcome.receipts = self.outcome.receipts.saturating_add(dropped);
-            return self.next_receipts();
-        }
-        if self.receipt_pass {
-            let rows = self.receipts.take(result)?;
-            return self.receipts_read(rows);
-        }
-        let Some((upload_id, status)) = self.aborting.take() else {
-            let rows = self.pages.take(result)?;
-            return self.page_read(rows);
-        };
-        match result.child::<(), AbortUploadError>()? {
-            Ok(()) => {
-                self.outcome.aborted = self.outcome.aborted.saturating_add(1);
-                warn!(%upload_id, ?status, "Reclaimed a stale multipart upload");
-            }
-            Err(error) => {
-                self.outcome.failed = self.outcome.failed.saturating_add(1);
-                warn!(%upload_id, error = %error, "Failed to reclaim a stale multipart upload");
-            }
-        }
-        self.next_abort()
-    }
+/// Whether the record of a tenant backend is absent.
+#[derive(Debug, PartialEq)]
+struct RemovedBackendOperation {
+    backend_id: Ulid,
 }
 
-/// The backend a row needs credentials for, if it needs any.
-fn work_backend(work: &BlobCleanupWork) -> Option<&BackendRef> {
-    work.location().map(|location| &location.backend)
+impl Operation for RemovedBackendOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        let read = read_row(STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id));
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        Ok(Next::Done(result.value()?.is_none()))
+    }
 }
 
 /// Drops a page of `key_space` rows under `prefix`. Outputs `true` once none is left.
@@ -526,15 +485,14 @@ impl Operation for DropRowsOperation {
     }
 }
 
-/// The key space a stored `DropRows` row names. Only a removed import rule queues one, for
-/// its renamed rows; any other name fails the row.
-fn drop_rows_space(stored: &str) -> Result<KeySpace, MigrationError> {
-    match stored {
-        RENAMED_ROW_KEYSPACE => Ok(RENAMED_ROW_KEYSPACE),
-        other => Err(MigrationError::Failed(format!(
-            "unknown key space {other} in a cleanup row"
-        ))),
-    }
+/// Runs one queued cleanup row. Execution is best effort: a failed row stays queued and retries
+/// in a later drain.
+#[derive(Debug, PartialEq)]
+struct CleanupWorkOperation {
+    work: Option<BlobCleanupWork>,
+    node: CleanupNode,
+    now_ms: u64,
+    step: WorkStep,
 }
 
 /// How the result of a finished step decides the row.
@@ -557,14 +515,93 @@ enum WorkStep {
     Settle,
 }
 
-/// Runs one queued cleanup row. Execution is best effort: a failed row stays queued and retries
-/// in a later drain.
-#[derive(Debug, PartialEq)]
-struct CleanupWorkOperation {
-    work: Option<BlobCleanupWork>,
-    node: CleanupNode,
-    now_ms: u64,
-    step: WorkStep,
+impl Operation for CleanupWorkOperation {
+    type Output = RowOutcome;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> WorkTurn {
+        match self.work.take() {
+            Some(work) => self.start(work),
+            None => Err(MigrationError::Failed("no cleanup work".to_string())),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> WorkTurn {
+        match std::mem::replace(&mut self.step, WorkStep::Start) {
+            WorkStep::Start => Err(MigrationError::Failed("no cleanup call".to_string())),
+            WorkStep::Outcome => Ok(Next::Done(result.child::<RowOutcome, MigrationError>()??)),
+            WorkStep::Finished => {
+                let done = result.child::<bool, MigrationError>()?;
+                let done = done.unwrap_or_else(|error| {
+                    warn!(%error, "A renamed file could not be released");
+                    false
+                });
+                Ok(Next::Done(done.into()))
+            }
+            WorkStep::Pass(failure) => Ok(Next::Done(
+                match result.child::<bool, MigrationError>()? {
+                    Ok(true) => RowOutcome::Done,
+                    Ok(false) => RowOutcome::Kept,
+                    Err(error) => {
+                        warn!(%error, "{failure}");
+                        RowOutcome::Failed
+                    }
+                },
+            )),
+            WorkStep::Trail => Ok(Next::Done(match result.child::<(), TrailError>()? {
+                Ok(()) => RowOutcome::Done,
+                Err(error) => {
+                    warn!(%error, "Delete trail of a removed bucket could not be dropped");
+                    RowOutcome::Failed
+                }
+            })),
+            WorkStep::Owner(owner, location) => {
+                let owned = result.child::<Option<bool>, IoError>()?.unwrap_or(None);
+                self.owner_known(owner, *location, owned)
+            }
+            WorkStep::Reservation(owner) => match result.blob()? {
+                BlobEvent::ReservationReleased { .. }
+                | BlobEvent::Error(aruna_core::errors::BlobError::HandleMissing) => {
+                    self.reservation_cleared(owner)
+                }
+                event => {
+                    warn!(
+                        event = event.label(),
+                        "Deferred blob reservation release failed"
+                    );
+                    Ok(Next::Done(RowOutcome::Failed))
+                }
+            },
+            WorkStep::Delete => Ok(Next::Done(deleted(result.event()?))),
+            WorkStep::Reconcile => Ok(Next::Done(match result.blob()? {
+                BlobEvent::ReservationReconciled { done } => done.into(),
+                event => {
+                    let event = event.label();
+                    warn!(event, "Deferred bucket reservation reconciliation failed");
+                    RowOutcome::Failed
+                }
+            })),
+            WorkStep::Dht => Ok(Next::Done(registered(result.event()?))),
+            WorkStep::Planned(file, job_id) => {
+                let row = result
+                    .child::<IoResult, IoError>()?
+                    .and_then(IoResult::value);
+                self.planned(*file, row.map(|row| decode_job_record(job_id, row)))
+            }
+            // The settlement removes the record itself, and only while it is unchanged.
+            WorkStep::Settle => Ok(Next::Done(match result.blob()? {
+                BlobEvent::UploadAborted => RowOutcome::Kept,
+                event => {
+                    warn!(event = event.label(), "A copy upload could not be settled");
+                    RowOutcome::Failed
+                }
+            })),
+        }
+    }
 }
 
 type WorkTurn = Turn<RowOutcome>;
@@ -784,123 +821,16 @@ impl CleanupWorkOperation {
     }
 }
 
-fn deleted(event: Event) -> RowOutcome {
-    match event.into_blob() {
-        Ok(BlobEvent::DeleteFinished) => RowOutcome::Done,
-        Ok(event) => {
-            let event = Event::blob(event);
-            {
-                warn!(event = event.label(), "Deferred blob delete failed");
-                RowOutcome::Failed
-            }
-        }
-        Err(event) => {
-            warn!(event = event.label(), "Deferred blob delete failed");
-            RowOutcome::Failed
-        }
-    }
-}
-
-fn registered(event: Event) -> RowOutcome {
-    match event {
-        Event::Net(NetEvent::Dht(DhtEvent::PutComplete { .. })) => RowOutcome::Done,
-        event => {
-            warn!(
-                event = event.label(),
-                "Deferred blob DHT registration failed"
-            );
-            RowOutcome::Failed
-        }
-    }
-}
-
-impl Operation for CleanupWorkOperation {
-    type Output = RowOutcome;
-    type Error = MigrationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> WorkTurn {
-        match self.work.take() {
-            Some(work) => self.start(work),
-            None => Err(MigrationError::Failed("no cleanup work".to_string())),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> WorkTurn {
-        match std::mem::replace(&mut self.step, WorkStep::Start) {
-            WorkStep::Start => Err(MigrationError::Failed("no cleanup call".to_string())),
-            WorkStep::Outcome => Ok(Next::Done(result.child::<RowOutcome, MigrationError>()??)),
-            WorkStep::Finished => {
-                let done = result.child::<bool, MigrationError>()?;
-                let done = done.unwrap_or_else(|error| {
-                    warn!(%error, "A renamed file could not be released");
-                    false
-                });
-                Ok(Next::Done(done.into()))
-            }
-            WorkStep::Pass(failure) => Ok(Next::Done(
-                match result.child::<bool, MigrationError>()? {
-                    Ok(true) => RowOutcome::Done,
-                    Ok(false) => RowOutcome::Kept,
-                    Err(error) => {
-                        warn!(%error, "{failure}");
-                        RowOutcome::Failed
-                    }
-                },
-            )),
-            WorkStep::Trail => Ok(Next::Done(match result.child::<(), TrailError>()? {
-                Ok(()) => RowOutcome::Done,
-                Err(error) => {
-                    warn!(%error, "Delete trail of a removed bucket could not be dropped");
-                    RowOutcome::Failed
-                }
-            })),
-            WorkStep::Owner(owner, location) => {
-                let owned = result.child::<Option<bool>, IoError>()?.unwrap_or(None);
-                self.owner_known(owner, *location, owned)
-            }
-            WorkStep::Reservation(owner) => match result.blob()? {
-                BlobEvent::ReservationReleased { .. }
-                | BlobEvent::Error(aruna_core::errors::BlobError::HandleMissing) => {
-                    self.reservation_cleared(owner)
-                }
-                event => {
-                    warn!(
-                        event = event.label(),
-                        "Deferred blob reservation release failed"
-                    );
-                    Ok(Next::Done(RowOutcome::Failed))
-                }
-            },
-            WorkStep::Delete => Ok(Next::Done(deleted(result.event()?))),
-            WorkStep::Reconcile => Ok(Next::Done(match result.blob()? {
-                BlobEvent::ReservationReconciled { done } => done.into(),
-                event => {
-                    let event = event.label();
-                    warn!(event, "Deferred bucket reservation reconciliation failed");
-                    RowOutcome::Failed
-                }
-            })),
-            WorkStep::Dht => Ok(Next::Done(registered(result.event()?))),
-            WorkStep::Planned(file, job_id) => {
-                let row = result
-                    .child::<IoResult, IoError>()?
-                    .and_then(IoResult::value);
-                self.planned(*file, row.map(|row| decode_job_record(job_id, row)))
-            }
-            // The settlement removes the record itself, and only while it is unchanged.
-            WorkStep::Settle => Ok(Next::Done(match result.blob()? {
-                BlobEvent::UploadAborted => RowOutcome::Kept,
-                event => {
-                    warn!(event = event.label(), "A copy upload could not be settled");
-                    RowOutcome::Failed
-                }
-            })),
-        }
-    }
+/// A live upload's target row stays queued: it is also the bucket reservation abort or
+/// completion settles. A committed version takes it over; otherwise, after the grace a running
+/// create needs, the target goes with its provider uploads.
+#[derive(Debug, PartialEq)]
+struct ReconcileTargetOperation {
+    upload_id: Ulid,
+    holder: Option<Holder>,
+    location: BackendLocation,
+    now_ms: u64,
+    step: TargetStep,
 }
 
 /// The DHT announcement a committed upload still owes.
@@ -916,16 +846,67 @@ enum TargetStep {
     Settled,
 }
 
-/// A live upload's target row stays queued: it is also the bucket reservation abort or
-/// completion settles. A committed version takes it over; otherwise, after the grace a running
-/// create needs, the target goes with its provider uploads.
-#[derive(Debug, PartialEq)]
-struct ReconcileTargetOperation {
-    upload_id: Ulid,
-    holder: Option<Holder>,
-    location: BackendLocation,
-    now_ms: u64,
-    step: TargetStep,
+impl Operation for ReconcileTargetOperation {
+    type Output = RowOutcome;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> WorkTurn {
+        let owner = WriteOwner::Upload {
+            upload_id: self.upload_id,
+        };
+        let owns = OwnsWriteOperation::new(&owner, &self.location);
+        Ok(Next::Call(IoCall::child(owns)))
+    }
+
+    fn next(&mut self, result: IoResult) -> WorkTurn {
+        match self.step {
+            TargetStep::Upload => match result.child::<Option<bool>, IoError>()?.unwrap_or(None) {
+                None => Ok(Next::Done(RowOutcome::Failed)),
+                Some(true) => Ok(Next::Done(RowOutcome::Kept)),
+                Some(false) => self.check_holder(),
+            },
+            TargetStep::Holder => match result.child::<Option<bool>, IoError>()?.unwrap_or(None) {
+                None => Ok(Next::Done(RowOutcome::Failed)),
+                Some(true) => {
+                    let announce = self.holder.is_some_and(|(.., announce)| announce);
+                    let clear = BlobEffect::ReleaseReservation {
+                        id: self.location.ulid,
+                    };
+                    let step = TargetStep::Reservation(announce);
+                    self.call(step, Effect::blob(clear).into())
+                }
+                Some(false) => self.past_grace(),
+            },
+            TargetStep::Reservation(announce) => {
+                result.event()?;
+                let Some((blake3, realm_id, ttl_ms, _)) = self.holder.filter(|_| announce) else {
+                    return Ok(Next::Done(RowOutcome::Done));
+                };
+                let limits = RoCrateLimits {
+                    holder_ttl_ms: ttl_ms,
+                    ..RoCrateLimits::default()
+                };
+                let Ok(effect) = dht_registration_effect(&blake3, realm_id, &limits) else {
+                    return Ok(Next::Done(RowOutcome::Failed));
+                };
+                self.call(TargetStep::Dht, effect.into())
+            }
+            TargetStep::Dht => Ok(Next::Done(registered(result.event()?))),
+            TargetStep::Row => self.row_read(result.value()?),
+            TargetStep::Settled => Ok(Next::Done(match result.blob()? {
+                BlobEvent::DeleteFinished | BlobEvent::UploadAborted => RowOutcome::Done,
+                event => {
+                    let event = event.label();
+                    warn!(event, "Discarding an in-place upload target failed");
+                    RowOutcome::Failed
+                }
+            })),
+        }
+    }
 }
 
 impl ReconcileTargetOperation {
@@ -995,69 +976,6 @@ impl ReconcileTargetOperation {
     }
 }
 
-impl Operation for ReconcileTargetOperation {
-    type Output = RowOutcome;
-    type Error = MigrationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> WorkTurn {
-        let owner = WriteOwner::Upload {
-            upload_id: self.upload_id,
-        };
-        let owns = OwnsWriteOperation::new(&owner, &self.location);
-        Ok(Next::Call(IoCall::child(owns)))
-    }
-
-    fn next(&mut self, result: IoResult) -> WorkTurn {
-        match self.step {
-            TargetStep::Upload => match result.child::<Option<bool>, IoError>()?.unwrap_or(None) {
-                None => Ok(Next::Done(RowOutcome::Failed)),
-                Some(true) => Ok(Next::Done(RowOutcome::Kept)),
-                Some(false) => self.check_holder(),
-            },
-            TargetStep::Holder => match result.child::<Option<bool>, IoError>()?.unwrap_or(None) {
-                None => Ok(Next::Done(RowOutcome::Failed)),
-                Some(true) => {
-                    let announce = self.holder.is_some_and(|(.., announce)| announce);
-                    let clear = BlobEffect::ReleaseReservation {
-                        id: self.location.ulid,
-                    };
-                    let step = TargetStep::Reservation(announce);
-                    self.call(step, Effect::blob(clear).into())
-                }
-                Some(false) => self.past_grace(),
-            },
-            TargetStep::Reservation(announce) => {
-                result.event()?;
-                let Some((blake3, realm_id, ttl_ms, _)) = self.holder.filter(|_| announce) else {
-                    return Ok(Next::Done(RowOutcome::Done));
-                };
-                let limits = RoCrateLimits {
-                    holder_ttl_ms: ttl_ms,
-                    ..RoCrateLimits::default()
-                };
-                let Ok(effect) = dht_registration_effect(&blake3, realm_id, &limits) else {
-                    return Ok(Next::Done(RowOutcome::Failed));
-                };
-                self.call(TargetStep::Dht, effect.into())
-            }
-            TargetStep::Dht => Ok(Next::Done(registered(result.event()?))),
-            TargetStep::Row => self.row_read(result.value()?),
-            TargetStep::Settled => Ok(Next::Done(match result.blob()? {
-                BlobEvent::DeleteFinished | BlobEvent::UploadAborted => RowOutcome::Done,
-                event => {
-                    let event = event.label();
-                    warn!(event, "Discarding an in-place upload target failed");
-                    RowOutcome::Failed
-                }
-            })),
-        }
-    }
-}
-
 /// Whether committed metadata still names this exact physical copy. `None` means the record
 /// could not be decoded, so nothing is proven; a failed read ends as an error.
 #[derive(Debug, PartialEq)]
@@ -1065,6 +983,38 @@ struct OwnsWriteOperation {
     owner: WriteOwner,
     location: BackendLocation,
     scanning: bool,
+}
+
+impl Operation for OwnsWriteOperation {
+    type Output = Option<bool>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Option<bool>>, IoError> {
+        match self.owner_row() {
+            Some((space, key)) => Ok(Next::Call(read_row(space, key))),
+            None => Ok(Next::Done(None)),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<bool>>, IoError> {
+        if self.scanning {
+            return Ok(Next::Done(Some(!result.page()?.0.is_empty())));
+        }
+        if let Some(value) = result.value()? {
+            return Ok(Next::Done(self.owned(&value)));
+        }
+        // A promoted archive has no pending row; its versions still own it.
+        if !matches!(self.owner, WriteOwner::Pending) {
+            return Ok(Next::Done(Some(false)));
+        }
+        self.scanning = true;
+        Ok(Next::Call(IoCall::Page {
+            space: COPY_OWNER_KEYSPACE,
+            prefix: CopyOwner::prefix(&ArchiveKey::of(&self.location)).into(),
+            after: None,
+            limit: 1,
+        }))
+    }
 }
 
 impl OwnsWriteOperation {
@@ -1128,35 +1078,85 @@ impl OwnsWriteOperation {
     }
 }
 
-impl Operation for OwnsWriteOperation {
-    type Output = Option<bool>;
-    type Error = IoError;
+/// What one drain pass did with a row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowOutcome {
+    Done,
+    Failed,
+    /// Not finished, but nothing went wrong: the row waits for a later pass.
+    Kept,
+}
 
-    fn first(&mut self) -> Result<Next<Option<bool>>, IoError> {
-        match self.owner_row() {
-            Some((space, key)) => Ok(Next::Call(read_row(space, key))),
-            None => Ok(Next::Done(None)),
+impl From<bool> for RowOutcome {
+    fn from(done: bool) -> Self {
+        match done {
+            true => Self::Done,
+            false => Self::Failed,
         }
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<bool>>, IoError> {
-        if self.scanning {
-            return Ok(Next::Done(Some(!result.page()?.0.is_empty())));
+/// An upload no client will finish: an `Open` record past its TTL, a `Completing` one whose
+/// lease lapsed long enough ago that its request is gone, or an abort that stopped midway.
+fn stale_upload(record: &MultipartUpload, now_ms: u64) -> bool {
+    let age = record
+        .created_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| now_ms.saturating_sub(since.as_millis() as u64))
+        .unwrap_or_default();
+    match record.status {
+        MultipartUploadStatus::Open => age >= OPEN_TTL_MS,
+        MultipartUploadStatus::Completing => record
+            .completing_since_ms
+            .map(|since| now_ms.saturating_sub(since) >= COMPLETING_TTL_MS)
+            .unwrap_or(age >= COMPLETING_TTL_MS),
+        MultipartUploadStatus::Aborting => true,
+    }
+}
+
+/// The backend a row needs credentials for, if it needs any.
+fn work_backend(work: &BlobCleanupWork) -> Option<&BackendRef> {
+    work.location().map(|location| &location.backend)
+}
+
+/// The key space a stored `DropRows` row names. Only a removed import rule queues one, for
+/// its renamed rows; any other name fails the row.
+fn drop_rows_space(stored: &str) -> Result<KeySpace, MigrationError> {
+    match stored {
+        RENAMED_ROW_KEYSPACE => Ok(RENAMED_ROW_KEYSPACE),
+        other => Err(MigrationError::Failed(format!(
+            "unknown key space {other} in a cleanup row"
+        ))),
+    }
+}
+
+fn deleted(event: Event) -> RowOutcome {
+    match event.into_blob() {
+        Ok(BlobEvent::DeleteFinished) => RowOutcome::Done,
+        Ok(event) => {
+            let event = Event::blob(event);
+            {
+                warn!(event = event.label(), "Deferred blob delete failed");
+                RowOutcome::Failed
+            }
         }
-        if let Some(value) = result.value()? {
-            return Ok(Next::Done(self.owned(&value)));
+        Err(event) => {
+            warn!(event = event.label(), "Deferred blob delete failed");
+            RowOutcome::Failed
         }
-        // A promoted archive has no pending row; its versions still own it.
-        if !matches!(self.owner, WriteOwner::Pending) {
-            return Ok(Next::Done(Some(false)));
+    }
+}
+
+fn registered(event: Event) -> RowOutcome {
+    match event {
+        Event::Net(NetEvent::Dht(DhtEvent::PutComplete { .. })) => RowOutcome::Done,
+        event => {
+            warn!(
+                event = event.label(),
+                "Deferred blob DHT registration failed"
+            );
+            RowOutcome::Failed
         }
-        self.scanning = true;
-        Ok(Next::Call(IoCall::Page {
-            space: COPY_OWNER_KEYSPACE,
-            prefix: CopyOwner::prefix(&ArchiveKey::of(&self.location)).into(),
-            after: None,
-            limit: 1,
-        }))
     }
 }
 
