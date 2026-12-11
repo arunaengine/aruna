@@ -27,14 +27,6 @@ use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GrantStep {
-    ReadBucket,
-    ReadGrant,
-    SealCopies,
-    WriteGrant,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum GrantError {
     #[error(transparent)]
@@ -94,6 +86,61 @@ pub struct GrantHolderOperation {
     key: Option<BucketKeyRef>,
     grant: Option<BucketHolder>,
     output: Option<GrantResult>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GrantStep {
+    ReadBucket,
+    ReadGrant,
+    SealCopies,
+    WriteGrant,
+}
+
+impl Operation for GrantHolderOperation {
+    type Output = GrantResult;
+    type Error = GrantError;
+
+    fn first(&mut self) -> Step {
+        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.step {
+            GrantStep::ReadBucket => self.read_grant(keyless(result.values()?)),
+            GrantStep::ReadGrant => self.seal(result.value()?),
+            GrantStep::SealCopies => match result.blob()? {
+                BlobEvent::CopiesSealed { copies } => self.write(copies),
+                // A locked generation cannot seal now; the next unlock seals the pending grant.
+                BlobEvent::Error(BlobError::BucketKey(BucketKeyError::Locked(_))) => {
+                    self.write(Vec::new())
+                }
+                BlobEvent::Error(error) => Err(error.into()),
+                other => Err(IoError::Unexpected {
+                    expected: "BlobEvent::CopiesSealed",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            GrantStep::WriteGrant => {
+                result.done()?;
+                let output = self
+                    .output
+                    .take()
+                    .ok_or(GrantError::Io(IoError::Unfinished))?;
+                Ok(Next::Done(output))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl GrantHolderOperation {
@@ -213,53 +260,6 @@ impl GrantHolderOperation {
         self.output = Some(GrantResult { grant, state });
         self.step = GrantStep::WriteGrant;
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for GrantHolderOperation {
-    type Output = GrantResult;
-    type Error = GrantError;
-
-    fn first(&mut self) -> Step {
-        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.step {
-            GrantStep::ReadBucket => self.read_grant(keyless(result.values()?)),
-            GrantStep::ReadGrant => self.seal(result.value()?),
-            GrantStep::SealCopies => match result.blob()? {
-                BlobEvent::CopiesSealed { copies } => self.write(copies),
-                // A locked generation cannot seal now; the next unlock seals the pending grant.
-                BlobEvent::Error(BlobError::BucketKey(BucketKeyError::Locked(_))) => {
-                    self.write(Vec::new())
-                }
-                BlobEvent::Error(error) => Err(error.into()),
-                other => Err(IoError::Unexpected {
-                    expected: "BlobEvent::CopiesSealed",
-                    got: other.label(),
-                }
-                .into()),
-            },
-            GrantStep::WriteGrant => {
-                result.done()?;
-                let output = self
-                    .output
-                    .take()
-                    .ok_or(GrantError::Io(IoError::Unfinished))?;
-                Ok(Next::Done(output))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 
