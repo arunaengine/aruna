@@ -64,18 +64,6 @@ pub enum RealmUsageError {
     Counter(#[from] UsageCounterError),
 }
 
-#[derive(Debug, PartialEq)]
-enum Phase {
-    Config,
-    Local,
-    Snapshots {
-        local: UsageCounters,
-        remote: UsageCounters,
-        replicas: UsageCounters,
-    },
-    Summary,
-}
-
 /// Sums each scope's realm-wide total from the live local counters and the remote snapshots,
 /// the same rows quota admission counts; with a realm, only its sync-eligible nodes count.
 /// The summary form also writes the totals into the persisted realm summary cache.
@@ -90,7 +78,76 @@ pub struct RealmUsageOperation {
     phase: Phase,
 }
 
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Config,
+    Local,
+    Snapshots {
+        local: UsageCounters,
+        remote: UsageCounters,
+        replicas: UsageCounters,
+    },
+    Summary,
+}
+
 type Turn = Result<Next<Vec<RealmUsage>>, RealmUsageError>;
+
+impl Operation for RealmUsageOperation {
+    /// One total per scope, in scope order.
+    type Output = Vec<RealmUsage>;
+    type Error = RealmUsageError;
+
+    fn first(&mut self) -> Turn {
+        let Some(realm_id) = self.realm_id else {
+            return self.next_scope();
+        };
+        let key = DocumentTarget::RealmConfig { realm_id }.storage_key();
+        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match (std::mem::replace(&mut self.phase, Phase::Config), result) {
+            (Phase::Config, IoResult::Values(values)) => {
+                self.read_config(values.into_iter().next().flatten())
+            }
+            (Phase::Local, IoResult::Values(values)) => {
+                let local = self.local_counters(values)?;
+                self.phase = Phase::Snapshots {
+                    local,
+                    remote: UsageCounters::default(),
+                    replicas: UsageCounters::default(),
+                };
+                self.snapshot_page(None)
+            }
+            (
+                Phase::Snapshots {
+                    local,
+                    mut remote,
+                    mut replicas,
+                },
+                IoResult::Page { rows, next },
+            ) => {
+                self.add_page(rows, &mut remote, &mut replicas)?;
+                if next.is_some() {
+                    self.phase = Phase::Snapshots {
+                        local,
+                        remote,
+                        replicas,
+                    };
+                    return self.snapshot_page(next);
+                }
+                self.totals.push(RealmUsage::of(local, (remote, replicas))?);
+                self.next_scope()
+            }
+            (Phase::Summary, IoResult::Done) => Ok(Next::Done(std::mem::take(&mut self.totals))),
+            _ => Err(IoError::Unexpected {
+                expected: "the answer to the realm usage call",
+                got: "another result",
+            }
+            .into()),
+        }
+    }
+}
 
 impl RealmUsageOperation {
     /// Sums one scope; its output holds exactly one total.
@@ -218,63 +275,6 @@ impl RealmUsageOperation {
         }
         self.phase = Phase::Summary;
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for RealmUsageOperation {
-    /// One total per scope, in scope order.
-    type Output = Vec<RealmUsage>;
-    type Error = RealmUsageError;
-
-    fn first(&mut self) -> Turn {
-        let Some(realm_id) = self.realm_id else {
-            return self.next_scope();
-        };
-        let key = DocumentTarget::RealmConfig { realm_id }.storage_key();
-        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match (std::mem::replace(&mut self.phase, Phase::Config), result) {
-            (Phase::Config, IoResult::Values(values)) => {
-                self.read_config(values.into_iter().next().flatten())
-            }
-            (Phase::Local, IoResult::Values(values)) => {
-                let local = self.local_counters(values)?;
-                self.phase = Phase::Snapshots {
-                    local,
-                    remote: UsageCounters::default(),
-                    replicas: UsageCounters::default(),
-                };
-                self.snapshot_page(None)
-            }
-            (
-                Phase::Snapshots {
-                    local,
-                    mut remote,
-                    mut replicas,
-                },
-                IoResult::Page { rows, next },
-            ) => {
-                self.add_page(rows, &mut remote, &mut replicas)?;
-                if next.is_some() {
-                    self.phase = Phase::Snapshots {
-                        local,
-                        remote,
-                        replicas,
-                    };
-                    return self.snapshot_page(next);
-                }
-                self.totals.push(RealmUsage::of(local, (remote, replicas))?);
-                self.next_scope()
-            }
-            (Phase::Summary, IoResult::Done) => Ok(Next::Done(std::mem::take(&mut self.totals))),
-            _ => Err(IoError::Unexpected {
-                expected: "the answer to the realm usage call",
-                got: "another result",
-            }
-            .into()),
-        }
     }
 }
 
