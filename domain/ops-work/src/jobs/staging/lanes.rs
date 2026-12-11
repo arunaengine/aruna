@@ -36,70 +36,11 @@ use aruna_ops_data::staging::list_source::{
 /// One-key listings that split one prefix, whatever its key space looks like.
 const MAX_PROBES: usize = 64;
 
-/// Whether the job's remaining prefixes go to lanes: reference imports of flat listings without
-/// a checksum manifest, whose prefixes write disjoint key ranges.
-pub(super) fn applies(spec: &StagingJobSpec, checkpoint: &StagingJobCheckpoint) -> bool {
-    let idle = checkpoint.walk.is_none()
-        && checkpoint.manifest.is_none()
-        && checkpoint.queue_head == checkpoint.queue_tail;
-    spec.strategy == StagingStrategy::Reference
-        && spec.checksum_manifest.is_none()
-        && checkpoint.flat == Some(true)
-        && idle
-        && disjoint(spec)
-}
-
-/// No target prefix lies within another, so two lanes never write the same key.
-fn disjoint(spec: &StagingJobSpec) -> bool {
-    // The bucket root, an empty target prefix, holds every key.
-    let folders: Vec<String> = (spec.prefixes.iter())
-        .map(|prefix| prefix.target_prefix.trim_matches('/'))
-        .map(|folder| match folder.is_empty() {
-            true => String::new(),
-            false => format!("{folder}/"),
-        })
-        .collect();
-    folders.iter().enumerate().all(|(index, folder)| {
-        (folders.iter().skip(index + 1))
-            .all(|other| !folder.starts_with(other.as_str()) && !other.starts_with(folder.as_str()))
-    })
-}
-
-/// The row of lane `slot` that holds where it stops, beside its checkpoint row.
-fn bound_key(job_id: JobId, slot: u64) -> ByteView {
-    let mut key = checkpoint_key(job_id, Some(slot)).to_vec();
-    key.push(b'u');
-    ByteView::from(key)
-}
-
-/// What a window member of the lanes run does.
-#[derive(Debug, PartialEq)]
-enum Member {
-    Page(u64),
-    Opener,
-    Writer,
-}
-
-/// A lane between its pages.
-#[derive(Debug, PartialEq)]
-struct OpenLane {
-    checkpoint: StagingJobCheckpoint,
-    upper: Option<String>,
-    ahead: Option<Ahead>,
-}
-
 /// How the lanes run ended: the job's checkpoint and whether every prefix is walked.
 #[derive(Debug, PartialEq)]
 pub(super) struct LanesEnd {
     pub(super) main: StagingJobCheckpoint,
     pub(super) finished: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum LanesStep {
-    Read,
-    Report,
-    Window,
 }
 
 /// Walks every prefix not walked yet, at most [`LANE_LIMIT`] at once, and folds each finished
@@ -120,6 +61,72 @@ pub(super) struct LanesOperation {
     exhausted: bool,
     failure: Option<PageFailure>,
     step: LanesStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum LanesStep {
+    Read,
+    Report,
+    Window,
+}
+
+/// What a window member of the lanes run does.
+#[derive(Debug, PartialEq)]
+enum Member {
+    Page(u64),
+    Opener,
+    Writer,
+}
+
+/// A lane between its pages.
+#[derive(Debug, PartialEq)]
+struct OpenLane {
+    checkpoint: StagingJobCheckpoint,
+    upper: Option<String>,
+    ahead: Option<Ahead>,
+}
+
+impl Operation for LanesOperation {
+    type Output = LanesEnd;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<LanesEnd>, PageFailure> {
+        Ok(Next::Call(lanes_page(self.run.job_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LanesEnd>, PageFailure> {
+        match self.step {
+            LanesStep::Read => {
+                let (rows, _) = result.page()?;
+                let open = parse_lanes(rows).map_err(PageFailure::Retry)?;
+                let resumed: u64 = open.iter().map(|(_, lane, _)| lane.items_current).sum();
+                self.waiting = open.into_iter().map(open_lane).collect();
+                self.step = LanesStep::Report;
+                let report = JobReport {
+                    current: Some(self.main.items_current.saturating_add(resumed)),
+                    ..JobReport::default()
+                };
+                Ok(Next::Call(job_call(JobEffect::Report(report))))
+            }
+            LanesStep::Report => {
+                reported(result)?;
+                self.step = LanesStep::Window;
+                self.proceed(true)
+            }
+            LanesStep::Window => match result {
+                IoResult::Group(GroupEvent::Member { index, result }) => {
+                    self.member_done(index, result)?;
+                    self.proceed(false)
+                }
+                IoResult::Group(GroupEvent::Closed) => self.end(),
+                other => Err(IoError::Unexpected {
+                    expected: "a lane member",
+                    got: other.label(),
+                }
+                .into()),
+            },
+        }
+    }
 }
 
 impl LanesOperation {
@@ -281,74 +288,11 @@ impl LanesOperation {
     }
 }
 
-fn open_lane((slot, checkpoint, upper): Lane) -> (u64, OpenLane) {
-    let lane = OpenLane {
-        checkpoint,
-        upper,
-        ahead: None,
-    };
-    (slot, lane)
-}
-
-impl Operation for LanesOperation {
-    type Output = LanesEnd;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<LanesEnd>, PageFailure> {
-        Ok(Next::Call(lanes_page(self.run.job_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LanesEnd>, PageFailure> {
-        match self.step {
-            LanesStep::Read => {
-                let (rows, _) = result.page()?;
-                let open = parse_lanes(rows).map_err(PageFailure::Retry)?;
-                let resumed: u64 = open.iter().map(|(_, lane, _)| lane.items_current).sum();
-                self.waiting = open.into_iter().map(open_lane).collect();
-                self.step = LanesStep::Report;
-                let report = JobReport {
-                    current: Some(self.main.items_current.saturating_add(resumed)),
-                    ..JobReport::default()
-                };
-                Ok(Next::Call(job_call(JobEffect::Report(report))))
-            }
-            LanesStep::Report => {
-                reported(result)?;
-                self.step = LanesStep::Window;
-                self.proceed(true)
-            }
-            LanesStep::Window => match result {
-                IoResult::Group(GroupEvent::Member { index, result }) => {
-                    self.member_done(index, result)?;
-                    self.proceed(false)
-                }
-                IoResult::Group(GroupEvent::Closed) => self.end(),
-                other => Err(IoError::Unexpected {
-                    expected: "a lane member",
-                    got: other.label(),
-                }
-                .into()),
-            },
-        }
-    }
-}
-
-fn job_call(effect: JobEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Job(effect)))
-}
-
 /// What one page of a lane left.
 #[derive(Debug, PartialEq)]
 enum LanePage {
     Walked(OpenLane),
     Stopped,
-}
-
-#[derive(Debug, PartialEq)]
-enum PageStep {
-    Stops,
-    Walk,
-    Report(Option<Box<OpenLane>>),
 }
 
 /// Checks that the job goes on, walks one page of a lane and adds the lane's progress.
@@ -360,15 +304,11 @@ struct LanePageOperation {
     step: PageStep,
 }
 
-impl LanePageOperation {
-    fn new(run: StagingRun, slot: u64, lane: OpenLane) -> Self {
-        Self {
-            run,
-            slot,
-            lane: Some(lane),
-            step: PageStep::Stops,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum PageStep {
+    Stops,
+    Walk,
+    Report(Option<Box<OpenLane>>),
 }
 
 impl Operation for LanePageOperation {
@@ -423,16 +363,15 @@ impl Operation for LanePageOperation {
     }
 }
 
-fn lost_lane() -> PageFailure {
-    PageFailure::Retry("the lane page lost its lane".to_string())
-}
-
-fn state_row<T: serde::Serialize>(
-    job_id: JobId,
-    slot: Option<u64>,
-    row: &T,
-) -> Result<(Key, Value), PageFailure> {
-    Ok((checkpoint_key(job_id, slot), encode(row)?))
+impl LanePageOperation {
+    fn new(run: StagingRun, slot: u64, lane: OpenLane) -> Self {
+        Self {
+            run,
+            slot,
+            lane: Some(lane),
+            step: PageStep::Stops,
+        }
+    }
 }
 
 /// What opening the next prefix found.
@@ -444,6 +383,162 @@ enum Opened {
         prefixes_done: u64,
     },
     Stopped,
+}
+
+/// Opens the lanes of the next spec prefix, at most `room`, recorded with the job's checkpoint
+/// in one write; none once every prefix is open.
+#[derive(Debug, PartialEq)]
+struct OpenPrefixOperation {
+    run: StagingRun,
+    main: StagingJobCheckpoint,
+    room: usize,
+    walk: Option<StagingWalk>,
+    plan: Option<SplitPlan>,
+    step: OpenStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum OpenStep {
+    Stops,
+    Probe,
+    Commit(Vec<Lane>),
+}
+
+impl Operation for OpenPrefixOperation {
+    type Output = Opened;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<Opened>, PageFailure> {
+        Ok(Next::Call(job_call(JobEffect::Stops)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Opened>, PageFailure> {
+        match std::mem::replace(&mut self.step, OpenStep::Probe) {
+            OpenStep::Stops => {
+                if stops_of(result)?.any() {
+                    return Ok(Next::Done(Opened::Stopped));
+                }
+                let spec = self.run.spec.clone();
+                let prefix = usize::try_from(self.main.prefixes_done)
+                    .ok()
+                    .and_then(|at| spec.prefixes.get(at));
+                let Some(prefix) = prefix else {
+                    return Ok(Next::Done(Opened::Lanes {
+                        lanes: Vec::new(),
+                        prefixes_done: self.main.prefixes_done,
+                    }));
+                };
+                let walk = StagingWalk {
+                    source_path: directory_list_path(&prefix.source_prefix),
+                    target_prefix: prefix.target_prefix.clone(),
+                    cursor: None,
+                    queue_row: None,
+                    from: None,
+                };
+                let mut plan = SplitPlan::new(&walk.source_path, self.room);
+                let lower = plan.begin();
+                self.walk = Some(walk);
+                self.plan = Some(plan);
+                match lower {
+                    Some(lower) => self.probe(lower),
+                    None => self.open(),
+                }
+            }
+            OpenStep::Probe => {
+                let listed = result.child::<ListStagingResult, ListStagingError>()?;
+                let listed = listed.map_err(|error| PageFailure::Retry(error.to_string()))?;
+                let key = listed.entries.into_iter().next().map(|entry| entry.path);
+                let plan = self.plan.as_mut().ok_or(lost_walk())?;
+                match plan.answer(key) {
+                    Some(lower) => self.probe(lower),
+                    None => self.open(),
+                }
+            }
+            OpenStep::Commit(lanes) => {
+                committed(result).map_err(PageFailure::Retry)?;
+                Ok(Next::Done(Opened::Lanes {
+                    lanes,
+                    prefixes_done: self.main.prefixes_done,
+                }))
+            }
+        }
+    }
+}
+
+impl OpenPrefixOperation {
+    fn new(run: StagingRun, main: StagingJobCheckpoint, room: usize) -> Self {
+        Self {
+            run,
+            main,
+            room,
+            walk: None,
+            plan: None,
+            step: OpenStep::Stops,
+        }
+    }
+
+    fn probe(&mut self, lower: String) -> Result<Next<Opened>, PageFailure> {
+        let walk = self.walk.as_ref().ok_or(lost_walk())?;
+        self.step = OpenStep::Probe;
+        let spec = &self.run.spec;
+        let list = ListStagingOperation::new(ListStagingInput {
+            group_id: spec.group_id,
+            connector_id: spec.connector_id,
+            source_path: walk.source_path.clone(),
+            request: ListRequest {
+                cursor: None,
+                lower: Some(lower),
+                stop: None,
+                limit: 1,
+                recursive: true,
+                files_only: true,
+            },
+        });
+        Ok(Next::Call(IoCall::child(list)))
+    }
+
+    /// Writes the lanes between the plan's split points with the job's checkpoint.
+    fn open(&mut self) -> Result<Next<Opened>, PageFailure> {
+        let walk = self.walk.clone().ok_or(lost_walk())?;
+        let splits = self
+            .plan
+            .as_ref()
+            .map(SplitPlan::splits)
+            .unwrap_or_default();
+        let bounds: Vec<Option<String>> = std::iter::once(None)
+            .chain(splits.iter().map(|split| target_of(&walk, split)))
+            .collect();
+        let index = self.main.prefixes_done;
+        let job_id = self.run.job_id;
+        let mut lane = self.main.clone();
+        lane.phase = StagingJobPhase::Registering;
+        (lane.items_current, lane.items_succeeded, lane.items_failed) = (0, 0, 0);
+        (lane.bytes_current, lane.bytes_discovered) = (0, 0);
+        lane.current_path = None;
+        lane.errors = Vec::new();
+        let mut opened = Vec::new();
+        let mut rows = Vec::new();
+        for (part, from) in bounds.iter().enumerate() {
+            let slot = index * PARTS + part as u64;
+            let upper = bounds.get(part + 1).cloned().flatten();
+            let mut part_lane = lane.clone();
+            part_lane.walk = Some(StagingWalk {
+                from: from.clone(),
+                ..walk.clone()
+            });
+            let (key, value) = state_row(job_id, Some(slot), &part_lane)?;
+            rows.push((STAGING_STATE_KEYSPACE, key, value));
+            let bound = (bound_key(job_id, slot), encode(&upper)?);
+            rows.push((STAGING_STATE_KEYSPACE, bound.0, bound.1));
+            opened.push((slot, part_lane, upper));
+        }
+        self.main.prefixes_done += 1;
+        self.step = OpenStep::Commit(opened);
+        let call = (self.run)
+            .commit_call(None, &self.main, rows, Vec::new())
+            .map_err(PageFailure::Retry)?;
+        Ok(Next::Call(call))
+    }
 }
 
 /// Finds where the keys below a prefix fork: occupied starts, refined a level per round by
@@ -583,164 +678,69 @@ impl SplitPlan {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum OpenStep {
-    Stops,
-    Probe,
-    Commit(Vec<Lane>),
+/// Whether the job's remaining prefixes go to lanes: reference imports of flat listings without
+/// a checksum manifest, whose prefixes write disjoint key ranges.
+pub(super) fn applies(spec: &StagingJobSpec, checkpoint: &StagingJobCheckpoint) -> bool {
+    let idle = checkpoint.walk.is_none()
+        && checkpoint.manifest.is_none()
+        && checkpoint.queue_head == checkpoint.queue_tail;
+    spec.strategy == StagingStrategy::Reference
+        && spec.checksum_manifest.is_none()
+        && checkpoint.flat == Some(true)
+        && idle
+        && disjoint(spec)
 }
 
-/// Opens the lanes of the next spec prefix, at most `room`, recorded with the job's checkpoint
-/// in one write; none once every prefix is open.
-#[derive(Debug, PartialEq)]
-struct OpenPrefixOperation {
-    run: StagingRun,
-    main: StagingJobCheckpoint,
-    room: usize,
-    walk: Option<StagingWalk>,
-    plan: Option<SplitPlan>,
-    step: OpenStep,
+/// No target prefix lies within another, so two lanes never write the same key.
+fn disjoint(spec: &StagingJobSpec) -> bool {
+    // The bucket root, an empty target prefix, holds every key.
+    let folders: Vec<String> = (spec.prefixes.iter())
+        .map(|prefix| prefix.target_prefix.trim_matches('/'))
+        .map(|folder| match folder.is_empty() {
+            true => String::new(),
+            false => format!("{folder}/"),
+        })
+        .collect();
+    folders.iter().enumerate().all(|(index, folder)| {
+        (folders.iter().skip(index + 1))
+            .all(|other| !folder.starts_with(other.as_str()) && !other.starts_with(folder.as_str()))
+    })
 }
 
-impl OpenPrefixOperation {
-    fn new(run: StagingRun, main: StagingJobCheckpoint, room: usize) -> Self {
-        Self {
-            run,
-            main,
-            room,
-            walk: None,
-            plan: None,
-            step: OpenStep::Stops,
-        }
-    }
+/// The row of lane `slot` that holds where it stops, beside its checkpoint row.
+fn bound_key(job_id: JobId, slot: u64) -> ByteView {
+    let mut key = checkpoint_key(job_id, Some(slot)).to_vec();
+    key.push(b'u');
+    ByteView::from(key)
+}
 
-    fn probe(&mut self, lower: String) -> Result<Next<Opened>, PageFailure> {
-        let walk = self.walk.as_ref().ok_or(lost_walk())?;
-        self.step = OpenStep::Probe;
-        let spec = &self.run.spec;
-        let list = ListStagingOperation::new(ListStagingInput {
-            group_id: spec.group_id,
-            connector_id: spec.connector_id,
-            source_path: walk.source_path.clone(),
-            request: ListRequest {
-                cursor: None,
-                lower: Some(lower),
-                stop: None,
-                limit: 1,
-                recursive: true,
-                files_only: true,
-            },
-        });
-        Ok(Next::Call(IoCall::child(list)))
-    }
+fn open_lane((slot, checkpoint, upper): Lane) -> (u64, OpenLane) {
+    let lane = OpenLane {
+        checkpoint,
+        upper,
+        ahead: None,
+    };
+    (slot, lane)
+}
 
-    /// Writes the lanes between the plan's split points with the job's checkpoint.
-    fn open(&mut self) -> Result<Next<Opened>, PageFailure> {
-        let walk = self.walk.clone().ok_or(lost_walk())?;
-        let splits = self
-            .plan
-            .as_ref()
-            .map(SplitPlan::splits)
-            .unwrap_or_default();
-        let bounds: Vec<Option<String>> = std::iter::once(None)
-            .chain(splits.iter().map(|split| target_of(&walk, split)))
-            .collect();
-        let index = self.main.prefixes_done;
-        let job_id = self.run.job_id;
-        let mut lane = self.main.clone();
-        lane.phase = StagingJobPhase::Registering;
-        (lane.items_current, lane.items_succeeded, lane.items_failed) = (0, 0, 0);
-        (lane.bytes_current, lane.bytes_discovered) = (0, 0);
-        lane.current_path = None;
-        lane.errors = Vec::new();
-        let mut opened = Vec::new();
-        let mut rows = Vec::new();
-        for (part, from) in bounds.iter().enumerate() {
-            let slot = index * PARTS + part as u64;
-            let upper = bounds.get(part + 1).cloned().flatten();
-            let mut part_lane = lane.clone();
-            part_lane.walk = Some(StagingWalk {
-                from: from.clone(),
-                ..walk.clone()
-            });
-            let (key, value) = state_row(job_id, Some(slot), &part_lane)?;
-            rows.push((STAGING_STATE_KEYSPACE, key, value));
-            let bound = (bound_key(job_id, slot), encode(&upper)?);
-            rows.push((STAGING_STATE_KEYSPACE, bound.0, bound.1));
-            opened.push((slot, part_lane, upper));
-        }
-        self.main.prefixes_done += 1;
-        self.step = OpenStep::Commit(opened);
-        let call = (self.run)
-            .commit_call(None, &self.main, rows, Vec::new())
-            .map_err(PageFailure::Retry)?;
-        Ok(Next::Call(call))
-    }
+fn job_call(effect: JobEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Job(effect)))
+}
+
+fn lost_lane() -> PageFailure {
+    PageFailure::Retry("the lane page lost its lane".to_string())
+}
+
+fn state_row<T: serde::Serialize>(
+    job_id: JobId,
+    slot: Option<u64>,
+    row: &T,
+) -> Result<(Key, Value), PageFailure> {
+    Ok((checkpoint_key(job_id, slot), encode(row)?))
 }
 
 fn lost_walk() -> PageFailure {
     PageFailure::Retry("the opened prefix lost its walk".to_string())
-}
-
-impl Operation for OpenPrefixOperation {
-    type Output = Opened;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<Opened>, PageFailure> {
-        Ok(Next::Call(job_call(JobEffect::Stops)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Opened>, PageFailure> {
-        match std::mem::replace(&mut self.step, OpenStep::Probe) {
-            OpenStep::Stops => {
-                if stops_of(result)?.any() {
-                    return Ok(Next::Done(Opened::Stopped));
-                }
-                let spec = self.run.spec.clone();
-                let prefix = usize::try_from(self.main.prefixes_done)
-                    .ok()
-                    .and_then(|at| spec.prefixes.get(at));
-                let Some(prefix) = prefix else {
-                    return Ok(Next::Done(Opened::Lanes {
-                        lanes: Vec::new(),
-                        prefixes_done: self.main.prefixes_done,
-                    }));
-                };
-                let walk = StagingWalk {
-                    source_path: directory_list_path(&prefix.source_prefix),
-                    target_prefix: prefix.target_prefix.clone(),
-                    cursor: None,
-                    queue_row: None,
-                    from: None,
-                };
-                let mut plan = SplitPlan::new(&walk.source_path, self.room);
-                let lower = plan.begin();
-                self.walk = Some(walk);
-                self.plan = Some(plan);
-                match lower {
-                    Some(lower) => self.probe(lower),
-                    None => self.open(),
-                }
-            }
-            OpenStep::Probe => {
-                let listed = result.child::<ListStagingResult, ListStagingError>()?;
-                let listed = listed.map_err(|error| PageFailure::Retry(error.to_string()))?;
-                let key = listed.entries.into_iter().next().map(|entry| entry.path);
-                let plan = self.plan.as_mut().ok_or(lost_walk())?;
-                match plan.answer(key) {
-                    Some(lower) => self.probe(lower),
-                    None => self.open(),
-                }
-            }
-            OpenStep::Commit(lanes) => {
-                committed(result).map_err(PageFailure::Retry)?;
-                Ok(Next::Done(Opened::Lanes {
-                    lanes,
-                    prefixes_done: self.main.prefixes_done,
-                }))
-            }
-        }
-    }
 }
 
 fn encode<T: serde::Serialize>(value: &T) -> Result<ByteView, PageFailure> {
