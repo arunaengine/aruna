@@ -53,6 +53,32 @@ pub struct ListWatchesOperation {
     page: WatchPage,
 }
 
+impl Operation for ListWatchesOperation {
+    type Output = WatchPage;
+    type Error = WatchSubscriptionError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
+        match &self.scope {
+            WatchScope::Page { limit, .. } if *limit == 0 || *limit > SUBSCRIPTION_SCAN_CAP => {
+                let reason = "notification watch subscription page cap exceeded";
+                Err(WatchSubscriptionError::Storage(reason.to_string()))
+            }
+            WatchScope::Page { start, .. } => {
+                let start = start.clone().map(Key::from);
+                Ok(Next::Call(self.read(start)))
+            }
+            _ => Ok(Next::Call(self.read(None))),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
+        match result {
+            IoResult::Page { rows, next } => self.page_read(rows, next),
+            other => Err(unexpected("IoResult::Page", &other).into()),
+        }
+    }
+}
+
 impl ListWatchesOperation {
     pub fn new(scope: WatchScope) -> Self {
         Self {
@@ -143,32 +169,6 @@ impl ListWatchesOperation {
         match next {
             Some(next) => Ok(Next::Call(self.read(Some(next)))),
             None => Ok(Next::Done(std::mem::take(&mut self.page))),
-        }
-    }
-}
-
-impl Operation for ListWatchesOperation {
-    type Output = WatchPage;
-    type Error = WatchSubscriptionError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
-        match &self.scope {
-            WatchScope::Page { limit, .. } if *limit == 0 || *limit > SUBSCRIPTION_SCAN_CAP => {
-                let reason = "notification watch subscription page cap exceeded";
-                Err(WatchSubscriptionError::Storage(reason.to_string()))
-            }
-            WatchScope::Page { start, .. } => {
-                let start = start.clone().map(Key::from);
-                Ok(Next::Call(self.read(start)))
-            }
-            _ => Ok(Next::Call(self.read(None))),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
-        match result {
-            IoResult::Page { rows, next } => self.page_read(rows, next),
-            other => Err(unexpected("IoResult::Page", &other).into()),
         }
     }
 }
