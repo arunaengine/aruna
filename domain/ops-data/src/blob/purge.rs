@@ -85,15 +85,21 @@ pub enum PurgeFilesError {
     BackendVersion(#[from] FromUtf8Error),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum FilesStep {
-    Versions,
-    Locations,
-    Routing,
-    Copies,
-    Rules,
-    FileRows,
-    Elsewhere,
+/// Versions a deletion preview counts at most before its totals become lower bounds.
+const TOTAL_VERSIONS: u64 = 5_000;
+const LIST_PAGE: usize = 1000;
+
+/// What a purge of a scope removes: keys and versions in Aruna, files in linked storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeTotals {
+    pub keys: u64,
+    pub versions: u64,
+    /// Bytes of the versions' content in Aruna, each version counted.
+    pub bytes: u64,
+    pub storage_files: u64,
+    pub storage_bytes: u64,
+    /// `false` when the count stopped at its limit; the numbers are then lower bounds.
+    pub complete: bool,
 }
 
 type FilesTurn = Result<Next<Vec<StorageFile>>, PurgeFilesError>;
@@ -118,6 +124,55 @@ pub struct StorageFilesOperation {
     /// The file whose rows are being read.
     at: usize,
     budget: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FilesStep {
+    Versions,
+    Locations,
+    Routing,
+    Copies,
+    Rules,
+    FileRows,
+    Elsewhere,
+}
+
+impl Operation for StorageFilesOperation {
+    type Output = Vec<StorageFile>;
+    type Error = PurgeFilesError;
+
+    fn first(&mut self) -> FilesTurn {
+        let mut reads = Vec::with_capacity(self.versions.len());
+        for (key, id) in &self.versions {
+            let version = VersionKey::new(&self.bucket, key, *id).to_bytes()?;
+            reads.push((BLOB_VERSIONS_KEYSPACE, version.into()));
+        }
+        if reads.is_empty() {
+            return self.read_routing();
+        }
+        self.call(FilesStep::Versions, IoCall::Read(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> FilesTurn {
+        match self.step {
+            FilesStep::Versions => self.versions_read(result.values()?),
+            FilesStep::Locations => self.locations_read(result.values()?),
+            FilesStep::Routing => {
+                let routing = result.child::<Option<RoutingSnapshot>, ImportRowsError>()?;
+                self.routing_read(routing?)
+            }
+            FilesStep::Copies => {
+                self.copies_read(result.child::<Vec<SecondCopy>, ImportRowsError>()??)
+            }
+            FilesStep::Rules => {
+                self.rules_read(result.child::<Vec<BackendImport>, ImportRowsError>()??)
+            }
+            FilesStep::FileRows => self.file_read(result.values()?),
+            FilesStep::Elsewhere => {
+                self.elsewhere_read(result.child::<(Option<bool>, usize), PurgeFilesError>()??)
+            }
+        }
+    }
 }
 
 impl StorageFilesOperation {
@@ -342,163 +397,6 @@ impl StorageFilesOperation {
     }
 }
 
-impl Operation for StorageFilesOperation {
-    type Output = Vec<StorageFile>;
-    type Error = PurgeFilesError;
-
-    fn first(&mut self) -> FilesTurn {
-        let mut reads = Vec::with_capacity(self.versions.len());
-        for (key, id) in &self.versions {
-            let version = VersionKey::new(&self.bucket, key, *id).to_bytes()?;
-            reads.push((BLOB_VERSIONS_KEYSPACE, version.into()));
-        }
-        if reads.is_empty() {
-            return self.read_routing();
-        }
-        self.call(FilesStep::Versions, IoCall::Read(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> FilesTurn {
-        match self.step {
-            FilesStep::Versions => self.versions_read(result.values()?),
-            FilesStep::Locations => self.locations_read(result.values()?),
-            FilesStep::Routing => {
-                let routing = result.child::<Option<RoutingSnapshot>, ImportRowsError>()?;
-                self.routing_read(routing?)
-            }
-            FilesStep::Copies => {
-                self.copies_read(result.child::<Vec<SecondCopy>, ImportRowsError>()??)
-            }
-            FilesStep::Rules => {
-                self.rules_read(result.child::<Vec<BackendImport>, ImportRowsError>()??)
-            }
-            FilesStep::FileRows => self.file_read(result.values()?),
-            FilesStep::Elsewhere => {
-                self.elsewhere_read(result.child::<(Option<bool>, usize), PurgeFilesError>()??)
-            }
-        }
-    }
-}
-
-type ElsewhereTurn = Result<Next<(Option<bool>, usize)>, PurgeFilesError>;
-
-/// Whether a version of a key outside `scope` reads the file at `wanted`; `None` once the
-/// aliases of the budget ran out first. Also outputs the budget left.
-#[derive(Debug, PartialEq)]
-struct ReadElsewhere {
-    wanted: BlobLocationKey,
-    scope: StoragePurgeScope,
-    budget: usize,
-    after: Option<Key>,
-    more: bool,
-    aliases: VecDeque<Key>,
-    reading: bool,
-}
-
-impl ReadElsewhere {
-    fn new(wanted: BlobLocationKey, scope: StoragePurgeScope, budget: usize) -> Self {
-        Self {
-            wanted,
-            scope,
-            budget,
-            after: None,
-            more: true,
-            aliases: VecDeque::new(),
-            reading: false,
-        }
-    }
-
-    fn page(&mut self) -> ElsewhereTurn {
-        if self.budget == 0 {
-            return Ok(Next::Done((None, 0)));
-        }
-        Ok(Next::Call(IoCall::Page {
-            space: PATHS_INDEX_KEYSPACE,
-            prefix: HashIndex::hash_prefix(&self.wanted.blake3_hash)?.into(),
-            after: self.after.clone(),
-            limit: ALIAS_PAGE.min(self.budget),
-        }))
-    }
-
-    fn next_alias(&mut self) -> ElsewhereTurn {
-        while let Some(key) = self.aliases.pop_front() {
-            self.budget = self.budget.saturating_sub(1);
-            let alias = HashIndex::from_bytes(&key)?;
-            if self.scope.matches_key(&alias.bucket, &alias.key) {
-                continue;
-            }
-            let version = VersionKey::new(&alias.bucket, &alias.key, alias.version_id);
-            self.reading = true;
-            let row = version.to_bytes()?;
-            return Ok(Next::Call(read_row(BLOB_VERSIONS_KEYSPACE, row)));
-        }
-        match self.more {
-            true => self.page(),
-            false => Ok(Next::Done((Some(false), self.budget))),
-        }
-    }
-}
-
-impl Operation for ReadElsewhere {
-    type Output = (Option<bool>, usize);
-    type Error = PurgeFilesError;
-
-    fn first(&mut self) -> ElsewhereTurn {
-        self.page()
-    }
-
-    fn next(&mut self, result: IoResult) -> ElsewhereTurn {
-        if !self.reading {
-            let (rows, next) = result.page()?;
-            self.aliases = rows.into_iter().map(|(key, _)| key).collect();
-            self.more = next.is_some();
-            self.after = next;
-            return self.next_alias();
-        }
-        self.reading = false;
-        if let Some(value) = result.value()? {
-            let version = BlobVersion::from_bytes(&value)?;
-            if version.location_key().as_ref() == Some(&self.wanted) {
-                return Ok(Next::Done((Some(true), self.budget)));
-            }
-        }
-        self.next_alias()
-    }
-}
-
-/// Versions a deletion preview counts at most before its totals become lower bounds.
-const TOTAL_VERSIONS: u64 = 5_000;
-const LIST_PAGE: usize = 1000;
-
-/// What a purge of a scope removes: keys and versions in Aruna, files in linked storage.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScopeTotals {
-    pub keys: u64,
-    pub versions: u64,
-    /// Bytes of the versions' content in Aruna, each version counted.
-    pub bytes: u64,
-    pub storage_files: u64,
-    pub storage_bytes: u64,
-    /// `false` when the count stopped at its limit; the numbers are then lower bounds.
-    pub complete: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum TotalsStep {
-    Routing,
-    Listing,
-    /// The second copies of the key that ended, before the rest of the walk.
-    Copies(AfterCopies),
-}
-
-#[derive(Debug, PartialEq)]
-enum AfterCopies {
-    /// A version of the next key, with its location.
-    Version(Ulid, Option<BackendLocation>),
-    /// The end of the count; whether it covered everything.
-    End(bool),
-}
-
 type TotalsTurn = Result<Next<ScopeTotals>, MigrationError>;
 
 /// Counts what a purge of `scope` removes, from the version listing alone. Only keys `readable`
@@ -520,6 +418,53 @@ pub struct ScopeTotalsOperation<R> {
     ids: Vec<Ulid>,
     items: VecDeque<ListVersionsItem>,
     truncated: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum TotalsStep {
+    Routing,
+    Listing,
+    /// The second copies of the key that ended, before the rest of the walk.
+    Copies(AfterCopies),
+}
+
+impl<R: KeyRule> Operation for ScopeTotalsOperation<R> {
+    type Output = ScopeTotals;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> TotalsTurn {
+        let call = routing_call(self.routing.clone(), self.scope.bucket());
+        Ok(Next::Call(call))
+    }
+
+    fn next(&mut self, result: IoResult) -> TotalsTurn {
+        match std::mem::replace(&mut self.step, TotalsStep::Listing) {
+            TotalsStep::Routing => {
+                self.snapshot = routing_result(result)?;
+                self.list()
+            }
+            TotalsStep::Listing => match result.child::<ListVersionsResult, ListVersionsError>()? {
+                Ok(page) => {
+                    self.items = page.items.into();
+                    self.truncated = page.is_truncated;
+                    self.key_marker = page.next_key_marker;
+                    self.version_marker = page.next_version_marker;
+                    self.next_item()
+                }
+                // A key with more versions than the budget leaves the totals as lower bounds.
+                Err(ListVersionsError::TooManyVersions) => self.finish(),
+                Err(error) => Err(MigrationError::failed(error)),
+            },
+            TotalsStep::Copies(after) => {
+                let copies = (result.child::<Vec<SecondCopy>, ImportRowsError>()?)
+                    .map_err(MigrationError::failed)?;
+                for (file, ..) in &copies {
+                    self.count_file(file);
+                }
+                self.after_copies(after)
+            }
+        }
+    }
 }
 
 impl<R: KeyRule> ScopeTotalsOperation<R> {
@@ -649,51 +594,6 @@ impl<R: KeyRule> ScopeTotalsOperation<R> {
     }
 }
 
-impl<R: KeyRule> Operation for ScopeTotalsOperation<R> {
-    type Output = ScopeTotals;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> TotalsTurn {
-        let call = routing_call(self.routing.clone(), self.scope.bucket());
-        Ok(Next::Call(call))
-    }
-
-    fn next(&mut self, result: IoResult) -> TotalsTurn {
-        match std::mem::replace(&mut self.step, TotalsStep::Listing) {
-            TotalsStep::Routing => {
-                self.snapshot = routing_result(result)?;
-                self.list()
-            }
-            TotalsStep::Listing => match result.child::<ListVersionsResult, ListVersionsError>()? {
-                Ok(page) => {
-                    self.items = page.items.into();
-                    self.truncated = page.is_truncated;
-                    self.key_marker = page.next_key_marker;
-                    self.version_marker = page.next_version_marker;
-                    self.next_item()
-                }
-                // A key with more versions than the budget leaves the totals as lower bounds.
-                Err(ListVersionsError::TooManyVersions) => self.finish(),
-                Err(error) => Err(MigrationError::failed(error)),
-            },
-            TotalsStep::Copies(after) => {
-                let copies = (result.child::<Vec<SecondCopy>, ImportRowsError>()?)
-                    .map_err(MigrationError::failed)?;
-                for (file, ..) in &copies {
-                    self.count_file(file);
-                }
-                self.after_copies(after)
-            }
-        }
-    }
-}
-
-fn plan_key(job_id: Ulid, location: Ulid) -> Key {
-    [&job_id.to_bytes()[..], b"f", &location.to_bytes()[..]]
-        .concat()
-        .into()
-}
-
 /// Plans the release of `files` in the cleanup queue before their versions go; the queue
 /// releases them once the purge has ended, whichever way. A file without a backend version
 /// is not planned.
@@ -701,15 +601,6 @@ fn plan_key(job_id: Ulid, location: Ulid) -> Key {
 pub struct PlanFilesOperation {
     job_id: Ulid,
     files: Vec<StorageFile>,
-}
-
-impl PlanFilesOperation {
-    pub fn new(job_id: Ulid, files: &[StorageFile]) -> Self {
-        Self {
-            job_id,
-            files: files.to_vec(),
-        }
-    }
 }
 
 impl Operation for PlanFilesOperation {
@@ -736,6 +627,115 @@ impl Operation for PlanFilesOperation {
         result.done()?;
         Ok(Next::Done(()))
     }
+}
+
+impl PlanFilesOperation {
+    pub fn new(job_id: Ulid, files: &[StorageFile]) -> Self {
+        Self {
+            job_id,
+            files: files.to_vec(),
+        }
+    }
+}
+
+type ElsewhereTurn = Result<Next<(Option<bool>, usize)>, PurgeFilesError>;
+
+/// Whether a version of a key outside `scope` reads the file at `wanted`; `None` once the
+/// aliases of the budget ran out first. Also outputs the budget left.
+#[derive(Debug, PartialEq)]
+struct ReadElsewhere {
+    wanted: BlobLocationKey,
+    scope: StoragePurgeScope,
+    budget: usize,
+    after: Option<Key>,
+    more: bool,
+    aliases: VecDeque<Key>,
+    reading: bool,
+}
+
+impl Operation for ReadElsewhere {
+    type Output = (Option<bool>, usize);
+    type Error = PurgeFilesError;
+
+    fn first(&mut self) -> ElsewhereTurn {
+        self.page()
+    }
+
+    fn next(&mut self, result: IoResult) -> ElsewhereTurn {
+        if !self.reading {
+            let (rows, next) = result.page()?;
+            self.aliases = rows.into_iter().map(|(key, _)| key).collect();
+            self.more = next.is_some();
+            self.after = next;
+            return self.next_alias();
+        }
+        self.reading = false;
+        if let Some(value) = result.value()? {
+            let version = BlobVersion::from_bytes(&value)?;
+            if version.location_key().as_ref() == Some(&self.wanted) {
+                return Ok(Next::Done((Some(true), self.budget)));
+            }
+        }
+        self.next_alias()
+    }
+}
+
+impl ReadElsewhere {
+    fn new(wanted: BlobLocationKey, scope: StoragePurgeScope, budget: usize) -> Self {
+        Self {
+            wanted,
+            scope,
+            budget,
+            after: None,
+            more: true,
+            aliases: VecDeque::new(),
+            reading: false,
+        }
+    }
+
+    fn page(&mut self) -> ElsewhereTurn {
+        if self.budget == 0 {
+            return Ok(Next::Done((None, 0)));
+        }
+        Ok(Next::Call(IoCall::Page {
+            space: PATHS_INDEX_KEYSPACE,
+            prefix: HashIndex::hash_prefix(&self.wanted.blake3_hash)?.into(),
+            after: self.after.clone(),
+            limit: ALIAS_PAGE.min(self.budget),
+        }))
+    }
+
+    fn next_alias(&mut self) -> ElsewhereTurn {
+        while let Some(key) = self.aliases.pop_front() {
+            self.budget = self.budget.saturating_sub(1);
+            let alias = HashIndex::from_bytes(&key)?;
+            if self.scope.matches_key(&alias.bucket, &alias.key) {
+                continue;
+            }
+            let version = VersionKey::new(&alias.bucket, &alias.key, alias.version_id);
+            self.reading = true;
+            let row = version.to_bytes()?;
+            return Ok(Next::Call(read_row(BLOB_VERSIONS_KEYSPACE, row)));
+        }
+        match self.more {
+            true => self.page(),
+            false => Ok(Next::Done((Some(false), self.budget))),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum AfterCopies {
+    /// A version of the next key, with its location.
+    Version(Ulid, Option<BackendLocation>),
+    /// The end of the count; whether it covered everything.
+    End(bool),
+}
+
+fn plan_key(job_id: Ulid, location: Ulid) -> Key {
+    [&job_id.to_bytes()[..], b"f", &location.to_bytes()[..]]
+        .concat()
+        .into()
 }
 
 #[cfg(test)]
