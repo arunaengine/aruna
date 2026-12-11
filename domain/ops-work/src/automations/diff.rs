@@ -28,21 +28,6 @@ pub struct AutoDiffResult {
     pub revision: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingApplet {
-    applet_id: Ulid,
-    is_submission: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum DiffStep {
-    Access,
-    Peers,
-    GroupApplets,
-    Applets,
-    Backends,
-}
-
 /// Builds the full approval diff for an automation's pending or proposed spec.
 #[derive(Debug, PartialEq)]
 pub struct DiffAutoOperation {
@@ -58,6 +43,127 @@ pub struct DiffAutoOperation {
     start_applets: Vec<(Ulid, String)>,
     linked_applets: Vec<LinkedApplet>,
     step: DiffStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingApplet {
+    applet_id: Ulid,
+    is_submission: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum DiffStep {
+    Access,
+    Peers,
+    GroupApplets,
+    Applets,
+    Backends,
+}
+
+impl Operation for DiffAutoOperation {
+    type Output = AutoDiffResult;
+    type Error = AutomationError;
+
+    fn first(&mut self) -> Result<Next<AutoDiffResult>, AutomationError> {
+        self.step = DiffStep::Access;
+        let access = AutomationAccessOperation::new(&self.auth, self.id, self.local, Need::Read);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AutoDiffResult>, AutomationError> {
+        match self.step {
+            DiffStep::Access => {
+                let auto = result.child::<Automation, AutomationError>()??;
+                let next_spec = self.next_spec(&auto).0.clone();
+                self.collect_applets(&next_spec);
+                self.auto = Some(auto);
+                self.step = DiffStep::Peers;
+                Ok(Next::Call(autos_page(None)))
+            }
+            DiffStep::Peers => {
+                let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
+                let (rows, next) = result.page()?;
+                for (_, value) in rows {
+                    let peer = Automation::from_bytes(&value)?;
+                    if peer.group_id == auto.group_id
+                        && peer.automation_id != auto.automation_id
+                        && peer.lifecycle != Lifecycle::Removed
+                    {
+                        self.peers.push(PeerSummary {
+                            name: peer.name,
+                            write_targets: write_targets(&peer.spec),
+                            run_workflows: run_workflows(&peer.spec),
+                            triggers: peer.spec.triggers,
+                        });
+                    }
+                }
+                match next {
+                    Some(after) => Ok(Next::Call(autos_page(Some(after)))),
+                    None => self.after_peers(),
+                }
+            }
+            DiffStep::GroupApplets => {
+                let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
+                let (auto_id, group_id) = (auto.automation_id, auto.group_id);
+                let applets = result
+                    .child::<Vec<Applet>, AppletError>()?
+                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
+                for applet in applets {
+                    if applet.group_id == group_id
+                        && applet.lifecycle != AppletLifecycle::TakenDown
+                        && applet.automations.contains(&auto_id)
+                    {
+                        self.pending_applets
+                            .retain(|pending| pending.applet_id != applet.applet_id);
+                        self.record_applet(&applet, true);
+                    }
+                }
+                Ok(self.next_applet())
+            }
+            DiffStep::Applets => {
+                let Some(pending) = self.pending_applets.pop() else {
+                    return Err(IoError::Unfinished.into());
+                };
+                let group_id = self.auto.as_ref().ok_or(IoError::Unfinished)?.group_id;
+                let loaded = result
+                    .child::<Option<Applet>, AppletError>()?
+                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
+                if let Some(applet) = loaded
+                    && applet.group_id == group_id
+                {
+                    self.record_applet(&applet, pending.is_submission);
+                }
+                Ok(self.next_applet())
+            }
+            DiffStep::Backends => {
+                let backends = result
+                    .child::<Vec<Sandboxing>, AppletError>()?
+                    .unwrap_or_default();
+                let peers = std::mem::take(&mut self.peers);
+                let start_applets = std::mem::take(&mut self.start_applets);
+                let linked_applets = std::mem::take(&mut self.linked_applets);
+                let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
+                let (next_spec, current, pending) = self.next_spec(auto);
+                let ctx = DiffContext {
+                    outside_input: self.outside_input,
+                    unsandboxed: next_spec.has_runs() && !public_ready(&backends),
+                    peers,
+                    start_applets,
+                    linked_applets,
+                };
+                let diff = approval_diff(current, next_spec, &ctx);
+                Ok(Next::Done(AutoDiffResult {
+                    diff,
+                    pending,
+                    revision: auto.revision,
+                }))
+            }
+        }
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
 }
 
 impl DiffAutoOperation {
@@ -169,111 +275,5 @@ impl DiffAutoOperation {
         }
         self.step = DiffStep::Backends;
         Next::Call(IoCall::child(SandboxOperation))
-    }
-}
-
-impl Operation for DiffAutoOperation {
-    type Output = AutoDiffResult;
-    type Error = AutomationError;
-
-    fn first(&mut self) -> Result<Next<AutoDiffResult>, AutomationError> {
-        self.step = DiffStep::Access;
-        let access = AutomationAccessOperation::new(&self.auth, self.id, self.local, Need::Read);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AutoDiffResult>, AutomationError> {
-        match self.step {
-            DiffStep::Access => {
-                let auto = result.child::<Automation, AutomationError>()??;
-                let next_spec = self.next_spec(&auto).0.clone();
-                self.collect_applets(&next_spec);
-                self.auto = Some(auto);
-                self.step = DiffStep::Peers;
-                Ok(Next::Call(autos_page(None)))
-            }
-            DiffStep::Peers => {
-                let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
-                let (rows, next) = result.page()?;
-                for (_, value) in rows {
-                    let peer = Automation::from_bytes(&value)?;
-                    if peer.group_id == auto.group_id
-                        && peer.automation_id != auto.automation_id
-                        && peer.lifecycle != Lifecycle::Removed
-                    {
-                        self.peers.push(PeerSummary {
-                            name: peer.name,
-                            write_targets: write_targets(&peer.spec),
-                            run_workflows: run_workflows(&peer.spec),
-                            triggers: peer.spec.triggers,
-                        });
-                    }
-                }
-                match next {
-                    Some(after) => Ok(Next::Call(autos_page(Some(after)))),
-                    None => self.after_peers(),
-                }
-            }
-            DiffStep::GroupApplets => {
-                let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
-                let (auto_id, group_id) = (auto.automation_id, auto.group_id);
-                let applets = result
-                    .child::<Vec<Applet>, AppletError>()?
-                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
-                for applet in applets {
-                    if applet.group_id == group_id
-                        && applet.lifecycle != AppletLifecycle::TakenDown
-                        && applet.automations.contains(&auto_id)
-                    {
-                        self.pending_applets
-                            .retain(|pending| pending.applet_id != applet.applet_id);
-                        self.record_applet(&applet, true);
-                    }
-                }
-                Ok(self.next_applet())
-            }
-            DiffStep::Applets => {
-                let Some(pending) = self.pending_applets.pop() else {
-                    return Err(IoError::Unfinished.into());
-                };
-                let group_id = self.auto.as_ref().ok_or(IoError::Unfinished)?.group_id;
-                let loaded = result
-                    .child::<Option<Applet>, AppletError>()?
-                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
-                if let Some(applet) = loaded
-                    && applet.group_id == group_id
-                {
-                    self.record_applet(&applet, pending.is_submission);
-                }
-                Ok(self.next_applet())
-            }
-            DiffStep::Backends => {
-                let backends = result
-                    .child::<Vec<Sandboxing>, AppletError>()?
-                    .unwrap_or_default();
-                let peers = std::mem::take(&mut self.peers);
-                let start_applets = std::mem::take(&mut self.start_applets);
-                let linked_applets = std::mem::take(&mut self.linked_applets);
-                let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
-                let (next_spec, current, pending) = self.next_spec(auto);
-                let ctx = DiffContext {
-                    outside_input: self.outside_input,
-                    unsandboxed: next_spec.has_runs() && !public_ready(&backends),
-                    peers,
-                    start_applets,
-                    linked_applets,
-                };
-                let diff = approval_diff(current, next_spec, &ctx);
-                Ok(Next::Done(AutoDiffResult {
-                    diff,
-                    pending,
-                    revision: auto.revision,
-                }))
-            }
-        }
-    }
-
-    fn expected_error(error: &AutomationError) -> bool {
-        error.is_expected()
     }
 }
