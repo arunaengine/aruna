@@ -79,31 +79,6 @@ impl Changed {
     }
 }
 
-/// What a send's outcome changes in a reserved work row and its task row.
-pub fn apply_outcome((row, task): (&mut WorkRow, &mut TaskRow), outcome: SendOutcome, now_ms: u64) {
-    match outcome {
-        SendOutcome::Dispatch { alias, family } => {
-            (row.state, row.job) = (WorkState::Dispatched, Some(alias));
-            task.family = Some(family);
-        }
-        SendOutcome::Fail(reason) => {
-            let mut summary = Summary::of(FinalState::Failed);
-            (summary.target, summary.message) = (row.target.clone(), Some(reason));
-            (row.state, row.summary) = (WorkState::Settled, Some(summary));
-            row.settled_ms = Some(now_ms);
-        }
-        SendOutcome::Keep => task.uncertain = true,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum Phase {
-    Records,
-    Lookup(WorkLookup),
-    Task(Vec<u8>, Box<WorkRow>),
-    Written(Changed),
-}
-
 /// Applies one [`TaskChange`] to work `work_id` of an install in one write transaction.
 #[derive(Debug, PartialEq)]
 pub struct ChangeTask {
@@ -114,15 +89,73 @@ pub struct ChangeTask {
     phase: Phase,
 }
 
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Records,
+    Lookup(WorkLookup),
+    Task(Vec<u8>, Box<WorkRow>),
+    Written(Changed),
+}
+
 type ChangeNext = Result<Next<Changed>, StoreError>;
 
-/// Runs `change` as a child that reads the rows again and reapplies it after a lost commit.
-pub fn change_call(ids: (Ulid, Ulid), change: TaskChange, now_ms: u64) -> IoCall {
-    let seed = ids.1.to_bytes();
-    IoCall::retry_with(
-        move || ChangeTask::new(ids, change.clone(), now_ms),
-        &seed[8..],
-    )
+impl Operation for ChangeTask {
+    type Output = Changed;
+    type Error = StoreError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> ChangeNext {
+        let TaskChange::End { submission, .. } = &self.change else {
+            return self.lookup();
+        };
+        self.phase = Phase::Records;
+        Ok(Next::Call(IoCall::Page {
+            space: FAMILY_RECORD_KEYSPACE,
+            prefix: submission_prefix(*submission),
+            after: None,
+            limit: 1,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> ChangeNext {
+        match std::mem::replace(&mut self.phase, Phase::Records) {
+            Phase::Records => match result {
+                // A claim or a launch of the submission here keeps the row.
+                IoResult::Page { rows, .. } if !rows.is_empty() => {
+                    Ok(Next::Done(Changed::settled(false)))
+                }
+                IoResult::Page { .. } => self.lookup(),
+                other => Err(super::super::rows::unexpected(other)),
+            },
+            Phase::Lookup(mut lookup) => match lookup.take(result)? {
+                Found::Ask(ask) => {
+                    self.phase = Phase::Lookup(lookup);
+                    Ok(Next::Call(ask))
+                }
+                Found::Row(None) => {
+                    let settled = self.change == TaskChange::DropUnsent;
+                    Ok(Next::Done(Changed::settled(settled)))
+                }
+                Found::Row(Some((key, row))) => {
+                    let read = read_call(vec![task_place(self.install_id, self.work_id)]);
+                    self.phase = Phase::Task(key, Box::new(row));
+                    Ok(Next::Call(read))
+                }
+            },
+            Phase::Task(key, row) => {
+                let [task] = values::<1>(result)?;
+                let task = task.map(|bytes| decode::<TaskRow>(&bytes)).transpose()?;
+                self.apply(key, *row, task.unwrap_or_default())
+            }
+            Phase::Written(changed) => {
+                super::super::rows::done(result)?;
+                Ok(Next::Done(changed))
+            }
+        }
+    }
 }
 
 impl ChangeTask {
@@ -251,67 +284,34 @@ impl ChangeTask {
     }
 }
 
-fn row_of(key: Vec<u8>, work: &WorkRow) -> Result<super::super::rows::Row, StoreError> {
-    Ok(row(PLUGIN_WORK_KEYSPACE, key, encode(work)?))
+/// What a send's outcome changes in a reserved work row and its task row.
+pub fn apply_outcome((row, task): (&mut WorkRow, &mut TaskRow), outcome: SendOutcome, now_ms: u64) {
+    match outcome {
+        SendOutcome::Dispatch { alias, family } => {
+            (row.state, row.job) = (WorkState::Dispatched, Some(alias));
+            task.family = Some(family);
+        }
+        SendOutcome::Fail(reason) => {
+            let mut summary = Summary::of(FinalState::Failed);
+            (summary.target, summary.message) = (row.target.clone(), Some(reason));
+            (row.state, row.summary) = (WorkState::Settled, Some(summary));
+            row.settled_ms = Some(now_ms);
+        }
+        SendOutcome::Keep => task.uncertain = true,
+    }
 }
 
-impl Operation for ChangeTask {
-    type Output = Changed;
-    type Error = StoreError;
+/// Runs `change` as a child that reads the rows again and reapplies it after a lost commit.
+pub fn change_call(ids: (Ulid, Ulid), change: TaskChange, now_ms: u64) -> IoCall {
+    let seed = ids.1.to_bytes();
+    IoCall::retry_with(
+        move || ChangeTask::new(ids, change.clone(), now_ms),
+        &seed[8..],
+    )
+}
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> ChangeNext {
-        let TaskChange::End { submission, .. } = &self.change else {
-            return self.lookup();
-        };
-        self.phase = Phase::Records;
-        Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE,
-            prefix: submission_prefix(*submission),
-            after: None,
-            limit: 1,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> ChangeNext {
-        match std::mem::replace(&mut self.phase, Phase::Records) {
-            Phase::Records => match result {
-                // A claim or a launch of the submission here keeps the row.
-                IoResult::Page { rows, .. } if !rows.is_empty() => {
-                    Ok(Next::Done(Changed::settled(false)))
-                }
-                IoResult::Page { .. } => self.lookup(),
-                other => Err(super::super::rows::unexpected(other)),
-            },
-            Phase::Lookup(mut lookup) => match lookup.take(result)? {
-                Found::Ask(ask) => {
-                    self.phase = Phase::Lookup(lookup);
-                    Ok(Next::Call(ask))
-                }
-                Found::Row(None) => {
-                    let settled = self.change == TaskChange::DropUnsent;
-                    Ok(Next::Done(Changed::settled(settled)))
-                }
-                Found::Row(Some((key, row))) => {
-                    let read = read_call(vec![task_place(self.install_id, self.work_id)]);
-                    self.phase = Phase::Task(key, Box::new(row));
-                    Ok(Next::Call(read))
-                }
-            },
-            Phase::Task(key, row) => {
-                let [task] = values::<1>(result)?;
-                let task = task.map(|bytes| decode::<TaskRow>(&bytes)).transpose()?;
-                self.apply(key, *row, task.unwrap_or_default())
-            }
-            Phase::Written(changed) => {
-                super::super::rows::done(result)?;
-                Ok(Next::Done(changed))
-            }
-        }
-    }
+fn row_of(key: Vec<u8>, work: &WorkRow) -> Result<super::super::rows::Row, StoreError> {
+    Ok(row(PLUGIN_WORK_KEYSPACE, key, encode(work)?))
 }
 
 #[cfg(test)]
