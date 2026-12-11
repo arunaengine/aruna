@@ -44,6 +44,11 @@ const ROW_PAGE: usize = 256;
 pub const GRAPH_POLL_AFTER: Duration = Duration::from_secs(5);
 pub const GRAPH_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+/// One graph's prune records, by key.
+type PruneGroup = (String, Vec<(Vec<u8>, GraphPruneRecord)>);
+
+type BatchTurn = Result<Next<GraphDrainResult>, MetadataGraphError>;
+
 #[derive(Debug, PartialEq)]
 pub struct GraphDrainResult {
     pub processed: usize,
@@ -86,13 +91,6 @@ impl From<IoError> for MetadataGraphError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum IndexStage {
-    Iri,
-    Links,
-    Delete,
-}
-
 /// Prunes the IRI index and data link rows of deleted documents, read through each document's
 /// own rows, so a deletion prunes its postings without touching any other document.
 #[derive(Debug, PartialEq)]
@@ -104,6 +102,32 @@ pub struct DeletedIndexOperation {
     deletes: VecDeque<Vec<(KeySpace, Key)>>,
     iri: Vec<(KeySpace, Key)>,
     links: Vec<(KeySpace, Key)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IndexStage {
+    Iri,
+    Links,
+    Delete,
+}
+
+impl Operation for DeletedIndexOperation {
+    type Output = ();
+    type Error = MetadataError;
+
+    fn first(&mut self) -> Result<Next<()>, MetadataError> {
+        self.scan()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, MetadataError> {
+        match self.stage {
+            IndexStage::Delete => {
+                result.done()?;
+                self.delete_next()
+            }
+            _ => self.page_read(result),
+        }
+    }
 }
 
 impl DeletedIndexOperation {
@@ -191,25 +215,6 @@ impl DeletedIndexOperation {
     }
 }
 
-impl Operation for DeletedIndexOperation {
-    type Output = ();
-    type Error = MetadataError;
-
-    fn first(&mut self) -> Result<Next<()>, MetadataError> {
-        self.scan()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, MetadataError> {
-        match self.stage {
-            IndexStage::Delete => {
-                result.done()?;
-                self.delete_next()
-            }
-            _ => self.page_read(result),
-        }
-    }
-}
-
 /// Queues the prune job of one graph and wakes the prune drain; the stored job covers a failed
 /// wake.
 #[derive(Debug, PartialEq)]
@@ -217,16 +222,6 @@ pub struct EnqueuePruneOperation {
     graph_iri: String,
     now_ms: u64,
     written: bool,
-}
-
-impl EnqueuePruneOperation {
-    pub fn new(graph_iri: &str) -> Self {
-        Self {
-            graph_iri: graph_iri.to_string(),
-            now_ms: 0,
-            written: false,
-        }
-    }
 }
 
 impl Operation for EnqueuePruneOperation {
@@ -258,12 +253,14 @@ impl Operation for EnqueuePruneOperation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum TombstoneStage {
-    Uncache,
-    Enqueue,
-    Prune,
-    Index,
+impl EnqueuePruneOperation {
+    pub fn new(graph_iri: &str) -> Self {
+        Self {
+            graph_iri: graph_iri.to_string(),
+            now_ms: 0,
+            written: false,
+        }
+    }
 }
 
 /// Queues and runs the prunes for graphs a sync deleted: each row leaves the cache, its prune job
@@ -280,47 +277,12 @@ pub struct TombstonesOperation {
     failure: Option<MetadataGraphError>,
 }
 
-impl TombstonesOperation {
-    pub fn new(tombstones: impl IntoIterator<Item = GraphLifecycleRecord>) -> Self {
-        let mut seen = BTreeSet::new();
-        let tombstones = tombstones
-            .into_iter()
-            .filter(|tombstone| tombstone.is_deleted() && seen.insert(tombstone.graph_iri.clone()))
-            .collect();
-        Self {
-            tombstones,
-            current: None,
-            deleted_documents: BTreeSet::new(),
-            stage: TombstoneStage::Uncache,
-            result: TombstoneProcessingResult::default(),
-            failure: None,
-        }
-    }
-
-    fn next_tombstone(&mut self) -> Result<Next<TombstoneProcessingResult>, MetadataGraphError> {
-        let Some(tombstone) = self.tombstones.pop_front() else {
-            self.current = None;
-            self.stage = TombstoneStage::Index;
-            let documents = std::mem::take(&mut self.deleted_documents);
-            return Ok(Next::Call(IoCall::child(DeletedIndexOperation::new(
-                documents,
-            ))));
-        };
-        self.deleted_documents.insert(tombstone.document_id);
-        let uncache = MetadataEffect::UncacheRecord {
-            document_id: tombstone.document_id,
-        };
-        self.current = Some(tombstone);
-        self.stage = TombstoneStage::Uncache;
-        Ok(Next::Call(metadata_call(uncache)))
-    }
-
-    fn graph_iri(&self) -> String {
-        self.current
-            .as_ref()
-            .map(|tombstone| tombstone.graph_iri.clone())
-            .unwrap_or_default()
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TombstoneStage {
+    Uncache,
+    Enqueue,
+    Prune,
+    Index,
 }
 
 impl Operation for TombstonesOperation {
@@ -381,20 +343,48 @@ impl Operation for TombstonesOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum BatchStage {
-    Due,
-    /// Whether the current group's graph is deleted.
-    Lifecycle,
-    Prune,
-    Links,
-    Armed,
-    Reschedule,
-    Finish,
-}
+impl TombstonesOperation {
+    pub fn new(tombstones: impl IntoIterator<Item = GraphLifecycleRecord>) -> Self {
+        let mut seen = BTreeSet::new();
+        let tombstones = tombstones
+            .into_iter()
+            .filter(|tombstone| tombstone.is_deleted() && seen.insert(tombstone.graph_iri.clone()))
+            .collect();
+        Self {
+            tombstones,
+            current: None,
+            deleted_documents: BTreeSet::new(),
+            stage: TombstoneStage::Uncache,
+            result: TombstoneProcessingResult::default(),
+            failure: None,
+        }
+    }
 
-/// One graph's prune records, by key.
-type PruneGroup = (String, Vec<(Vec<u8>, GraphPruneRecord)>);
+    fn next_tombstone(&mut self) -> Result<Next<TombstoneProcessingResult>, MetadataGraphError> {
+        let Some(tombstone) = self.tombstones.pop_front() else {
+            self.current = None;
+            self.stage = TombstoneStage::Index;
+            let documents = std::mem::take(&mut self.deleted_documents);
+            return Ok(Next::Call(IoCall::child(DeletedIndexOperation::new(
+                documents,
+            ))));
+        };
+        self.deleted_documents.insert(tombstone.document_id);
+        let uncache = MetadataEffect::UncacheRecord {
+            document_id: tombstone.document_id,
+        };
+        self.current = Some(tombstone);
+        self.stage = TombstoneStage::Uncache;
+        Ok(Next::Call(metadata_call(uncache)))
+    }
+
+    fn graph_iri(&self) -> String {
+        self.current
+            .as_ref()
+            .map(|tombstone| tombstone.graph_iri.clone())
+            .unwrap_or_default()
+    }
+}
 
 /// One drain pass of the prune queue: every due graph whose lifecycle is deleted loses its local
 /// copy and queues its repository link checks; a failure reschedules the graph's job.
@@ -412,7 +402,91 @@ pub struct PruneBatchOperation {
     next_due_ms: Option<u64>,
 }
 
-type BatchTurn = Result<Next<GraphDrainResult>, MetadataGraphError>;
+#[derive(Debug, PartialEq)]
+enum BatchStage {
+    Due,
+    /// Whether the current group's graph is deleted.
+    Lifecycle,
+    Prune,
+    Links,
+    Armed,
+    Reschedule,
+    Finish,
+}
+
+impl Operation for PruneBatchOperation {
+    type Output = GraphDrainResult;
+    type Error = MetadataGraphError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        if self.stage == BatchStage::Due {
+            self.now_ms = now_ms;
+        }
+    }
+
+    fn first(&mut self) -> BatchTurn {
+        Ok(Next::Call(IoCall::child(DuePruneOperation::new(
+            self.now_ms,
+            PRUNE_BATCH_SIZE,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> BatchTurn {
+        match self.stage {
+            BatchStage::Due => self.due_read(result),
+            BatchStage::Lifecycle => {
+                let deleted = result
+                    .child::<bool, GraphDeletedError>()?
+                    .map_err(GraphDeletedError::into_error::<MetadataGraphError>)?;
+                if !deleted {
+                    return self.complete();
+                }
+                self.processed = self.processed.saturating_add(1);
+                self.stage = BatchStage::Prune;
+                Ok(Next::Call(IoCall::child(PruneGraphOperation::new(
+                    self.graph_iri(),
+                ))))
+            }
+            BatchStage::Prune => match result.child::<bool, MetadataError>()? {
+                // A retry after a failed link queueing finds the graph already pruned, so it
+                // queues again.
+                Ok(_) => self.links(),
+                Err(MetadataError::HandleMissing) => {
+                    self.reschedule("metadata handle missing".to_string())
+                }
+                Err(error) => self.reschedule(error.to_string()),
+            },
+            BatchStage::Links => match outside_answer(result).and_then(IoResult::done) {
+                Ok(()) if self.scope.has_tasks => {
+                    self.stage = BatchStage::Armed;
+                    Ok(Next::Call(IoCall::from(schedule_drain(Duration::ZERO))))
+                }
+                Ok(()) => self.complete(),
+                Err(error) => {
+                    self.reschedule(format!("queueing the repository links failed: {error}"))
+                }
+            },
+            BatchStage::Armed => {
+                match result.event() {
+                    Ok(Event::Task(TaskEvent::Error { message, .. })) => {
+                        warn!(%message, "Failed to arm the repository link queue")
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Failed to arm the repository link queue"),
+                }
+                self.complete()
+            }
+            BatchStage::Reschedule => {
+                result.child::<(), IoError>()??;
+                self.next_group()
+            }
+            BatchStage::Finish => {
+                result.done()?;
+                Ok(self.result())
+            }
+        }
+    }
+}
 
 impl PruneBatchOperation {
     pub fn new(scope: NodeScope) -> Self {
@@ -540,101 +614,12 @@ impl PruneBatchOperation {
     }
 }
 
-impl Operation for PruneBatchOperation {
-    type Output = GraphDrainResult;
-    type Error = MetadataGraphError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        if self.stage == BatchStage::Due {
-            self.now_ms = now_ms;
-        }
-    }
-
-    fn first(&mut self) -> BatchTurn {
-        Ok(Next::Call(IoCall::child(DuePruneOperation::new(
-            self.now_ms,
-            PRUNE_BATCH_SIZE,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> BatchTurn {
-        match self.stage {
-            BatchStage::Due => self.due_read(result),
-            BatchStage::Lifecycle => {
-                let deleted = result
-                    .child::<bool, GraphDeletedError>()?
-                    .map_err(GraphDeletedError::into_error::<MetadataGraphError>)?;
-                if !deleted {
-                    return self.complete();
-                }
-                self.processed = self.processed.saturating_add(1);
-                self.stage = BatchStage::Prune;
-                Ok(Next::Call(IoCall::child(PruneGraphOperation::new(
-                    self.graph_iri(),
-                ))))
-            }
-            BatchStage::Prune => match result.child::<bool, MetadataError>()? {
-                // A retry after a failed link queueing finds the graph already pruned, so it
-                // queues again.
-                Ok(_) => self.links(),
-                Err(MetadataError::HandleMissing) => {
-                    self.reschedule("metadata handle missing".to_string())
-                }
-                Err(error) => self.reschedule(error.to_string()),
-            },
-            BatchStage::Links => match outside_answer(result).and_then(IoResult::done) {
-                Ok(()) if self.scope.has_tasks => {
-                    self.stage = BatchStage::Armed;
-                    Ok(Next::Call(IoCall::from(schedule_drain(Duration::ZERO))))
-                }
-                Ok(()) => self.complete(),
-                Err(error) => {
-                    self.reschedule(format!("queueing the repository links failed: {error}"))
-                }
-            },
-            BatchStage::Armed => {
-                match result.event() {
-                    Ok(Event::Task(TaskEvent::Error { message, .. })) => {
-                        warn!(%message, "Failed to arm the repository link queue")
-                    }
-                    Ok(_) => {}
-                    Err(error) => warn!(%error, "Failed to arm the repository link queue"),
-                }
-                self.complete()
-            }
-            BatchStage::Reschedule => {
-                result.child::<(), IoError>()??;
-                self.next_group()
-            }
-            BatchStage::Finish => {
-                result.done()?;
-                Ok(self.result())
-            }
-        }
-    }
-}
-
 /// The delay after which the prune drain has work: at once while jobs are due, otherwise at the
 /// next due job; `None` without any job.
 #[derive(Debug, PartialEq)]
 pub struct PruneTimerOperation {
     now_ms: u64,
     started: bool,
-}
-
-impl PruneTimerOperation {
-    pub fn new() -> Self {
-        Self {
-            now_ms: 0,
-            started: false,
-        }
-    }
-}
-
-impl Default for PruneTimerOperation {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Operation for PruneTimerOperation {
@@ -663,6 +648,21 @@ impl Operation for PruneTimerOperation {
         Ok(Next::Done(
             due.next_due_ms.map(|due| due_after(self.now_ms, due)),
         ))
+    }
+}
+
+impl PruneTimerOperation {
+    pub fn new() -> Self {
+        Self {
+            now_ms: 0,
+            started: false,
+        }
+    }
+}
+
+impl Default for PruneTimerOperation {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
