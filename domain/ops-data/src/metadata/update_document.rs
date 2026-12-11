@@ -51,6 +51,10 @@ use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
 const RAW_EVENT_LIMIT: usize = EVENT_LIMIT as usize;
 
+type UpdateTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
+
+type CommitTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateDocumentConfig {
     pub actor: aruna_core::structs::identity::auth::Actor,
@@ -100,53 +104,6 @@ impl From<IoError> for UpdateDocumentError {
     }
 }
 
-/// The batch source a mutation plans from; a checkpoint plans none.
-fn batch_source(mutation: &UpdateDocumentMutation) -> Option<MetadataBatchSource> {
-    match mutation {
-        UpdateDocumentMutation::ReplaceRoCrate { jsonld } => {
-            Some(MetadataBatchSource::ReplaceRoCrate {
-                jsonld: jsonld.clone(),
-            })
-        }
-        UpdateDocumentMutation::UpsertDataEntity { jsonld } => {
-            Some(MetadataBatchSource::UpsertDataEntity {
-                jsonld: jsonld.clone(),
-            })
-        }
-        UpdateDocumentMutation::UpsertContextualEntity { jsonld } => {
-            Some(MetadataBatchSource::UpsertContextualEntity {
-                jsonld: jsonld.clone(),
-            })
-        }
-        UpdateDocumentMutation::ReplaceDataEntity { jsonld } => {
-            Some(MetadataBatchSource::ReplaceDataEntity {
-                jsonld: jsonld.clone(),
-            })
-        }
-        UpdateDocumentMutation::RemoveDataEntity { id } => {
-            Some(MetadataBatchSource::RemoveDataEntity { id: id.clone() })
-        }
-        UpdateDocumentMutation::ApplyBatch { authored, .. } => Some(authored.clone()),
-        UpdateDocumentMutation::Checkpoint => None,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum UpdateStage {
-    /// Reading the registry row outside any transaction.
-    Record,
-    /// Reading the realm config and, for a planned change, this node's actor.
-    Config,
-    /// Taking a checkpoint's graph state.
-    Snapshot,
-    /// Planning the batch against the local graph.
-    Plan,
-    /// Running the transactional commit as a child.
-    Commit,
-}
-
-type UpdateTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
-
 /// Validates a metadata update outside a transaction, then commits it as a write child.
 /// Success means the event and its projection work are durable, not that the graph converged.
 #[derive(Debug, PartialEq)]
@@ -172,6 +129,52 @@ pub struct UpdateDocumentOperation {
     /// The fresh ids of this run.
     ids: IdMint,
     stage: UpdateStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UpdateStage {
+    /// Reading the registry row outside any transaction.
+    Record,
+    /// Reading the realm config and, for a planned change, this node's actor.
+    Config,
+    /// Taking a checkpoint's graph state.
+    Snapshot,
+    /// Planning the batch against the local graph.
+    Plan,
+    /// Running the transactional commit as a child.
+    Commit,
+}
+
+impl Operation for UpdateDocumentOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = UpdateDocumentError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> UpdateTurn {
+        if self.event_id.is_nil() {
+            self.event_id = self.ids.mint(self.now_ms);
+        }
+        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        Ok(Next::Call(IoCall::Read(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> UpdateTurn {
+        match self.stage {
+            UpdateStage::Record => self.record_read(result),
+            UpdateStage::Config => self.config_read(result),
+            UpdateStage::Snapshot => self.snapshot_taken(result),
+            UpdateStage::Plan => self.batch_planned(result),
+            UpdateStage::Commit => self.committed(result),
+        }
+    }
 }
 
 impl UpdateDocumentOperation {
@@ -447,61 +450,6 @@ impl UpdateDocumentOperation {
     }
 }
 
-impl Operation for UpdateDocumentOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = UpdateDocumentError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> UpdateTurn {
-        if self.event_id.is_nil() {
-            self.event_id = self.ids.mint(self.now_ms);
-        }
-        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
-        Ok(Next::Call(IoCall::Read(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> UpdateTurn {
-        match self.stage {
-            UpdateStage::Record => self.record_read(result),
-            UpdateStage::Config => self.config_read(result),
-            UpdateStage::Snapshot => self.snapshot_taken(result),
-            UpdateStage::Plan => self.batch_planned(result),
-            UpdateStage::Commit => self.committed(result),
-        }
-    }
-}
-
-fn unexpected(expected: &'static str, event: &Event) -> UpdateDocumentError {
-    UpdateDocumentError::Io(IoError::Unexpected {
-        expected,
-        got: event.label(),
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum CommitStage {
-    /// Re-reading the registry row inside the transaction.
-    Registry,
-    /// Reading the latest checkpoint, which opens the current history window.
-    Window,
-    /// Reading this node's budget, the accepted create, the fences and the window's opening.
-    Sidecars,
-    /// Reading the history window's event sizes.
-    History,
-    /// Writing the event, its projection work and the sidecars.
-    Write,
-}
-
-type CommitTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
-
 /// Writes one planned update in a single write transaction, behind the bucket fences and this
 /// node's raw budget, and answers with the updated registry row.
 #[derive(Debug, PartialEq)]
@@ -526,6 +474,52 @@ pub struct UpdateCommitOperation {
     fenced: Vec<(PlacementRef, u64)>,
     stage: CommitStage,
     now_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CommitStage {
+    /// Re-reading the registry row inside the transaction.
+    Registry,
+    /// Reading the latest checkpoint, which opens the current history window.
+    Window,
+    /// Reading this node's budget, the accepted create, the fences and the window's opening.
+    Sidecars,
+    /// Reading the history window's event sizes.
+    History,
+    /// Writing the event, its projection work and the sidecars.
+    Write,
+}
+
+impl Operation for UpdateCommitOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = UpdateDocumentError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> CommitTurn {
+        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        Ok(Next::Call(IoCall::Read(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CommitTurn {
+        match self.stage {
+            CommitStage::Registry => self.registry_read(result),
+            CommitStage::Window => self.window_read(result),
+            CommitStage::Sidecars => self.sidecars_read(result),
+            CommitStage::History => self.history_read(result),
+            CommitStage::Write => {
+                result.done()?;
+                Ok(Next::Done(self.update_event()?.record.clone()))
+            }
+        }
+    }
 }
 
 impl UpdateCommitOperation {
@@ -1072,36 +1066,42 @@ impl UpdateCommitOperation {
     }
 }
 
-impl Operation for UpdateCommitOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = UpdateDocumentError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> CommitTurn {
-        let key = metadata_registry_key(self.config.group_id, self.config.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
-        Ok(Next::Call(IoCall::Read(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CommitTurn {
-        match self.stage {
-            CommitStage::Registry => self.registry_read(result),
-            CommitStage::Window => self.window_read(result),
-            CommitStage::Sidecars => self.sidecars_read(result),
-            CommitStage::History => self.history_read(result),
-            CommitStage::Write => {
-                result.done()?;
-                Ok(Next::Done(self.update_event()?.record.clone()))
-            }
+/// The batch source a mutation plans from; a checkpoint plans none.
+fn batch_source(mutation: &UpdateDocumentMutation) -> Option<MetadataBatchSource> {
+    match mutation {
+        UpdateDocumentMutation::ReplaceRoCrate { jsonld } => {
+            Some(MetadataBatchSource::ReplaceRoCrate {
+                jsonld: jsonld.clone(),
+            })
         }
+        UpdateDocumentMutation::UpsertDataEntity { jsonld } => {
+            Some(MetadataBatchSource::UpsertDataEntity {
+                jsonld: jsonld.clone(),
+            })
+        }
+        UpdateDocumentMutation::UpsertContextualEntity { jsonld } => {
+            Some(MetadataBatchSource::UpsertContextualEntity {
+                jsonld: jsonld.clone(),
+            })
+        }
+        UpdateDocumentMutation::ReplaceDataEntity { jsonld } => {
+            Some(MetadataBatchSource::ReplaceDataEntity {
+                jsonld: jsonld.clone(),
+            })
+        }
+        UpdateDocumentMutation::RemoveDataEntity { id } => {
+            Some(MetadataBatchSource::RemoveDataEntity { id: id.clone() })
+        }
+        UpdateDocumentMutation::ApplyBatch { authored, .. } => Some(authored.clone()),
+        UpdateDocumentMutation::Checkpoint => None,
     }
+}
+
+fn unexpected(expected: &'static str, event: &Event) -> UpdateDocumentError {
+    UpdateDocumentError::Io(IoError::Unexpected {
+        expected,
+        got: event.label(),
+    })
 }
 
 fn validate_entity_jsonld(jsonld: &str) -> Result<(), MetadataError> {
