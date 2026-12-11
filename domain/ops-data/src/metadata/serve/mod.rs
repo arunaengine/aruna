@@ -64,83 +64,6 @@ pub struct ServeNode {
 /// A reply and, for an export, the body sent after it.
 pub type ServedReply = (MetadataTransportMessage, Option<Vec<u8>>);
 
-/// The child a request waits for, which names the reply its outcome becomes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Waiting {
-    /// A child that answers the reply itself.
-    Reply,
-    Export,
-    Forward(ForwardReply),
-    Spec,
-    Page,
-    Realm(RealmAsk),
-}
-
-/// A request only a node serving a realm answers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum RealmAsk {
-    KeyStored,
-    Secret,
-    Setting,
-    Promotion,
-}
-
-impl RealmAsk {
-    fn refused(self, error: MetadataReadError) -> MetadataTransportMessage {
-        match self {
-            Self::KeyStored => MetadataTransportMessage::RealmKeyStored { result: Err(error) },
-            Self::Secret => MetadataTransportMessage::RealmSecretResult { result: Err(error) },
-            Self::Setting => MetadataTransportMessage::OpenSettingResult { result: Err(error) },
-            Self::Promotion => MetadataTransportMessage::PromotionReady { result: Err(error) },
-        }
-    }
-
-    fn answer(self, result: IoResult) -> Result<MetadataTransportMessage, IoError> {
-        Ok(match self {
-            Self::KeyStored => MetadataTransportMessage::RealmKeyStored {
-                result: (result.child::<PromotionAnswer, MetadataReadError>()?)
-                    .and_then(|answer| answer)
-                    .map(|_| ()),
-            },
-            Self::Secret => MetadataTransportMessage::RealmSecretResult {
-                result: (result.child::<SecretAnswer, MetadataReadError>()?)
-                    .and_then(|answer| answer),
-            },
-            Self::Setting => MetadataTransportMessage::OpenSettingResult {
-                result: (result.child::<SecretAnswer, MetadataReadError>()?)
-                    .and_then(|answer| answer),
-            },
-            Self::Promotion => MetadataTransportMessage::PromotionReady {
-                result: (result.child::<PromotionAnswer, MetadataReadError>()?)
-                    .and_then(|answer| answer),
-            },
-        })
-    }
-}
-
-impl Waiting {
-    fn answer(self, result: IoResult) -> Result<ServedReply, IoError> {
-        let reply = match self {
-            Self::Export => return result.child::<ServedReply, IoError>()?,
-            Self::Reply => result.child::<MetadataTransportMessage, IoError>()??,
-            Self::Spec => MetadataTransportMessage::StagingSpecResult {
-                result: (result.child::<HandedImport, MetadataReadError>()?).map(Box::new),
-            },
-            Self::Page => MetadataTransportMessage::ReferencePageAnswer {
-                answer: (result.child::<PageAnswer, BlobQueueError>()?).unwrap_or_else(|error| {
-                    PageAnswer::Refused {
-                        reason: error.to_string(),
-                        retry: true,
-                    }
-                }),
-            },
-            Self::Realm(ask) => ask.answer(result)?,
-            Self::Forward(reply) => reply.answer(result)?,
-        };
-        Ok((reply, None))
-    }
-}
-
 /// Answers one metadata request `peer` sent to this node.
 #[derive(Debug, PartialEq)]
 pub struct ServeRequestOperation {
@@ -154,50 +77,6 @@ pub struct ServeRequestOperation {
 }
 
 type ServeTurn = Result<Next<ServedReply>, IoError>;
-
-impl ServeRequestOperation {
-    pub fn new(peer: NodeId, node: ServeNode, message: MetadataTransportMessage) -> Self {
-        Self {
-            peer,
-            node,
-            message: Some(message),
-            waiting: None,
-            now_ms: 0,
-            ids: IdMint::new(0),
-        }
-    }
-
-    fn call(&mut self, waiting: Waiting, call: IoCall) -> ServeTurn {
-        self.waiting = Some(waiting);
-        Ok(Next::Call(call))
-    }
-
-    fn path(&mut self, token: Option<AuthToken>, digest: [u8; 32], ask: PathAsk) -> ServeTurn {
-        let read = PathReadOperation::new((self.peer, self.node.clone()), token, digest, ask);
-        self.call(Waiting::Reply, IoCall::child(read))
-    }
-
-    fn mirror(&mut self, request: MirrorRequest) -> ServeTurn {
-        let mirror = MirrorServeOperation::new(self.peer, self.node.local, request);
-        self.call(Waiting::Reply, IoCall::child(mirror))
-    }
-
-    fn export(&mut self, digest: [u8; 32], ask: ExportAsk) -> ServeTurn {
-        let export = ExportServeOperation::new((self.peer, self.node.clone()), digest, ask);
-        self.call(Waiting::Export, IoCall::child(export))
-    }
-
-    // A realm request needs this node's realm; without one it answers unavailable.
-    fn realm(&mut self, ask: RealmAsk, serve: impl FnOnce(RealmId, NodeId) -> IoCall) -> ServeTurn {
-        match self.node.local {
-            Some((node, realm_id)) => self.call(Waiting::Realm(ask), serve(realm_id, node)),
-            None => Ok(Next::Done((
-                ask.refused(MetadataReadError::Unavailable),
-                None,
-            ))),
-        }
-    }
-}
 
 impl Operation for ServeRequestOperation {
     type Output = ServedReply;
@@ -432,6 +311,127 @@ impl Operation for ServeRequestOperation {
             got: result.label(),
         })?;
         Ok(Next::Done(waiting.answer(result)?))
+    }
+}
+
+impl ServeRequestOperation {
+    pub fn new(peer: NodeId, node: ServeNode, message: MetadataTransportMessage) -> Self {
+        Self {
+            peer,
+            node,
+            message: Some(message),
+            waiting: None,
+            now_ms: 0,
+            ids: IdMint::new(0),
+        }
+    }
+
+    fn call(&mut self, waiting: Waiting, call: IoCall) -> ServeTurn {
+        self.waiting = Some(waiting);
+        Ok(Next::Call(call))
+    }
+
+    fn path(&mut self, token: Option<AuthToken>, digest: [u8; 32], ask: PathAsk) -> ServeTurn {
+        let read = PathReadOperation::new((self.peer, self.node.clone()), token, digest, ask);
+        self.call(Waiting::Reply, IoCall::child(read))
+    }
+
+    fn mirror(&mut self, request: MirrorRequest) -> ServeTurn {
+        let mirror = MirrorServeOperation::new(self.peer, self.node.local, request);
+        self.call(Waiting::Reply, IoCall::child(mirror))
+    }
+
+    fn export(&mut self, digest: [u8; 32], ask: ExportAsk) -> ServeTurn {
+        let export = ExportServeOperation::new((self.peer, self.node.clone()), digest, ask);
+        self.call(Waiting::Export, IoCall::child(export))
+    }
+
+    // A realm request needs this node's realm; without one it answers unavailable.
+    fn realm(&mut self, ask: RealmAsk, serve: impl FnOnce(RealmId, NodeId) -> IoCall) -> ServeTurn {
+        match self.node.local {
+            Some((node, realm_id)) => self.call(Waiting::Realm(ask), serve(realm_id, node)),
+            None => Ok(Next::Done((
+                ask.refused(MetadataReadError::Unavailable),
+                None,
+            ))),
+        }
+    }
+}
+
+/// The child a request waits for, which names the reply its outcome becomes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Waiting {
+    /// A child that answers the reply itself.
+    Reply,
+    Export,
+    Forward(ForwardReply),
+    Spec,
+    Page,
+    Realm(RealmAsk),
+}
+
+impl Waiting {
+    fn answer(self, result: IoResult) -> Result<ServedReply, IoError> {
+        let reply = match self {
+            Self::Export => return result.child::<ServedReply, IoError>()?,
+            Self::Reply => result.child::<MetadataTransportMessage, IoError>()??,
+            Self::Spec => MetadataTransportMessage::StagingSpecResult {
+                result: (result.child::<HandedImport, MetadataReadError>()?).map(Box::new),
+            },
+            Self::Page => MetadataTransportMessage::ReferencePageAnswer {
+                answer: (result.child::<PageAnswer, BlobQueueError>()?).unwrap_or_else(|error| {
+                    PageAnswer::Refused {
+                        reason: error.to_string(),
+                        retry: true,
+                    }
+                }),
+            },
+            Self::Realm(ask) => ask.answer(result)?,
+            Self::Forward(reply) => reply.answer(result)?,
+        };
+        Ok((reply, None))
+    }
+}
+
+/// A request only a node serving a realm answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RealmAsk {
+    KeyStored,
+    Secret,
+    Setting,
+    Promotion,
+}
+
+impl RealmAsk {
+    fn refused(self, error: MetadataReadError) -> MetadataTransportMessage {
+        match self {
+            Self::KeyStored => MetadataTransportMessage::RealmKeyStored { result: Err(error) },
+            Self::Secret => MetadataTransportMessage::RealmSecretResult { result: Err(error) },
+            Self::Setting => MetadataTransportMessage::OpenSettingResult { result: Err(error) },
+            Self::Promotion => MetadataTransportMessage::PromotionReady { result: Err(error) },
+        }
+    }
+
+    fn answer(self, result: IoResult) -> Result<MetadataTransportMessage, IoError> {
+        Ok(match self {
+            Self::KeyStored => MetadataTransportMessage::RealmKeyStored {
+                result: (result.child::<PromotionAnswer, MetadataReadError>()?)
+                    .and_then(|answer| answer)
+                    .map(|_| ()),
+            },
+            Self::Secret => MetadataTransportMessage::RealmSecretResult {
+                result: (result.child::<SecretAnswer, MetadataReadError>()?)
+                    .and_then(|answer| answer),
+            },
+            Self::Setting => MetadataTransportMessage::OpenSettingResult {
+                result: (result.child::<SecretAnswer, MetadataReadError>()?)
+                    .and_then(|answer| answer),
+            },
+            Self::Promotion => MetadataTransportMessage::PromotionReady {
+                result: (result.child::<PromotionAnswer, MetadataReadError>()?)
+                    .and_then(|answer| answer),
+            },
+        })
     }
 }
 
