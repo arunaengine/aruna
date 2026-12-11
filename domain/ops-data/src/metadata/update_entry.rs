@@ -35,17 +35,176 @@ use aruna_core::metadata::api::UpdateDocumentMutation;
 /// Pending projection markers read per page while looking for an unapplied event.
 const MARKER_PAGE: usize = 100;
 
-/// Whether a mutation is planned against this holder's graph, so its expected revision must be
-/// applied here first.
-fn plans_on_graph(mutation: &UpdateDocumentMutation) -> bool {
-    matches!(
-        mutation,
-        UpdateDocumentMutation::ReplaceRoCrate { .. }
-            | UpdateDocumentMutation::UpsertDataEntity { .. }
+type BaseTurn = Result<Next<()>, UpdateDocumentError>;
+
+type EntryTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
+
+/// A metadata document update from its entry. It holds this node's writes to the document, so
+/// its actor's dots stay in order, checks a revision-checked base and the Profile verdict, and
+/// caches the updated row unless the registry cache changed meanwhile.
+#[derive(Debug, PartialEq)]
+pub struct UpdateEntryOperation {
+    operation: Option<UpdateDocumentOperation>,
+    local_node: Option<NodeId>,
+    stage: EntryStage,
+    generation: Option<u64>,
+    updated: Option<MetadataRegistryRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EntryStage {
+    Ready,
+    Validate,
+    Generation,
+    Update,
+    Cache,
+}
+
+impl Operation for UpdateEntryOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = UpdateDocumentError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        let operation = self.operation.as_ref()?;
+        Some(HoldScope::DocumentWrite(operation.config.document_id))
+    }
+
+    fn first(&mut self) -> EntryTurn {
+        let operation = self.update()?;
+        let ready = (operation.config.expected_revision)
+            .filter(|_| plans_on_graph(&operation.config.mutation))
+            .map(|expected| ReadyBaseOperation::new(operation.config.document_id, expected));
+        match ready {
+            Some(ready) => Ok(Next::Call(IoCall::child(ready))),
+            None => self.validate(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> EntryTurn {
+        match self.stage {
+            EntryStage::Ready => {
+                result.child::<(), UpdateDocumentError>()??;
+                self.validate()
+            }
+            EntryStage::Validate => self.validated(result),
+            EntryStage::Generation => self.generation_read(result),
+            EntryStage::Update => self.updated(result),
+            EntryStage::Cache => {
+                // The row is committed; a cache that missed it refills from storage.
+                let _ = result.event();
+                let updated = self
+                    .updated
+                    .take()
+                    .ok_or_else(|| MetadataError::Backend("the updated row is missing".into()))?;
+                Ok(Next::Done(updated))
+            }
+        }
+    }
+}
+
+impl UpdateEntryOperation {
+    /// `local_node` is this node on the network, which a Profile fetch needs.
+    pub fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
+        Self {
+            operation: Some(operation),
+            local_node,
+            stage: EntryStage::Ready,
+            generation: None,
+            updated: None,
+        }
+    }
+
+    fn update(&mut self) -> Result<&mut UpdateDocumentOperation, UpdateDocumentError> {
+        self.operation
+            .as_mut()
+            .ok_or_else(|| MetadataError::Backend("the update was already started".into()).into())
+    }
+
+    fn validate(&mut self) -> EntryTurn {
+        let local_node = self.local_node;
+        let operation = self.update()?;
+        let document_id = operation.config.document_id;
+        match &operation.config.mutation {
+            UpdateDocumentMutation::ReplaceRoCrate { jsonld } => {
+                let assess = ProfileAssessOperation::write(
+                    local_node,
+                    document_id,
+                    operation.config.group_id,
+                    jsonld.clone(),
+                );
+                self.stage = EntryStage::Validate;
+                Ok(Next::Call(IoCall::child(assess)))
+            }
+            UpdateDocumentMutation::UpsertDataEntity { .. }
             | UpdateDocumentMutation::UpsertContextualEntity { .. }
             | UpdateDocumentMutation::ReplaceDataEntity { .. }
             | UpdateDocumentMutation::RemoveDataEntity { .. }
-    )
+            | UpdateDocumentMutation::ApplyBatch { .. }
+            | UpdateDocumentMutation::Checkpoint => {
+                operation.route_profile_status =
+                    Some(stale_status(document_id, "dataset_revision_changed"));
+                self.read_generation()
+            }
+        }
+    }
+
+    fn validated(&mut self, result: IoResult) -> EntryTurn {
+        let assessed = result.child::<MetadataProfilePreview, MetadataError>()?;
+        let operation = self.update()?;
+        let jsonld = match &operation.config.mutation {
+            UpdateDocumentMutation::ReplaceRoCrate { jsonld } => jsonld.as_str(),
+            _ => "",
+        };
+        let status = submission_verdict(assessed, operation.config.document_id, jsonld)?;
+        operation.route_profile_status = Some(status);
+        self.read_generation()
+    }
+
+    /// The cache generation before the update, so a fill that started meanwhile wins.
+    fn read_generation(&mut self) -> EntryTurn {
+        self.stage = EntryStage::Generation;
+        Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)))
+    }
+
+    fn generation_read(&mut self, result: IoResult) -> EntryTurn {
+        // A node without the metadata handle keeps no cache.
+        if let Event::Metadata(MetadataEvent::CacheGeneration { generation }) = result.event()? {
+            self.generation = Some(generation);
+        }
+        let operation = self
+            .operation
+            .take()
+            .ok_or_else(|| MetadataError::Backend("the update was already started".into()))?;
+        self.stage = EntryStage::Update;
+        // A lost commit conflict plans and commits again after a backoff, as a create does.
+        let seed = operation.config.document_id.to_bytes();
+        let update = IoCall::retry_with(move || operation.fresh_copy(), &seed);
+        Ok(Next::Call(update))
+    }
+
+    fn updated(&mut self, result: IoResult) -> EntryTurn {
+        let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()??;
+        let Some(generation) = self.generation else {
+            return Ok(Next::Done(updated));
+        };
+        let cache = MetadataEffect::CacheRecords {
+            records: vec![updated.clone()],
+            generation: Some(generation),
+        };
+        self.updated = Some(updated);
+        self.stage = EntryStage::Cache;
+        Ok(Next::Call(metadata_call(cache)))
+    }
+}
+
+/// Refuses a revision-checked change this holder cannot plan yet: a base other than its newest
+/// event conflicts; one its graph has not applied (status short of it, event not handed on, job
+/// queued) is retryable. The transactional revision check still runs later.
+#[derive(Debug, PartialEq)]
+pub struct ReadyBaseOperation {
+    document_id: Ulid,
+    expected: Ulid,
+    stage: BaseStage,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,17 +223,37 @@ enum BaseStage {
     Jobs,
 }
 
-/// Refuses a revision-checked change this holder cannot plan yet: a base other than its newest
-/// event conflicts; one its graph has not applied (status short of it, event not handed on, job
-/// queued) is retryable. The transactional revision check still runs later.
-#[derive(Debug, PartialEq)]
-pub struct ReadyBaseOperation {
-    document_id: Ulid,
-    expected: Ulid,
-    stage: BaseStage,
-}
+impl Operation for ReadyBaseOperation {
+    type Output = ();
+    type Error = UpdateDocumentError;
 
-type BaseTurn = Result<Next<()>, UpdateDocumentError>;
+    fn first(&mut self) -> BaseTurn {
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
+            StorageEffect::Last {
+                key_space: EVENT_LOG_KEYSPACE,
+                prefix: Some(event_log_prefix(self.document_id)),
+                txn_id: None,
+            },
+        )))))
+    }
+
+    fn next(&mut self, result: IoResult) -> BaseTurn {
+        match std::mem::replace(&mut self.stage, BaseStage::Newest) {
+            BaseStage::Newest => self.newest_read(result),
+            BaseStage::Status => self.status_read(result),
+            BaseStage::Markers => self.markers_read(result),
+            BaseStage::Marker(keys, next) => self.marker_read(result, keys, next),
+            BaseStage::Dot(keys, next) => self.dot_read(result, keys, next),
+            BaseStage::Jobs => {
+                let (queued, _) = result.page()?;
+                match queued.is_empty() {
+                    true => Ok(Next::Done(())),
+                    false => Err(self.pending()),
+                }
+            }
+        }
+    }
+}
 
 impl ReadyBaseOperation {
     pub fn new(document_id: Ulid, expected: Ulid) -> Self {
@@ -202,196 +381,17 @@ impl ReadyBaseOperation {
     }
 }
 
-impl Operation for ReadyBaseOperation {
-    type Output = ();
-    type Error = UpdateDocumentError;
-
-    fn first(&mut self) -> BaseTurn {
-        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
-            StorageEffect::Last {
-                key_space: EVENT_LOG_KEYSPACE,
-                prefix: Some(event_log_prefix(self.document_id)),
-                txn_id: None,
-            },
-        )))))
-    }
-
-    fn next(&mut self, result: IoResult) -> BaseTurn {
-        match std::mem::replace(&mut self.stage, BaseStage::Newest) {
-            BaseStage::Newest => self.newest_read(result),
-            BaseStage::Status => self.status_read(result),
-            BaseStage::Markers => self.markers_read(result),
-            BaseStage::Marker(keys, next) => self.marker_read(result, keys, next),
-            BaseStage::Dot(keys, next) => self.dot_read(result, keys, next),
-            BaseStage::Jobs => {
-                let (queued, _) = result.page()?;
-                match queued.is_empty() {
-                    true => Ok(Next::Done(())),
-                    false => Err(self.pending()),
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum EntryStage {
-    Ready,
-    Validate,
-    Generation,
-    Update,
-    Cache,
-}
-
-/// A metadata document update from its entry. It holds this node's writes to the document, so
-/// its actor's dots stay in order, checks a revision-checked base and the Profile verdict, and
-/// caches the updated row unless the registry cache changed meanwhile.
-#[derive(Debug, PartialEq)]
-pub struct UpdateEntryOperation {
-    operation: Option<UpdateDocumentOperation>,
-    local_node: Option<NodeId>,
-    stage: EntryStage,
-    generation: Option<u64>,
-    updated: Option<MetadataRegistryRecord>,
-}
-
-type EntryTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
-
-impl UpdateEntryOperation {
-    /// `local_node` is this node on the network, which a Profile fetch needs.
-    pub fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
-        Self {
-            operation: Some(operation),
-            local_node,
-            stage: EntryStage::Ready,
-            generation: None,
-            updated: None,
-        }
-    }
-
-    fn update(&mut self) -> Result<&mut UpdateDocumentOperation, UpdateDocumentError> {
-        self.operation
-            .as_mut()
-            .ok_or_else(|| MetadataError::Backend("the update was already started".into()).into())
-    }
-
-    fn validate(&mut self) -> EntryTurn {
-        let local_node = self.local_node;
-        let operation = self.update()?;
-        let document_id = operation.config.document_id;
-        match &operation.config.mutation {
-            UpdateDocumentMutation::ReplaceRoCrate { jsonld } => {
-                let assess = ProfileAssessOperation::write(
-                    local_node,
-                    document_id,
-                    operation.config.group_id,
-                    jsonld.clone(),
-                );
-                self.stage = EntryStage::Validate;
-                Ok(Next::Call(IoCall::child(assess)))
-            }
-            UpdateDocumentMutation::UpsertDataEntity { .. }
+/// Whether a mutation is planned against this holder's graph, so its expected revision must be
+/// applied here first.
+fn plans_on_graph(mutation: &UpdateDocumentMutation) -> bool {
+    matches!(
+        mutation,
+        UpdateDocumentMutation::ReplaceRoCrate { .. }
+            | UpdateDocumentMutation::UpsertDataEntity { .. }
             | UpdateDocumentMutation::UpsertContextualEntity { .. }
             | UpdateDocumentMutation::ReplaceDataEntity { .. }
             | UpdateDocumentMutation::RemoveDataEntity { .. }
-            | UpdateDocumentMutation::ApplyBatch { .. }
-            | UpdateDocumentMutation::Checkpoint => {
-                operation.route_profile_status =
-                    Some(stale_status(document_id, "dataset_revision_changed"));
-                self.read_generation()
-            }
-        }
-    }
-
-    fn validated(&mut self, result: IoResult) -> EntryTurn {
-        let assessed = result.child::<MetadataProfilePreview, MetadataError>()?;
-        let operation = self.update()?;
-        let jsonld = match &operation.config.mutation {
-            UpdateDocumentMutation::ReplaceRoCrate { jsonld } => jsonld.as_str(),
-            _ => "",
-        };
-        let status = submission_verdict(assessed, operation.config.document_id, jsonld)?;
-        operation.route_profile_status = Some(status);
-        self.read_generation()
-    }
-
-    /// The cache generation before the update, so a fill that started meanwhile wins.
-    fn read_generation(&mut self) -> EntryTurn {
-        self.stage = EntryStage::Generation;
-        Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)))
-    }
-
-    fn generation_read(&mut self, result: IoResult) -> EntryTurn {
-        // A node without the metadata handle keeps no cache.
-        if let Event::Metadata(MetadataEvent::CacheGeneration { generation }) = result.event()? {
-            self.generation = Some(generation);
-        }
-        let operation = self
-            .operation
-            .take()
-            .ok_or_else(|| MetadataError::Backend("the update was already started".into()))?;
-        self.stage = EntryStage::Update;
-        // A lost commit conflict plans and commits again after a backoff, as a create does.
-        let seed = operation.config.document_id.to_bytes();
-        let update = IoCall::retry_with(move || operation.fresh_copy(), &seed);
-        Ok(Next::Call(update))
-    }
-
-    fn updated(&mut self, result: IoResult) -> EntryTurn {
-        let updated = result.child::<MetadataRegistryRecord, UpdateDocumentError>()??;
-        let Some(generation) = self.generation else {
-            return Ok(Next::Done(updated));
-        };
-        let cache = MetadataEffect::CacheRecords {
-            records: vec![updated.clone()],
-            generation: Some(generation),
-        };
-        self.updated = Some(updated);
-        self.stage = EntryStage::Cache;
-        Ok(Next::Call(metadata_call(cache)))
-    }
-}
-
-impl Operation for UpdateEntryOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = UpdateDocumentError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        let operation = self.operation.as_ref()?;
-        Some(HoldScope::DocumentWrite(operation.config.document_id))
-    }
-
-    fn first(&mut self) -> EntryTurn {
-        let operation = self.update()?;
-        let ready = (operation.config.expected_revision)
-            .filter(|_| plans_on_graph(&operation.config.mutation))
-            .map(|expected| ReadyBaseOperation::new(operation.config.document_id, expected));
-        match ready {
-            Some(ready) => Ok(Next::Call(IoCall::child(ready))),
-            None => self.validate(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> EntryTurn {
-        match self.stage {
-            EntryStage::Ready => {
-                result.child::<(), UpdateDocumentError>()??;
-                self.validate()
-            }
-            EntryStage::Validate => self.validated(result),
-            EntryStage::Generation => self.generation_read(result),
-            EntryStage::Update => self.updated(result),
-            EntryStage::Cache => {
-                // The row is committed; a cache that missed it refills from storage.
-                let _ = result.event();
-                let updated = self
-                    .updated
-                    .take()
-                    .ok_or_else(|| MetadataError::Backend("the updated row is missing".into()))?;
-                Ok(Next::Done(updated))
-            }
-        }
-    }
+    )
 }
 
 #[cfg(test)]
