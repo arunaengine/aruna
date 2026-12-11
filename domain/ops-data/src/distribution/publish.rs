@@ -97,6 +97,31 @@ impl From<IoError> for PublishError {
     }
 }
 
+/// What the publisher keeps per accepted request, so a retry replays only the same request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedRequest {
+    pub revision: DistributionRevision,
+    /// BLAKE3 over the canonical request encoding.
+    pub fingerprint: [u8; 32],
+    pub requester: Option<UserId>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PublishOperation {
+    config: PublishConfig,
+    state: PublishState,
+    stored: Stored,
+    next: Option<DistributionSnapshot>,
+    /// The head revision an already applied activation answers with.
+    current: Option<DistributionRevision>,
+    /// The admin check whose rows the acceptance transaction reads.
+    check: Option<CheckPermissionsConfig>,
+    /// The revision the commit publishes.
+    revision: Option<DistributionRevision>,
+    now_ms: u64,
+    mint: IdMint,
+}
+
 /// What the pending call of a publication answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishState {
@@ -116,47 +141,57 @@ struct Stored {
     reducer: Option<AdminDocumentState>,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct PublishOperation {
-    config: PublishConfig,
-    state: PublishState,
-    stored: Stored,
-    next: Option<DistributionSnapshot>,
-    /// The head revision an already applied activation answers with.
-    current: Option<DistributionRevision>,
-    /// The admin check whose rows the acceptance transaction reads.
-    check: Option<CheckPermissionsConfig>,
-    /// The revision the commit publishes.
-    revision: Option<DistributionRevision>,
-    now_ms: u64,
-    mint: IdMint,
-}
+impl Operation for PublishOperation {
+    type Output = DistributionRevision;
+    type Error = PublishError;
 
-/// What the publisher keeps per accepted request, so a retry replays only the same request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AcceptedRequest {
-    pub revision: DistributionRevision,
-    /// BLAKE3 over the canonical request encoding.
-    pub fingerprint: [u8; 32],
-    pub requester: Option<UserId>,
-}
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 
-/// The key of an accepted request: set id then request id.
-fn accept_key(set_id: Ulid, request_id: Ulid) -> Vec<u8> {
-    let mut key = set_id.to_bytes().to_vec();
-    key.extend_from_slice(&request_id.to_bytes());
-    key
-}
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
 
-/// One event id per revision, so a retried publication rewrites one outbox row.
-fn revision_event(set_id: Ulid, number: u64) -> Ulid {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(EVENT_DOMAIN);
-    hasher.update(&set_id.to_bytes());
-    hasher.update(&number.to_be_bytes());
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-    Ulid::from_bytes(bytes)
+    fn first(&mut self) -> PublishNext {
+        Ok(Next::Call(self.read_state()))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishNext {
+        match self.state {
+            PublishState::ReadState => self.decide(result),
+            PublishState::Authorize => {
+                let values = result.values()?;
+                let allowed = match self.check.take() {
+                    Some(check) => check.allowed(values),
+                    None => Err(AuthorizationError::NotFinished),
+                };
+                self.authorized(allowed)
+            }
+            PublishState::Sign => match result.event()? {
+                Event::Net(NetEvent::SnapshotSign(SnapshotSignEvent::Signed(signed))) => {
+                    self.write(*signed)
+                }
+                Event::Net(NetEvent::SnapshotSign(SnapshotSignEvent::Unavailable(reason))) => {
+                    Err(PublishError::SignUnavailable(reason))
+                }
+                other => Err(PublishError::UnexpectedEvent(other.label())),
+            },
+            // A missed drain timer leaves the durable outbox row for the next drain.
+            PublishState::Write => {
+                result.done()?;
+                let output = self.revision.take().ok_or(PublishError::NotFinished)?;
+                Ok(Next::Then {
+                    output,
+                    calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
+                })
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl PublishOperation {
@@ -419,57 +454,22 @@ impl PublishOperation {
     }
 }
 
-impl Operation for PublishOperation {
-    type Output = DistributionRevision;
-    type Error = PublishError;
+/// The key of an accepted request: set id then request id.
+fn accept_key(set_id: Ulid, request_id: Ulid) -> Vec<u8> {
+    let mut key = set_id.to_bytes().to_vec();
+    key.extend_from_slice(&request_id.to_bytes());
+    key
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> PublishNext {
-        Ok(Next::Call(self.read_state()))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishNext {
-        match self.state {
-            PublishState::ReadState => self.decide(result),
-            PublishState::Authorize => {
-                let values = result.values()?;
-                let allowed = match self.check.take() {
-                    Some(check) => check.allowed(values),
-                    None => Err(AuthorizationError::NotFinished),
-                };
-                self.authorized(allowed)
-            }
-            PublishState::Sign => match result.event()? {
-                Event::Net(NetEvent::SnapshotSign(SnapshotSignEvent::Signed(signed))) => {
-                    self.write(*signed)
-                }
-                Event::Net(NetEvent::SnapshotSign(SnapshotSignEvent::Unavailable(reason))) => {
-                    Err(PublishError::SignUnavailable(reason))
-                }
-                other => Err(PublishError::UnexpectedEvent(other.label())),
-            },
-            // A missed drain timer leaves the durable outbox row for the next drain.
-            PublishState::Write => {
-                result.done()?;
-                let output = self.revision.take().ok_or(PublishError::NotFinished)?;
-                Ok(Next::Then {
-                    output,
-                    calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
-                })
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
+/// One event id per revision, so a retried publication rewrites one outbox row.
+fn revision_event(set_id: Ulid, number: u64) -> Ulid {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(EVENT_DOMAIN);
+    hasher.update(&set_id.to_bytes());
+    hasher.update(&number.to_be_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    Ulid::from_bytes(bytes)
 }
 
 #[cfg(test)]
