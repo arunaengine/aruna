@@ -63,24 +63,6 @@ pub enum BucketStorageError {
     Job(#[from] ActiveJobError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum StorageStep {
-    Buckets,
-    Inputs,
-    Encryption,
-    Imports,
-    Backend(Ulid),
-    Job,
-}
-
-/// One bucket of the page, on its way through the steps.
-#[derive(Debug, PartialEq)]
-struct PageBucket {
-    name: String,
-    info: BucketInfo,
-    encrypted: bool,
-}
-
 /// One page of buckets and the cursor of the next.
 pub type BucketStoragePage = (Vec<BucketStorage>, Option<String>);
 
@@ -105,6 +87,65 @@ pub struct BucketStorageOperation {
     current: Option<BucketStorage>,
     storages: HashMap<Ulid, Option<GroupStorage>>,
     found: Vec<BucketStorage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StorageStep {
+    Buckets,
+    Inputs,
+    Encryption,
+    Imports,
+    Backend(Ulid),
+    Job,
+}
+
+/// One bucket of the page, on its way through the steps.
+#[derive(Debug, PartialEq)]
+struct PageBucket {
+    name: String,
+    info: BucketInfo,
+    encrypted: bool,
+}
+
+impl Operation for BucketStorageOperation {
+    type Output = BucketStoragePage;
+    type Error = BucketStorageError;
+
+    fn first(&mut self) -> StorageTurn {
+        let list = ListBucketsOperation::new(ListBucketsInput {
+            group_id: self.group_id,
+            prefix: None,
+            continuation_token: self.after.take(),
+            max_buckets: Some(self.limit),
+        });
+        self.call(StorageStep::Buckets, IoCall::child(list))
+    }
+
+    fn next(&mut self, result: IoResult) -> StorageTurn {
+        match self.step {
+            StorageStep::Buckets => {
+                self.listed(result.child::<ListBucketsResult, ListBucketsError>()??)
+            }
+            StorageStep::Inputs => {
+                self.inputs = Some(result.child::<GroupRoutingInputs, GroupInputsError>()??);
+                self.read_encryption()
+            }
+            StorageStep::Encryption => self.encryption_read(result.values()?),
+            StorageStep::Imports => {
+                self.imports_read(result.child::<Vec<BackendImport>, ImportRuleError>()??)
+            }
+            StorageStep::Backend(id) => {
+                let record = result.child::<Option<GroupStorage>, GroupQueryError>()??;
+                let group_id = self.group_id;
+                let record = record.filter(|record| record.group_id == group_id);
+                self.storages.insert(id, record);
+                self.read_job()
+            }
+            StorageStep::Job => {
+                self.job_read(result.child::<Option<ActiveJob>, ActiveJobError>()??)
+            }
+        }
+    }
 }
 
 impl BucketStorageOperation {
@@ -220,47 +261,6 @@ impl BucketStorageOperation {
             self.found.push(found);
         }
         self.next_bucket()
-    }
-}
-
-impl Operation for BucketStorageOperation {
-    type Output = BucketStoragePage;
-    type Error = BucketStorageError;
-
-    fn first(&mut self) -> StorageTurn {
-        let list = ListBucketsOperation::new(ListBucketsInput {
-            group_id: self.group_id,
-            prefix: None,
-            continuation_token: self.after.take(),
-            max_buckets: Some(self.limit),
-        });
-        self.call(StorageStep::Buckets, IoCall::child(list))
-    }
-
-    fn next(&mut self, result: IoResult) -> StorageTurn {
-        match self.step {
-            StorageStep::Buckets => {
-                self.listed(result.child::<ListBucketsResult, ListBucketsError>()??)
-            }
-            StorageStep::Inputs => {
-                self.inputs = Some(result.child::<GroupRoutingInputs, GroupInputsError>()??);
-                self.read_encryption()
-            }
-            StorageStep::Encryption => self.encryption_read(result.values()?),
-            StorageStep::Imports => {
-                self.imports_read(result.child::<Vec<BackendImport>, ImportRuleError>()??)
-            }
-            StorageStep::Backend(id) => {
-                let record = result.child::<Option<GroupStorage>, GroupQueryError>()??;
-                let group_id = self.group_id;
-                let record = record.filter(|record| record.group_id == group_id);
-                self.storages.insert(id, record);
-                self.read_job()
-            }
-            StorageStep::Job => {
-                self.job_read(result.child::<Option<ActiveJob>, ActiveJobError>()??)
-            }
-        }
     }
 }
 
