@@ -38,6 +38,23 @@ pub struct CatchUpOutcome {
     pub unanswered: Vec<NodeId>,
 }
 
+/// Counts a sync round without `WouldBlock` with every management node that answers, at least one
+/// if any exists, then waits until the applied cursor covers each round's target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatchUpOperation {
+    local: NodeId,
+    realm_id: RealmId,
+    now_ms: u64,
+    /// The management nodes of the applied realm config, without this node.
+    management: Vec<NodeId>,
+    /// Each counted round's target with the management node that answered it.
+    targets: Vec<(NodeId, irokle::ActorClock)>,
+    unanswered: Vec<NodeId>,
+    /// An unfinished discard: the contact is refreshed only with the marker's deletion.
+    marker: bool,
+    step: CatchUpStep,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum CatchUpStep {
     /// The marker of an unfinished discard, then the reservations it still holds.
@@ -55,21 +72,85 @@ enum CatchUpStep {
 
 type CatchUpNext = Result<Next<CatchUpOutcome>, IoError>;
 
-/// Counts a sync round without `WouldBlock` with every management node that answers, at least one
-/// if any exists, then waits until the applied cursor covers each round's target.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CatchUpOperation {
-    local: NodeId,
-    realm_id: RealmId,
-    now_ms: u64,
-    /// The management nodes of the applied realm config, without this node.
-    management: Vec<NodeId>,
-    /// Each counted round's target with the management node that answered it.
-    targets: Vec<(NodeId, irokle::ActorClock)>,
-    unanswered: Vec<NodeId>,
-    /// An unfinished discard: the contact is refreshed only with the marker's deletion.
-    marker: bool,
-    step: CatchUpStep,
+impl Operation for CatchUpOperation {
+    type Output = CatchUpOutcome;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> CatchUpNext {
+        let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
+        Ok(Next::Call(IoCall::Read(vec![marker])))
+    }
+
+    fn next(&mut self, result: IoResult) -> CatchUpNext {
+        match std::mem::replace(&mut self.step, CatchUpStep::Contact) {
+            CatchUpStep::Marker => {
+                self.marker = result.value()?.is_some();
+                match self.marker {
+                    true => {
+                        self.step = CatchUpStep::Held;
+                        Ok(Next::Call(IoCall::child(HeldReservations::all())))
+                    }
+                    false => self.read_config(CatchUpStep::Config),
+                }
+            }
+            // While an unfinished discard still holds reservations, nothing is refreshed or lifted.
+            CatchUpStep::Held => {
+                match result.child::<Vec<JobReservationRecord>, LifecycleError>()? {
+                    Ok(held) if held.is_empty() => self.read_config(CatchUpStep::Config),
+                    Ok(_) => self.finish(false),
+                    Err(error) => {
+                        warn!(error = %error, "Discard state was not read; the catch-up waits");
+                        self.finish(false)
+                    }
+                }
+            }
+            step @ (CatchUpStep::Config | CatchUpStep::Reload) => {
+                let config = match result.child::<RealmConfigDocument, GetConfigError>()? {
+                    Ok(config) => config,
+                    Err(error) => {
+                        warn!(error = %error, "Realm config is unreadable; the catch-up waits");
+                        return self.finish(false);
+                    }
+                };
+                match step {
+                    CatchUpStep::Config => self.configured(&config),
+                    _ => self.reloaded(&config),
+                }
+            }
+            CatchUpStep::Round(index) => {
+                let answer = catch_up_answer(result)?;
+                self.answered(index, answer)
+            }
+            CatchUpStep::Applied => match catch_up_answer(result)? {
+                CatchUpEvent::Applied { covered: true } => self.read_config(CatchUpStep::Reload),
+                CatchUpEvent::Applied { covered: false } | CatchUpEvent::Failed(_) => {
+                    self.finish(false)
+                }
+                CatchUpEvent::Counted { .. } | CatchUpEvent::Partial => {
+                    Err(unexpected("an applied cursor answer"))
+                }
+            },
+            CatchUpStep::Contact => {
+                result.child::<(), IoError>()??;
+                if !self.unanswered.is_empty() {
+                    debug!(unanswered = ?self.unanswered, "Caught up without every management node");
+                }
+                self.step = CatchUpStep::Lift;
+                let lift = LiftFenceOperation::new(self.local, self.realm_id);
+                Ok(Next::Call(IoCall::child(lift)))
+            }
+            CatchUpStep::Lift => {
+                if let Err(error) = result.child::<bool, IoError>()? {
+                    warn!(error = %error, "The start fence was not lifted");
+                }
+                self.finish(true)
+            }
+        }
+    }
 }
 
 impl CatchUpOperation {
@@ -190,102 +271,6 @@ impl CatchUpOperation {
     }
 }
 
-fn unexpected(expected: &'static str) -> IoError {
-    IoError::Unexpected {
-        expected,
-        got: "another result",
-    }
-}
-
-/// The catch-up step answer an effect result carries.
-fn catch_up_answer(result: IoResult) -> Result<CatchUpEvent, IoError> {
-    match result.event()? {
-        Event::Net(NetEvent::ConfigCatchUp(answer)) => Ok(answer),
-        _ => Err(unexpected("a realm config catch-up answer")),
-    }
-}
-
-impl Operation for CatchUpOperation {
-    type Output = CatchUpOutcome;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> CatchUpNext {
-        let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
-        Ok(Next::Call(IoCall::Read(vec![marker])))
-    }
-
-    fn next(&mut self, result: IoResult) -> CatchUpNext {
-        match std::mem::replace(&mut self.step, CatchUpStep::Contact) {
-            CatchUpStep::Marker => {
-                self.marker = result.value()?.is_some();
-                match self.marker {
-                    true => {
-                        self.step = CatchUpStep::Held;
-                        Ok(Next::Call(IoCall::child(HeldReservations::all())))
-                    }
-                    false => self.read_config(CatchUpStep::Config),
-                }
-            }
-            // While an unfinished discard still holds reservations, nothing is refreshed or lifted.
-            CatchUpStep::Held => {
-                match result.child::<Vec<JobReservationRecord>, LifecycleError>()? {
-                    Ok(held) if held.is_empty() => self.read_config(CatchUpStep::Config),
-                    Ok(_) => self.finish(false),
-                    Err(error) => {
-                        warn!(error = %error, "Discard state was not read; the catch-up waits");
-                        self.finish(false)
-                    }
-                }
-            }
-            step @ (CatchUpStep::Config | CatchUpStep::Reload) => {
-                let config = match result.child::<RealmConfigDocument, GetConfigError>()? {
-                    Ok(config) => config,
-                    Err(error) => {
-                        warn!(error = %error, "Realm config is unreadable; the catch-up waits");
-                        return self.finish(false);
-                    }
-                };
-                match step {
-                    CatchUpStep::Config => self.configured(&config),
-                    _ => self.reloaded(&config),
-                }
-            }
-            CatchUpStep::Round(index) => {
-                let answer = catch_up_answer(result)?;
-                self.answered(index, answer)
-            }
-            CatchUpStep::Applied => match catch_up_answer(result)? {
-                CatchUpEvent::Applied { covered: true } => self.read_config(CatchUpStep::Reload),
-                CatchUpEvent::Applied { covered: false } | CatchUpEvent::Failed(_) => {
-                    self.finish(false)
-                }
-                CatchUpEvent::Counted { .. } | CatchUpEvent::Partial => {
-                    Err(unexpected("an applied cursor answer"))
-                }
-            },
-            CatchUpStep::Contact => {
-                result.child::<(), IoError>()??;
-                if !self.unanswered.is_empty() {
-                    debug!(unanswered = ?self.unanswered, "Caught up without every management node");
-                }
-                self.step = CatchUpStep::Lift;
-                let lift = LiftFenceOperation::new(self.local, self.realm_id);
-                Ok(Next::Call(IoCall::child(lift)))
-            }
-            CatchUpStep::Lift => {
-                if let Err(error) = result.child::<bool, IoError>()? {
-                    warn!(error = %error, "The start fence was not lifted");
-                }
-                self.finish(true)
-            }
-        }
-    }
-}
-
 /// Writes the last contact, and deletes the marker of an unfinished discard in the same
 /// transaction.
 #[derive(Debug, PartialEq)]
@@ -293,16 +278,6 @@ pub struct RefreshContactOperation {
     now_ms: u64,
     marker: bool,
     deleting: bool,
-}
-
-impl RefreshContactOperation {
-    pub fn new(now_ms: u64, marker: bool) -> Self {
-        Self {
-            now_ms,
-            marker,
-            deleting: false,
-        }
-    }
 }
 
 impl Operation for RefreshContactOperation {
@@ -334,6 +309,16 @@ impl Operation for RefreshContactOperation {
     }
 }
 
+impl RefreshContactOperation {
+    pub fn new(now_ms: u64, marker: bool) -> Self {
+        Self {
+            now_ms,
+            marker,
+            deleting: false,
+        }
+    }
+}
+
 /// When the next pass is due after `outcome`.
 pub fn next_pass(outcome: &Result<CatchUpOutcome, IoError>) -> Duration {
     match outcome {
@@ -352,6 +337,21 @@ pub fn catch_up_timer() -> Effect {
         key: TaskKey::ConfigCatchUp,
         after: Duration::ZERO,
     })
+}
+
+/// The catch-up step answer an effect result carries.
+fn catch_up_answer(result: IoResult) -> Result<CatchUpEvent, IoError> {
+    match result.event()? {
+        Event::Net(NetEvent::ConfigCatchUp(answer)) => Ok(answer),
+        _ => Err(unexpected("a realm config catch-up answer")),
+    }
+}
+
+fn unexpected(expected: &'static str) -> IoError {
+    IoError::Unexpected {
+        expected,
+        got: "another result",
+    }
 }
 
 #[cfg(test)]
