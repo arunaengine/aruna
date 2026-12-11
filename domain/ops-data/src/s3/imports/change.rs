@@ -36,15 +36,6 @@ pub struct ImportChange {
     pub write_pattern: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChangeState {
-    Read,
-    Run,
-    Write,
-}
-
-type Step = Result<Next<BackendImport>, ImportRuleError>;
-
 /// Rereads the rule in its own transaction, so a concurrent change is never lost. A new
 /// pattern names only later writes; files and their records stay where they are. It waits
 /// for the rule's last run and the bucket's move to end, so none uses the old pattern.
@@ -59,6 +50,58 @@ pub struct ChangeImportOperation {
     changed: Option<(BackendImport, String)>,
     /// The rule written; the write answer follows.
     output: Option<BackendImport>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChangeState {
+    Read,
+    Run,
+    Write,
+}
+
+type Step = Result<Next<BackendImport>, ImportRuleError>;
+
+impl Operation for ChangeImportOperation {
+    type Output = BackendImport;
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Step {
+        if let Some(schedule) = &self.change.schedule {
+            parse_schedule(schedule)?;
+        }
+        if let Some(pattern) = &self.change.write_pattern
+            && !valid_pattern(pattern)
+        {
+            return Err(ImportRuleError::Invalid(
+                "write_pattern needs {name} and may only use {dir}, {name} and {id}".to_string(),
+            ));
+        }
+        let key = import_key(self.group_id, self.import_id);
+        let reads = vec![
+            (BACKEND_IMPORT_KEYSPACE, key),
+            group_fence_key(self.group_id),
+        ];
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            ChangeState::Read => self.apply(result.values()?),
+            ChangeState::Run => self.run_read(result.values()?),
+            ChangeState::Write => {
+                result.done()?;
+                let record = self
+                    .output
+                    .take()
+                    .ok_or(ImportRuleError::Unexpected("Write"))?;
+                Ok(Next::Done(record))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl ChangeImportOperation {
@@ -187,49 +230,6 @@ impl ChangeImportOperation {
         }
         self.output = Some(record);
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for ChangeImportOperation {
-    type Output = BackendImport;
-    type Error = ImportRuleError;
-
-    fn first(&mut self) -> Step {
-        if let Some(schedule) = &self.change.schedule {
-            parse_schedule(schedule)?;
-        }
-        if let Some(pattern) = &self.change.write_pattern
-            && !valid_pattern(pattern)
-        {
-            return Err(ImportRuleError::Invalid(
-                "write_pattern needs {name} and may only use {dir}, {name} and {id}".to_string(),
-            ));
-        }
-        let key = import_key(self.group_id, self.import_id);
-        let reads = vec![
-            (BACKEND_IMPORT_KEYSPACE, key),
-            group_fence_key(self.group_id),
-        ];
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            ChangeState::Read => self.apply(result.values()?),
-            ChangeState::Run => self.run_read(result.values()?),
-            ChangeState::Write => {
-                result.done()?;
-                let record = self
-                    .output
-                    .take()
-                    .ok_or(ImportRuleError::Unexpected("Write"))?;
-                Ok(Next::Done(record))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
