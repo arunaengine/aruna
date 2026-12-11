@@ -23,35 +23,17 @@ const SYNC_AFTER: Duration = Duration::from_millis(250);
 
 type Turn = Result<Next<()>, MetadataError>;
 
-fn graph_call(effect: MetadataEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Metadata(effect)))
-}
-
-fn net_call(effect: NetEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Net(effect)))
-}
-
-fn shard_call(effect: ShardNetEffect) -> IoCall {
-    net_call(NetEffect::Shard(Box::new(effect)))
-}
-
-fn net_answer(result: IoResult) -> Result<NetEvent, MetadataError> {
-    match result.event()? {
-        Event::Net(answer) => Ok(answer),
-        other => Err(unexpected(other.label())),
-    }
-}
-
-fn graph_answer(result: IoResult) -> Result<MetadataEvent, MetadataError> {
-    match result.event()? {
-        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error),
-        Event::Metadata(answer) => Ok(answer),
-        other => Err(unexpected(other.label())),
-    }
-}
-
-fn unexpected(label: &str) -> MetadataError {
-    MetadataError::Backend(format!("unexpected graph sync answer: {label}"))
+/// Syncs one graph's document sync topic with `peers`: binds the topic this node holds, joins
+/// or mints it when missing (only the lowest node id mints), adds new peers and syncs. A graph
+/// whose lifecycle row is a tombstone is not synced.
+#[derive(Debug, PartialEq)]
+pub struct GraphSyncOperation {
+    graph_iri: String,
+    peers: Vec<NodeId>,
+    local: Option<NodeId>,
+    topic: Option<irokle::TopicId>,
+    attempt: usize,
+    stage: SyncStage,
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,17 +55,23 @@ enum SyncStage {
     Wait,
 }
 
-/// Syncs one graph's document sync topic with `peers`: binds the topic this node holds, joins
-/// or mints it when missing (only the lowest node id mints), adds new peers and syncs. A graph
-/// whose lifecycle row is a tombstone is not synced.
-#[derive(Debug, PartialEq)]
-pub struct GraphSyncOperation {
-    graph_iri: String,
-    peers: Vec<NodeId>,
-    local: Option<NodeId>,
-    topic: Option<irokle::TopicId>,
-    attempt: usize,
-    stage: SyncStage,
+impl Operation for GraphSyncOperation {
+    type Output = ();
+    type Error = MetadataError;
+
+    fn first(&mut self) -> Turn {
+        if self.peers.is_empty() {
+            return Ok(Next::Done(()));
+        }
+        Ok(Next::Call(net_call(NetEffect::LocalNode)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.step(result) {
+            Err(error) => self.failed(&error),
+            turn => turn,
+        }
+    }
 }
 
 impl GraphSyncOperation {
@@ -292,23 +280,35 @@ impl GraphSyncOperation {
     }
 }
 
-impl Operation for GraphSyncOperation {
-    type Output = ();
-    type Error = MetadataError;
+fn graph_call(effect: MetadataEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Metadata(effect)))
+}
 
-    fn first(&mut self) -> Turn {
-        if self.peers.is_empty() {
-            return Ok(Next::Done(()));
-        }
-        Ok(Next::Call(net_call(NetEffect::LocalNode)))
-    }
+fn net_call(effect: NetEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Net(effect)))
+}
 
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.step(result) {
-            Err(error) => self.failed(&error),
-            turn => turn,
-        }
+fn shard_call(effect: ShardNetEffect) -> IoCall {
+    net_call(NetEffect::Shard(Box::new(effect)))
+}
+
+fn net_answer(result: IoResult) -> Result<NetEvent, MetadataError> {
+    match result.event()? {
+        Event::Net(answer) => Ok(answer),
+        other => Err(unexpected(other.label())),
     }
+}
+
+fn graph_answer(result: IoResult) -> Result<MetadataEvent, MetadataError> {
+    match result.event()? {
+        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error),
+        Event::Metadata(answer) => Ok(answer),
+        other => Err(unexpected(other.label())),
+    }
+}
+
+fn unexpected(label: &str) -> MetadataError {
+    MetadataError::Backend(format!("unexpected graph sync answer: {label}"))
 }
 
 #[cfg(test)]
