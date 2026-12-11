@@ -86,6 +86,17 @@ pub struct AbeSnapshot {
     pub rekey: Option<RekeyProgress>,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct KeyStatusOperation {
+    bucket: String,
+    realm_id: RealmId,
+    group_id: GroupId,
+    step: StatusStep,
+    snapshot: KeySnapshot,
+    /// The audit trail read the same way as at restart, for the lock reasons.
+    replay: Replay,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StatusStep {
     ReadBucket,
@@ -97,15 +108,44 @@ enum StatusStep {
     KeyStatus,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct KeyStatusOperation {
-    bucket: String,
-    realm_id: RealmId,
-    group_id: GroupId,
-    step: StatusStep,
-    snapshot: KeySnapshot,
-    /// The audit trail read the same way as at restart, for the lock reasons.
-    replay: Replay,
+impl Operation for KeyStatusOperation {
+    type Output = KeySnapshot;
+    type Error = KeyStatusError;
+
+    fn first(&mut self) -> Step {
+        let reads = authority_keys(&self.bucket, self.realm_id, self.group_id);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.step {
+            StatusStep::ReadBucket => self.read_bucket(keyless(result.values()?)),
+            StatusStep::Transition => self.read_transition(result.values()?),
+            StatusStep::Records | StatusStep::Grants | StatusStep::Copies | StatusStep::Audit => {
+                let (values, next) = result.page()?;
+                self.take_page(values, next)
+            }
+            StatusStep::KeyStatus => match result.blob()? {
+                BlobEvent::KeyStatus { generations } => {
+                    self.snapshot.unlocks = generations;
+                    Ok(self.finish())
+                }
+                BlobEvent::Error(error) => Err(error.into()),
+                other => Err(IoError::Unexpected {
+                    expected: "BlobEvent::KeyStatus",
+                    got: other.label(),
+                }
+                .into()),
+            },
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            KeyStatusError::Settings(SettingsError::NoSuchBucket | SettingsError::GroupMismatch)
+        )
+    }
 }
 
 impl KeyStatusOperation {
@@ -216,93 +256,12 @@ impl KeyStatusOperation {
     }
 }
 
-impl Operation for KeyStatusOperation {
-    type Output = KeySnapshot;
-    type Error = KeyStatusError;
-
-    fn first(&mut self) -> Step {
-        let reads = authority_keys(&self.bucket, self.realm_id, self.group_id);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.step {
-            StatusStep::ReadBucket => self.read_bucket(keyless(result.values()?)),
-            StatusStep::Transition => self.read_transition(result.values()?),
-            StatusStep::Records | StatusStep::Grants | StatusStep::Copies | StatusStep::Audit => {
-                let (values, next) = result.page()?;
-                self.take_page(values, next)
-            }
-            StatusStep::KeyStatus => match result.blob()? {
-                BlobEvent::KeyStatus { generations } => {
-                    self.snapshot.unlocks = generations;
-                    Ok(self.finish())
-                }
-                BlobEvent::Error(error) => Err(error.into()),
-                other => Err(IoError::Unexpected {
-                    expected: "BlobEvent::KeyStatus",
-                    got: other.label(),
-                }
-                .into()),
-            },
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            KeyStatusError::Settings(SettingsError::NoSuchBucket | SettingsError::GroupMismatch)
-        )
-    }
-}
-
-fn parse_abe(
-    epoch: Option<Value>,
-    due: Option<Value>,
-    rekey: Option<Value>,
-) -> Result<Option<AbeSnapshot>, ConversionError> {
-    let Some(epoch) = epoch else {
-        return Ok(None);
-    };
-    let epoch = <[u8; 8]>::try_from(epoch.as_ref())
-        .map_err(|_| ConversionError::InvalidLength("abe epoch".to_string()))?;
-    Ok(Some(AbeSnapshot {
-        epoch: u64::from_be_bytes(epoch),
-        due: due.is_some(),
-        rekey: rekey
-            .map(|value| RekeyProgress::decode(&value))
-            .transpose()?,
-    }))
-}
-
 /// One page of a bucket's key audit in time order, after the event `cursor`.
 #[derive(Debug, PartialEq)]
 pub struct AuditPageOperation {
     bucket_id: Ulid,
     cursor: Option<Ulid>,
     limit: usize,
-}
-
-impl AuditPageOperation {
-    pub fn new(bucket_id: Ulid, cursor: Option<Ulid>, limit: usize) -> Self {
-        Self {
-            bucket_id,
-            cursor,
-            limit: limit.max(1),
-        }
-    }
-
-    fn page(&self, values: Vec<(Key, Value)>, more: bool) -> Result<AuditPage, KeyStatusError> {
-        let events = values
-            .into_iter()
-            .map(|(_, value)| BucketAuditRecord::from_bytes(&value))
-            .collect::<Result<Vec<_>, _>>()?;
-        let next = match more && events.len() == self.limit {
-            true => events.last().map(|event| event.event_id),
-            false => None,
-        };
-        Ok((events, next))
-    }
 }
 
 type AuditPage = (Vec<BucketAuditRecord>, Option<Ulid>);
@@ -327,6 +286,47 @@ impl Operation for AuditPageOperation {
         let (values, next) = result.page()?;
         Ok(Next::Done(self.page(values, next.is_some())?))
     }
+}
+
+impl AuditPageOperation {
+    pub fn new(bucket_id: Ulid, cursor: Option<Ulid>, limit: usize) -> Self {
+        Self {
+            bucket_id,
+            cursor,
+            limit: limit.max(1),
+        }
+    }
+
+    fn page(&self, values: Vec<(Key, Value)>, more: bool) -> Result<AuditPage, KeyStatusError> {
+        let events = values
+            .into_iter()
+            .map(|(_, value)| BucketAuditRecord::from_bytes(&value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next = match more && events.len() == self.limit {
+            true => events.last().map(|event| event.event_id),
+            false => None,
+        };
+        Ok((events, next))
+    }
+}
+
+fn parse_abe(
+    epoch: Option<Value>,
+    due: Option<Value>,
+    rekey: Option<Value>,
+) -> Result<Option<AbeSnapshot>, ConversionError> {
+    let Some(epoch) = epoch else {
+        return Ok(None);
+    };
+    let epoch = <[u8; 8]>::try_from(epoch.as_ref())
+        .map_err(|_| ConversionError::InvalidLength("abe epoch".to_string()))?;
+    Ok(Some(AbeSnapshot {
+        epoch: u64::from_be_bytes(epoch),
+        due: due.is_some(),
+        rekey: rekey
+            .map(|value| RekeyProgress::decode(&value))
+            .transpose()?,
+    }))
 }
 
 #[cfg(test)]
