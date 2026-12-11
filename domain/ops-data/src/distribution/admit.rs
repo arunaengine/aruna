@@ -97,18 +97,6 @@ impl From<IoError> for AdmitError {
     }
 }
 
-/// What the pending call of an admission answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdmitState {
-    Read,
-    Reservations,
-    Usage,
-    Write,
-    Sign,
-}
-
-type AdmitNext = Result<Next<SignedStatement>, AdmitError>;
-
 #[derive(Debug, PartialEq)]
 pub struct AdmitOperation {
     config: AdmitConfig,
@@ -123,6 +111,56 @@ pub struct AdmitOperation {
     held: u64,
     /// Bucket and reserved bytes of every member this node admitted, by set.
     reserved: BTreeMap<Ulid, (Option<String>, u64)>,
+}
+
+/// What the pending call of an admission answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmitState {
+    Read,
+    Reservations,
+    Usage,
+    Write,
+    Sign,
+}
+
+type AdmitNext = Result<Next<SignedStatement>, AdmitError>;
+
+impl Operation for AdmitOperation {
+    type Output = SignedStatement;
+    type Error = AdmitError;
+
+    fn first(&mut self) -> AdmitNext {
+        Ok(Next::Call(self.read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> AdmitNext {
+        match self.state {
+            AdmitState::Read => self.plan(result.values()?),
+            AdmitState::Reservations => {
+                let (rows, next) = result.page()?;
+                self.add_reservations(rows, next)
+            }
+            AdmitState::Usage => self.check_capacity(outside_answer(result)?.values()?),
+            AdmitState::Write => {
+                result.done()?;
+                let claim = self.pending.take().ok_or(AdmitError::NotFinished)?;
+                self.sign(claim)
+            }
+            AdmitState::Sign => match result.event()? {
+                Event::Net(NetEvent::StatementSign(StatementSignEvent::Signed(signed))) => {
+                    Ok(Next::Done(*signed))
+                }
+                Event::Net(NetEvent::StatementSign(StatementSignEvent::Unavailable(reason))) => {
+                    Err(AdmitError::SignUnavailable(reason))
+                }
+                other => Err(AdmitError::UnexpectedEvent(other.label())),
+            },
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl AdmitOperation {
@@ -340,44 +378,6 @@ impl AdmitOperation {
     fn sign(&mut self, claim: StatementClaim) -> AdmitNext {
         let sign = Effect::Net(NetEffect::StatementSign(Box::new(claim)));
         self.call(AdmitState::Sign, IoCall::Effect(Box::new(sign)))
-    }
-}
-
-impl Operation for AdmitOperation {
-    type Output = SignedStatement;
-    type Error = AdmitError;
-
-    fn first(&mut self) -> AdmitNext {
-        Ok(Next::Call(self.read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> AdmitNext {
-        match self.state {
-            AdmitState::Read => self.plan(result.values()?),
-            AdmitState::Reservations => {
-                let (rows, next) = result.page()?;
-                self.add_reservations(rows, next)
-            }
-            AdmitState::Usage => self.check_capacity(outside_answer(result)?.values()?),
-            AdmitState::Write => {
-                result.done()?;
-                let claim = self.pending.take().ok_or(AdmitError::NotFinished)?;
-                self.sign(claim)
-            }
-            AdmitState::Sign => match result.event()? {
-                Event::Net(NetEvent::StatementSign(StatementSignEvent::Signed(signed))) => {
-                    Ok(Next::Done(*signed))
-                }
-                Event::Net(NetEvent::StatementSign(StatementSignEvent::Unavailable(reason))) => {
-                    Err(AdmitError::SignUnavailable(reason))
-                }
-                other => Err(AdmitError::UnexpectedEvent(other.label())),
-            },
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
