@@ -15,6 +15,8 @@ pub const MAX_SELECTOR_ENTRIES: usize = 16;
 pub const SESSION_NETWORK: &str = "aruna-sessions";
 /// Subnet of that network when the operator configures none.
 pub const DEFAULT_SESSION_SUBNET: &str = "172.30.255.0/24";
+/// Service account every workload pod runs as unless the operator names another.
+pub const DEFAULT_WORKLOAD_SA: &str = "aruna-workload";
 
 #[derive(Clone, Debug)]
 pub enum ComputeConfig {
@@ -209,6 +211,58 @@ impl Default for KubernetesConfig {
     }
 }
 
+impl KubernetesConfig {
+    /// Whether any driver can mount a run's inputs.
+    pub fn mounts_inputs(&self) -> bool {
+        self.s3_mount_driver.is_some() || self.kubedal.is_some() || self.share_inputs().is_some()
+    }
+
+    /// Whether any driver can mount a session's workspace data.
+    pub fn mounts_sessions(&self) -> bool {
+        self.s3_mount_driver.is_some() || self.kubedal.is_some() || self.share_sessions().is_some()
+    }
+
+    /// The share that mounts run inputs, when it takes them over.
+    pub fn share_inputs(&self) -> Option<&ShareMount> {
+        self.share_mount.as_deref().filter(|share| share.inputs())
+    }
+
+    /// The share that mounts session data, when it takes it over.
+    pub fn share_sessions(&self) -> Option<&ShareMount> {
+        self.share_mount.as_deref().filter(|share| share.sessions())
+    }
+
+    /// Enrolled worker-pool NFS host configuration when NFS takes over inputs or sessions.
+    pub fn nfs_share(&self) -> Option<NfsShareConfig> {
+        match self.share_mount.as_deref()?.driver {
+            ShareDriver::Nfs {
+                host_id,
+                inputs,
+                sessions,
+            } if inputs || sessions => Some(NfsShareConfig {
+                host_id,
+                inputs,
+                sessions,
+            }),
+            ShareDriver::Nfs { .. } | ShareDriver::Smb { .. } => None,
+        }
+    }
+}
+
+impl KubernetesConfig {
+    /// The worker execution site, when the operator declared one and pods are
+    /// actually pinned to it. Without both, worker placement is unproven.
+    pub fn worker_site(&self) -> Option<WorkerSite> {
+        match self.execution_location.trim().is_empty() || self.node_selector.is_empty() {
+            true => None,
+            false => Some(WorkerSite {
+                location: self.execution_location.trim().to_string(),
+                labels: self.execution_labels.clone(),
+            }),
+        }
+    }
+}
+
 /// The KubeDAL driver and the S3 gateway of this node as the cluster's hosts reach it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KubedalMount {
@@ -262,61 +316,6 @@ impl ShareMount {
     pub fn sessions(&self) -> bool {
         match &self.driver {
             ShareDriver::Smb { sessions, .. } | ShareDriver::Nfs { sessions, .. } => *sessions,
-        }
-    }
-}
-
-impl KubernetesConfig {
-    /// Whether any driver can mount a run's inputs.
-    pub fn mounts_inputs(&self) -> bool {
-        self.s3_mount_driver.is_some() || self.kubedal.is_some() || self.share_inputs().is_some()
-    }
-
-    /// Whether any driver can mount a session's workspace data.
-    pub fn mounts_sessions(&self) -> bool {
-        self.s3_mount_driver.is_some() || self.kubedal.is_some() || self.share_sessions().is_some()
-    }
-
-    /// The share that mounts run inputs, when it takes them over.
-    pub fn share_inputs(&self) -> Option<&ShareMount> {
-        self.share_mount.as_deref().filter(|share| share.inputs())
-    }
-
-    /// The share that mounts session data, when it takes it over.
-    pub fn share_sessions(&self) -> Option<&ShareMount> {
-        self.share_mount.as_deref().filter(|share| share.sessions())
-    }
-
-    /// Enrolled worker-pool NFS host configuration when NFS takes over inputs or sessions.
-    pub fn nfs_share(&self) -> Option<NfsShareConfig> {
-        match self.share_mount.as_deref()?.driver {
-            ShareDriver::Nfs {
-                host_id,
-                inputs,
-                sessions,
-            } if inputs || sessions => Some(NfsShareConfig {
-                host_id,
-                inputs,
-                sessions,
-            }),
-            ShareDriver::Nfs { .. } | ShareDriver::Smb { .. } => None,
-        }
-    }
-}
-
-/// Service account every workload pod runs as unless the operator names another.
-pub const DEFAULT_WORKLOAD_SA: &str = "aruna-workload";
-
-impl KubernetesConfig {
-    /// The worker execution site, when the operator declared one and pods are
-    /// actually pinned to it. Without both, worker placement is unproven.
-    pub fn worker_site(&self) -> Option<WorkerSite> {
-        match self.execution_location.trim().is_empty() || self.node_selector.is_empty() {
-            true => None,
-            false => Some(WorkerSite {
-                location: self.execution_location.trim().to_string(),
-                labels: self.execution_labels.clone(),
-            }),
         }
     }
 }
