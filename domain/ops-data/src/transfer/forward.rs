@@ -55,10 +55,6 @@ impl From<PublishError> for PublishRefusal {
     }
 }
 
-fn bearer_only(auth_token: &AuthToken) -> bool {
-    matches!(auth_token, AuthToken::Bearer(_))
-}
-
 /// The caller of a forwarded configuration request. Only the caller's own bearer token
 /// counts; a peer-asserted identity never acts as a group admin (D12, K1).
 #[derive(Debug, PartialEq)]
@@ -66,16 +62,6 @@ pub struct PeerCallerOperation {
     peer: NodeId,
     token: Option<AuthToken>,
     auth: Option<AuthContext>,
-}
-
-impl PeerCallerOperation {
-    pub fn new(peer: NodeId, token: AuthToken) -> Self {
-        Self {
-            peer,
-            token: Some(token),
-            auth: None,
-        }
-    }
 }
 
 impl Operation for PeerCallerOperation {
@@ -110,13 +96,14 @@ impl Operation for PeerCallerOperation {
     }
 }
 
-/// The member's side of a forwarded admission; see [`ServeAdmissionOperation`].
-pub fn serve_admission(
-    node: Here,
-    peer: NodeId,
-    message: MetadataTransportMessage,
-) -> ServeAdmissionOperation {
-    ServeAdmissionOperation::new((node.ids, node.capacity), peer, message)
+impl PeerCallerOperation {
+    pub fn new(peer: NodeId, token: AuthToken) -> Self {
+        Self {
+            peer,
+            token: Some(token),
+            auth: None,
+        }
+    }
 }
 
 /// The member's side of a forwarded admission: the bearer token is checked again here.
@@ -128,33 +115,6 @@ pub struct ServeAdmissionOperation {
     message: Option<MetadataTransportMessage>,
     admission: Option<(Box<SignedSnapshot>, Ulid, Vec<RangeSize>)>,
     member_id: Option<Ulid>,
-}
-
-impl ServeAdmissionOperation {
-    pub fn new(
-        (ids, capacity): (NodeRealm, Option<u64>),
-        peer: NodeId,
-        message: MetadataTransportMessage,
-    ) -> Self {
-        Self {
-            ids,
-            capacity,
-            peer,
-            message: Some(message),
-            admission: None,
-            member_id: None,
-        }
-    }
-
-    fn answer(&self, result: Result<SignedStatement, SyncRefusal>) -> MetadataTransportMessage {
-        if let (Err(refusal), Some(member_id)) = (&result, self.member_id) {
-            let peer = self.peer;
-            warn!(%peer, %member_id, ?refusal, "Refused a distributed bucket admission");
-        }
-        MetadataTransportMessage::AdmittedMember {
-            result: result.map(Box::new),
-        }
-    }
 }
 
 type Served = Result<Next<MetadataTransportMessage>, IoError>;
@@ -195,15 +155,31 @@ impl Operation for ServeAdmissionOperation {
     }
 }
 
-/// What the pending call of a member admission answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AdmitStep {
-    Config,
-    Authorize,
-    Create,
-    Existing,
-    Admit,
-    Remove,
+impl ServeAdmissionOperation {
+    pub fn new(
+        (ids, capacity): (NodeRealm, Option<u64>),
+        peer: NodeId,
+        message: MetadataTransportMessage,
+    ) -> Self {
+        Self {
+            ids,
+            capacity,
+            peer,
+            message: Some(message),
+            admission: None,
+            member_id: None,
+        }
+    }
+
+    fn answer(&self, result: Result<SignedStatement, SyncRefusal>) -> MetadataTransportMessage {
+        if let (Err(refusal), Some(member_id)) = (&result, self.member_id) {
+            let peer = self.peer;
+            warn!(%peer, %member_id, ?refusal, "Refused a distributed bucket admission");
+        }
+        MetadataTransportMessage::AdmittedMember {
+            result: result.map(Box::new),
+        }
+    }
 }
 
 /// Creates this node's member bucket for the caller, or finds it again on a retry, then
@@ -222,7 +198,73 @@ pub struct AdmitMemberOperation {
     now_ms: u64,
 }
 
+/// What the pending call of a member admission answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmitStep {
+    Config,
+    Authorize,
+    Create,
+    Existing,
+    Admit,
+    Remove,
+}
+
 type Admitting = Result<Next<SignedStatement>, SyncRefusal>;
+
+impl Operation for AdmitMemberOperation {
+    type Output = SignedStatement;
+    type Error = SyncRefusal;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Admitting {
+        let (_, realm_id) = self.node()?;
+        if self.auth.realm_id != realm_id {
+            return Err(SyncRefusal::Unauthorized);
+        }
+        (self.signed.verify(realm_id)).map_err(|error| SyncRefusal::Invalid(error.to_string()))?;
+        Ok(Next::Call(realm_config(realm_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Admitting {
+        match self.step {
+            AdmitStep::Config => {
+                let config = config_of(result)?.ok_or(SyncRefusal::Unavailable)?;
+                self.authorize(config)
+            }
+            AdmitStep::Authorize => {
+                (result.child::<(), AuthorizeError>()?).map_err(pull_refusal)?;
+                self.create()
+            }
+            AdmitStep::Create => match result.child::<BucketInfo, CreateBucketError>()? {
+                Ok(_) => self.admit(),
+                Err(error @ CreateBucketError::ProviderBucket(_)) => {
+                    Err(SyncRefusal::Invalid(error.to_string()))
+                }
+                Err(CreateBucketError::BucketAlreadyExists) => {
+                    let bucket = self.signed.snapshot.config.bucket.clone();
+                    self.step = AdmitStep::Existing;
+                    Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))))
+                }
+                Err(_) => Err(SyncRefusal::Unavailable),
+            },
+            AdmitStep::Existing => {
+                let info = (result.child::<BucketInfo, GetBucketError>()?)
+                    .map_err(|_| SyncRefusal::Unavailable)?;
+                let snapshot = &self.signed.snapshot;
+                same_member(&info, snapshot, self.member()?, &snapshot.config.bucket)?;
+                self.admit()
+            }
+            AdmitStep::Admit => self.admitted(result.child::<SignedStatement, AdmitError>()?),
+            AdmitStep::Remove => {
+                result.child::<(), StorageError>()?.ok();
+                Err(self.refused.take().ok_or(IoError::Unfinished)?)
+            }
+        }
+    }
+}
 
 impl AdmitMemberOperation {
     pub fn new(
@@ -367,61 +409,6 @@ impl AdmitMemberOperation {
     }
 }
 
-impl Operation for AdmitMemberOperation {
-    type Output = SignedStatement;
-    type Error = SyncRefusal;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Admitting {
-        let (_, realm_id) = self.node()?;
-        if self.auth.realm_id != realm_id {
-            return Err(SyncRefusal::Unauthorized);
-        }
-        (self.signed.verify(realm_id)).map_err(|error| SyncRefusal::Invalid(error.to_string()))?;
-        Ok(Next::Call(realm_config(realm_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Admitting {
-        match self.step {
-            AdmitStep::Config => {
-                let config = config_of(result)?.ok_or(SyncRefusal::Unavailable)?;
-                self.authorize(config)
-            }
-            AdmitStep::Authorize => {
-                (result.child::<(), AuthorizeError>()?).map_err(pull_refusal)?;
-                self.create()
-            }
-            AdmitStep::Create => match result.child::<BucketInfo, CreateBucketError>()? {
-                Ok(_) => self.admit(),
-                Err(error @ CreateBucketError::ProviderBucket(_)) => {
-                    Err(SyncRefusal::Invalid(error.to_string()))
-                }
-                Err(CreateBucketError::BucketAlreadyExists) => {
-                    let bucket = self.signed.snapshot.config.bucket.clone();
-                    self.step = AdmitStep::Existing;
-                    Ok(Next::Call(IoCall::child(GetBucketOperation::new(bucket))))
-                }
-                Err(_) => Err(SyncRefusal::Unavailable),
-            },
-            AdmitStep::Existing => {
-                let info = (result.child::<BucketInfo, GetBucketError>()?)
-                    .map_err(|_| SyncRefusal::Unavailable)?;
-                let snapshot = &self.signed.snapshot;
-                same_member(&info, snapshot, self.member()?, &snapshot.config.bucket)?;
-                self.admit()
-            }
-            AdmitStep::Admit => self.admitted(result.child::<SignedStatement, AdmitError>()?),
-            AdmitStep::Remove => {
-                result.child::<(), StorageError>()?.ok();
-                Err(self.refused.take().ok_or(IoError::Unfinished)?)
-            }
-        }
-    }
-}
-
 /// Deletes the bucket of the name while it still carries this member's binding; a bucket that
 /// cannot be read or deleted stays.
 #[derive(Debug, PartialEq)]
@@ -430,17 +417,6 @@ pub struct RemoveMemberOperation {
     set_id: Ulid,
     member_id: Ulid,
     deleting: bool,
-}
-
-impl RemoveMemberOperation {
-    pub fn new(bucket: &str, set_id: Ulid, member_id: Ulid) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            set_id,
-            member_id,
-            deleting: false,
-        }
-    }
 }
 
 impl Operation for RemoveMemberOperation {
@@ -471,6 +447,30 @@ impl Operation for RemoveMemberOperation {
         self.deleting = true;
         Ok(Next::Call(IoCall::child(delete)))
     }
+}
+
+impl RemoveMemberOperation {
+    pub fn new(bucket: &str, set_id: Ulid, member_id: Ulid) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            set_id,
+            member_id,
+            deleting: false,
+        }
+    }
+}
+
+/// The member's side of a forwarded admission; see [`ServeAdmissionOperation`].
+pub fn serve_admission(
+    node: Here,
+    peer: NodeId,
+    message: MetadataTransportMessage,
+) -> ServeAdmissionOperation {
+    ServeAdmissionOperation::new((node.ids, node.capacity), peer, message)
+}
+
+fn bearer_only(auth_token: &AuthToken) -> bool {
+    matches!(auth_token, AuthToken::Bearer(_))
 }
 
 /// A retry succeeds only on the bucket this member created: same set, member and group, and
