@@ -28,17 +28,6 @@ use ulid::Ulid;
 
 const SCAN_LIMIT: usize = 1_000;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ScanStep {
-    ScanSettings,
-    ScanKeys,
-    ScanAudit,
-    ReadBucket,
-    ReadAuthority,
-    ScanGrants,
-    ScanCopies,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum RestartScanError {
     #[error(transparent)]
@@ -64,173 +53,8 @@ impl From<IoError> for RestartScanError {
 
 type Step = Result<Next<Vec<RestartedBucket>>, RestartScanError>;
 
-/// One unlock session as the audit trail describes it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Session {
-    id: Option<Ulid>,
-    deadline_ms: Option<u64>,
-}
-
-/// An unresolved intent, applied above the confirmed registry state.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Pending {
-    action: AuditAction,
-    session: Session,
-    at_ms: u64,
-}
-
 /// The action and time of the lock that ended a generation's last session.
 pub(crate) type Lock = (AuditAction, u64);
-
-/// Confirmed registry state and unresolved intents of one generation.
-#[derive(Debug, Default, PartialEq)]
-struct Trail {
-    open: Option<Session>,
-    intents: BTreeMap<Ulid, Pending>,
-    lock: Option<Lock>,
-    sequence: Option<Ulid>,
-}
-
-/// A record without a session applies to every session of its generation.
-fn same(left: Option<Ulid>, right: Option<Ulid>) -> bool {
-    left.is_none() || right.is_none() || left == right
-}
-
-impl Trail {
-    fn current(&self) -> (Option<Session>, Option<Lock>) {
-        let candidates = self.open.into_iter().chain(
-            self.intents
-                .values()
-                .filter(|pending| pending.action == AuditAction::Unlock)
-                .map(|pending| pending.session),
-        );
-        let open = candidates
-            .map(|mut session| {
-                for pending in self.intents.values().filter(|pending| {
-                    pending.action == AuditAction::Extend && same(session.id, pending.session.id)
-                }) {
-                    session.deadline_ms = match (session.deadline_ms, pending.session.deadline_ms) {
-                        (Some(left), Some(right)) => Some(left.max(right)),
-                        _ => None,
-                    };
-                }
-                session
-            })
-            .max_by_key(|session| (session.deadline_ms.is_none(), session.deadline_ms));
-        (open, open.is_none().then_some(self.lock).flatten())
-    }
-}
-
-impl Pending {
-    fn apply(&self, open: &mut Option<Session>, lock: &mut Option<Lock>) {
-        let matches = open.is_some_and(|open| same(open.id, self.session.id));
-        match self.action {
-            AuditAction::Unlock => (*open, *lock) = (Some(self.session), None),
-            AuditAction::Extend if matches => *open = Some(self.session),
-            AuditAction::Lock | AuditAction::TimedLock if open.is_none() || matches => {
-                (*open, *lock) = (None, Some((self.action, self.at_ms)));
-            }
-            AuditAction::RestartLock => {
-                (*open, *lock) = (None, Some((self.action, self.at_ms)));
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Replays unlock state in storage order; failures undo only their own intent and session.
-/// An intent without an outcome counts as applied: a crash may lose the outcome after key use.
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct Replay {
-    trails: BTreeMap<u64, Trail>,
-}
-
-impl Replay {
-    pub(crate) fn apply(&mut self, record: &BucketAuditRecord) {
-        let Some(generation) = record.generation else {
-            return;
-        };
-        if !matches!(
-            record.action,
-            AuditAction::Unlock
-                | AuditAction::Extend
-                | AuditAction::Lock
-                | AuditAction::TimedLock
-                | AuditAction::RestartLock
-        ) {
-            return;
-        }
-        let trail = self.trails.entry(generation).or_default();
-        let pending = Pending {
-            action: record.action,
-            session: Session {
-                id: record.session_id,
-                deadline_ms: record.deadline_ms,
-            },
-            at_ms: record.at_ms,
-        };
-        if let Some(intent) = record.intent_id {
-            trail.intents.remove(&intent);
-        }
-        match record.outcome {
-            AuditOutcome::Intent => {
-                if matches!(record.action, AuditAction::Unlock | AuditAction::Extend) {
-                    let mut pending = pending;
-                    // Activation can follow the request deadline, so only outcomes establish expiry.
-                    pending.session.deadline_ms = None;
-                    trail.intents.insert(record.event_id, pending);
-                }
-            }
-            AuditOutcome::Applied => {
-                let sequence = record.sequence.unwrap_or(record.event_id);
-                if trail.sequence.is_none_or(|previous| previous < sequence) {
-                    trail.sequence = Some(sequence);
-                    if record.sequence.is_some() {
-                        match record.action {
-                            AuditAction::Unlock | AuditAction::Extend => {
-                                (trail.open, trail.lock) = (Some(pending.session), None);
-                            }
-                            _ => {
-                                (trail.open, trail.lock) =
-                                    (None, Some((record.action, record.at_ms)))
-                            }
-                        }
-                    } else {
-                        pending.apply(&mut trail.open, &mut trail.lock);
-                    }
-                    if record.action == AuditAction::RestartLock {
-                        trail.intents.clear();
-                    }
-                }
-            }
-            AuditOutcome::Failed => {}
-        }
-    }
-
-    /// The lock that ended each generation's last session, for the generations it applies to.
-    pub(crate) fn locks(&self) -> BTreeMap<u64, Lock> {
-        (self.trails.iter())
-            .filter_map(|(generation, trail)| trail.current().1.map(|lock| (*generation, lock)))
-            .collect()
-    }
-
-    /// The generations still unlocked at `now_ms`.
-    pub(crate) fn open(&self, now_ms: u64) -> Vec<u64> {
-        let live = |open: &Session| open.deadline_ms.is_none_or(|deadline| deadline > now_ms);
-        self.trails
-            .iter()
-            .filter(|(_, trail)| trail.current().0.as_ref().is_some_and(live))
-            .map(|(generation, _)| *generation)
-            .collect()
-    }
-}
-
-/// The generations `records`, in storage order, leave unlocked at `now_ms`.
-pub fn replay(records: &[BucketAuditRecord], now_ms: u64) -> Vec<u64> {
-    let mut replay = Replay::default();
-    records.iter().for_each(|record| replay.apply(record));
-    replay.open(now_ms)
-}
 
 #[derive(Debug, PartialEq)]
 pub struct RestartScanOperation {
@@ -251,6 +75,43 @@ pub struct RestartScanOperation {
     /// Copies of the unlocked generations.
     copies: Vec<SealedCopy>,
     found: Vec<RestartedBucket>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanStep {
+    ScanSettings,
+    ScanKeys,
+    ScanAudit,
+    ReadBucket,
+    ReadAuthority,
+    ScanGrants,
+    ScanCopies,
+}
+
+impl Operation for RestartScanOperation {
+    type Output = Vec<RestartedBucket>;
+    type Error = RestartScanError;
+
+    fn first(&mut self) -> Step {
+        self.scan(ScanStep::ScanSettings, BUCKET_ENCRYPTION_KEYSPACE, None)
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.step {
+            ScanStep::ScanSettings => {
+                let (values, next) = result.page()?;
+                self.settings_scanned(values, next)
+            }
+            ScanStep::ScanKeys => self.keys_scanned(result.page()?.0),
+            ScanStep::ScanAudit => {
+                let (values, next) = result.page()?;
+                self.audit_scanned(values, next)
+            }
+            ScanStep::ReadBucket => self.bucket_read(result.value()?),
+            ScanStep::ReadAuthority => self.authority_scanned(keyless(result.values()?)),
+            ScanStep::ScanGrants | ScanStep::ScanCopies => self.rows_scanned(result.page()?.0),
+        }
+    }
 }
 
 impl RestartScanOperation {
@@ -443,6 +304,166 @@ impl RestartScanOperation {
     }
 }
 
+/// Replays unlock state in storage order; failures undo only their own intent and session.
+/// An intent without an outcome counts as applied: a crash may lose the outcome after key use.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Replay {
+    trails: BTreeMap<u64, Trail>,
+}
+
+impl Replay {
+    pub(crate) fn apply(&mut self, record: &BucketAuditRecord) {
+        let Some(generation) = record.generation else {
+            return;
+        };
+        if !matches!(
+            record.action,
+            AuditAction::Unlock
+                | AuditAction::Extend
+                | AuditAction::Lock
+                | AuditAction::TimedLock
+                | AuditAction::RestartLock
+        ) {
+            return;
+        }
+        let trail = self.trails.entry(generation).or_default();
+        let pending = Pending {
+            action: record.action,
+            session: Session {
+                id: record.session_id,
+                deadline_ms: record.deadline_ms,
+            },
+            at_ms: record.at_ms,
+        };
+        if let Some(intent) = record.intent_id {
+            trail.intents.remove(&intent);
+        }
+        match record.outcome {
+            AuditOutcome::Intent => {
+                if matches!(record.action, AuditAction::Unlock | AuditAction::Extend) {
+                    let mut pending = pending;
+                    // Activation can follow the request deadline, so only outcomes establish expiry.
+                    pending.session.deadline_ms = None;
+                    trail.intents.insert(record.event_id, pending);
+                }
+            }
+            AuditOutcome::Applied => {
+                let sequence = record.sequence.unwrap_or(record.event_id);
+                if trail.sequence.is_none_or(|previous| previous < sequence) {
+                    trail.sequence = Some(sequence);
+                    if record.sequence.is_some() {
+                        match record.action {
+                            AuditAction::Unlock | AuditAction::Extend => {
+                                (trail.open, trail.lock) = (Some(pending.session), None);
+                            }
+                            _ => {
+                                (trail.open, trail.lock) =
+                                    (None, Some((record.action, record.at_ms)))
+                            }
+                        }
+                    } else {
+                        pending.apply(&mut trail.open, &mut trail.lock);
+                    }
+                    if record.action == AuditAction::RestartLock {
+                        trail.intents.clear();
+                    }
+                }
+            }
+            AuditOutcome::Failed => {}
+        }
+    }
+
+    /// The lock that ended each generation's last session, for the generations it applies to.
+    pub(crate) fn locks(&self) -> BTreeMap<u64, Lock> {
+        (self.trails.iter())
+            .filter_map(|(generation, trail)| trail.current().1.map(|lock| (*generation, lock)))
+            .collect()
+    }
+
+    /// The generations still unlocked at `now_ms`.
+    pub(crate) fn open(&self, now_ms: u64) -> Vec<u64> {
+        let live = |open: &Session| open.deadline_ms.is_none_or(|deadline| deadline > now_ms);
+        self.trails
+            .iter()
+            .filter(|(_, trail)| trail.current().0.as_ref().is_some_and(live))
+            .map(|(generation, _)| *generation)
+            .collect()
+    }
+}
+
+/// The generations `records`, in storage order, leave unlocked at `now_ms`.
+pub fn replay(records: &[BucketAuditRecord], now_ms: u64) -> Vec<u64> {
+    let mut replay = Replay::default();
+    records.iter().for_each(|record| replay.apply(record));
+    replay.open(now_ms)
+}
+
+/// One unlock session as the audit trail describes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Session {
+    id: Option<Ulid>,
+    deadline_ms: Option<u64>,
+}
+
+/// An unresolved intent, applied above the confirmed registry state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pending {
+    action: AuditAction,
+    session: Session,
+    at_ms: u64,
+}
+
+impl Pending {
+    fn apply(&self, open: &mut Option<Session>, lock: &mut Option<Lock>) {
+        let matches = open.is_some_and(|open| same(open.id, self.session.id));
+        match self.action {
+            AuditAction::Unlock => (*open, *lock) = (Some(self.session), None),
+            AuditAction::Extend if matches => *open = Some(self.session),
+            AuditAction::Lock | AuditAction::TimedLock if open.is_none() || matches => {
+                (*open, *lock) = (None, Some((self.action, self.at_ms)));
+            }
+            AuditAction::RestartLock => {
+                (*open, *lock) = (None, Some((self.action, self.at_ms)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Confirmed registry state and unresolved intents of one generation.
+#[derive(Debug, Default, PartialEq)]
+struct Trail {
+    open: Option<Session>,
+    intents: BTreeMap<Ulid, Pending>,
+    lock: Option<Lock>,
+    sequence: Option<Ulid>,
+}
+
+impl Trail {
+    fn current(&self) -> (Option<Session>, Option<Lock>) {
+        let candidates = self.open.into_iter().chain(
+            self.intents
+                .values()
+                .filter(|pending| pending.action == AuditAction::Unlock)
+                .map(|pending| pending.session),
+        );
+        let open = candidates
+            .map(|mut session| {
+                for pending in self.intents.values().filter(|pending| {
+                    pending.action == AuditAction::Extend && same(session.id, pending.session.id)
+                }) {
+                    session.deadline_ms = match (session.deadline_ms, pending.session.deadline_ms) {
+                        (Some(left), Some(right)) => Some(left.max(right)),
+                        _ => None,
+                    };
+                }
+                session
+            })
+            .max_by_key(|session| (session.deadline_ms.is_none(), session.deadline_ms));
+        (open, open.is_none().then_some(self.lock).flatten())
+    }
+}
+
 fn iter(
     key_space: &'static str,
     prefix: Option<Vec<u8>>,
@@ -457,30 +478,9 @@ fn iter(
     })
 }
 
-impl Operation for RestartScanOperation {
-    type Output = Vec<RestartedBucket>;
-    type Error = RestartScanError;
-
-    fn first(&mut self) -> Step {
-        self.scan(ScanStep::ScanSettings, BUCKET_ENCRYPTION_KEYSPACE, None)
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.step {
-            ScanStep::ScanSettings => {
-                let (values, next) = result.page()?;
-                self.settings_scanned(values, next)
-            }
-            ScanStep::ScanKeys => self.keys_scanned(result.page()?.0),
-            ScanStep::ScanAudit => {
-                let (values, next) = result.page()?;
-                self.audit_scanned(values, next)
-            }
-            ScanStep::ReadBucket => self.bucket_read(result.value()?),
-            ScanStep::ReadAuthority => self.authority_scanned(keyless(result.values()?)),
-            ScanStep::ScanGrants | ScanStep::ScanCopies => self.rows_scanned(result.page()?.0),
-        }
-    }
+/// A record without a session applies to every session of its generation.
+fn same(left: Option<Ulid>, right: Option<Ulid>) -> bool {
+    left.is_none() || right.is_none() || left == right
 }
 
 #[cfg(test)]
