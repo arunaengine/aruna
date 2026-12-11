@@ -129,6 +129,19 @@ impl FinishScope {
     }
 }
 
+impl FinishScope {
+    /// The table as a catalog change sees it, its worker reads acting for `owner`.
+    pub(super) fn table_scope(&self, owner: GrantOwner) -> TableScope {
+        TableScope {
+            bucket: self.bucket.clone(),
+            info: self.table.clone(),
+            incarnation: self.incarnation,
+            auth: self.auth.clone(),
+            owner,
+        }
+    }
+}
+
 /// Reads a stream to its end.
 pub(super) fn collect(read: GetObjectResult) -> IoCall {
     Effect::blob(BlobEffect::CollectStream {
@@ -198,12 +211,6 @@ impl PutPlan {
 
 pub(super) type Body = BackendStream<Result<Bytes, StreamError>>;
 
-#[derive(Debug, PartialEq)]
-enum StoreStep {
-    Put,
-    Complete(PutObjectResult),
-}
-
 /// Stores one object create-only and records it like every write; the same bytes stored before
 /// answer that version, so a retried finish replays its copies.
 #[derive(Debug, PartialEq)]
@@ -214,30 +221,10 @@ pub struct StoreObjectOperation {
     step: StoreStep,
 }
 
-impl StoreObjectOperation {
-    pub(super) fn new(
-        scope: &FinishScope,
-        plan: &PutPlan,
-        key: &str,
-        (body, size): (Body, u64),
-    ) -> Self {
-        Self {
-            put: Some(plan.put(scope, key, body, size).create_only()),
-            scope: scope.clone(),
-            key: key.to_string(),
-            step: StoreStep::Put,
-        }
-    }
-
-    pub(super) fn bytes(scope: &FinishScope, plan: &PutPlan, key: &str, bytes: Vec<u8>) -> Self {
-        let size = bytes.len() as u64;
-        Self::new(
-            scope,
-            plan,
-            key,
-            (BackendStream::once(Bytes::from(bytes)), size),
-        )
-    }
+#[derive(Debug, PartialEq)]
+enum StoreStep {
+    Put,
+    Complete(PutObjectResult),
 }
 
 impl Operation for StoreObjectOperation {
@@ -279,6 +266,32 @@ impl Operation for StoreObjectOperation {
     }
 }
 
+impl StoreObjectOperation {
+    pub(super) fn new(
+        scope: &FinishScope,
+        plan: &PutPlan,
+        key: &str,
+        (body, size): (Body, u64),
+    ) -> Self {
+        Self {
+            put: Some(plan.put(scope, key, body, size).create_only()),
+            scope: scope.clone(),
+            key: key.to_string(),
+            step: StoreStep::Put,
+        }
+    }
+
+    pub(super) fn bytes(scope: &FinishScope, plan: &PutPlan, key: &str, bytes: Vec<u8>) -> Self {
+        let size = bytes.len() as u64;
+        Self::new(
+            scope,
+            plan,
+            key,
+            (BackendStream::once(Bytes::from(bytes)), size),
+        )
+    }
+}
+
 /// Records a stored write of `key` like every write, with its events, usage and replication.
 pub(super) fn complete_call(scope: &FinishScope, key: &str, stored: &PutObjectResult) -> IoCall {
     let (realm_id, node_id) = scope.ids;
@@ -292,19 +305,6 @@ pub(super) fn complete_call(scope: &FinishScope, key: &str, stored: &PutObjectRe
         version_id: stored.version_id,
         size_bytes: stored.location.blob_size,
     }))
-}
-
-impl FinishScope {
-    /// The table as a catalog change sees it, its worker reads acting for `owner`.
-    pub(super) fn table_scope(&self, owner: GrantOwner) -> TableScope {
-        TableScope {
-            bucket: self.bucket.clone(),
-            info: self.table.clone(),
-            incarnation: self.incarnation,
-            auth: self.auth.clone(),
-            owner,
-        }
-    }
 }
 
 /// The job caller's worker read of the folder `root` of the table, rechecked on every request.
