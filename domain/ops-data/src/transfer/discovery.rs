@@ -61,63 +61,6 @@ pub struct SetDiscoveryOperation {
     written: bool,
 }
 
-impl SetDiscoveryOperation {
-    pub fn new(group_id: GroupId, import_id: Ulid, rules: Vec<DiscoveryRule>) -> Self {
-        Self {
-            group_id,
-            import_id,
-            rules,
-            written: false,
-        }
-    }
-
-    fn write(&mut self, [rule, fence]: [Option<Value>; 2]) -> SetTurn {
-        check_group_write(fence.as_deref())?;
-        let rule = rule.ok_or(ImportRuleError::NotFound)?;
-        let pattern = BackendImport::from_bytes(&rule)?.write_pattern;
-        check_naming(&self.rules, &pattern).map_err(ImportRuleError::Invalid)?;
-        let key = import_key(self.group_id, self.import_id);
-        let space = IMPORT_DISCOVERY_KEYSPACE;
-        self.written = true;
-        if self.rules.is_empty() {
-            return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
-        }
-        let rules = DiscoveryRules {
-            rules: self.rules.clone(),
-        };
-        let value = rules.to_bytes()?.into();
-        Ok(Next::Call(IoCall::Write(vec![(space, key, value)])))
-    }
-}
-
-/// Patterns must not overlap; every folder is a relative folder ending with `/`.
-pub fn check_rules(rules: &[DiscoveryRule]) -> Result<(), ImportRuleError> {
-    check_patterns(rules).map_err(ImportRuleError::Invalid)?;
-    for rule in rules {
-        if rule.folder.is_empty() {
-            return Err(ImportRuleError::Invalid(
-                "a discovery folder must not be empty".to_string(),
-            ));
-        }
-        validate_folder("folder", &rule.folder)?;
-    }
-    // An upload below the Aruna folder of a storage folder pattern must have one storage path.
-    for (index, rule) in rules.iter().enumerate() {
-        let nested = rules.iter().enumerate().find(|(other, them)| {
-            *other != index
-                && rule.storage_folder().is_some()
-                && crate::s3::imports::folders::folders_overlap(&rule.folder, &them.folder)
-        });
-        if let Some((_, them)) = nested {
-            return Err(ImportRuleError::Invalid(format!(
-                "the folders `{}` and `{}` overlap",
-                rule.folder, them.folder
-            )));
-        }
-    }
-    Ok(())
-}
-
 impl Operation for SetDiscoveryOperation {
     type Output = Vec<DiscoveryRule>;
     type Error = ImportRuleError;
@@ -147,18 +90,39 @@ impl Operation for SetDiscoveryOperation {
     }
 }
 
+impl SetDiscoveryOperation {
+    pub fn new(group_id: GroupId, import_id: Ulid, rules: Vec<DiscoveryRule>) -> Self {
+        Self {
+            group_id,
+            import_id,
+            rules,
+            written: false,
+        }
+    }
+
+    fn write(&mut self, [rule, fence]: [Option<Value>; 2]) -> SetTurn {
+        check_group_write(fence.as_deref())?;
+        let rule = rule.ok_or(ImportRuleError::NotFound)?;
+        let pattern = BackendImport::from_bytes(&rule)?.write_pattern;
+        check_naming(&self.rules, &pattern).map_err(ImportRuleError::Invalid)?;
+        let key = import_key(self.group_id, self.import_id);
+        let space = IMPORT_DISCOVERY_KEYSPACE;
+        self.written = true;
+        if self.rules.is_empty() {
+            return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
+        }
+        let rules = DiscoveryRules {
+            rules: self.rules.clone(),
+        };
+        let value = rules.to_bytes()?.into();
+        Ok(Next::Call(IoCall::Write(vec![(space, key, value)])))
+    }
+}
+
 /// The stored discovery rules of a rule; none when it has no row.
 #[derive(Debug, PartialEq)]
 pub struct ReadDiscoveryOperation {
     key: Key,
-}
-
-impl ReadDiscoveryOperation {
-    pub fn new(group_id: GroupId, import_id: Ulid) -> Self {
-        Self {
-            key: import_key(group_id, import_id),
-        }
-    }
 }
 
 impl Operation for ReadDiscoveryOperation {
@@ -181,6 +145,14 @@ impl Operation for ReadDiscoveryOperation {
     }
 }
 
+impl ReadDiscoveryOperation {
+    pub fn new(group_id: GroupId, import_id: Ulid) -> Self {
+        Self {
+            key: import_key(group_id, import_id),
+        }
+    }
+}
+
 /// The caller's WRITE on the rule's bucket, which every key a rule places lies in. A token
 /// limited to some paths is refused: rules place keys anywhere below the rule's folder.
 #[derive(Debug, PartialEq)]
@@ -189,17 +161,6 @@ pub struct RuleAccessOperation {
     node_id: NodeId,
     group_id: GroupId,
     bucket: String,
-}
-
-impl RuleAccessOperation {
-    pub fn new(auth: &AuthContext, node_id: NodeId, rule: &BackendImport) -> Self {
-        Self {
-            auth: auth.clone(),
-            node_id,
-            group_id: rule.group_id,
-            bucket: rule.bucket.clone(),
-        }
-    }
 }
 
 impl Operation for RuleAccessOperation {
@@ -233,6 +194,17 @@ impl Operation for RuleAccessOperation {
     }
 }
 
+impl RuleAccessOperation {
+    pub fn new(auth: &AuthContext, node_id: NodeId, rule: &BackendImport) -> Self {
+        Self {
+            auth: auth.clone(),
+            node_id,
+            group_id: rule.group_id,
+            bucket: rule.bucket.clone(),
+        }
+    }
+}
+
 /// The rows a rename's guards keep as read.
 pub type RenameGuards = Vec<(&'static str, Key, Option<Value>)>;
 
@@ -241,17 +213,6 @@ pub type RenameGuards = Vec<(&'static str, Key, Option<Value>)>;
 #[derive(Debug, PartialEq)]
 pub struct RenameGuardsOperation {
     reads: Vec<(&'static str, Key)>,
-}
-
-impl RenameGuardsOperation {
-    pub fn new(rule: &BackendImport) -> Self {
-        Self {
-            reads: vec![
-                (BACKEND_IMPORT_KEYSPACE, rule.key()),
-                (IMPORT_PATTERN_KEYSPACE, object_prefix(rule.import_id)),
-            ],
-        }
-    }
 }
 
 impl Operation for RenameGuardsOperation {
@@ -272,6 +233,17 @@ impl Operation for RenameGuardsOperation {
     }
 }
 
+impl RenameGuardsOperation {
+    pub fn new(rule: &BackendImport) -> Self {
+        Self {
+            reads: vec![
+                (BACKEND_IMPORT_KEYSPACE, rule.key()),
+                (IMPORT_PATTERN_KEYSPACE, object_prefix(rule.import_id)),
+            ],
+        }
+    }
+}
+
 /// The plan of a rename of a rule's files after `bucket_access`, over all its keys; files
 /// whose key the caller lacks `permission` on count as withheld.
 #[derive(Debug, PartialEq)]
@@ -281,23 +253,6 @@ pub struct AuthorizedRenamesOperation {
     routing: NodeRouting,
     rule: BackendImport,
     permission: Permission,
-}
-
-impl AuthorizedRenamesOperation {
-    pub fn new(
-        routing: NodeRouting,
-        (auth, node_id): (&AuthContext, NodeId),
-        rule: &BackendImport,
-        permission: Permission,
-    ) -> Self {
-        Self {
-            access: Some(RuleAccessOperation::new(auth, node_id, rule)),
-            planning: false,
-            routing,
-            rule: rule.clone(),
-            permission,
-        }
-    }
 }
 
 impl Operation for AuthorizedRenamesOperation {
@@ -327,6 +282,23 @@ impl Operation for AuthorizedRenamesOperation {
     }
 }
 
+impl AuthorizedRenamesOperation {
+    pub fn new(
+        routing: NodeRouting,
+        (auth, node_id): (&AuthContext, NodeId),
+        rule: &BackendImport,
+        permission: Permission,
+    ) -> Self {
+        Self {
+            access: Some(RuleAccessOperation::new(auth, node_id, rule)),
+            planning: false,
+            routing,
+            rule: rule.clone(),
+            permission,
+        }
+    }
+}
+
 type AccessPreviewTurn = Result<Next<DiscoveryPreview>, ImportRuleError>;
 
 /// A preview for a caller with WRITE on the bucket; it shows only files whose key the caller may
@@ -340,6 +312,24 @@ pub struct AuthorizedPreviewOperation {
     after: Option<String>,
     access: Option<BucketAccess>,
     pages: usize,
+}
+
+impl Operation for AuthorizedPreviewOperation {
+    type Output = DiscoveryPreview;
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> AccessPreviewTurn {
+        let access = RuleAccessOperation::new(&self.auth, self.node_id, &self.rule);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AccessPreviewTurn {
+        if self.access.is_none() {
+            self.access = Some(result.child::<BucketAccess, ImportRuleError>()??);
+            return self.next_page();
+        }
+        self.page_read(result.child::<DiscoveryPreview, ImportRuleError>()??)
+    }
 }
 
 impl AuthorizedPreviewOperation {
@@ -389,39 +379,6 @@ impl AuthorizedPreviewOperation {
     }
 }
 
-impl Operation for AuthorizedPreviewOperation {
-    type Output = DiscoveryPreview;
-    type Error = ImportRuleError;
-
-    fn first(&mut self) -> AccessPreviewTurn {
-        let access = RuleAccessOperation::new(&self.auth, self.node_id, &self.rule);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AccessPreviewTurn {
-        if self.access.is_none() {
-            self.access = Some(result.child::<BucketAccess, ImportRuleError>()??);
-            return self.next_page();
-        }
-        self.page_read(result.child::<DiscoveryPreview, ImportRuleError>()??)
-    }
-}
-
-/// A conflict has no key; its file is decided by its key at the bucket root.
-fn readable(access: &BucketAccess, rule: &BackendImport, file: &PreviewFile) -> bool {
-    let root = || {
-        file.path
-            .strip_prefix(&rule.backend_prefix)
-            .map(str::to_string)
-    };
-    let key = file.key.clone().or_else(root);
-    let keys = key.iter().chain(&file.claimed);
-    key.is_some()
-        && keys
-            .into_iter()
-            .all(|key| access.allows(Some(key), &Permission::READ))
-}
-
 /// Where a run would put one listed file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileOutcome {
@@ -455,17 +412,6 @@ pub struct DiscoveryPreview {
     pub next: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PreviewStep {
-    Backend,
-    List,
-    Rows,
-    Shared,
-    Earlier,
-    Intents,
-    Taken,
-}
-
 type PreviewTurn = Result<Next<DiscoveryPreview>, ImportRuleError>;
 
 /// Lists one page of the rule's folder and places each file with `rules`, without writing.
@@ -482,6 +428,57 @@ pub struct PreviewDiscoveryOperation {
     shared: Vec<SharedRule>,
     earlier: Vec<String>,
     intents: PathIntents,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreviewStep {
+    Backend,
+    List,
+    Rows,
+    Shared,
+    Earlier,
+    Intents,
+    Taken,
+}
+
+impl Operation for PreviewDiscoveryOperation {
+    type Output = DiscoveryPreview;
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> PreviewTurn {
+        check_rules(&self.rules)?;
+        let backend = GetBackendOperation::new(self.rule.backend_id);
+        self.call(PreviewStep::Backend, IoCall::child(backend))
+    }
+
+    fn next(&mut self, result: IoResult) -> PreviewTurn {
+        match self.step {
+            PreviewStep::Backend => {
+                self.backend_read(result.child::<Option<GroupStorage>, GroupQueryError>()?)
+            }
+            PreviewStep::List => self.listed(result.child::<BlobEvent, BlobError>()?),
+            PreviewStep::Rows => {
+                self.rows = result.values()?;
+                self.read_shared()
+            }
+            PreviewStep::Shared => {
+                self.shared = result.child::<Vec<SharedRule>, ImportRuleError>()??;
+                let earlier = ReadEarlierOperation::new(self.rule.import_id);
+                self.call(PreviewStep::Earlier, IoCall::child(earlier))
+            }
+            PreviewStep::Earlier => {
+                self.earlier = result.child::<Vec<String>, ImportRuleError>()??;
+                let intents = PathIntentsOperation::new(self.rule.import_id, &self.paths());
+                self.call(PreviewStep::Intents, IoCall::child(intents))
+            }
+            PreviewStep::Intents => {
+                self.intents = result.child::<PathIntents, ImportRuleError>()??;
+                let taken = TakenPathsOperation::new(&self.shared, &self.paths());
+                self.call(PreviewStep::Taken, IoCall::child(taken))
+            }
+            PreviewStep::Taken => self.placed(result.child::<HashSet<String>, ImportRuleError>()??),
+        }
+    }
 }
 
 impl PreviewDiscoveryOperation {
@@ -620,44 +617,47 @@ impl PreviewDiscoveryOperation {
     }
 }
 
-impl Operation for PreviewDiscoveryOperation {
-    type Output = DiscoveryPreview;
-    type Error = ImportRuleError;
-
-    fn first(&mut self) -> PreviewTurn {
-        check_rules(&self.rules)?;
-        let backend = GetBackendOperation::new(self.rule.backend_id);
-        self.call(PreviewStep::Backend, IoCall::child(backend))
+/// Patterns must not overlap; every folder is a relative folder ending with `/`.
+pub fn check_rules(rules: &[DiscoveryRule]) -> Result<(), ImportRuleError> {
+    check_patterns(rules).map_err(ImportRuleError::Invalid)?;
+    for rule in rules {
+        if rule.folder.is_empty() {
+            return Err(ImportRuleError::Invalid(
+                "a discovery folder must not be empty".to_string(),
+            ));
+        }
+        validate_folder("folder", &rule.folder)?;
     }
-
-    fn next(&mut self, result: IoResult) -> PreviewTurn {
-        match self.step {
-            PreviewStep::Backend => {
-                self.backend_read(result.child::<Option<GroupStorage>, GroupQueryError>()?)
-            }
-            PreviewStep::List => self.listed(result.child::<BlobEvent, BlobError>()?),
-            PreviewStep::Rows => {
-                self.rows = result.values()?;
-                self.read_shared()
-            }
-            PreviewStep::Shared => {
-                self.shared = result.child::<Vec<SharedRule>, ImportRuleError>()??;
-                let earlier = ReadEarlierOperation::new(self.rule.import_id);
-                self.call(PreviewStep::Earlier, IoCall::child(earlier))
-            }
-            PreviewStep::Earlier => {
-                self.earlier = result.child::<Vec<String>, ImportRuleError>()??;
-                let intents = PathIntentsOperation::new(self.rule.import_id, &self.paths());
-                self.call(PreviewStep::Intents, IoCall::child(intents))
-            }
-            PreviewStep::Intents => {
-                self.intents = result.child::<PathIntents, ImportRuleError>()??;
-                let taken = TakenPathsOperation::new(&self.shared, &self.paths());
-                self.call(PreviewStep::Taken, IoCall::child(taken))
-            }
-            PreviewStep::Taken => self.placed(result.child::<HashSet<String>, ImportRuleError>()??),
+    // An upload below the Aruna folder of a storage folder pattern must have one storage path.
+    for (index, rule) in rules.iter().enumerate() {
+        let nested = rules.iter().enumerate().find(|(other, them)| {
+            *other != index
+                && rule.storage_folder().is_some()
+                && crate::s3::imports::folders::folders_overlap(&rule.folder, &them.folder)
+        });
+        if let Some((_, them)) = nested {
+            return Err(ImportRuleError::Invalid(format!(
+                "the folders `{}` and `{}` overlap",
+                rule.folder, them.folder
+            )));
         }
     }
+    Ok(())
+}
+
+/// A conflict has no key; its file is decided by its key at the bucket root.
+fn readable(access: &BucketAccess, rule: &BackendImport, file: &PreviewFile) -> bool {
+    let root = || {
+        file.path
+            .strip_prefix(&rule.backend_prefix)
+            .map(str::to_string)
+    };
+    let key = file.key.clone().or_else(root);
+    let keys = key.iter().chain(&file.claimed);
+    key.is_some()
+        && keys
+            .into_iter()
+            .all(|key| access.allows(Some(key), &Permission::READ))
 }
 
 /// The key a row keeps its file at; an older row without one keeps the rule's own mapping.
