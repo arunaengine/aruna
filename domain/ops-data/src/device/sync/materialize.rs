@@ -92,11 +92,52 @@ pub struct MaterializeEntryOperation {
     now_ms: u64,
 }
 
-impl PartialEq for MaterializeEntryOperation {
-    fn eq(&self, other: &Self) -> bool {
-        self.outcome == other.outcome
-            && self.input.relative == other.input.relative
-            && self.input.remote_version == other.input.remote_version
+impl Operation for MaterializeEntryOperation {
+    type Output = MaterializeOutcome;
+    type Error = MaterializeError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<MaterializeOutcome>, MaterializeError> {
+        let root = self.input.folder.root.clone();
+        let relative = self.input.relative.clone();
+        let blob = std::mem::replace(&mut self.input.blob, BackendStream::empty());
+        let effect = match self.input.conflicted {
+            true => LocalFileEffect::WriteConflicted {
+                root,
+                relative,
+                at_ms: self.now_ms,
+                blob,
+            },
+            false => LocalFileEffect::Write {
+                root,
+                relative,
+                guard: self.input.guard.clone(),
+                blob,
+            },
+        };
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::LocalFile(
+            effect,
+        )))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<MaterializeOutcome>, MaterializeError> {
+        match self.outcome.take() {
+            None => {
+                let commit = self.written(result.event()?)?;
+                Ok(Next::Call(commit.call(&self.input.relative)))
+            }
+            Some(outcome) => {
+                result.child::<(), IoError>()??;
+                Ok(Next::Done(outcome))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::None
     }
 }
 
@@ -260,6 +301,14 @@ impl MaterializeEntryOperation {
     }
 }
 
+impl PartialEq for MaterializeEntryOperation {
+    fn eq(&self, other: &Self) -> bool {
+        self.outcome == other.outcome
+            && self.input.relative == other.input.relative
+            && self.input.remote_version == other.input.remote_version
+    }
+}
+
 /// Commits the rows of one finished file change in a short write transaction; a lost conflict
 /// reruns it from a clone.
 #[derive(Clone, Debug, PartialEq)]
@@ -267,13 +316,6 @@ pub(super) struct CommitMaterialize {
     pub(super) writes: Vec<(&'static str, Key, Value)>,
     /// Rows dropped after the writes, in the same transaction.
     pub(super) deletes: Vec<(&'static str, Key)>,
-}
-
-impl CommitMaterialize {
-    /// Runs this commit as a conflict-retrying child keyed by `seed`.
-    pub(super) fn call(self, seed: &str) -> IoCall {
-        IoCall::retry(self, seed.as_bytes())
-    }
 }
 
 impl Operation for CommitMaterialize {
@@ -297,52 +339,10 @@ impl Operation for CommitMaterialize {
     }
 }
 
-impl Operation for MaterializeEntryOperation {
-    type Output = MaterializeOutcome;
-    type Error = MaterializeError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<MaterializeOutcome>, MaterializeError> {
-        let root = self.input.folder.root.clone();
-        let relative = self.input.relative.clone();
-        let blob = std::mem::replace(&mut self.input.blob, BackendStream::empty());
-        let effect = match self.input.conflicted {
-            true => LocalFileEffect::WriteConflicted {
-                root,
-                relative,
-                at_ms: self.now_ms,
-                blob,
-            },
-            false => LocalFileEffect::Write {
-                root,
-                relative,
-                guard: self.input.guard.clone(),
-                blob,
-            },
-        };
-        Ok(Next::Call(IoCall::Effect(Box::new(Effect::LocalFile(
-            effect,
-        )))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<MaterializeOutcome>, MaterializeError> {
-        match self.outcome.take() {
-            None => {
-                let commit = self.written(result.event()?)?;
-                Ok(Next::Call(commit.call(&self.input.relative)))
-            }
-            Some(outcome) => {
-                result.child::<(), IoError>()??;
-                Ok(Next::Done(outcome))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::None
+impl CommitMaterialize {
+    /// Runs this commit as a conflict-retrying child keyed by `seed`.
+    pub(super) fn call(self, seed: &str) -> IoCall {
+        IoCall::retry(self, seed.as_bytes())
     }
 }
 
