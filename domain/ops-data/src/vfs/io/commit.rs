@@ -32,6 +32,29 @@ pub struct CommitInput {
     pub previous: Option<NfsStageRecord>,
 }
 
+/// NFS `COMMIT` under the instance guard, held from the live stage read through promotion: a
+/// fresh `s3.PutObject` admission at the guarded size, the next generation with missing base
+/// ranges copied after an exact-version GET, sealed and synced, its `06` row written, promoted.
+#[derive(Debug, PartialEq)]
+pub struct VfsCommitOperation {
+    pub(super) input: CommitInput,
+    step: CommitStep,
+    grant: Option<VfsGrant>,
+    held: Held,
+    pending: Vec<ByteRange>,
+    dirty: bool,
+    has_stage: bool,
+    begun: bool,
+    written: bool,
+    /// The row write may have committed, so its sealed file may be named and stays.
+    row_uncertain: bool,
+    failure: Option<VfsError>,
+    /// An earlier request's leftover claim and the promoted generation it would replace.
+    draft: Option<(Ulid, u64, Option<u64>)>,
+    /// The leftover claim already settled once, which must not come back.
+    reconciled: Option<(Ulid, u64)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommitStep {
     Guard,
@@ -59,27 +82,96 @@ enum CommitStep {
 
 type CommitTurn = Result<Next<[u8; 8]>, VfsError>;
 
-/// NFS `COMMIT` under the instance guard, held from the live stage read through promotion: a
-/// fresh `s3.PutObject` admission at the guarded size, the next generation with missing base
-/// ranges copied after an exact-version GET, sealed and synced, its `06` row written, promoted.
-#[derive(Debug, PartialEq)]
-pub struct VfsCommitOperation {
-    pub(super) input: CommitInput,
-    step: CommitStep,
-    grant: Option<VfsGrant>,
-    held: Held,
-    pending: Vec<ByteRange>,
-    dirty: bool,
-    has_stage: bool,
-    begun: bool,
-    written: bool,
-    /// The row write may have committed, so its sealed file may be named and stays.
-    row_uncertain: bool,
-    failure: Option<VfsError>,
-    /// An earlier request's leftover claim and the promoted generation it would replace.
-    draft: Option<(Ulid, u64, Option<u64>)>,
-    /// The leftover claim already settled once, which must not come back.
-    reconciled: Option<(Ulid, u64)>,
+impl Operation for VfsCommitOperation {
+    type Output = [u8; 8];
+    type Error = VfsError;
+
+    fn first(&mut self) -> CommitTurn {
+        self.guard()
+    }
+
+    fn next(&mut self, result: IoResult) -> CommitTurn {
+        match self.step {
+            CommitStep::Guard => self.guarded(result),
+            CommitStep::Wait => {
+                vfs_event(result)?;
+                self.guard()
+            }
+            CommitStep::Instance => self.instance_read(result),
+            CommitStep::ReconcileSync => self.reconcile_synced(result),
+            CommitStep::Reconcile => self.reconcile_read(result),
+            CommitStep::Reconciled => {
+                vfs_event(result)?;
+                let (scope, handle_id) = (self.scope()?, self.input.record.handle_id);
+                let effect = VfsEffect::LookupHandle { scope, handle_id };
+                self.call(CommitStep::Instance, vfs_call(effect))
+            }
+            CommitStep::Authorize => self.authorized(result),
+            CommitStep::Stage => self.stage_read(result),
+            CommitStep::Begin => self.planned(result),
+            CommitStep::Access => {
+                grant_of(result)?;
+                self.next_base()
+            }
+            CommitStep::Base => self.base_read(result),
+            CommitStep::Collect => self.base_collected(result),
+            CommitStep::Fill => {
+                vfs_event(result)?;
+                self.next_base()
+            }
+            CommitStep::Seal => self.sealed(result),
+            CommitStep::Row => self.row_done(result),
+            CommitStep::Synced => {
+                result.done()?;
+                self.promote()
+            }
+            CommitStep::Settle => {
+                result.done()?;
+                let scope = self.scope()?;
+                let live = stage_key(&scope, &self.input.record);
+                let retained = VfsKey::RetainedStage(scope, self.input.record.stage_id);
+                self.call(CommitStep::Check, state_read(&[live, retained])?)
+            }
+            CommitStep::Check => self.row_checked(result),
+            CommitStep::Released => match vfs_event(result)? {
+                VfsEvent::Done => Err(self.failure.take().unwrap_or(VfsError::Conflict)),
+                other => Err(unexpected(&other)),
+            },
+            CommitStep::Promoted => {
+                vfs_event(result)?;
+                self.call(CommitStep::Verifier, vfs_call(VfsEffect::WriteVerifier))
+            }
+            CommitStep::Verifier => match vfs_event(result)? {
+                VfsEvent::Verifier { verifier } => Ok(Next::Then {
+                    output: verifier,
+                    calls: self.held.release(),
+                }),
+                other => Err(unexpected(&other)),
+            },
+        }
+    }
+
+    /// Drops only the generation this request claimed and no row names; another request's
+    /// sealed or promoted file, or one a row write of unknown outcome may name, is never
+    /// touched. The guard goes last.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let mut calls = Vec::new();
+        if self.begun
+            && !self.written
+            && !self.row_uncertain
+            && let Ok(scope) = self.scope()
+        {
+            let record = &self.input.record;
+            calls.push(vfs_call(VfsEffect::AbortCheckpoint {
+                scope,
+                instance_id: self.input.instance_id,
+                stage_id: record.stage_id,
+                generation: record.generation,
+            }));
+        }
+        calls.extend(self.held.release());
+        calls
+    }
 }
 
 impl VfsCommitOperation {
@@ -441,98 +533,6 @@ impl VfsCommitOperation {
     }
 }
 
-impl Operation for VfsCommitOperation {
-    type Output = [u8; 8];
-    type Error = VfsError;
-
-    fn first(&mut self) -> CommitTurn {
-        self.guard()
-    }
-
-    fn next(&mut self, result: IoResult) -> CommitTurn {
-        match self.step {
-            CommitStep::Guard => self.guarded(result),
-            CommitStep::Wait => {
-                vfs_event(result)?;
-                self.guard()
-            }
-            CommitStep::Instance => self.instance_read(result),
-            CommitStep::ReconcileSync => self.reconcile_synced(result),
-            CommitStep::Reconcile => self.reconcile_read(result),
-            CommitStep::Reconciled => {
-                vfs_event(result)?;
-                let (scope, handle_id) = (self.scope()?, self.input.record.handle_id);
-                let effect = VfsEffect::LookupHandle { scope, handle_id };
-                self.call(CommitStep::Instance, vfs_call(effect))
-            }
-            CommitStep::Authorize => self.authorized(result),
-            CommitStep::Stage => self.stage_read(result),
-            CommitStep::Begin => self.planned(result),
-            CommitStep::Access => {
-                grant_of(result)?;
-                self.next_base()
-            }
-            CommitStep::Base => self.base_read(result),
-            CommitStep::Collect => self.base_collected(result),
-            CommitStep::Fill => {
-                vfs_event(result)?;
-                self.next_base()
-            }
-            CommitStep::Seal => self.sealed(result),
-            CommitStep::Row => self.row_done(result),
-            CommitStep::Synced => {
-                result.done()?;
-                self.promote()
-            }
-            CommitStep::Settle => {
-                result.done()?;
-                let scope = self.scope()?;
-                let live = stage_key(&scope, &self.input.record);
-                let retained = VfsKey::RetainedStage(scope, self.input.record.stage_id);
-                self.call(CommitStep::Check, state_read(&[live, retained])?)
-            }
-            CommitStep::Check => self.row_checked(result),
-            CommitStep::Released => match vfs_event(result)? {
-                VfsEvent::Done => Err(self.failure.take().unwrap_or(VfsError::Conflict)),
-                other => Err(unexpected(&other)),
-            },
-            CommitStep::Promoted => {
-                vfs_event(result)?;
-                self.call(CommitStep::Verifier, vfs_call(VfsEffect::WriteVerifier))
-            }
-            CommitStep::Verifier => match vfs_event(result)? {
-                VfsEvent::Verifier { verifier } => Ok(Next::Then {
-                    output: verifier,
-                    calls: self.held.release(),
-                }),
-                other => Err(unexpected(&other)),
-            },
-        }
-    }
-
-    /// Drops only the generation this request claimed and no row names; another request's
-    /// sealed or promoted file, or one a row write of unknown outcome may name, is never
-    /// touched. The guard goes last.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let mut calls = Vec::new();
-        if self.begun
-            && !self.written
-            && !self.row_uncertain
-            && let Ok(scope) = self.scope()
-        {
-            let record = &self.input.record;
-            calls.push(vfs_call(VfsEffect::AbortCheckpoint {
-                scope,
-                instance_id: self.input.instance_id,
-                stage_id: record.stage_id,
-                generation: record.generation,
-            }));
-        }
-        calls.extend(self.held.release());
-        calls
-    }
-}
-
 /// Points the `06` row at a new generation only while it still names the previous one.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StageWriteOperation {
@@ -540,25 +540,6 @@ pub(crate) struct StageWriteOperation {
     pub record: NfsStageRecord,
     pub previous: Option<NfsStageRecord>,
     written: bool,
-}
-
-impl StageWriteOperation {
-    pub(crate) fn new(
-        scope: BucketScope,
-        record: NfsStageRecord,
-        previous: Option<NfsStageRecord>,
-    ) -> Self {
-        Self {
-            scope,
-            record,
-            previous,
-            written: false,
-        }
-    }
-
-    fn key(&self) -> VfsKey {
-        stage_key(&self.scope, &self.record)
-    }
 }
 
 impl Operation for StageWriteOperation {
@@ -590,5 +571,24 @@ impl Operation for StageWriteOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+}
+
+impl StageWriteOperation {
+    pub(crate) fn new(
+        scope: BucketScope,
+        record: NfsStageRecord,
+        previous: Option<NfsStageRecord>,
+    ) -> Self {
+        Self {
+            scope,
+            record,
+            previous,
+            written: false,
+        }
+    }
+
+    fn key(&self) -> VfsKey {
+        stage_key(&self.scope, &self.record)
     }
 }
