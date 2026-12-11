@@ -37,6 +37,11 @@ use crate::notifications::watch::paths::WatchAuthorization;
 use crate::notifications::watch::records::WatchSubscriptionError;
 use aruna_core::notification_routing::route_watch_event;
 
+type Turn = Result<Next<ExpandOutcome>, ExpandError>;
+type Answer = Result<WatchAuthorization, WatchCheckError>;
+
+type DrainTurn = Result<Next<()>, RetryDrainError>;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum ExpandError {
     /// The watches or the retry row changed meanwhile; a fresh run may pass.
@@ -72,64 +77,6 @@ pub struct ExpandOutcome {
     pub dropped: bool,
 }
 
-/// One watch that routes one event into records, waiting for its authorization.
-#[derive(Debug, PartialEq)]
-struct Candidate {
-    subscription: WatchSubscription,
-    event: WatchEvent,
-    routed: Vec<NotificationRecord>,
-}
-
-#[derive(Debug, Default, PartialEq)]
-enum ExpandState {
-    #[default]
-    List,
-    Guard,
-    Scope,
-    Event,
-    Upsert(Box<UpsertInboxOperation>),
-    RetryRead,
-    RetryDelete,
-    RetryPage,
-    RetryWrite,
-    Marker,
-}
-
-type Turn = Result<Next<ExpandOutcome>, ExpandError>;
-type Answer = Result<WatchAuthorization, WatchCheckError>;
-
-fn fatal(error: impl ToString) -> ExpandError {
-    ExpandError::Fatal(error.to_string())
-}
-
-/// A watch listing that failed on storage or an authorization check passes on a later delivery.
-fn listing_error(error: WatchSubscriptionError) -> ExpandError {
-    match error {
-        WatchSubscriptionError::Storage(error)
-        | WatchSubscriptionError::AuthorizationUnavailable(error) => {
-            ExpandError::Unavailable(error)
-        }
-        error => fatal(error),
-    }
-}
-
-/// A full retry queue clears as its rows drain, so the delivery is retried.
-fn full_queue(reason: &str) -> ExpandError {
-    ExpandError::Unavailable(reason.to_string())
-}
-
-/// An inbox upsert that failed on storage or a full transient inbox passes on a later delivery;
-/// a record that does not encode or decode never does.
-fn upsert_error(error: InboxError) -> ExpandError {
-    match error {
-        InboxError::Conflict => ExpandError::Conflict,
-        InboxError::Storage(error) => ExpandError::from(IoError::Storage(error)),
-        InboxError::Io(error) => ExpandError::from(error),
-        InboxError::TransientCap(_) => ExpandError::Unavailable(error.to_string()),
-        InboxError::Decode(_) | InboxError::Encode(_) => fatal(error),
-    }
-}
-
 /// Expands one bounded page of the realm's watches this node holds; a later page is kept as a
 /// durable retry row. The watches read are guarded in the transaction, so a watch changed or
 /// removed meanwhile is a conflict, and placement and authorization are checked again.
@@ -160,6 +107,126 @@ pub struct WatchExpandOperation {
     outcome: ExpandOutcome,
     now_ms: u64,
     ids: IdMint,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum ExpandState {
+    #[default]
+    List,
+    Guard,
+    Scope,
+    Event,
+    Upsert(Box<UpsertInboxOperation>),
+    RetryRead,
+    RetryDelete,
+    RetryPage,
+    RetryWrite,
+    Marker,
+}
+
+/// One watch that routes one event into records, waiting for its authorization.
+#[derive(Debug, PartialEq)]
+struct Candidate {
+    subscription: WatchSubscription,
+    event: WatchEvent,
+    routed: Vec<NotificationRecord>,
+}
+
+impl Operation for WatchExpandOperation {
+    type Output = ExpandOutcome;
+    type Error = ExpandError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Turn {
+        if self.events.is_empty() {
+            return Ok(Next::Done(ExpandOutcome::default()));
+        }
+        if self.events.len() > EVENT_BATCH_SIZE {
+            let count = self.events.len();
+            return Err(fatal(format!(
+                "watch event batch count {count} exceeds cap {EVENT_BATCH_SIZE}"
+            )));
+        }
+        let limit = page_limit(self.events.len()).map_err(fatal)?;
+        let scope = WatchScope::Page {
+            realm_id: self.realm_id,
+            start: self.start.clone(),
+            limit,
+        };
+        Ok(Next::Call(IoCall::child(ListWatchesOperation::new(scope))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::take(&mut self.state) {
+            ExpandState::List => {
+                let page = result
+                    .child::<WatchPage, WatchSubscriptionError>()?
+                    .map_err(listing_error)?;
+                self.listed(page)
+            }
+            ExpandState::Guard => self.guard_checked(result.values()?),
+            ExpandState::Scope => {
+                let check = self.answer(result)?;
+                match self.scope_checked(check)? {
+                    Some(next) => Ok(next),
+                    None => self.next_candidate(),
+                }
+            }
+            ExpandState::Event => {
+                let check = self.answer(result)?;
+                self.event_checked(check)?;
+                self.next_candidate()
+            }
+            ExpandState::Upsert(mut upsert) => {
+                let turn = upsert.next(result);
+                self.upserted(upsert, turn)
+            }
+            ExpandState::RetryRead => match result.values()?.into_iter().next().flatten() {
+                Some(_) => {
+                    let key = self.retry_key.clone().ok_or(IoError::Unfinished)?;
+                    self.state = ExpandState::RetryDelete;
+                    let row = (WATCH_INTEREST_KEYSPACE, key.into());
+                    Ok(Next::Call(IoCall::Delete(vec![row])))
+                }
+                // Another run drained the row meanwhile.
+                None => Err(ExpandError::Conflict),
+            },
+            ExpandState::RetryPage => {
+                let (rows, _) = result.page()?;
+                self.write_retry(rows)
+            }
+            ExpandState::RetryDelete | ExpandState::RetryWrite => {
+                result.done()?;
+                self.queue_changed = true;
+                self.mark()
+            }
+            ExpandState::Marker => {
+                result.done()?;
+                self.finish()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// A failed run still records the suppressions it found.
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.suppression_calls()
+    }
+
+    /// One more run after a conflict, as the delivery did before.
+    fn conflict_retries() -> u32 {
+        1
+    }
 }
 
 impl WatchExpandOperation {
@@ -519,103 +586,6 @@ impl WatchExpandOperation {
     }
 }
 
-impl Operation for WatchExpandOperation {
-    type Output = ExpandOutcome;
-    type Error = ExpandError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Turn {
-        if self.events.is_empty() {
-            return Ok(Next::Done(ExpandOutcome::default()));
-        }
-        if self.events.len() > EVENT_BATCH_SIZE {
-            let count = self.events.len();
-            return Err(fatal(format!(
-                "watch event batch count {count} exceeds cap {EVENT_BATCH_SIZE}"
-            )));
-        }
-        let limit = page_limit(self.events.len()).map_err(fatal)?;
-        let scope = WatchScope::Page {
-            realm_id: self.realm_id,
-            start: self.start.clone(),
-            limit,
-        };
-        Ok(Next::Call(IoCall::child(ListWatchesOperation::new(scope))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::take(&mut self.state) {
-            ExpandState::List => {
-                let page = result
-                    .child::<WatchPage, WatchSubscriptionError>()?
-                    .map_err(listing_error)?;
-                self.listed(page)
-            }
-            ExpandState::Guard => self.guard_checked(result.values()?),
-            ExpandState::Scope => {
-                let check = self.answer(result)?;
-                match self.scope_checked(check)? {
-                    Some(next) => Ok(next),
-                    None => self.next_candidate(),
-                }
-            }
-            ExpandState::Event => {
-                let check = self.answer(result)?;
-                self.event_checked(check)?;
-                self.next_candidate()
-            }
-            ExpandState::Upsert(mut upsert) => {
-                let turn = upsert.next(result);
-                self.upserted(upsert, turn)
-            }
-            ExpandState::RetryRead => match result.values()?.into_iter().next().flatten() {
-                Some(_) => {
-                    let key = self.retry_key.clone().ok_or(IoError::Unfinished)?;
-                    self.state = ExpandState::RetryDelete;
-                    let row = (WATCH_INTEREST_KEYSPACE, key.into());
-                    Ok(Next::Call(IoCall::Delete(vec![row])))
-                }
-                // Another run drained the row meanwhile.
-                None => Err(ExpandError::Conflict),
-            },
-            ExpandState::RetryPage => {
-                let (rows, _) = result.page()?;
-                self.write_retry(rows)
-            }
-            ExpandState::RetryDelete | ExpandState::RetryWrite => {
-                result.done()?;
-                self.queue_changed = true;
-                self.mark()
-            }
-            ExpandState::Marker => {
-                result.done()?;
-                self.finish()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// A failed run still records the suppressions it found.
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.suppression_calls()
-    }
-
-    /// One more run after a conflict, as the delivery did before.
-    fn conflict_retries() -> u32 {
-        1
-    }
-}
-
 /// Why a retry drain left work behind; the realm's interest marker keeps it for the next run.
 #[derive(Debug, Error, PartialEq)]
 #[error("{0}")]
@@ -625,14 +595,6 @@ impl From<IoError> for RetryDrainError {
     fn from(error: IoError) -> Self {
         Self(error.to_string())
     }
-}
-
-#[derive(Debug, Default, PartialEq)]
-enum DrainState {
-    #[default]
-    Scan,
-    Expand,
-    Mark,
 }
 
 /// Runs the queued retry rows of one realm, each as an expansion that a lost conflict reruns
@@ -649,7 +611,64 @@ pub struct RetryDrainOperation {
     error: Option<String>,
 }
 
-type DrainTurn = Result<Next<()>, RetryDrainError>;
+#[derive(Debug, Default, PartialEq)]
+enum DrainState {
+    #[default]
+    Scan,
+    Expand,
+    Mark,
+}
+
+impl Operation for RetryDrainOperation {
+    type Output = ();
+    type Error = RetryDrainError;
+
+    fn first(&mut self) -> DrainTurn {
+        // Sent as an effect, so a failed scan comes back as an event and still keeps the marker.
+        let scan = StorageEffect::Iter {
+            key_space: WATCH_INTEREST_KEYSPACE,
+            prefix: Some(watch_retry_prefix(self.realm_id).into()),
+            start: None,
+            limit: RETRY_BATCH_CAP.saturating_add(1),
+            txn_id: None,
+        };
+        Ok(Next::Call(IoCall::from(Effect::Storage(scan))))
+    }
+
+    fn next(&mut self, result: IoResult) -> DrainTurn {
+        match std::mem::take(&mut self.state) {
+            DrainState::Scan => match result.event()? {
+                Event::Storage(StorageEvent::IterResult { values, .. }) => self.scanned(values),
+                Event::Storage(StorageEvent::Error { error }) => self.defer(error.to_string()),
+                other => {
+                    let error = format!("unexpected watch retry scan event: {}", other.label());
+                    self.defer(error)
+                }
+            },
+            DrainState::Expand => {
+                if let Err(error) = result.child::<ExpandOutcome, ExpandError>()? {
+                    let realm_id = self.realm_id;
+                    warn!(%realm_id, %error, "Watch retry row deferred");
+                    self.failed = true;
+                }
+                self.next_row()
+            }
+            DrainState::Mark => {
+                let error = self.error.take().unwrap_or_default();
+                match result.child::<bool, InterestError>()? {
+                    Ok(_) => Err(RetryDrainError(error)),
+                    Err(marker) => {
+                        let realm_id = self.realm_id;
+                        warn!(%realm_id, %marker, "Failed to retain watch retry marker");
+                        Err(RetryDrainError(format!(
+                            "{error}; failed to retain retry marker: {marker}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+}
 
 impl RetryDrainOperation {
     pub fn new(realm_id: RealmId, realm_config: RealmConfigDocument, local: NodeId) -> Self {
@@ -719,55 +738,36 @@ impl RetryDrainOperation {
     }
 }
 
-impl Operation for RetryDrainOperation {
-    type Output = ();
-    type Error = RetryDrainError;
-
-    fn first(&mut self) -> DrainTurn {
-        // Sent as an effect, so a failed scan comes back as an event and still keeps the marker.
-        let scan = StorageEffect::Iter {
-            key_space: WATCH_INTEREST_KEYSPACE,
-            prefix: Some(watch_retry_prefix(self.realm_id).into()),
-            start: None,
-            limit: RETRY_BATCH_CAP.saturating_add(1),
-            txn_id: None,
-        };
-        Ok(Next::Call(IoCall::from(Effect::Storage(scan))))
-    }
-
-    fn next(&mut self, result: IoResult) -> DrainTurn {
-        match std::mem::take(&mut self.state) {
-            DrainState::Scan => match result.event()? {
-                Event::Storage(StorageEvent::IterResult { values, .. }) => self.scanned(values),
-                Event::Storage(StorageEvent::Error { error }) => self.defer(error.to_string()),
-                other => {
-                    let error = format!("unexpected watch retry scan event: {}", other.label());
-                    self.defer(error)
-                }
-            },
-            DrainState::Expand => {
-                if let Err(error) = result.child::<ExpandOutcome, ExpandError>()? {
-                    let realm_id = self.realm_id;
-                    warn!(%realm_id, %error, "Watch retry row deferred");
-                    self.failed = true;
-                }
-                self.next_row()
-            }
-            DrainState::Mark => {
-                let error = self.error.take().unwrap_or_default();
-                match result.child::<bool, InterestError>()? {
-                    Ok(_) => Err(RetryDrainError(error)),
-                    Err(marker) => {
-                        let realm_id = self.realm_id;
-                        warn!(%realm_id, %marker, "Failed to retain watch retry marker");
-                        Err(RetryDrainError(format!(
-                            "{error}; failed to retain retry marker: {marker}"
-                        )))
-                    }
-                }
-            }
+/// A watch listing that failed on storage or an authorization check passes on a later delivery.
+fn listing_error(error: WatchSubscriptionError) -> ExpandError {
+    match error {
+        WatchSubscriptionError::Storage(error)
+        | WatchSubscriptionError::AuthorizationUnavailable(error) => {
+            ExpandError::Unavailable(error)
         }
+        error => fatal(error),
     }
+}
+
+/// A full retry queue clears as its rows drain, so the delivery is retried.
+fn full_queue(reason: &str) -> ExpandError {
+    ExpandError::Unavailable(reason.to_string())
+}
+
+/// An inbox upsert that failed on storage or a full transient inbox passes on a later delivery;
+/// a record that does not encode or decode never does.
+fn upsert_error(error: InboxError) -> ExpandError {
+    match error {
+        InboxError::Conflict => ExpandError::Conflict,
+        InboxError::Storage(error) => ExpandError::from(IoError::Storage(error)),
+        InboxError::Io(error) => ExpandError::from(error),
+        InboxError::TransientCap(_) => ExpandError::Unavailable(error.to_string()),
+        InboxError::Decode(_) | InboxError::Encode(_) => fatal(error),
+    }
+}
+
+fn fatal(error: impl ToString) -> ExpandError {
+    ExpandError::Fatal(error.to_string())
 }
 
 #[cfg(test)]
