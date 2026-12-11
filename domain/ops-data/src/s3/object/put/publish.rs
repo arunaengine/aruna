@@ -825,31 +825,6 @@ impl PutObjectOperation {
     }
 }
 
-fn fence_error(error: FenceError) -> PutObjectError {
-    match error {
-        FenceError::Taken => PutObjectError::FenceTaken,
-        FenceError::Storage(error) => error.into(),
-        FenceError::Unexpected => PutObjectError::InvalidOperationState,
-    }
-}
-
-/// The location row of `location`, keyed by its hash, encoding and backend.
-fn stored_row(location: &BackendLocation) -> Result<(&'static str, Key, Value), PutObjectError> {
-    let blake3_hash = location.get_blake3();
-    let blake3_hash = blake3_hash.ok_or(PutObjectError::MissingHash("blake3".to_string()))?;
-    let blake3_hash = <[u8; 32]>::try_from(blake3_hash).map_err(ConversionError::from)?;
-    let key = BlobLocationKey::new(
-        blake3_hash,
-        location.format.encoding(),
-        location.backend.clone(),
-    );
-    Ok((
-        BLOB_LOCATIONS_KEYSPACE,
-        key.to_bytes().into(),
-        location.to_bytes()?.into(),
-    ))
-}
-
 /// The source delete and the parent marker, both written in the version transaction.
 impl PutObjectOperation {
     /// The purge fence, head and incarnation of the source, read before any row is written.
@@ -1193,4 +1168,29 @@ impl PutObjectOperation {
             None => self.write_cleanup_row(),
         }
     }
+}
+
+fn fence_error(error: FenceError) -> PutObjectError {
+    match error {
+        FenceError::Taken => PutObjectError::FenceTaken,
+        FenceError::Storage(error) => error.into(),
+        FenceError::Unexpected => PutObjectError::InvalidOperationState,
+    }
+}
+
+/// The location row of `location`, keyed by its hash, encoding and backend.
+fn stored_row(location: &BackendLocation) -> Result<(&'static str, Key, Value), PutObjectError> {
+    let blake3_hash = location.get_blake3();
+    let blake3_hash = blake3_hash.ok_or(PutObjectError::MissingHash("blake3".to_string()))?;
+    let blake3_hash = <[u8; 32]>::try_from(blake3_hash).map_err(ConversionError::from)?;
+    let key = BlobLocationKey::new(
+        blake3_hash,
+        location.format.encoding(),
+        location.backend.clone(),
+    );
+    Ok((
+        BLOB_LOCATIONS_KEYSPACE,
+        key.to_bytes().into(),
+        location.to_bytes()?.into(),
+    ))
 }

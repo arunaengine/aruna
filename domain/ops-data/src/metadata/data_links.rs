@@ -72,12 +72,6 @@ pub struct LinkRows {
     pub deletes: Vec<(&'static str, ByteView)>,
 }
 
-fn schema_term(iri: &str, term: &str) -> bool {
-    SCHEMA_BASES
-        .iter()
-        .any(|base| iri.strip_prefix(base) == Some(term))
-}
-
 /// The links a document's references name, from `(subject, predicate, object)` triples. A
 /// Dataset-typed `hasPart` of the root is a linked part; the root is the graph IRI or the
 /// entity the metadata descriptor is `about`.
@@ -152,48 +146,12 @@ impl LinkBudget {
     }
 }
 
-/// The realm, version and document of an unverified posting key.
-fn unverified_parts(key: &[u8]) -> Option<(RealmId, Ulid, Ulid)> {
-    let rest = key.strip_prefix(unverified_key().as_slice())?;
-    let realm: [u8; 32] = rest.get(..32)?.try_into().ok()?;
-    let version: [u8; 16] = rest.get(32..48)?.try_into().ok()?;
-    let document = posting_document(key).filter(|_| rest.len() == 64)?;
-    Some((
-        RealmId::from_bytes(realm),
-        Ulid::from_bytes(version),
-        document,
-    ))
-}
-
-fn page_call(key_space: &'static str, prefix: Vec<u8>, after: Option<Key>) -> IoCall {
-    IoCall::Page {
-        space: key_space,
-        prefix: Key::from(prefix),
-        after,
-        limit: PAGE_SIZE,
-    }
-}
-
 /// The posting keys a document has rows for, from its per-document rows in `key_space`.
 #[derive(Debug, PartialEq)]
 pub struct DocumentRowsOperation {
     key_space: &'static str,
     document_id: Ulid,
     keys: Vec<Vec<u8>>,
-}
-
-impl DocumentRowsOperation {
-    pub fn new(key_space: &'static str, document_id: Ulid) -> Self {
-        Self {
-            key_space,
-            document_id,
-            keys: Vec::new(),
-        }
-    }
-
-    fn page(&self, after: Option<Key>) -> IoCall {
-        page_call(self.key_space, self.document_id.to_bytes().to_vec(), after)
-    }
 }
 
 impl Operation for DocumentRowsOperation {
@@ -217,18 +175,26 @@ impl Operation for DocumentRowsOperation {
     }
 }
 
+impl DocumentRowsOperation {
+    pub fn new(key_space: &'static str, document_id: Ulid) -> Self {
+        Self {
+            key_space,
+            document_id,
+            keys: Vec::new(),
+        }
+    }
+
+    fn page(&self, after: Option<Key>) -> IoCall {
+        page_call(self.key_space, self.document_id.to_bytes().to_vec(), after)
+    }
+}
+
 /// Replaces the document's postings: writes the projection and deletes every older row of the
 /// document that the projection does not write again.
 #[derive(Debug, PartialEq)]
 pub struct LinkRowsOperation {
     document_id: Ulid,
     links: BTreeMap<DataLink, LinkPosting>,
-}
-
-impl LinkRowsOperation {
-    pub fn new(document_id: Ulid, links: BTreeMap<DataLink, LinkPosting>) -> Self {
-        Self { document_id, links }
-    }
 }
 
 impl Operation for LinkRowsOperation {
@@ -272,6 +238,12 @@ impl Operation for LinkRowsOperation {
     }
 }
 
+impl LinkRowsOperation {
+    pub fn new(document_id: Ulid, links: BTreeMap<DataLink, LinkPosting>) -> Self {
+        Self { document_id, links }
+    }
+}
+
 /// At most this many distribution records are read to verify one document's versions.
 const MAX_SETS: usize = 4096;
 
@@ -282,12 +254,6 @@ pub struct LocalMembersOperation {
     next: Option<Key>,
     sets: Vec<(Ulid, String)>,
     members: BTreeMap<SetHint, Vec<Ulid>>,
-}
-
-impl LocalMembersOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
 }
 
 impl Operation for LocalMembersOperation {
@@ -342,6 +308,12 @@ impl Operation for LocalMembersOperation {
 }
 
 impl LocalMembersOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl LocalMembersOperation {
     fn paged(&mut self) -> Result<Next<BTreeMap<SetHint, Vec<Ulid>>>, DataLinkError> {
         match self.next.take() {
             Some(next) if self.seen < MAX_SETS => Ok(Next::Call(page_call(
@@ -354,23 +326,6 @@ impl LocalMembersOperation {
     }
 }
 
-/// The version index rows of `version_id` in each candidate set of `members`.
-fn set_reads(
-    members: &BTreeMap<SetHint, Vec<Ulid>>,
-    version_id: Ulid,
-) -> Vec<(Ulid, (&'static str, Key))> {
-    let candidates = members
-        .get(&SetHint::of_version(version_id))
-        .into_iter()
-        .flatten();
-    candidates
-        .map(|set_id| {
-            let key = Key::from(index_key(*set_id, version_id));
-            (*set_id, (VERSION_INDEX_KEYSPACE, key))
-        })
-        .collect()
-}
-
 /// Adds a derived posting per version link: verified in its set when a local member's version
 /// id index holds it (only then does it carry a set), otherwise unverified and counted.
 #[derive(Debug, PartialEq)]
@@ -378,27 +333,6 @@ pub struct AssociateVersionsOperation {
     links: BTreeMap<DataLink, LinkPosting>,
     /// The candidate set of each version index row read, in read order.
     candidates: Vec<(RealmId, Ulid, Ulid)>,
-}
-
-impl AssociateVersionsOperation {
-    pub fn new(links: BTreeMap<DataLink, LinkPosting>) -> Self {
-        Self {
-            links,
-            candidates: Vec::new(),
-        }
-    }
-
-    fn versions(&self) -> Vec<(RealmId, Ulid)> {
-        (self.links.keys())
-            .filter_map(|link| match link {
-                DataLink::Version {
-                    realm_id,
-                    version_id,
-                } => Some((*realm_id, *version_id)),
-                _ => None,
-            })
-            .collect()
-    }
 }
 
 type Links = BTreeMap<DataLink, LinkPosting>;
@@ -436,6 +370,27 @@ impl Operation for AssociateVersionsOperation {
             .map(|(candidate, _)| candidate)
             .collect();
         Ok(Next::Done(self.associated(&found)))
+    }
+}
+
+impl AssociateVersionsOperation {
+    pub fn new(links: BTreeMap<DataLink, LinkPosting>) -> Self {
+        Self {
+            links,
+            candidates: Vec::new(),
+        }
+    }
+
+    fn versions(&self) -> Vec<(RealmId, Ulid)> {
+        (self.links.keys())
+            .filter_map(|link| match link {
+                DataLink::Version {
+                    realm_id,
+                    version_id,
+                } => Some((*realm_id, *version_id)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -525,67 +480,6 @@ pub struct RetryUnverifiedOperation {
     stage: RetryStage,
 }
 
-impl RetryUnverifiedOperation {
-    /// `after` is where the previous pass stopped; `None` starts at the first posting.
-    pub fn new(ids: NodeRealm, after: Option<Vec<u8>>) -> Self {
-        Self {
-            ids,
-            after,
-            next: None,
-            pending: VecDeque::new(),
-            members: BTreeMap::new(),
-            stage: RetryStage::Page,
-        }
-    }
-
-    /// Checks the next posting against this node's member indexes.
-    fn check(&mut self) -> Result<Next<Option<Vec<u8>>>, DataLinkError> {
-        let Some(posting) = self.pending.pop_front() else {
-            return Ok(Next::Done(self.next.take()));
-        };
-        let reads: Vec<_> = (set_reads(&self.members, posting.version_id).into_iter())
-            .map(|(_, read)| read)
-            .collect();
-        if reads.is_empty() {
-            return self.ask(posting);
-        }
-        self.stage = RetryStage::Local(posting);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    /// Asks the set's members, bounded by the resolve budget.
-    fn ask(&mut self, posting: Unverified) -> Result<Next<Option<Vec<u8>>>, DataLinkError> {
-        let resolve = resolve_bounded(self.ids, posting.version_id);
-        let member = Effect::SubOperation(boxed_suboperation(resolve, |result| {
-            Event::Child(ChildOutcome::new(result))
-        }));
-        self.stage = RetryStage::Remote(posting);
-        Ok(Next::Call(IoCall::Group(EffectGroup {
-            members: vec![member],
-            limit: 1,
-            form: GroupForm::All {
-                deadline: Some(RESOLVE_BUDGET),
-            },
-        })))
-    }
-
-    fn settle(
-        &mut self,
-        posting: Unverified,
-        set_id: Option<Ulid>,
-    ) -> Result<Next<Option<Vec<u8>>>, DataLinkError> {
-        let link = set_id.map(|set_id| DataLink::SetVersion {
-            realm_id: posting.realm_id,
-            set_id,
-            version_id: posting.version_id,
-        });
-        let settle =
-            SettleUnverifiedOperation::new((posting.key, posting.value), posting.document_id, link);
-        self.stage = RetryStage::Settle;
-        Ok(Next::Call(IoCall::child(settle)))
-    }
-}
-
 impl Operation for RetryUnverifiedOperation {
     type Output = Option<Vec<u8>>;
     type Error = DataLinkError;
@@ -669,6 +563,67 @@ impl Operation for RetryUnverifiedOperation {
     }
 }
 
+impl RetryUnverifiedOperation {
+    /// `after` is where the previous pass stopped; `None` starts at the first posting.
+    pub fn new(ids: NodeRealm, after: Option<Vec<u8>>) -> Self {
+        Self {
+            ids,
+            after,
+            next: None,
+            pending: VecDeque::new(),
+            members: BTreeMap::new(),
+            stage: RetryStage::Page,
+        }
+    }
+
+    /// Checks the next posting against this node's member indexes.
+    fn check(&mut self) -> Result<Next<Option<Vec<u8>>>, DataLinkError> {
+        let Some(posting) = self.pending.pop_front() else {
+            return Ok(Next::Done(self.next.take()));
+        };
+        let reads: Vec<_> = (set_reads(&self.members, posting.version_id).into_iter())
+            .map(|(_, read)| read)
+            .collect();
+        if reads.is_empty() {
+            return self.ask(posting);
+        }
+        self.stage = RetryStage::Local(posting);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    /// Asks the set's members, bounded by the resolve budget.
+    fn ask(&mut self, posting: Unverified) -> Result<Next<Option<Vec<u8>>>, DataLinkError> {
+        let resolve = resolve_bounded(self.ids, posting.version_id);
+        let member = Effect::SubOperation(boxed_suboperation(resolve, |result| {
+            Event::Child(ChildOutcome::new(result))
+        }));
+        self.stage = RetryStage::Remote(posting);
+        Ok(Next::Call(IoCall::Group(EffectGroup {
+            members: vec![member],
+            limit: 1,
+            form: GroupForm::All {
+                deadline: Some(RESOLVE_BUDGET),
+            },
+        })))
+    }
+
+    fn settle(
+        &mut self,
+        posting: Unverified,
+        set_id: Option<Ulid>,
+    ) -> Result<Next<Option<Vec<u8>>>, DataLinkError> {
+        let link = set_id.map(|set_id| DataLink::SetVersion {
+            realm_id: posting.realm_id,
+            set_id,
+            version_id: posting.version_id,
+        });
+        let settle =
+            SettleUnverifiedOperation::new((posting.key, posting.value), posting.document_id, link);
+        self.stage = RetryStage::Settle;
+        Ok(Next::Call(IoCall::child(settle)))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum SettleStage {
     Read,
@@ -685,22 +640,6 @@ pub struct SettleUnverifiedOperation {
     document_id: Ulid,
     link: Option<DataLink>,
     stage: SettleStage,
-}
-
-impl SettleUnverifiedOperation {
-    pub fn new(
-        (key, value): (ByteView, ByteView),
-        document_id: Ulid,
-        link: Option<DataLink>,
-    ) -> Self {
-        Self {
-            key,
-            value,
-            document_id,
-            link,
-            stage: SettleStage::Read,
-        }
-    }
 }
 
 impl Operation for SettleUnverifiedOperation {
@@ -757,6 +696,67 @@ impl Operation for SettleUnverifiedOperation {
             }
         }
     }
+}
+
+impl SettleUnverifiedOperation {
+    pub fn new(
+        (key, value): (ByteView, ByteView),
+        document_id: Ulid,
+        link: Option<DataLink>,
+    ) -> Self {
+        Self {
+            key,
+            value,
+            document_id,
+            link,
+            stage: SettleStage::Read,
+        }
+    }
+}
+
+fn schema_term(iri: &str, term: &str) -> bool {
+    SCHEMA_BASES
+        .iter()
+        .any(|base| iri.strip_prefix(base) == Some(term))
+}
+
+fn page_call(key_space: &'static str, prefix: Vec<u8>, after: Option<Key>) -> IoCall {
+    IoCall::Page {
+        space: key_space,
+        prefix: Key::from(prefix),
+        after,
+        limit: PAGE_SIZE,
+    }
+}
+
+/// The version index rows of `version_id` in each candidate set of `members`.
+fn set_reads(
+    members: &BTreeMap<SetHint, Vec<Ulid>>,
+    version_id: Ulid,
+) -> Vec<(Ulid, (&'static str, Key))> {
+    let candidates = members
+        .get(&SetHint::of_version(version_id))
+        .into_iter()
+        .flatten();
+    candidates
+        .map(|set_id| {
+            let key = Key::from(index_key(*set_id, version_id));
+            (*set_id, (VERSION_INDEX_KEYSPACE, key))
+        })
+        .collect()
+}
+
+/// The realm, version and document of an unverified posting key.
+fn unverified_parts(key: &[u8]) -> Option<(RealmId, Ulid, Ulid)> {
+    let rest = key.strip_prefix(unverified_key().as_slice())?;
+    let realm: [u8; 32] = rest.get(..32)?.try_into().ok()?;
+    let version: [u8; 16] = rest.get(32..48)?.try_into().ok()?;
+    let document = posting_document(key).filter(|_| rest.len() == 64)?;
+    Some((
+        RealmId::from_bytes(realm),
+        Ulid::from_bytes(version),
+        document,
+    ))
 }
 
 #[cfg(test)]

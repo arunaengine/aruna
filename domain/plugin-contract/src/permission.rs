@@ -65,6 +65,24 @@ impl Permission {
     }
 }
 
+impl Permission {
+    /// The grants whose patterns a call of this permission may use; write includes read.
+    pub const fn grants(self) -> &'static [Grant] {
+        match self {
+            Self::MetadataRead | Self::ObjectsRead | Self::TransfersUpload => {
+                &[Grant::Read, Grant::Write]
+            }
+            Self::MetadataWrite
+            | Self::MetadataCreate
+            | Self::ObjectsCopy
+            | Self::TransfersDownload
+            | Self::JobsRun => &[Grant::Write],
+            Self::ConnectionsSend => &[Grant::Services],
+            Self::SecretsValue => &[Grant::Secrets],
+        }
+    }
+}
+
 impl fmt::Display for Permission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -122,24 +140,6 @@ impl Grant {
     /// Whether the installer chooses this grant's patterns.
     pub const fn scoped(self) -> bool {
         matches!(self, Self::Read | Self::Write)
-    }
-}
-
-impl Permission {
-    /// The grants whose patterns a call of this permission may use; write includes read.
-    pub const fn grants(self) -> &'static [Grant] {
-        match self {
-            Self::MetadataRead | Self::ObjectsRead | Self::TransfersUpload => {
-                &[Grant::Read, Grant::Write]
-            }
-            Self::MetadataWrite
-            | Self::MetadataCreate
-            | Self::ObjectsCopy
-            | Self::TransfersDownload
-            | Self::JobsRun => &[Grant::Write],
-            Self::ConnectionsSend => &[Grant::Services],
-            Self::SecretsValue => &[Grant::Secrets],
-        }
     }
 }
 

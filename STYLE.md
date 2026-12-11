@@ -347,7 +347,7 @@ Include checker cases for three versus two prefixed files, a valid three-file do
 
 A constructor is a method whose name starts with `new`, `with`, `from`, `for`, `open`, `build` or `default`, or an associated function without a receiver that returns `Self`.
 
-`scripts/dev/order_pending.json` lists, per rule, the files that still fail it. The list only shrinks. A failing file that is not listed is an error, and a listed file that passes is an error until its entry is removed. Remove the entry in the change that fixes the file, and delete a rule key when its list is empty. A file that must keep a different order goes into `ORDER_EXCEPTIONS` with its reason.
+A file that must keep a different order goes into `ORDER_EXCEPTIONS` in `scripts/dev/check_style.py` with its reason.
 
 Style tooling may inspect source layout and names. Domain tests must not scan source text for filenames, private helpers, or call strings to prove behavior. A passing style gate does not prove correct authorization, persistence, or shutdown.
 

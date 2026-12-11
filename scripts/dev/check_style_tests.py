@@ -2,7 +2,6 @@
 """Self-tests for check_style.py. Plain Python; no Rust toolchain or build."""
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
-import json
 import os
 import sys
 import tempfile
@@ -1142,7 +1141,7 @@ class OrderTest(unittest.TestCase):
         self.assertEqual([(item["trait"], item["target"]) for item in items], [("Display", "Probe"), (None, "Probe")])
 
 
-class PendingTest(TreeTest):
+class OrderScopeTest(TreeTest):
     failing = "pub fn tiny() {}\nuse a::B;\n"
 
     def setUp(self):
@@ -1153,45 +1152,17 @@ class PendingTest(TreeTest):
         check_style.ORDER_EXCEPTIONS.clear()
         check_style.ORDER_EXCEPTIONS.update(self.saved)
 
-    def order(self, tree, pending=None):
+    def order(self, tree):
         with tempfile.TemporaryDirectory() as tmp:
             for relpath, text in tree:
                 self.write(tmp, relpath, text)
-            if pending is not None:
-                self.write(tmp, check_style.ORDER_PENDING, json.dumps(pending))
             return sorted(finding for finding in check_style.check_sources(tmp) if finding[0] == "order")
 
-    def test_unlisted_failure(self):
-        findings = self.order([("pkg/src/lib.rs", self.failing)], {})
+    def test_order_failure(self):
+        findings = self.order([("pkg/src/lib.rs", self.failing)])
         self.assertEqual(
             findings,
             [("order", "pkg/src/lib.rs", 2, "declarations_first: 'use' below other items; move it to the top")],
-        )
-
-    def test_listed_failure(self):
-        pending = {"declarations_first": ["pkg/src/lib.rs"]}
-        self.assertEqual(self.order([("pkg/src/lib.rs", self.failing)], pending), [])
-
-    def test_stale_entry(self):
-        pending = {"declarations_first": ["pkg/src/gone.rs", "pkg/src/lib.rs"]}
-        findings = self.order([("pkg/src/lib.rs", "use a::B;\npub fn tiny() {}\n")], pending)
-        note = "remove it from scripts/dev/order_pending.json"
-        self.assertEqual(
-            findings,
-            [
-                ("order", "pkg/src/gone.rs", 0, f"declarations_first: not checked for order; {note}"),
-                ("order", "pkg/src/lib.rs", 0, f"declarations_first: passes now; {note}"),
-            ],
-        )
-
-    def test_list_shape(self):
-        pending = {"unknown_rule": ["pkg/src/lib.rs"], "tests_last": []}
-        self.assertEqual(
-            self.order([("pkg/src/lib.rs", "")], pending),
-            [
-                ("order", check_style.ORDER_PENDING, 0, "tests_last: the list must be non-empty, sorted and unique"),
-                ("order", check_style.ORDER_PENDING, 0, "unknown_rule: unknown rule; remove the key"),
-            ],
         )
 
     def test_test_paths(self):

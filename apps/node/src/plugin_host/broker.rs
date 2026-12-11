@@ -186,22 +186,21 @@ impl RunBroker {
     }
 }
 
+impl RunBroker {
+    /// Text the run keeps with every form of a value handed to the code removed, as extra
+    /// protection only: the code holds the value and may change it.
+    pub fn scrub(&self, text: &str) -> String {
+        let shown = self.shown.lock();
+        let shown = shown.unwrap_or_else(|poisoned| poisoned.into_inner());
+        (shown.iter()).fold(text.to_string(), |text, fields| scrub(&text, fields))
+    }
+}
+
 /// The secrets this broker held stay in the plugin host state only while it lives.
 impl Drop for RunBroker {
     fn drop(&mut self) {
         let holder = (self.scope.run.run_id.into(), self.holder.into());
         aruna_wasm_host::host_state::forget_held(holder);
-    }
-}
-
-/// A key the guest may use: not empty, within its bound.
-fn check_key(key: &str) -> Result<(), HostError> {
-    match key.is_empty() || key.len() > MAX_STATE_KEY {
-        true => Err(HostError::new(
-            ErrorKind::Invalid,
-            "a state key has 1 to 256 bytes",
-        )),
-        false => Ok(()),
     }
 }
 
@@ -586,13 +585,14 @@ impl Broker for RunBroker {
     }
 }
 
-impl RunBroker {
-    /// Text the run keeps with every form of a value handed to the code removed, as extra
-    /// protection only: the code holds the value and may change it.
-    pub fn scrub(&self, text: &str) -> String {
-        let shown = self.shown.lock();
-        let shown = shown.unwrap_or_else(|poisoned| poisoned.into_inner());
-        (shown.iter()).fold(text.to_string(), |text, fields| scrub(&text, fields))
+/// A key the guest may use: not empty, within its bound.
+fn check_key(key: &str) -> Result<(), HostError> {
+    match key.is_empty() || key.len() > MAX_STATE_KEY {
+        true => Err(HostError::new(
+            ErrorKind::Invalid,
+            "a state key has 1 to 256 bytes",
+        )),
+        false => Ok(()),
     }
 }
 
