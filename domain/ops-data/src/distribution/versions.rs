@@ -60,6 +60,24 @@ pub enum InventoryVersionsError {
     Unexpected(&'static str),
 }
 
+#[derive(Debug, PartialEq)]
+pub struct InventoryVersionsOperation {
+    input: InventoryVersionsInput,
+    state: State,
+    start: Vec<u8>,
+    /// The start is the first row after `start` rather than `start` itself.
+    after: bool,
+    end: Vec<u8>,
+    /// The key being walked and its current version id.
+    head: Option<(String, Ulid)>,
+    candidates: Vec<Candidate>,
+    prefixes: Vec<String>,
+    last: Option<(String, Option<Ulid>)>,
+    rounds: usize,
+    truncated: bool,
+    versions: Vec<Option<BlobVersion>>,
+}
+
 /// What the pending call reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -78,22 +96,34 @@ struct Candidate {
     latest: bool,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct InventoryVersionsOperation {
-    input: InventoryVersionsInput,
-    state: State,
-    start: Vec<u8>,
-    /// The start is the first row after `start` rather than `start` itself.
-    after: bool,
-    end: Vec<u8>,
-    /// The key being walked and its current version id.
-    head: Option<(String, Ulid)>,
-    candidates: Vec<Candidate>,
-    prefixes: Vec<String>,
-    last: Option<(String, Option<Ulid>)>,
-    rounds: usize,
-    truncated: bool,
-    versions: Vec<Option<BlobVersion>>,
+impl Operation for InventoryVersionsOperation {
+    type Output = ListVersionsResult;
+    type Error = InventoryVersionsError;
+
+    fn first(&mut self) -> Step {
+        self.begin()
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            State::ReadMarker => {
+                let [value] = values::<1>(result)?;
+                self.marker_read(value)
+            }
+            State::Scan => match result.event()? {
+                Event::Storage(StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                }) => self.scanned(values, next_start_after.is_some()),
+                Event::Storage(StorageEvent::Error { error }) => {
+                    Err(IoError::Storage(error).into())
+                }
+                other => Err(InventoryVersionsError::Unexpected(other.label())),
+            },
+            State::Versions => self.versions_read(result.values()?),
+            State::Locations => Ok(self.items(result.values()?)),
+        }
+    }
 }
 
 impl InventoryVersionsOperation {
@@ -387,36 +417,6 @@ impl InventoryVersionsOperation {
             next_key_marker,
             next_version_marker,
         })
-    }
-}
-
-impl Operation for InventoryVersionsOperation {
-    type Output = ListVersionsResult;
-    type Error = InventoryVersionsError;
-
-    fn first(&mut self) -> Step {
-        self.begin()
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            State::ReadMarker => {
-                let [value] = values::<1>(result)?;
-                self.marker_read(value)
-            }
-            State::Scan => match result.event()? {
-                Event::Storage(StorageEvent::IterResult {
-                    values,
-                    next_start_after,
-                }) => self.scanned(values, next_start_after.is_some()),
-                Event::Storage(StorageEvent::Error { error }) => {
-                    Err(IoError::Storage(error).into())
-                }
-                other => Err(InventoryVersionsError::Unexpected(other.label())),
-            },
-            State::Versions => self.versions_read(result.values()?),
-            State::Locations => Ok(self.items(result.values()?)),
-        }
     }
 }
 
