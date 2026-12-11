@@ -105,13 +105,6 @@ pub fn folder_scope(folder_id: Ulid) -> HoldScope {
     HoldScope::FolderPass(folder_id.to_bytes()[15] % 64)
 }
 
-fn subset<T: Clone>(source: &BTreeMap<String, T>, keys: &[String]) -> BTreeMap<String, T> {
-    keys.iter()
-        .filter_map(|key| source.get_key_value(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-}
-
 /// Reconciles one folder: observes the directory, lists the realm heads, decides every entry,
 /// then writes what the decisions allow, holding the folder's pass scope.
 pub fn folder_pass(ids: Option<(NodeId, RealmId)>, folder: SyncedFolder) -> FolderPassOperation {
@@ -130,19 +123,6 @@ pub fn folder_pass(ids: Option<(NodeId, RealmId)>, folder: SyncedFolder) -> Fold
     }
 }
 
-/// What the pending call of a folder pass answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PassStep {
-    Current,
-    Sweep,
-    Heads,
-    Decide,
-    Download,
-    Store,
-    Arm,
-    StoreFailure,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct FolderPassOperation {
     ids: Option<(RealmId, NodeId)>,
@@ -157,7 +137,95 @@ pub struct FolderPassOperation {
     now_ms: u64,
 }
 
+/// What the pending call of a folder pass answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassStep {
+    Current,
+    Sweep,
+    Heads,
+    Decide,
+    Download,
+    Store,
+    Arm,
+    StoreFailure,
+}
+
 type PassTurn = Result<Next<ReconcilePlan>, ReconcileFolderError>;
+
+impl Operation for FolderPassOperation {
+    type Output = ReconcilePlan;
+    type Error = ReconcileFolderError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(folder_scope(self.folder.folder_id))
+    }
+
+    fn first(&mut self) -> PassTurn {
+        Ok(Next::Call(IoCall::child(read_bound(self.folder.folder_id))))
+    }
+
+    fn next(&mut self, result: IoResult) -> PassTurn {
+        match self.step {
+            // A folder unbound or paused since the pass listed it is left alone.
+            PassStep::Current => match result.child::<SyncedFolder, FolderError>()? {
+                Ok(current) if current.state == FolderState::Active => self.sweep(),
+                _ => self.finish(),
+            },
+            PassStep::Sweep => {
+                match result.child::<OfferDirectoryResult, OfferedDirectoryError>()? {
+                    Ok(sweep) => self.swept(sweep),
+                    Err(error) => self.fail(error.into()),
+                }
+            }
+            PassStep::Heads => match result.child::<RemoteView, ReconcileFolderError>()? {
+                Ok(view) => {
+                    self.view = view;
+                    self.decide_all()
+                }
+                Err(error) => self.fail(error),
+            },
+            PassStep::Decide => match result.child::<ReconcilePlan, ReconcileError>()? {
+                Ok(page) => {
+                    self.plan.absorb(page);
+                    self.decide_next()
+                }
+                Err(error) => self.fail(error.into()),
+            },
+            PassStep::Download => {
+                result.child::<usize, IoError>()?.ok();
+                self.store()
+            }
+            PassStep::Store => {
+                let stored = result.child::<SyncedFolder, FolderError>()?;
+                stored.map_err(|_| ReconcileFolderError::Unavailable)?;
+                if self.plan.uploads == 0 {
+                    return self.finish();
+                }
+                self.step = PassStep::Arm;
+                let arm = ArmTimerOperation::new(TaskKey::DrainUploadOutbox);
+                Ok(Next::Call(IoCall::child(arm)))
+            }
+            PassStep::Arm => {
+                result.child::<(), IoError>()?.ok();
+                self.finish()
+            }
+            PassStep::StoreFailure => {
+                if let Err(error) = result.child::<SyncedFolder, FolderError>()? {
+                    let folder = self.folder.folder_id;
+                    warn!(%folder, reason = %error, "Could not store the folder error");
+                }
+                Err(self
+                    .failure
+                    .take()
+                    .unwrap_or(ReconcileFolderError::Unavailable))
+            }
+        }
+    }
+}
 
 impl FolderPassOperation {
     fn realm_id(&self) -> Result<RealmId, IoError> {
@@ -274,179 +342,6 @@ impl FolderPassOperation {
     }
 }
 
-impl Operation for FolderPassOperation {
-    type Output = ReconcilePlan;
-    type Error = ReconcileFolderError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(folder_scope(self.folder.folder_id))
-    }
-
-    fn first(&mut self) -> PassTurn {
-        Ok(Next::Call(IoCall::child(read_bound(self.folder.folder_id))))
-    }
-
-    fn next(&mut self, result: IoResult) -> PassTurn {
-        match self.step {
-            // A folder unbound or paused since the pass listed it is left alone.
-            PassStep::Current => match result.child::<SyncedFolder, FolderError>()? {
-                Ok(current) if current.state == FolderState::Active => self.sweep(),
-                _ => self.finish(),
-            },
-            PassStep::Sweep => {
-                match result.child::<OfferDirectoryResult, OfferedDirectoryError>()? {
-                    Ok(sweep) => self.swept(sweep),
-                    Err(error) => self.fail(error.into()),
-                }
-            }
-            PassStep::Heads => match result.child::<RemoteView, ReconcileFolderError>()? {
-                Ok(view) => {
-                    self.view = view;
-                    self.decide_all()
-                }
-                Err(error) => self.fail(error),
-            },
-            PassStep::Decide => match result.child::<ReconcilePlan, ReconcileError>()? {
-                Ok(page) => {
-                    self.plan.absorb(page);
-                    self.decide_next()
-                }
-                Err(error) => self.fail(error.into()),
-            },
-            PassStep::Download => {
-                result.child::<usize, IoError>()?.ok();
-                self.store()
-            }
-            PassStep::Store => {
-                let stored = result.child::<SyncedFolder, FolderError>()?;
-                stored.map_err(|_| ReconcileFolderError::Unavailable)?;
-                if self.plan.uploads == 0 {
-                    return self.finish();
-                }
-                self.step = PassStep::Arm;
-                let arm = ArmTimerOperation::new(TaskKey::DrainUploadOutbox);
-                Ok(Next::Call(IoCall::child(arm)))
-            }
-            PassStep::Arm => {
-                result.child::<(), IoError>()?.ok();
-                self.finish()
-            }
-            PassStep::StoreFailure => {
-                if let Err(error) = result.child::<SyncedFolder, FolderError>()? {
-                    let folder = self.folder.folder_id;
-                    warn!(%folder, reason = %error, "Could not store the folder error");
-                }
-                Err(self
-                    .failure
-                    .take()
-                    .unwrap_or(ReconcileFolderError::Unavailable))
-            }
-        }
-    }
-}
-
-/// What one pass listed of the realm side, and the window it may decide about.
-#[derive(Debug, Default, PartialEq)]
-struct RemoteView {
-    heads: BTreeMap<String, RemoteHead>,
-    /// Exclusive lower bound this pass resumed from.
-    resume_after: Option<String>,
-    /// Inclusive upper bound the listing reached, when it was cut short.
-    boundary: Option<String>,
-    /// Where the next pass resumes. `None` restarts from the beginning.
-    next_cursor: Option<SyncListCursor>,
-}
-
-impl RemoteView {
-    /// Whether this pass listed far enough to decide about `key`.
-    fn covers(&self, key: &str) -> bool {
-        self.resume_after.as_deref().is_none_or(|after| key > after)
-            && self.boundary.as_deref().is_none_or(|bound| key <= bound)
-    }
-}
-
-/// Closes one listing window. An exhausted listing covers every remaining key,
-/// so its boundary clears and the next pass starts over instead of repeating
-/// exactly this window.
-fn close_window(view: &mut RemoteView, next: Option<SyncListCursor>) {
-    if next.is_none() {
-        view.boundary = None;
-    }
-    view.next_cursor = next;
-}
-
-/// Every current head under the folder's bound prefix, as bounded pages served by the folder's
-/// realm node with the owner's authority.
-#[derive(Debug, PartialEq)]
-struct RemoteHeadsOperation {
-    remote: RemoteBinding,
-    auth: AuthContext,
-    cursor: Option<SyncListCursor>,
-    view: RemoteView,
-}
-
-type HeadsTurn = Result<Next<RemoteView>, ReconcileFolderError>;
-
-impl RemoteHeadsOperation {
-    fn new(folder: &SyncedFolder, auth: AuthContext) -> Self {
-        let cursor = folder.list_cursor.clone();
-        let resume_after =
-            (cursor.as_ref()).and_then(|cursor| folder.remote.relative_path(&cursor.key));
-        Self {
-            remote: folder.remote.clone(),
-            auth,
-            cursor,
-            view: RemoteView {
-                resume_after,
-                ..RemoteView::default()
-            },
-        }
-    }
-
-    fn page(&mut self) -> HeadsTurn {
-        let page = RequestVersionsOperation::new(
-            (&self.remote, self.auth.clone()),
-            self.cursor.take(),
-            SyncPageLimit::default(),
-        );
-        Ok(Next::Call(IoCall::child(page)))
-    }
-
-    fn close(&mut self, next: Option<SyncListCursor>) -> HeadsTurn {
-        close_window(&mut self.view, next);
-        Ok(Next::Done(std::mem::take(&mut self.view)))
-    }
-}
-
-impl Operation for RemoteHeadsOperation {
-    type Output = RemoteView;
-    type Error = ReconcileFolderError;
-
-    fn first(&mut self) -> HeadsTurn {
-        self.page()
-    }
-
-    fn next(&mut self, result: IoResult) -> HeadsTurn {
-        let page = result.child::<SyncVersionPage, ReconcileFolderError>()??;
-        let (heads, next) = page.into_parts();
-        for head in heads {
-            self.view.boundary = Some(head.relative.clone());
-            self.view.heads.insert(head.relative.clone(), head);
-        }
-        // A folder past the in-memory bound stops here and resumes next pass; the boundary
-        // keeps this pass from judging the keys it never saw.
-        if self.view.heads.len() >= MAX_REMOTE_HEADS || next.is_none() {
-            return self.close(next);
-        }
-        self.cursor = next;
-        self.page()
-    }
-}
-
 /// Which device timers a starting node arms.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SyncTimers {
@@ -464,6 +359,13 @@ pub fn sync_timers(ids: Option<(NodeId, RealmId)>) -> SyncTimersOperation {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub struct SyncTimersOperation {
+    realm_id: Option<RealmId>,
+    step: TimerStep,
+    timers: SyncTimers,
+}
+
 /// What the pending call of finding the timers answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TimerStep {
@@ -472,35 +374,7 @@ enum TimerStep {
     Uploads,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct SyncTimersOperation {
-    realm_id: Option<RealmId>,
-    step: TimerStep,
-    timers: SyncTimers,
-}
-
 type TimerTurn = Result<Next<SyncTimers>, IoError>;
-
-/// Asks for one row of a keyspace; a failed read counts as an empty one.
-fn any_row(space: &'static str) -> IoCall {
-    outside_call(IoCall::Page {
-        space,
-        prefix: Key::from(Vec::new()),
-        after: None,
-        limit: 1,
-    })
-}
-
-fn has_row(result: IoResult) -> bool {
-    (outside_answer(result).and_then(IoResult::page)).is_ok_and(|(rows, _)| !rows.is_empty())
-}
-
-impl SyncTimersOperation {
-    fn uploads(&mut self) -> TimerTurn {
-        self.step = TimerStep::Uploads;
-        Ok(Next::Call(any_row(SYNC_UPLOAD_KEYSPACE)))
-    }
-}
 
 impl Operation for SyncTimersOperation {
     type Output = SyncTimers;
@@ -533,6 +407,132 @@ impl Operation for SyncTimersOperation {
             }
         }
     }
+}
+
+impl SyncTimersOperation {
+    fn uploads(&mut self) -> TimerTurn {
+        self.step = TimerStep::Uploads;
+        Ok(Next::Call(any_row(SYNC_UPLOAD_KEYSPACE)))
+    }
+}
+
+/// Every current head under the folder's bound prefix, as bounded pages served by the folder's
+/// realm node with the owner's authority.
+#[derive(Debug, PartialEq)]
+struct RemoteHeadsOperation {
+    remote: RemoteBinding,
+    auth: AuthContext,
+    cursor: Option<SyncListCursor>,
+    view: RemoteView,
+}
+
+type HeadsTurn = Result<Next<RemoteView>, ReconcileFolderError>;
+
+impl Operation for RemoteHeadsOperation {
+    type Output = RemoteView;
+    type Error = ReconcileFolderError;
+
+    fn first(&mut self) -> HeadsTurn {
+        self.page()
+    }
+
+    fn next(&mut self, result: IoResult) -> HeadsTurn {
+        let page = result.child::<SyncVersionPage, ReconcileFolderError>()??;
+        let (heads, next) = page.into_parts();
+        for head in heads {
+            self.view.boundary = Some(head.relative.clone());
+            self.view.heads.insert(head.relative.clone(), head);
+        }
+        // A folder past the in-memory bound stops here and resumes next pass; the boundary
+        // keeps this pass from judging the keys it never saw.
+        if self.view.heads.len() >= MAX_REMOTE_HEADS || next.is_none() {
+            return self.close(next);
+        }
+        self.cursor = next;
+        self.page()
+    }
+}
+
+impl RemoteHeadsOperation {
+    fn new(folder: &SyncedFolder, auth: AuthContext) -> Self {
+        let cursor = folder.list_cursor.clone();
+        let resume_after =
+            (cursor.as_ref()).and_then(|cursor| folder.remote.relative_path(&cursor.key));
+        Self {
+            remote: folder.remote.clone(),
+            auth,
+            cursor,
+            view: RemoteView {
+                resume_after,
+                ..RemoteView::default()
+            },
+        }
+    }
+
+    fn page(&mut self) -> HeadsTurn {
+        let page = RequestVersionsOperation::new(
+            (&self.remote, self.auth.clone()),
+            self.cursor.take(),
+            SyncPageLimit::default(),
+        );
+        Ok(Next::Call(IoCall::child(page)))
+    }
+
+    fn close(&mut self, next: Option<SyncListCursor>) -> HeadsTurn {
+        close_window(&mut self.view, next);
+        Ok(Next::Done(std::mem::take(&mut self.view)))
+    }
+}
+
+/// What one pass listed of the realm side, and the window it may decide about.
+#[derive(Debug, Default, PartialEq)]
+struct RemoteView {
+    heads: BTreeMap<String, RemoteHead>,
+    /// Exclusive lower bound this pass resumed from.
+    resume_after: Option<String>,
+    /// Inclusive upper bound the listing reached, when it was cut short.
+    boundary: Option<String>,
+    /// Where the next pass resumes. `None` restarts from the beginning.
+    next_cursor: Option<SyncListCursor>,
+}
+
+impl RemoteView {
+    /// Whether this pass listed far enough to decide about `key`.
+    fn covers(&self, key: &str) -> bool {
+        self.resume_after.as_deref().is_none_or(|after| key > after)
+            && self.boundary.as_deref().is_none_or(|bound| key <= bound)
+    }
+}
+
+fn subset<T: Clone>(source: &BTreeMap<String, T>, keys: &[String]) -> BTreeMap<String, T> {
+    keys.iter()
+        .filter_map(|key| source.get_key_value(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Asks for one row of a keyspace; a failed read counts as an empty one.
+fn any_row(space: &'static str) -> IoCall {
+    outside_call(IoCall::Page {
+        space,
+        prefix: Key::from(Vec::new()),
+        after: None,
+        limit: 1,
+    })
+}
+
+fn has_row(result: IoResult) -> bool {
+    (outside_answer(result).and_then(IoResult::page)).is_ok_and(|(rows, _)| !rows.is_empty())
+}
+
+/// Closes one listing window. An exhausted listing covers every remaining key,
+/// so its boundary clears and the next pass starts over instead of repeating
+/// exactly this window.
+fn close_window(view: &mut RemoteView, next: Option<SyncListCursor>) {
+    if next.is_none() {
+        view.boundary = None;
+    }
+    view.next_cursor = next;
 }
 
 #[cfg(test)]
