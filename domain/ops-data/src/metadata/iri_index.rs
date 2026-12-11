@@ -43,6 +43,16 @@ use aruna_core::errors::StorageReadError;
 
 const INDEX_PAGE_SIZE: usize = 128;
 
+type BacklinkTurn = Result<Next<(BacklinkPage, LinkBudget)>, BacklinkError>;
+
+/// The document a projection belongs to: its id, the event it projects and its graph.
+pub type ProjectedDocument = (Ulid, Ulid, String);
+
+type ProjectedRows = (LinkRows, usize);
+
+/// The documents a reference lookup found and the subjects of each.
+pub type ReferenceMatches = (Vec<MetadataRegistryRecord>, BTreeMap<Ulid, Vec<String>>);
+
 /// Keeps the storage cause intact so callers can tell an overloaded backend
 /// apart from a genuine index or document problem.
 #[derive(Debug, Error, PartialEq)]
@@ -128,14 +138,6 @@ impl From<aruna_core::calls::IoError> for BacklinkError {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum BacklinkStage {
-    /// The seek for the next predicate group under the object.
-    Group,
-    /// The rows of the group with this prefix.
-    Rows(Vec<u8>),
-}
-
 /// Reads one page of the postings that name `object_iri`, within `budget`, which comes back
 /// with what is left. Without a predicate, each predicate group under the object is found by
 /// one seek and read from `after` on. Hash collisions are dropped by comparing stored IRIs.
@@ -152,16 +154,35 @@ pub struct BacklinksOperation {
     stage: BacklinkStage,
 }
 
-type BacklinkTurn = Result<Next<(BacklinkPage, LinkBudget)>, BacklinkError>;
+#[derive(Debug, PartialEq)]
+enum BacklinkStage {
+    /// The seek for the next predicate group under the object.
+    Group,
+    /// The rows of the group with this prefix.
+    Rows(Vec<u8>),
+}
 
-fn index_iter(prefix: Vec<u8>, start: IterStart, limit: usize) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Storage(StorageEffect::Iter {
-        key_space: IRI_INDEX_KEYSPACE,
-        prefix: Some(ByteView::from(prefix)),
-        start: Some(start),
-        limit,
-        txn_id: None,
-    })))
+impl Operation for BacklinksOperation {
+    type Output = (BacklinkPage, LinkBudget);
+    type Error = BacklinkError;
+
+    fn first(&mut self) -> BacklinkTurn {
+        match self.predicate_iri.as_deref() {
+            Some(predicate) => {
+                let prefix = iri_reference_prefix(predicate, &self.object_iri).to_vec();
+                self.start = None;
+                self.read_group(prefix)
+            }
+            None => self.seek_group(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> BacklinkTurn {
+        match std::mem::replace(&mut self.stage, BacklinkStage::Group) {
+            BacklinkStage::Group => self.group_found(result),
+            BacklinkStage::Rows(_) => self.rows(result),
+        }
+    }
 }
 
 impl BacklinksOperation {
@@ -260,35 +281,6 @@ impl BacklinksOperation {
     }
 }
 
-impl Operation for BacklinksOperation {
-    type Output = (BacklinkPage, LinkBudget);
-    type Error = BacklinkError;
-
-    fn first(&mut self) -> BacklinkTurn {
-        match self.predicate_iri.as_deref() {
-            Some(predicate) => {
-                let prefix = iri_reference_prefix(predicate, &self.object_iri).to_vec();
-                self.start = None;
-                self.read_group(prefix)
-            }
-            None => self.seek_group(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> BacklinkTurn {
-        match std::mem::replace(&mut self.stage, BacklinkStage::Group) {
-            BacklinkStage::Group => self.group_found(result),
-            BacklinkStage::Rows(_) => self.rows(result),
-        }
-    }
-}
-
-fn group_key(prefix: &[u8], document_id: Ulid) -> Vec<u8> {
-    let mut key = prefix.to_vec();
-    key.extend_from_slice(&document_id.to_bytes());
-    key
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IriFreshnessState {
     Current,
@@ -359,63 +351,12 @@ pub fn iri_freshness(
     })
 }
 
-fn status_current(status: &MaterializationStatusRecord, record: &MetadataRegistryRecord) -> bool {
-    status.event_id == record.last_event_id
-        && status.graph_iri == record.graph_iri
-        && status.state == MaterializationState::Materialized
-}
-
-fn collect_iri_matches(
-    records: Vec<IriIndexRecord>,
-    registry_records: &[MetadataRegistryRecord],
-    predicate_iri: &str,
-    object_iri: &str,
-) -> BTreeMap<Ulid, Vec<String>> {
-    let current_cursors = registry_records
-        .iter()
-        .map(|record| (record.document_id, record.last_event_id))
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut matches = BTreeMap::<Ulid, BTreeSet<String>>::new();
-    for record in records {
-        if record.predicate_iri != predicate_iri
-            || record.object_iri != object_iri
-            || current_cursors.get(&record.document_id) != Some(&record.document_cursor)
-        {
-            continue;
-        }
-        matches
-            .entry(record.document_id)
-            .or_default()
-            .extend(record.subject_iris);
-    }
-    matches
-        .into_iter()
-        .map(|(document_id, subject_iris)| (document_id, subject_iris.into_iter().collect()))
-        .collect()
-}
-
-fn status_error(error: StorageReadError) -> MetadataIriError {
-    match error {
-        StorageReadError::Storage(error) => error.into(),
-        StorageReadError::Conversion(error) => error.into(),
-    }
-}
-
 /// Replaces the document's IRI postings: writes the projection and deletes every older row of
 /// the document that the projection does not write again.
 #[derive(Debug, PartialEq)]
 pub struct IriRowsOperation {
     document_id: Ulid,
     records: Vec<IriIndexRecord>,
-}
-
-impl IriRowsOperation {
-    pub fn new(document_id: Ulid, records: Vec<IriIndexRecord>) -> Self {
-        Self {
-            document_id,
-            records,
-        }
-    }
 }
 
 impl Operation for IriRowsOperation {
@@ -453,15 +394,13 @@ impl Operation for IriRowsOperation {
     }
 }
 
-/// The document a projection belongs to: its id, the event it projects and its graph.
-pub type ProjectedDocument = (Ulid, Ulid, String);
-
-#[derive(Debug, PartialEq)]
-enum ProjectStage {
-    References,
-    Versions(Vec<IriIndexRecord>),
-    Links(Vec<IriIndexRecord>),
-    Iris(LinkRows, usize),
+impl IriRowsOperation {
+    pub fn new(document_id: Ulid, records: Vec<IriIndexRecord>) -> Self {
+        Self {
+            document_id,
+            records,
+        }
+    }
 }
 
 /// The IRI index and data link rows of one document's graph as one event left it, with the
@@ -472,16 +411,13 @@ pub struct ProjectRowsOperation {
     stage: ProjectStage,
 }
 
-impl ProjectRowsOperation {
-    pub fn new(document: ProjectedDocument) -> Self {
-        Self {
-            document,
-            stage: ProjectStage::References,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum ProjectStage {
+    References,
+    Versions(Vec<IriIndexRecord>),
+    Links(Vec<IriIndexRecord>),
+    Iris(LinkRows, usize),
 }
-
-type ProjectedRows = (LinkRows, usize);
 
 impl Operation for ProjectRowsOperation {
     type Output = ProjectedRows;
@@ -539,11 +475,13 @@ impl Operation for ProjectRowsOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum ReplaceStage {
-    Status,
-    Written(Vec<(&'static str, ByteView)>),
-    Deleted,
+impl ProjectRowsOperation {
+    pub fn new(document: ProjectedDocument) -> Self {
+        Self {
+            document,
+            stage: ProjectStage::References,
+        }
+    }
 }
 
 /// Commits one document's rows only while its status still names the projected event, so a
@@ -555,14 +493,11 @@ pub struct ReplaceRowsOperation {
     stage: ReplaceStage,
 }
 
-impl ReplaceRowsOperation {
-    pub fn new(record: MetadataRegistryRecord, rows: LinkRows) -> Self {
-        Self {
-            record,
-            rows: Some(rows),
-            stage: ReplaceStage::Status,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum ReplaceStage {
+    Status,
+    Written(Vec<(&'static str, ByteView)>),
+    Deleted,
 }
 
 impl Operation for ReplaceRowsOperation {
@@ -612,13 +547,14 @@ impl Operation for ReplaceRowsOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum RebuildStage {
-    Page,
-    Live,
-    Statuses(Vec<MetadataRegistryRecord>),
-    Project(MetadataRegistryRecord),
-    Replace(usize),
+impl ReplaceRowsOperation {
+    pub fn new(record: MetadataRegistryRecord, rows: LinkRows) -> Self {
+        Self {
+            record,
+            rows: Some(rows),
+            stage: ReplaceStage::Status,
+        }
+    }
 }
 
 /// Re-projects each live materialized document on its own and replaces its postings, walking
@@ -632,38 +568,13 @@ pub struct RebuildIrisOperation {
     stage: Option<RebuildStage>,
 }
 
-impl RebuildIrisOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn page(&mut self, after: Option<Key>) -> Result<Next<usize>, MetadataIriError> {
-        self.stage = Some(RebuildStage::Page);
-        Ok(Next::Call(IoCall::Page {
-            space: METADATA_INDEX_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after,
-            limit: INDEX_PAGE_SIZE,
-        }))
-    }
-
-    fn project(&mut self) -> Result<Next<usize>, MetadataIriError> {
-        let Some(record) = self.current.pop_front() else {
-            return match self.next.take() {
-                Some(next) => self.page(Some(next)),
-                None => Ok(Next::Done(self.written)),
-            };
-        };
-        let document = (
-            record.document_id,
-            record.last_event_id,
-            record.graph_iri.clone(),
-        );
-        self.stage = Some(RebuildStage::Project(record));
-        Ok(Next::Call(IoCall::child(ProjectRowsOperation::new(
-            document,
-        ))))
-    }
+#[derive(Debug, PartialEq)]
+enum RebuildStage {
+    Page,
+    Live,
+    Statuses(Vec<MetadataRegistryRecord>),
+    Project(MetadataRegistryRecord),
+    Replace(usize),
 }
 
 impl Operation for RebuildIrisOperation {
@@ -738,11 +649,38 @@ impl Operation for RebuildIrisOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum LookupStage {
-    Page,
-    Records(Vec<IriIndexRecord>),
-    Live(Vec<IriIndexRecord>),
+impl RebuildIrisOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn page(&mut self, after: Option<Key>) -> Result<Next<usize>, MetadataIriError> {
+        self.stage = Some(RebuildStage::Page);
+        Ok(Next::Call(IoCall::Page {
+            space: METADATA_INDEX_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after,
+            limit: INDEX_PAGE_SIZE,
+        }))
+    }
+
+    fn project(&mut self) -> Result<Next<usize>, MetadataIriError> {
+        let Some(record) = self.current.pop_front() else {
+            return match self.next.take() {
+                Some(next) => self.page(Some(next)),
+                None => Ok(Next::Done(self.written)),
+            };
+        };
+        let document = (
+            record.document_id,
+            record.last_event_id,
+            record.graph_iri.clone(),
+        );
+        self.stage = Some(RebuildStage::Project(record));
+        Ok(Next::Call(IoCall::child(ProjectRowsOperation::new(
+            document,
+        ))))
+    }
 }
 
 /// The live documents whose current postings name `object_iri` through `predicate_iri`, with
@@ -760,47 +698,12 @@ pub struct ReferenceLookupOperation {
     stage: LookupStage,
 }
 
-impl ReferenceLookupOperation {
-    pub fn new((predicate_iri, object_iri): (&str, &str), limit: usize) -> Self {
-        Self {
-            iris: (predicate_iri.to_string(), object_iri.to_string()),
-            limit,
-            budget: LinkBudget {
-                seeks: limit.max(INDEX_PAGE_SIZE),
-                rows: limit.saturating_mul(2).max(INDEX_PAGE_SIZE * 2),
-            },
-            after: None,
-            next: None,
-            found: Vec::new(),
-            matches: BTreeMap::new(),
-            stage: LookupStage::Page,
-        }
-    }
-
-    fn page(&mut self) -> Result<Next<ReferenceMatches>, MetadataIriError> {
-        if self.found.len() >= self.limit {
-            return Ok(Next::Done(self.answer()));
-        }
-        let (predicate_iri, object_iri) = (&self.iris.0, &self.iris.1);
-        let read = BacklinksOperation::new(
-            (object_iri, Some(predicate_iri)),
-            (self.after, INDEX_PAGE_SIZE),
-            self.budget,
-        );
-        self.stage = LookupStage::Page;
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn answer(&mut self) -> ReferenceMatches {
-        (
-            std::mem::take(&mut self.found),
-            std::mem::take(&mut self.matches),
-        )
-    }
+#[derive(Debug, PartialEq)]
+enum LookupStage {
+    Page,
+    Records(Vec<IriIndexRecord>),
+    Live(Vec<IriIndexRecord>),
 }
-
-/// The documents a reference lookup found and the subjects of each.
-pub type ReferenceMatches = (Vec<MetadataRegistryRecord>, BTreeMap<Ulid, Vec<String>>);
 
 impl Operation for ReferenceLookupOperation {
     type Output = ReferenceMatches;
@@ -876,6 +779,45 @@ impl Operation for ReferenceLookupOperation {
 }
 
 impl ReferenceLookupOperation {
+    pub fn new((predicate_iri, object_iri): (&str, &str), limit: usize) -> Self {
+        Self {
+            iris: (predicate_iri.to_string(), object_iri.to_string()),
+            limit,
+            budget: LinkBudget {
+                seeks: limit.max(INDEX_PAGE_SIZE),
+                rows: limit.saturating_mul(2).max(INDEX_PAGE_SIZE * 2),
+            },
+            after: None,
+            next: None,
+            found: Vec::new(),
+            matches: BTreeMap::new(),
+            stage: LookupStage::Page,
+        }
+    }
+
+    fn page(&mut self) -> Result<Next<ReferenceMatches>, MetadataIriError> {
+        if self.found.len() >= self.limit {
+            return Ok(Next::Done(self.answer()));
+        }
+        let (predicate_iri, object_iri) = (&self.iris.0, &self.iris.1);
+        let read = BacklinksOperation::new(
+            (object_iri, Some(predicate_iri)),
+            (self.after, INDEX_PAGE_SIZE),
+            self.budget,
+        );
+        self.stage = LookupStage::Page;
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn answer(&mut self) -> ReferenceMatches {
+        (
+            std::mem::take(&mut self.found),
+            std::mem::take(&mut self.matches),
+        )
+    }
+}
+
+impl ReferenceLookupOperation {
     fn paged(&mut self) -> Result<Next<ReferenceMatches>, MetadataIriError> {
         match self.next.take() {
             Some(next) => {
@@ -884,6 +826,64 @@ impl ReferenceLookupOperation {
             }
             None => Ok(Next::Done(self.answer())),
         }
+    }
+}
+
+fn index_iter(prefix: Vec<u8>, start: IterStart, limit: usize) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Storage(StorageEffect::Iter {
+        key_space: IRI_INDEX_KEYSPACE,
+        prefix: Some(ByteView::from(prefix)),
+        start: Some(start),
+        limit,
+        txn_id: None,
+    })))
+}
+
+fn group_key(prefix: &[u8], document_id: Ulid) -> Vec<u8> {
+    let mut key = prefix.to_vec();
+    key.extend_from_slice(&document_id.to_bytes());
+    key
+}
+
+fn status_current(status: &MaterializationStatusRecord, record: &MetadataRegistryRecord) -> bool {
+    status.event_id == record.last_event_id
+        && status.graph_iri == record.graph_iri
+        && status.state == MaterializationState::Materialized
+}
+
+fn collect_iri_matches(
+    records: Vec<IriIndexRecord>,
+    registry_records: &[MetadataRegistryRecord],
+    predicate_iri: &str,
+    object_iri: &str,
+) -> BTreeMap<Ulid, Vec<String>> {
+    let current_cursors = registry_records
+        .iter()
+        .map(|record| (record.document_id, record.last_event_id))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut matches = BTreeMap::<Ulid, BTreeSet<String>>::new();
+    for record in records {
+        if record.predicate_iri != predicate_iri
+            || record.object_iri != object_iri
+            || current_cursors.get(&record.document_id) != Some(&record.document_cursor)
+        {
+            continue;
+        }
+        matches
+            .entry(record.document_id)
+            .or_default()
+            .extend(record.subject_iris);
+    }
+    matches
+        .into_iter()
+        .map(|(document_id, subject_iris)| (document_id, subject_iris.into_iter().collect()))
+        .collect()
+}
+
+fn status_error(error: StorageReadError) -> MetadataIriError {
+    match error {
+        StorageReadError::Storage(error) => error.into(),
+        StorageReadError::Conversion(error) => error.into(),
     }
 }
 
