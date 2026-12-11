@@ -112,15 +112,6 @@ pub(super) enum LocalSource {
     Alias(HashIndex),
 }
 
-#[derive(Debug, PartialEq)]
-enum ResolveStep {
-    Bucket,
-    Authorization,
-    Policies,
-    Version,
-    Location,
-}
-
 /// Resolves one [`LocalSource`] to a candidate, or to denied or missing. The bucket of an exact
 /// version names its group; the caller's grants and the request policies of that group must
 /// allow the read.
@@ -135,17 +126,62 @@ pub(super) struct ResolveLocalOperation {
     step: ResolveStep,
 }
 
-type ResolveNext = Result<Next<ResolveResult>, ResolveError>;
-
-fn retryable(error: impl std::fmt::Display) -> ResolveError {
-    ResolveError::Retryable(error.to_string())
+#[derive(Debug, PartialEq)]
+enum ResolveStep {
+    Bucket,
+    Authorization,
+    Policies,
+    Version,
+    Location,
 }
 
-/// Missing authorization state denies; it must not retry the job.
-fn denied(error: AuthorizationError) -> Result<bool, ResolveError> {
-    match error {
-        AuthorizationError::DocNotFound | AuthorizationError::GroupNotFound => Ok(false),
-        error => Err(retryable(error)),
+type ResolveNext = Result<Next<ResolveResult>, ResolveError>;
+
+impl Operation for ResolveLocalOperation {
+    type Output = ResolveResult;
+    type Error = ResolveError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    fn first(&mut self) -> ResolveNext {
+        let LocalSource::Exact(exact) = &self.source else {
+            return self.authorize();
+        };
+        let row = (
+            S3_BUCKET_KEYSPACE,
+            Key::from(exact.bucket.as_bytes().to_vec()),
+        );
+        Ok(Next::Call(IoCall::Read(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ResolveNext {
+        match self.step {
+            ResolveStep::Bucket => {
+                let [value] = values::<1>(result)?;
+                self.bucket(value)
+            }
+            ResolveStep::Authorization => {
+                let IoResult::Values(rows) = result else {
+                    return Err(IoError::Unexpected {
+                        expected: "IoResult::Values",
+                        got: result.label(),
+                    }
+                    .into());
+                };
+                self.authorized(rows)
+            }
+            ResolveStep::Policies => self.policies(result),
+            ResolveStep::Version => {
+                let [value] = values::<1>(result)?;
+                self.version(value)
+            }
+            ResolveStep::Location => {
+                let [value] = values::<1>(result)?;
+                self.location(value)
+            }
+        }
     }
 }
 
@@ -327,54 +363,6 @@ impl ResolveLocalOperation {
     }
 }
 
-impl Operation for ResolveLocalOperation {
-    type Output = ResolveResult;
-    type Error = ResolveError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
-
-    fn first(&mut self) -> ResolveNext {
-        let LocalSource::Exact(exact) = &self.source else {
-            return self.authorize();
-        };
-        let row = (
-            S3_BUCKET_KEYSPACE,
-            Key::from(exact.bucket.as_bytes().to_vec()),
-        );
-        Ok(Next::Call(IoCall::Read(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ResolveNext {
-        match self.step {
-            ResolveStep::Bucket => {
-                let [value] = values::<1>(result)?;
-                self.bucket(value)
-            }
-            ResolveStep::Authorization => {
-                let IoResult::Values(rows) = result else {
-                    return Err(IoError::Unexpected {
-                        expected: "IoResult::Values",
-                        got: result.label(),
-                    }
-                    .into());
-                };
-                self.authorized(rows)
-            }
-            ResolveStep::Policies => self.policies(result),
-            ResolveStep::Version => {
-                let [value] = values::<1>(result)?;
-                self.version(value)
-            }
-            ResolveStep::Location => {
-                let [value] = values::<1>(result)?;
-                self.location(value)
-            }
-        }
-    }
-}
-
 /// What opening a local candidate decided before its bytes are read.
 #[derive(Debug, PartialEq)]
 pub(super) enum LocalOpen {
@@ -402,19 +390,6 @@ pub(super) struct LocalCandidate {
     pub(super) version_id: Ulid,
 }
 
-#[derive(Debug, PartialEq)]
-enum OpenStep {
-    Bucket,
-    Version,
-    Location,
-    Authorization,
-    Policies,
-    Serve,
-    Encryption,
-    Holder,
-    Admission,
-}
-
 /// Checks a local candidate again in one read snapshot before its bytes are read: it still
 /// matches, the caller and this node may read it, a realm export reads only as a key holder,
 /// and an encrypting bucket admits the read under a lease.
@@ -431,7 +406,94 @@ pub(super) struct OpenLocalOperation {
     step: OpenStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum OpenStep {
+    Bucket,
+    Version,
+    Location,
+    Authorization,
+    Policies,
+    Serve,
+    Encryption,
+    Holder,
+    Admission,
+}
+
 type OpenNext = Result<Next<LocalOpen>, ResolveError>;
+
+impl Operation for OpenLocalOperation {
+    type Output = LocalOpen;
+    type Error = ResolveError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    fn first(&mut self) -> OpenNext {
+        let bucket = self.candidate.bucket.as_bytes().to_vec();
+        Self::read(S3_BUCKET_KEYSPACE, bucket)
+    }
+
+    fn next(&mut self, result: IoResult) -> OpenNext {
+        match self.step {
+            OpenStep::Bucket => {
+                let [value] = values::<1>(result)?;
+                self.bucket(value)
+            }
+            OpenStep::Version => {
+                let [value] = values::<1>(result)?;
+                self.version(value)
+            }
+            OpenStep::Location => {
+                let [value] = values::<1>(result)?;
+                self.location(value)
+            }
+            OpenStep::Authorization => self.authorized(rows(result)?),
+            OpenStep::Policies => self.policies(result),
+            OpenStep::Serve => match self.served(rows(result)?) {
+                true => self.encryption(),
+                false => Ok(Next::Done(LocalOpen::Denied)),
+            },
+            OpenStep::Encryption => {
+                let [row] = values::<1>(result)?;
+                let settings = BucketEncryption::from_row(row.as_deref()).map_err(retryable)?;
+                self.holder(settings.active_key())
+            }
+            OpenStep::Holder => match result.child::<bool, PlaintextError>()? {
+                Ok(true) => self.admission(),
+                Ok(false) => Ok(Next::Done(LocalOpen::NotHolder)),
+                Err(error) => Err(retryable(error)),
+            },
+            OpenStep::Admission => {
+                let IoResult::Event(event) = result else {
+                    return Err(retryable(format!(
+                        "read admission failed: {}",
+                        result.label()
+                    )));
+                };
+                match (*event).into_blob() {
+                    Ok(BlobEvent::ReadAdmitted { lease }) => {
+                        Ok(Next::Done(LocalOpen::Admitted(Some(lease))))
+                    }
+                    Ok(BlobEvent::Error(BlobError::BucketKey(BucketKeyError::Locked(_)))) => {
+                        let key = self
+                            .bucket_key
+                            .ok_or_else(|| retryable("the key was lost"))?;
+                        Ok(Next::Done(LocalOpen::Locked(key)))
+                    }
+                    Ok(event) => Err(retryable(format!(
+                        "read admission failed: {}",
+                        event.label()
+                    ))),
+                    Err(event) => Err(retryable(format!(
+                        "read admission failed: {}",
+                        event.label()
+                    ))),
+                }
+            }
+        }
+    }
+}
 
 impl OpenLocalOperation {
     pub(super) fn new(auth: AuthContext, selection: bool, candidate: LocalCandidate) -> Self {
@@ -642,78 +704,16 @@ impl OpenLocalOperation {
     }
 }
 
-impl Operation for OpenLocalOperation {
-    type Output = LocalOpen;
-    type Error = ResolveError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
+/// Missing authorization state denies; it must not retry the job.
+fn denied(error: AuthorizationError) -> Result<bool, ResolveError> {
+    match error {
+        AuthorizationError::DocNotFound | AuthorizationError::GroupNotFound => Ok(false),
+        error => Err(retryable(error)),
     }
+}
 
-    fn first(&mut self) -> OpenNext {
-        let bucket = self.candidate.bucket.as_bytes().to_vec();
-        Self::read(S3_BUCKET_KEYSPACE, bucket)
-    }
-
-    fn next(&mut self, result: IoResult) -> OpenNext {
-        match self.step {
-            OpenStep::Bucket => {
-                let [value] = values::<1>(result)?;
-                self.bucket(value)
-            }
-            OpenStep::Version => {
-                let [value] = values::<1>(result)?;
-                self.version(value)
-            }
-            OpenStep::Location => {
-                let [value] = values::<1>(result)?;
-                self.location(value)
-            }
-            OpenStep::Authorization => self.authorized(rows(result)?),
-            OpenStep::Policies => self.policies(result),
-            OpenStep::Serve => match self.served(rows(result)?) {
-                true => self.encryption(),
-                false => Ok(Next::Done(LocalOpen::Denied)),
-            },
-            OpenStep::Encryption => {
-                let [row] = values::<1>(result)?;
-                let settings = BucketEncryption::from_row(row.as_deref()).map_err(retryable)?;
-                self.holder(settings.active_key())
-            }
-            OpenStep::Holder => match result.child::<bool, PlaintextError>()? {
-                Ok(true) => self.admission(),
-                Ok(false) => Ok(Next::Done(LocalOpen::NotHolder)),
-                Err(error) => Err(retryable(error)),
-            },
-            OpenStep::Admission => {
-                let IoResult::Event(event) = result else {
-                    return Err(retryable(format!(
-                        "read admission failed: {}",
-                        result.label()
-                    )));
-                };
-                match (*event).into_blob() {
-                    Ok(BlobEvent::ReadAdmitted { lease }) => {
-                        Ok(Next::Done(LocalOpen::Admitted(Some(lease))))
-                    }
-                    Ok(BlobEvent::Error(BlobError::BucketKey(BucketKeyError::Locked(_)))) => {
-                        let key = self
-                            .bucket_key
-                            .ok_or_else(|| retryable("the key was lost"))?;
-                        Ok(Next::Done(LocalOpen::Locked(key)))
-                    }
-                    Ok(event) => Err(retryable(format!(
-                        "read admission failed: {}",
-                        event.label()
-                    ))),
-                    Err(event) => Err(retryable(format!(
-                        "read admission failed: {}",
-                        event.label()
-                    ))),
-                }
-            }
-        }
-    }
+fn retryable(error: impl std::fmt::Display) -> ResolveError {
+    ResolveError::Retryable(error.to_string())
 }
 
 fn rows(result: IoResult) -> Result<Vec<Option<Value>>, ResolveError> {
