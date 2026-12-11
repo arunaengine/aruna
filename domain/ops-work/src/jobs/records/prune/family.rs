@@ -49,23 +49,6 @@ use crate::jobs::records::reduce::reduce_family;
 use crate::jobs::route::JobRouteError;
 use aruna_ops_identity::secrets::owner::WriterView;
 
-#[derive(Debug, PartialEq)]
-enum FamilyStep {
-    Rows,
-    Pages,
-    Body(usize),
-    Records,
-    Pending,
-    Closures,
-    View,
-    Local,
-    Outbox,
-    Deadline,
-    Commit(PruneStep),
-    /// The expiry cancel of an undecided family, published after its row moved.
-    Expiry(PruneStep),
-}
-
 /// One due row of one family: drop it when stale, continue an unfinished deletion, or decide.
 #[derive(Debug, PartialEq)]
 pub struct PruneFamilyOperation {
@@ -88,7 +71,147 @@ pub struct PruneFamilyOperation {
     step: FamilyStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum FamilyStep {
+    Rows,
+    Pages,
+    Body(usize),
+    Records,
+    Pending,
+    Closures,
+    View,
+    Local,
+    Outbox,
+    Deadline,
+    Commit(PruneStep),
+    /// The expiry cancel of an undecided family, published after its row moved.
+    Expiry(PruneStep),
+}
+
 type FamilyNext = Result<Next<PruneStep>, PruneError>;
+
+impl Operation for PruneFamilyOperation {
+    type Output = PruneStep;
+    type Error = PruneError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> FamilyNext {
+        let prefix = family_prefix(&self.family);
+        Ok(Next::Call(IoCall::Read(vec![
+            (FAMILY_PRUNE_KEYSPACE, prune_slot_key(&self.family)),
+            (FAMILY_TOMBSTONE_KEYSPACE, prefix),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> FamilyNext {
+        match std::mem::replace(&mut self.step, FamilyStep::Rows) {
+            FamilyStep::Rows => {
+                let IoResult::Values(values) = result else {
+                    return Err(IoError::Unfinished.into());
+                };
+                let mut values = values.into_iter();
+                let (slot, tombstone) = (values.next().flatten(), values.next().flatten());
+                if slot_of(slot) != Some(self.due_ms) {
+                    let stale = vec![(
+                        FAMILY_PRUNE_KEYSPACE,
+                        prune_due_key(self.due_ms, &self.family),
+                    )];
+                    return self.commit(PruneStep::Moved, false, (stale, Vec::new()));
+                }
+                self.tombstone = tombstone
+                    .map(|value| from_bytes::<FamilyTombstone>(&value))
+                    .transpose()?;
+                if (self.tombstone.as_ref()).is_some_and(|tombstone| !tombstone.finished) {
+                    self.step = FamilyStep::Pages;
+                    let pages = PrunePagesOperation::new(self.family);
+                    return Ok(Next::Call(IoCall::child(pages)));
+                }
+                self.step = FamilyStep::Records;
+                Ok(Next::Call(IoCall::child(LoadFamilyOperation::family(
+                    self.family,
+                ))))
+            }
+            FamilyStep::Pages => {
+                let pages = result.child::<JobDeletes, PruneError>()??;
+                if pages.is_empty() {
+                    return self.body_page(0);
+                }
+                self.commit(PruneStep::Paged, true, (pages, Vec::new()))
+            }
+            FamilyStep::Body(space) => {
+                let name = BODY_SPACES[space];
+                let rows = page_rows(result)?;
+                self.body
+                    .extend(rows.into_iter().map(|(key, _)| (name, key)));
+                self.body_page(space + 1)
+            }
+            FamilyStep::Records => {
+                match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
+                    Ok(records) => self.records = records,
+                    Err(FamilyReadError::LimitExceeded { .. }) => self.truncated = true,
+                    Err(error) => return Err(PruneError::Read(error.to_string())),
+                }
+                self.page(
+                    FamilyStep::Pending,
+                    FAMILY_PENDING_KEYSPACE,
+                    MAX_PENDING_RECORDS,
+                )
+            }
+            FamilyStep::Pending => self.pending_read(page_rows(result)?),
+            FamilyStep::Closures => {
+                let closed = result.child::<BTreeSet<Ulid>, LifecycleError>()?;
+                self.closed = closed.map_err(|error| PruneError::Read(error.to_string()))?;
+                self.view()
+            }
+            FamilyStep::View => {
+                if let Ok(Some(view)) = result.child::<Option<WriterView>, IoError>()? {
+                    self.not_run = family_not_run(&self.records, &view);
+                }
+                self.local()
+            }
+            FamilyStep::Local => {
+                let IoResult::Values(values) = result else {
+                    return Err(IoError::Unfinished.into());
+                };
+                self.local_work = values.iter().any(Option::is_some);
+                self.page(FamilyStep::Outbox, FAMILY_OUTBOX_KEYSPACE, 1)
+            }
+            FamilyStep::Outbox => {
+                let undelivered = !page_rows(result)?.is_empty();
+                self.decide(undelivered)
+            }
+            FamilyStep::Deadline => self.enter(result.value()?),
+            FamilyStep::Commit(outcome) => match result.child::<bool, IoError>()? {
+                Ok(true) => match self.expiring.take() {
+                    Some(spec) => {
+                        let reason = ExpiryReason::Retention;
+                        let cancel = PublishCancelOperation::expiry(
+                            *spec,
+                            reason,
+                            self.serving,
+                            self.now_ms,
+                        );
+                        self.step = FamilyStep::Expiry(outcome);
+                        Ok(Next::Call(IoCall::child(cancel)))
+                    }
+                    None => Ok(Next::Done(outcome)),
+                },
+                // The family was indexed again meanwhile; a later pass decides.
+                Ok(false) => Ok(Next::Done(PruneStep::Moved)),
+                Err(error) => Err(error.into()),
+            },
+            FamilyStep::Expiry(outcome) => {
+                if let Err(error) = result.child::<(), JobRouteError>()? {
+                    warn!(error = %error, "Expiry cancel of an undecided family was not published");
+                }
+                Ok(Next::Done(outcome))
+            }
+        }
+    }
+}
 
 impl PruneFamilyOperation {
     pub fn new(family: JobFamilyId, due_ms: u64, serving: Option<(NodeId, RealmId)>) -> Self {
@@ -354,128 +477,5 @@ fn page_rows(result: IoResult) -> Result<Vec<(Key, Value)>, PruneError> {
             got: other.label(),
         }
         .into()),
-    }
-}
-
-impl Operation for PruneFamilyOperation {
-    type Output = PruneStep;
-    type Error = PruneError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> FamilyNext {
-        let prefix = family_prefix(&self.family);
-        Ok(Next::Call(IoCall::Read(vec![
-            (FAMILY_PRUNE_KEYSPACE, prune_slot_key(&self.family)),
-            (FAMILY_TOMBSTONE_KEYSPACE, prefix),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> FamilyNext {
-        match std::mem::replace(&mut self.step, FamilyStep::Rows) {
-            FamilyStep::Rows => {
-                let IoResult::Values(values) = result else {
-                    return Err(IoError::Unfinished.into());
-                };
-                let mut values = values.into_iter();
-                let (slot, tombstone) = (values.next().flatten(), values.next().flatten());
-                if slot_of(slot) != Some(self.due_ms) {
-                    let stale = vec![(
-                        FAMILY_PRUNE_KEYSPACE,
-                        prune_due_key(self.due_ms, &self.family),
-                    )];
-                    return self.commit(PruneStep::Moved, false, (stale, Vec::new()));
-                }
-                self.tombstone = tombstone
-                    .map(|value| from_bytes::<FamilyTombstone>(&value))
-                    .transpose()?;
-                if (self.tombstone.as_ref()).is_some_and(|tombstone| !tombstone.finished) {
-                    self.step = FamilyStep::Pages;
-                    let pages = PrunePagesOperation::new(self.family);
-                    return Ok(Next::Call(IoCall::child(pages)));
-                }
-                self.step = FamilyStep::Records;
-                Ok(Next::Call(IoCall::child(LoadFamilyOperation::family(
-                    self.family,
-                ))))
-            }
-            FamilyStep::Pages => {
-                let pages = result.child::<JobDeletes, PruneError>()??;
-                if pages.is_empty() {
-                    return self.body_page(0);
-                }
-                self.commit(PruneStep::Paged, true, (pages, Vec::new()))
-            }
-            FamilyStep::Body(space) => {
-                let name = BODY_SPACES[space];
-                let rows = page_rows(result)?;
-                self.body
-                    .extend(rows.into_iter().map(|(key, _)| (name, key)));
-                self.body_page(space + 1)
-            }
-            FamilyStep::Records => {
-                match result.child::<Vec<JobRecordEnvelope>, FamilyReadError>()? {
-                    Ok(records) => self.records = records,
-                    Err(FamilyReadError::LimitExceeded { .. }) => self.truncated = true,
-                    Err(error) => return Err(PruneError::Read(error.to_string())),
-                }
-                self.page(
-                    FamilyStep::Pending,
-                    FAMILY_PENDING_KEYSPACE,
-                    MAX_PENDING_RECORDS,
-                )
-            }
-            FamilyStep::Pending => self.pending_read(page_rows(result)?),
-            FamilyStep::Closures => {
-                let closed = result.child::<BTreeSet<Ulid>, LifecycleError>()?;
-                self.closed = closed.map_err(|error| PruneError::Read(error.to_string()))?;
-                self.view()
-            }
-            FamilyStep::View => {
-                if let Ok(Some(view)) = result.child::<Option<WriterView>, IoError>()? {
-                    self.not_run = family_not_run(&self.records, &view);
-                }
-                self.local()
-            }
-            FamilyStep::Local => {
-                let IoResult::Values(values) = result else {
-                    return Err(IoError::Unfinished.into());
-                };
-                self.local_work = values.iter().any(Option::is_some);
-                self.page(FamilyStep::Outbox, FAMILY_OUTBOX_KEYSPACE, 1)
-            }
-            FamilyStep::Outbox => {
-                let undelivered = !page_rows(result)?.is_empty();
-                self.decide(undelivered)
-            }
-            FamilyStep::Deadline => self.enter(result.value()?),
-            FamilyStep::Commit(outcome) => match result.child::<bool, IoError>()? {
-                Ok(true) => match self.expiring.take() {
-                    Some(spec) => {
-                        let reason = ExpiryReason::Retention;
-                        let cancel = PublishCancelOperation::expiry(
-                            *spec,
-                            reason,
-                            self.serving,
-                            self.now_ms,
-                        );
-                        self.step = FamilyStep::Expiry(outcome);
-                        Ok(Next::Call(IoCall::child(cancel)))
-                    }
-                    None => Ok(Next::Done(outcome)),
-                },
-                // The family was indexed again meanwhile; a later pass decides.
-                Ok(false) => Ok(Next::Done(PruneStep::Moved)),
-                Err(error) => Err(error.into()),
-            },
-            FamilyStep::Expiry(outcome) => {
-                if let Err(error) = result.child::<(), JobRouteError>()? {
-                    warn!(error = %error, "Expiry cancel of an undecided family was not published");
-                }
-                Ok(Next::Done(outcome))
-            }
-        }
     }
 }
