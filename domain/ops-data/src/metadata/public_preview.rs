@@ -60,12 +60,112 @@ pub struct RestrictedFilesPreview {
     pub complete: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct ObjectPath {
-    group_id: GroupId,
-    bucket: String,
-    key: String,
-    path: String,
+/// Lists the draft's Aruna data entities that anonymous READ would not reach, so a public
+/// publish can warn about them, within one time budget. Only paths the caller may read are
+/// resolved; nothing beyond "not publicly readable" about a foreign object leaks.
+#[derive(Debug, PartialEq)]
+pub struct RestrictedFilesOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    auth: AuthContext,
+    files: VecDeque<(String, DataIdentity)>,
+    complete: bool,
+    remote_possible: bool,
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+    restricted: Vec<RestrictedFile>,
+    configured: bool,
+}
+
+impl Operation for RestrictedFilesOperation {
+    type Output = RestrictedFilesPreview;
+    type Error = MetadataError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.deadline_ms
+            .get_or_insert(now_ms.saturating_add(PREVIEW_BUDGET_MS));
+    }
+
+    fn first(&mut self) -> Result<Next<RestrictedFilesPreview>, MetadataError> {
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RestrictedFilesPreview>, MetadataError> {
+        if !self.configured {
+            self.configured = true;
+            let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+            let node = self.node_id;
+            // Another node may hold the content unless this node is the realm's only one.
+            self.remote_possible = config.map_or(true, |config| {
+                !config.has_node(node)
+                    || (config.nodes.iter()).any(|other| other.node_id != node.to_string())
+            });
+            return self.next_file();
+        }
+        match result.child::<FileAccess, MetadataError>()?? {
+            FileAccess::Public => {}
+            FileAccess::Unchecked => self.complete = false,
+            FileAccess::Restricted(file) => self.restricted.push(file),
+        }
+        self.next_file()
+    }
+}
+
+impl RestrictedFilesOperation {
+    pub fn new(
+        (realm_id, node_id): (RealmId, NodeId),
+        auth: AuthContext,
+        rocrate: &JsonValue,
+    ) -> Self {
+        let files = draft_files(rocrate);
+        let complete = files.len() <= MAX_DRAFT_FILES;
+        let files = (files.into_iter().take(MAX_DRAFT_FILES))
+            .map(|(entity_id, content_urls)| {
+                let identity = DataIdentity::read(&entity_id, &content_urls);
+                (entity_id, identity)
+            })
+            .filter(|(_, identity)| identity.is_aruna())
+            .collect();
+        Self {
+            realm_id,
+            node_id,
+            auth,
+            files,
+            complete,
+            remote_possible: true,
+            deadline_ms: None,
+            now_ms: 0,
+            restricted: Vec::new(),
+            configured: false,
+        }
+    }
+
+    fn next_file(&mut self) -> Result<Next<RestrictedFilesPreview>, MetadataError> {
+        let deadline_ms = self.deadline_ms.unwrap_or(self.now_ms);
+        let Some((entity_id, identity)) = self.files.pop_front() else {
+            return Ok(Next::Done(self.preview()));
+        };
+        if self.now_ms >= deadline_ms {
+            self.complete = false;
+            return Ok(Next::Done(self.preview()));
+        }
+        let file = FileAccessOperation::new(
+            (self.realm_id, self.node_id, self.auth.clone()),
+            (entity_id, identity),
+            (self.remote_possible, deadline_ms),
+        );
+        Ok(Next::Call(IoCall::child(file)))
+    }
+
+    fn preview(&mut self) -> RestrictedFilesPreview {
+        RestrictedFilesPreview {
+            files: std::mem::take(&mut self.restricted),
+            complete: self.complete,
+        }
+    }
 }
 
 /// What one draft file adds to the preview.
@@ -76,52 +176,6 @@ pub enum FileAccess {
     /// Its paths or holders could not all be checked, so the preview is incomplete.
     Unchecked,
     Restricted(RestrictedFile),
-}
-
-/// One deadline-bounded call: a member that does not finish in `remaining` is unfinished.
-fn bounded<O>(operation: O, remaining: Duration) -> IoCall
-where
-    O: Operation + Send + 'static,
-    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
-    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
-{
-    let member = Effect::SubOperation(boxed_suboperation(operation, |result| {
-        Event::Child(ChildOutcome::new(result))
-    }));
-    IoCall::Group(EffectGroup {
-        members: vec![member],
-        limit: 1,
-        form: GroupForm::All {
-            deadline: Some(remaining),
-        },
-    })
-}
-
-/// The answer of a [`bounded`] call; `None` when it ran out of time or failed to run.
-fn bounded_result<T: 'static, E: 'static>(result: IoResult) -> Option<Result<T, E>> {
-    let IoResult::Group(GroupEvent::Finished { results }) = result else {
-        return None;
-    };
-    match results.into_iter().next()? {
-        GroupResult::Done(event) => match *event {
-            Event::Child(outcome) => outcome.take(),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum FileStage {
-    /// The location summary of the local object, for the principal at this index.
-    Summary(usize),
-    Aliases,
-    /// The READ check of the path at this index, anonymous first, then the caller.
-    Read {
-        path: usize,
-        anonymous: bool,
-    },
-    Holders,
 }
 
 /// Checks one draft data entity: resolves the permission paths of its object here, then
@@ -144,6 +198,56 @@ pub struct FileAccessOperation {
     checked: bool,
     visible: Option<ObjectPath>,
     stage: FileStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum FileStage {
+    /// The location summary of the local object, for the principal at this index.
+    Summary(usize),
+    Aliases,
+    /// The READ check of the path at this index, anonymous first, then the caller.
+    Read {
+        path: usize,
+        anonymous: bool,
+    },
+    Holders,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ObjectPath {
+    group_id: GroupId,
+    bucket: String,
+    key: String,
+    path: String,
+}
+
+impl Operation for FileAccessOperation {
+    type Output = FileAccess;
+    type Error = MetadataError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<FileAccess>, MetadataError> {
+        self.summary(0)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<FileAccess>, MetadataError> {
+        match self.stage {
+            FileStage::Summary(index) => self.summarized(index, result),
+            FileStage::Aliases => match result.child::<Vec<HashIndex>, ResolvePathsError>()? {
+                Ok(aliases) => self.aliased(aliases),
+                Err(_) => Ok(Next::Done(FileAccess::Unchecked)),
+            },
+            FileStage::Read { path, anonymous } => self.read((path, anonymous), result),
+            FileStage::Holders => {
+                let holders = bounded_result::<Vec<NodeId>, GetHoldersError>(result);
+                self.checked &= matches!(holders, Some(Ok(holders)) if holders.is_empty());
+                Ok(Next::Done(self.verdict()))
+            }
+        }
+    }
 }
 
 impl FileAccessOperation {
@@ -367,143 +471,6 @@ impl FileAccessOperation {
     }
 }
 
-impl Operation for FileAccessOperation {
-    type Output = FileAccess;
-    type Error = MetadataError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<FileAccess>, MetadataError> {
-        self.summary(0)
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<FileAccess>, MetadataError> {
-        match self.stage {
-            FileStage::Summary(index) => self.summarized(index, result),
-            FileStage::Aliases => match result.child::<Vec<HashIndex>, ResolvePathsError>()? {
-                Ok(aliases) => self.aliased(aliases),
-                Err(_) => Ok(Next::Done(FileAccess::Unchecked)),
-            },
-            FileStage::Read { path, anonymous } => self.read((path, anonymous), result),
-            FileStage::Holders => {
-                let holders = bounded_result::<Vec<NodeId>, GetHoldersError>(result);
-                self.checked &= matches!(holders, Some(Ok(holders)) if holders.is_empty());
-                Ok(Next::Done(self.verdict()))
-            }
-        }
-    }
-}
-
-/// Lists the draft's Aruna data entities that anonymous READ would not reach, so a public
-/// publish can warn about them, within one time budget. Only paths the caller may read are
-/// resolved; nothing beyond "not publicly readable" about a foreign object leaks.
-#[derive(Debug, PartialEq)]
-pub struct RestrictedFilesOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    auth: AuthContext,
-    files: VecDeque<(String, DataIdentity)>,
-    complete: bool,
-    remote_possible: bool,
-    deadline_ms: Option<u64>,
-    now_ms: u64,
-    restricted: Vec<RestrictedFile>,
-    configured: bool,
-}
-
-impl RestrictedFilesOperation {
-    pub fn new(
-        (realm_id, node_id): (RealmId, NodeId),
-        auth: AuthContext,
-        rocrate: &JsonValue,
-    ) -> Self {
-        let files = draft_files(rocrate);
-        let complete = files.len() <= MAX_DRAFT_FILES;
-        let files = (files.into_iter().take(MAX_DRAFT_FILES))
-            .map(|(entity_id, content_urls)| {
-                let identity = DataIdentity::read(&entity_id, &content_urls);
-                (entity_id, identity)
-            })
-            .filter(|(_, identity)| identity.is_aruna())
-            .collect();
-        Self {
-            realm_id,
-            node_id,
-            auth,
-            files,
-            complete,
-            remote_possible: true,
-            deadline_ms: None,
-            now_ms: 0,
-            restricted: Vec::new(),
-            configured: false,
-        }
-    }
-
-    fn next_file(&mut self) -> Result<Next<RestrictedFilesPreview>, MetadataError> {
-        let deadline_ms = self.deadline_ms.unwrap_or(self.now_ms);
-        let Some((entity_id, identity)) = self.files.pop_front() else {
-            return Ok(Next::Done(self.preview()));
-        };
-        if self.now_ms >= deadline_ms {
-            self.complete = false;
-            return Ok(Next::Done(self.preview()));
-        }
-        let file = FileAccessOperation::new(
-            (self.realm_id, self.node_id, self.auth.clone()),
-            (entity_id, identity),
-            (self.remote_possible, deadline_ms),
-        );
-        Ok(Next::Call(IoCall::child(file)))
-    }
-
-    fn preview(&mut self) -> RestrictedFilesPreview {
-        RestrictedFilesPreview {
-            files: std::mem::take(&mut self.restricted),
-            complete: self.complete,
-        }
-    }
-}
-
-impl Operation for RestrictedFilesOperation {
-    type Output = RestrictedFilesPreview;
-    type Error = MetadataError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.deadline_ms
-            .get_or_insert(now_ms.saturating_add(PREVIEW_BUDGET_MS));
-    }
-
-    fn first(&mut self) -> Result<Next<RestrictedFilesPreview>, MetadataError> {
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<RestrictedFilesPreview>, MetadataError> {
-        if !self.configured {
-            self.configured = true;
-            let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-            let node = self.node_id;
-            // Another node may hold the content unless this node is the realm's only one.
-            self.remote_possible = config.map_or(true, |config| {
-                !config.has_node(node)
-                    || (config.nodes.iter()).any(|other| other.node_id != node.to_string())
-            });
-            return self.next_file();
-        }
-        match result.child::<FileAccess, MetadataError>()?? {
-            FileAccess::Public => {}
-            FileAccess::Unchecked => self.complete = false,
-            FileAccess::Restricted(file) => self.restricted.push(file),
-        }
-        self.next_file()
-    }
-}
-
 fn draft_files(rocrate: &JsonValue) -> Vec<(String, Vec<String>)> {
     let Some(graph) = rocrate.get("@graph").and_then(JsonValue::as_array) else {
         return Vec::new();
@@ -525,6 +492,39 @@ pub fn is_file(value: &JsonValue) -> bool {
         JsonValue::String(value) => FILE_TYPES.contains(&value.as_str()),
         JsonValue::Array(values) => values.iter().any(is_file),
         _ => false,
+    }
+}
+
+/// One deadline-bounded call: a member that does not finish in `remaining` is unfinished.
+fn bounded<O>(operation: O, remaining: Duration) -> IoCall
+where
+    O: Operation + Send + 'static,
+    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
+    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
+{
+    let member = Effect::SubOperation(boxed_suboperation(operation, |result| {
+        Event::Child(ChildOutcome::new(result))
+    }));
+    IoCall::Group(EffectGroup {
+        members: vec![member],
+        limit: 1,
+        form: GroupForm::All {
+            deadline: Some(remaining),
+        },
+    })
+}
+
+/// The answer of a [`bounded`] call; `None` when it ran out of time or failed to run.
+fn bounded_result<T: 'static, E: 'static>(result: IoResult) -> Option<Result<T, E>> {
+    let IoResult::Group(GroupEvent::Finished { results }) = result else {
+        return None;
+    };
+    match results.into_iter().next()? {
+        GroupResult::Done(event) => match *event {
+            Event::Child(outcome) => outcome.take(),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
