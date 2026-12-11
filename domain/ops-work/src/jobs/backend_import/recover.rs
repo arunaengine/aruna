@@ -29,6 +29,24 @@ use super::{
 use crate::jobs::import_listing::ListingNote;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectResult};
 
+/// Decides whether a file is an uncommitted write and registers it. `None` leaves the file to
+/// the ordinary import, as for any row Aruna wrote.
+#[derive(Debug, PartialEq)]
+pub(super) struct RecoverOperation {
+    job: ImportJob,
+    run: Arc<ImportRun>,
+    object: ExternalObject,
+    row: Option<ImportedObject>,
+    stored: Option<Value>,
+    resolved: ResolvedBackend,
+    hashed: Option<Hashed>,
+    identity: Option<Identity>,
+    committed: Option<ImportedObject>,
+    version_key: Option<Key>,
+    exact_value: Option<Value>,
+    step: Step,
+}
+
 #[derive(Debug, PartialEq)]
 enum Step {
     Claims,
@@ -48,22 +66,71 @@ enum Step {
 type Output = Option<Outcome>;
 type Turn = Result<Next<Output>, ItemError>;
 
-/// Decides whether a file is an uncommitted write and registers it. `None` leaves the file to
-/// the ordinary import, as for any row Aruna wrote.
-#[derive(Debug, PartialEq)]
-pub(super) struct RecoverOperation {
-    job: ImportJob,
-    run: Arc<ImportRun>,
-    object: ExternalObject,
-    row: Option<ImportedObject>,
-    stored: Option<Value>,
-    resolved: ResolvedBackend,
-    hashed: Option<Hashed>,
-    identity: Option<Identity>,
-    committed: Option<ImportedObject>,
-    version_key: Option<Key>,
-    exact_value: Option<Value>,
-    step: Step,
+impl Operation for RecoverOperation {
+    type Output = Output;
+    type Error = ItemError;
+
+    fn first(&mut self) -> Turn {
+        let intents = (self.run.intents.get(&self.object.key))
+            .cloned()
+            .unwrap_or_default();
+        if intents.is_empty() {
+            return self.with_claims(Vec::new());
+        }
+        let claims = ClaimsOperation::new(&self.run.rule, intents);
+        Ok(Next::Call(IoCall::child(claims)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Complete) {
+            Step::Claims => {
+                let claims = result.child::<Vec<Claim>, ItemError>()??;
+                self.with_claims(claims)
+            }
+            Step::FirstHash(claims) => {
+                self.hashed = Some(listed_hash(result, &self.object)?);
+                self.choose(claims)
+            }
+            Step::LateHash => {
+                self.hashed = Some(listed_hash(result, &self.object)?);
+                self.with_hash()
+            }
+            Step::Exact => {
+                let [value] = values::<1>(result)?;
+                self.with_exact(exact_of(value)?)
+            }
+            Step::Head => {
+                let head = head_of(result)?;
+                self.with_head(head)
+            }
+            Step::Retired(head) => {
+                let retired = result.child::<Vec<Key>, ItemError>()??;
+                self.put(head, retired)
+            }
+            Step::Put { keep_head, size } => {
+                let put = result.child::<PutObjectResult, PutObjectError>()?;
+                self.put_ended(put, keep_head, size)
+            }
+            Step::Complete => self.after_put(),
+            Step::ExactAgain => {
+                let [value] = values::<1>(result)?;
+                self.after_version(exact_of(value)?)
+            }
+            Step::Hide => {
+                result.child::<(), ItemError>()??;
+                let value = self.exact_value.take();
+                self.note_row(value)
+            }
+            Step::NoteRetired(value) => {
+                let retired = result.child::<Vec<Key>, ItemError>()??;
+                self.write_note(value, retired)
+            }
+            Step::Note => Ok(Next::Done(Some(match noted(result)? {
+                true => Outcome::Imported,
+                false => Outcome::Skipped,
+            }))),
+        }
+    }
 }
 
 impl RecoverOperation {
@@ -379,72 +446,5 @@ impl RecoverOperation {
         let row = self.version_key.clone().ok_or_else(Self::lost)?;
         self.step = Step::ExactAgain;
         Ok(Next::Call(read_call([(BLOB_VERSIONS_KEYSPACE, row)])))
-    }
-}
-
-impl Operation for RecoverOperation {
-    type Output = Output;
-    type Error = ItemError;
-
-    fn first(&mut self) -> Turn {
-        let intents = (self.run.intents.get(&self.object.key))
-            .cloned()
-            .unwrap_or_default();
-        if intents.is_empty() {
-            return self.with_claims(Vec::new());
-        }
-        let claims = ClaimsOperation::new(&self.run.rule, intents);
-        Ok(Next::Call(IoCall::child(claims)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Complete) {
-            Step::Claims => {
-                let claims = result.child::<Vec<Claim>, ItemError>()??;
-                self.with_claims(claims)
-            }
-            Step::FirstHash(claims) => {
-                self.hashed = Some(listed_hash(result, &self.object)?);
-                self.choose(claims)
-            }
-            Step::LateHash => {
-                self.hashed = Some(listed_hash(result, &self.object)?);
-                self.with_hash()
-            }
-            Step::Exact => {
-                let [value] = values::<1>(result)?;
-                self.with_exact(exact_of(value)?)
-            }
-            Step::Head => {
-                let head = head_of(result)?;
-                self.with_head(head)
-            }
-            Step::Retired(head) => {
-                let retired = result.child::<Vec<Key>, ItemError>()??;
-                self.put(head, retired)
-            }
-            Step::Put { keep_head, size } => {
-                let put = result.child::<PutObjectResult, PutObjectError>()?;
-                self.put_ended(put, keep_head, size)
-            }
-            Step::Complete => self.after_put(),
-            Step::ExactAgain => {
-                let [value] = values::<1>(result)?;
-                self.after_version(exact_of(value)?)
-            }
-            Step::Hide => {
-                result.child::<(), ItemError>()??;
-                let value = self.exact_value.take();
-                self.note_row(value)
-            }
-            Step::NoteRetired(value) => {
-                let retired = result.child::<Vec<Key>, ItemError>()??;
-                self.write_note(value, retired)
-            }
-            Step::Note => Ok(Next::Done(Some(match noted(result)? {
-                true => Outcome::Imported,
-                false => Outcome::Skipped,
-            }))),
-        }
     }
 }
