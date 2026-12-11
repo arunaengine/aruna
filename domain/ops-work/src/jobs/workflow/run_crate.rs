@@ -86,23 +86,14 @@ pub enum CrateRun {
     NotReady(JobError),
 }
 
-/// How the job runtime takes the end of a run-crate job.
-pub fn crate_outcome(result: Result<CrateRun, JobError>) -> JobRunOutcome {
-    match result {
-        Ok(CrateRun::Recorded(resource)) => {
-            JobRunOutcome::Succeeded(JobResultPayload::RunCrate { resource })
-        }
-        Ok(CrateRun::NotReady(error)) => JobRunOutcome::Deferred(error),
-        Err(error) => JobRunOutcome::Failed(error),
-    }
-}
-
-fn retry(context: &str, error: impl std::fmt::Display) -> JobError {
-    JobError::retryable(format!("{context}: {error}"))
-}
-
-fn is_transient(error: &MetadataWriteError) -> bool {
-    crate::jobs::metadata_class::metadata_is_transient(error)
+/// Runs the follow-on run-crate obligation of a finished execution job. A failure records a
+/// durable status and never fails the parent; this job succeeds once the outcome is recorded,
+/// so it is not retried forever on a permanent error.
+#[derive(Debug, PartialEq)]
+pub struct WriteCrateOperation {
+    for_job: JobId,
+    serving: ServingNode,
+    step: WriteStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -122,28 +113,75 @@ enum WriteStep {
     Record,
 }
 
-/// Runs the follow-on run-crate obligation of a finished execution job. A failure records a
-/// durable status and never fails the parent; this job succeeds once the outcome is recorded,
-/// so it is not retried forever on a permanent error.
-#[derive(Debug, PartialEq)]
-pub struct WriteCrateOperation {
-    for_job: JobId,
-    serving: ServingNode,
-    step: WriteStep,
+impl Operation for WriteCrateOperation {
+    type Output = CrateRun;
+    type Error = JobError;
+
+    fn first(&mut self) -> WriteNext {
+        // A re-driven crate job returns a recorded outcome without recreating it.
+        Ok(Next::Call(IoCall::child(read_crate_status(self.for_job))))
+    }
+
+    fn next(&mut self, result: IoResult) -> WriteNext {
+        const LOCAL_FAILED: &str = "local run crate write failed";
+        match std::mem::replace(&mut self.step, WriteStep::Record) {
+            WriteStep::Status => {
+                let status = result
+                    .child::<Option<RunCrateStatus>, JobMutationError>()?
+                    .map_err(|error| retry("run crate read status failed", error))?;
+                let saved_id = match status {
+                    Some(RunCrateStatus::Written { resource }) => return recorded(resource),
+                    Some(RunCrateStatus::Pending) | None => None,
+                    Some(RunCrateStatus::Minted { document_id }) => Some(document_id),
+                    Some(status) => return recorded(status.name()),
+                };
+                let read = read_job_record(self.for_job);
+                self.call(WriteStep::Parent { saved_id }, IoCall::child(read))
+            }
+            WriteStep::Parent { saved_id } => {
+                let parent = result
+                    .child::<Option<JobRecord>, JobMutationError>()?
+                    .map_err(|error| retry("run crate read parent failed", error))?;
+                // A parent pruned before the crate ran leaves nothing to write.
+                let Some(parent) = parent else {
+                    return recorded("parent-gone");
+                };
+                if execution_spec(&parent).is_none() {
+                    return recorded("not-execution");
+                }
+                // Without a net handle nothing can be forwarded; the write fails retryably.
+                let Some((_, realm_id)) = self.serving else {
+                    return self.record(&parent, saved_id);
+                };
+                let parent = Box::new(parent);
+                let step = WriteStep::Config { saved_id, parent };
+                self.call(step, IoCall::child(GetConfigOperation::new(realm_id)))
+            }
+            WriteStep::Config { saved_id, parent } => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                self.configured(config, saved_id, parent)
+            }
+            WriteStep::Launch { parent } => {
+                let launch = result
+                    .child::<Option<LaunchRecord>, JobMutationError>()?
+                    .map_err(|error| retry(LOCAL_FAILED, error))?;
+                self.keep_local(&parent, launch)
+            }
+            WriteStep::Local => {
+                result
+                    .child::<(), JobMutationError>()?
+                    .map_err(|error| retry(LOCAL_FAILED, error))?;
+                recorded(RunCrateStatus::Local.name())
+            }
+            WriteStep::Record => {
+                let resource = result.child::<String, JobError>()??;
+                recorded(resource)
+            }
+        }
+    }
 }
 
 type WriteNext = Result<Next<CrateRun>, JobError>;
-
-fn recorded(resource: impl Into<String>) -> WriteNext {
-    Ok(Next::Done(CrateRun::Recorded(resource.into())))
-}
-
-fn execution_spec(record: &JobRecord) -> Option<&ExecutionSpec> {
-    match &record.payload {
-        JobPayload::Execution(spec) => Some(spec),
-        _ => None,
-    }
-}
 
 impl WriteCrateOperation {
     pub fn new(for_job: JobId, serving: ServingNode) -> Self {
@@ -222,72 +260,21 @@ impl WriteCrateOperation {
     }
 }
 
-impl Operation for WriteCrateOperation {
-    type Output = CrateRun;
-    type Error = JobError;
-
-    fn first(&mut self) -> WriteNext {
-        // A re-driven crate job returns a recorded outcome without recreating it.
-        Ok(Next::Call(IoCall::child(read_crate_status(self.for_job))))
-    }
-
-    fn next(&mut self, result: IoResult) -> WriteNext {
-        const LOCAL_FAILED: &str = "local run crate write failed";
-        match std::mem::replace(&mut self.step, WriteStep::Record) {
-            WriteStep::Status => {
-                let status = result
-                    .child::<Option<RunCrateStatus>, JobMutationError>()?
-                    .map_err(|error| retry("run crate read status failed", error))?;
-                let saved_id = match status {
-                    Some(RunCrateStatus::Written { resource }) => return recorded(resource),
-                    Some(RunCrateStatus::Pending) | None => None,
-                    Some(RunCrateStatus::Minted { document_id }) => Some(document_id),
-                    Some(status) => return recorded(status.name()),
-                };
-                let read = read_job_record(self.for_job);
-                self.call(WriteStep::Parent { saved_id }, IoCall::child(read))
-            }
-            WriteStep::Parent { saved_id } => {
-                let parent = result
-                    .child::<Option<JobRecord>, JobMutationError>()?
-                    .map_err(|error| retry("run crate read parent failed", error))?;
-                // A parent pruned before the crate ran leaves nothing to write.
-                let Some(parent) = parent else {
-                    return recorded("parent-gone");
-                };
-                if execution_spec(&parent).is_none() {
-                    return recorded("not-execution");
-                }
-                // Without a net handle nothing can be forwarded; the write fails retryably.
-                let Some((_, realm_id)) = self.serving else {
-                    return self.record(&parent, saved_id);
-                };
-                let parent = Box::new(parent);
-                let step = WriteStep::Config { saved_id, parent };
-                self.call(step, IoCall::child(GetConfigOperation::new(realm_id)))
-            }
-            WriteStep::Config { saved_id, parent } => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                self.configured(config, saved_id, parent)
-            }
-            WriteStep::Launch { parent } => {
-                let launch = result
-                    .child::<Option<LaunchRecord>, JobMutationError>()?
-                    .map_err(|error| retry(LOCAL_FAILED, error))?;
-                self.keep_local(&parent, launch)
-            }
-            WriteStep::Local => {
-                result
-                    .child::<(), JobMutationError>()?
-                    .map_err(|error| retry(LOCAL_FAILED, error))?;
-                recorded(RunCrateStatus::Local.name())
-            }
-            WriteStep::Record => {
-                let resource = result.child::<String, JobError>()??;
-                recorded(resource)
-            }
-        }
-    }
+/// Mints, authorizes and writes the crate of one finished execution, then records the outcome.
+/// The output names the recorded resource.
+#[derive(Debug, PartialEq)]
+pub struct RecordCrateOperation {
+    for_job: JobId,
+    parent: Box<JobRecord>,
+    spec: Box<ExecutionSpec>,
+    saved_id: Option<Ulid>,
+    serving: ServingNode,
+    document_id: Ulid,
+    inputs: VecDeque<CrateInput>,
+    devices: BTreeMap<String, String>,
+    /// The version a remote holder is asked about; `None` while a local head runs.
+    expect_remote: Option<Ulid>,
+    step: RecordStep,
 }
 
 /// One input whose provenance the crate records.
@@ -323,24 +310,141 @@ enum RecordStep {
     Outcome(String),
 }
 
-type RecordNext = Result<Next<String>, JobError>;
+impl Operation for RecordCrateOperation {
+    type Output = String;
+    type Error = JobError;
 
-/// Mints, authorizes and writes the crate of one finished execution, then records the outcome.
-/// The output names the recorded resource.
-#[derive(Debug, PartialEq)]
-pub struct RecordCrateOperation {
-    for_job: JobId,
-    parent: Box<JobRecord>,
-    spec: Box<ExecutionSpec>,
-    saved_id: Option<Ulid>,
-    serving: ServingNode,
-    document_id: Ulid,
-    inputs: VecDeque<CrateInput>,
-    devices: BTreeMap<String, String>,
-    /// The version a remote holder is asked about; `None` while a local head runs.
-    expect_remote: Option<Ulid>,
-    step: RecordStep,
+    fn first(&mut self) -> RecordNext {
+        let actor = self.actor()?;
+        // A re-driven job whose create already committed records it instead of importing again.
+        if let Some(document_id) = self.saved_id {
+            let read = DocumentRecordOperation::new(document_id);
+            return self.call(RecordStep::Registry, IoCall::child(read));
+        }
+        let mint = DocumentMintOperation::job(actor, self.spec.group_id, self.document_path());
+        self.call(RecordStep::Mint, IoCall::child(mint))
+    }
+
+    fn next(&mut self, result: IoResult) -> RecordNext {
+        const STATUS_FAILED: &str = "run crate status write failed";
+        match std::mem::replace(&mut self.step, RecordStep::Mint) {
+            RecordStep::Mint => {
+                let id = result
+                    .child::<MetaResourceId, CreateDocumentError>()?
+                    .map_err(|error| retry("run crate mint document id failed", error))?;
+                self.document_id = id.as_ulid();
+                // The first minted id is kept before the create, so retries survive policy
+                // changes.
+                let status = RunCrateStatus::Minted {
+                    document_id: self.document_id,
+                };
+                let put = put_crate_status(self.for_job, &status);
+                self.call(RecordStep::PutMinted, IoCall::child(put))
+            }
+            RecordStep::PutMinted => {
+                result
+                    .child::<(), JobMutationError>()?
+                    .map_err(|error| retry(STATUS_FAILED, error))?;
+                self.check()
+            }
+            RecordStep::Registry => {
+                let record = result
+                    .child::<Option<MetadataRegistryRecord>, StorageReadError>()?
+                    .map_err(|error| retry("run crate registry read failed", error))?;
+                match record {
+                    Some(record) => {
+                        let event_id = record.establishing_event_id;
+                        self.written(record, event_id)
+                    }
+                    None => self.check(),
+                }
+            }
+            RecordStep::Allowed => {
+                let denied = match result.child::<bool, AuthorizationError>()? {
+                    Ok(allowed) => !allowed,
+                    Err(
+                        AuthorizationError::InvalidRealmId
+                        | AuthorizationError::InvalidGroupId
+                        | AuthorizationError::GroupNotFound
+                        | AuthorizationError::DocNotFound,
+                    ) => true,
+                    Err(error) => return Err(retry("run crate authorization failed", error)),
+                };
+                if denied {
+                    let status = RunCrateStatus::Denied {
+                        message: "metadata write access denied".to_string(),
+                    };
+                    return self.finish(status, None);
+                }
+                self.next_device()
+            }
+            RecordStep::Device(dest_key) => {
+                if let Some(device) = self.device_of(result)? {
+                    self.devices.insert(dest_key, device);
+                }
+                self.next_device()
+            }
+            RecordStep::Launch => {
+                let launch = result
+                    .child::<Option<LaunchRecord>, JobMutationError>()?
+                    .map_err(|error| retry("run crate launch record read failed", error))?;
+                self.create(launch)
+            }
+            RecordStep::Create => match result
+                .child::<CreateDocumentResult, MetadataWriteError>()?
+            {
+                Ok(created) => self.written(created.record, created.event_id),
+                // Transient errors retry. An invalid crate is permanent: it is recorded and
+                // the obligation discharged, so it is not retried forever.
+                Err(error) if is_transient(&error) => Err(retry("run crate write failed", error)),
+                Err(error) => {
+                    let status = RunCrateStatus::Failed {
+                        message: error.to_string(),
+                    };
+                    self.finish(status, None)
+                }
+            },
+            RecordStep::Emitted {
+                status,
+                document_id,
+            } => {
+                if let Err(error) = outside_answer(result).and_then(IoResult::done) {
+                    warn!(job_id = %self.for_job, %error, "Run crate watch event failed");
+                    return self.finish(status, Some(document_id));
+                }
+                let step = RecordStep::Armed {
+                    status,
+                    document_id,
+                };
+                self.call(step, IoCall::from(schedule_watch_drain()))
+            }
+            // The drain also runs on its next arming, so a timer that is not armed only warns.
+            RecordStep::Armed {
+                status,
+                document_id,
+            } => {
+                if let Err(error) = result.event() {
+                    warn!(job_id = %self.for_job, %error, "Run crate watch drain not armed");
+                }
+                self.finish(status, Some(document_id))
+            }
+            RecordStep::Link { status, run_crate } => {
+                let known = result
+                    .child::<Option<RunLink>, JobMutationError>()?
+                    .map_err(|error| retry(STATUS_FAILED, error))?;
+                self.put_outcome(known, status, run_crate)
+            }
+            RecordStep::Outcome(resource) => {
+                result
+                    .child::<(), JobMutationError>()?
+                    .map_err(|error| retry(STATUS_FAILED, error))?;
+                Ok(Next::Done(resource))
+            }
+        }
+    }
 }
+
+type RecordNext = Result<Next<String>, JobError>;
 
 impl RecordCrateOperation {
     pub fn new(
@@ -566,137 +670,33 @@ impl RecordCrateOperation {
     }
 }
 
-impl Operation for RecordCrateOperation {
-    type Output = String;
-    type Error = JobError;
-
-    fn first(&mut self) -> RecordNext {
-        let actor = self.actor()?;
-        // A re-driven job whose create already committed records it instead of importing again.
-        if let Some(document_id) = self.saved_id {
-            let read = DocumentRecordOperation::new(document_id);
-            return self.call(RecordStep::Registry, IoCall::child(read));
+/// How the job runtime takes the end of a run-crate job.
+pub fn crate_outcome(result: Result<CrateRun, JobError>) -> JobRunOutcome {
+    match result {
+        Ok(CrateRun::Recorded(resource)) => {
+            JobRunOutcome::Succeeded(JobResultPayload::RunCrate { resource })
         }
-        let mint = DocumentMintOperation::job(actor, self.spec.group_id, self.document_path());
-        self.call(RecordStep::Mint, IoCall::child(mint))
+        Ok(CrateRun::NotReady(error)) => JobRunOutcome::Deferred(error),
+        Err(error) => JobRunOutcome::Failed(error),
     }
+}
 
-    fn next(&mut self, result: IoResult) -> RecordNext {
-        const STATUS_FAILED: &str = "run crate status write failed";
-        match std::mem::replace(&mut self.step, RecordStep::Mint) {
-            RecordStep::Mint => {
-                let id = result
-                    .child::<MetaResourceId, CreateDocumentError>()?
-                    .map_err(|error| retry("run crate mint document id failed", error))?;
-                self.document_id = id.as_ulid();
-                // The first minted id is kept before the create, so retries survive policy
-                // changes.
-                let status = RunCrateStatus::Minted {
-                    document_id: self.document_id,
-                };
-                let put = put_crate_status(self.for_job, &status);
-                self.call(RecordStep::PutMinted, IoCall::child(put))
-            }
-            RecordStep::PutMinted => {
-                result
-                    .child::<(), JobMutationError>()?
-                    .map_err(|error| retry(STATUS_FAILED, error))?;
-                self.check()
-            }
-            RecordStep::Registry => {
-                let record = result
-                    .child::<Option<MetadataRegistryRecord>, StorageReadError>()?
-                    .map_err(|error| retry("run crate registry read failed", error))?;
-                match record {
-                    Some(record) => {
-                        let event_id = record.establishing_event_id;
-                        self.written(record, event_id)
-                    }
-                    None => self.check(),
-                }
-            }
-            RecordStep::Allowed => {
-                let denied = match result.child::<bool, AuthorizationError>()? {
-                    Ok(allowed) => !allowed,
-                    Err(
-                        AuthorizationError::InvalidRealmId
-                        | AuthorizationError::InvalidGroupId
-                        | AuthorizationError::GroupNotFound
-                        | AuthorizationError::DocNotFound,
-                    ) => true,
-                    Err(error) => return Err(retry("run crate authorization failed", error)),
-                };
-                if denied {
-                    let status = RunCrateStatus::Denied {
-                        message: "metadata write access denied".to_string(),
-                    };
-                    return self.finish(status, None);
-                }
-                self.next_device()
-            }
-            RecordStep::Device(dest_key) => {
-                if let Some(device) = self.device_of(result)? {
-                    self.devices.insert(dest_key, device);
-                }
-                self.next_device()
-            }
-            RecordStep::Launch => {
-                let launch = result
-                    .child::<Option<LaunchRecord>, JobMutationError>()?
-                    .map_err(|error| retry("run crate launch record read failed", error))?;
-                self.create(launch)
-            }
-            RecordStep::Create => match result
-                .child::<CreateDocumentResult, MetadataWriteError>()?
-            {
-                Ok(created) => self.written(created.record, created.event_id),
-                // Transient errors retry. An invalid crate is permanent: it is recorded and
-                // the obligation discharged, so it is not retried forever.
-                Err(error) if is_transient(&error) => Err(retry("run crate write failed", error)),
-                Err(error) => {
-                    let status = RunCrateStatus::Failed {
-                        message: error.to_string(),
-                    };
-                    self.finish(status, None)
-                }
-            },
-            RecordStep::Emitted {
-                status,
-                document_id,
-            } => {
-                if let Err(error) = outside_answer(result).and_then(IoResult::done) {
-                    warn!(job_id = %self.for_job, %error, "Run crate watch event failed");
-                    return self.finish(status, Some(document_id));
-                }
-                let step = RecordStep::Armed {
-                    status,
-                    document_id,
-                };
-                self.call(step, IoCall::from(schedule_watch_drain()))
-            }
-            // The drain also runs on its next arming, so a timer that is not armed only warns.
-            RecordStep::Armed {
-                status,
-                document_id,
-            } => {
-                if let Err(error) = result.event() {
-                    warn!(job_id = %self.for_job, %error, "Run crate watch drain not armed");
-                }
-                self.finish(status, Some(document_id))
-            }
-            RecordStep::Link { status, run_crate } => {
-                let known = result
-                    .child::<Option<RunLink>, JobMutationError>()?
-                    .map_err(|error| retry(STATUS_FAILED, error))?;
-                self.put_outcome(known, status, run_crate)
-            }
-            RecordStep::Outcome(resource) => {
-                result
-                    .child::<(), JobMutationError>()?
-                    .map_err(|error| retry(STATUS_FAILED, error))?;
-                Ok(Next::Done(resource))
-            }
-        }
+fn retry(context: &str, error: impl std::fmt::Display) -> JobError {
+    JobError::retryable(format!("{context}: {error}"))
+}
+
+fn is_transient(error: &MetadataWriteError) -> bool {
+    crate::jobs::metadata_class::metadata_is_transient(error)
+}
+
+fn recorded(resource: impl Into<String>) -> WriteNext {
+    Ok(Next::Done(CrateRun::Recorded(resource.into())))
+}
+
+fn execution_spec(record: &JobRecord) -> Option<&ExecutionSpec> {
+    match &record.payload {
+        JobPayload::Execution(spec) => Some(spec),
+        _ => None,
     }
 }
 
