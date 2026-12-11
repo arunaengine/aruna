@@ -151,37 +151,6 @@ impl Report {
     }
 }
 
-/// A key a folder listing named.
-#[derive(Debug, PartialEq)]
-struct FolderKey(String);
-
-impl From<&ListedObject> for FolderKey {
-    fn from(object: &ListedObject) -> Self {
-        Self(object.head.key.clone())
-    }
-}
-
-impl From<RangeEntry> for FolderKey {
-    fn from(entry: RangeEntry) -> Self {
-        Self(entry.key)
-    }
-}
-
-impl PageObject for FolderKey {
-    fn key(&self) -> &str {
-        &self.0
-    }
-}
-
-/// A version pinned for writing: its bytes when another member already sent them, and the
-/// range whose copy here answered for a coordinator that could not.
-#[derive(Debug, PartialEq)]
-struct Pinned {
-    version: Ulid,
-    blob: Option<ByteStream>,
-    stale: Option<Ulid>,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SelectionError {
     #[error("a selection names at least one file or folder")]
@@ -240,164 +209,6 @@ impl WrittenPaths {
     }
 }
 
-/// Every folder above `path`, nearest first.
-fn folders(path: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |folder| {
-        folder.rsplit_once('/').map(|(head, _)| head)
-    })
-}
-
-/// The entries of each bucket, buckets in the order the request first names them.
-fn by_bucket(entries: Vec<SelectionEntry>) -> Vec<(String, Vec<SelectionEntry>)> {
-    let mut order: Vec<(String, Vec<SelectionEntry>)> = Vec::new();
-    let mut index = HashMap::new();
-    for entry in entries {
-        let bucket = entry.bucket().to_string();
-        let at = *index.entry(bucket.clone()).or_insert_with(|| {
-            order.push((bucket, Vec::new()));
-            order.len() - 1
-        });
-        order[at].1.push(entry);
-    }
-    order
-}
-
-fn file_row(bucket: &str, key: &str, version: Option<Ulid>, status: EntryStatus) -> ReportRow {
-    ReportRow {
-        bucket: bucket.to_string(),
-        key: Some(key.to_string()),
-        prefix: None,
-        version_id: version.map(|version| version.to_string()),
-        range_id: None,
-        path: None,
-        status,
-    }
-}
-
-fn folder_row(bucket: &str, prefix: &str, range_id: Option<String>) -> ReportRow {
-    ReportRow {
-        bucket: bucket.to_string(),
-        key: None,
-        prefix: Some(prefix.to_string()),
-        version_id: None,
-        range_id,
-        path: None,
-        status: EntryStatus::Unavailable,
-    }
-}
-
-/// The folders of one bucket, listed one after another a page at a time.
-#[derive(Debug, Default, PartialEq)]
-struct FolderWalk {
-    folders: VecDeque<String>,
-    current: Option<FolderListing>,
-    buffer: VecDeque<String>,
-}
-
-#[derive(Debug, PartialEq)]
-struct FolderListing {
-    prefix: String,
-    cursor: Option<String>,
-    done: bool,
-    /// Ranges already reported for this folder.
-    ranges: HashSet<String>,
-}
-
-/// The key being written: its claims still to resolve and the versions already written.
-#[derive(Debug, PartialEq)]
-struct KeyWork {
-    key: String,
-    claims: VecDeque<Option<Ulid>>,
-    written: Vec<Ulid>,
-}
-
-/// The bucket being written: its explicit files merged into its folder listings in key order.
-#[derive(Debug, PartialEq)]
-struct BucketWork {
-    name: String,
-    info: BucketInfo,
-    files: VecDeque<(String, Option<Ulid>)>,
-    /// Folders whose listing right is still to check.
-    prefixes: VecDeque<String>,
-    walk: FolderWalk,
-    key: Option<KeyWork>,
-}
-
-/// A pinned version and where it goes in the archive.
-#[derive(Debug, PartialEq)]
-struct Placed {
-    version: Ulid,
-    path: String,
-    renamed: bool,
-    stale: Option<Ulid>,
-}
-
-#[derive(Debug, PartialEq)]
-enum ArchiveStep {
-    Bucket(String, Vec<SelectionEntry>),
-    Folder(String),
-    Page,
-    Resolve(Option<Ulid>),
-    Read(Placed),
-    Entry(Placed),
-    Report,
-    Close,
-}
-
-type ArchiveTurn = Result<Next<Report>, SelectionError>;
-
-fn job_call(effect: JobEffect) -> IoCall {
-    Effect::Job(effect).into()
-}
-
-fn job_event(result: IoResult) -> Result<JobEvent, IoError> {
-    let event = result.event()?;
-    let got = event.label();
-    let Event::Job(event) = event else {
-        let expected = "Event::Job";
-        return Err(IoError::Unexpected { expected, got });
-    };
-    Ok(event)
-}
-
-fn unexpected_job() -> IoError {
-    IoError::Unexpected {
-        expected: "the archive event of the running step",
-        got: "another job event",
-    }
-}
-
-/// The entry status of a key no member would serve.
-fn member_status(failure: MemberFailure) -> EntryStatus {
-    let MemberRefusal::Refused { code, .. } = failure.refusal else {
-        return EntryStatus::Unavailable;
-    };
-    match code.as_deref() {
-        Some("NoSuchKey" | "NoSuchVersion" | "MethodNotAllowed") => EntryStatus::Missing,
-        Some("AccessDenied") => EntryStatus::Denied,
-        _ => EntryStatus::Unavailable,
-    }
-}
-
-/// The entry status of a failed permission check.
-fn access_status(answer: Result<(), AuthorizeError>) -> Result<(), EntryStatus> {
-    match answer {
-        Ok(()) => Ok(()),
-        Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => {
-            Err(EntryStatus::Denied)
-        }
-        Err(AuthorizeError::Storage(_) | AuthorizeError::CheckFailed(_)) => {
-            Err(EntryStatus::Unavailable)
-        }
-    }
-}
-
-fn read_check(realm_id: RealmId, auth: &AuthContext, path: &str) -> IoCall {
-    let extras = PolicyRequestExtras::rest();
-    let check = AuthorizeOperation::new(realm_id, auth, path, &Permission::READ, extras);
-    IoCall::child(check)
-}
-
 /// Starts an archive: its writer for [`WriteSelectionOperation`] and the stream of its bytes.
 #[derive(Debug, PartialEq)]
 pub struct OpenArchiveOperation;
@@ -435,6 +246,103 @@ pub struct WriteSelectionOperation {
     folder_page: usize,
     now_ms: u64,
     step: ArchiveStep,
+}
+
+/// The bucket being written: its explicit files merged into its folder listings in key order.
+#[derive(Debug, PartialEq)]
+struct BucketWork {
+    name: String,
+    info: BucketInfo,
+    files: VecDeque<(String, Option<Ulid>)>,
+    /// Folders whose listing right is still to check.
+    prefixes: VecDeque<String>,
+    walk: FolderWalk,
+    key: Option<KeyWork>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ArchiveStep {
+    Bucket(String, Vec<SelectionEntry>),
+    Folder(String),
+    Page,
+    Resolve(Option<Ulid>),
+    Read(Placed),
+    Entry(Placed),
+    Report,
+    Close,
+}
+
+type ArchiveTurn = Result<Next<Report>, SelectionError>;
+
+impl Operation for WriteSelectionOperation {
+    type Output = Report;
+    type Error = SelectionError;
+
+    fn first(&mut self) -> ArchiveTurn {
+        validate_selection(&self.entries)?;
+        self.buckets = by_bucket(std::mem::take(&mut self.entries)).into();
+        self.next_bucket()
+    }
+
+    fn next(&mut self, result: IoResult) -> ArchiveTurn {
+        match std::mem::replace(&mut self.step, ArchiveStep::Close) {
+            ArchiveStep::Bucket(name, picks) => {
+                let info = result.child::<BucketInfo, GetBucketError>()?;
+                self.bucket_read((name, picks), info)
+            }
+            ArchiveStep::Folder(prefix) => {
+                let answer = result.child::<(), AuthorizeError>()?;
+                self.folder_checked(prefix, access_status(answer))
+            }
+            ArchiveStep::Page => {
+                let page = result.child::<ObjectPage<FolderKey>, PageError>()?;
+                self.page_read(page)
+            }
+            ArchiveStep::Resolve(requested) => {
+                let pinned = result.child::<Pinned, EntryStatus>()?;
+                self.claim_resolved(requested, pinned)
+            }
+            ArchiveStep::Read(placed) => match result.child::<GetObjectResult, GetObjectError>()? {
+                Ok(read) => self.write_entry(placed, read.blob),
+                // A version that cannot be opened is reported and takes no path.
+                Err(error) => {
+                    self.add_file(Some(placed.version), read_status(&error))?;
+                    self.next_claim()
+                }
+            },
+            ArchiveStep::Entry(placed) => {
+                let JobEvent::ZipCounted { zip, result } = job_event(result)? else {
+                    return Err(unexpected_job().into());
+                };
+                self.zip = zip;
+                match result {
+                    Ok(size) => self.entry_written(placed, size),
+                    Err(ZipFailure::Source { message, .. }) => Err(SelectionError::Stream(message)),
+                    Err(ZipFailure::Sink(_) | ZipFailure::Stopped) => Err(SelectionError::Write),
+                }
+            }
+            ArchiveStep::Report => {
+                let JobEvent::ZipWritten { zip, result } = job_event(result)? else {
+                    return Err(unexpected_job().into());
+                };
+                self.zip = zip;
+                result.map_err(|_| SelectionError::Write)?;
+                self.step = ArchiveStep::Close;
+                Ok(Next::Call(job_call(JobEffect::ZipClose(self.zip()?))))
+            }
+            ArchiveStep::Close => {
+                let JobEvent::ZipClosed(closed) = job_event(result)? else {
+                    return Err(unexpected_job().into());
+                };
+                closed.map_err(|_| SelectionError::Write)?;
+                Ok(Next::Done(std::mem::take(&mut self.report)))
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl WriteSelectionOperation {
@@ -803,85 +711,6 @@ impl WriteSelectionOperation {
     }
 }
 
-impl Operation for WriteSelectionOperation {
-    type Output = Report;
-    type Error = SelectionError;
-
-    fn first(&mut self) -> ArchiveTurn {
-        validate_selection(&self.entries)?;
-        self.buckets = by_bucket(std::mem::take(&mut self.entries)).into();
-        self.next_bucket()
-    }
-
-    fn next(&mut self, result: IoResult) -> ArchiveTurn {
-        match std::mem::replace(&mut self.step, ArchiveStep::Close) {
-            ArchiveStep::Bucket(name, picks) => {
-                let info = result.child::<BucketInfo, GetBucketError>()?;
-                self.bucket_read((name, picks), info)
-            }
-            ArchiveStep::Folder(prefix) => {
-                let answer = result.child::<(), AuthorizeError>()?;
-                self.folder_checked(prefix, access_status(answer))
-            }
-            ArchiveStep::Page => {
-                let page = result.child::<ObjectPage<FolderKey>, PageError>()?;
-                self.page_read(page)
-            }
-            ArchiveStep::Resolve(requested) => {
-                let pinned = result.child::<Pinned, EntryStatus>()?;
-                self.claim_resolved(requested, pinned)
-            }
-            ArchiveStep::Read(placed) => match result.child::<GetObjectResult, GetObjectError>()? {
-                Ok(read) => self.write_entry(placed, read.blob),
-                // A version that cannot be opened is reported and takes no path.
-                Err(error) => {
-                    self.add_file(Some(placed.version), read_status(&error))?;
-                    self.next_claim()
-                }
-            },
-            ArchiveStep::Entry(placed) => {
-                let JobEvent::ZipCounted { zip, result } = job_event(result)? else {
-                    return Err(unexpected_job().into());
-                };
-                self.zip = zip;
-                match result {
-                    Ok(size) => self.entry_written(placed, size),
-                    Err(ZipFailure::Source { message, .. }) => Err(SelectionError::Stream(message)),
-                    Err(ZipFailure::Sink(_) | ZipFailure::Stopped) => Err(SelectionError::Write),
-                }
-            }
-            ArchiveStep::Report => {
-                let JobEvent::ZipWritten { zip, result } = job_event(result)? else {
-                    return Err(unexpected_job().into());
-                };
-                self.zip = zip;
-                result.map_err(|_| SelectionError::Write)?;
-                self.step = ArchiveStep::Close;
-                Ok(Next::Call(job_call(JobEffect::ZipClose(self.zip()?))))
-            }
-            ArchiveStep::Close => {
-                let JobEvent::ZipClosed(closed) = job_event(result)? else {
-                    return Err(unexpected_job().into());
-                };
-                closed.map_err(|_| SelectionError::Write)?;
-                Ok(Next::Done(std::mem::take(&mut self.report)))
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ResolveStep {
-    Access,
-    Member,
-    Route,
-    Head,
-}
-
 type ResolveTurn = Result<Next<Pinned>, EntryStatus>;
 
 /// The exact version `requested` names for the caller, or the one current now. A distributed
@@ -898,6 +727,62 @@ struct ResolveKeyOperation {
     catching_up: bool,
     stale: Option<Ulid>,
     step: ResolveStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ResolveStep {
+    Access,
+    Member,
+    Route,
+    Head,
+}
+
+impl Operation for ResolveKeyOperation {
+    type Output = Pinned;
+    type Error = EntryStatus;
+
+    /// A denied caller learns nothing about whether the key exists.
+    fn first(&mut self) -> ResolveTurn {
+        let (realm_id, node_id) = (self.node.realm_id, self.node.node_id);
+        let group_id = self.info.group_id;
+        let path = object_permission_path(realm_id, group_id, node_id, &self.bucket, &self.key);
+        Ok(Next::Call(read_check(realm_id, &self.auth, &path)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ResolveTurn {
+        match self.step {
+            ResolveStep::Access => {
+                access_status(result.child::<(), AuthorizeError>()?)?;
+                self.member_read()
+            }
+            ResolveStep::Member => match result
+                .child::<MemberRead, MemberFailure>()?
+                .map_err(member_status)?
+            {
+                MemberRead::Remote { body, stale } => Ok(Next::Done(Pinned {
+                    version: body.version().ok_or(EntryStatus::Unavailable)?,
+                    blob: Some(body.stream),
+                    stale,
+                })),
+                MemberRead::Local(range_id) => {
+                    self.stale = range_id;
+                    let binding = (self.info.distribution.as_ref()).ok_or(IoError::Unfinished)?;
+                    let route = route_read(binding, &self.key, false);
+                    self.step = ResolveStep::Route;
+                    Ok(Next::Call(IoCall::child(route)))
+                }
+            },
+            // Without records of the key's range here, a miss would prove nothing.
+            ResolveStep::Route => match result.child::<ReadRoute, GuardError>()? {
+                Ok(ReadRoute::Local { catching_up }) => {
+                    self.catching_up = catching_up;
+                    self.head()
+                }
+                Ok(ReadRoute::Holder { .. }) | Err(_) => Err(EntryStatus::Unavailable),
+            },
+            ResolveStep::Head => self.pinned(result.child()?),
+        }
+    }
 }
 
 impl ResolveKeyOperation {
@@ -970,56 +855,167 @@ impl ResolveKeyOperation {
     }
 }
 
-impl Operation for ResolveKeyOperation {
-    type Output = Pinned;
-    type Error = EntryStatus;
+/// A key a folder listing named.
+#[derive(Debug, PartialEq)]
+struct FolderKey(String);
 
-    /// A denied caller learns nothing about whether the key exists.
-    fn first(&mut self) -> ResolveTurn {
-        let (realm_id, node_id) = (self.node.realm_id, self.node.node_id);
-        let group_id = self.info.group_id;
-        let path = object_permission_path(realm_id, group_id, node_id, &self.bucket, &self.key);
-        Ok(Next::Call(read_check(realm_id, &self.auth, &path)))
+impl From<&ListedObject> for FolderKey {
+    fn from(object: &ListedObject) -> Self {
+        Self(object.head.key.clone())
     }
+}
 
-    fn next(&mut self, result: IoResult) -> ResolveTurn {
-        match self.step {
-            ResolveStep::Access => {
-                access_status(result.child::<(), AuthorizeError>()?)?;
-                self.member_read()
-            }
-            ResolveStep::Member => match result
-                .child::<MemberRead, MemberFailure>()?
-                .map_err(member_status)?
-            {
-                MemberRead::Remote { body, stale } => Ok(Next::Done(Pinned {
-                    version: body.version().ok_or(EntryStatus::Unavailable)?,
-                    blob: Some(body.stream),
-                    stale,
-                })),
-                MemberRead::Local(range_id) => {
-                    self.stale = range_id;
-                    let binding = (self.info.distribution.as_ref()).ok_or(IoError::Unfinished)?;
-                    let route = route_read(binding, &self.key, false);
-                    self.step = ResolveStep::Route;
-                    Ok(Next::Call(IoCall::child(route)))
-                }
-            },
-            // Without records of the key's range here, a miss would prove nothing.
-            ResolveStep::Route => match result.child::<ReadRoute, GuardError>()? {
-                Ok(ReadRoute::Local { catching_up }) => {
-                    self.catching_up = catching_up;
-                    self.head()
-                }
-                Ok(ReadRoute::Holder { .. }) | Err(_) => Err(EntryStatus::Unavailable),
-            },
-            ResolveStep::Head => self.pinned(result.child()?),
+impl From<RangeEntry> for FolderKey {
+    fn from(entry: RangeEntry) -> Self {
+        Self(entry.key)
+    }
+}
+
+impl PageObject for FolderKey {
+    fn key(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A version pinned for writing: its bytes when another member already sent them, and the
+/// range whose copy here answered for a coordinator that could not.
+#[derive(Debug, PartialEq)]
+struct Pinned {
+    version: Ulid,
+    blob: Option<ByteStream>,
+    stale: Option<Ulid>,
+}
+
+/// The folders of one bucket, listed one after another a page at a time.
+#[derive(Debug, Default, PartialEq)]
+struct FolderWalk {
+    folders: VecDeque<String>,
+    current: Option<FolderListing>,
+    buffer: VecDeque<String>,
+}
+
+#[derive(Debug, PartialEq)]
+struct FolderListing {
+    prefix: String,
+    cursor: Option<String>,
+    done: bool,
+    /// Ranges already reported for this folder.
+    ranges: HashSet<String>,
+}
+
+/// The key being written: its claims still to resolve and the versions already written.
+#[derive(Debug, PartialEq)]
+struct KeyWork {
+    key: String,
+    claims: VecDeque<Option<Ulid>>,
+    written: Vec<Ulid>,
+}
+
+/// A pinned version and where it goes in the archive.
+#[derive(Debug, PartialEq)]
+struct Placed {
+    version: Ulid,
+    path: String,
+    renamed: bool,
+    stale: Option<Ulid>,
+}
+
+/// Every folder above `path`, nearest first.
+fn folders(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |folder| {
+        folder.rsplit_once('/').map(|(head, _)| head)
+    })
+}
+
+/// The entries of each bucket, buckets in the order the request first names them.
+fn by_bucket(entries: Vec<SelectionEntry>) -> Vec<(String, Vec<SelectionEntry>)> {
+    let mut order: Vec<(String, Vec<SelectionEntry>)> = Vec::new();
+    let mut index = HashMap::new();
+    for entry in entries {
+        let bucket = entry.bucket().to_string();
+        let at = *index.entry(bucket.clone()).or_insert_with(|| {
+            order.push((bucket, Vec::new()));
+            order.len() - 1
+        });
+        order[at].1.push(entry);
+    }
+    order
+}
+
+fn file_row(bucket: &str, key: &str, version: Option<Ulid>, status: EntryStatus) -> ReportRow {
+    ReportRow {
+        bucket: bucket.to_string(),
+        key: Some(key.to_string()),
+        prefix: None,
+        version_id: version.map(|version| version.to_string()),
+        range_id: None,
+        path: None,
+        status,
+    }
+}
+
+fn folder_row(bucket: &str, prefix: &str, range_id: Option<String>) -> ReportRow {
+    ReportRow {
+        bucket: bucket.to_string(),
+        key: None,
+        prefix: Some(prefix.to_string()),
+        version_id: None,
+        range_id,
+        path: None,
+        status: EntryStatus::Unavailable,
+    }
+}
+
+fn job_call(effect: JobEffect) -> IoCall {
+    Effect::Job(effect).into()
+}
+
+fn job_event(result: IoResult) -> Result<JobEvent, IoError> {
+    let event = result.event()?;
+    let got = event.label();
+    let Event::Job(event) = event else {
+        let expected = "Event::Job";
+        return Err(IoError::Unexpected { expected, got });
+    };
+    Ok(event)
+}
+
+fn unexpected_job() -> IoError {
+    IoError::Unexpected {
+        expected: "the archive event of the running step",
+        got: "another job event",
+    }
+}
+
+/// The entry status of a key no member would serve.
+fn member_status(failure: MemberFailure) -> EntryStatus {
+    let MemberRefusal::Refused { code, .. } = failure.refusal else {
+        return EntryStatus::Unavailable;
+    };
+    match code.as_deref() {
+        Some("NoSuchKey" | "NoSuchVersion" | "MethodNotAllowed") => EntryStatus::Missing,
+        Some("AccessDenied") => EntryStatus::Denied,
+        _ => EntryStatus::Unavailable,
+    }
+}
+
+/// The entry status of a failed permission check.
+fn access_status(answer: Result<(), AuthorizeError>) -> Result<(), EntryStatus> {
+    match answer {
+        Ok(()) => Ok(()),
+        Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => {
+            Err(EntryStatus::Denied)
+        }
+        Err(AuthorizeError::Storage(_) | AuthorizeError::CheckFailed(_)) => {
+            Err(EntryStatus::Unavailable)
         }
     }
 }
 
-fn locked(error: &ConversionError) -> bool {
-    matches!(error, ConversionError::BucketKey(BucketKeyError::Locked(_)))
+fn read_check(realm_id: RealmId, auth: &AuthContext, path: &str) -> IoCall {
+    let extras = PolicyRequestExtras::rest();
+    let check = AuthorizeOperation::new(realm_id, auth, path, &Permission::READ, extras);
+    IoCall::child(check)
 }
 
 /// A reference version that cannot prove its recorded bytes is unavailable, never read anew.
@@ -1035,6 +1031,10 @@ fn read_status(error: &GetObjectError) -> EntryStatus {
         GetObjectError::ConversionError(error) if locked(error) => EntryStatus::Locked,
         _ => EntryStatus::Unavailable,
     }
+}
+
+fn locked(error: &ConversionError) -> bool {
+    matches!(error, ConversionError::BucketKey(BucketKeyError::Locked(_)))
 }
 
 #[cfg(test)]
