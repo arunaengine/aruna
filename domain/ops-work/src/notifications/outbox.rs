@@ -34,17 +34,21 @@ pub const OUTBOX_BATCH_SIZE: usize = 512;
 pub const DELIVERY_RETRY_AFTER: Duration = Duration::from_secs(30);
 pub(crate) const OUTBOX_RETENTION_MS: u64 = 48 * 60 * 60 * 1000;
 
-/// One page of outbox rows on its way to the holders.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Page {
-    has_more: bool,
-    records: Vec<(Key, NotificationOutboxRecord)>,
-    local: Vec<(Key, NotificationRecord)>,
-    /// Held local records by realm, each queued against its own realm config.
-    held: VecDeque<(RealmId, Vec<NotificationRecord>)>,
-    /// Whether a realm's queue failed, so the local rows stay for the next run.
-    unqueued: bool,
-    remote: VecDeque<(NodeId, Vec<NotificationRecord>, Vec<Key>)>,
+type Turn = Result<Next<Option<Duration>>, IoError>;
+
+/// One drain run outside any transaction, page by page, so a dead holder hides no healthy record.
+/// Local records go to the inbox, others to their holder once per run; rows stay until
+/// delivered, expired ones are dropped. The output is when the drain runs again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrainOutboxOperation {
+    local: Option<NodeId>,
+    now_ms: u64,
+    state: DrainState,
+    start_after: Option<Key>,
+    configs: BTreeMap<RealmId, Option<RealmConfigDocument>>,
+    failed_holders: BTreeSet<NodeId>,
+    retry: bool,
+    page: Page,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -69,21 +73,71 @@ enum DrainState {
     Head,
 }
 
-type Turn = Result<Next<Option<Duration>>, IoError>;
+/// One page of outbox rows on its way to the holders.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Page {
+    has_more: bool,
+    records: Vec<(Key, NotificationOutboxRecord)>,
+    local: Vec<(Key, NotificationRecord)>,
+    /// Held local records by realm, each queued against its own realm config.
+    held: VecDeque<(RealmId, Vec<NotificationRecord>)>,
+    /// Whether a realm's queue failed, so the local rows stay for the next run.
+    unqueued: bool,
+    remote: VecDeque<(NodeId, Vec<NotificationRecord>, Vec<Key>)>,
+}
 
-/// One drain run outside any transaction, page by page, so a dead holder hides no healthy record.
-/// Local records go to the inbox, others to their holder once per run; rows stay until
-/// delivered, expired ones are dropped. The output is when the drain runs again.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DrainOutboxOperation {
-    local: Option<NodeId>,
-    now_ms: u64,
-    state: DrainState,
-    start_after: Option<Key>,
-    configs: BTreeMap<RealmId, Option<RealmConfigDocument>>,
-    failed_holders: BTreeSet<NodeId>,
-    retry: bool,
-    page: Page,
+impl Operation for DrainOutboxOperation {
+    type Output = Option<Duration>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Turn {
+        if self.local.is_none() {
+            warn!("Cannot drain notification outbox without net handle");
+            return Ok(Next::Done(Some(DELIVERY_RETRY_AFTER)));
+        }
+        self.read_page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match (std::mem::take(&mut self.state), result) {
+            (DrainState::Page, IoResult::Page { rows, .. }) => self.page_read(rows),
+            (DrainState::Expire, IoResult::Event(event)) => {
+                self.deleted(*event)?;
+                self.read_configs()
+            }
+            (DrainState::Configs { realms }, IoResult::Values(values)) => {
+                self.configs_read(realms, values)
+            }
+            (DrainState::Upsert, result) => {
+                self.upserted(result.child::<InboxWriteOutcome, InboxError>()?)
+            }
+            (DrainState::Wake { held }, IoResult::Event(event))
+                if matches!(*event, Event::Net(NetEvent::InboxWoken)) =>
+            {
+                self.run_enqueue(held)
+            }
+            (DrainState::Enqueue, result) => self.enqueued(result.child::<(), EnqueueError>()?),
+            (DrainState::DeleteLocal | DrainState::DeleteRemote, IoResult::Event(event)) => {
+                self.deleted(*event)?;
+                self.next_remote()
+            }
+            (DrainState::Remote { holder, keys }, IoResult::Event(event)) => match *event {
+                Event::Net(NetEvent::Notification(answer)) => self.answered(holder, keys, answer),
+                other => Err(unexpected_event("NetEvent::Notification", &other)),
+            },
+            (DrainState::Head, IoResult::Event(event)) => match *event {
+                Event::Storage(StorageEvent::IterResult { values, .. }) => {
+                    Ok(Next::Done(head_rearm(values)))
+                }
+                Event::Storage(StorageEvent::Error { error }) => {
+                    warn!(%error, "Failed to check for notification outbox records appended during drain");
+                    Ok(Next::Done(Some(DELIVERY_RETRY_AFTER)))
+                }
+                other => Err(unexpected_event("StorageEvent::IterResult", &other)),
+            },
+            (_, other) => Err(unexpected("an outbox drain result", &other)),
+        }
+    }
 }
 
 impl DrainOutboxOperation {
@@ -390,104 +444,6 @@ impl DrainOutboxOperation {
     }
 }
 
-/// The check for rows appended during the run, sent as an effect.
-fn head_call() -> IoCall {
-    IoCall::from(Effect::Storage(StorageEffect::Iter {
-        key_space: NOTIFICATION_OUTBOX_KEYSPACE,
-        prefix: None,
-        start: None,
-        limit: 2,
-        txn_id: None,
-    }))
-}
-
-/// Decodes one page read with one row more than `limit`; a malformed row stays for recovery.
-fn decode_page(
-    values: Vec<(Key, Value)>,
-    limit: usize,
-) -> (Vec<(Key, NotificationOutboxRecord)>, bool, Option<Key>) {
-    let has_more = values.len() > limit;
-    let page: Vec<_> = values.into_iter().take(limit).collect();
-    let next = page.last().map(|(key, _)| key.clone());
-    let records = (page.into_iter())
-        .filter_map(|(key, value)| match NotificationOutboxRecord::from_bytes(&value) {
-            Ok(record) => Some((key, record)),
-            Err(error) => {
-                warn!(%error, key = ?key.as_ref(), "Retaining malformed notification outbox record for recovery");
-                None
-            }
-        })
-        .collect();
-    (records, has_more, next)
-}
-
-/// When the drain runs again after a clean run: at once while records wait, later while only
-/// malformed rows wait, never while the outbox is empty.
-fn head_rearm(values: Vec<(Key, Value)>) -> Option<Duration> {
-    let (records, has_more, _) = decode_page(values, 1);
-    if !records.is_empty() {
-        Some(Duration::ZERO)
-    } else if has_more {
-        Some(DELIVERY_RETRY_AFTER)
-    } else {
-        None
-    }
-}
-
-impl Operation for DrainOutboxOperation {
-    type Output = Option<Duration>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Turn {
-        if self.local.is_none() {
-            warn!("Cannot drain notification outbox without net handle");
-            return Ok(Next::Done(Some(DELIVERY_RETRY_AFTER)));
-        }
-        self.read_page()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match (std::mem::take(&mut self.state), result) {
-            (DrainState::Page, IoResult::Page { rows, .. }) => self.page_read(rows),
-            (DrainState::Expire, IoResult::Event(event)) => {
-                self.deleted(*event)?;
-                self.read_configs()
-            }
-            (DrainState::Configs { realms }, IoResult::Values(values)) => {
-                self.configs_read(realms, values)
-            }
-            (DrainState::Upsert, result) => {
-                self.upserted(result.child::<InboxWriteOutcome, InboxError>()?)
-            }
-            (DrainState::Wake { held }, IoResult::Event(event))
-                if matches!(*event, Event::Net(NetEvent::InboxWoken)) =>
-            {
-                self.run_enqueue(held)
-            }
-            (DrainState::Enqueue, result) => self.enqueued(result.child::<(), EnqueueError>()?),
-            (DrainState::DeleteLocal | DrainState::DeleteRemote, IoResult::Event(event)) => {
-                self.deleted(*event)?;
-                self.next_remote()
-            }
-            (DrainState::Remote { holder, keys }, IoResult::Event(event)) => match *event {
-                Event::Net(NetEvent::Notification(answer)) => self.answered(holder, keys, answer),
-                other => Err(unexpected_event("NetEvent::Notification", &other)),
-            },
-            (DrainState::Head, IoResult::Event(event)) => match *event {
-                Event::Storage(StorageEvent::IterResult { values, .. }) => {
-                    Ok(Next::Done(head_rearm(values)))
-                }
-                Event::Storage(StorageEvent::Error { error }) => {
-                    warn!(%error, "Failed to check for notification outbox records appended during drain");
-                    Ok(Next::Done(Some(DELIVERY_RETRY_AFTER)))
-                }
-                other => Err(unexpected_event("StorageEvent::IterResult", &other)),
-            },
-            (_, other) => Err(unexpected("an outbox drain result", &other)),
-        }
-    }
-}
-
 /// Finds whether the outbox holds rows and, when asked to, arms the drain timer for them. It
 /// only shortens a pending deadline, never pushes it later. The output is whether rows wait.
 #[derive(Debug, PartialEq)]
@@ -495,24 +451,6 @@ pub struct RestoreOutboxOperation {
     shorten: Option<Duration>,
     /// Whether the scan found rows and the timer is being armed.
     arming: bool,
-}
-
-impl RestoreOutboxOperation {
-    /// Arms the drain timer within `after` when rows wait.
-    pub fn shorten(after: Duration) -> Self {
-        Self {
-            shorten: Some(after),
-            arming: false,
-        }
-    }
-
-    /// Only reports whether rows wait; the caller decides how to arm the timer.
-    pub fn probe() -> Self {
-        Self {
-            shorten: None,
-            arming: false,
-        }
-    }
 }
 
 impl Operation for RestoreOutboxOperation {
@@ -547,6 +485,68 @@ impl Operation for RestoreOutboxOperation {
             (_, other) => Err(unexpected("an outbox page or a timer", &other)),
         }
     }
+}
+
+impl RestoreOutboxOperation {
+    /// Arms the drain timer within `after` when rows wait.
+    pub fn shorten(after: Duration) -> Self {
+        Self {
+            shorten: Some(after),
+            arming: false,
+        }
+    }
+
+    /// Only reports whether rows wait; the caller decides how to arm the timer.
+    pub fn probe() -> Self {
+        Self {
+            shorten: None,
+            arming: false,
+        }
+    }
+}
+
+/// The check for rows appended during the run, sent as an effect.
+fn head_call() -> IoCall {
+    IoCall::from(Effect::Storage(StorageEffect::Iter {
+        key_space: NOTIFICATION_OUTBOX_KEYSPACE,
+        prefix: None,
+        start: None,
+        limit: 2,
+        txn_id: None,
+    }))
+}
+
+/// When the drain runs again after a clean run: at once while records wait, later while only
+/// malformed rows wait, never while the outbox is empty.
+fn head_rearm(values: Vec<(Key, Value)>) -> Option<Duration> {
+    let (records, has_more, _) = decode_page(values, 1);
+    if !records.is_empty() {
+        Some(Duration::ZERO)
+    } else if has_more {
+        Some(DELIVERY_RETRY_AFTER)
+    } else {
+        None
+    }
+}
+
+/// Decodes one page read with one row more than `limit`; a malformed row stays for recovery.
+fn decode_page(
+    values: Vec<(Key, Value)>,
+    limit: usize,
+) -> (Vec<(Key, NotificationOutboxRecord)>, bool, Option<Key>) {
+    let has_more = values.len() > limit;
+    let page: Vec<_> = values.into_iter().take(limit).collect();
+    let next = page.last().map(|(key, _)| key.clone());
+    let records = (page.into_iter())
+        .filter_map(|(key, value)| match NotificationOutboxRecord::from_bytes(&value) {
+            Ok(record) => Some((key, record)),
+            Err(error) => {
+                warn!(%error, key = ?key.as_ref(), "Retaining malformed notification outbox record for recovery");
+                None
+            }
+        })
+        .collect();
+    (records, has_more, next)
 }
 
 #[cfg(test)]
