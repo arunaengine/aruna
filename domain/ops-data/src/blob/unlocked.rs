@@ -30,13 +30,6 @@ use crate::s3::object::delete::{
     DeleteObjectError, DeleteObjectInput, DeleteObjectOperation, DeleteObjectResult,
 };
 
-#[derive(Debug, PartialEq)]
-enum PromoteStep {
-    Page,
-    Promote(ArchiveKey),
-    Drop,
-}
-
 type PromoteTurn = Result<Next<usize>, PromoteError>;
 
 /// Promotes every pending archive sealed with `key`, one page of pending rows at a time. Run it
@@ -50,6 +43,39 @@ pub struct PromoteUnlockedOperation {
     rows: VecDeque<(Key, Value)>,
     step: PromoteStep,
     promoted: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum PromoteStep {
+    Page,
+    Promote(ArchiveKey),
+    Drop,
+}
+
+impl Operation for PromoteUnlockedOperation {
+    type Output = usize;
+    type Error = PromoteError;
+
+    fn first(&mut self) -> PromoteTurn {
+        let page = self.pages.call();
+        self.call(PromoteStep::Page, page)
+    }
+
+    fn next(&mut self, result: IoResult) -> PromoteTurn {
+        match std::mem::replace(&mut self.step, PromoteStep::Page) {
+            PromoteStep::Page => {
+                self.rows = self.pages.take(result)?.into();
+                self.next_row()
+            }
+            PromoteStep::Promote(archive) => {
+                self.promoted(archive, result.child::<Promotion, PromoteError>()?)
+            }
+            PromoteStep::Drop => {
+                result.child::<usize, PromoteError>()??;
+                self.next_row()
+            }
+        }
+    }
 }
 
 impl PromoteUnlockedOperation {
@@ -122,41 +148,6 @@ impl PromoteUnlockedOperation {
     }
 }
 
-impl Operation for PromoteUnlockedOperation {
-    type Output = usize;
-    type Error = PromoteError;
-
-    fn first(&mut self) -> PromoteTurn {
-        let page = self.pages.call();
-        self.call(PromoteStep::Page, page)
-    }
-
-    fn next(&mut self, result: IoResult) -> PromoteTurn {
-        match std::mem::replace(&mut self.step, PromoteStep::Page) {
-            PromoteStep::Page => {
-                self.rows = self.pages.take(result)?.into();
-                self.next_row()
-            }
-            PromoteStep::Promote(archive) => {
-                self.promoted(archive, result.child::<Promotion, PromoteError>()?)
-            }
-            PromoteStep::Drop => {
-                result.child::<usize, PromoteError>()??;
-                self.next_row()
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DropStep {
-    Claim,
-    Record,
-    Owners,
-    Version(VersionKey),
-    Delete,
-}
-
 type DropTurn = Result<Next<usize>, PromoteError>;
 
 /// Quarantines a received archive whose content was rejected and deletes the versions that use
@@ -175,6 +166,53 @@ pub struct DropReceivedOperation {
     dropped: usize,
     /// What the previous pass over the owners had dropped.
     before: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum DropStep {
+    Claim,
+    Record,
+    Owners,
+    Version(VersionKey),
+    Delete,
+}
+
+impl Operation for DropReceivedOperation {
+    type Output = usize;
+    type Error = PromoteError;
+
+    fn first(&mut self) -> DropTurn {
+        if let Some(claimed) = self.claimed {
+            return self.write_record(claimed);
+        }
+        let read = read_row(PENDING_CLAIM_KEYSPACE, self.archive.to_bytes());
+        self.call(DropStep::Claim, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> DropTurn {
+        match std::mem::replace(&mut self.step, DropStep::Owners) {
+            DropStep::Claim => self.claim_read(result.value()?),
+            DropStep::Record => {
+                result.done()?;
+                self.list_owners()
+            }
+            DropStep::Owners => {
+                self.owners_listed(result.child::<Vec<VersionKey>, PromoteError>()?)
+            }
+            DropStep::Version(version) => self.version_read(version, values::<2>(result)?),
+            DropStep::Delete => {
+                result
+                    .child::<DeleteObjectResult, DeleteObjectError>()?
+                    .map_err(|error| PromoteError::Dropped(error.to_string()))?;
+                self.dropped += 1;
+                self.next_owner()
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl DropReceivedOperation {
@@ -317,54 +355,10 @@ impl DropReceivedOperation {
     }
 }
 
-impl Operation for DropReceivedOperation {
-    type Output = usize;
-    type Error = PromoteError;
-
-    fn first(&mut self) -> DropTurn {
-        if let Some(claimed) = self.claimed {
-            return self.write_record(claimed);
-        }
-        let read = read_row(PENDING_CLAIM_KEYSPACE, self.archive.to_bytes());
-        self.call(DropStep::Claim, read)
-    }
-
-    fn next(&mut self, result: IoResult) -> DropTurn {
-        match std::mem::replace(&mut self.step, DropStep::Owners) {
-            DropStep::Claim => self.claim_read(result.value()?),
-            DropStep::Record => {
-                result.done()?;
-                self.list_owners()
-            }
-            DropStep::Owners => {
-                self.owners_listed(result.child::<Vec<VersionKey>, PromoteError>()?)
-            }
-            DropStep::Version(version) => self.version_read(version, values::<2>(result)?),
-            DropStep::Delete => {
-                result
-                    .child::<DeleteObjectResult, DeleteObjectError>()?
-                    .map_err(|error| PromoteError::Dropped(error.to_string()))?;
-                self.dropped += 1;
-                self.next_owner()
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-}
-
 /// Whether this node holds an active unlock of `key`. A node that cannot tell holds none.
 #[derive(Debug, PartialEq)]
 pub struct KeyUnlockedOperation {
     key: BucketKeyRef,
-}
-
-impl KeyUnlockedOperation {
-    pub fn new(key: BucketKeyRef) -> Self {
-        Self { key }
-    }
 }
 
 impl Operation for KeyUnlockedOperation {
@@ -389,6 +383,12 @@ impl Operation for KeyUnlockedOperation {
             _ => false,
         };
         Ok(Next::Done(unlocked))
+    }
+}
+
+impl KeyUnlockedOperation {
+    pub fn new(key: BucketKeyRef) -> Self {
+        Self { key }
     }
 }
 
