@@ -256,38 +256,6 @@ pub fn summarize(
     }
 }
 
-/// The record's open transfers and deletion; this node's fences are added by the reader.
-fn lifecycle(snapshot: &DistributionSnapshot) -> LifecycleStatus {
-    let transfers = (snapshot.lifecycle.transfers.iter())
-        .map(|open| TransferStatus {
-            transfer_id: open.transfer_id,
-            range_id: open.range_id,
-            from: open.from,
-            to: open.to,
-            epoch: open.epoch,
-            role: open.role,
-            fenced: open.fenced.is_some(),
-            completed: open.completed.is_some(),
-        })
-        .collect();
-    let deletion = snapshot
-        .lifecycle
-        .deletion
-        .as_ref()
-        .map(|deletion| DeletionStatus {
-            committed: deletion.committed,
-            fenced: deletion.fenced.clone(),
-            waiting: (snapshot.coordinators().into_iter())
-                .filter(|coordinator| !deletion.fenced.contains(coordinator))
-                .collect(),
-        });
-    LifecycleStatus {
-        transfers,
-        deletion,
-        ..LifecycleStatus::default()
-    }
-}
-
 /// Reach from heartbeat ages and wall receive times: this node always, others with a fresh
 /// heartbeat.
 pub fn heartbeat_reach(
@@ -325,15 +293,6 @@ impl Reach {
     }
 }
 
-fn record_read(set_id: Ulid) -> IoCall {
-    read_row(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec())
-}
-
-fn decode_view(stored: Option<Value>) -> Result<Option<DistributionView>, StatusError> {
-    let view = stored.map(|value| DistributionView::from_bytes(value.as_ref()));
-    Ok(view.transpose()?)
-}
-
 /// This node's record of the set, if it holds one.
 #[derive(Debug, PartialEq)]
 pub struct ReadViewOperation {
@@ -353,14 +312,6 @@ impl Operation for ReadViewOperation {
     }
 }
 
-/// What the pending call of a status read answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StatusStep {
-    View,
-    Config,
-    Fence,
-}
-
 /// The status of a set this node holds the record of.
 #[derive(Debug, PartialEq)]
 pub struct ReadStatusOperation {
@@ -372,33 +323,12 @@ pub struct ReadStatusOperation {
     status: Option<DistributionStatus>,
 }
 
-impl ReadStatusOperation {
-    pub(super) fn new(realm_id: RealmId, set_id: Ulid, heard: Heard) -> Self {
-        Self {
-            realm_id,
-            set_id,
-            heard,
-            step: StatusStep::View,
-            view: None,
-            status: None,
-        }
-    }
-
-    /// Summarizes the record; a publisher removed from the realm accepts no change, reachable
-    /// or not, and a config this node cannot read counts as removing it.
-    fn summarized(&mut self, config: Option<RealmConfigDocument>) -> Option<IoCall> {
-        let view = self.view.take()?;
-        let publisher = view.snapshot().root.publisher;
-        let eligible = config
-            .and_then(|config| config.sync_eligible_nodes().ok())
-            .is_some_and(|nodes| nodes.contains(&publisher));
-        let heard = self.heard.clone();
-        let reach = heartbeat_reach(heard.local, heard.nodes);
-        self.status = Some(summarize(self.realm_id, &view, reach, eligible));
-        let key = LocalFence::key(self.set_id);
-        let read = read_row(DISTRIBUTION_FENCE_KEYSPACE, key);
-        Some(outside_call(read))
-    }
+/// What the pending call of a status read answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusStep {
+    View,
+    Config,
+    Fence,
 }
 
 impl Operation for ReadStatusOperation {
@@ -442,6 +372,48 @@ impl Operation for ReadStatusOperation {
     }
 }
 
+impl ReadStatusOperation {
+    pub(super) fn new(realm_id: RealmId, set_id: Ulid, heard: Heard) -> Self {
+        Self {
+            realm_id,
+            set_id,
+            heard,
+            step: StatusStep::View,
+            view: None,
+            status: None,
+        }
+    }
+
+    /// Summarizes the record; a publisher removed from the realm accepts no change, reachable
+    /// or not, and a config this node cannot read counts as removing it.
+    fn summarized(&mut self, config: Option<RealmConfigDocument>) -> Option<IoCall> {
+        let view = self.view.take()?;
+        let publisher = view.snapshot().root.publisher;
+        let eligible = config
+            .and_then(|config| config.sync_eligible_nodes().ok())
+            .is_some_and(|nodes| nodes.contains(&publisher));
+        let heard = self.heard.clone();
+        let reach = heartbeat_reach(heard.local, heard.nodes);
+        self.status = Some(summarize(self.realm_id, &view, reach, eligible));
+        let key = LocalFence::key(self.set_id);
+        let read = read_row(DISTRIBUTION_FENCE_KEYSPACE, key);
+        Some(outside_call(read))
+    }
+}
+
+/// Adds this node's search index progress and, for the ranges it coordinates, what it still
+/// owes each member. Both are hints, so a failed read leaves them out.
+#[derive(Debug, PartialEq)]
+pub struct AddProgressOperation {
+    status: DistributionStatus,
+    local: Option<NodeId>,
+    has_indexes: bool,
+    step: ProgressStep,
+    fills: VecDeque<FillSlot>,
+    current: Option<FillSlot>,
+    set_snapshot: Option<(DistributionSnapshot, Ulid)>,
+}
+
 /// What the pending call of [`AddProgressOperation`] answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProgressStep {
@@ -458,17 +430,46 @@ struct FillSlot {
     fill: usize,
 }
 
-/// Adds this node's search index progress and, for the ranges it coordinates, what it still
-/// owes each member. Both are hints, so a failed read leaves them out.
-#[derive(Debug, PartialEq)]
-pub struct AddProgressOperation {
-    status: DistributionStatus,
-    local: Option<NodeId>,
-    has_indexes: bool,
-    step: ProgressStep,
-    fills: VecDeque<FillSlot>,
-    current: Option<FillSlot>,
-    set_snapshot: Option<(DistributionSnapshot, Ulid)>,
+impl Operation for AddProgressOperation {
+    type Output = DistributionStatus;
+    type Error = StatusError;
+
+    fn first(&mut self) -> Result<Next<DistributionStatus>, StatusError> {
+        if !self.has_indexes {
+            return Ok(Next::Call(self.read_view()));
+        }
+        let progress = RangeProgressOperation::new(&self.status.bucket);
+        Ok(Next::Call(IoCall::child(progress)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<DistributionStatus>, StatusError> {
+        match self.step {
+            ProgressStep::Index => {
+                let progress = result.child::<BTreeMap<Ulid, IndexProgress>, FeedError>()?;
+                let progress = progress.unwrap_or_default();
+                for range in &mut self.status.ranges {
+                    range.search_index = progress.get(&range.range_id).copied();
+                }
+                Ok(Next::Call(self.read_view()))
+            }
+            ProgressStep::View => {
+                let view = result.child::<Option<DistributionView>, StatusError>()?;
+                Ok(match view {
+                    Ok(view) => self.view_read(view),
+                    Err(_) => self.finished(),
+                })
+            }
+            ProgressStep::Lag => Ok(match result.child::<(LagMap, bool), RecordError>()? {
+                Ok(lag) => self.lag_read(lag),
+                Err(_) => self.finished(),
+            }),
+            ProgressStep::Cursor => {
+                let cursor = result.child::<Option<BootstrapCursor>, BootstrapError>()?;
+                self.cursor_read(cursor.ok().flatten());
+                Ok(self.next_fill())
+            }
+        }
+    }
 }
 
 impl AddProgressOperation {
@@ -580,46 +581,45 @@ impl AddProgressOperation {
     }
 }
 
-impl Operation for AddProgressOperation {
-    type Output = DistributionStatus;
-    type Error = StatusError;
-
-    fn first(&mut self) -> Result<Next<DistributionStatus>, StatusError> {
-        if !self.has_indexes {
-            return Ok(Next::Call(self.read_view()));
-        }
-        let progress = RangeProgressOperation::new(&self.status.bucket);
-        Ok(Next::Call(IoCall::child(progress)))
+/// The record's open transfers and deletion; this node's fences are added by the reader.
+fn lifecycle(snapshot: &DistributionSnapshot) -> LifecycleStatus {
+    let transfers = (snapshot.lifecycle.transfers.iter())
+        .map(|open| TransferStatus {
+            transfer_id: open.transfer_id,
+            range_id: open.range_id,
+            from: open.from,
+            to: open.to,
+            epoch: open.epoch,
+            role: open.role,
+            fenced: open.fenced.is_some(),
+            completed: open.completed.is_some(),
+        })
+        .collect();
+    let deletion = snapshot
+        .lifecycle
+        .deletion
+        .as_ref()
+        .map(|deletion| DeletionStatus {
+            committed: deletion.committed,
+            fenced: deletion.fenced.clone(),
+            waiting: (snapshot.coordinators().into_iter())
+                .filter(|coordinator| !deletion.fenced.contains(coordinator))
+                .collect(),
+        });
+    LifecycleStatus {
+        transfers,
+        deletion,
+        ..LifecycleStatus::default()
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<DistributionStatus>, StatusError> {
-        match self.step {
-            ProgressStep::Index => {
-                let progress = result.child::<BTreeMap<Ulid, IndexProgress>, FeedError>()?;
-                let progress = progress.unwrap_or_default();
-                for range in &mut self.status.ranges {
-                    range.search_index = progress.get(&range.range_id).copied();
-                }
-                Ok(Next::Call(self.read_view()))
-            }
-            ProgressStep::View => {
-                let view = result.child::<Option<DistributionView>, StatusError>()?;
-                Ok(match view {
-                    Ok(view) => self.view_read(view),
-                    Err(_) => self.finished(),
-                })
-            }
-            ProgressStep::Lag => Ok(match result.child::<(LagMap, bool), RecordError>()? {
-                Ok(lag) => self.lag_read(lag),
-                Err(_) => self.finished(),
-            }),
-            ProgressStep::Cursor => {
-                let cursor = result.child::<Option<BootstrapCursor>, BootstrapError>()?;
-                self.cursor_read(cursor.ok().flatten());
-                Ok(self.next_fill())
-            }
-        }
-    }
+fn record_read(set_id: Ulid) -> IoCall {
+    read_row(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec())
+}
+
+fn decode_view(stored: Option<Value>) -> Result<Option<DistributionView>, StatusError> {
+    let view = stored.map(|value| DistributionView::from_bytes(value.as_ref()));
+    Ok(view.transpose()?)
 }
 
 #[cfg(test)]
