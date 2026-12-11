@@ -39,38 +39,6 @@ use aruna_core::metadata::api::{
 type Backlinks = (BacklinkPage, LinkBudget);
 type PendingRecords = HashMap<GroupId, Vec<MetadataRegistryRecord>>;
 
-/// The page of one target IRI the preflight reads and what it found on it so far.
-#[derive(Debug, PartialEq)]
-struct IriWalk {
-    iri: String,
-    content_w3ids: BTreeSet<String>,
-    after: Option<Ulid>,
-    found: usize,
-}
-
-#[derive(Debug, PartialEq)]
-enum LocalStage {
-    Start,
-    Aliases,
-    Backlinks(IriWalk),
-    Records(IriWalk, BacklinkPage),
-    Readable(IriWalk, BacklinkPage, Vec<Ulid>),
-    Freshness(Vec<MetadataRegistryRecord>),
-    Pending(IriFreshness),
-    Queued(IriFreshness, bool),
-    Dead(IriFreshness, bool),
-    Titles(Box<Titling>),
-}
-
-/// The page this node answers once its documents' titles are read.
-#[derive(Debug, PartialEq)]
-struct Titling {
-    selected: Vec<(String, Ulid)>,
-    saturated: bool,
-    freshness: (IriFreshness, bool, bool),
-    documents: Vec<Ulid>,
-}
-
 /// One node's preflight. Each object yields its first `limit + 1` visible documents or ends,
 /// which covers every reference of the page prefix; a lookup over the budget fails instead of
 /// scanning.
@@ -90,6 +58,38 @@ pub struct LocalPreflightOperation {
     hidden: BTreeSet<String>,
     visible: BTreeSet<(String, Ulid)>,
     stage: LocalStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalStage {
+    Start,
+    Aliases,
+    Backlinks(IriWalk),
+    Records(IriWalk, BacklinkPage),
+    Readable(IriWalk, BacklinkPage, Vec<Ulid>),
+    Freshness(Vec<MetadataRegistryRecord>),
+    Pending(IriFreshness),
+    Queued(IriFreshness, bool),
+    Dead(IriFreshness, bool),
+    Titles(Box<Titling>),
+}
+
+/// The page of one target IRI the preflight reads and what it found on it so far.
+#[derive(Debug, PartialEq)]
+struct IriWalk {
+    iri: String,
+    content_w3ids: BTreeSet<String>,
+    after: Option<Ulid>,
+    found: usize,
+}
+
+/// The page this node answers once its documents' titles are read.
+#[derive(Debug, PartialEq)]
+struct Titling {
+    selected: Vec<(String, Ulid)>,
+    saturated: bool,
+    freshness: (IriFreshness, bool, bool),
+    documents: Vec<Ulid>,
 }
 
 /// The preflight of `request` on this node for a caller with `auth`; `s3_endpoint` is this
@@ -119,6 +119,134 @@ pub fn references_preflight_local(
 }
 
 type LocalTurn = Result<Next<ReferenceNodeExecution>, MetadataApiError>;
+
+impl Operation for LocalPreflightOperation {
+    type Output = ReferenceNodeExecution;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> LocalTurn {
+        let request = &self.request;
+        if request.targets.len() > MAX_TARGET_VERSIONS
+            || request.limit == 0
+            || request.limit > MAX_PAGINATION_DEPTH
+        {
+            return Err(MetadataApiError::BadRequest);
+        }
+        let auth = self.auth.as_ref().ok_or(MetadataApiError::Unauthorized)?;
+        if auth.realm_id != self.realm_id {
+            return Err(MetadataApiError::Forbidden);
+        }
+        let lookups: Vec<_> = (request.targets.iter())
+            .filter(|target| target.location().is_none())
+            .map(|target| ResolvePathsOperation::new(target.content_hash))
+            .collect();
+        if lookups.is_empty() {
+            return self.aliased(Vec::new());
+        }
+        self.stage = LocalStage::Aliases;
+        Ok(Next::Call(children(lookups)))
+    }
+
+    fn next(&mut self, result: IoResult) -> LocalTurn {
+        match std::mem::replace(&mut self.stage, LocalStage::Start) {
+            LocalStage::Start => Err(MetadataApiError::Internal(
+                "preflight not started".to_string(),
+            )),
+            LocalStage::Aliases => {
+                let found = child_results::<Vec<HashIndex>, ResolvePathsError>(result)?;
+                let aliases = (found.into_iter())
+                    .map(|found| {
+                        found
+                            .and_then(Result::ok)
+                            .ok_or(MetadataApiError::ServiceUnavailable)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.aliased(aliases)
+            }
+            LocalStage::Backlinks(walk) => {
+                let (page, left) =
+                    (result.child::<Backlinks, BacklinkError>()?).map_err(unavailable)?;
+                self.budget = left;
+                self.page_records(walk, page)
+            }
+            LocalStage::Records(walk, page) => {
+                let unknown: Vec<_> = (page.documents.keys())
+                    .filter(|document_id| !self.records.contains_key(document_id))
+                    .copied()
+                    .collect();
+                let loaded =
+                    child_results::<Option<MetadataRegistryRecord>, LiveRecordsError>(result)?;
+                for (document_id, record) in unknown.into_iter().zip(loaded) {
+                    let record = record.ok_or(MetadataApiError::ServiceUnavailable)??;
+                    self.records.insert(document_id, record);
+                }
+                self.page_readable(walk, page)
+            }
+            LocalStage::Readable(walk, page, unchecked) => {
+                let checked = child_results::<(), MetadataApiError>(result)?;
+                for (document_id, allowed) in unchecked.into_iter().zip(checked) {
+                    let allowed = matches!(allowed, Some(Ok(())));
+                    self.readable.insert(document_id, allowed);
+                }
+                self.classified(walk, page)
+            }
+            LocalStage::Freshness(returned) => {
+                let values = result.values()?;
+                let freshness = iri_freshness(&returned, values).map_err(unavailable)?;
+                self.stage = LocalStage::Pending(freshness);
+                let pending = PendingRecordsOperation::new(None, REGISTRY_CANDIDATE_LIMIT);
+                Ok(Next::Call(IoCall::child(pending)))
+            }
+            LocalStage::Pending(freshness) => {
+                let pending = result.child::<PendingRecords, MetadataApiError>()??;
+                let realm = self.realm_id;
+                let pending =
+                    (pending.into_values().flatten()).any(|record| record.realm_id == realm);
+                self.stage = LocalStage::Queued(freshness, pending);
+                Ok(Next::Call(any_row(MATERIALIZATION_JOB_KEYSPACE)))
+            }
+            LocalStage::Queued(freshness, pending) => {
+                let (queued, _) = result.page().map_err(unavailable)?;
+                self.stage = LocalStage::Dead(freshness, pending || !queued.is_empty());
+                Ok(Next::Call(any_row(DEAD_LETTER_KEYSPACE)))
+            }
+            LocalStage::Dead(freshness, pending) => {
+                let (dead, _) = result.page().map_err(unavailable)?;
+                // A queued or failed materialization has no postings yet, so its references
+                // are missing.
+                let freshness = (freshness, pending, !dead.is_empty());
+                let visible = std::mem::take(&mut self.visible);
+                let (selected, saturated) = visible_prefix(visible, self.request.limit);
+                let documents: BTreeSet<_> = selected.iter().map(|(_, id)| *id).collect();
+                let documents: Vec<_> = (documents.into_iter())
+                    .filter(|document_id| matches!(self.records.get(document_id), Some(Some(_))))
+                    .collect();
+                let lookups: Vec<_> = (documents.iter())
+                    .filter_map(|document_id| self.records.get(document_id).cloned().flatten())
+                    .map(|record| DocumentTitleOperation::new(&record))
+                    .collect();
+                let titling = Titling {
+                    selected,
+                    saturated,
+                    freshness,
+                    documents,
+                };
+                if lookups.is_empty() {
+                    return Ok(Next::Done(self.titled(titling, HashMap::new())));
+                }
+                self.stage = LocalStage::Titles(Box::new(titling));
+                Ok(Next::Call(children(lookups)))
+            }
+            LocalStage::Titles(titling) => {
+                let found = child_results::<Option<String>, MetadataApiError>(result)?;
+                let titles = (titling.documents.iter().copied().zip(found))
+                    .filter_map(|(document_id, title)| Some((document_id, title?.ok()??)))
+                    .collect();
+                Ok(Next::Done(self.titled(*titling, titles)))
+            }
+        }
+    }
+}
 
 impl LocalPreflightOperation {
     /// Adds this node's copies of each target and collects the IRIs that name the targets.
@@ -319,134 +447,6 @@ fn any_row(space: &'static str) -> IoCall {
         prefix: Key::from(Vec::new()),
         after: None,
         limit: 1,
-    }
-}
-
-impl Operation for LocalPreflightOperation {
-    type Output = ReferenceNodeExecution;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> LocalTurn {
-        let request = &self.request;
-        if request.targets.len() > MAX_TARGET_VERSIONS
-            || request.limit == 0
-            || request.limit > MAX_PAGINATION_DEPTH
-        {
-            return Err(MetadataApiError::BadRequest);
-        }
-        let auth = self.auth.as_ref().ok_or(MetadataApiError::Unauthorized)?;
-        if auth.realm_id != self.realm_id {
-            return Err(MetadataApiError::Forbidden);
-        }
-        let lookups: Vec<_> = (request.targets.iter())
-            .filter(|target| target.location().is_none())
-            .map(|target| ResolvePathsOperation::new(target.content_hash))
-            .collect();
-        if lookups.is_empty() {
-            return self.aliased(Vec::new());
-        }
-        self.stage = LocalStage::Aliases;
-        Ok(Next::Call(children(lookups)))
-    }
-
-    fn next(&mut self, result: IoResult) -> LocalTurn {
-        match std::mem::replace(&mut self.stage, LocalStage::Start) {
-            LocalStage::Start => Err(MetadataApiError::Internal(
-                "preflight not started".to_string(),
-            )),
-            LocalStage::Aliases => {
-                let found = child_results::<Vec<HashIndex>, ResolvePathsError>(result)?;
-                let aliases = (found.into_iter())
-                    .map(|found| {
-                        found
-                            .and_then(Result::ok)
-                            .ok_or(MetadataApiError::ServiceUnavailable)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.aliased(aliases)
-            }
-            LocalStage::Backlinks(walk) => {
-                let (page, left) =
-                    (result.child::<Backlinks, BacklinkError>()?).map_err(unavailable)?;
-                self.budget = left;
-                self.page_records(walk, page)
-            }
-            LocalStage::Records(walk, page) => {
-                let unknown: Vec<_> = (page.documents.keys())
-                    .filter(|document_id| !self.records.contains_key(document_id))
-                    .copied()
-                    .collect();
-                let loaded =
-                    child_results::<Option<MetadataRegistryRecord>, LiveRecordsError>(result)?;
-                for (document_id, record) in unknown.into_iter().zip(loaded) {
-                    let record = record.ok_or(MetadataApiError::ServiceUnavailable)??;
-                    self.records.insert(document_id, record);
-                }
-                self.page_readable(walk, page)
-            }
-            LocalStage::Readable(walk, page, unchecked) => {
-                let checked = child_results::<(), MetadataApiError>(result)?;
-                for (document_id, allowed) in unchecked.into_iter().zip(checked) {
-                    let allowed = matches!(allowed, Some(Ok(())));
-                    self.readable.insert(document_id, allowed);
-                }
-                self.classified(walk, page)
-            }
-            LocalStage::Freshness(returned) => {
-                let values = result.values()?;
-                let freshness = iri_freshness(&returned, values).map_err(unavailable)?;
-                self.stage = LocalStage::Pending(freshness);
-                let pending = PendingRecordsOperation::new(None, REGISTRY_CANDIDATE_LIMIT);
-                Ok(Next::Call(IoCall::child(pending)))
-            }
-            LocalStage::Pending(freshness) => {
-                let pending = result.child::<PendingRecords, MetadataApiError>()??;
-                let realm = self.realm_id;
-                let pending =
-                    (pending.into_values().flatten()).any(|record| record.realm_id == realm);
-                self.stage = LocalStage::Queued(freshness, pending);
-                Ok(Next::Call(any_row(MATERIALIZATION_JOB_KEYSPACE)))
-            }
-            LocalStage::Queued(freshness, pending) => {
-                let (queued, _) = result.page().map_err(unavailable)?;
-                self.stage = LocalStage::Dead(freshness, pending || !queued.is_empty());
-                Ok(Next::Call(any_row(DEAD_LETTER_KEYSPACE)))
-            }
-            LocalStage::Dead(freshness, pending) => {
-                let (dead, _) = result.page().map_err(unavailable)?;
-                // A queued or failed materialization has no postings yet, so its references
-                // are missing.
-                let freshness = (freshness, pending, !dead.is_empty());
-                let visible = std::mem::take(&mut self.visible);
-                let (selected, saturated) = visible_prefix(visible, self.request.limit);
-                let documents: BTreeSet<_> = selected.iter().map(|(_, id)| *id).collect();
-                let documents: Vec<_> = (documents.into_iter())
-                    .filter(|document_id| matches!(self.records.get(document_id), Some(Some(_))))
-                    .collect();
-                let lookups: Vec<_> = (documents.iter())
-                    .filter_map(|document_id| self.records.get(document_id).cloned().flatten())
-                    .map(|record| DocumentTitleOperation::new(&record))
-                    .collect();
-                let titling = Titling {
-                    selected,
-                    saturated,
-                    freshness,
-                    documents,
-                };
-                if lookups.is_empty() {
-                    return Ok(Next::Done(self.titled(titling, HashMap::new())));
-                }
-                self.stage = LocalStage::Titles(Box::new(titling));
-                Ok(Next::Call(children(lookups)))
-            }
-            LocalStage::Titles(titling) => {
-                let found = child_results::<Option<String>, MetadataApiError>(result)?;
-                let titles = (titling.documents.iter().copied().zip(found))
-                    .filter_map(|(document_id, title)| Some((document_id, title?.ok()??)))
-                    .collect();
-                Ok(Next::Done(self.titled(*titling, titles)))
-            }
-        }
     }
 }
 
