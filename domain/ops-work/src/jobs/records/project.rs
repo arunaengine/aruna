@@ -85,9 +85,89 @@ enum ProjectState {
 
 type Step = Result<Next<ProjectedFamily>, RecordStoreError>;
 
-/// A storage effect outside the operation's transaction, answered by its event.
-fn outside(effect: StorageEffect) -> Next<ProjectedFamily> {
-    Next::Call(OutsideRead::call(effect))
+impl Operation for ProjectFamilyOperation {
+    type Output = ProjectedFamily;
+    type Error = RecordStoreError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn is_conflict(error: &Self::Error) -> bool {
+        error.is_conflict()
+    }
+
+    /// The bounded attempts the hand-written loop made before: one try and seven retries.
+    fn conflict_retries() -> u32 {
+        7
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(error, RecordStoreError::UnknownAlias)
+    }
+
+    fn first(&mut self) -> Step {
+        match self.config.family {
+            FamilyRef::Family(_) => self.read_cache(),
+            FamilyRef::Alias(job_id) => Ok(outside(StorageEffect::Iter {
+                key_space: FAMILY_ALIAS_KEYSPACE,
+                prefix: Some(alias_prefix(job_id)),
+                start: None,
+                limit: MAX_ALIAS_FAMILIES,
+                txn_id: None,
+            })),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            ProjectState::ResolveAlias => match self.outside_event("alias scan", result)? {
+                StorageEvent::IterResult { values, .. } => {
+                    // Ordered by key, so two families claiming one alias resolve
+                    // identically on every replica.
+                    self.family = values.iter().filter_map(|(key, _)| alias_family(key)).min();
+                    self.read_cache()
+                }
+                other => Err(self.unexpected("alias scan", Event::Storage(other).label())),
+            },
+            ProjectState::ReadCache => match self.outside_event("projection cache read", result)? {
+                StorageEvent::ReadResult { value, .. } => match self.keep_cache(value) {
+                    Some(step) => step,
+                    None => self.recheck(),
+                },
+                other => {
+                    let got = Event::Storage(other).label();
+                    Err(self.unexpected("projection cache read", got))
+                }
+            },
+            // Another rebuild may have published since the read outside the transaction.
+            ProjectState::Recheck => {
+                let [value] = values::<1>(result)?;
+                match self.keep_cache(value) {
+                    Some(step) => step,
+                    None => self.page(),
+                }
+            }
+            ProjectState::Page => match result {
+                IoResult::Page { rows, .. } => match self.keep_page(rows)? {
+                    true => self.page(),
+                    false => self.reduce(),
+                },
+                other => Err(self.unexpected("record page", other.label())),
+            },
+            ProjectState::ReadJobs => match result {
+                IoResult::Values(values) => {
+                    let writes = self.bridge(values);
+                    self.write(writes)
+                }
+                other => Err(self.unexpected("job row read", other.label())),
+            },
+            ProjectState::Write => match result {
+                IoResult::Done => self.settle(false),
+                other => Err(self.unexpected("projection write", other.label())),
+            },
+        }
+    }
 }
 
 impl ProjectFamilyOperation {
@@ -313,89 +393,9 @@ impl ProjectFamilyOperation {
     }
 }
 
-impl Operation for ProjectFamilyOperation {
-    type Output = ProjectedFamily;
-    type Error = RecordStoreError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn is_conflict(error: &Self::Error) -> bool {
-        error.is_conflict()
-    }
-
-    /// The bounded attempts the hand-written loop made before: one try and seven retries.
-    fn conflict_retries() -> u32 {
-        7
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(error, RecordStoreError::UnknownAlias)
-    }
-
-    fn first(&mut self) -> Step {
-        match self.config.family {
-            FamilyRef::Family(_) => self.read_cache(),
-            FamilyRef::Alias(job_id) => Ok(outside(StorageEffect::Iter {
-                key_space: FAMILY_ALIAS_KEYSPACE,
-                prefix: Some(alias_prefix(job_id)),
-                start: None,
-                limit: MAX_ALIAS_FAMILIES,
-                txn_id: None,
-            })),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            ProjectState::ResolveAlias => match self.outside_event("alias scan", result)? {
-                StorageEvent::IterResult { values, .. } => {
-                    // Ordered by key, so two families claiming one alias resolve
-                    // identically on every replica.
-                    self.family = values.iter().filter_map(|(key, _)| alias_family(key)).min();
-                    self.read_cache()
-                }
-                other => Err(self.unexpected("alias scan", Event::Storage(other).label())),
-            },
-            ProjectState::ReadCache => match self.outside_event("projection cache read", result)? {
-                StorageEvent::ReadResult { value, .. } => match self.keep_cache(value) {
-                    Some(step) => step,
-                    None => self.recheck(),
-                },
-                other => {
-                    let got = Event::Storage(other).label();
-                    Err(self.unexpected("projection cache read", got))
-                }
-            },
-            // Another rebuild may have published since the read outside the transaction.
-            ProjectState::Recheck => {
-                let [value] = values::<1>(result)?;
-                match self.keep_cache(value) {
-                    Some(step) => step,
-                    None => self.page(),
-                }
-            }
-            ProjectState::Page => match result {
-                IoResult::Page { rows, .. } => match self.keep_page(rows)? {
-                    true => self.page(),
-                    false => self.reduce(),
-                },
-                other => Err(self.unexpected("record page", other.label())),
-            },
-            ProjectState::ReadJobs => match result {
-                IoResult::Values(values) => {
-                    let writes = self.bridge(values);
-                    self.write(writes)
-                }
-                other => Err(self.unexpected("job row read", other.label())),
-            },
-            ProjectState::Write => match result {
-                IoResult::Done => self.settle(false),
-                other => Err(self.unexpected("projection write", other.label())),
-            },
-        }
-    }
+/// A storage effect outside the operation's transaction, answered by its event.
+fn outside(effect: StorageEffect) -> Next<ProjectedFamily> {
+    Next::Call(OutsideRead::call(effect))
 }
 
 /// Local job state the replicated projection implies. `Queued` is not bridged:
