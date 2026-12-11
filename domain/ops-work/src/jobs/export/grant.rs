@@ -65,6 +65,24 @@ pub struct IssueGrantOperation {
     config: IssueGrantConfig,
 }
 
+impl Operation for IssueGrantOperation {
+    /// Whether the record was stored before, and the record.
+    type Output = (bool, GrantRecord);
+    type Error = GrantError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, GrantError> {
+        let job_id = self.config.job_id;
+        Ok(Next::Call(IoCall::Read(vec![
+            (FEDERATION_KEYSPACE, record_key(job_id).into()),
+            (JOB_STATE_KEYSPACE, job_id.to_bytes().to_vec().into()),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, GrantError> {
+        self.decide(result).map(Next::Done)
+    }
+}
+
 impl IssueGrantOperation {
     pub fn new(config: IssueGrantConfig) -> Self {
         Self { config }
@@ -126,28 +144,6 @@ impl IssueGrantOperation {
     }
 }
 
-impl Operation for IssueGrantOperation {
-    /// Whether the record was stored before, and the record.
-    type Output = (bool, GrantRecord);
-    type Error = GrantError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, GrantError> {
-        let job_id = self.config.job_id;
-        Ok(Next::Call(IoCall::Read(vec![
-            (FEDERATION_KEYSPACE, record_key(job_id).into()),
-            (JOB_STATE_KEYSPACE, job_id.to_bytes().to_vec().into()),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, GrantError> {
-        self.decide(result).map(Next::Done)
-    }
-}
-
-fn storage_error(error: impl std::fmt::Display) -> GrantError {
-    GrantError::Storage(error.to_string())
-}
-
 /// The context a stored grant is checked under: its consenting user, without a session.
 pub fn grant_principal(user_id: UserId, realm_id: RealmId) -> AuthContext {
     AuthContext::new(user_id, realm_id)
@@ -194,6 +190,47 @@ pub struct RecheckGrantOperation {
     record: GrantRecord,
     now_secs: u64,
     step: RecheckStep,
+}
+
+impl Operation for RecheckGrantOperation {
+    type Output = ();
+    type Error = GrantError;
+
+    fn first(&mut self) -> RecheckTurn {
+        let target = DocumentTarget::RealmConfig {
+            realm_id: self.auth.realm_id,
+        };
+        let read = read_row(target.storage_keyspace(), target.storage_key());
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> RecheckTurn {
+        match self.step {
+            RecheckStep::Cutoff => self.check_cutoff(result),
+            RecheckStep::Document => match access_granted(result) {
+                true => self.next_source(0),
+                false => Err(GrantError::Denied),
+            },
+            RecheckStep::SourceAccess(index) => match access_granted(result) {
+                true => self.read_pinned(index),
+                false => Err(GrantError::Denied),
+            },
+            RecheckStep::Pinned(index) => self.check_pinned(index, result),
+            RecheckStep::ActiveKey(index) => self.check_active(index, result),
+            RecheckStep::Holder(index, key) => {
+                let holder = result.child::<bool, PlaintextError>()?;
+                if !holder.map_err(storage_error)? {
+                    return Err(GrantError::Denied);
+                }
+                self.read_status(index, key)
+            }
+            RecheckStep::Unlocked(index, key) => self.check_unlocked(index, key, result),
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_secs = now_ms / 1_000;
+    }
 }
 
 impl RecheckGrantOperation {
@@ -312,47 +349,6 @@ impl RecheckGrantOperation {
     }
 }
 
-impl Operation for RecheckGrantOperation {
-    type Output = ();
-    type Error = GrantError;
-
-    fn first(&mut self) -> RecheckTurn {
-        let target = DocumentTarget::RealmConfig {
-            realm_id: self.auth.realm_id,
-        };
-        let read = read_row(target.storage_keyspace(), target.storage_key());
-        Ok(Next::Call(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> RecheckTurn {
-        match self.step {
-            RecheckStep::Cutoff => self.check_cutoff(result),
-            RecheckStep::Document => match access_granted(result) {
-                true => self.next_source(0),
-                false => Err(GrantError::Denied),
-            },
-            RecheckStep::SourceAccess(index) => match access_granted(result) {
-                true => self.read_pinned(index),
-                false => Err(GrantError::Denied),
-            },
-            RecheckStep::Pinned(index) => self.check_pinned(index, result),
-            RecheckStep::ActiveKey(index) => self.check_active(index, result),
-            RecheckStep::Holder(index, key) => {
-                let holder = result.child::<bool, PlaintextError>()?;
-                if !holder.map_err(storage_error)? {
-                    return Err(GrantError::Denied);
-                }
-                self.read_status(index, key)
-            }
-            RecheckStep::Unlocked(index, key) => self.check_unlocked(index, key, result),
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_secs = now_ms / 1_000;
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum IssueStep {
     Decide,
@@ -370,18 +366,6 @@ pub struct IssueExportOperation {
     job_id: JobId,
     decided: Option<(bool, GrantRecord)>,
     step: IssueStep,
-}
-
-impl IssueExportOperation {
-    pub fn new(auth: AuthContext, config: IssueGrantConfig) -> Self {
-        Self {
-            auth,
-            job_id: config.job_id,
-            config: Some(config),
-            decided: None,
-            step: IssueStep::Decide,
-        }
-    }
 }
 
 impl Operation for IssueExportOperation {
@@ -425,6 +409,18 @@ impl Operation for IssueExportOperation {
     }
 }
 
+impl IssueExportOperation {
+    pub fn new(auth: AuthContext, config: IssueGrantConfig) -> Self {
+        Self {
+            auth,
+            job_id: config.job_id,
+            config: Some(config),
+            decided: None,
+            step: IssueStep::Decide,
+        }
+    }
+}
+
 /// Admits one artifact read by a grant: its signature, binding and lifetime, the stored record
 /// and revoked flag, and the current checks of the consenting user.
 #[derive(Debug, PartialEq)]
@@ -434,18 +430,6 @@ pub struct AdmitGrantOperation {
     grant: Signed<ExportGrant>,
     now: u64,
     record: Option<GrantRecord>,
-}
-
-impl AdmitGrantOperation {
-    pub fn new(local: RealmId, job_id: JobId, grant: Signed<ExportGrant>, now: u64) -> Self {
-        Self {
-            local,
-            job_id,
-            grant,
-            now,
-            record: None,
-        }
-    }
 }
 
 impl Operation for AdmitGrantOperation {
@@ -476,16 +460,22 @@ impl Operation for AdmitGrantOperation {
     }
 }
 
+impl AdmitGrantOperation {
+    pub fn new(local: RealmId, job_id: JobId, grant: Signed<ExportGrant>, now: u64) -> Self {
+        Self {
+            local,
+            job_id,
+            grant,
+            now,
+            record: None,
+        }
+    }
+}
+
 /// The grant record of one export job, if one was issued.
 #[derive(Debug, PartialEq)]
 pub struct ReadGrantOperation {
     job_id: JobId,
-}
-
-impl ReadGrantOperation {
-    pub fn new(job_id: JobId) -> Self {
-        Self { job_id }
-    }
 }
 
 impl Operation for ReadGrantOperation {
@@ -502,16 +492,16 @@ impl Operation for ReadGrantOperation {
     }
 }
 
+impl ReadGrantOperation {
+    pub fn new(job_id: JobId) -> Self {
+        Self { job_id }
+    }
+}
+
 /// Revokes the grant of one export for every later read; false when none was issued.
 #[derive(Debug, PartialEq)]
 pub struct RevokeGrantOperation {
     job_id: JobId,
-}
-
-impl RevokeGrantOperation {
-    pub fn new(job_id: JobId) -> Self {
-        Self { job_id }
-    }
 }
 
 impl Operation for RevokeGrantOperation {
@@ -529,6 +519,16 @@ impl Operation for RevokeGrantOperation {
             other => Err(GrantError::Storage(format!("unexpected outcome {other:?}"))),
         }
     }
+}
+
+impl RevokeGrantOperation {
+    pub fn new(job_id: JobId) -> Self {
+        Self { job_id }
+    }
+}
+
+fn storage_error(error: impl std::fmt::Display) -> GrantError {
+    GrantError::Storage(error.to_string())
 }
 
 #[cfg(test)]
