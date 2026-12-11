@@ -24,14 +24,13 @@ use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTa
 use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
 use aruna_ops_data::replication::managed_read::ManagedReadOperation;
 
-/// What a local open needs after the access check.
+/// Opens `candidate`, for its metadata alone or for its bytes.
 #[derive(Debug, PartialEq)]
-struct LocalRead {
-    location: BackendLocation,
-    blake3: [u8; 32],
-    node_id: NodeId,
-    bucket: String,
-    group_id: aruna_core::types::GroupId,
+pub struct OpenCandidateOperation {
+    scope: SourceScope,
+    candidate: ExportCandidate,
+    metadata_only: bool,
+    step: OpenStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -48,19 +47,90 @@ enum OpenStep {
     },
 }
 
-/// Opens `candidate`, for its metadata alone or for its bytes.
-#[derive(Debug, PartialEq)]
-pub struct OpenCandidateOperation {
-    scope: SourceScope,
-    candidate: ExportCandidate,
-    metadata_only: bool,
-    step: OpenStep,
-}
-
 type OpenTurn = Result<Next<CandidateOpen>, ExportFailure>;
 
-fn status(status: OpenStatus) -> Next<CandidateOpen> {
-    Next::Done(CandidateOpen::Status(status))
+impl Operation for OpenCandidateOperation {
+    type Output = CandidateOpen;
+    type Error = ExportFailure;
+
+    fn first(&mut self) -> OpenTurn {
+        // Another node cannot enforce the export consent, so an export into a realm reads locally.
+        let selection = self.scope.spec.selection.is_some();
+        match self.candidate.source.clone() {
+            CandidateSource::Local {
+                location,
+                group_id,
+                permission_path,
+                node_id,
+                bucket,
+                key,
+            } => {
+                let Some(blake3) = self.candidate.expected_blake3 else {
+                    return Err(ExportFailure::Permanent(
+                        "local export candidate has no BLAKE3 hash".to_string(),
+                    ));
+                };
+                let Some(version_id) = self.candidate.resolved_version else {
+                    return Ok(status(OpenStatus::Missing));
+                };
+                let local = LocalCandidate {
+                    location: location.clone(),
+                    group_id,
+                    permission_path,
+                    node_id,
+                    bucket: bucket.clone(),
+                    key,
+                    blake3,
+                    version_id,
+                };
+                let auth = self.scope.spec.auth_context.clone();
+                let open = OpenLocalOperation::new(auth, selection, local);
+                self.step = OpenStep::Access(LocalRead {
+                    location,
+                    blake3,
+                    node_id,
+                    bucket,
+                    group_id,
+                });
+                Ok(Next::Call(IoCall::child(open)))
+            }
+            _ if selection => Ok(status(OpenStatus::Denied)),
+            CandidateSource::RemoteExact { node_id, target } => {
+                self.open_remote(node_id, BaoReadTarget::ExactVersion(target))
+            }
+            CandidateSource::RemoteHash { node_id, hash } => {
+                self.open_remote(node_id, BaoReadTarget::Blake3(hash))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> OpenTurn {
+        match std::mem::replace(&mut self.step, OpenStep::Start) {
+            OpenStep::Start => Err(ExportFailure::Retryable(
+                "the candidate open has no running step".to_string(),
+            )),
+            OpenStep::Access(read) => {
+                let open = result.child::<LocalOpen, ResolveError>()?;
+                match open.map_err(export_failure)? {
+                    LocalOpen::Missing => Ok(status(OpenStatus::Missing)),
+                    LocalOpen::Denied => Ok(status(OpenStatus::Denied)),
+                    LocalOpen::NotHolder => Ok(status(OpenStatus::NotHolder)),
+                    LocalOpen::Locked(key) => Err(ExportFailure::KeyLocked(KeyWait {
+                        node_id: read.node_id,
+                        bucket: read.bucket,
+                        group_id: Some(read.group_id),
+                        key,
+                    })),
+                    LocalOpen::Admitted(lease) => self.read_local(read, lease),
+                }
+            }
+            OpenStep::Read { blake3, held } => self.local_read(result.event()?, blake3, held),
+            OpenStep::Remote { node_id, target } => {
+                let read = result.child::<BaoReadOutput, BaoReadError>()?;
+                remote_read(read, node_id, target, &self.scope.spec.auth_context)
+            }
+        }
+    }
 }
 
 impl OpenCandidateOperation {
@@ -180,6 +250,16 @@ impl OpenCandidateOperation {
     }
 }
 
+/// What a local open needs after the access check.
+#[derive(Debug, PartialEq)]
+struct LocalRead {
+    location: BackendLocation,
+    blake3: [u8; 32],
+    node_id: NodeId,
+    bucket: String,
+    group_id: aruna_core::types::GroupId,
+}
+
 fn remote_read(
     read: Result<BaoReadOutput, BaoReadError>,
     node_id: NodeId,
@@ -227,88 +307,8 @@ fn remote_read(
     }
 }
 
-impl Operation for OpenCandidateOperation {
-    type Output = CandidateOpen;
-    type Error = ExportFailure;
-
-    fn first(&mut self) -> OpenTurn {
-        // Another node cannot enforce the export consent, so an export into a realm reads locally.
-        let selection = self.scope.spec.selection.is_some();
-        match self.candidate.source.clone() {
-            CandidateSource::Local {
-                location,
-                group_id,
-                permission_path,
-                node_id,
-                bucket,
-                key,
-            } => {
-                let Some(blake3) = self.candidate.expected_blake3 else {
-                    return Err(ExportFailure::Permanent(
-                        "local export candidate has no BLAKE3 hash".to_string(),
-                    ));
-                };
-                let Some(version_id) = self.candidate.resolved_version else {
-                    return Ok(status(OpenStatus::Missing));
-                };
-                let local = LocalCandidate {
-                    location: location.clone(),
-                    group_id,
-                    permission_path,
-                    node_id,
-                    bucket: bucket.clone(),
-                    key,
-                    blake3,
-                    version_id,
-                };
-                let auth = self.scope.spec.auth_context.clone();
-                let open = OpenLocalOperation::new(auth, selection, local);
-                self.step = OpenStep::Access(LocalRead {
-                    location,
-                    blake3,
-                    node_id,
-                    bucket,
-                    group_id,
-                });
-                Ok(Next::Call(IoCall::child(open)))
-            }
-            _ if selection => Ok(status(OpenStatus::Denied)),
-            CandidateSource::RemoteExact { node_id, target } => {
-                self.open_remote(node_id, BaoReadTarget::ExactVersion(target))
-            }
-            CandidateSource::RemoteHash { node_id, hash } => {
-                self.open_remote(node_id, BaoReadTarget::Blake3(hash))
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> OpenTurn {
-        match std::mem::replace(&mut self.step, OpenStep::Start) {
-            OpenStep::Start => Err(ExportFailure::Retryable(
-                "the candidate open has no running step".to_string(),
-            )),
-            OpenStep::Access(read) => {
-                let open = result.child::<LocalOpen, ResolveError>()?;
-                match open.map_err(export_failure)? {
-                    LocalOpen::Missing => Ok(status(OpenStatus::Missing)),
-                    LocalOpen::Denied => Ok(status(OpenStatus::Denied)),
-                    LocalOpen::NotHolder => Ok(status(OpenStatus::NotHolder)),
-                    LocalOpen::Locked(key) => Err(ExportFailure::KeyLocked(KeyWait {
-                        node_id: read.node_id,
-                        bucket: read.bucket,
-                        group_id: Some(read.group_id),
-                        key,
-                    })),
-                    LocalOpen::Admitted(lease) => self.read_local(read, lease),
-                }
-            }
-            OpenStep::Read { blake3, held } => self.local_read(result.event()?, blake3, held),
-            OpenStep::Remote { node_id, target } => {
-                let read = result.child::<BaoReadOutput, BaoReadError>()?;
-                remote_read(read, node_id, target, &self.scope.spec.auth_context)
-            }
-        }
-    }
+fn status(status: OpenStatus) -> Next<CandidateOpen> {
+    Next::Done(CandidateOpen::Status(status))
 }
 
 #[cfg(test)]
