@@ -29,52 +29,11 @@ const LINK_PAGE: usize = 256;
 
 type Turn<T> = Result<Next<T>, LinkError>;
 
-/// The stored time of a runner clock reading.
-pub(crate) fn time_of(now_ms: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms)
-}
-
-/// The row of one stored link.
-pub(crate) fn link_row(document_id: Ulid, link_id: Ulid) -> (&'static str, Key) {
-    (
-        REPOSITORY_LINK_KEYSPACE,
-        ByteView::from(link_key(document_id, link_id)),
-    )
-}
-
-/// The stored link of a row read with [`link_row`].
-pub(crate) fn parse_link(row: Option<Value>) -> Result<Option<RepositoryLink>, LinkError> {
-    Ok(row
-        .map(|bytes| RepositoryLink::from_bytes(&bytes))
-        .transpose()?)
-}
-
-/// The row of a link's sealed token.
-pub(crate) fn secret_row(link_id: Ulid) -> (&'static str, Key) {
-    (LINK_SECRET_KEYSPACE, id_key(link_id))
-}
-
-/// The sealed token of a row read with [`secret_row`].
-pub(crate) fn parse_secret(row: Option<Value>) -> Result<Option<RepositoryCredential>, LinkError> {
-    Ok(row
-        .map(|bytes| postcard::from_bytes(&bytes).map_err(ConversionError::from))
-        .transpose()?)
-}
-
 /// Reads one stored link.
 #[derive(Debug, PartialEq)]
 pub struct ReadLinkOperation {
     document_id: Ulid,
     link_id: Ulid,
-}
-
-impl ReadLinkOperation {
-    pub fn new(document_id: Ulid, link_id: Ulid) -> Self {
-        Self {
-            document_id,
-            link_id,
-        }
-    }
 }
 
 impl Operation for ReadLinkOperation {
@@ -91,24 +50,20 @@ impl Operation for ReadLinkOperation {
     }
 }
 
+impl ReadLinkOperation {
+    pub fn new(document_id: Ulid, link_id: Ulid) -> Self {
+        Self {
+            document_id,
+            link_id,
+        }
+    }
+}
+
 /// All links of a document, read page by page.
 #[derive(Debug, PartialEq)]
 pub(crate) struct DocumentLinksOperation {
     pages: PrefixPages,
     links: Vec<RepositoryLink>,
-}
-
-impl DocumentLinksOperation {
-    pub(crate) fn new(document_id: Ulid) -> Self {
-        Self {
-            pages: PrefixPages::new(
-                REPOSITORY_LINK_KEYSPACE,
-                ByteView::from(link_prefix(document_id)),
-                LINK_PAGE,
-            ),
-            links: Vec::new(),
-        }
-    }
 }
 
 impl Operation for DocumentLinksOperation {
@@ -130,20 +85,24 @@ impl Operation for DocumentLinksOperation {
     }
 }
 
+impl DocumentLinksOperation {
+    pub(crate) fn new(document_id: Ulid) -> Self {
+        Self {
+            pages: PrefixPages::new(
+                REPOSITORY_LINK_KEYSPACE,
+                ByteView::from(link_prefix(document_id)),
+                LINK_PAGE,
+            ),
+            links: Vec::new(),
+        }
+    }
+}
+
 /// The document's links with whether each still has a push check queued.
 #[derive(Debug, PartialEq)]
 pub struct ListLinksOperation {
     document_id: Ulid,
     links: Option<Vec<RepositoryLink>>,
-}
-
-impl ListLinksOperation {
-    pub fn new(document_id: Ulid) -> Self {
-        Self {
-            document_id,
-            links: None,
-        }
-    }
 }
 
 impl Operation for ListLinksOperation {
@@ -180,16 +139,19 @@ impl Operation for ListLinksOperation {
     }
 }
 
+impl ListLinksOperation {
+    pub fn new(document_id: Ulid) -> Self {
+        Self {
+            document_id,
+            links: None,
+        }
+    }
+}
+
 /// One lineage cannot have an enabled push link and an enabled pull link on one dataset.
 #[derive(Debug, PartialEq)]
 pub(crate) struct EnsureLineageOperation {
     link: RepositoryLink,
-}
-
-impl EnsureLineageOperation {
-    pub(crate) fn new(link: RepositoryLink) -> Self {
-        Self { link }
-    }
 }
 
 impl Operation for EnsureLineageOperation {
@@ -220,12 +182,10 @@ impl Operation for EnsureLineageOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum ChangeStep {
-    Config,
-    Lineage,
-    Register,
-    Write,
+impl EnsureLineageOperation {
+    pub(crate) fn new(link: RepositoryLink) -> Self {
+        Self { link }
+    }
 }
 
 /// Applies a change on the link's owner node and replicates it to the document's holders. A
@@ -239,6 +199,62 @@ pub struct ApplyChangeOperation {
     route: Option<MappingRoute>,
     now_ms: u64,
     step: ChangeStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ChangeStep {
+    Config,
+    Lineage,
+    Register,
+    Write,
+}
+
+impl Operation for ApplyChangeOperation {
+    type Output = Option<RepositoryLink>;
+    type Error = LinkError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<Option<RepositoryLink>> {
+        match self.scope.node {
+            Some((node, _)) if node != self.link.owner_node => {
+                Err(LinkError::NotOwner(self.link.owner_node_url.clone()))
+            }
+            Some((_, realm)) => Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm)))),
+            None => self.check_lineage(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Option<RepositoryLink>> {
+        match self.step {
+            ChangeStep::Config => {
+                let config = result
+                    .child::<RealmConfigDocument, GetConfigError>()?
+                    .map_err(|error| {
+                        tracing::warn!(%error, "Realm config unavailable for a link change");
+                        unavailable("realm placement config is unavailable")
+                    })?;
+                self.route = self.route_of(&config)?;
+                self.check_lineage()
+            }
+            ChangeStep::Lineage => {
+                result.child::<(), LinkError>()??;
+                self.register()
+            }
+            ChangeStep::Register => {
+                result
+                    .child::<SubmitJobResult, SubmitJobError>()?
+                    .map_err(|error| LinkError::Submit(error.to_string()))?;
+                self.write()
+            }
+            ChangeStep::Write => {
+                let changed = result.child::<Option<RepositoryLink>, LinkError>()??;
+                Ok(Next::Done(changed))
+            }
+        }
+    }
 }
 
 impl ApplyChangeOperation {
@@ -342,56 +358,40 @@ impl ApplyChangeOperation {
     }
 }
 
-fn unavailable(message: &str) -> LinkError {
-    LinkError::Unexpected(PersistentIdError::Unavailable(message.to_string()).to_string())
+/// The stored time of a runner clock reading.
+pub(crate) fn time_of(now_ms: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms)
 }
 
-impl Operation for ApplyChangeOperation {
-    type Output = Option<RepositoryLink>;
-    type Error = LinkError;
+/// The row of one stored link.
+pub(crate) fn link_row(document_id: Ulid, link_id: Ulid) -> (&'static str, Key) {
+    (
+        REPOSITORY_LINK_KEYSPACE,
+        ByteView::from(link_key(document_id, link_id)),
+    )
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+/// The stored link of a row read with [`link_row`].
+pub(crate) fn parse_link(row: Option<Value>) -> Result<Option<RepositoryLink>, LinkError> {
+    Ok(row
+        .map(|bytes| RepositoryLink::from_bytes(&bytes))
+        .transpose()?)
+}
 
-    fn first(&mut self) -> Turn<Option<RepositoryLink>> {
-        match self.scope.node {
-            Some((node, _)) if node != self.link.owner_node => {
-                Err(LinkError::NotOwner(self.link.owner_node_url.clone()))
-            }
-            Some((_, realm)) => Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm)))),
-            None => self.check_lineage(),
-        }
-    }
+/// The row of a link's sealed token.
+pub(crate) fn secret_row(link_id: Ulid) -> (&'static str, Key) {
+    (LINK_SECRET_KEYSPACE, id_key(link_id))
+}
 
-    fn next(&mut self, result: IoResult) -> Turn<Option<RepositoryLink>> {
-        match self.step {
-            ChangeStep::Config => {
-                let config = result
-                    .child::<RealmConfigDocument, GetConfigError>()?
-                    .map_err(|error| {
-                        tracing::warn!(%error, "Realm config unavailable for a link change");
-                        unavailable("realm placement config is unavailable")
-                    })?;
-                self.route = self.route_of(&config)?;
-                self.check_lineage()
-            }
-            ChangeStep::Lineage => {
-                result.child::<(), LinkError>()??;
-                self.register()
-            }
-            ChangeStep::Register => {
-                result
-                    .child::<SubmitJobResult, SubmitJobError>()?
-                    .map_err(|error| LinkError::Submit(error.to_string()))?;
-                self.write()
-            }
-            ChangeStep::Write => {
-                let changed = result.child::<Option<RepositoryLink>, LinkError>()??;
-                Ok(Next::Done(changed))
-            }
-        }
-    }
+/// The sealed token of a row read with [`secret_row`].
+pub(crate) fn parse_secret(row: Option<Value>) -> Result<Option<RepositoryCredential>, LinkError> {
+    Ok(row
+        .map(|bytes| postcard::from_bytes(&bytes).map_err(ConversionError::from))
+        .transpose()?)
+}
+
+fn unavailable(message: &str) -> LinkError {
+    LinkError::Unexpected(PersistentIdError::Unavailable(message.to_string()).to_string())
 }
 
 #[cfg(test)]
