@@ -69,6 +69,341 @@ pub struct SyncStatus {
     pub datasets: Vec<DatasetRow>,
 }
 
+/// Reads everything the Sync view shows. A part the device cannot read is reported as empty
+/// rather than failing the whole view.
+#[derive(Debug, PartialEq)]
+pub struct SyncStatusOperation {
+    now_ms: u64,
+    step: ViewStep,
+    state: DeviceSyncState,
+    replicas: Vec<ReplicaRecord>,
+    entries: Vec<PublishEntry>,
+    folders: VecDeque<SyncedFolder>,
+    current: Option<SyncedFolder>,
+    uploads: BTreeMap<Ulid, usize>,
+    datasets: Vec<DatasetRow>,
+}
+
+/// What the pending call of the Sync view answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewStep {
+    State,
+    Replicas,
+    Entries,
+    Folders,
+    Transfers,
+    Bases,
+}
+
+/// The read of the Sync view; see [`SyncStatusOperation`].
+pub fn sync_status() -> SyncStatusOperation {
+    SyncStatusOperation {
+        now_ms: 0,
+        step: ViewStep::State,
+        state: DeviceSyncState::default(),
+        replicas: Vec::new(),
+        entries: Vec::new(),
+        folders: VecDeque::new(),
+        current: None,
+        uploads: BTreeMap::new(),
+        datasets: Vec::new(),
+    }
+}
+
+impl Operation for SyncStatusOperation {
+    type Output = SyncStatus;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<SyncStatus>, IoError> {
+        Ok(Next::Call(state_read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<SyncStatus>, IoError> {
+        match self.step {
+            ViewStep::State => {
+                self.state = state_of(result);
+                self.step = ViewStep::Replicas;
+                Ok(Next::Call(IoCall::child(list_replicas())))
+            }
+            ViewStep::Replicas => {
+                let replicas = result.child::<Vec<ReplicaRecord>, ReplicaScanError>()?;
+                self.replicas = replicas.unwrap_or_default();
+                self.step = ViewStep::Entries;
+                Ok(Next::Call(IoCall::child(read_publish_entries())))
+            }
+            ViewStep::Entries => {
+                self.entries = result.child::<Vec<PublishEntry>, IoError>()??;
+                self.step = ViewStep::Folders;
+                Ok(Next::Call(IoCall::child(list_folders())))
+            }
+            ViewStep::Folders => match result.child::<Vec<SyncedFolder>, FolderError>()? {
+                Ok(folders) => {
+                    self.folders = folders.into();
+                    self.step = ViewStep::Transfers;
+                    Ok(Next::Call(IoCall::child(list_transfers())))
+                }
+                Err(_) => Ok(Next::Done(self.finished())),
+            },
+            ViewStep::Transfers => {
+                let uploads = result.child::<Vec<SyncUpload>, FolderError>()?;
+                for upload in uploads.unwrap_or_default() {
+                    *self.uploads.entry(upload.folder_id).or_default() += 1;
+                }
+                self.next_folder()
+            }
+            ViewStep::Bases => {
+                let bases = result
+                    .child::<Vec<SyncBase>, FolderError>()?
+                    .unwrap_or_default();
+                let folder = self.current.take().ok_or(IoError::Unfinished)?;
+                let pending = (self.uploads.get(&folder.folder_id).copied()).unwrap_or_default();
+                self.datasets.push(dataset_row(&folder, &bases, pending));
+                self.next_folder()
+            }
+        }
+    }
+}
+
+impl SyncStatusOperation {
+    fn next_folder(&mut self) -> Result<Next<SyncStatus>, IoError> {
+        let Some(folder) = self.folders.pop_front() else {
+            return Ok(Next::Done(self.finished()));
+        };
+        let bases = folder_bases(folder.folder_id);
+        self.current = Some(folder);
+        self.step = ViewStep::Bases;
+        Ok(Next::Call(IoCall::child(bases)))
+    }
+
+    fn finished(&mut self) -> SyncStatus {
+        let replicas = std::mem::take(&mut self.replicas);
+        let documents = document_rows(replicas, &self.entries);
+        let datasets = std::mem::take(&mut self.datasets);
+        SyncStatus {
+            realm_reachable: self.state.realm_reachable(self.now_ms),
+            last_sync_ms: self.state.last_sync_ms,
+            pending_total: pending_total(&documents, &datasets),
+            documents,
+            datasets,
+        }
+    }
+}
+
+/// Starts one sync pass: drain the publish queue, drain the upload outbox, refresh every
+/// selected replica. Idempotent while a pass is still in flight.
+#[derive(Debug, PartialEq)]
+pub struct SyncRunOperation {
+    now_ms: u64,
+    step: RunStep,
+    state: DeviceSyncState,
+    failed: VecDeque<(PublishEntry, PublishState)>,
+    timers: VecDeque<TaskKey>,
+}
+
+/// What the pending call of starting a sync run answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RunStep {
+    State,
+    Entries,
+    Claim,
+    Uploads,
+    Store,
+    Arm,
+}
+
+/// The start of one sync pass; see [`SyncRunOperation`].
+pub fn start_sync_run() -> SyncRunOperation {
+    SyncRunOperation {
+        now_ms: 0,
+        step: RunStep::State,
+        state: DeviceSyncState::default(),
+        failed: VecDeque::new(),
+        // The folder beat is also the beat the replicas refresh on.
+        timers: VecDeque::from([
+            TaskKey::DrainDeviceIntake,
+            TaskKey::DrainUploadOutbox,
+            TaskKey::ReconcileSyncedFolders,
+        ]),
+    }
+}
+
+impl Operation for SyncRunOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        Ok(Next::Call(state_read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        match self.step {
+            RunStep::State => {
+                self.state = state_of(result);
+                if self.state.run_active(self.now_ms) {
+                    return Ok(Next::Done(false));
+                }
+                self.step = RunStep::Entries;
+                Ok(Next::Call(IoCall::child(read_publish_entries())))
+            }
+            RunStep::Entries => {
+                let entries = result.child::<Vec<PublishEntry>, IoError>()??;
+                self.failed = (entries.into_iter())
+                    .filter_map(|entry| {
+                        let state = entry.retry_failed(self.now_ms)?;
+                        Some((entry, state))
+                    })
+                    .collect();
+                self.next_claim()
+            }
+            RunStep::Claim => {
+                if let Err(error) = result.child::<bool, ClaimError>()? {
+                    warn!(%error, "Failed to requeue a failed publish entry");
+                }
+                self.next_claim()
+            }
+            RunStep::Uploads => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(%error, "Failed to requeue the folder uploads");
+                }
+                self.store_state()
+            }
+            RunStep::Store => {
+                if let Err(error) = outside_answer(result) {
+                    warn!(%error, "Failed to store the device sync state");
+                }
+                self.next_timer()
+            }
+            RunStep::Arm => {
+                result.child::<(), IoError>()?.ok();
+                self.next_timer()
+            }
+        }
+    }
+}
+
+impl SyncRunOperation {
+    fn next_claim(&mut self) -> Result<Next<bool>, IoError> {
+        if let Some((entry, state)) = self.failed.pop_front() {
+            self.step = RunStep::Claim;
+            let claim = ClaimStateOperation::new(entry, state);
+            return Ok(Next::Call(IoCall::child(claim)));
+        }
+        self.step = RunStep::Uploads;
+        let requeue = RequeueUploadsOperation::new(self.now_ms);
+        Ok(Next::Call(IoCall::child(requeue)))
+    }
+
+    fn store_state(&mut self) -> Result<Next<bool>, IoError> {
+        self.state.run_started_ms = Some(self.now_ms);
+        self.step = RunStep::Store;
+        let Ok(bytes) = postcard::to_allocvec(&self.state) else {
+            return self.next_timer();
+        };
+        let row = (SYNC_STATE_KEYSPACE, sync_state_key(), ByteView::from(bytes));
+        Ok(Next::Call(outside_call(IoCall::Write(vec![row]))))
+    }
+
+    fn next_timer(&mut self) -> Result<Next<bool>, IoError> {
+        let Some(key) = self.timers.pop_front() else {
+            return Ok(Next::Done(true));
+        };
+        self.step = RunStep::Arm;
+        Ok(Next::Call(IoCall::child(ArmTimerOperation::new(key))))
+    }
+}
+
+/// The device's sync state.
+#[derive(Debug, Default, PartialEq)]
+pub struct SyncStateOperation;
+
+/// The read of the sync state; see [`SyncStateOperation`].
+pub fn read_sync_state() -> SyncStateOperation {
+    SyncStateOperation
+}
+
+impl Operation for SyncStateOperation {
+    type Output = DeviceSyncState;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<DeviceSyncState>, IoError> {
+        Ok(Next::Call(state_read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<DeviceSyncState>, IoError> {
+        Ok(Next::Done(state_of(result)))
+    }
+}
+
+/// Every readable entry of the publish queue; a failed scan reads as none.
+#[derive(Debug, Default, PartialEq)]
+pub struct PublishEntriesOperation;
+
+/// The read of the publish queue; see [`PublishEntriesOperation`].
+pub fn read_publish_entries() -> PublishEntriesOperation {
+    PublishEntriesOperation
+}
+
+impl Operation for PublishEntriesOperation {
+    type Output = Vec<PublishEntry>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Vec<PublishEntry>>, IoError> {
+        let scan = ScanRowsOperation::new(DEVICE_INTAKE_KEYSPACE, None, PUBLISH_PAGE_SIZE);
+        Ok(Next::Call(IoCall::child(scan)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Vec<PublishEntry>>, IoError> {
+        let rows = result
+            .child::<Vec<Value>, ScanRowsError>()?
+            .unwrap_or_default();
+        Ok(Next::Done(
+            (rows.iter())
+                .filter_map(|bytes| PublishEntry::from_bytes(bytes).ok())
+                .collect(),
+        ))
+    }
+}
+
+/// Moves a timer to now. An idle arm would keep the beat a device always has pending.
+#[derive(Debug, PartialEq)]
+pub struct ArmTimerOperation {
+    key: TaskKey,
+}
+
+impl Operation for ArmTimerOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        let effect = TaskEffect::ShortenTimer {
+            key: self.key.clone(),
+            after: Duration::ZERO,
+        };
+        Ok(Next::Call(IoCall::from(Effect::Task(effect))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        if let Event::Task(TaskEvent::Error { message, .. }) = result.event()? {
+            warn!(%message, "Failed to arm a device sync timer");
+        }
+        Ok(Next::Done(()))
+    }
+}
+
+impl ArmTimerOperation {
+    pub fn new(key: TaskKey) -> Self {
+        Self { key }
+    }
+}
+
 /// Joins the replica ledger with the publish queue. Both are already read; this
 /// is the whole derivation, so it is testable without a device.
 pub fn document_rows(replicas: Vec<ReplicaRecord>, entries: &[PublishEntry]) -> Vec<DocumentRow> {
@@ -102,6 +437,23 @@ pub fn document_rows(replicas: Vec<ReplicaRecord>, entries: &[PublishEntry]) -> 
     let orphans = unminted.into_iter().chain(queued.into_values().flatten());
     rows.extend(orphans.map(queued_row));
     rows
+}
+
+/// What still needs the realm: queued documents plus the files a folder has not
+/// exchanged yet.
+pub fn pending_total(documents: &[DocumentRow], datasets: &[DatasetRow]) -> usize {
+    let queued = documents
+        .iter()
+        .filter(|document| {
+            matches!(
+                document.state,
+                DocumentState::Pending | DocumentState::Publishing | DocumentState::LocalOnly
+            )
+        })
+        .count();
+    datasets.iter().fold(queued, |total, dataset| {
+        total + dataset.pending_uploads + dataset.unsynced_files
+    })
 }
 
 /// One queued create that no replica covers yet.
@@ -172,23 +524,6 @@ fn folder_state(state: &FolderState) -> String {
     }
 }
 
-/// What still needs the realm: queued documents plus the files a folder has not
-/// exchanged yet.
-pub fn pending_total(documents: &[DocumentRow], datasets: &[DatasetRow]) -> usize {
-    let queued = documents
-        .iter()
-        .filter(|document| {
-            matches!(
-                document.state,
-                DocumentState::Pending | DocumentState::Publishing | DocumentState::LocalOnly
-            )
-        })
-        .count();
-    datasets.iter().fold(queued, |total, dataset| {
-        total + dataset.pending_uploads + dataset.unsynced_files
-    })
-}
-
 /// The sync state row; an absent or unreadable one reads as nothing known yet.
 fn state_read() -> IoCall {
     let read = read_row(SYNC_STATE_KEYSPACE, sync_state_key().to_vec());
@@ -200,341 +535,6 @@ fn state_of(result: IoResult) -> DeviceSyncState {
     (stored.ok().flatten())
         .and_then(|bytes| postcard::from_bytes(&bytes).ok())
         .unwrap_or_default()
-}
-
-/// The device's sync state.
-#[derive(Debug, Default, PartialEq)]
-pub struct SyncStateOperation;
-
-/// The read of the sync state; see [`SyncStateOperation`].
-pub fn read_sync_state() -> SyncStateOperation {
-    SyncStateOperation
-}
-
-impl Operation for SyncStateOperation {
-    type Output = DeviceSyncState;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<DeviceSyncState>, IoError> {
-        Ok(Next::Call(state_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<DeviceSyncState>, IoError> {
-        Ok(Next::Done(state_of(result)))
-    }
-}
-
-/// Every readable entry of the publish queue; a failed scan reads as none.
-#[derive(Debug, Default, PartialEq)]
-pub struct PublishEntriesOperation;
-
-/// The read of the publish queue; see [`PublishEntriesOperation`].
-pub fn read_publish_entries() -> PublishEntriesOperation {
-    PublishEntriesOperation
-}
-
-impl Operation for PublishEntriesOperation {
-    type Output = Vec<PublishEntry>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<Vec<PublishEntry>>, IoError> {
-        let scan = ScanRowsOperation::new(DEVICE_INTAKE_KEYSPACE, None, PUBLISH_PAGE_SIZE);
-        Ok(Next::Call(IoCall::child(scan)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Vec<PublishEntry>>, IoError> {
-        let rows = result
-            .child::<Vec<Value>, ScanRowsError>()?
-            .unwrap_or_default();
-        Ok(Next::Done(
-            (rows.iter())
-                .filter_map(|bytes| PublishEntry::from_bytes(bytes).ok())
-                .collect(),
-        ))
-    }
-}
-
-/// Moves a timer to now. An idle arm would keep the beat a device always has pending.
-#[derive(Debug, PartialEq)]
-pub struct ArmTimerOperation {
-    key: TaskKey,
-}
-
-impl ArmTimerOperation {
-    pub fn new(key: TaskKey) -> Self {
-        Self { key }
-    }
-}
-
-impl Operation for ArmTimerOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let effect = TaskEffect::ShortenTimer {
-            key: self.key.clone(),
-            after: Duration::ZERO,
-        };
-        Ok(Next::Call(IoCall::from(Effect::Task(effect))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if let Event::Task(TaskEvent::Error { message, .. }) = result.event()? {
-            warn!(%message, "Failed to arm a device sync timer");
-        }
-        Ok(Next::Done(()))
-    }
-}
-
-/// What the pending call of the Sync view answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ViewStep {
-    State,
-    Replicas,
-    Entries,
-    Folders,
-    Transfers,
-    Bases,
-}
-
-/// Reads everything the Sync view shows. A part the device cannot read is reported as empty
-/// rather than failing the whole view.
-#[derive(Debug, PartialEq)]
-pub struct SyncStatusOperation {
-    now_ms: u64,
-    step: ViewStep,
-    state: DeviceSyncState,
-    replicas: Vec<ReplicaRecord>,
-    entries: Vec<PublishEntry>,
-    folders: VecDeque<SyncedFolder>,
-    current: Option<SyncedFolder>,
-    uploads: BTreeMap<Ulid, usize>,
-    datasets: Vec<DatasetRow>,
-}
-
-/// The read of the Sync view; see [`SyncStatusOperation`].
-pub fn sync_status() -> SyncStatusOperation {
-    SyncStatusOperation {
-        now_ms: 0,
-        step: ViewStep::State,
-        state: DeviceSyncState::default(),
-        replicas: Vec::new(),
-        entries: Vec::new(),
-        folders: VecDeque::new(),
-        current: None,
-        uploads: BTreeMap::new(),
-        datasets: Vec::new(),
-    }
-}
-
-impl SyncStatusOperation {
-    fn next_folder(&mut self) -> Result<Next<SyncStatus>, IoError> {
-        let Some(folder) = self.folders.pop_front() else {
-            return Ok(Next::Done(self.finished()));
-        };
-        let bases = folder_bases(folder.folder_id);
-        self.current = Some(folder);
-        self.step = ViewStep::Bases;
-        Ok(Next::Call(IoCall::child(bases)))
-    }
-
-    fn finished(&mut self) -> SyncStatus {
-        let replicas = std::mem::take(&mut self.replicas);
-        let documents = document_rows(replicas, &self.entries);
-        let datasets = std::mem::take(&mut self.datasets);
-        SyncStatus {
-            realm_reachable: self.state.realm_reachable(self.now_ms),
-            last_sync_ms: self.state.last_sync_ms,
-            pending_total: pending_total(&documents, &datasets),
-            documents,
-            datasets,
-        }
-    }
-}
-
-impl Operation for SyncStatusOperation {
-    type Output = SyncStatus;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<SyncStatus>, IoError> {
-        Ok(Next::Call(state_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<SyncStatus>, IoError> {
-        match self.step {
-            ViewStep::State => {
-                self.state = state_of(result);
-                self.step = ViewStep::Replicas;
-                Ok(Next::Call(IoCall::child(list_replicas())))
-            }
-            ViewStep::Replicas => {
-                let replicas = result.child::<Vec<ReplicaRecord>, ReplicaScanError>()?;
-                self.replicas = replicas.unwrap_or_default();
-                self.step = ViewStep::Entries;
-                Ok(Next::Call(IoCall::child(read_publish_entries())))
-            }
-            ViewStep::Entries => {
-                self.entries = result.child::<Vec<PublishEntry>, IoError>()??;
-                self.step = ViewStep::Folders;
-                Ok(Next::Call(IoCall::child(list_folders())))
-            }
-            ViewStep::Folders => match result.child::<Vec<SyncedFolder>, FolderError>()? {
-                Ok(folders) => {
-                    self.folders = folders.into();
-                    self.step = ViewStep::Transfers;
-                    Ok(Next::Call(IoCall::child(list_transfers())))
-                }
-                Err(_) => Ok(Next::Done(self.finished())),
-            },
-            ViewStep::Transfers => {
-                let uploads = result.child::<Vec<SyncUpload>, FolderError>()?;
-                for upload in uploads.unwrap_or_default() {
-                    *self.uploads.entry(upload.folder_id).or_default() += 1;
-                }
-                self.next_folder()
-            }
-            ViewStep::Bases => {
-                let bases = result
-                    .child::<Vec<SyncBase>, FolderError>()?
-                    .unwrap_or_default();
-                let folder = self.current.take().ok_or(IoError::Unfinished)?;
-                let pending = (self.uploads.get(&folder.folder_id).copied()).unwrap_or_default();
-                self.datasets.push(dataset_row(&folder, &bases, pending));
-                self.next_folder()
-            }
-        }
-    }
-}
-
-/// What the pending call of starting a sync run answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RunStep {
-    State,
-    Entries,
-    Claim,
-    Uploads,
-    Store,
-    Arm,
-}
-
-/// Starts one sync pass: drain the publish queue, drain the upload outbox, refresh every
-/// selected replica. Idempotent while a pass is still in flight.
-#[derive(Debug, PartialEq)]
-pub struct SyncRunOperation {
-    now_ms: u64,
-    step: RunStep,
-    state: DeviceSyncState,
-    failed: VecDeque<(PublishEntry, PublishState)>,
-    timers: VecDeque<TaskKey>,
-}
-
-/// The start of one sync pass; see [`SyncRunOperation`].
-pub fn start_sync_run() -> SyncRunOperation {
-    SyncRunOperation {
-        now_ms: 0,
-        step: RunStep::State,
-        state: DeviceSyncState::default(),
-        failed: VecDeque::new(),
-        // The folder beat is also the beat the replicas refresh on.
-        timers: VecDeque::from([
-            TaskKey::DrainDeviceIntake,
-            TaskKey::DrainUploadOutbox,
-            TaskKey::ReconcileSyncedFolders,
-        ]),
-    }
-}
-
-impl SyncRunOperation {
-    fn next_claim(&mut self) -> Result<Next<bool>, IoError> {
-        if let Some((entry, state)) = self.failed.pop_front() {
-            self.step = RunStep::Claim;
-            let claim = ClaimStateOperation::new(entry, state);
-            return Ok(Next::Call(IoCall::child(claim)));
-        }
-        self.step = RunStep::Uploads;
-        let requeue = RequeueUploadsOperation::new(self.now_ms);
-        Ok(Next::Call(IoCall::child(requeue)))
-    }
-
-    fn store_state(&mut self) -> Result<Next<bool>, IoError> {
-        self.state.run_started_ms = Some(self.now_ms);
-        self.step = RunStep::Store;
-        let Ok(bytes) = postcard::to_allocvec(&self.state) else {
-            return self.next_timer();
-        };
-        let row = (SYNC_STATE_KEYSPACE, sync_state_key(), ByteView::from(bytes));
-        Ok(Next::Call(outside_call(IoCall::Write(vec![row]))))
-    }
-
-    fn next_timer(&mut self) -> Result<Next<bool>, IoError> {
-        let Some(key) = self.timers.pop_front() else {
-            return Ok(Next::Done(true));
-        };
-        self.step = RunStep::Arm;
-        Ok(Next::Call(IoCall::child(ArmTimerOperation::new(key))))
-    }
-}
-
-impl Operation for SyncRunOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        Ok(Next::Call(state_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        match self.step {
-            RunStep::State => {
-                self.state = state_of(result);
-                if self.state.run_active(self.now_ms) {
-                    return Ok(Next::Done(false));
-                }
-                self.step = RunStep::Entries;
-                Ok(Next::Call(IoCall::child(read_publish_entries())))
-            }
-            RunStep::Entries => {
-                let entries = result.child::<Vec<PublishEntry>, IoError>()??;
-                self.failed = (entries.into_iter())
-                    .filter_map(|entry| {
-                        let state = entry.retry_failed(self.now_ms)?;
-                        Some((entry, state))
-                    })
-                    .collect();
-                self.next_claim()
-            }
-            RunStep::Claim => {
-                if let Err(error) = result.child::<bool, ClaimError>()? {
-                    warn!(%error, "Failed to requeue a failed publish entry");
-                }
-                self.next_claim()
-            }
-            RunStep::Uploads => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(%error, "Failed to requeue the folder uploads");
-                }
-                self.store_state()
-            }
-            RunStep::Store => {
-                if let Err(error) = outside_answer(result) {
-                    warn!(%error, "Failed to store the device sync state");
-                }
-                self.next_timer()
-            }
-            RunStep::Arm => {
-                result.child::<(), IoError>()?.ok();
-                self.next_timer()
-            }
-        }
-    }
 }
 
 #[cfg(test)]
