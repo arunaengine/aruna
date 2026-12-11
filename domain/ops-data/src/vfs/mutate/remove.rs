@@ -50,22 +50,6 @@ pub struct RemoveInput {
     pub attempt_id: Ulid,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RemoveStep {
-    Authorize,
-    Marker,
-    Permit,
-    Share,
-    Staged,
-    Probe,
-    Rows,
-    Change,
-    Synced,
-    Receipt,
-}
-
-type RemoveTurn = Result<Next<()>, VfsError>;
-
 /// Removes one file or one empty directory. The delete, the detached or retired handle, the
 /// reverse row, the old cookie position and the receipt commit in one transaction; surviving
 /// opens keep reading their own bytes until the last close.
@@ -86,6 +70,115 @@ pub struct VfsRemoveOperation {
     /// The removal commits as the marker's put with the target's delete marker.
     pub(super) joint: bool,
     probe_after: Option<Key>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoveStep {
+    Authorize,
+    Marker,
+    Permit,
+    Share,
+    Staged,
+    Probe,
+    Rows,
+    Change,
+    Synced,
+    Receipt,
+}
+
+type RemoveTurn = Result<Next<()>, VfsError>;
+
+impl Operation for VfsRemoveOperation {
+    type Output = ();
+    type Error = VfsError;
+
+    fn first(&mut self) -> RemoveTurn {
+        let bucket = bucket_of(&self.input.context)?;
+        let target = self.target();
+        let request = VfsRequest::new(VfsAccess::Delete, &bucket, Some(&target));
+        let call = authorize_call(&self.input.context, request);
+        self.call(RemoveStep::Authorize, call)
+    }
+
+    fn next(&mut self, result: IoResult) -> RemoveTurn {
+        match self.step {
+            RemoveStep::Authorize => {
+                self.grant = Some(grant_of(result)?);
+                match self
+                    .marker
+                    .as_ref()
+                    .map(|config| config.request.key.clone())
+                {
+                    Some(marker) => {
+                        let bucket = bucket_of(&self.input.context)?;
+                        let mut request = VfsRequest::new(VfsAccess::Put, &bucket, Some(&marker));
+                        request.length = Some(0);
+                        let call = authorize_call(&self.input.context, request);
+                        self.call(RemoveStep::Marker, call)
+                    }
+                    None => self.permit(),
+                }
+            }
+            RemoveStep::Marker => {
+                // A refused marker is needed only when the parent has no live marker yet.
+                self.refused = !marker_admitted(result)?;
+                self.permit()
+            }
+            RemoveStep::Permit => {
+                self.held.permit_taken(result)?;
+                let (scope, key) = (self.scope()?, self.input.key.clone());
+                let lookup = VfsEffect::LookupInstance { scope, key };
+                self.call(RemoveStep::Share, vfs_call(lookup))
+            }
+            RemoveStep::Share => {
+                share_checked(result, false)?;
+                if self.input.kind == HandleKind::File {
+                    return self.read_rows();
+                }
+                let (scope, prefix) = (self.scope()?, marker_key(&self.input.key));
+                let list = VfsEffect::ListStaged {
+                    scope,
+                    prefix,
+                    after: None,
+                    limit: Some(1),
+                };
+                self.call(RemoveStep::Staged, vfs_call(list))
+            }
+            RemoveStep::Staged => self.staged_read(result),
+            RemoveStep::Probe => self.probed(result),
+            RemoveStep::Rows => self.rows_read(result),
+            RemoveStep::Change => self.changed(result),
+            RemoveStep::Synced => {
+                result.done()?;
+                self.finalize()
+            }
+            RemoveStep::Receipt => {
+                let outcome = result.child::<ReceiptOutcome, VfsError>()??;
+                (self.begun, self.unknown) = (false, false);
+                match outcome {
+                    ReceiptOutcome::Applied { .. } => Ok(Next::Then {
+                        output: (),
+                        calls: self.held.release(),
+                    }),
+                    ReceiptOutcome::RolledBack => Err(VfsError::Conflict),
+                }
+            }
+        }
+    }
+
+    /// An attempt whose outcome is unknown stays registered until its receipt is resolved.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let resolved = (self.begun && !self.unknown).then_some(self.input.attempt_id);
+        self.held.abandon(resolved)
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = aruna_core::id_mint::IdMint::new(entropy);
+    }
 }
 
 impl VfsRemoveOperation {
@@ -374,99 +467,6 @@ impl VfsRemoveOperation {
             RemoveStep::Receipt,
             IoCall::child(VfsReceiptOperation::new(input)),
         )
-    }
-}
-
-impl Operation for VfsRemoveOperation {
-    type Output = ();
-    type Error = VfsError;
-
-    fn first(&mut self) -> RemoveTurn {
-        let bucket = bucket_of(&self.input.context)?;
-        let target = self.target();
-        let request = VfsRequest::new(VfsAccess::Delete, &bucket, Some(&target));
-        let call = authorize_call(&self.input.context, request);
-        self.call(RemoveStep::Authorize, call)
-    }
-
-    fn next(&mut self, result: IoResult) -> RemoveTurn {
-        match self.step {
-            RemoveStep::Authorize => {
-                self.grant = Some(grant_of(result)?);
-                match self
-                    .marker
-                    .as_ref()
-                    .map(|config| config.request.key.clone())
-                {
-                    Some(marker) => {
-                        let bucket = bucket_of(&self.input.context)?;
-                        let mut request = VfsRequest::new(VfsAccess::Put, &bucket, Some(&marker));
-                        request.length = Some(0);
-                        let call = authorize_call(&self.input.context, request);
-                        self.call(RemoveStep::Marker, call)
-                    }
-                    None => self.permit(),
-                }
-            }
-            RemoveStep::Marker => {
-                // A refused marker is needed only when the parent has no live marker yet.
-                self.refused = !marker_admitted(result)?;
-                self.permit()
-            }
-            RemoveStep::Permit => {
-                self.held.permit_taken(result)?;
-                let (scope, key) = (self.scope()?, self.input.key.clone());
-                let lookup = VfsEffect::LookupInstance { scope, key };
-                self.call(RemoveStep::Share, vfs_call(lookup))
-            }
-            RemoveStep::Share => {
-                share_checked(result, false)?;
-                if self.input.kind == HandleKind::File {
-                    return self.read_rows();
-                }
-                let (scope, prefix) = (self.scope()?, marker_key(&self.input.key));
-                let list = VfsEffect::ListStaged {
-                    scope,
-                    prefix,
-                    after: None,
-                    limit: Some(1),
-                };
-                self.call(RemoveStep::Staged, vfs_call(list))
-            }
-            RemoveStep::Staged => self.staged_read(result),
-            RemoveStep::Probe => self.probed(result),
-            RemoveStep::Rows => self.rows_read(result),
-            RemoveStep::Change => self.changed(result),
-            RemoveStep::Synced => {
-                result.done()?;
-                self.finalize()
-            }
-            RemoveStep::Receipt => {
-                let outcome = result.child::<ReceiptOutcome, VfsError>()??;
-                (self.begun, self.unknown) = (false, false);
-                match outcome {
-                    ReceiptOutcome::Applied { .. } => Ok(Next::Then {
-                        output: (),
-                        calls: self.held.release(),
-                    }),
-                    ReceiptOutcome::RolledBack => Err(VfsError::Conflict),
-                }
-            }
-        }
-    }
-
-    /// An attempt whose outcome is unknown stays registered until its receipt is resolved.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let resolved = (self.begun && !self.unknown).then_some(self.input.attempt_id);
-        self.held.abandon(resolved)
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = aruna_core::id_mint::IdMint::new(entropy);
     }
 }
 

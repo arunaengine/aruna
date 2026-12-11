@@ -68,22 +68,6 @@ impl From<IoError> for DeleteDocumentError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum DeleteStage {
-    /// Reading the registry row.
-    Record,
-    /// Reading the realm config and the persistent id mapping.
-    Config,
-    /// Reading the bucket fences.
-    Fence,
-    /// Writing the tombstones, the prune job, the audit row and the outbox records.
-    Write,
-    /// Deleting the registry rows and the persistent id index.
-    Delete,
-}
-
-type DeleteTurn = Result<Next<()>, DeleteDocumentError>;
-
 /// Deletes one document in a single write transaction: the registry row and its indexes go,
 /// tombstones, a prune job, an audit row and the outbox records come. After the commit the
 /// prune queue, the local graph prune and the sync drain run as best-effort calls.
@@ -108,6 +92,64 @@ pub struct DeleteDocumentOperation {
     /// The fresh ids of this run.
     ids: IdMint,
     stage: DeleteStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DeleteStage {
+    /// Reading the registry row.
+    Record,
+    /// Reading the realm config and the persistent id mapping.
+    Config,
+    /// Reading the bucket fences.
+    Fence,
+    /// Writing the tombstones, the prune job, the audit row and the outbox records.
+    Write,
+    /// Deleting the registry rows and the persistent id index.
+    Delete,
+}
+
+type DeleteTurn = Result<Next<()>, DeleteDocumentError>;
+
+impl Operation for DeleteDocumentOperation {
+    type Output = ();
+    type Error = DeleteDocumentError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> DeleteTurn {
+        let key = metadata_registry_key(self.group_id, self.document_id);
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        Ok(Next::Call(IoCall::Read(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> DeleteTurn {
+        match self.stage {
+            DeleteStage::Record => self.record_read(result),
+            DeleteStage::Config => self.config_read(result),
+            DeleteStage::Fence => self.fence_read(result),
+            DeleteStage::Write => {
+                result.done()?;
+                self.stage = DeleteStage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            DeleteStage::Delete => {
+                result.done()?;
+                self.committed()
+            }
+        }
+    }
 }
 
 impl DeleteDocumentOperation {
@@ -424,48 +466,6 @@ impl DeleteDocumentOperation {
                 IoCall::Effect(Box::new(schedule_drain_effect())),
             ],
         })
-    }
-}
-
-impl Operation for DeleteDocumentOperation {
-    type Output = ();
-    type Error = DeleteDocumentError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> DeleteTurn {
-        let key = metadata_registry_key(self.group_id, self.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
-        Ok(Next::Call(IoCall::Read(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> DeleteTurn {
-        match self.stage {
-            DeleteStage::Record => self.record_read(result),
-            DeleteStage::Config => self.config_read(result),
-            DeleteStage::Fence => self.fence_read(result),
-            DeleteStage::Write => {
-                result.done()?;
-                self.stage = DeleteStage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            DeleteStage::Delete => {
-                result.done()?;
-                self.committed()
-            }
-        }
     }
 }
 

@@ -102,35 +102,6 @@ impl From<IoError> for RangeListError {
     }
 }
 
-/// The S3 continuation token a holder resumes a cursor at; a sealed one passes as is.
-fn holder_token(bucket: &str, cursor: &str) -> Option<String> {
-    if is_sealed(cursor) {
-        return Some(cursor.to_string());
-    }
-    match decode_resume(cursor).ok()? {
-        Resume::After { key, group } => {
-            let token = resume_token(bucket, &key, group.as_deref()).ok()?;
-            encode_list_token(&token).ok()
-        }
-        Resume::From(_) | Resume::Hidden { .. } => None,
-    }
-}
-
-/// The cursor a holder's next token continues at; a sealed one passes as is.
-fn page_cursor(token: String) -> Option<String> {
-    if is_sealed(&token) {
-        return Some(token);
-    }
-    after_cursor(decode_list_token(&token)?).ok()
-}
-
-#[derive(Debug, PartialEq)]
-enum ListStep {
-    Urls,
-    Listing,
-    Avoid,
-}
-
 /// One page of one range from one member; `None` when it did not answer, so another holder may
 /// be asked. A member that failed an S3 listing is avoided for a while.
 #[derive(Debug, PartialEq)]
@@ -144,7 +115,49 @@ pub struct RangeListOperation {
     mint: IdMint,
 }
 
+#[derive(Debug, PartialEq)]
+enum ListStep {
+    Urls,
+    Listing,
+    Avoid,
+}
+
 type ListTurn = Result<Next<Option<RangePage>>, RangeListError>;
+
+impl Operation for RangeListOperation {
+    type Output = Option<RangePage>;
+    type Error = RangeListError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> ListTurn {
+        let urls = NodeUrlsOperation::new(self.target.node_id);
+        Ok(Next::Call(IoCall::child(urls)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ListTurn {
+        match self.step {
+            ListStep::Urls => {
+                let urls = result.child::<Option<NodeUrls>, NodeInfoError>()?;
+                self.list(urls.ok().flatten())
+            }
+            ListStep::Listing => match result.event()? {
+                Event::Outbound(OutboundEvent::RangeListed(answer)) => self.answered(*answer),
+                other => Err(RangeListError::Failed(format!(
+                    "unexpected listing answer: {}",
+                    other.label()
+                ))),
+            },
+            ListStep::Avoid => Ok(Next::Done(None)),
+        }
+    }
+}
 
 impl RangeListOperation {
     pub fn new(
@@ -272,39 +285,26 @@ impl RangeListOperation {
     }
 }
 
-impl Operation for RangeListOperation {
-    type Output = Option<RangePage>;
-    type Error = RangeListError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
+/// The S3 continuation token a holder resumes a cursor at; a sealed one passes as is.
+fn holder_token(bucket: &str, cursor: &str) -> Option<String> {
+    if is_sealed(cursor) {
+        return Some(cursor.to_string());
     }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> ListTurn {
-        let urls = NodeUrlsOperation::new(self.target.node_id);
-        Ok(Next::Call(IoCall::child(urls)))
-    }
-
-    fn next(&mut self, result: IoResult) -> ListTurn {
-        match self.step {
-            ListStep::Urls => {
-                let urls = result.child::<Option<NodeUrls>, NodeInfoError>()?;
-                self.list(urls.ok().flatten())
-            }
-            ListStep::Listing => match result.event()? {
-                Event::Outbound(OutboundEvent::RangeListed(answer)) => self.answered(*answer),
-                other => Err(RangeListError::Failed(format!(
-                    "unexpected listing answer: {}",
-                    other.label()
-                ))),
-            },
-            ListStep::Avoid => Ok(Next::Done(None)),
+    match decode_resume(cursor).ok()? {
+        Resume::After { key, group } => {
+            let token = resume_token(bucket, &key, group.as_deref()).ok()?;
+            encode_list_token(&token).ok()
         }
+        Resume::From(_) | Resume::Hidden { .. } => None,
     }
+}
+
+/// The cursor a holder's next token continues at; a sealed one passes as is.
+fn page_cursor(token: String) -> Option<String> {
+    if is_sealed(&token) {
+        return Some(token);
+    }
+    after_cursor(decode_list_token(&token)?).ok()
 }
 
 #[cfg(test)]

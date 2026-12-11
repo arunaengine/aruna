@@ -64,16 +64,6 @@ impl From<IoError> for MintError {
 
 type MintTurn = Result<Next<bool>, MintError>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MintState {
-    ReadRows,
-    /// Reads a distributed bucket's record: only the key's coordinator advances it.
-    ReadRecord,
-    WriteRows,
-    DeleteWatch,
-    UpdateUsage,
-}
-
 /// Writes the successor carrying the refresh's observation while the refreshed version is the
 /// head, and outputs whether it did. A caller folds these calls into its own transaction.
 #[derive(Debug, PartialEq)]
@@ -90,6 +80,82 @@ pub struct MintSuccessorOperation {
     watch_present: bool,
     head_written: bool,
     rolled_back: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MintState {
+    ReadRows,
+    /// Reads a distributed bucket's record: only the key's coordinator advances it.
+    ReadRecord,
+    WriteRows,
+    DeleteWatch,
+    UpdateUsage,
+}
+
+impl Operation for MintSuccessorOperation {
+    type Output = bool;
+    type Error = MintError;
+
+    fn first(&mut self) -> MintTurn {
+        let exhausted = match &self.predecessor.state {
+            BlobVersionState::Reference { advance_count, .. } => {
+                *advance_count >= MAX_AUTO_ADVANCES
+            }
+            _ => true,
+        };
+        if exhausted {
+            return Ok(Next::Done(false));
+        }
+        self.read_rows()
+    }
+
+    fn next(&mut self, result: IoResult) -> MintTurn {
+        match self.state {
+            MintState::ReadRows => self.rows_read(result.values()?),
+            MintState::ReadRecord => {
+                let event = result.event()?;
+                let (values, binding) = self.pending.take().ok_or(IoError::Unfinished)?;
+                let epoch = record_epoch(&binding, &self.refresh.key, event)?;
+                self.write_successor(values, epoch)
+            }
+            MintState::WriteRows | MintState::DeleteWatch => {
+                result.done()?;
+                self.rows_written()
+            }
+            MintState::UpdateUsage => {
+                let usage = self.usage.as_mut().ok_or(IoError::Unfinished)?;
+                match usage.step_calls(result)? {
+                    Some(call) => Ok(Next::Call(call.into_call())),
+                    None => self.committed(),
+                }
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.refresh.bucket, vec![self.refresh.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl MintSuccessorOperation {
@@ -292,72 +358,6 @@ impl MintSuccessorOperation {
             output: true,
             calls,
         })
-    }
-}
-
-impl Operation for MintSuccessorOperation {
-    type Output = bool;
-    type Error = MintError;
-
-    fn first(&mut self) -> MintTurn {
-        let exhausted = match &self.predecessor.state {
-            BlobVersionState::Reference { advance_count, .. } => {
-                *advance_count >= MAX_AUTO_ADVANCES
-            }
-            _ => true,
-        };
-        if exhausted {
-            return Ok(Next::Done(false));
-        }
-        self.read_rows()
-    }
-
-    fn next(&mut self, result: IoResult) -> MintTurn {
-        match self.state {
-            MintState::ReadRows => self.rows_read(result.values()?),
-            MintState::ReadRecord => {
-                let event = result.event()?;
-                let (values, binding) = self.pending.take().ok_or(IoError::Unfinished)?;
-                let epoch = record_epoch(&binding, &self.refresh.key, event)?;
-                self.write_successor(values, epoch)
-            }
-            MintState::WriteRows | MintState::DeleteWatch => {
-                result.done()?;
-                self.rows_written()
-            }
-            MintState::UpdateUsage => {
-                let usage = self.usage.as_mut().ok_or(IoError::Unfinished)?;
-                match usage.step_calls(result)? {
-                    Some(call) => Ok(Next::Call(call.into_call())),
-                    None => self.committed(),
-                }
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.head_written && !self.rolled_back {
-            return crate::s3::observe_heads(&self.refresh.bucket, vec![self.refresh.key.clone()])
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 

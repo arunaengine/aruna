@@ -104,108 +104,6 @@ impl From<IoError> for PurgeError {
     }
 }
 
-fn fault(error: impl std::fmt::Display) -> PurgeError {
-    PurgeError(error.to_string())
-}
-
-fn delete_call(rows: Vec<(&'static str, Key)>) -> IoCall {
-    IoCall::Delete(rows)
-}
-
-fn write_call(key_space: KeySpace, key: Vec<u8>, value: Vec<u8>) -> IoCall {
-    IoCall::Write(vec![(key_space, key.into(), value.into())])
-}
-
-/// The read of one page of the range's rows in `key_space`.
-fn range_page(target: &PurgeTarget, key_space: KeySpace, after: Option<Vec<u8>>) -> IoCall {
-    let set_id = target.binding.set_id;
-    let (lower, upper) = range_interval(set_id, &target.lower, target.upper.as_deref());
-    let read = StorageEffect::IterRange {
-        key_space,
-        start: match after {
-            Some(after) => IterStart::After(after.into()),
-            None => IterStart::At(lower.into()),
-        },
-        end: IterEnd::Before(upper.into()),
-        limit: PAGE_ROWS,
-        max_bytes: PAGE_BYTES,
-        txn_id: None,
-    };
-    IoCall::Effect(Box::new(Effect::Storage(read)))
-}
-
-fn bucket_call(bucket: &str) -> IoCall {
-    IoCall::child(GetBucketOperation::new(bucket.to_string()))
-}
-
-/// The bucket's binding, `None` for an absent bucket.
-fn bucket_binding(result: IoResult) -> Result<Option<DistributionBinding>, PurgeError> {
-    match result.child::<BucketInfo, GetBucketError>()? {
-        Ok(info) => Ok(info.distribution),
-        Err(GetBucketError::NotFound) => Ok(None),
-        Err(error) => Err(fault(error)),
-    }
-}
-
-/// Whether the read bucket is still the member bucket of `binding`.
-fn still_bound(result: IoResult, binding: &DistributionBinding) -> Result<bool, PurgeError> {
-    Ok(bucket_binding(result)?.is_some_and(|bound| {
-        (bound.set_id, bound.member_id, bound.incarnation)
-            == (binding.set_id, binding.member_id, binding.incarnation)
-    }))
-}
-
-fn step_done(result: IoResult) -> Result<(), PurgeError> {
-    result.child::<(), PurgeError>()?
-}
-
-fn delete_version(target: &PurgeTarget, key: String, version_id: Ulid, inventory: bool) -> IoCall {
-    let input = DeleteObjectInput {
-        bucket: target.bucket.clone(),
-        key,
-        version_id: Some(version_id),
-        group_id: target.group_id,
-        realm_id: target.realm_id,
-        node_id: target.node_id,
-        deleted_by: UserId::nil(target.realm_id),
-    };
-    let mut delete = DeleteObjectOperation::new(input).purging(target.binding.clone());
-    if inventory {
-        delete = delete.in_inventory();
-    }
-    IoCall::child(delete)
-}
-
-fn version_deleted(result: IoResult) -> Result<(), PurgeError> {
-    match result.child::<DeleteObjectResult, DeleteObjectError>()? {
-        Ok(_) | Err(DeleteObjectError::NoSuchVersion) => Ok(()),
-        Err(error) => Err(PurgeError(format!(
-            "a purged version was not deleted: {error}"
-        ))),
-    }
-}
-
-fn prune_index(set_id: Ulid, range_id: Ulid) -> IoCall {
-    let prune = IndexEffect::Prune {
-        set_id,
-        range_id,
-        keep: None,
-    };
-    IoCall::Effect(Box::new(Effect::Index(Box::new(prune))))
-}
-
-/// A node without range indexes has none to remove.
-fn index_pruned(result: IoResult) -> Result<(), PurgeError> {
-    match result.event()? {
-        Event::Index(IndexEvent::Pruned | IndexEvent::Error(IndexError::Unavailable)) => Ok(()),
-        Event::Index(IndexEvent::Error(error)) => Err(fault(error)),
-        other => Err(PurgeError(format!(
-            "unexpected index answer {}",
-            other.label()
-        ))),
-    }
-}
-
 /// One row, or `None` when absent.
 #[derive(Debug, PartialEq)]
 pub(super) struct ReadRowOperation {
@@ -255,26 +153,6 @@ pub(super) struct ClearPrefixOperation {
     deleting: bool,
 }
 
-impl ClearPrefixOperation {
-    pub(super) fn new(key_space: KeySpace, prefix: Vec<u8>) -> Self {
-        Self {
-            key_space,
-            prefix,
-            deleting: false,
-        }
-    }
-
-    fn page(&mut self) -> Next<()> {
-        self.deleting = false;
-        Next::Call(IoCall::Page {
-            space: self.key_space,
-            prefix: self.prefix.clone().into(),
-            after: None,
-            limit: PAGE_ROWS * 16,
-        })
-    }
-}
-
 impl Operation for ClearPrefixOperation {
     type Output = ();
     type Error = PurgeError;
@@ -300,16 +178,30 @@ impl Operation for ClearPrefixOperation {
     }
 }
 
+impl ClearPrefixOperation {
+    pub(super) fn new(key_space: KeySpace, prefix: Vec<u8>) -> Self {
+        Self {
+            key_space,
+            prefix,
+            deleting: false,
+        }
+    }
+
+    fn page(&mut self) -> Next<()> {
+        self.deleting = false;
+        Next::Call(IoCall::Page {
+            space: self.key_space,
+            prefix: self.prefix.clone().into(),
+            after: None,
+            limit: PAGE_ROWS * 16,
+        })
+    }
+}
+
 /// Deletes a hidden kept copy; a copy that stays is left to the hidden sweep.
 #[derive(Debug, PartialEq)]
 pub(super) struct DropCopyOperation {
     location: BackendLocation,
-}
-
-impl DropCopyOperation {
-    pub(super) fn new(location: BackendLocation) -> Self {
-        Self { location }
-    }
 }
 
 impl Operation for DropCopyOperation {
@@ -332,274 +224,10 @@ impl Operation for DropCopyOperation {
     }
 }
 
-/// Removes a copy-on-use attachment of the version and its bytes.
-#[derive(Debug, PartialEq)]
-struct DropAttachmentOperation {
-    key: Vec<u8>,
-    location: Option<BackendLocation>,
-    deleted: bool,
-}
-
-impl DropAttachmentOperation {
-    fn new(set_id: Ulid, version_id: Ulid) -> Self {
-        Self {
-            key: attachment_key(set_id, version_id),
-            location: None,
-            deleted: false,
-        }
+impl DropCopyOperation {
+    pub(super) fn new(location: BackendLocation) -> Self {
+        Self { location }
     }
-}
-
-impl Operation for DropAttachmentOperation {
-    type Output = ();
-    type Error = PurgeError;
-
-    fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        Ok(Next::Call(read_row(ATTACHMENT_KEYSPACE, self.key.clone())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        if self.deleted {
-            step_done(result)?;
-            return Ok(Next::Done(()));
-        }
-        if let Some(location) = self.location.take() {
-            result.done()?;
-            self.deleted = true;
-            return Ok(Next::Call(IoCall::child(DropCopyOperation::new(location))));
-        }
-        let Some(stored) = result.value()? else {
-            return Ok(Next::Done(()));
-        };
-        let attachment = Attachment::from_bytes(&stored).map_err(fault)?;
-        self.location = Some(attachment.location);
-        let row = (ATTACHMENT_KEYSPACE, self.key.clone().into());
-        Ok(Next::Call(delete_call(vec![row])))
-    }
-}
-
-/// Removes the cache entry of a logical identity with its order row, and its bytes after the
-/// commit. The cache is shared by identity, so another set fills it again on use.
-#[derive(Debug, PartialEq)]
-struct DropCachedOperation {
-    identity: [u8; 32],
-    state: CachedState,
-}
-
-#[derive(Debug, PartialEq)]
-enum CachedState {
-    Read,
-    Delete { totals: Vec<u8>, entry: CacheEntry },
-    Write { location: BackendLocation },
-}
-
-impl DropCachedOperation {
-    fn new(identity: [u8; 32]) -> Self {
-        Self {
-            identity,
-            state: CachedState::Read,
-        }
-    }
-
-    fn entry_key(&self) -> (&'static str, Key) {
-        let key = self.identity.to_vec().into();
-        (CACHE_ENTRY_KEYSPACE, key)
-    }
-
-    fn plan(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        let [entry, totals] = values::<2>(result)?;
-        let entry = entry.map(|value| CacheEntry::from_bytes(&value));
-        let Some(entry) = entry.transpose().ok().flatten() else {
-            return Ok(Next::Done(()));
-        };
-        let mut totals = (totals.map(|value| CacheTotals::from_bytes(&value)))
-            .transpose()
-            .map_err(fault)?
-            .unwrap_or_default();
-        totals.bytes = totals.bytes.saturating_sub(entry.size);
-        totals.entries = totals.entries.saturating_sub(1);
-        let order = (CACHE_ORDER_KEYSPACE, entry.order.to_bytes().to_vec().into());
-        let deletes = vec![self.entry_key(), order];
-        self.state = CachedState::Delete {
-            totals: totals.to_bytes().map_err(fault)?,
-            entry,
-        };
-        Ok(Next::Call(delete_call(deletes)))
-    }
-}
-
-impl Operation for DropCachedOperation {
-    type Output = ();
-    type Error = PurgeError;
-
-    fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        let totals = (CACHE_ENTRY_KEYSPACE, CACHE_TOTALS_KEY.to_vec().into());
-        Ok(Next::Call(IoCall::Read(vec![self.entry_key(), totals])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        match std::mem::replace(&mut self.state, CachedState::Read) {
-            CachedState::Read => self.plan(result),
-            CachedState::Delete { totals, entry } => {
-                result.done()?;
-                self.state = CachedState::Write {
-                    location: entry.location,
-                };
-                let write = write_call(CACHE_ENTRY_KEYSPACE, CACHE_TOTALS_KEY.to_vec(), totals);
-                Ok(Next::Call(write))
-            }
-            CachedState::Write { location } => {
-                result.done()?;
-                Ok(Next::Then {
-                    output: (),
-                    calls: vec![IoCall::child(DropCopyOperation::new(location))],
-                })
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-/// Deletes a page's rows and takes the inventory rows its version deletes left off the range's
-/// counter rows, in one transaction.
-#[derive(Debug, PartialEq)]
-struct DebitRowsOperation {
-    set_id: Ulid,
-    range_id: Ulid,
-    group_id: GroupId,
-    deletes: Vec<(&'static str, Key)>,
-    left: Vec<Vec<u8>>,
-    deltas: Vec<(Key, RangeCounters)>,
-    state: DebitState,
-    now_ms: u64,
-    mint: IdMint,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DebitState {
-    Read,
-    Delete,
-    Count,
-    Mark,
-}
-
-impl DebitRowsOperation {
-    fn new(target: &PurgeTarget, deletes: Vec<(&'static str, Key)>, left: Vec<Vec<u8>>) -> Self {
-        Self {
-            now_ms: 0,
-            mint: IdMint::default(),
-            set_id: target.binding.set_id,
-            range_id: target.range_id,
-            group_id: target.group_id,
-            deletes,
-            left,
-            deltas: Vec::new(),
-            state: DebitState::Read,
-        }
-    }
-
-    /// Finds what the rows still present count for and deletes the page.
-    fn plan(&mut self, stored: Vec<Option<Value>>) -> Result<IoCall, PurgeError> {
-        let mut stored = stored.into_iter();
-        let account = (stored.next().flatten().as_deref())
-            .map(RangeAccount::from_bytes)
-            .transpose()
-            .map_err(fault)?;
-        let mut removed = Vec::new();
-        for (row, value) in std::mem::take(&mut self.left).into_iter().zip(stored) {
-            // A row a version delete already took is gone with its counters.
-            let Some(value) = value else {
-                continue;
-            };
-            let position = Position::decode(&row).map_err(fault)?;
-            let counted = match position.entry {
-                Entry::Head => {
-                    HeadEntry::from_bytes(&value).map(|head| RangeCounters::of_head(&head))
-                }
-                Entry::Version { epoch, .. } => VersionEntry::from_bytes(&value)
-                    .map(|entry| RangeCounters::of_version(epoch, &entry)),
-                Entry::Upload(_) => continue,
-            };
-            let counted = counted.map_err(fault)?.negate().map_err(fault)?;
-            removed.push((Walk::Versions, row, counted));
-        }
-        // A cleared or retired account has no rows left to keep in step.
-        let account = account.filter(|a| !matches!(a.charge, Charge::Retired { .. }));
-        if let Some(account) = account {
-            self.deltas = route(self.set_id, self.range_id, &account, removed).map_err(fault)?;
-        }
-        self.state = DebitState::Delete;
-        Ok(delete_call(std::mem::take(&mut self.deletes)))
-    }
-}
-
-impl Operation for DebitRowsOperation {
-    type Output = ();
-    type Error = PurgeError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        let account = account_key(self.set_id, self.range_id).into();
-        let mut reads = vec![(RANGE_ACCOUNT_KEYSPACE, account)];
-        let rows = self.left.iter().cloned().map(Key::from);
-        reads.extend(rows.map(|row| (INVENTORY_KEYSPACE, row)));
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        match self.state {
-            DebitState::Read => Ok(Next::Call(self.plan(result.values()?)?)),
-            DebitState::Delete => {
-                result.done()?;
-                if self.deltas.is_empty() {
-                    return Ok(Next::Done(()));
-                }
-                self.state = DebitState::Count;
-                Ok(Next::Call(IoCall::AddCounters {
-                    space: RANGE_COUNTER_KEYSPACE,
-                    deltas: std::mem::take(&mut self.deltas),
-                }))
-            }
-            DebitState::Count => {
-                result.done()?;
-                self.state = DebitState::Mark;
-                // The share moves without the group counters, so the group is published again.
-                let writes = dirty_rows([self.group_id], self.mint.mint(self.now_ms));
-                Ok(Next::Call(IoCall::Write(writes)))
-            }
-            DebitState::Mark => {
-                result.done()?;
-                // Scheduling the publish is best effort; the committed markers wait for it.
-                Ok(Next::Then {
-                    output: (),
-                    calls: vec![IoCall::child(MarkDirtyOperation::wake())],
-                })
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-/// What a page of keys still has to do, in order.
-#[derive(Debug, PartialEq)]
-enum KeyStep {
-    Version { key: String, version_id: Ulid },
-    Attachment(Ulid),
-    Cached([u8; 32]),
-    Debit,
 }
 
 /// Deletes every version of the page's keys with their kept copies, each with its inventory row
@@ -612,6 +240,33 @@ pub(super) struct PurgeKeysOperation {
     current: Option<KeyStep>,
     deletes: Vec<(&'static str, Key)>,
     left: Vec<Vec<u8>>,
+}
+
+/// What a page of keys still has to do, in order.
+#[derive(Debug, PartialEq)]
+enum KeyStep {
+    Version { key: String, version_id: Ulid },
+    Attachment(Ulid),
+    Cached([u8; 32]),
+    Debit,
+}
+
+impl Operation for PurgeKeysOperation {
+    type Output = ();
+    type Error = PurgeError;
+
+    fn first(&mut self) -> Result<Next<()>, PurgeError> {
+        self.plan()?;
+        Ok(self.advance())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        match self.current.take() {
+            Some(KeyStep::Version { .. }) => version_deleted(result)?,
+            _ => step_done(result)?,
+        }
+        Ok(self.advance())
+    }
 }
 
 impl PurgeKeysOperation {
@@ -682,92 +337,6 @@ impl PurgeKeysOperation {
     }
 }
 
-impl Operation for PurgeKeysOperation {
-    type Output = ();
-    type Error = PurgeError;
-
-    fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        self.plan()?;
-        Ok(self.advance())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        match self.current.take() {
-            Some(KeyStep::Version { .. }) => version_deleted(result)?,
-            _ => step_done(result)?,
-        }
-        Ok(self.advance())
-    }
-}
-
-/// Aborts the uploads of a page of upload inventory rows.
-#[derive(Debug, PartialEq)]
-struct AbortUploadsOperation {
-    bucket: String,
-    rows: Vec<Vec<u8>>,
-    uploads: VecDeque<(String, Ulid)>,
-    now_ms: u64,
-}
-
-impl AbortUploadsOperation {
-    fn new(bucket: String, rows: Vec<Vec<u8>>) -> Self {
-        Self {
-            now_ms: 0,
-            bucket,
-            rows,
-            uploads: VecDeque::new(),
-        }
-    }
-
-    fn next_upload(&mut self) -> Next<()> {
-        let Some((key, upload_id)) = self.uploads.pop_front() else {
-            return Next::Done(());
-        };
-        let input = AbortUploadInput {
-            bucket: self.bucket.clone(),
-            key,
-            upload_id,
-            now_ms: self.now_ms,
-        };
-        Next::Call(IoCall::child(
-            AbortUploadOperation::new(input).including_in_progress(),
-        ))
-    }
-}
-
-impl Operation for AbortUploadsOperation {
-    type Output = ();
-    type Error = PurgeError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        for row in std::mem::take(&mut self.rows) {
-            let position = Position::decode(&row).map_err(fault)?;
-            if let Entry::Upload(upload_id) = position.entry {
-                self.uploads.push_back((position.key, upload_id));
-            }
-        }
-        Ok(self.next_upload())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        match result.child::<(), AbortUploadError>()? {
-            Ok(()) | Err(AbortUploadError::NoSuchUpload) => Ok(self.next_upload()),
-            Err(error) => Err(PurgeError(format!("an upload was not aborted: {error}"))),
-        }
-    }
-}
-
-/// What a range's accounting rows still need.
-#[derive(Debug, PartialEq)]
-enum ClearStep {
-    Prefix(&'static str, Vec<u8>),
-    Index(Ulid),
-}
-
 /// Deletes the accounting rows this node keeps for the range: its account, counters, key
 /// sample, search index and capacity reservation, in bounded batches.
 #[derive(Debug, PartialEq)]
@@ -779,6 +348,49 @@ pub(super) struct ClearRangeOperation {
     planned: bool,
     steps: VecDeque<ClearStep>,
     current: Option<ClearStep>,
+}
+
+/// What a range's accounting rows still need.
+#[derive(Debug, PartialEq)]
+enum ClearStep {
+    Prefix(&'static str, Vec<u8>),
+    Index(Ulid),
+}
+
+impl Operation for ClearRangeOperation {
+    type Output = ();
+    type Error = PurgeError;
+
+    fn first(&mut self) -> Result<Next<()>, PurgeError> {
+        let own = account_key(self.set_id, self.range_id);
+        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, own)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        if self.planned {
+            match self.current.take() {
+                Some(ClearStep::Index(_)) => index_pruned(result)?,
+                _ => step_done(result)?,
+            }
+            return Ok(self.advance());
+        }
+        let stored = result.value()?;
+        if let Some(parent) = self.parent.take() {
+            // The sibling's account decides whether this is the last child held here.
+            return Ok(self.plan(stored.is_none().then_some(parent)));
+        }
+        let account = stored.as_deref().map(RangeAccount::from_bytes);
+        let charge = account.transpose().map_err(fault)?.map(|a| a.charge);
+        let Some(Charge::Child {
+            parent, sibling, ..
+        }) = charge
+        else {
+            return Ok(self.plan(None));
+        };
+        self.parent = Some(parent);
+        let other = account_key(self.set_id, sibling);
+        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, other)))
+    }
 }
 
 impl ClearRangeOperation {
@@ -828,55 +440,6 @@ impl ClearRangeOperation {
     }
 }
 
-impl Operation for ClearRangeOperation {
-    type Output = ();
-    type Error = PurgeError;
-
-    fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        let own = account_key(self.set_id, self.range_id);
-        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, own)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
-        if self.planned {
-            match self.current.take() {
-                Some(ClearStep::Index(_)) => index_pruned(result)?,
-                _ => step_done(result)?,
-            }
-            return Ok(self.advance());
-        }
-        let stored = result.value()?;
-        if let Some(parent) = self.parent.take() {
-            // The sibling's account decides whether this is the last child held here.
-            return Ok(self.plan(stored.is_none().then_some(parent)));
-        }
-        let account = stored.as_deref().map(RangeAccount::from_bytes);
-        let charge = account.transpose().map_err(fault)?.map(|a| a.charge);
-        let Some(Charge::Child {
-            parent, sibling, ..
-        }) = charge
-        else {
-            return Ok(self.plan(None));
-        };
-        self.parent = Some(parent);
-        let other = account_key(self.set_id, sibling);
-        Ok(Next::Call(read_row(RANGE_ACCOUNT_KEYSPACE, other)))
-    }
-}
-
-/// What the pending call of a range purge answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RangeState {
-    Cursor,
-    Bound,
-    Page,
-    Aborted,
-    KeysPurged,
-    Cleared,
-    Marked,
-    Written,
-}
-
 /// Purges at most `pages` pages of the range and outputs what is left of the budget. `Done`
 /// once the range holds nothing of the set anymore, or the bucket is no longer the bound member.
 #[derive(Debug, PartialEq)]
@@ -891,73 +454,17 @@ pub(super) struct PurgeRangeOperation {
     mint: IdMint,
 }
 
-impl PurgeRangeOperation {
-    pub(super) fn new(target: PurgeTarget, pages: usize) -> Self {
-        let key = PurgeCursor::key(target.binding.set_id, target.range_id);
-        Self {
-            now_ms: 0,
-            mint: IdMint::default(),
-            target,
-            pages,
-            key,
-            cursor: PurgeCursor::default(),
-            state: RangeState::Cursor,
-            last: None,
-        }
-    }
-
-    fn call(&mut self, state: RangeState, call: IoCall) -> RangeNext {
-        self.state = state;
-        Ok(Next::Call(call))
-    }
-
-    /// Starts the next page while the purge is open and the budget lasts.
-    fn turn(&mut self) -> RangeNext {
-        if self.cursor.done {
-            return Ok(Next::Done((Purged::Done, self.pages)));
-        }
-        if self.pages == 0 {
-            return Ok(Next::Done((Purged::More, 0)));
-        }
-        self.pages -= 1;
-        let bucket = bucket_call(&self.target.bucket);
-        self.call(RangeState::Bound, bucket)
-    }
-
-    fn write_cursor(&mut self) -> RangeNext {
-        let value = self.cursor.to_bytes().map_err(fault)?;
-        let write = write_call(DISTRIBUTION_PURGE_KEYSPACE, self.key.clone(), value);
-        self.call(RangeState::Written, write)
-    }
-
-    fn page_read(&mut self, rows: Vec<(Key, Value)>) -> RangeNext {
-        let last = rows.last().map(|(key, _)| key.to_vec());
-        let rows: Vec<(Vec<u8>, Value)> = (rows.into_iter())
-            .map(|(key, value)| (key.to_vec(), value))
-            .collect();
-        let set_id = self.target.binding.set_id;
-        match (last, self.cursor.uploads_done) {
-            (None, false) => {
-                (self.cursor.uploads_done, self.cursor.after) = (true, None);
-                self.write_cursor()
-            }
-            (None, true) => {
-                let clear = ClearRangeOperation::new(set_id, self.target.range_id);
-                self.call(RangeState::Cleared, IoCall::child(clear))
-            }
-            (Some(last), false) => {
-                self.last = Some(last);
-                let rows = rows.into_iter().map(|(key, _)| key).collect();
-                let abort = AbortUploadsOperation::new(self.target.bucket.clone(), rows);
-                self.call(RangeState::Aborted, IoCall::child(abort))
-            }
-            (Some(last), true) => {
-                self.last = Some(last);
-                let purge = PurgeKeysOperation::new(self.target.clone(), rows);
-                self.call(RangeState::KeysPurged, IoCall::child(purge))
-            }
-        }
-    }
+/// What the pending call of a range purge answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RangeState {
+    Cursor,
+    Bound,
+    Page,
+    Aborted,
+    KeysPurged,
+    Cleared,
+    Marked,
+    Written,
 }
 
 type RangeNext = Result<Next<(Purged, usize)>, PurgeError>;
@@ -1029,6 +536,75 @@ impl Operation for PurgeRangeOperation {
     }
 }
 
+impl PurgeRangeOperation {
+    pub(super) fn new(target: PurgeTarget, pages: usize) -> Self {
+        let key = PurgeCursor::key(target.binding.set_id, target.range_id);
+        Self {
+            now_ms: 0,
+            mint: IdMint::default(),
+            target,
+            pages,
+            key,
+            cursor: PurgeCursor::default(),
+            state: RangeState::Cursor,
+            last: None,
+        }
+    }
+
+    fn call(&mut self, state: RangeState, call: IoCall) -> RangeNext {
+        self.state = state;
+        Ok(Next::Call(call))
+    }
+
+    /// Starts the next page while the purge is open and the budget lasts.
+    fn turn(&mut self) -> RangeNext {
+        if self.cursor.done {
+            return Ok(Next::Done((Purged::Done, self.pages)));
+        }
+        if self.pages == 0 {
+            return Ok(Next::Done((Purged::More, 0)));
+        }
+        self.pages -= 1;
+        let bucket = bucket_call(&self.target.bucket);
+        self.call(RangeState::Bound, bucket)
+    }
+
+    fn write_cursor(&mut self) -> RangeNext {
+        let value = self.cursor.to_bytes().map_err(fault)?;
+        let write = write_call(DISTRIBUTION_PURGE_KEYSPACE, self.key.clone(), value);
+        self.call(RangeState::Written, write)
+    }
+
+    fn page_read(&mut self, rows: Vec<(Key, Value)>) -> RangeNext {
+        let last = rows.last().map(|(key, _)| key.to_vec());
+        let rows: Vec<(Vec<u8>, Value)> = (rows.into_iter())
+            .map(|(key, value)| (key.to_vec(), value))
+            .collect();
+        let set_id = self.target.binding.set_id;
+        match (last, self.cursor.uploads_done) {
+            (None, false) => {
+                (self.cursor.uploads_done, self.cursor.after) = (true, None);
+                self.write_cursor()
+            }
+            (None, true) => {
+                let clear = ClearRangeOperation::new(set_id, self.target.range_id);
+                self.call(RangeState::Cleared, IoCall::child(clear))
+            }
+            (Some(last), false) => {
+                self.last = Some(last);
+                let rows = rows.into_iter().map(|(key, _)| key).collect();
+                let abort = AbortUploadsOperation::new(self.target.bucket.clone(), rows);
+                self.call(RangeState::Aborted, IoCall::child(abort))
+            }
+            (Some(last), true) => {
+                self.last = Some(last);
+                let purge = PurgeKeysOperation::new(self.target.clone(), rows);
+                self.call(RangeState::KeysPurged, IoCall::child(purge))
+            }
+        }
+    }
+}
+
 /// Reads the first page of the range's open uploads, and with `abort` aborts them. Outputs
 /// whether it found any, so the caller looks again until none is left.
 #[derive(Debug, PartialEq)]
@@ -1036,16 +612,6 @@ pub(super) struct RangeUploadsOperation {
     target: PurgeTarget,
     abort: bool,
     found: Option<bool>,
-}
-
-impl RangeUploadsOperation {
-    pub(super) fn new(target: PurgeTarget, abort: bool) -> Self {
-        Self {
-            target,
-            abort,
-            found: None,
-        }
-    }
 }
 
 impl Operation for RangeUploadsOperation {
@@ -1074,12 +640,14 @@ impl Operation for RangeUploadsOperation {
     }
 }
 
-/// What the pending call of [`PurgeRestOperation`] answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RestState {
-    Bound,
-    Listed,
-    Deleted,
+impl RangeUploadsOperation {
+    pub(super) fn new(target: PurgeTarget, abort: bool) -> Self {
+        Self {
+            target,
+            abort,
+            found: None,
+        }
+    }
 }
 
 /// Deletes one page of versions the inventory does not name, from the bucket's own listing, so
@@ -1091,24 +659,12 @@ pub(super) struct PurgeRestOperation {
     versions: VecDeque<(String, Ulid)>,
 }
 
-impl PurgeRestOperation {
-    pub(super) fn new(target: PurgeTarget) -> Self {
-        Self {
-            target,
-            state: RestState::Bound,
-            versions: VecDeque::new(),
-        }
-    }
-
-    fn next_version(&mut self) -> Next<()> {
-        self.state = RestState::Deleted;
-        match self.versions.pop_front() {
-            Some((key, version_id)) => {
-                Next::Call(delete_version(&self.target, key, version_id, false))
-            }
-            None => Next::Done(()),
-        }
-    }
+/// What the pending call of [`PurgeRestOperation`] answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RestState {
+    Bound,
+    Listed,
+    Deleted,
 }
 
 impl Operation for PurgeRestOperation {
@@ -1157,6 +713,26 @@ impl Operation for PurgeRestOperation {
     }
 }
 
+impl PurgeRestOperation {
+    pub(super) fn new(target: PurgeTarget) -> Self {
+        Self {
+            target,
+            state: RestState::Bound,
+            versions: VecDeque::new(),
+        }
+    }
+
+    fn next_version(&mut self) -> Next<()> {
+        self.state = RestState::Deleted;
+        match self.versions.pop_front() {
+            Some((key, version_id)) => {
+                Next::Call(delete_version(&self.target, key, version_id, false))
+            }
+            None => Next::Done(()),
+        }
+    }
+}
+
 /// Removes what this node kept to resume the imports of a transfer.
 #[derive(Debug, PartialEq)]
 pub(super) struct DropResumeOperation {
@@ -1169,15 +745,6 @@ enum ResumeState {
     Read,
     Cleared,
     Deleted,
-}
-
-impl DropResumeOperation {
-    pub(super) fn new(transfer_id: Ulid) -> Self {
-        Self {
-            transfer_id,
-            state: ResumeState::Read,
-        }
-    }
 }
 
 impl Operation for DropResumeOperation {
@@ -1215,25 +782,13 @@ impl Operation for DropResumeOperation {
     }
 }
 
-/// What a cleared page still has to drop before its rows go.
-#[derive(Debug, PartialEq)]
-enum PageDrop {
-    Copy(BackendLocation),
-    Index(Ulid),
-}
-
-/// What the pending call of a set clear answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClearState {
-    Cursor,
-    Bound,
-    Page,
-    Drop,
-    Deleted,
-    Written,
-    Fence,
-    Resume,
-    Finished,
+impl DropResumeOperation {
+    pub(super) fn new(transfer_id: Ulid) -> Self {
+        Self {
+            transfer_id,
+            state: ResumeState::Read,
+        }
+    }
 }
 
 type ClearNext = Result<Next<(Purged, usize)>, PurgeError>;
@@ -1256,6 +811,91 @@ pub(super) struct ClearSetOperation {
     dropping: Option<PageDrop>,
     deletes: Vec<(&'static str, Key)>,
     transfers: VecDeque<Ulid>,
+}
+
+/// What a cleared page still has to drop before its rows go.
+#[derive(Debug, PartialEq)]
+enum PageDrop {
+    Copy(BackendLocation),
+    Index(Ulid),
+}
+
+/// What the pending call of a set clear answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClearState {
+    Cursor,
+    Bound,
+    Page,
+    Drop,
+    Deleted,
+    Written,
+    Fence,
+    Resume,
+    Finished,
+}
+
+impl Operation for ClearSetOperation {
+    type Output = (Purged, usize);
+    type Error = PurgeError;
+
+    fn first(&mut self) -> ClearNext {
+        Ok(Next::Call(read_row(
+            DISTRIBUTION_PURGE_KEYSPACE,
+            self.key.clone(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> ClearNext {
+        match self.state {
+            ClearState::Cursor => {
+                let stored = result.value()?;
+                self.cursor = ClearCursor::decode(stored.as_deref()).map_err(fault)?;
+                self.turn()
+            }
+            ClearState::Bound => {
+                if self.bound_elsewhere(result)? {
+                    let cursor = self.cursor_row();
+                    return self.call(ClearState::Finished, delete_call(vec![cursor]));
+                }
+                self.read_page()
+            }
+            ClearState::Page => {
+                let (rows, _) = result.page()?;
+                self.page_read(rows)
+            }
+            ClearState::Drop => {
+                match self.dropping.take() {
+                    Some(PageDrop::Index(_)) => index_pruned(result)?,
+                    _ => step_done(result)?,
+                }
+                self.next_drop()
+            }
+            ClearState::Deleted => {
+                result.done()?;
+                let value = self.cursor.to_bytes().map_err(fault)?;
+                let write = write_call(DISTRIBUTION_PURGE_KEYSPACE, self.key.clone(), value);
+                self.call(ClearState::Written, write)
+            }
+            ClearState::Written => {
+                result.done()?;
+                self.turn()
+            }
+            ClearState::Fence => {
+                let stored = result.value()?;
+                let fence = LocalFence::decode(stored.as_deref()).map_err(fault)?;
+                self.transfers = fence.ranges.iter().map(|f| f.transfer_id).collect();
+                self.next_transfer()
+            }
+            ClearState::Resume => {
+                step_done(result)?;
+                self.next_transfer()
+            }
+            ClearState::Finished => {
+                result.done()?;
+                Ok(Next::Done((Purged::Done, self.pages)))
+            }
+        }
+    }
 }
 
 impl ClearSetOperation {
@@ -1393,67 +1033,427 @@ impl ClearSetOperation {
     }
 }
 
-impl Operation for ClearSetOperation {
-    type Output = (Purged, usize);
+/// Removes a copy-on-use attachment of the version and its bytes.
+#[derive(Debug, PartialEq)]
+struct DropAttachmentOperation {
+    key: Vec<u8>,
+    location: Option<BackendLocation>,
+    deleted: bool,
+}
+
+impl Operation for DropAttachmentOperation {
+    type Output = ();
     type Error = PurgeError;
 
-    fn first(&mut self) -> ClearNext {
-        Ok(Next::Call(read_row(
-            DISTRIBUTION_PURGE_KEYSPACE,
-            self.key.clone(),
-        )))
+    fn first(&mut self) -> Result<Next<()>, PurgeError> {
+        Ok(Next::Call(read_row(ATTACHMENT_KEYSPACE, self.key.clone())))
     }
 
-    fn next(&mut self, result: IoResult) -> ClearNext {
-        match self.state {
-            ClearState::Cursor => {
-                let stored = result.value()?;
-                self.cursor = ClearCursor::decode(stored.as_deref()).map_err(fault)?;
-                self.turn()
-            }
-            ClearState::Bound => {
-                if self.bound_elsewhere(result)? {
-                    let cursor = self.cursor_row();
-                    return self.call(ClearState::Finished, delete_call(vec![cursor]));
-                }
-                self.read_page()
-            }
-            ClearState::Page => {
-                let (rows, _) = result.page()?;
-                self.page_read(rows)
-            }
-            ClearState::Drop => {
-                match self.dropping.take() {
-                    Some(PageDrop::Index(_)) => index_pruned(result)?,
-                    _ => step_done(result)?,
-                }
-                self.next_drop()
-            }
-            ClearState::Deleted => {
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        if self.deleted {
+            step_done(result)?;
+            return Ok(Next::Done(()));
+        }
+        if let Some(location) = self.location.take() {
+            result.done()?;
+            self.deleted = true;
+            return Ok(Next::Call(IoCall::child(DropCopyOperation::new(location))));
+        }
+        let Some(stored) = result.value()? else {
+            return Ok(Next::Done(()));
+        };
+        let attachment = Attachment::from_bytes(&stored).map_err(fault)?;
+        self.location = Some(attachment.location);
+        let row = (ATTACHMENT_KEYSPACE, self.key.clone().into());
+        Ok(Next::Call(delete_call(vec![row])))
+    }
+}
+
+impl DropAttachmentOperation {
+    fn new(set_id: Ulid, version_id: Ulid) -> Self {
+        Self {
+            key: attachment_key(set_id, version_id),
+            location: None,
+            deleted: false,
+        }
+    }
+}
+
+/// Removes the cache entry of a logical identity with its order row, and its bytes after the
+/// commit. The cache is shared by identity, so another set fills it again on use.
+#[derive(Debug, PartialEq)]
+struct DropCachedOperation {
+    identity: [u8; 32],
+    state: CachedState,
+}
+
+#[derive(Debug, PartialEq)]
+enum CachedState {
+    Read,
+    Delete { totals: Vec<u8>, entry: CacheEntry },
+    Write { location: BackendLocation },
+}
+
+impl Operation for DropCachedOperation {
+    type Output = ();
+    type Error = PurgeError;
+
+    fn first(&mut self) -> Result<Next<()>, PurgeError> {
+        let totals = (CACHE_ENTRY_KEYSPACE, CACHE_TOTALS_KEY.to_vec().into());
+        Ok(Next::Call(IoCall::Read(vec![self.entry_key(), totals])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        match std::mem::replace(&mut self.state, CachedState::Read) {
+            CachedState::Read => self.plan(result),
+            CachedState::Delete { totals, entry } => {
                 result.done()?;
-                let value = self.cursor.to_bytes().map_err(fault)?;
-                let write = write_call(DISTRIBUTION_PURGE_KEYSPACE, self.key.clone(), value);
-                self.call(ClearState::Written, write)
+                self.state = CachedState::Write {
+                    location: entry.location,
+                };
+                let write = write_call(CACHE_ENTRY_KEYSPACE, CACHE_TOTALS_KEY.to_vec(), totals);
+                Ok(Next::Call(write))
             }
-            ClearState::Written => {
+            CachedState::Write { location } => {
                 result.done()?;
-                self.turn()
-            }
-            ClearState::Fence => {
-                let stored = result.value()?;
-                let fence = LocalFence::decode(stored.as_deref()).map_err(fault)?;
-                self.transfers = fence.ranges.iter().map(|f| f.transfer_id).collect();
-                self.next_transfer()
-            }
-            ClearState::Resume => {
-                step_done(result)?;
-                self.next_transfer()
-            }
-            ClearState::Finished => {
-                result.done()?;
-                Ok(Next::Done((Purged::Done, self.pages)))
+                Ok(Next::Then {
+                    output: (),
+                    calls: vec![IoCall::child(DropCopyOperation::new(location))],
+                })
             }
         }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl DropCachedOperation {
+    fn new(identity: [u8; 32]) -> Self {
+        Self {
+            identity,
+            state: CachedState::Read,
+        }
+    }
+
+    fn entry_key(&self) -> (&'static str, Key) {
+        let key = self.identity.to_vec().into();
+        (CACHE_ENTRY_KEYSPACE, key)
+    }
+
+    fn plan(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        let [entry, totals] = values::<2>(result)?;
+        let entry = entry.map(|value| CacheEntry::from_bytes(&value));
+        let Some(entry) = entry.transpose().ok().flatten() else {
+            return Ok(Next::Done(()));
+        };
+        let mut totals = (totals.map(|value| CacheTotals::from_bytes(&value)))
+            .transpose()
+            .map_err(fault)?
+            .unwrap_or_default();
+        totals.bytes = totals.bytes.saturating_sub(entry.size);
+        totals.entries = totals.entries.saturating_sub(1);
+        let order = (CACHE_ORDER_KEYSPACE, entry.order.to_bytes().to_vec().into());
+        let deletes = vec![self.entry_key(), order];
+        self.state = CachedState::Delete {
+            totals: totals.to_bytes().map_err(fault)?,
+            entry,
+        };
+        Ok(Next::Call(delete_call(deletes)))
+    }
+}
+
+/// Deletes a page's rows and takes the inventory rows its version deletes left off the range's
+/// counter rows, in one transaction.
+#[derive(Debug, PartialEq)]
+struct DebitRowsOperation {
+    set_id: Ulid,
+    range_id: Ulid,
+    group_id: GroupId,
+    deletes: Vec<(&'static str, Key)>,
+    left: Vec<Vec<u8>>,
+    deltas: Vec<(Key, RangeCounters)>,
+    state: DebitState,
+    now_ms: u64,
+    mint: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DebitState {
+    Read,
+    Delete,
+    Count,
+    Mark,
+}
+
+impl Operation for DebitRowsOperation {
+    type Output = ();
+    type Error = PurgeError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<()>, PurgeError> {
+        let account = account_key(self.set_id, self.range_id).into();
+        let mut reads = vec![(RANGE_ACCOUNT_KEYSPACE, account)];
+        let rows = self.left.iter().cloned().map(Key::from);
+        reads.extend(rows.map(|row| (INVENTORY_KEYSPACE, row)));
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        match self.state {
+            DebitState::Read => Ok(Next::Call(self.plan(result.values()?)?)),
+            DebitState::Delete => {
+                result.done()?;
+                if self.deltas.is_empty() {
+                    return Ok(Next::Done(()));
+                }
+                self.state = DebitState::Count;
+                Ok(Next::Call(IoCall::AddCounters {
+                    space: RANGE_COUNTER_KEYSPACE,
+                    deltas: std::mem::take(&mut self.deltas),
+                }))
+            }
+            DebitState::Count => {
+                result.done()?;
+                self.state = DebitState::Mark;
+                // The share moves without the group counters, so the group is published again.
+                let writes = dirty_rows([self.group_id], self.mint.mint(self.now_ms));
+                Ok(Next::Call(IoCall::Write(writes)))
+            }
+            DebitState::Mark => {
+                result.done()?;
+                // Scheduling the publish is best effort; the committed markers wait for it.
+                Ok(Next::Then {
+                    output: (),
+                    calls: vec![IoCall::child(MarkDirtyOperation::wake())],
+                })
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl DebitRowsOperation {
+    fn new(target: &PurgeTarget, deletes: Vec<(&'static str, Key)>, left: Vec<Vec<u8>>) -> Self {
+        Self {
+            now_ms: 0,
+            mint: IdMint::default(),
+            set_id: target.binding.set_id,
+            range_id: target.range_id,
+            group_id: target.group_id,
+            deletes,
+            left,
+            deltas: Vec::new(),
+            state: DebitState::Read,
+        }
+    }
+
+    /// Finds what the rows still present count for and deletes the page.
+    fn plan(&mut self, stored: Vec<Option<Value>>) -> Result<IoCall, PurgeError> {
+        let mut stored = stored.into_iter();
+        let account = (stored.next().flatten().as_deref())
+            .map(RangeAccount::from_bytes)
+            .transpose()
+            .map_err(fault)?;
+        let mut removed = Vec::new();
+        for (row, value) in std::mem::take(&mut self.left).into_iter().zip(stored) {
+            // A row a version delete already took is gone with its counters.
+            let Some(value) = value else {
+                continue;
+            };
+            let position = Position::decode(&row).map_err(fault)?;
+            let counted = match position.entry {
+                Entry::Head => {
+                    HeadEntry::from_bytes(&value).map(|head| RangeCounters::of_head(&head))
+                }
+                Entry::Version { epoch, .. } => VersionEntry::from_bytes(&value)
+                    .map(|entry| RangeCounters::of_version(epoch, &entry)),
+                Entry::Upload(_) => continue,
+            };
+            let counted = counted.map_err(fault)?.negate().map_err(fault)?;
+            removed.push((Walk::Versions, row, counted));
+        }
+        // A cleared or retired account has no rows left to keep in step.
+        let account = account.filter(|a| !matches!(a.charge, Charge::Retired { .. }));
+        if let Some(account) = account {
+            self.deltas = route(self.set_id, self.range_id, &account, removed).map_err(fault)?;
+        }
+        self.state = DebitState::Delete;
+        Ok(delete_call(std::mem::take(&mut self.deletes)))
+    }
+}
+
+/// Aborts the uploads of a page of upload inventory rows.
+#[derive(Debug, PartialEq)]
+struct AbortUploadsOperation {
+    bucket: String,
+    rows: Vec<Vec<u8>>,
+    uploads: VecDeque<(String, Ulid)>,
+    now_ms: u64,
+}
+
+impl Operation for AbortUploadsOperation {
+    type Output = ();
+    type Error = PurgeError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<()>, PurgeError> {
+        for row in std::mem::take(&mut self.rows) {
+            let position = Position::decode(&row).map_err(fault)?;
+            if let Entry::Upload(upload_id) = position.entry {
+                self.uploads.push_back((position.key, upload_id));
+            }
+        }
+        Ok(self.next_upload())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
+        match result.child::<(), AbortUploadError>()? {
+            Ok(()) | Err(AbortUploadError::NoSuchUpload) => Ok(self.next_upload()),
+            Err(error) => Err(PurgeError(format!("an upload was not aborted: {error}"))),
+        }
+    }
+}
+
+impl AbortUploadsOperation {
+    fn new(bucket: String, rows: Vec<Vec<u8>>) -> Self {
+        Self {
+            now_ms: 0,
+            bucket,
+            rows,
+            uploads: VecDeque::new(),
+        }
+    }
+
+    fn next_upload(&mut self) -> Next<()> {
+        let Some((key, upload_id)) = self.uploads.pop_front() else {
+            return Next::Done(());
+        };
+        let input = AbortUploadInput {
+            bucket: self.bucket.clone(),
+            key,
+            upload_id,
+            now_ms: self.now_ms,
+        };
+        Next::Call(IoCall::child(
+            AbortUploadOperation::new(input).including_in_progress(),
+        ))
+    }
+}
+
+fn fault(error: impl std::fmt::Display) -> PurgeError {
+    PurgeError(error.to_string())
+}
+
+fn delete_call(rows: Vec<(&'static str, Key)>) -> IoCall {
+    IoCall::Delete(rows)
+}
+
+fn write_call(key_space: KeySpace, key: Vec<u8>, value: Vec<u8>) -> IoCall {
+    IoCall::Write(vec![(key_space, key.into(), value.into())])
+}
+
+/// The read of one page of the range's rows in `key_space`.
+fn range_page(target: &PurgeTarget, key_space: KeySpace, after: Option<Vec<u8>>) -> IoCall {
+    let set_id = target.binding.set_id;
+    let (lower, upper) = range_interval(set_id, &target.lower, target.upper.as_deref());
+    let read = StorageEffect::IterRange {
+        key_space,
+        start: match after {
+            Some(after) => IterStart::After(after.into()),
+            None => IterStart::At(lower.into()),
+        },
+        end: IterEnd::Before(upper.into()),
+        limit: PAGE_ROWS,
+        max_bytes: PAGE_BYTES,
+        txn_id: None,
+    };
+    IoCall::Effect(Box::new(Effect::Storage(read)))
+}
+
+fn bucket_call(bucket: &str) -> IoCall {
+    IoCall::child(GetBucketOperation::new(bucket.to_string()))
+}
+
+/// The bucket's binding, `None` for an absent bucket.
+fn bucket_binding(result: IoResult) -> Result<Option<DistributionBinding>, PurgeError> {
+    match result.child::<BucketInfo, GetBucketError>()? {
+        Ok(info) => Ok(info.distribution),
+        Err(GetBucketError::NotFound) => Ok(None),
+        Err(error) => Err(fault(error)),
+    }
+}
+
+/// Whether the read bucket is still the member bucket of `binding`.
+fn still_bound(result: IoResult, binding: &DistributionBinding) -> Result<bool, PurgeError> {
+    Ok(bucket_binding(result)?.is_some_and(|bound| {
+        (bound.set_id, bound.member_id, bound.incarnation)
+            == (binding.set_id, binding.member_id, binding.incarnation)
+    }))
+}
+
+fn step_done(result: IoResult) -> Result<(), PurgeError> {
+    result.child::<(), PurgeError>()?
+}
+
+fn delete_version(target: &PurgeTarget, key: String, version_id: Ulid, inventory: bool) -> IoCall {
+    let input = DeleteObjectInput {
+        bucket: target.bucket.clone(),
+        key,
+        version_id: Some(version_id),
+        group_id: target.group_id,
+        realm_id: target.realm_id,
+        node_id: target.node_id,
+        deleted_by: UserId::nil(target.realm_id),
+    };
+    let mut delete = DeleteObjectOperation::new(input).purging(target.binding.clone());
+    if inventory {
+        delete = delete.in_inventory();
+    }
+    IoCall::child(delete)
+}
+
+fn version_deleted(result: IoResult) -> Result<(), PurgeError> {
+    match result.child::<DeleteObjectResult, DeleteObjectError>()? {
+        Ok(_) | Err(DeleteObjectError::NoSuchVersion) => Ok(()),
+        Err(error) => Err(PurgeError(format!(
+            "a purged version was not deleted: {error}"
+        ))),
+    }
+}
+
+fn prune_index(set_id: Ulid, range_id: Ulid) -> IoCall {
+    let prune = IndexEffect::Prune {
+        set_id,
+        range_id,
+        keep: None,
+    };
+    IoCall::Effect(Box::new(Effect::Index(Box::new(prune))))
+}
+
+/// A node without range indexes has none to remove.
+fn index_pruned(result: IoResult) -> Result<(), PurgeError> {
+    match result.event()? {
+        Event::Index(IndexEvent::Pruned | IndexEvent::Error(IndexError::Unavailable)) => Ok(()),
+        Event::Index(IndexEvent::Error(error)) => Err(fault(error)),
+        other => Err(PurgeError(format!(
+            "unexpected index answer {}",
+            other.label()
+        ))),
     }
 }
 

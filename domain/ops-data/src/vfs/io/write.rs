@@ -53,6 +53,20 @@ pub struct WriteResult {
     pub publish: bool,
 }
 
+/// Writes or resizes the stage of one instance under its file guard, after live
+/// `s3.PutObject` admission with the logical length the guarded size leaves.
+#[derive(Debug, PartialEq)]
+pub struct VfsWriteOperation {
+    input: WriteInput,
+    step: WriteStep,
+    grant: Option<VfsGrant>,
+    held: Held,
+    result: Option<WriteResult>,
+}
+
+/// A resize is a write of no bytes; see [`VfsWriteOperation`].
+pub type VfsTruncateOperation = VfsWriteOperation;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteStep {
     Guard,
@@ -67,19 +81,43 @@ enum WriteStep {
 
 type WriteTurn = Result<Next<WriteResult>, VfsError>;
 
-/// Writes or resizes the stage of one instance under its file guard, after live
-/// `s3.PutObject` admission with the logical length the guarded size leaves.
-#[derive(Debug, PartialEq)]
-pub struct VfsWriteOperation {
-    input: WriteInput,
-    step: WriteStep,
-    grant: Option<VfsGrant>,
-    held: Held,
-    result: Option<WriteResult>,
-}
+impl Operation for VfsWriteOperation {
+    type Output = WriteResult;
+    type Error = VfsError;
 
-/// A resize is a write of no bytes; see [`VfsWriteOperation`].
-pub type VfsTruncateOperation = VfsWriteOperation;
+    fn first(&mut self) -> WriteTurn {
+        self.guard()
+    }
+
+    fn next(&mut self, result: IoResult) -> WriteTurn {
+        match self.step {
+            WriteStep::Guard => self.guarded(result),
+            WriteStep::Wait => {
+                vfs_event(result)?;
+                self.guard()
+            }
+            WriteStep::Instance => self.instance_read(result),
+            WriteStep::Authorize => {
+                self.grant = Some(grant_of(result)?);
+                self.stage()
+            }
+            WriteStep::Staged => self.staged(result),
+            WriteStep::Released => self.released(result),
+            WriteStep::Commit => {
+                let verifier = result.child::<[u8; 8], VfsError>()??;
+                self.finish(verifier, true)
+            }
+            WriteStep::Verifier => match vfs_event(result)? {
+                VfsEvent::Verifier { verifier } => self.finish(verifier, false),
+                other => Err(unexpected(&other)),
+            },
+        }
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.held.release()
+    }
+}
 
 impl VfsWriteOperation {
     pub fn new(input: WriteInput) -> Self {
@@ -237,43 +275,5 @@ impl VfsWriteOperation {
         output.verifier = verifier;
         output.committed = committed;
         Ok(Next::Done(output))
-    }
-}
-
-impl Operation for VfsWriteOperation {
-    type Output = WriteResult;
-    type Error = VfsError;
-
-    fn first(&mut self) -> WriteTurn {
-        self.guard()
-    }
-
-    fn next(&mut self, result: IoResult) -> WriteTurn {
-        match self.step {
-            WriteStep::Guard => self.guarded(result),
-            WriteStep::Wait => {
-                vfs_event(result)?;
-                self.guard()
-            }
-            WriteStep::Instance => self.instance_read(result),
-            WriteStep::Authorize => {
-                self.grant = Some(grant_of(result)?);
-                self.stage()
-            }
-            WriteStep::Staged => self.staged(result),
-            WriteStep::Released => self.released(result),
-            WriteStep::Commit => {
-                let verifier = result.child::<[u8; 8], VfsError>()??;
-                self.finish(verifier, true)
-            }
-            WriteStep::Verifier => match vfs_event(result)? {
-                VfsEvent::Verifier { verifier } => self.finish(verifier, false),
-                other => Err(unexpected(&other)),
-            },
-        }
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.held.release()
     }
 }

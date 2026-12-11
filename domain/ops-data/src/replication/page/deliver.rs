@@ -42,6 +42,8 @@ const PAGE_DEADLINE: Duration = Duration::from_secs(150);
 
 type Turn<T> = Result<Next<T>, BlobQueueError>;
 
+type Job = (Vec<u8>, BlobJobRecord);
+
 /// How a page reaches a member: the call that sends it and the reading of its answer. An error
 /// leaves the outcome unknown.
 pub trait PageTransport: Clone + std::fmt::Debug + PartialEq + Send + 'static {
@@ -78,8 +80,6 @@ impl PageTransport for MetadataPages {
     }
 }
 
-type Job = (Vec<u8>, BlobJobRecord);
-
 /// What one drain's pages did with their jobs.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct PageReport {
@@ -108,84 +108,6 @@ impl PageReport {
     }
 }
 
-/// Whether a page may carry the job: a member publication of one version, not held back for
-/// single delivery.
-pub(crate) fn pageable(job: &BlobJobRecord) -> bool {
-    job.distribution.is_some()
-        && job.relationship_id.is_none()
-        && job.reference_advance.is_none()
-        && matches!(job.input.target, ReplicateScopeTarget::Version { .. })
-        && job.last_error.as_deref() != Some(PAGE_SINGLE)
-}
-
-/// Records a page of `job` carries at most: each failed attempt halves it, so a page too slow
-/// for its member returns smaller instead of failing the same way again.
-fn page_limit(job: &BlobJobRecord) -> usize {
-    PAGE_RECORDS >> job.attempts.min(PAGE_SHRINKS)
-}
-
-fn publication(record: Option<&BoundRecord>, job: &BlobJobRecord) -> Option<Publication> {
-    let (binding, snapshot) = record?;
-    let (ReplicateScopeTarget::Version { key, .. }, Some(target)) =
-        (&job.input.target, job.distribution.as_ref())
-    else {
-        return None;
-    };
-    let target: &MemberTarget = target;
-    member_publication(binding, snapshot, key, target)
-        .filter(|(_, node)| *node == job.input.target_node_id)
-        .map(|(publication, _)| publication)
-}
-
-fn version_of(job: &BlobJobRecord) -> Option<ulid::Ulid> {
-    match job.input.target {
-        ReplicateScopeTarget::Version { version_id, .. } => Some(version_id),
-        _ => None,
-    }
-}
-
-/// The batch delete of finished jobs; the jobs of a page go together, never one by one.
-fn delete_call(keys: Vec<Vec<u8>>) -> Option<IoCall> {
-    let deletes: Vec<_> = (keys.into_iter())
-        .map(|key| (REPLICATION_JOB_KEYSPACE, key.into()))
-        .collect();
-    (!deletes.is_empty()).then_some(IoCall::Delete(deletes))
-}
-
-/// Writes the jobs back in one batch: with an error after a backoff, without one due now for
-/// single delivery. Also gives the earliest due time.
-fn reschedule_call(
-    jobs: Vec<Job>,
-    error: Option<&str>,
-    now_ms: u64,
-) -> Result<(Option<IoCall>, Option<u64>), BlobQueueError> {
-    let mut due = None;
-    let mut writes = Vec::with_capacity(jobs.len());
-    for (key, mut job) in jobs {
-        match error {
-            Some(error) => {
-                job.attempts = job.attempts.saturating_add(1);
-                job.due_at_ms = now_ms.saturating_add(retry_delay_ms(job.attempts));
-                job.last_error = Some(error.to_string());
-            }
-            None => {
-                job.due_at_ms = now_ms;
-                job.last_error = Some(PAGE_SINGLE.to_string());
-            }
-        }
-        due = min_due_at(due, job.due_at_ms);
-        writes.push((REPLICATION_JOB_KEYSPACE, key.into(), job.to_bytes()?.into()));
-    }
-    Ok(((!writes.is_empty()).then_some(IoCall::Write(writes)), due))
-}
-
-#[derive(Debug, PartialEq)]
-enum DeliverStep {
-    Record(Box<Job>),
-    Deleted,
-    Page,
-}
-
 /// Delivers jobs in pages per bucket, member, publication and page size.
 #[derive(Debug, PartialEq)]
 pub(crate) struct DeliverPagesOperation<T> {
@@ -196,6 +118,43 @@ pub(crate) struct DeliverPagesOperation<T> {
     retire: Vec<Vec<u8>>,
     report: PageReport,
     step: DeliverStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum DeliverStep {
+    Record(Box<Job>),
+    Deleted,
+    Page,
+}
+
+impl<T: PageTransport> Operation for DeliverPagesOperation<T> {
+    type Output = PageReport;
+    type Error = BlobQueueError;
+
+    fn first(&mut self) -> Turn<PageReport> {
+        self.next_job()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<PageReport> {
+        match std::mem::replace(&mut self.step, DeliverStep::Page) {
+            DeliverStep::Record(job) => {
+                let record = (result.child::<Option<BoundRecord>, RecordError>()?)
+                    .map_err(|error| BlobQueueError::UnexpectedEvent(error.to_string()))?;
+                self.records.insert(job.1.input.bucket.clone(), record);
+                self.place(*job);
+                self.next_job()
+            }
+            DeliverStep::Deleted => {
+                result.done()?;
+                self.next_page()
+            }
+            DeliverStep::Page => {
+                let page = result.child::<PageReport, BlobQueueError>()??;
+                self.report.absorb(page);
+                self.next_page()
+            }
+        }
+    }
 }
 
 impl<T: PageTransport> DeliverPagesOperation<T> {
@@ -261,41 +220,46 @@ impl<T: PageTransport> DeliverPagesOperation<T> {
     }
 }
 
-impl<T: PageTransport> Operation for DeliverPagesOperation<T> {
-    type Output = PageReport;
+/// The member's side of a page: applied under the authenticated sender.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ServePageOperation {
+    input: Option<ApplyInput>,
+}
+
+impl Operation for ServePageOperation {
+    type Output = PageAnswer;
     type Error = BlobQueueError;
 
-    fn first(&mut self) -> Turn<PageReport> {
-        self.next_job()
+    fn first(&mut self) -> Turn<PageAnswer> {
+        match self.input.take() {
+            Some(input) => Ok(Next::Call(IoCall::child(PageApplyOperation::new(input)))),
+            None => Ok(Next::Done(PageAnswer::Refused {
+                reason: "the member's network is not ready".to_string(),
+                retry: true,
+            })),
+        }
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<PageReport> {
-        match std::mem::replace(&mut self.step, DeliverStep::Page) {
-            DeliverStep::Record(job) => {
-                let record = (result.child::<Option<BoundRecord>, RecordError>()?)
-                    .map_err(|error| BlobQueueError::UnexpectedEvent(error.to_string()))?;
-                self.records.insert(job.1.input.bucket.clone(), record);
-                self.place(*job);
-                self.next_job()
-            }
-            DeliverStep::Deleted => {
-                result.done()?;
-                self.next_page()
-            }
-            DeliverStep::Page => {
-                let page = result.child::<PageReport, BlobQueueError>()??;
-                self.report.absorb(page);
-                self.next_page()
-            }
-        }
+    fn next(&mut self, result: IoResult) -> Turn<PageAnswer> {
+        let applied = result.child::<PageAnswer, PageError>()?;
+        Ok(Next::Done(page_answer(applied)))
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PageStep {
-    Build,
-    Sent,
-    Stored,
+impl ServePageOperation {
+    pub(crate) fn new(
+        serving: Option<(NodeId, RealmId)>,
+        peer: NodeId,
+        page: ReferencePage,
+    ) -> Self {
+        let input = serving.map(|(local, realm_id)| ApplyInput {
+            page,
+            publisher: peer,
+            realm_id,
+            local,
+        });
+        Self { input }
+    }
 }
 
 /// Builds and sends one page, then settles its jobs by the member's answer.
@@ -313,6 +277,48 @@ struct DeliverPageOperation<T> {
     report: PageReport,
     now_ms: u64,
     step: PageStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum PageStep {
+    Build,
+    Sent,
+    Stored,
+}
+
+impl<T: PageTransport> Operation for DeliverPageOperation<T> {
+    type Output = PageReport;
+    type Error = BlobQueueError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<PageReport> {
+        let publication = self.publication.clone();
+        let publication =
+            publication.ok_or(BlobQueueError::Io(aruna_core::calls::IoError::Unfinished))?;
+        let input = BuildInput {
+            bucket: self.bucket.clone(),
+            publication,
+            jobs: self.jobs.iter().map(|(_, job)| job.clone()).collect(),
+        };
+        Ok(Next::Call(IoCall::child(PageBuildOperation::new(input))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<PageReport> {
+        match self.step {
+            PageStep::Build => self.built(result.child()?),
+            PageStep::Sent => {
+                let answer = self.transport.answer(result);
+                self.answered(answer)
+            }
+            PageStep::Stored => {
+                result.done()?;
+                self.next_store()
+            }
+        }
+    }
 }
 
 impl<T: PageTransport> DeliverPageOperation<T> {
@@ -442,81 +448,75 @@ impl<T: PageTransport> DeliverPageOperation<T> {
     }
 }
 
-impl<T: PageTransport> Operation for DeliverPageOperation<T> {
-    type Output = PageReport;
-    type Error = BlobQueueError;
+/// Whether a page may carry the job: a member publication of one version, not held back for
+/// single delivery.
+pub(crate) fn pageable(job: &BlobJobRecord) -> bool {
+    job.distribution.is_some()
+        && job.relationship_id.is_none()
+        && job.reference_advance.is_none()
+        && matches!(job.input.target, ReplicateScopeTarget::Version { .. })
+        && job.last_error.as_deref() != Some(PAGE_SINGLE)
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+/// Records a page of `job` carries at most: each failed attempt halves it, so a page too slow
+/// for its member returns smaller instead of failing the same way again.
+fn page_limit(job: &BlobJobRecord) -> usize {
+    PAGE_RECORDS >> job.attempts.min(PAGE_SHRINKS)
+}
+
+fn publication(record: Option<&BoundRecord>, job: &BlobJobRecord) -> Option<Publication> {
+    let (binding, snapshot) = record?;
+    let (ReplicateScopeTarget::Version { key, .. }, Some(target)) =
+        (&job.input.target, job.distribution.as_ref())
+    else {
+        return None;
+    };
+    let target: &MemberTarget = target;
+    member_publication(binding, snapshot, key, target)
+        .filter(|(_, node)| *node == job.input.target_node_id)
+        .map(|(publication, _)| publication)
+}
+
+fn version_of(job: &BlobJobRecord) -> Option<ulid::Ulid> {
+    match job.input.target {
+        ReplicateScopeTarget::Version { version_id, .. } => Some(version_id),
+        _ => None,
     }
+}
 
-    fn first(&mut self) -> Turn<PageReport> {
-        let publication = self.publication.clone();
-        let publication =
-            publication.ok_or(BlobQueueError::Io(aruna_core::calls::IoError::Unfinished))?;
-        let input = BuildInput {
-            bucket: self.bucket.clone(),
-            publication,
-            jobs: self.jobs.iter().map(|(_, job)| job.clone()).collect(),
-        };
-        Ok(Next::Call(IoCall::child(PageBuildOperation::new(input))))
-    }
+/// The batch delete of finished jobs; the jobs of a page go together, never one by one.
+fn delete_call(keys: Vec<Vec<u8>>) -> Option<IoCall> {
+    let deletes: Vec<_> = (keys.into_iter())
+        .map(|key| (REPLICATION_JOB_KEYSPACE, key.into()))
+        .collect();
+    (!deletes.is_empty()).then_some(IoCall::Delete(deletes))
+}
 
-    fn next(&mut self, result: IoResult) -> Turn<PageReport> {
-        match self.step {
-            PageStep::Build => self.built(result.child()?),
-            PageStep::Sent => {
-                let answer = self.transport.answer(result);
-                self.answered(answer)
+/// Writes the jobs back in one batch: with an error after a backoff, without one due now for
+/// single delivery. Also gives the earliest due time.
+fn reschedule_call(
+    jobs: Vec<Job>,
+    error: Option<&str>,
+    now_ms: u64,
+) -> Result<(Option<IoCall>, Option<u64>), BlobQueueError> {
+    let mut due = None;
+    let mut writes = Vec::with_capacity(jobs.len());
+    for (key, mut job) in jobs {
+        match error {
+            Some(error) => {
+                job.attempts = job.attempts.saturating_add(1);
+                job.due_at_ms = now_ms.saturating_add(retry_delay_ms(job.attempts));
+                job.last_error = Some(error.to_string());
             }
-            PageStep::Stored => {
-                result.done()?;
-                self.next_store()
+            None => {
+                job.due_at_ms = now_ms;
+                job.last_error = Some(PAGE_SINGLE.to_string());
             }
         }
+        due = min_due_at(due, job.due_at_ms);
+        writes.push((REPLICATION_JOB_KEYSPACE, key.into(), job.to_bytes()?.into()));
     }
-}
-
-/// The member's side of a page: applied under the authenticated sender.
-#[derive(Debug, PartialEq)]
-pub(crate) struct ServePageOperation {
-    input: Option<ApplyInput>,
-}
-
-impl ServePageOperation {
-    pub(crate) fn new(
-        serving: Option<(NodeId, RealmId)>,
-        peer: NodeId,
-        page: ReferencePage,
-    ) -> Self {
-        let input = serving.map(|(local, realm_id)| ApplyInput {
-            page,
-            publisher: peer,
-            realm_id,
-            local,
-        });
-        Self { input }
-    }
-}
-
-impl Operation for ServePageOperation {
-    type Output = PageAnswer;
-    type Error = BlobQueueError;
-
-    fn first(&mut self) -> Turn<PageAnswer> {
-        match self.input.take() {
-            Some(input) => Ok(Next::Call(IoCall::child(PageApplyOperation::new(input)))),
-            None => Ok(Next::Done(PageAnswer::Refused {
-                reason: "the member's network is not ready".to_string(),
-                retry: true,
-            })),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<PageAnswer> {
-        let applied = result.child::<PageAnswer, PageError>()?;
-        Ok(Next::Done(page_answer(applied)))
-    }
+    Ok(((!writes.is_empty()).then_some(IoCall::Write(writes)), due))
 }
 
 #[cfg(test)]

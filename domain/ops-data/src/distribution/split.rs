@@ -41,16 +41,6 @@ pub struct SplitConfig {
     pub right: Ulid,
 }
 
-/// What the pending call of a split does.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum State {
-    ReadAccount,
-    ReadSample,
-    Write,
-    Delete,
-    Count,
-}
-
 /// Splits one range's accounting in one transaction.
 #[derive(Debug, PartialEq)]
 pub struct SplitOperation {
@@ -63,27 +53,68 @@ pub struct SplitOperation {
     counts: Vec<(Key, RangeCounters)>,
 }
 
-/// The counter rows that make up a range's charged total: its own row, or for a split
-/// parent its frozen row plus both children's pending rows. A child is charged through its
-/// parent until the handoff.
-pub fn charged_rows(set_id: Ulid, range_id: Ulid, account: &RangeAccount) -> Vec<Vec<u8>> {
-    match account.charge {
-        Charge::Active(generation) => vec![generation_key(set_id, range_id, generation)],
-        Charge::Retired {
-            generation,
-            left,
-            right,
-        } => vec![
-            generation_key(set_id, range_id, generation),
-            pending_key(set_id, left),
-            pending_key(set_id, right),
-        ],
-        Charge::Child { .. } => Vec::new(),
-    }
+/// What the pending call of a split does.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum State {
+    ReadAccount,
+    ReadSample,
+    Write,
+    Delete,
+    Count,
 }
 
-fn row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> (&'static str, Key, Value) {
-    (key_space, key.into(), value.into())
+impl Operation for SplitOperation {
+    type Output = ();
+    type Error = SplitError;
+
+    fn first(&mut self) -> Result<Next<()>, SplitError> {
+        let key = Key::from(account_key(self.config.set_id, self.config.range_id));
+        Ok(Next::Call(IoCall::Read(vec![
+            (RANGE_ACCOUNT_KEYSPACE, key.clone()),
+            (CAPACITY_RESERVATION_KEYSPACE, key),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, SplitError> {
+        let call = match self.state {
+            State::ReadAccount => self.read_account(result)?,
+            State::ReadSample => {
+                let (sample, next) = result.page()?;
+                // Entries beyond the read would stay behind under the retired parent.
+                if next.is_some() {
+                    let range_id = self.config.range_id;
+                    return Err(SplitError::Refused(
+                        range_id,
+                        "the key sample needs a refill",
+                    ));
+                }
+                self.state = State::Write;
+                IoCall::Write(self.plan(sample)?)
+            }
+            State::Write => {
+                result.done()?;
+                self.state = State::Delete;
+                IoCall::Delete(std::mem::take(&mut self.deletes))
+            }
+            State::Delete => {
+                result.done()?;
+                self.state = State::Count;
+                IoCall::AddCounters {
+                    space: RANGE_COUNTER_KEYSPACE,
+                    deltas: std::mem::take(&mut self.counts),
+                }
+            }
+            State::Count => {
+                result.done()?;
+                return Ok(Next::Done(()));
+            }
+        };
+        Ok(Next::Call(call))
+    }
+
+    fn transaction(&self) -> aruna_core::operation::TransactionMode {
+        aruna_core::operation::TransactionMode::Write
+    }
 }
 
 impl SplitOperation {
@@ -256,58 +287,27 @@ impl SplitOperation {
     }
 }
 
-impl Operation for SplitOperation {
-    type Output = ();
-    type Error = SplitError;
-
-    fn first(&mut self) -> Result<Next<()>, SplitError> {
-        let key = Key::from(account_key(self.config.set_id, self.config.range_id));
-        Ok(Next::Call(IoCall::Read(vec![
-            (RANGE_ACCOUNT_KEYSPACE, key.clone()),
-            (CAPACITY_RESERVATION_KEYSPACE, key),
-        ])))
+/// The counter rows that make up a range's charged total: its own row, or for a split
+/// parent its frozen row plus both children's pending rows. A child is charged through its
+/// parent until the handoff.
+pub fn charged_rows(set_id: Ulid, range_id: Ulid, account: &RangeAccount) -> Vec<Vec<u8>> {
+    match account.charge {
+        Charge::Active(generation) => vec![generation_key(set_id, range_id, generation)],
+        Charge::Retired {
+            generation,
+            left,
+            right,
+        } => vec![
+            generation_key(set_id, range_id, generation),
+            pending_key(set_id, left),
+            pending_key(set_id, right),
+        ],
+        Charge::Child { .. } => Vec::new(),
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, SplitError> {
-        let call = match self.state {
-            State::ReadAccount => self.read_account(result)?,
-            State::ReadSample => {
-                let (sample, next) = result.page()?;
-                // Entries beyond the read would stay behind under the retired parent.
-                if next.is_some() {
-                    let range_id = self.config.range_id;
-                    return Err(SplitError::Refused(
-                        range_id,
-                        "the key sample needs a refill",
-                    ));
-                }
-                self.state = State::Write;
-                IoCall::Write(self.plan(sample)?)
-            }
-            State::Write => {
-                result.done()?;
-                self.state = State::Delete;
-                IoCall::Delete(std::mem::take(&mut self.deletes))
-            }
-            State::Delete => {
-                result.done()?;
-                self.state = State::Count;
-                IoCall::AddCounters {
-                    space: RANGE_COUNTER_KEYSPACE,
-                    deltas: std::mem::take(&mut self.counts),
-                }
-            }
-            State::Count => {
-                result.done()?;
-                return Ok(Next::Done(()));
-            }
-        };
-        Ok(Next::Call(call))
-    }
-
-    fn transaction(&self) -> aruna_core::operation::TransactionMode {
-        aruna_core::operation::TransactionMode::Write
-    }
+fn row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> (&'static str, Key, Value) {
+    (key_space, key.into(), value.into())
 }
 
 #[cfg(test)]

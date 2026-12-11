@@ -25,6 +25,26 @@ use ulid::Ulid;
 
 use crate::staging::page::rows::{PageImportError, PageImportInput, PageImportResult};
 
+type PageNext = Result<Next<PageImportResult>, PageImportError>;
+
+#[derive(Debug, PartialEq)]
+pub struct PageImportOperation {
+    now_ms: u64,
+    ids: IdMint,
+    input: PageImportInput,
+    step: PageStep,
+    guards: Option<PageGuards>,
+    usage: Option<UsageCounterUpdate>,
+    result: Option<PageImportResult>,
+    /// Only builds the rows, in a read snapshot, and keeps them in `prepared`.
+    prepare: bool,
+    prepared: Option<PreparedRows>,
+    watch_deletes: Vec<(aruna_core::types::KeySpace, aruna_core::types::Key)>,
+    changed_heads: Vec<String>,
+    heads_written: bool,
+    rolled_back: bool,
+}
+
 /// What the pending call of a page answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PageStep {
@@ -44,24 +64,104 @@ enum PageStep {
     Usage,
 }
 
-type PageNext = Result<Next<PageImportResult>, PageImportError>;
+impl Operation for PageImportOperation {
+    type Output = PageImportResult;
+    type Error = PageImportError;
 
-#[derive(Debug, PartialEq)]
-pub struct PageImportOperation {
-    now_ms: u64,
-    ids: IdMint,
-    input: PageImportInput,
-    step: PageStep,
-    guards: Option<PageGuards>,
-    usage: Option<UsageCounterUpdate>,
-    result: Option<PageImportResult>,
-    /// Only builds the rows, in a read snapshot, and keeps them in `prepared`.
-    prepare: bool,
-    prepared: Option<PreparedRows>,
-    watch_deletes: Vec<(aruna_core::types::KeySpace, aruna_core::types::Key)>,
-    changed_heads: Vec<String>,
-    heads_written: bool,
-    rolled_back: bool,
+    fn first(&mut self) -> PageNext {
+        let entries = self.input.entries.len();
+        if entries > MAX_PAGE_ENTRIES {
+            return Err(PageImportError::TooManyEntries(entries));
+        }
+        Ok(Next::Call(IoCall::Read(guard_reads(&self.input)?)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PageNext {
+        match self.step {
+            PageStep::Guards => {
+                self.guards = Some(check_guards(&self.input, result.values()?)?);
+                match head_range(&self.input)? {
+                    Some(read) => {
+                        let read = IoCall::Effect(Box::new(Effect::Storage(read)));
+                        self.call(PageStep::Heads, read)
+                    }
+                    None => self.take_heads(Vec::new()),
+                }
+            }
+            PageStep::Heads => match result.page()? {
+                (_, Some(_)) => {
+                    let reads = head_reads(&self.input)?;
+                    self.call(PageStep::HeadKeys, IoCall::Read(reads))
+                }
+                (rows, None) => self.take_heads(interval_heads(&self.input, rows)?),
+            },
+            PageStep::HeadKeys => self.take_heads(decode_heads(result.values()?)?),
+            PageStep::Record => self.check_record(result),
+            PageStep::Relationships => {
+                let (rows, _) = result.page()?;
+                self.guards_mut()?.downstream = !rows.is_empty();
+                self.read_secret()
+            }
+            PageStep::Secret => {
+                let connector_id = self.input.connector.connector_id;
+                let secret = parse_secret_read(result.event()?, connector_id)?;
+                if secret.as_ref().map(secret_fingerprint) != self.input.secret_fingerprint {
+                    return Err(PageImportError::ConnectorChanged);
+                }
+                self.read_versions()
+            }
+            PageStep::Versions => {
+                let versions = (result.values()?.into_iter())
+                    .map(|value| {
+                        value
+                            .map(|value| BlobVersion::from_bytes(value.as_ref()))
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.write_rows(versions)
+            }
+            PageStep::WriteRows => {
+                result.done()?;
+                let mut deletes = self.input.deletes.clone();
+                deletes.extend(std::mem::take(&mut self.watch_deletes));
+                self.call(PageStep::DeleteRows, IoCall::Delete(deletes))
+            }
+            PageStep::DeleteRows => {
+                result.done()?;
+                self.update_usage()
+            }
+            PageStep::Usage => self.step_usage(result),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        match self.prepare {
+            true => TransactionMode::ReadSnapshot,
+            false => TransactionMode::Write,
+        }
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.heads_written && !self.rolled_back {
+            let keys = std::mem::take(&mut self.changed_heads);
+            return crate::s3::observe_heads(&self.input.bucket, keys)
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl PageImportOperation {
@@ -224,132 +324,10 @@ impl PageImportOperation {
     }
 }
 
-impl Operation for PageImportOperation {
-    type Output = PageImportResult;
-    type Error = PageImportError;
-
-    fn first(&mut self) -> PageNext {
-        let entries = self.input.entries.len();
-        if entries > MAX_PAGE_ENTRIES {
-            return Err(PageImportError::TooManyEntries(entries));
-        }
-        Ok(Next::Call(IoCall::Read(guard_reads(&self.input)?)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PageNext {
-        match self.step {
-            PageStep::Guards => {
-                self.guards = Some(check_guards(&self.input, result.values()?)?);
-                match head_range(&self.input)? {
-                    Some(read) => {
-                        let read = IoCall::Effect(Box::new(Effect::Storage(read)));
-                        self.call(PageStep::Heads, read)
-                    }
-                    None => self.take_heads(Vec::new()),
-                }
-            }
-            PageStep::Heads => match result.page()? {
-                (_, Some(_)) => {
-                    let reads = head_reads(&self.input)?;
-                    self.call(PageStep::HeadKeys, IoCall::Read(reads))
-                }
-                (rows, None) => self.take_heads(interval_heads(&self.input, rows)?),
-            },
-            PageStep::HeadKeys => self.take_heads(decode_heads(result.values()?)?),
-            PageStep::Record => self.check_record(result),
-            PageStep::Relationships => {
-                let (rows, _) = result.page()?;
-                self.guards_mut()?.downstream = !rows.is_empty();
-                self.read_secret()
-            }
-            PageStep::Secret => {
-                let connector_id = self.input.connector.connector_id;
-                let secret = parse_secret_read(result.event()?, connector_id)?;
-                if secret.as_ref().map(secret_fingerprint) != self.input.secret_fingerprint {
-                    return Err(PageImportError::ConnectorChanged);
-                }
-                self.read_versions()
-            }
-            PageStep::Versions => {
-                let versions = (result.values()?.into_iter())
-                    .map(|value| {
-                        value
-                            .map(|value| BlobVersion::from_bytes(value.as_ref()))
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.write_rows(versions)
-            }
-            PageStep::WriteRows => {
-                result.done()?;
-                let mut deletes = self.input.deletes.clone();
-                deletes.extend(std::mem::take(&mut self.watch_deletes));
-                self.call(PageStep::DeleteRows, IoCall::Delete(deletes))
-            }
-            PageStep::DeleteRows => {
-                result.done()?;
-                self.update_usage()
-            }
-            PageStep::Usage => self.step_usage(result),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        match self.prepare {
-            true => TransactionMode::ReadSnapshot,
-            false => TransactionMode::Write,
-        }
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.heads_written && !self.rolled_back {
-            let keys = std::mem::take(&mut self.changed_heads);
-            return crate::s3::observe_heads(&self.input.bucket, keys)
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
 /// Builds a page's rows in a read snapshot ahead of the page's turn, so the turn only reads,
 /// compares and writes them.
 #[derive(Debug, PartialEq)]
 pub struct PreparePageOperation(PageImportOperation);
-
-impl PreparePageOperation {
-    pub fn new(input: PageImportInput) -> Self {
-        let mut page = PageImportOperation::new(input);
-        page.prepare = true;
-        Self(page)
-    }
-
-    fn prepared(
-        &mut self,
-        next: Next<PageImportResult>,
-    ) -> Result<Next<PreparedRows>, PageImportError> {
-        match next {
-            Next::Call(call) => Ok(Next::Call(call)),
-            Next::Wait => Ok(Next::Wait),
-            Next::Done(_) | Next::Then { .. } => {
-                let prepared = self.0.prepared.take();
-                prepared.map(Next::Done).ok_or(PageImportError::NotFinished)
-            }
-        }
-    }
-}
 
 impl Operation for PreparePageOperation {
     type Output = PreparedRows;
@@ -375,6 +353,28 @@ impl Operation for PreparePageOperation {
 
     fn transaction(&self) -> TransactionMode {
         self.0.transaction()
+    }
+}
+
+impl PreparePageOperation {
+    pub fn new(input: PageImportInput) -> Self {
+        let mut page = PageImportOperation::new(input);
+        page.prepare = true;
+        Self(page)
+    }
+
+    fn prepared(
+        &mut self,
+        next: Next<PageImportResult>,
+    ) -> Result<Next<PreparedRows>, PageImportError> {
+        match next {
+            Next::Call(call) => Ok(Next::Call(call)),
+            Next::Wait => Ok(Next::Wait),
+            Next::Done(_) | Next::Then { .. } => {
+                let prepared = self.0.prepared.take();
+                prepared.map(Next::Done).ok_or(PageImportError::NotFinished)
+            }
+        }
     }
 }
 

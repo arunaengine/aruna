@@ -60,32 +60,6 @@ pub struct RenameInput {
     pub source_version: Option<Ulid>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RenameStep {
-    Source,
-    Read,
-    Target,
-    Marker,
-    Permit,
-    ShareFrom,
-    ShareTo,
-    Parent,
-    Rows,
-    /// Live `s3.DeleteObject` admission of the destination the move replaces.
-    Displace,
-    Staged,
-    /// Live S3 descendants below a replaced NFS directory make it nonempty.
-    TargetProbe,
-    /// Staged names below a moved directory make it nonempty.
-    Emptied,
-    Probe,
-    Change,
-    Synced,
-    Receipt,
-}
-
-type RenameTurn = Result<Next<()>, VfsError>;
-
 /// Renames inside one export in one transaction, never as separate put and delete. An
 /// unpublished file rebinds its stage to a fresh token or publishes it over a live destination;
 /// a committed file or empty marker directory publishes under a fresh life and deletes its source.
@@ -114,6 +88,143 @@ pub struct VfsRenameOperation {
     /// The destination's handle the move displaced, detached once the move is settled.
     displaced: Option<u64>,
     probe_after: Option<Key>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameStep {
+    Source,
+    Read,
+    Target,
+    Marker,
+    Permit,
+    ShareFrom,
+    ShareTo,
+    Parent,
+    Rows,
+    /// Live `s3.DeleteObject` admission of the destination the move replaces.
+    Displace,
+    Staged,
+    /// Live S3 descendants below a replaced NFS directory make it nonempty.
+    TargetProbe,
+    /// Staged names below a moved directory make it nonempty.
+    Emptied,
+    Probe,
+    Change,
+    Synced,
+    Receipt,
+}
+
+type RenameTurn = Result<Next<()>, VfsError>;
+
+impl Operation for VfsRenameOperation {
+    type Output = ();
+    type Error = VfsError;
+
+    fn first(&mut self) -> RenameTurn {
+        self.checked()?;
+        let source = match self.input.kind {
+            HandleKind::File => self.input.from.clone(),
+            HandleKind::Directory => marker_key(&self.input.from),
+        };
+        self.authorize(RenameStep::Source, VfsAccess::Delete, &source)
+    }
+
+    fn next(&mut self, result: IoResult) -> RenameTurn {
+        match self.step {
+            RenameStep::Source => {
+                grant_of(result)?;
+                let from = self.input.from.clone();
+                self.authorize(RenameStep::Read, VfsAccess::Get, &from)
+            }
+            RenameStep::Read => {
+                grant_of(result)?;
+                let to = self.input.to.clone();
+                self.authorize(RenameStep::Target, VfsAccess::Copy, &to)
+            }
+            RenameStep::Target => {
+                self.grant = Some(grant_of(result)?);
+                // The same exact name is a no-op once its source is admitted.
+                if self.input.from == self.input.to {
+                    return Ok(Next::Done(()));
+                }
+                match self
+                    .marker
+                    .as_ref()
+                    .map(|config| config.request.key.clone())
+                {
+                    Some(marker) => {
+                        let bucket = bucket_of(&self.input.context)?;
+                        let mut request = VfsRequest::new(VfsAccess::Put, &bucket, Some(&marker));
+                        request.length = Some(0);
+                        let call = authorize_call(&self.input.context, request);
+                        self.call(RenameStep::Marker, call)
+                    }
+                    None => self.permit(),
+                }
+            }
+            RenameStep::Marker => {
+                if !marker_admitted(result)? {
+                    (self.marker, self.refused) = (None, true);
+                }
+                self.permit()
+            }
+            RenameStep::Permit => {
+                self.held.permit_taken(result)?;
+                let (scope, key) = (self.scope()?, self.input.from.clone());
+                let lookup = VfsEffect::LookupInstance { scope, key };
+                self.call(RenameStep::ShareFrom, vfs_call(lookup))
+            }
+            RenameStep::ShareFrom => {
+                let own_smb = self.input.context.protocol == VfsProtocol::Smb;
+                share_checked(result, own_smb)?;
+                let (scope, key) = (self.scope()?, self.input.to.clone());
+                let lookup = VfsEffect::LookupInstance { scope, key };
+                self.call(RenameStep::ShareTo, vfs_call(lookup))
+            }
+            RenameStep::ShareTo => {
+                share_checked(result, false)?;
+                self.shared()
+            }
+            RenameStep::Parent => self.parent_read(result),
+            RenameStep::Rows => self.rows_read(result),
+            RenameStep::Displace => {
+                grant_of(result)?;
+                self.list_target()
+            }
+            RenameStep::Staged => self.staged_read(result),
+            RenameStep::TargetProbe | RenameStep::Probe => self.probed(result),
+            RenameStep::Emptied => self.emptied_read(result),
+            RenameStep::Change => self.changed(result),
+            RenameStep::Synced => {
+                result.done()?;
+                self.finalize()
+            }
+            RenameStep::Receipt => {
+                let outcome = result.child::<ReceiptOutcome, VfsError>()??;
+                (self.begun, self.unknown) = (false, false);
+                match outcome {
+                    ReceiptOutcome::Applied { .. } => Ok(Next::Then {
+                        output: (),
+                        calls: self.settled()?,
+                    }),
+                    ReceiptOutcome::RolledBack => Err(VfsError::Conflict),
+                }
+            }
+        }
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        let resolved = (self.begun && !self.unknown).then_some(self.input.attempt_id);
+        self.held.abandon(resolved)
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = aruna_core::id_mint::IdMint::new(entropy);
+    }
 }
 
 impl VfsRenameOperation {
@@ -568,117 +679,6 @@ impl VfsRenameOperation {
             RenameStep::Receipt,
             IoCall::child(VfsReceiptOperation::new(input)),
         )
-    }
-}
-
-impl Operation for VfsRenameOperation {
-    type Output = ();
-    type Error = VfsError;
-
-    fn first(&mut self) -> RenameTurn {
-        self.checked()?;
-        let source = match self.input.kind {
-            HandleKind::File => self.input.from.clone(),
-            HandleKind::Directory => marker_key(&self.input.from),
-        };
-        self.authorize(RenameStep::Source, VfsAccess::Delete, &source)
-    }
-
-    fn next(&mut self, result: IoResult) -> RenameTurn {
-        match self.step {
-            RenameStep::Source => {
-                grant_of(result)?;
-                let from = self.input.from.clone();
-                self.authorize(RenameStep::Read, VfsAccess::Get, &from)
-            }
-            RenameStep::Read => {
-                grant_of(result)?;
-                let to = self.input.to.clone();
-                self.authorize(RenameStep::Target, VfsAccess::Copy, &to)
-            }
-            RenameStep::Target => {
-                self.grant = Some(grant_of(result)?);
-                // The same exact name is a no-op once its source is admitted.
-                if self.input.from == self.input.to {
-                    return Ok(Next::Done(()));
-                }
-                match self
-                    .marker
-                    .as_ref()
-                    .map(|config| config.request.key.clone())
-                {
-                    Some(marker) => {
-                        let bucket = bucket_of(&self.input.context)?;
-                        let mut request = VfsRequest::new(VfsAccess::Put, &bucket, Some(&marker));
-                        request.length = Some(0);
-                        let call = authorize_call(&self.input.context, request);
-                        self.call(RenameStep::Marker, call)
-                    }
-                    None => self.permit(),
-                }
-            }
-            RenameStep::Marker => {
-                if !marker_admitted(result)? {
-                    (self.marker, self.refused) = (None, true);
-                }
-                self.permit()
-            }
-            RenameStep::Permit => {
-                self.held.permit_taken(result)?;
-                let (scope, key) = (self.scope()?, self.input.from.clone());
-                let lookup = VfsEffect::LookupInstance { scope, key };
-                self.call(RenameStep::ShareFrom, vfs_call(lookup))
-            }
-            RenameStep::ShareFrom => {
-                let own_smb = self.input.context.protocol == VfsProtocol::Smb;
-                share_checked(result, own_smb)?;
-                let (scope, key) = (self.scope()?, self.input.to.clone());
-                let lookup = VfsEffect::LookupInstance { scope, key };
-                self.call(RenameStep::ShareTo, vfs_call(lookup))
-            }
-            RenameStep::ShareTo => {
-                share_checked(result, false)?;
-                self.shared()
-            }
-            RenameStep::Parent => self.parent_read(result),
-            RenameStep::Rows => self.rows_read(result),
-            RenameStep::Displace => {
-                grant_of(result)?;
-                self.list_target()
-            }
-            RenameStep::Staged => self.staged_read(result),
-            RenameStep::TargetProbe | RenameStep::Probe => self.probed(result),
-            RenameStep::Emptied => self.emptied_read(result),
-            RenameStep::Change => self.changed(result),
-            RenameStep::Synced => {
-                result.done()?;
-                self.finalize()
-            }
-            RenameStep::Receipt => {
-                let outcome = result.child::<ReceiptOutcome, VfsError>()??;
-                (self.begun, self.unknown) = (false, false);
-                match outcome {
-                    ReceiptOutcome::Applied { .. } => Ok(Next::Then {
-                        output: (),
-                        calls: self.settled()?,
-                    }),
-                    ReceiptOutcome::RolledBack => Err(VfsError::Conflict),
-                }
-            }
-        }
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        let resolved = (self.begun && !self.unknown).then_some(self.input.attempt_id);
-        self.held.abandon(resolved)
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = aruna_core::id_mint::IdMint::new(entropy);
     }
 }
 

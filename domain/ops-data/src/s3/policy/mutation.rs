@@ -76,6 +76,13 @@ impl From<IoError> for PolicyMutationError {
 
 type MutationTurn = Result<Next<SuccessorOutcome>, PolicyMutationError>;
 
+#[derive(Debug, PartialEq)]
+pub struct PolicyMutationOperation {
+    config: PolicyMutationConfig,
+    successor_version_id: Ulid,
+    state: MutationState,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MutationState {
     Authorize,
@@ -84,11 +91,40 @@ enum MutationState {
     Mint,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct PolicyMutationOperation {
-    config: PolicyMutationConfig,
-    successor_version_id: Ulid,
-    state: MutationState,
+impl Operation for PolicyMutationOperation {
+    type Output = SuccessorOutcome;
+    type Error = PolicyMutationError;
+
+    fn first(&mut self) -> MutationTurn {
+        let path = policy_admin_path(self.config.auth_context.realm_id);
+        self.authorize(MutationState::Authorize, path)
+    }
+
+    fn next(&mut self, result: IoResult) -> MutationTurn {
+        match self.state {
+            MutationState::Authorize => {
+                self.realm_checked(result.child::<bool, AuthorizationError>()?)
+            }
+            MutationState::AuthorizeGroup => {
+                self.group_checked(result.child::<bool, AuthorizationError>()?)
+            }
+            MutationState::Resolve => self.resolved(result.child::<Resolutions, PolicySetError>()?),
+            MutationState::Mint => {
+                let minted = result.child::<SuccessorOutcome, SuccessorError>()??;
+                Ok(Next::Done(minted))
+            }
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        match error {
+            PolicyMutationError::Unauthorized
+            | PolicyMutationError::ForeignPolicy { .. }
+            | PolicyMutationError::PolicyUnavailable { .. } => true,
+            PolicyMutationError::Successor(error) => MintSuccessorOperation::expected_error(error),
+            _ => false,
+        }
+    }
 }
 
 impl PolicyMutationOperation {
@@ -196,42 +232,6 @@ impl PolicyMutationOperation {
             captured_default: None,
         });
         self.call(MutationState::Mint, IoCall::child(mint))
-    }
-}
-
-impl Operation for PolicyMutationOperation {
-    type Output = SuccessorOutcome;
-    type Error = PolicyMutationError;
-
-    fn first(&mut self) -> MutationTurn {
-        let path = policy_admin_path(self.config.auth_context.realm_id);
-        self.authorize(MutationState::Authorize, path)
-    }
-
-    fn next(&mut self, result: IoResult) -> MutationTurn {
-        match self.state {
-            MutationState::Authorize => {
-                self.realm_checked(result.child::<bool, AuthorizationError>()?)
-            }
-            MutationState::AuthorizeGroup => {
-                self.group_checked(result.child::<bool, AuthorizationError>()?)
-            }
-            MutationState::Resolve => self.resolved(result.child::<Resolutions, PolicySetError>()?),
-            MutationState::Mint => {
-                let minted = result.child::<SuccessorOutcome, SuccessorError>()??;
-                Ok(Next::Done(minted))
-            }
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        match error {
-            PolicyMutationError::Unauthorized
-            | PolicyMutationError::ForeignPolicy { .. }
-            | PolicyMutationError::PolicyUnavailable { .. } => true,
-            PolicyMutationError::Successor(error) => MintSuccessorOperation::expected_error(error),
-            _ => false,
-        }
     }
 }
 

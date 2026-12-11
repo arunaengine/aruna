@@ -47,6 +47,23 @@ use thiserror::Error;
 use ulid::Ulid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateMultipartInput {
+    pub bucket: String,
+    pub key: String,
+    pub group_id: GroupId,
+    pub created_by: UserId,
+    pub checksum_hint: Option<MultipartChecksumHint>,
+    /// Routing inputs; the resolved backend is pinned on the upload record so
+    /// every part and the composed object follow it.
+    pub routing: RoutingSnapshot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateMultipartResult {
+    pub record: MultipartUpload,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CreateMultipartState {
     ReadGateBucket,
     ReadBucketKey,
@@ -114,30 +131,6 @@ impl From<IoError> for CreateMultipartError {
     }
 }
 
-type Turn = Result<Next<CreateMultipartResult>, CreateMultipartError>;
-
-/// A read before the transaction, which the upload record's transaction checks again.
-fn outside(call: IoCall) -> IoCall {
-    StagedCall::Outside(call).into_call()
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CreateMultipartInput {
-    pub bucket: String,
-    pub key: String,
-    pub group_id: GroupId,
-    pub created_by: UserId,
-    pub checksum_hint: Option<MultipartChecksumHint>,
-    /// Routing inputs; the resolved backend is pinned on the upload record so
-    /// every part and the composed object follow it.
-    pub routing: RoutingSnapshot,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CreateMultipartResult {
-    pub record: MultipartUpload,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct CreateMultipartOperation {
     now_ms: u64,
@@ -175,6 +168,109 @@ pub struct CreateMultipartOperation {
     binding: Option<aruna_core::structs::storage::distribution::DistributionBinding>,
     /// The coordinator authority read before the transaction, checked again inside it.
     authority: Option<WriteAuthority>,
+}
+
+type Turn = Result<Next<CreateMultipartResult>, CreateMultipartError>;
+
+impl Operation for CreateMultipartOperation {
+    type Output = CreateMultipartResult;
+    type Error = CreateMultipartError;
+
+    fn first(&mut self) -> Turn {
+        self.upload_id = self.ids.mint(self.now_ms);
+        // Routing is fallible, so it resolves before a transaction exists to abort.
+        let routing = &self.input.routing;
+        self.resolved = Some(resolve_backend(
+            routing,
+            &self.input.bucket,
+            &self.input.key,
+        )?);
+        // The destination default is read before the upload exists, so no part
+        // can ever be written under a rule this node was never admitted for.
+        let key: Key = self.input.bucket.as_bytes().to_vec().into();
+        let reads = vec![
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (BUCKET_ENCRYPTION_KEYSPACE, key),
+        ];
+        self.call(
+            CreateMultipartState::ReadGateBucket,
+            outside(IoCall::Read(reads)),
+        )
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            CreateMultipartState::ReadGateBucket => {
+                self.handle_gate_bucket(outside_answer(result)?.values()?)
+            }
+            CreateMultipartState::ReadBucketKey => {
+                self.handle_bucket_key(outside_answer(result)?.value()?)
+            }
+            CreateMultipartState::PolicyGate => self.finish_gate(result),
+            CreateMultipartState::ReadRecord => {
+                self.record_checked(outside_answer(result)?.values()?)
+            }
+            CreateMultipartState::CheckOpenFence => {
+                self.open_upload(outside_answer(result)?.value()?)
+            }
+            CreateMultipartState::ReadPlainOwner => {
+                self.plain_owner(outside_answer(result)?.value()?)
+            }
+            CreateMultipartState::StatPlain => self.plain_stat(result.event()?),
+            CreateMultipartState::OpenUpload => self.upload_opened(result.event()?),
+            CreateMultipartState::ReadAbe => {
+                let values = outside_answer(result)?.values()?;
+                self.abe_read(keyed(&values))
+            }
+            CreateMultipartState::CreateEnvelope => self.envelope_created(result.event()?),
+            CreateMultipartState::CheckPurgeFence => self.fence_checked(result.value()?),
+            CreateMultipartState::CheckAuthority => self.authority_checked(result.values()?),
+            CreateMultipartState::FenceBackend => self.backend_fenced(result.value()?),
+            CreateMultipartState::CheckSettings => self.settings_checked(result.value()?),
+            CreateMultipartState::WriteUpload => {
+                result.done()?;
+                self.record_written()
+            }
+            CreateMultipartState::CountUpload => {
+                result.done()?;
+                self.upload_counted()
+            }
+            CreateMultipartState::CountInventory => self.inventory_counted(result),
+            CreateMultipartState::WritePending => {
+                result.done()?;
+                self.created()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// An opened provider upload goes, unless a commit was sent that may own it.
+    fn abort(&mut self) -> Vec<IoCall> {
+        let opened = self.backend_upload.take().filter(|_| !self.committing);
+        let calls = opened.map(|backend_upload| {
+            let abort = BlobEffect::AbortUpload {
+                backend_upload: Box::new(backend_upload),
+            };
+            IoCall::from(Effect::blob(abort))
+        });
+        calls.into_iter().collect()
+    }
+
+    /// A refused commit recorded nothing, so the abort releases the provider upload again.
+    fn rolled_back(&mut self) {
+        self.committing = false;
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl CreateMultipartOperation {
@@ -668,6 +764,11 @@ pub fn storage_current(
     }
 }
 
+/// A read before the transaction, which the upload record's transaction checks again.
+fn outside(call: IoCall) -> IoCall {
+    StagedCall::Outside(call).into_call()
+}
+
 /// Sealed parts are combined without their plaintext, so only CRCs give a full-object checksum.
 fn full_digest(hint: &MultipartChecksumHint) -> Option<ChecksumAlgorithm> {
     let algorithm = hint.algorithm?;
@@ -676,107 +777,6 @@ fn full_digest(hint: &MultipartChecksumHint) -> Option<ChecksumAlgorithm> {
         ChecksumAlgorithm::Crc32 | ChecksumAlgorithm::Crc32c | ChecksumAlgorithm::Crc64Nvme
     );
     (hint.checksum_type == MultipartChecksumType::FullObject && !crc).then_some(algorithm)
-}
-
-impl Operation for CreateMultipartOperation {
-    type Output = CreateMultipartResult;
-    type Error = CreateMultipartError;
-
-    fn first(&mut self) -> Turn {
-        self.upload_id = self.ids.mint(self.now_ms);
-        // Routing is fallible, so it resolves before a transaction exists to abort.
-        let routing = &self.input.routing;
-        self.resolved = Some(resolve_backend(
-            routing,
-            &self.input.bucket,
-            &self.input.key,
-        )?);
-        // The destination default is read before the upload exists, so no part
-        // can ever be written under a rule this node was never admitted for.
-        let key: Key = self.input.bucket.as_bytes().to_vec().into();
-        let reads = vec![
-            (S3_BUCKET_KEYSPACE, key.clone()),
-            (BUCKET_ENCRYPTION_KEYSPACE, key),
-        ];
-        self.call(
-            CreateMultipartState::ReadGateBucket,
-            outside(IoCall::Read(reads)),
-        )
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            CreateMultipartState::ReadGateBucket => {
-                self.handle_gate_bucket(outside_answer(result)?.values()?)
-            }
-            CreateMultipartState::ReadBucketKey => {
-                self.handle_bucket_key(outside_answer(result)?.value()?)
-            }
-            CreateMultipartState::PolicyGate => self.finish_gate(result),
-            CreateMultipartState::ReadRecord => {
-                self.record_checked(outside_answer(result)?.values()?)
-            }
-            CreateMultipartState::CheckOpenFence => {
-                self.open_upload(outside_answer(result)?.value()?)
-            }
-            CreateMultipartState::ReadPlainOwner => {
-                self.plain_owner(outside_answer(result)?.value()?)
-            }
-            CreateMultipartState::StatPlain => self.plain_stat(result.event()?),
-            CreateMultipartState::OpenUpload => self.upload_opened(result.event()?),
-            CreateMultipartState::ReadAbe => {
-                let values = outside_answer(result)?.values()?;
-                self.abe_read(keyed(&values))
-            }
-            CreateMultipartState::CreateEnvelope => self.envelope_created(result.event()?),
-            CreateMultipartState::CheckPurgeFence => self.fence_checked(result.value()?),
-            CreateMultipartState::CheckAuthority => self.authority_checked(result.values()?),
-            CreateMultipartState::FenceBackend => self.backend_fenced(result.value()?),
-            CreateMultipartState::CheckSettings => self.settings_checked(result.value()?),
-            CreateMultipartState::WriteUpload => {
-                result.done()?;
-                self.record_written()
-            }
-            CreateMultipartState::CountUpload => {
-                result.done()?;
-                self.upload_counted()
-            }
-            CreateMultipartState::CountInventory => self.inventory_counted(result),
-            CreateMultipartState::WritePending => {
-                result.done()?;
-                self.created()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// An opened provider upload goes, unless a commit was sent that may own it.
-    fn abort(&mut self) -> Vec<IoCall> {
-        let opened = self.backend_upload.take().filter(|_| !self.committing);
-        let calls = opened.map(|backend_upload| {
-            let abort = BlobEffect::AbortUpload {
-                backend_upload: Box::new(backend_upload),
-            };
-            IoCall::from(Effect::blob(abort))
-        });
-        calls.into_iter().collect()
-    }
-
-    /// A refused commit recorded nothing, so the abort releases the provider upload again.
-    fn rolled_back(&mut self) {
-        self.committing = false;
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
 }
 
 #[cfg(test)]

@@ -23,16 +23,6 @@ use std::time::Duration;
 use thiserror::Error;
 use ulid::Ulid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InstallState {
-    PrepareKey,
-    WriteIntent,
-    ActivateKey,
-    ArmTimer,
-    DiscardKey,
-    WriteOutcome,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum InstallError {
     #[error(transparent)]
@@ -72,14 +62,6 @@ pub struct InstallInput {
     pub max: Option<Duration>,
 }
 
-/// Who installs the key and when, for the synced intent and outcome records of the activation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct InstallAudit {
-    node_id: NodeId,
-    actor: Option<UserId>,
-    now_ms: u64,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct InstallKeyOperation {
     key: BucketKeyRef,
@@ -101,6 +83,67 @@ pub struct InstallKeyOperation {
     intent_id: Option<Ulid>,
     outcome: Option<BucketAuditRecord>,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InstallState {
+    PrepareKey,
+    WriteIntent,
+    ActivateKey,
+    ArmTimer,
+    DiscardKey,
+    WriteOutcome,
+}
+
+/// Who installs the key and when, for the synced intent and outcome records of the activation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InstallAudit {
+    node_id: NodeId,
+    actor: Option<UserId>,
+    now_ms: u64,
+}
+
+impl Operation for InstallKeyOperation {
+    type Output = UnlockStatus;
+    type Error = InstallError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    /// The operation hands its only key handle to the adapter and keeps none.
+    fn first(&mut self) -> InstallTurn {
+        let input = self.input.take().ok_or(InstallError::NotFinished)?;
+        let prepare = Effect::blob(BlobEffect::PrepareKey {
+            key: input.key,
+            public_key: input.public_key,
+            private_key: input.private_key,
+            duration: input.duration,
+            max: input.max,
+        });
+        self.call(InstallState::PrepareKey, prepare.into())
+    }
+
+    fn next(&mut self, result: IoResult) -> InstallTurn {
+        match self.state {
+            InstallState::WriteIntent => match result.child::<(), StorageError>()? {
+                Ok(()) => {
+                    self.intent_synced = true;
+                    self.activate()
+                }
+                Err(error) => self.discard(error),
+            },
+            InstallState::WriteOutcome => self.finish(result.child::<bool, AuditError>()?),
+            _ => self.event_answered(result.event()?),
+        }
+    }
+
+    /// A failed run discards the prepared key it still owns.
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.input = None;
+        let discard = |ticket| Effect::blob(BlobEffect::DiscardKey { ticket }).into();
+        self.ticket.take().map(discard).into_iter().collect()
+    }
 }
 
 impl InstallKeyOperation {
@@ -312,49 +355,6 @@ impl InstallKeyOperation {
             },
             (_, received) => self.refused(received),
         }
-    }
-}
-
-impl Operation for InstallKeyOperation {
-    type Output = UnlockStatus;
-    type Error = InstallError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    /// The operation hands its only key handle to the adapter and keeps none.
-    fn first(&mut self) -> InstallTurn {
-        let input = self.input.take().ok_or(InstallError::NotFinished)?;
-        let prepare = Effect::blob(BlobEffect::PrepareKey {
-            key: input.key,
-            public_key: input.public_key,
-            private_key: input.private_key,
-            duration: input.duration,
-            max: input.max,
-        });
-        self.call(InstallState::PrepareKey, prepare.into())
-    }
-
-    fn next(&mut self, result: IoResult) -> InstallTurn {
-        match self.state {
-            InstallState::WriteIntent => match result.child::<(), StorageError>()? {
-                Ok(()) => {
-                    self.intent_synced = true;
-                    self.activate()
-                }
-                Err(error) => self.discard(error),
-            },
-            InstallState::WriteOutcome => self.finish(result.child::<bool, AuditError>()?),
-            _ => self.event_answered(result.event()?),
-        }
-    }
-
-    /// A failed run discards the prepared key it still owns.
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.input = None;
-        let discard = |ticket| Effect::blob(BlobEffect::DiscardKey { ticket }).into();
-        self.ticket.take().map(discard).into_iter().collect()
     }
 }
 

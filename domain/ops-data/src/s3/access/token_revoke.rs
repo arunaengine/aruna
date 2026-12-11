@@ -59,18 +59,6 @@ pub struct Revocation {
     pub all_tokens: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RevokeTokensState {
-    Authorize,
-    Config,
-    Lookup,
-    Records,
-    UserAdmin,
-    /// A revocation of a token of this kind runs as a child.
-    Revoke(TokenKind),
-    Cutoff,
-}
-
 type RevokeStep = Result<Next<Revocation>, GroupTokensError>;
 
 /// Reads tokens by id or through the member's owner indexes, never by scanning the group.
@@ -84,6 +72,68 @@ pub struct RevokeTokensOperation {
     pending: Vec<GroupToken>,
     summary: Revocation,
     state: RevokeTokensState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevokeTokensState {
+    Authorize,
+    Config,
+    Lookup,
+    Records,
+    UserAdmin,
+    /// A revocation of a token of this kind runs as a child.
+    Revoke(TokenKind),
+    Cutoff,
+}
+
+impl Operation for RevokeTokensOperation {
+    type Output = Revocation;
+    type Error = GroupTokensError;
+
+    fn first(&mut self) -> RevokeStep {
+        let auth = &self.config.auth_context;
+        if auth.user_id != self.config.actor.user_id || auth.realm_id != self.config.actor.realm_id
+        {
+            return Err(GroupTokensError::Refused);
+        }
+        Ok(Next::Call(admin_check(auth, self.config.group_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> RevokeStep {
+        match self.state {
+            RevokeTokensState::Authorize => {
+                authorized(result)?;
+                if let RevokeTarget::Token {
+                    kind: TokenKind::Session,
+                    ..
+                } = self.config.target
+                {
+                    return Err(GroupTokensError::NotConfined);
+                }
+                self.state = RevokeTokensState::Config;
+                Ok(Next::Call(config_read(self.config.auth_context.realm_id)))
+            }
+            RevokeTokensState::Config => {
+                self.realm_config = parse_config(result.value()?)?;
+                Ok(Next::Call(self.lookup()))
+            }
+            RevokeTokensState::Lookup => self.handle_lookup(result.values()?),
+            RevokeTokensState::Records => self.handle_records(result.values()?),
+            RevokeTokensState::UserAdmin => self.user_admin(result),
+            RevokeTokensState::Revoke(TokenKind::S3Credential) => {
+                revoked(result.child::<UserAccess, RevokeUserError>())?;
+                self.next_token()
+            }
+            RevokeTokensState::Revoke(_) => {
+                revoked(result.child::<(), S3SessionError>())?;
+                self.next_token()
+            }
+            RevokeTokensState::Cutoff => {
+                revoked(result.child::<RealmConfigDocument, RevokeTokenError>())?;
+                Ok(self.finish())
+            }
+        }
+    }
 }
 
 impl RevokeTokensOperation {
@@ -303,54 +353,4 @@ fn revoked<T, E: std::fmt::Display>(
 ) -> Result<(), GroupTokensError> {
     result?.map_err(|error| GroupTokensError::Revocation(error.to_string()))?;
     Ok(())
-}
-
-impl Operation for RevokeTokensOperation {
-    type Output = Revocation;
-    type Error = GroupTokensError;
-
-    fn first(&mut self) -> RevokeStep {
-        let auth = &self.config.auth_context;
-        if auth.user_id != self.config.actor.user_id || auth.realm_id != self.config.actor.realm_id
-        {
-            return Err(GroupTokensError::Refused);
-        }
-        Ok(Next::Call(admin_check(auth, self.config.group_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> RevokeStep {
-        match self.state {
-            RevokeTokensState::Authorize => {
-                authorized(result)?;
-                if let RevokeTarget::Token {
-                    kind: TokenKind::Session,
-                    ..
-                } = self.config.target
-                {
-                    return Err(GroupTokensError::NotConfined);
-                }
-                self.state = RevokeTokensState::Config;
-                Ok(Next::Call(config_read(self.config.auth_context.realm_id)))
-            }
-            RevokeTokensState::Config => {
-                self.realm_config = parse_config(result.value()?)?;
-                Ok(Next::Call(self.lookup()))
-            }
-            RevokeTokensState::Lookup => self.handle_lookup(result.values()?),
-            RevokeTokensState::Records => self.handle_records(result.values()?),
-            RevokeTokensState::UserAdmin => self.user_admin(result),
-            RevokeTokensState::Revoke(TokenKind::S3Credential) => {
-                revoked(result.child::<UserAccess, RevokeUserError>())?;
-                self.next_token()
-            }
-            RevokeTokensState::Revoke(_) => {
-                revoked(result.child::<(), S3SessionError>())?;
-                self.next_token()
-            }
-            RevokeTokensState::Cutoff => {
-                revoked(result.child::<RealmConfigDocument, RevokeTokenError>())?;
-                Ok(self.finish())
-            }
-        }
-    }
 }

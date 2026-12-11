@@ -90,16 +90,6 @@ pub enum Promotion {
 }
 
 #[derive(Debug, PartialEq)]
-enum State {
-    ReadPending,
-    Admit,
-    Hash,
-    /// One owner page in its own transaction.
-    Page,
-    Register,
-}
-
-#[derive(Debug, PartialEq)]
 pub struct PromotePendingOperation {
     archive: ArchiveKey,
     realm_id: RealmId,
@@ -117,6 +107,43 @@ pub struct PromotePendingOperation {
     /// Whether an owner sits in an ordinary bucket; `None` before any owner bucket was read.
     /// Only owners all in distributed buckets keep the hash out of the DHT.
     announced: Option<bool>,
+}
+
+#[derive(Debug, PartialEq)]
+enum State {
+    ReadPending,
+    Admit,
+    Hash,
+    /// One owner page in its own transaction.
+    Page,
+    Register,
+}
+
+impl Operation for PromotePendingOperation {
+    type Output = Promotion;
+    type Error = PromoteError;
+
+    fn first(&mut self) -> Turn<Promotion> {
+        self.state = State::ReadPending;
+        Ok(Next::Call(read_row(
+            PENDING_LOCATION_KEYSPACE,
+            self.archive.to_bytes(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Promotion> {
+        match self.state {
+            State::ReadPending => self.handle_pending(result.value()?),
+            State::Admit => self.handle_admit(result.event()?),
+            State::Hash => self.handle_hash(result.event()?),
+            State::Page => self.handle_page(result.child::<PageEnd, PromoteError>()?),
+            // DHT registration is advisory: the hash index already serves local reads.
+            State::Register => Ok(Next::Done(Promotion::Promoted {
+                blake3: self.blake3.unwrap_or_default(),
+                versions: self.promoted,
+            })),
+        }
+    }
 }
 
 impl PromotePendingOperation {
@@ -293,68 +320,82 @@ impl PromotePendingOperation {
     }
 }
 
-impl Operation for PromotePendingOperation {
-    type Output = Promotion;
+/// Records a quarantine in the transaction that lists the archive's owners; a conflict reruns
+/// it under the caller's conflict retry.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RejectOwnersOperation {
+    archive: ArchiveKey,
+    row: (Key, Value),
+    state: RejectState,
+    cursor: Option<Key>,
+    owners: Vec<VersionKey>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RejectState {
+    Scan,
+    Write,
+}
+
+impl Operation for RejectOwnersOperation {
+    type Output = Vec<VersionKey>;
     type Error = PromoteError;
 
-    fn first(&mut self) -> Turn<Promotion> {
-        self.state = State::ReadPending;
-        Ok(Next::Call(read_row(
-            PENDING_LOCATION_KEYSPACE,
-            self.archive.to_bytes(),
-        )))
+    fn first(&mut self) -> Turn<Vec<VersionKey>> {
+        self.scan()
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<Promotion> {
+    fn next(&mut self, result: IoResult) -> Turn<Vec<VersionKey>> {
         match self.state {
-            State::ReadPending => self.handle_pending(result.value()?),
-            State::Admit => self.handle_admit(result.event()?),
-            State::Hash => self.handle_hash(result.event()?),
-            State::Page => self.handle_page(result.child::<PageEnd, PromoteError>()?),
-            // DHT registration is advisory: the hash index already serves local reads.
-            State::Register => Ok(Next::Done(Promotion::Promoted {
-                blake3: self.blake3.unwrap_or_default(),
-                versions: self.promoted,
-            })),
+            RejectState::Scan => {
+                let (values, _) = result.page()?;
+                for (row, _) in &values {
+                    self.owners.push(CopyOwner::from_key(row)?.version);
+                }
+                self.cursor = values.last().map(|(row, _)| row.clone());
+                if values.len() == PROMOTE_PAGE {
+                    return self.scan();
+                }
+                self.state = RejectState::Write;
+                let (key, value) = self.row.clone();
+                let row = (BLOB_QUARANTINE_KEYSPACE, key, value);
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+            RejectState::Write => {
+                result.done()?;
+                Ok(Next::Done(std::mem::take(&mut self.owners)))
+            }
         }
     }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
-/// How one owner page transaction ended.
-#[derive(Debug, PartialEq)]
-enum PageEnd {
-    /// The page committed; the next starts after `cursor`.
-    Next {
-        cursor: Option<Key>,
-        promoted: usize,
-        announced: Option<bool>,
-    },
-    /// The verifying pass found no pending owner left and removed the pending row.
-    Last {
-        promoted: usize,
-        announced: Option<bool>,
-    },
-    /// No pending row names this exact archive any longer.
-    Gone,
-    /// The verified hash differs from the hash a sender claimed.
-    Mismatch { claimed: [u8; 32] },
-}
+impl RejectOwnersOperation {
+    pub(super) fn new(
+        archive: ArchiveKey,
+        record: &BlobQuarantineRecord,
+    ) -> Result<Self, PromoteError> {
+        Ok(Self {
+            archive,
+            row: (record.key().into(), record.to_bytes()?.into()),
+            state: RejectState::Scan,
+            cursor: None,
+            owners: Vec::new(),
+        })
+    }
 
-#[derive(Debug, PartialEq)]
-enum PageStep {
-    Reread,
-    ReadKey,
-    WriteLocation,
-    ScanOwners,
-    ReadVersions,
-    ReadBuckets,
-    ReadManaged,
-    WriteVersions,
-    /// Reads the heads of the promoted versions of distributed buckets.
-    ReadHeads,
-    /// Records their content identity in the inventory and content index.
-    Inventory,
-    DeletePending,
+    fn scan(&mut self) -> Turn<Vec<VersionKey>> {
+        self.state = RejectState::Scan;
+        Ok(Next::Call(IoCall::Page {
+            space: COPY_OWNER_KEYSPACE,
+            prefix: CopyOwner::prefix(&self.archive).into(),
+            after: self.cursor.clone(),
+            limit: PROMOTE_PAGE,
+        }))
+    }
 }
 
 /// Promotes one page of owners in one transaction; the last page also verifies every owner.
@@ -382,6 +423,77 @@ struct PromotePage {
     update: Option<InventoryUpdate>,
     promoted: usize,
     announced: Option<bool>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PageStep {
+    Reread,
+    ReadKey,
+    WriteLocation,
+    ScanOwners,
+    ReadVersions,
+    ReadBuckets,
+    ReadManaged,
+    WriteVersions,
+    /// Reads the heads of the promoted versions of distributed buckets.
+    ReadHeads,
+    /// Records their content identity in the inventory and content index.
+    Inventory,
+    DeletePending,
+}
+
+impl Operation for PromotePage {
+    type Output = PageEnd;
+    type Error = PromoteError;
+
+    fn first(&mut self) -> Turn<PageEnd> {
+        self.step = PageStep::Reread;
+        Ok(Next::Call(read_row(
+            PENDING_LOCATION_KEYSPACE,
+            self.archive.to_bytes(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<PageEnd> {
+        match self.step {
+            PageStep::Reread => self.handle_reread(result.value()?),
+            PageStep::ReadKey => self.handle_key(result.values()?),
+            PageStep::WriteLocation => {
+                result.done()?;
+                self.scan_owners()
+            }
+            PageStep::ScanOwners => self.handle_owners(result.page()?.0),
+            PageStep::ReadVersions => {
+                let values = self.keyed(result)?;
+                self.handle_versions(values)
+            }
+            PageStep::ReadBuckets => {
+                let values = self.keyed(result)?;
+                self.read_managed(values)
+            }
+            PageStep::ReadManaged => {
+                let values = self.keyed(result)?;
+                self.promote_page(values)
+            }
+            PageStep::WriteVersions => {
+                result.done()?;
+                self.read_heads()
+            }
+            PageStep::ReadHeads => self.handle_heads(result.values()?),
+            PageStep::Inventory => self.handle_inventory(result),
+            PageStep::DeletePending => {
+                result.done()?;
+                Ok(Next::Done(PageEnd::Last {
+                    promoted: self.promoted,
+                    announced: self.announced,
+                }))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl PromotePage {
@@ -712,136 +824,24 @@ impl PromotePage {
     }
 }
 
-impl Operation for PromotePage {
-    type Output = PageEnd;
-    type Error = PromoteError;
-
-    fn first(&mut self) -> Turn<PageEnd> {
-        self.step = PageStep::Reread;
-        Ok(Next::Call(read_row(
-            PENDING_LOCATION_KEYSPACE,
-            self.archive.to_bytes(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<PageEnd> {
-        match self.step {
-            PageStep::Reread => self.handle_reread(result.value()?),
-            PageStep::ReadKey => self.handle_key(result.values()?),
-            PageStep::WriteLocation => {
-                result.done()?;
-                self.scan_owners()
-            }
-            PageStep::ScanOwners => self.handle_owners(result.page()?.0),
-            PageStep::ReadVersions => {
-                let values = self.keyed(result)?;
-                self.handle_versions(values)
-            }
-            PageStep::ReadBuckets => {
-                let values = self.keyed(result)?;
-                self.read_managed(values)
-            }
-            PageStep::ReadManaged => {
-                let values = self.keyed(result)?;
-                self.promote_page(values)
-            }
-            PageStep::WriteVersions => {
-                result.done()?;
-                self.read_heads()
-            }
-            PageStep::ReadHeads => self.handle_heads(result.values()?),
-            PageStep::Inventory => self.handle_inventory(result),
-            PageStep::DeletePending => {
-                result.done()?;
-                Ok(Next::Done(PageEnd::Last {
-                    promoted: self.promoted,
-                    announced: self.announced,
-                }))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum RejectState {
-    Scan,
-    Write,
-}
-
-/// Records a quarantine in the transaction that lists the archive's owners; a conflict reruns
-/// it under the caller's conflict retry.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct RejectOwnersOperation {
-    archive: ArchiveKey,
-    row: (Key, Value),
-    state: RejectState,
-    cursor: Option<Key>,
-    owners: Vec<VersionKey>,
-}
-
-impl RejectOwnersOperation {
-    pub(super) fn new(
-        archive: ArchiveKey,
-        record: &BlobQuarantineRecord,
-    ) -> Result<Self, PromoteError> {
-        Ok(Self {
-            archive,
-            row: (record.key().into(), record.to_bytes()?.into()),
-            state: RejectState::Scan,
-            cursor: None,
-            owners: Vec::new(),
-        })
-    }
-
-    fn scan(&mut self) -> Turn<Vec<VersionKey>> {
-        self.state = RejectState::Scan;
-        Ok(Next::Call(IoCall::Page {
-            space: COPY_OWNER_KEYSPACE,
-            prefix: CopyOwner::prefix(&self.archive).into(),
-            after: self.cursor.clone(),
-            limit: PROMOTE_PAGE,
-        }))
-    }
-}
-
-impl Operation for RejectOwnersOperation {
-    type Output = Vec<VersionKey>;
-    type Error = PromoteError;
-
-    fn first(&mut self) -> Turn<Vec<VersionKey>> {
-        self.scan()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Vec<VersionKey>> {
-        match self.state {
-            RejectState::Scan => {
-                let (values, _) = result.page()?;
-                for (row, _) in &values {
-                    self.owners.push(CopyOwner::from_key(row)?.version);
-                }
-                self.cursor = values.last().map(|(row, _)| row.clone());
-                if values.len() == PROMOTE_PAGE {
-                    return self.scan();
-                }
-                self.state = RejectState::Write;
-                let (key, value) = self.row.clone();
-                let row = (BLOB_QUARANTINE_KEYSPACE, key, value);
-                Ok(Next::Call(IoCall::Write(vec![row])))
-            }
-            RejectState::Write => {
-                result.done()?;
-                Ok(Next::Done(std::mem::take(&mut self.owners)))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
+/// How one owner page transaction ended.
+#[derive(Debug, PartialEq)]
+enum PageEnd {
+    /// The page committed; the next starts after `cursor`.
+    Next {
+        cursor: Option<Key>,
+        promoted: usize,
+        announced: Option<bool>,
+    },
+    /// The verifying pass found no pending owner left and removed the pending row.
+    Last {
+        promoted: usize,
+        announced: Option<bool>,
+    },
+    /// No pending row names this exact archive any longer.
+    Gone,
+    /// The verified hash differs from the hash a sender claimed.
+    Mismatch { claimed: [u8; 32] },
 }
 
 #[cfg(test)]

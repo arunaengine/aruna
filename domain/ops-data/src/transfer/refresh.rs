@@ -43,37 +43,6 @@ const PAGES_PER_PASS: usize = 16;
 const SETS_PER_PASS: usize = 64;
 const ROUND_PREFIX: &[u8] = b"refresh_round/";
 
-/// One range's refresh round on this coordinator.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-struct RefreshRound {
-    /// The last key queued in this round; `None` before its first page.
-    pub after: Option<String>,
-    pub started_ms: u64,
-    /// The round reached the range's end; the next starts `refresh_secs` after this one.
-    pub finished: bool,
-}
-
-impl RefreshRound {
-    /// The round to walk now: this one while it runs, a new one once it is due again.
-    fn due(self, now_ms: u64, refresh_secs: u64) -> Option<Self> {
-        let next_ms = self
-            .started_ms
-            .saturating_add(refresh_secs.saturating_mul(1000));
-        match (self.finished, now_ms >= next_ms) {
-            (false, _) => Some(self),
-            (true, true) => Some(Self {
-                started_ms: now_ms,
-                ..Self::default()
-            }),
-            (true, false) => None,
-        }
-    }
-}
-
-fn round_key(set_id: Ulid, range_id: Ulid) -> Vec<u8> {
-    [ROUND_PREFIX, &set_id.to_bytes(), &range_id.to_bytes()].concat()
-}
-
 /// Where the next pass goes on: the record after which it reads, and the set and lower key of
 /// the range after which a set's sweep continues.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -109,6 +78,28 @@ impl From<IoError> for RefreshError {
 
 type Step = Result<Next<RefreshPass>, String>;
 
+/// One bounded pass over the distributed buckets with a refresh interval. `now` is the time
+/// rounds start at and refreshes are stamped with.
+#[derive(Debug, PartialEq)]
+pub struct RefreshRangesOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    now: SystemTime,
+    now_ms: u64,
+    after: Option<Vec<u8>>,
+    record: Option<Vec<u8>>,
+    sweep: Option<(Ulid, String)>,
+    state: State,
+    records: VecDeque<(Key, Value)>,
+    set: Option<SetWalk>,
+    ranges: VecDeque<KeyRange>,
+    last: Option<String>,
+    walk: Option<RangeWalk>,
+    pages: usize,
+    busy: bool,
+    done: Option<Vec<u8>>,
+}
+
 /// What the pending call of a pass reads or writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -143,26 +134,25 @@ struct RangeWalk {
     head: Option<(String, Ulid)>,
 }
 
-/// One bounded pass over the distributed buckets with a refresh interval. `now` is the time
-/// rounds start at and refreshes are stamped with.
-#[derive(Debug, PartialEq)]
-pub struct RefreshRangesOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    now: SystemTime,
-    now_ms: u64,
-    after: Option<Vec<u8>>,
-    record: Option<Vec<u8>>,
-    sweep: Option<(Ulid, String)>,
-    state: State,
-    records: VecDeque<(Key, Value)>,
-    set: Option<SetWalk>,
-    ranges: VecDeque<KeyRange>,
-    last: Option<String>,
-    walk: Option<RangeWalk>,
-    pages: usize,
-    busy: bool,
-    done: Option<Vec<u8>>,
+impl Operation for RefreshRangesOperation {
+    type Output = RefreshPass;
+    type Error = RefreshError;
+
+    fn first(&mut self) -> Result<Next<RefreshPass>, RefreshError> {
+        Ok(Next::Call(IoCall::Page {
+            space: DISTRIBUTION_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: self.after.clone().map(Key::from),
+            limit: SETS_PER_PASS,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RefreshPass>, RefreshError> {
+        self.advance(result).map_err(|reason| RefreshError {
+            reason,
+            record: self.record.clone(),
+        })
+    }
 }
 
 impl RefreshRangesOperation {
@@ -451,25 +441,35 @@ impl RefreshRangesOperation {
     }
 }
 
-impl Operation for RefreshRangesOperation {
-    type Output = RefreshPass;
-    type Error = RefreshError;
+/// One range's refresh round on this coordinator.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+struct RefreshRound {
+    /// The last key queued in this round; `None` before its first page.
+    pub after: Option<String>,
+    pub started_ms: u64,
+    /// The round reached the range's end; the next starts `refresh_secs` after this one.
+    pub finished: bool,
+}
 
-    fn first(&mut self) -> Result<Next<RefreshPass>, RefreshError> {
-        Ok(Next::Call(IoCall::Page {
-            space: DISTRIBUTION_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: self.after.clone().map(Key::from),
-            limit: SETS_PER_PASS,
-        }))
+impl RefreshRound {
+    /// The round to walk now: this one while it runs, a new one once it is due again.
+    fn due(self, now_ms: u64, refresh_secs: u64) -> Option<Self> {
+        let next_ms = self
+            .started_ms
+            .saturating_add(refresh_secs.saturating_mul(1000));
+        match (self.finished, now_ms >= next_ms) {
+            (false, _) => Some(self),
+            (true, true) => Some(Self {
+                started_ms: now_ms,
+                ..Self::default()
+            }),
+            (true, false) => None,
+        }
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<RefreshPass>, RefreshError> {
-        self.advance(result).map_err(|reason| RefreshError {
-            reason,
-            record: self.record.clone(),
-        })
-    }
+fn round_key(set_id: Ulid, range_id: Ulid) -> Vec<u8> {
+    [ROUND_PREFIX, &set_id.to_bytes(), &range_id.to_bytes()].concat()
 }
 
 /// The ranges a sweep still visits, in key order: those whose lower key follows `after`.

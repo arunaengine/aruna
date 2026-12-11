@@ -64,17 +64,6 @@ pub struct SourceConnectorResult {
     pub has_secret_config: bool,
 }
 
-/// The call a connector creation waits for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Stage {
-    /// Reads the record a connector with a given id may already have in this group.
-    Existing,
-    Secret,
-    /// Pages through every connector of the node for another group using the same id.
-    Scan,
-    Write,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SourceConnectorError {
     #[error(transparent)]
@@ -118,6 +107,79 @@ pub struct SourceConnectorOperation {
     existing: Option<SourceConnector>,
     now_ms: u64,
     ids: IdMint,
+}
+
+/// The call a connector creation waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stage {
+    /// Reads the record a connector with a given id may already have in this group.
+    Existing,
+    Secret,
+    /// Pages through every connector of the node for another group using the same id.
+    Scan,
+    Write,
+}
+
+impl Operation for SourceConnectorOperation {
+    type Output = SourceConnectorResult;
+    type Error = SourceConnectorError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, SourceConnectorError> {
+        validate_connector_input(
+            &self.input.name,
+            self.input.kind,
+            &self.input.public_config,
+            &self.input.secret_config,
+        )?;
+        let Some(connector_id) = self.chosen_id else {
+            let connector_id = self.ids.mint(self.now_ms);
+            return self.write_records(connector_id);
+        };
+        Ok(Next::Call(rows::read_row(
+            SOURCE_INDEX_KEYSPACE,
+            source_connector_key(self.input.group_id, connector_id),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SourceConnectorError> {
+        let chosen = self.chosen_id.unwrap_or_default();
+        match self.stage {
+            Stage::Existing => {
+                let existing = decode_row(result.value()?, SourceConnector::from_bytes)?;
+                if existing
+                    .as_ref()
+                    .is_some_and(|existing| !self.same_record(existing))
+                {
+                    return Err(SourceConnectorError::IdTaken);
+                }
+                self.existing = existing;
+                self.stage = Stage::Secret;
+                let read = read_secret_effect(chosen, None);
+                Ok(Next::Call(IoCall::Effect(Box::new(read))))
+            }
+            Stage::Secret => {
+                let secret = parse_secret_read(result.event()?, chosen)?;
+                match (secret, self.existing.take()) {
+                    (Some(_), _) => Err(SourceConnectorError::IdTaken),
+                    (None, Some(existing)) => Ok(Next::Done(SourceConnectorResult {
+                        connector: existing,
+                        has_secret_config: false,
+                    })),
+                    (None, None) => Ok(self.scan_ids(None)),
+                }
+            }
+            Stage::Scan => self.scanned(result.event()?, chosen),
+            Stage::Write => self.written(result.event()?),
+        }
+    }
 }
 
 impl SourceConnectorOperation {
@@ -249,68 +311,6 @@ impl SourceConnectorOperation {
         result
             .map(Next::Done)
             .ok_or(SourceConnectorError::CreateConnectorFailed)
-    }
-}
-
-impl Operation for SourceConnectorOperation {
-    type Output = SourceConnectorResult;
-    type Error = SourceConnectorError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, SourceConnectorError> {
-        validate_connector_input(
-            &self.input.name,
-            self.input.kind,
-            &self.input.public_config,
-            &self.input.secret_config,
-        )?;
-        let Some(connector_id) = self.chosen_id else {
-            let connector_id = self.ids.mint(self.now_ms);
-            return self.write_records(connector_id);
-        };
-        Ok(Next::Call(rows::read_row(
-            SOURCE_INDEX_KEYSPACE,
-            source_connector_key(self.input.group_id, connector_id),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SourceConnectorError> {
-        let chosen = self.chosen_id.unwrap_or_default();
-        match self.stage {
-            Stage::Existing => {
-                let existing = decode_row(result.value()?, SourceConnector::from_bytes)?;
-                if existing
-                    .as_ref()
-                    .is_some_and(|existing| !self.same_record(existing))
-                {
-                    return Err(SourceConnectorError::IdTaken);
-                }
-                self.existing = existing;
-                self.stage = Stage::Secret;
-                let read = read_secret_effect(chosen, None);
-                Ok(Next::Call(IoCall::Effect(Box::new(read))))
-            }
-            Stage::Secret => {
-                let secret = parse_secret_read(result.event()?, chosen)?;
-                match (secret, self.existing.take()) {
-                    (Some(_), _) => Err(SourceConnectorError::IdTaken),
-                    (None, Some(existing)) => Ok(Next::Done(SourceConnectorResult {
-                        connector: existing,
-                        has_secret_config: false,
-                    })),
-                    (None, None) => Ok(self.scan_ids(None)),
-                }
-            }
-            Stage::Scan => self.scanned(result.event()?, chosen),
-            Stage::Write => self.written(result.event()?),
-        }
     }
 }
 

@@ -34,6 +34,8 @@ pub(super) const PAGE_ROWS: usize = super::page::PAGE_RECORDS;
 
 const PAGE_BYTES: usize = 8 << 20;
 
+type Step = Result<Next<PageProgress>, BootstrapError>;
+
 /// One page of one range's walk for one catching-up member.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageConfig {
@@ -79,16 +81,6 @@ impl From<IoError> for BootstrapError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PageState {
-    ReadCursor,
-    ReadPending,
-    ReadPage,
-    Write,
-}
-
-type Step = Result<Next<PageProgress>, BootstrapError>;
-
 /// Advances one cursor by one page. Its jobs and page are read outside any transaction, so live
 /// writes never conflict it; cursor and jobs commit in a child that checks the cursor is
 /// unchanged, so a crash repeats at most the last page.
@@ -101,6 +93,47 @@ pub struct BootstrapPage {
     /// The cursor row as read, which the store checks before it writes.
     seen: Option<Value>,
     progress: Option<PageProgress>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PageState {
+    ReadCursor,
+    ReadPending,
+    ReadPage,
+    Write,
+}
+
+impl Operation for BootstrapPage {
+    type Output = PageProgress;
+    type Error = BootstrapError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Step {
+        let read = IoCall::Read(vec![(BOOTSTRAP_KEYSPACE, self.key().into())]);
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            PageState::ReadCursor => self.accept_cursor(result.value()?),
+            PageState::ReadPending => self.accept_pending(result.values()?),
+            PageState::ReadPage => match Self::storage_answer(result)? {
+                StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                } => self.accept_page(values, next_start_after.is_some()),
+                other => Err(unexpected("StorageEvent::IterResult", other)),
+            },
+            PageState::Write => {
+                result.child::<(), BootstrapError>()??;
+                let progress = self.progress.ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(progress))
+            }
+        }
+    }
 }
 
 impl BootstrapPage {
@@ -251,36 +284,90 @@ impl BootstrapPage {
     }
 }
 
-impl Operation for BootstrapPage {
-    type Output = PageProgress;
+/// One stored bootstrap cursor, read on its own key.
+#[derive(Debug, PartialEq)]
+pub struct ReadCursorOperation {
+    key: Vec<u8>,
+}
+
+impl Operation for ReadCursorOperation {
+    type Output = Option<BootstrapCursor>;
     type Error = BootstrapError;
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+    fn first(&mut self) -> Result<Next<Option<BootstrapCursor>>, BootstrapError> {
+        let read = (BOOTSTRAP_KEYSPACE, self.key.clone().into());
+        Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
-    fn first(&mut self) -> Step {
-        let read = IoCall::Read(vec![(BOOTSTRAP_KEYSPACE, self.key().into())]);
-        Ok(Next::Call(read))
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<BootstrapCursor>>, BootstrapError> {
+        let cursor = (result.value()?)
+            .map(|value| BootstrapCursor::from_bytes(&value))
+            .transpose()?;
+        Ok(Next::Done(cursor))
+    }
+}
+
+impl ReadCursorOperation {
+    pub fn new(key: Vec<u8>) -> Self {
+        Self { key }
+    }
+}
+
+/// Deletes one page of at most `limit` bootstrap cursors of a set: all of them, or with
+/// `walked` only those of members no longer walked. Answers whether the page held all of them.
+#[derive(Debug, PartialEq)]
+pub struct ClearCursorsOperation {
+    set_id: Ulid,
+    walked: Option<Vec<Ulid>>,
+    limit: usize,
+    all_read: Option<bool>,
+}
+
+impl Operation for ClearCursorsOperation {
+    type Output = bool;
+    type Error = BootstrapError;
+
+    fn first(&mut self) -> Result<Next<bool>, BootstrapError> {
+        Ok(Next::Call(IoCall::Page {
+            space: BOOTSTRAP_KEYSPACE,
+            prefix: bootstrap_prefix(self.set_id).into(),
+            after: None,
+            limit: self.limit,
+        }))
     }
 
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            PageState::ReadCursor => self.accept_cursor(result.value()?),
-            PageState::ReadPending => self.accept_pending(result.values()?),
-            PageState::ReadPage => match Self::storage_answer(result)? {
-                StorageEvent::IterResult {
-                    values,
-                    next_start_after,
-                } => self.accept_page(values, next_start_after.is_some()),
-                other => Err(unexpected("StorageEvent::IterResult", other)),
-            },
-            PageState::Write => {
-                result.child::<(), BootstrapError>()??;
-                let progress = self.progress.ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(progress))
-            }
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, BootstrapError> {
+        if let Some(all_read) = self.all_read {
+            result.done()?;
+            return Ok(Next::Done(all_read));
         }
+        let (rows, _) = result.page()?;
+        self.all_read = Some(rows.len() < self.limit);
+        let deletes = (rows.into_iter())
+            .filter(|(key, _)| self.goes(key))
+            .map(|(key, _)| (BOOTSTRAP_KEYSPACE, key))
+            .collect();
+        Ok(Next::Call(IoCall::Delete(deletes)))
+    }
+}
+
+impl ClearCursorsOperation {
+    pub fn new(set_id: Ulid, walked: Option<Vec<Ulid>>, limit: usize) -> Self {
+        Self {
+            set_id,
+            walked,
+            limit,
+            all_read: None,
+        }
+    }
+
+    /// Whether the cursor row `key` goes: every row, or one of a member no longer walked.
+    fn goes(&self, key: &[u8]) -> bool {
+        let Some(walked) = &self.walked else {
+            return true;
+        };
+        let member = key.get(16..32).and_then(|id| <[u8; 16]>::try_from(id).ok());
+        member.is_some_and(|id| !walked.iter().any(|walked| walked.to_bytes() == id))
     }
 }
 
@@ -323,93 +410,6 @@ impl Operation for StorePageOperation {
 fn unexpected(expected: &'static str, event: StorageEvent) -> BootstrapError {
     let got = Event::Storage(event).label();
     IoError::Unexpected { expected, got }.into()
-}
-
-/// One stored bootstrap cursor, read on its own key.
-#[derive(Debug, PartialEq)]
-pub struct ReadCursorOperation {
-    key: Vec<u8>,
-}
-
-impl ReadCursorOperation {
-    pub fn new(key: Vec<u8>) -> Self {
-        Self { key }
-    }
-}
-
-impl Operation for ReadCursorOperation {
-    type Output = Option<BootstrapCursor>;
-    type Error = BootstrapError;
-
-    fn first(&mut self) -> Result<Next<Option<BootstrapCursor>>, BootstrapError> {
-        let read = (BOOTSTRAP_KEYSPACE, self.key.clone().into());
-        Ok(Next::Call(IoCall::Read(vec![read])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<BootstrapCursor>>, BootstrapError> {
-        let cursor = (result.value()?)
-            .map(|value| BootstrapCursor::from_bytes(&value))
-            .transpose()?;
-        Ok(Next::Done(cursor))
-    }
-}
-
-/// Deletes one page of at most `limit` bootstrap cursors of a set: all of them, or with
-/// `walked` only those of members no longer walked. Answers whether the page held all of them.
-#[derive(Debug, PartialEq)]
-pub struct ClearCursorsOperation {
-    set_id: Ulid,
-    walked: Option<Vec<Ulid>>,
-    limit: usize,
-    all_read: Option<bool>,
-}
-
-impl ClearCursorsOperation {
-    pub fn new(set_id: Ulid, walked: Option<Vec<Ulid>>, limit: usize) -> Self {
-        Self {
-            set_id,
-            walked,
-            limit,
-            all_read: None,
-        }
-    }
-
-    /// Whether the cursor row `key` goes: every row, or one of a member no longer walked.
-    fn goes(&self, key: &[u8]) -> bool {
-        let Some(walked) = &self.walked else {
-            return true;
-        };
-        let member = key.get(16..32).and_then(|id| <[u8; 16]>::try_from(id).ok());
-        member.is_some_and(|id| !walked.iter().any(|walked| walked.to_bytes() == id))
-    }
-}
-
-impl Operation for ClearCursorsOperation {
-    type Output = bool;
-    type Error = BootstrapError;
-
-    fn first(&mut self) -> Result<Next<bool>, BootstrapError> {
-        Ok(Next::Call(IoCall::Page {
-            space: BOOTSTRAP_KEYSPACE,
-            prefix: bootstrap_prefix(self.set_id).into(),
-            after: None,
-            limit: self.limit,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, BootstrapError> {
-        if let Some(all_read) = self.all_read {
-            result.done()?;
-            return Ok(Next::Done(all_read));
-        }
-        let (rows, _) = result.page()?;
-        self.all_read = Some(rows.len() < self.limit);
-        let deletes = (rows.into_iter())
-            .filter(|(key, _)| self.goes(key))
-            .map(|(key, _)| (BOOTSTRAP_KEYSPACE, key))
-            .collect();
-        Ok(Next::Call(IoCall::Delete(deletes)))
-    }
 }
 
 #[cfg(test)]

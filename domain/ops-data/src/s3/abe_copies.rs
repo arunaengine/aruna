@@ -49,18 +49,6 @@ pub enum CopyOutcome {
     Gone,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum State {
-    Read,
-    Create,
-    Check,
-    Locate,
-    Quota,
-    Write,
-    Delete,
-    Usage,
-}
-
 type Step = Result<Next<CopyOutcome>, AbeError>;
 
 /// Envelopes one pending copy with the current epoch under the publication fence, in one
@@ -82,6 +70,66 @@ pub struct CopyEnvelopeOperation {
     gate: Option<QuotaGate>,
     /// The envelope rows, held while the quota gate runs.
     writes: Vec<(KeySpace, Key, Value)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    Read,
+    Create,
+    Check,
+    Locate,
+    Quota,
+    Write,
+    Delete,
+    Usage,
+}
+
+impl Operation for CopyEnvelopeOperation {
+    type Output = CopyOutcome;
+    type Error = AbeError;
+
+    fn first(&mut self) -> Step {
+        Ok(Next::Call(IoCall::Read(abe_reads(self.key()))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            State::Read => self.admitted(result.values()?),
+            State::Create => self.created(result.event()?),
+            State::Check => self.checked(result.values()?),
+            State::Locate => self.located(result.value()?),
+            State::Quota => self.quota_step(result),
+            State::Write => {
+                result.done()?;
+                let row =
+                    copy_row(self.key().bucket_id, &self.version).map_err(|_| AbeError::Context)?;
+                self.state = State::Delete;
+                let delete = (ABE_COPY_KEYSPACE, row.into());
+                Ok(Next::Call(IoCall::Delete(vec![delete])))
+            }
+            State::Delete => {
+                result.done()?;
+                let usage = self.usage.as_mut().ok_or(AbeError::Context)?;
+                self.state = State::Usage;
+                Ok(Next::Call(
+                    usage.start_calls(self.ids.mint(self.now_ms)).into_call(),
+                ))
+            }
+            State::Usage => self.usage_step(result),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl CopyEnvelopeOperation {
@@ -276,54 +324,6 @@ impl CopyEnvelopeOperation {
     }
 }
 
-impl Operation for CopyEnvelopeOperation {
-    type Output = CopyOutcome;
-    type Error = AbeError;
-
-    fn first(&mut self) -> Step {
-        Ok(Next::Call(IoCall::Read(abe_reads(self.key()))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            State::Read => self.admitted(result.values()?),
-            State::Create => self.created(result.event()?),
-            State::Check => self.checked(result.values()?),
-            State::Locate => self.located(result.value()?),
-            State::Quota => self.quota_step(result),
-            State::Write => {
-                result.done()?;
-                let row =
-                    copy_row(self.key().bucket_id, &self.version).map_err(|_| AbeError::Context)?;
-                self.state = State::Delete;
-                let delete = (ABE_COPY_KEYSPACE, row.into());
-                Ok(Next::Call(IoCall::Delete(vec![delete])))
-            }
-            State::Delete => {
-                result.done()?;
-                let usage = self.usage.as_mut().ok_or(AbeError::Context)?;
-                self.state = State::Usage;
-                Ok(Next::Call(
-                    usage.start_calls(self.ids.mint(self.now_ms)).into_call(),
-                ))
-            }
-            State::Usage => self.usage_step(result),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
 /// Key of the pending copy row of `version`, prefixed by its stable bucket id.
 pub fn copy_row(bucket_id: Ulid, version: &VersionKey) -> Result<Vec<u8>, ConversionError> {
     Ok([&bucket_id.to_bytes()[..], &version.to_bytes()?].concat())
@@ -386,6 +386,28 @@ pub struct CompleteCopiesOperation {
     completed: usize,
 }
 
+impl Operation for CompleteCopiesOperation {
+    type Output = usize;
+    type Error = CompleteCopiesError;
+
+    fn first(&mut self) -> WalkTurn {
+        let page = self.pages.call();
+        self.call(WalkStep::Page, page)
+    }
+
+    fn next(&mut self, result: IoResult) -> WalkTurn {
+        match self.step {
+            WalkStep::Page => self.page_read(result),
+            WalkStep::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()??;
+                self.quota = Some(config.quota);
+                self.next_copy()
+            }
+            WalkStep::Copy => self.copy_ended(result.child::<CopyOutcome, AbeError>()?),
+        }
+    }
+}
+
 impl CompleteCopiesOperation {
     pub fn new(key: BucketKeyRef, origin: (RealmId, NodeId)) -> Self {
         let prefix = key.bucket_id.to_bytes().to_vec();
@@ -446,27 +468,5 @@ impl CompleteCopiesOperation {
             Err(error) => warn!(%error, "Failed to envelope a pending copy"),
         }
         self.next_copy()
-    }
-}
-
-impl Operation for CompleteCopiesOperation {
-    type Output = usize;
-    type Error = CompleteCopiesError;
-
-    fn first(&mut self) -> WalkTurn {
-        let page = self.pages.call();
-        self.call(WalkStep::Page, page)
-    }
-
-    fn next(&mut self, result: IoResult) -> WalkTurn {
-        match self.step {
-            WalkStep::Page => self.page_read(result),
-            WalkStep::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()??;
-                self.quota = Some(config.quota);
-                self.next_copy()
-            }
-            WalkStep::Copy => self.copy_ended(result.child::<CopyOutcome, AbeError>()?),
-        }
     }
 }

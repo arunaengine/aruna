@@ -29,17 +29,6 @@ use std::time::Duration;
 use thiserror::Error;
 use ulid::Ulid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExtendStep {
-    ReadBucket,
-    ReadGrant,
-    CheckSession,
-    WriteIntent,
-    ExtendKey,
-    MoveTimer,
-    WriteAudit,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum ExtendError {
     #[error(transparent)]
@@ -100,6 +89,46 @@ pub struct ExtendBucketOperation {
     /// The event id of the stored intent, which the outcome names.
     intent_id: Option<Ulid>,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExtendStep {
+    ReadBucket,
+    ReadGrant,
+    CheckSession,
+    WriteIntent,
+    ExtendKey,
+    MoveTimer,
+    WriteAudit,
+}
+
+impl Operation for ExtendBucketOperation {
+    type Output = UnlockStatus;
+    type Error = ExtendError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> ExtendTurn {
+        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
+        self.call(ExtendStep::ReadBucket, IoCall::Read(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> ExtendTurn {
+        match self.step {
+            ExtendStep::ReadBucket => self.authorize(result.values()?),
+            ExtendStep::ReadGrant => self.grant_read(result.value()?),
+            // The intent must survive a crash before the registry moves the deadline.
+            ExtendStep::WriteIntent => {
+                result.child::<(), StorageError>()??;
+                self.extend()
+            }
+            ExtendStep::WriteAudit => self.finish(result.child::<bool, AuditError>()?),
+            _ => self.event_answered(result.event()?),
+        }
+    }
 }
 
 impl ExtendBucketOperation {
@@ -318,35 +347,6 @@ impl ExtendBucketOperation {
                 (_, received) => self.refused(Event::blob(received)),
             },
             (_, received) => self.refused(received),
-        }
-    }
-}
-
-impl Operation for ExtendBucketOperation {
-    type Output = UnlockStatus;
-    type Error = ExtendError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> ExtendTurn {
-        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
-        self.call(ExtendStep::ReadBucket, IoCall::Read(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> ExtendTurn {
-        match self.step {
-            ExtendStep::ReadBucket => self.authorize(result.values()?),
-            ExtendStep::ReadGrant => self.grant_read(result.value()?),
-            // The intent must survive a crash before the registry moves the deadline.
-            ExtendStep::WriteIntent => {
-                result.child::<(), StorageError>()??;
-                self.extend()
-            }
-            ExtendStep::WriteAudit => self.finish(result.child::<bool, AuditError>()?),
-            _ => self.event_answered(result.event()?),
         }
     }
 }

@@ -61,6 +61,28 @@ pub struct ClaimFillOperation {
     written: bool,
 }
 
+impl Operation for ClaimFillOperation {
+    type Output = Claimed;
+    type Error = KeepError;
+
+    fn first(&mut self) -> Result<Next<Claimed>, KeepError> {
+        Ok(Next::Call(read_row(FILL_CLAIM_KEYSPACE, self.key.clone())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Claimed>, KeepError> {
+        if self.written {
+            result.done()?;
+            return Ok(Next::Done(Claimed::Claimed));
+        }
+        let [value] = values::<1>(result)?;
+        self.claim_held(value)
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
 impl ClaimFillOperation {
     pub fn new(key: Vec<u8>, claim: FillClaim) -> Self {
         Self {
@@ -85,28 +107,6 @@ impl ClaimFillOperation {
             self.claim.to_bytes()?.into(),
         );
         Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-}
-
-impl Operation for ClaimFillOperation {
-    type Output = Claimed;
-    type Error = KeepError;
-
-    fn first(&mut self) -> Result<Next<Claimed>, KeepError> {
-        Ok(Next::Call(read_row(FILL_CLAIM_KEYSPACE, self.key.clone())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Claimed>, KeepError> {
-        if self.written {
-            result.done()?;
-            return Ok(Next::Done(Claimed::Claimed));
-        }
-        let [value] = values::<1>(result)?;
-        self.claim_held(value)
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
@@ -140,6 +140,21 @@ pub enum Published {
     Unkept,
 }
 
+/// Publishes a verified copy and releases its fill claim in one transaction.
+#[derive(Debug, PartialEq)]
+pub struct PublishKeptOperation {
+    copy: KeptCopy,
+    step: PublishStep,
+    totals: CacheTotals,
+    /// Bytes the cache still has to free, and what this admission frees.
+    needed: u64,
+    evicted: Vec<CacheEntry>,
+    pages: usize,
+    /// The order page to read after, while evicting.
+    after: Option<Key>,
+    output: Option<Published>,
+}
+
 /// What the pending call of a publish does.
 #[derive(Clone, Debug, PartialEq)]
 enum PublishStep {
@@ -155,19 +170,47 @@ enum PublishStep {
 
 type PublishNext = Result<Next<Published>, KeepError>;
 
-/// Publishes a verified copy and releases its fill claim in one transaction.
-#[derive(Debug, PartialEq)]
-pub struct PublishKeptOperation {
-    copy: KeptCopy,
-    step: PublishStep,
-    totals: CacheTotals,
-    /// Bytes the cache still has to free, and what this admission frees.
-    needed: u64,
-    evicted: Vec<CacheEntry>,
-    pages: usize,
-    /// The order page to read after, while evicting.
-    after: Option<Key>,
-    output: Option<Published>,
+impl Operation for PublishKeptOperation {
+    type Output = Published;
+    type Error = KeepError;
+
+    fn first(&mut self) -> PublishNext {
+        let set_key = LocalFence::key(self.copy.set_id);
+        Ok(Next::Call(IoCall::Read(vec![
+            (DISTRIBUTION_FENCE_KEYSPACE, set_key.clone().into()),
+            (DISTRIBUTION_KEYSPACE, set_key.into()),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishNext {
+        match std::mem::replace(&mut self.step, PublishStep::Write) {
+            PublishStep::ReadFence => {
+                let [fence, record] = values::<2>(result)?;
+                self.handle_fence(fence, record)
+            }
+            PublishStep::ReadCache => {
+                let [existing, totals] = values::<2>(result)?;
+                self.handle_cache(existing, totals)
+            }
+            PublishStep::Evict => {
+                let (rows, next) = result.page()?;
+                self.handle_order(rows, next)
+            }
+            PublishStep::Delete(writes) => {
+                result.done()?;
+                Ok(Next::Call(IoCall::Write(writes)))
+            }
+            PublishStep::Write => {
+                result.done()?;
+                let output = self.output.take().ok_or(KeepError::NotFinished)?;
+                Ok(Next::Done(output))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl PublishKeptOperation {
@@ -330,49 +373,6 @@ impl PublishKeptOperation {
             totals.to_bytes()?.into(),
         ));
         Ok(())
-    }
-}
-
-impl Operation for PublishKeptOperation {
-    type Output = Published;
-    type Error = KeepError;
-
-    fn first(&mut self) -> PublishNext {
-        let set_key = LocalFence::key(self.copy.set_id);
-        Ok(Next::Call(IoCall::Read(vec![
-            (DISTRIBUTION_FENCE_KEYSPACE, set_key.clone().into()),
-            (DISTRIBUTION_KEYSPACE, set_key.into()),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishNext {
-        match std::mem::replace(&mut self.step, PublishStep::Write) {
-            PublishStep::ReadFence => {
-                let [fence, record] = values::<2>(result)?;
-                self.handle_fence(fence, record)
-            }
-            PublishStep::ReadCache => {
-                let [existing, totals] = values::<2>(result)?;
-                self.handle_cache(existing, totals)
-            }
-            PublishStep::Evict => {
-                let (rows, next) = result.page()?;
-                self.handle_order(rows, next)
-            }
-            PublishStep::Delete(writes) => {
-                result.done()?;
-                Ok(Next::Call(IoCall::Write(writes)))
-            }
-            PublishStep::Write => {
-                result.done()?;
-                let output = self.output.take().ok_or(KeepError::NotFinished)?;
-                Ok(Next::Done(output))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 

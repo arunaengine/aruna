@@ -63,20 +63,6 @@ pub struct SearchBucketsOutput {
     pub scanned_rows: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct BucketCandidate {
-    bucket: String,
-    info: BucketInfo,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum SearchBucketsState {
-    ScanBuckets,
-    CheckPermission,
-    ReadGroup,
-    ReadMetadata,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SearchBucketsError {
     #[error(transparent)]
@@ -99,8 +85,6 @@ impl From<IoError> for SearchBucketsError {
     }
 }
 
-type SearchTurn = Result<Next<SearchBucketsOutput>, SearchBucketsError>;
-
 #[derive(Debug, PartialEq)]
 pub struct SearchBucketsOperation {
     input: SearchBucketsInput,
@@ -114,6 +98,42 @@ pub struct SearchBucketsOperation {
     last_decided: Option<Key>,
     max_scan_rows: usize,
     scanned_rows: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SearchBucketsState {
+    ScanBuckets,
+    CheckPermission,
+    ReadGroup,
+    ReadMetadata,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BucketCandidate {
+    bucket: String,
+    info: BucketInfo,
+}
+
+type SearchTurn = Result<Next<SearchBucketsOutput>, SearchBucketsError>;
+
+impl Operation for SearchBucketsOperation {
+    type Output = SearchBucketsOutput;
+    type Error = SearchBucketsError;
+
+    fn first(&mut self) -> SearchTurn {
+        self.emit_bucket_scan()
+    }
+
+    fn next(&mut self, result: IoResult) -> SearchTurn {
+        match self.state {
+            SearchBucketsState::ScanBuckets => self.handle_bucket_scan(result.page()?),
+            SearchBucketsState::CheckPermission => {
+                self.handle_permission(result.child::<bool, AuthorizationError>()?)
+            }
+            SearchBucketsState::ReadGroup => self.handle_group_read(result.value()?),
+            SearchBucketsState::ReadMetadata => self.handle_metadata_read(result.values()?),
+        }
+    }
 }
 
 impl SearchBucketsOperation {
@@ -317,26 +337,6 @@ pub(super) fn candidate_path(
     match input.key.as_deref() {
         Some(key) => object_permission_path(input.realm_id, group_id, node_id, bucket, key),
         None => bucket_permission_path(input.realm_id, group_id, node_id, bucket),
-    }
-}
-
-impl Operation for SearchBucketsOperation {
-    type Output = SearchBucketsOutput;
-    type Error = SearchBucketsError;
-
-    fn first(&mut self) -> SearchTurn {
-        self.emit_bucket_scan()
-    }
-
-    fn next(&mut self, result: IoResult) -> SearchTurn {
-        match self.state {
-            SearchBucketsState::ScanBuckets => self.handle_bucket_scan(result.page()?),
-            SearchBucketsState::CheckPermission => {
-                self.handle_permission(result.child::<bool, AuthorizationError>()?)
-            }
-            SearchBucketsState::ReadGroup => self.handle_group_read(result.value()?),
-            SearchBucketsState::ReadMetadata => self.handle_metadata_read(result.values()?),
-        }
     }
 }
 

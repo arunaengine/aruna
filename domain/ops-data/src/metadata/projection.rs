@@ -67,38 +67,13 @@ pub const DEFAULT_SKEW_MS: u64 = 300_000;
 /// The row of `NODE_STATE_KEYSPACE` that holds the largest clock skew a projection accepts.
 const CLOCK_SKEW_KEY: &[u8] = b"max_clock_skew";
 
-/// Stores the largest clock skew a projection accepts; startup writes it each time the node
-/// starts.
-pub fn store_clock_skew(skew_ms: u64) -> StoreSkewOperation {
-    StoreSkewOperation(skew_ms)
-}
+type ProjectTurn = Result<Next<usize>, MetadataProjectionError>;
 
-#[derive(Debug, PartialEq)]
-pub struct StoreSkewOperation(u64);
+type LoggedTurn = Result<Next<LoggedProjection>, MetadataProjectionError>;
 
-impl Operation for StoreSkewOperation {
-    type Output = ();
-    type Error = IoError;
+type DrainTurn = Result<Next<PendingProjectionResult>, MetadataProjectionError>;
 
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        let row = (
-            NODE_STATE_KEYSPACE,
-            CLOCK_SKEW_KEY.to_vec().into(),
-            self.0.to_be_bytes().to_vec().into(),
-        );
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        result.done()?;
-        Ok(Next::Done(()))
-    }
-}
-
-fn exceeds_clock_skew(event: &MetadataEventRecord, now_ms: u64, max_skew_ms: u64) -> bool {
-    let limit = now_ms.saturating_add(max_skew_ms);
-    event.record.updated_at_ms > limit || event.occurred_at_ms > limit
-}
+type RunTurn = Result<Next<Option<Duration>>, IoError>;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum MetadataProjectionError {
@@ -143,57 +118,66 @@ impl From<IoError> for MetadataProjectionError {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, MetadataProjectionError> {
-    Ok(postcard::from_bytes(bytes).map_err(ConversionError::from)?)
+/// Stores the largest clock skew a projection accepts; startup writes it each time the node
+/// starts.
+pub fn store_clock_skew(skew_ms: u64) -> StoreSkewOperation {
+    StoreSkewOperation(skew_ms)
 }
 
-/// A realm config read result where a missing config is `None`.
-fn optional_config(
-    result: Result<RealmConfigDocument, GetConfigError>,
-) -> Result<Option<RealmConfigDocument>, MetadataProjectionError> {
-    match result {
-        Ok(config) => Ok(Some(config)),
-        Err(GetConfigError::DocumentNotFound) => Ok(None),
-        Err(GetConfigError::StorageError(error)) => Err(error.into()),
-        Err(GetConfigError::ConversionError(error)) => Err(error.into()),
-        Err(other) => Err(MetadataProjectionError::UnexpectedEvent(other.to_string())),
+#[derive(Debug, PartialEq)]
+pub struct StoreSkewOperation(u64);
+
+impl Operation for StoreSkewOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        let row = (
+            NODE_STATE_KEYSPACE,
+            CLOCK_SKEW_KEY.to_vec().into(),
+            self.0.to_be_bytes().to_vec().into(),
+        );
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        result.done()?;
+        Ok(Next::Done(()))
     }
 }
 
-/// Sorts the holders an event carries: the create event freezes its origins, so replays never
-/// mint new holders.
-fn expand_event_holders(mut event: MetadataEventRecord) -> MetadataEventRecord {
-    event.record.last_event_id = event.event_id;
-    let mut holders = event.record.holder_node_ids.clone();
-    sort_node_ids(&mut holders);
-    event.record.holder_node_ids = holders;
-    event
-}
-
-fn audit_record(event: &MetadataEventRecord, message: Option<&str>) -> MetadataAuditRecord {
-    let kind = format!(
-        "kind={} holders={}",
-        event.payload.materialization_kind(),
-        event.record.holder_node_ids.len()
-    );
-    MetadataAuditRecord {
-        realm_id: event.record.realm_id,
-        group_id: event.record.group_id,
-        document_id: event.record.document_id,
-        graph_iri: event.record.graph_iri.clone(),
-        user_id: event.user_id,
-        node_id: event.node_id,
-        operation: event.payload.audit_operation(),
-        occurred_at_ms: event.occurred_at_ms,
-        details: Some(match message {
-            Some(message) => format!("{kind}; {message}"),
-            None => kind,
-        }),
-    }
-}
-
-fn effect_call(effect: Effect) -> IoCall {
-    IoCall::Effect(Box::new(effect))
+/// Projects logged metadata events into the registry: their registry rows, materialization
+/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence.
+#[derive(Debug, PartialEq)]
+pub struct ProjectEventsOperation {
+    events: VecDeque<MetadataEventRecord>,
+    local_node: Option<NodeId>,
+    /// The node's skew setting, read in the first step so one run uses one value.
+    max_skew_ms: Option<u64>,
+    now_ms: u64,
+    started: bool,
+    cache_generation: Option<u64>,
+    realm_configs: BTreeMap<RealmId, Option<RealmConfigDocument>>,
+    lifecycle_cache: BTreeMap<String, bool>,
+    registry_cache: BTreeMap<Ulid, Option<MetadataRegistryRecord>>,
+    status_cache: BTreeMap<Ulid, Option<MaterializationStatusRecord>>,
+    writes: Vec<(&'static str, ByteView, ByteView)>,
+    repair_deletes: Vec<(&'static str, ByteView)>,
+    repaired: Vec<Ulid>,
+    has_outboxes: bool,
+    pending_deletes: BTreeSet<(Ulid, Ulid)>,
+    pending_retries: BTreeSet<(Ulid, Ulid)>,
+    mint_retries: BTreeSet<(Ulid, Ulid)>,
+    needs_materialization_drain: bool,
+    projected: usize,
+    projected_records: Vec<MetadataRegistryRecord>,
+    late_graphs: BTreeSet<String>,
+    fence: WriteFence,
+    journaled: BTreeSet<String>,
+    current: Option<Current>,
+    tail: VecDeque<Tail>,
+    finishing: Option<Answer>,
+    generation_read: bool,
 }
 
 /// Where one event's projection stands; each step waits for the answer of one call.
@@ -284,47 +268,55 @@ enum Tail {
     Unmark,
 }
 
-/// Projects logged metadata events into the registry: their registry rows, materialization
-/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence.
-#[derive(Debug, PartialEq)]
-pub struct ProjectEventsOperation {
-    events: VecDeque<MetadataEventRecord>,
-    local_node: Option<NodeId>,
-    /// The node's skew setting, read in the first step so one run uses one value.
-    max_skew_ms: Option<u64>,
-    now_ms: u64,
-    started: bool,
-    cache_generation: Option<u64>,
-    realm_configs: BTreeMap<RealmId, Option<RealmConfigDocument>>,
-    lifecycle_cache: BTreeMap<String, bool>,
-    registry_cache: BTreeMap<Ulid, Option<MetadataRegistryRecord>>,
-    status_cache: BTreeMap<Ulid, Option<MaterializationStatusRecord>>,
-    writes: Vec<(&'static str, ByteView, ByteView)>,
-    repair_deletes: Vec<(&'static str, ByteView)>,
-    repaired: Vec<Ulid>,
-    has_outboxes: bool,
-    pending_deletes: BTreeSet<(Ulid, Ulid)>,
-    pending_retries: BTreeSet<(Ulid, Ulid)>,
-    mint_retries: BTreeSet<(Ulid, Ulid)>,
-    needs_materialization_drain: bool,
-    projected: usize,
-    projected_records: Vec<MetadataRegistryRecord>,
-    late_graphs: BTreeSet<String>,
-    fence: WriteFence,
-    journaled: BTreeSet<String>,
-    current: Option<Current>,
-    tail: VecDeque<Tail>,
-    finishing: Option<Answer>,
-    generation_read: bool,
-}
-
-type ProjectTurn = Result<Next<usize>, MetadataProjectionError>;
-
 /// What a step decided.
 enum Flow {
     Call(IoCall),
     Continue,
     EventDone,
+}
+
+impl Operation for ProjectEventsOperation {
+    type Output = usize;
+    type Error = MetadataProjectionError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        if !self.started {
+            self.now_ms = now_ms;
+        }
+    }
+
+    fn first(&mut self) -> ProjectTurn {
+        self.started = true;
+        if self.events.is_empty() {
+            return Ok(Next::Done(0));
+        }
+        Ok(Next::Call(read_row(
+            NODE_STATE_KEYSPACE,
+            CLOCK_SKEW_KEY.to_vec(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> ProjectTurn {
+        if self.max_skew_ms.is_none() {
+            // A node that never stored the setting keeps the default.
+            let stored = result
+                .value()?
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok());
+            self.max_skew_ms = Some(stored.map_or(DEFAULT_SKEW_MS, u64::from_be_bytes));
+            return Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)));
+        }
+        if !self.generation_read {
+            // The answer to the cache generation read; a node without the cache has none.
+            if let Ok(Event::Metadata(MetadataEvent::CacheGeneration { generation })) =
+                result.event()
+            {
+                self.cache_generation = Some(generation);
+            }
+            self.generation_read = true;
+            return self.advance(None);
+        }
+        self.advance(Some(result))
+    }
 }
 
 impl ProjectEventsOperation {
@@ -1001,77 +993,6 @@ impl ProjectEventsOperation {
     }
 }
 
-/// Whether a batch's dot is in the graph; a node without the graph store has nothing to apply.
-fn dot_answer(event: Event) -> Result<bool, MetadataProjectionError> {
-    match event {
-        Event::Metadata(MetadataEvent::ContainsDotResult { contains, .. }) => Ok(contains),
-        Event::Metadata(MetadataEvent::Error {
-            error: MetadataError::HandleMissing,
-            ..
-        }) => Ok(true),
-        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error.into()),
-        other => Err(MetadataProjectionError::UnexpectedEvent(
-            other.label().to_string(),
-        )),
-    }
-}
-
-fn author_message_read(event: &MetadataEventRecord) -> IoCall {
-    let key = event_log_key(event.record.document_id, event.event_id);
-    read_row(COMMIT_MESSAGE_KEYSPACE, key)
-}
-
-fn message_value(result: IoResult) -> Result<Option<String>, MetadataProjectionError> {
-    result
-        .value()?
-        .map(|bytes| decode::<String>(&bytes))
-        .transpose()
-}
-
-impl Operation for ProjectEventsOperation {
-    type Output = usize;
-    type Error = MetadataProjectionError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        if !self.started {
-            self.now_ms = now_ms;
-        }
-    }
-
-    fn first(&mut self) -> ProjectTurn {
-        self.started = true;
-        if self.events.is_empty() {
-            return Ok(Next::Done(0));
-        }
-        Ok(Next::Call(read_row(
-            NODE_STATE_KEYSPACE,
-            CLOCK_SKEW_KEY.to_vec(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> ProjectTurn {
-        if self.max_skew_ms.is_none() {
-            // A node that never stored the setting keeps the default.
-            let stored = result
-                .value()?
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok());
-            self.max_skew_ms = Some(stored.map_or(DEFAULT_SKEW_MS, u64::from_be_bytes));
-            return Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)));
-        }
-        if !self.generation_read {
-            // The answer to the cache generation read; a node without the cache has none.
-            if let Ok(Event::Metadata(MetadataEvent::CacheGeneration { generation })) =
-                result.event()
-            {
-                self.cache_generation = Some(generation);
-            }
-            self.generation_read = true;
-            return self.advance(None);
-        }
-        self.advance(Some(result))
-    }
-}
-
 /// Writes a projection's rows in one transaction that reads the graph lifecycle of every
 /// projected graph and the bucket fence, so a delete commit or a departing holder's close
 /// conflicts the write instead of resurrecting a document.
@@ -1158,7 +1079,46 @@ pub struct LoggedProjection {
     pub existing: usize,
 }
 
-type LoggedTurn = Result<Next<LoggedProjection>, MetadataProjectionError>;
+impl Operation for ProjectLoggedOperation {
+    type Output = LoggedProjection;
+    type Error = MetadataProjectionError;
+
+    fn first(&mut self) -> LoggedTurn {
+        if self.targets.is_empty() {
+            return Ok(Next::Done(LoggedProjection {
+                projected: 0,
+                existing: 0,
+            }));
+        }
+        let reads = (self.targets.iter())
+            .map(|(document_id, event_id)| {
+                (EVENT_LOG_KEYSPACE, event_log_key(*document_id, *event_id))
+            })
+            .collect();
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> LoggedTurn {
+        match self.stage {
+            LoggedStage::Events => self.events_read(result),
+            LoggedStage::Orphans => {
+                result.done()?;
+                let project = self.project.take().ok_or_else(|| {
+                    MetadataProjectionError::UnexpectedEvent("the projection is missing".into())
+                })?;
+                self.stage = LoggedStage::Project;
+                Ok(Next::Call(IoCall::child(project)))
+            }
+            LoggedStage::Project => {
+                let projected = result.child::<usize, MetadataProjectionError>()??;
+                Ok(Next::Done(LoggedProjection {
+                    projected,
+                    existing: self.existing,
+                }))
+            }
+        }
+    }
+}
 
 impl ProjectLoggedOperation {
     pub fn new(
@@ -1218,47 +1178,6 @@ impl ProjectLoggedOperation {
     }
 }
 
-impl Operation for ProjectLoggedOperation {
-    type Output = LoggedProjection;
-    type Error = MetadataProjectionError;
-
-    fn first(&mut self) -> LoggedTurn {
-        if self.targets.is_empty() {
-            return Ok(Next::Done(LoggedProjection {
-                projected: 0,
-                existing: 0,
-            }));
-        }
-        let reads = (self.targets.iter())
-            .map(|(document_id, event_id)| {
-                (EVENT_LOG_KEYSPACE, event_log_key(*document_id, *event_id))
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> LoggedTurn {
-        match self.stage {
-            LoggedStage::Events => self.events_read(result),
-            LoggedStage::Orphans => {
-                result.done()?;
-                let project = self.project.take().ok_or_else(|| {
-                    MetadataProjectionError::UnexpectedEvent("the projection is missing".into())
-                })?;
-                self.stage = LoggedStage::Project;
-                Ok(Next::Call(IoCall::child(project)))
-            }
-            LoggedStage::Project => {
-                let projected = result.child::<usize, MetadataProjectionError>()??;
-                Ok(Next::Done(LoggedProjection {
-                    projected,
-                    existing: self.existing,
-                }))
-            }
-        }
-    }
-}
-
 /// One drain pass of the pending projection queue: projects the events of the first page of
 /// markers and deletes malformed and orphan markers. Events a queued applied batch owns stay for
 /// the applied drain, which projects them in acceptance order; a page of only those reads on.
@@ -1286,45 +1205,6 @@ pub struct PendingProjectionResult {
     pub markers_examined: usize,
     pub projected: usize,
     pub has_more: bool,
-}
-
-type DrainTurn = Result<Next<PendingProjectionResult>, MetadataProjectionError>;
-
-impl DrainProjectionOperation {
-    pub fn new(local_node: Option<NodeId>) -> Self {
-        Self {
-            local_node,
-            stage: DrainStage::Page,
-            has_more: false,
-            after: None,
-            deferred: 0,
-        }
-    }
-
-    fn page(&mut self) -> DrainTurn {
-        self.stage = DrainStage::Page;
-        Ok(Next::Call(IoCall::Page {
-            space: PENDING_PROJECTION_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: self.after.clone(),
-            limit: PROJECTION_PAGE_SIZE,
-        }))
-    }
-
-    fn check_owned(&mut self, targets: Vec<(Ulid, Ulid)>) -> DrainTurn {
-        if targets.is_empty() {
-            return self.project(targets);
-        }
-        let owned = OwnedEventsOperation::new(targets.iter().map(|(document_id, _)| *document_id));
-        self.stage = DrainStage::Owned(targets);
-        Ok(Next::Call(IoCall::child(owned)))
-    }
-
-    fn project(&mut self, targets: Vec<(Ulid, Ulid)>) -> DrainTurn {
-        self.stage = DrainStage::Project;
-        let logged = ProjectLoggedOperation::new(targets, true, self.local_node);
-        Ok(Next::Call(IoCall::child(logged)))
-    }
 }
 
 impl Operation for DrainProjectionOperation {
@@ -1384,6 +1264,43 @@ impl Operation for DrainProjectionOperation {
     }
 }
 
+impl DrainProjectionOperation {
+    pub fn new(local_node: Option<NodeId>) -> Self {
+        Self {
+            local_node,
+            stage: DrainStage::Page,
+            has_more: false,
+            after: None,
+            deferred: 0,
+        }
+    }
+
+    fn page(&mut self) -> DrainTurn {
+        self.stage = DrainStage::Page;
+        Ok(Next::Call(IoCall::Page {
+            space: PENDING_PROJECTION_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: self.after.clone(),
+            limit: PROJECTION_PAGE_SIZE,
+        }))
+    }
+
+    fn check_owned(&mut self, targets: Vec<(Ulid, Ulid)>) -> DrainTurn {
+        if targets.is_empty() {
+            return self.project(targets);
+        }
+        let owned = OwnedEventsOperation::new(targets.iter().map(|(document_id, _)| *document_id));
+        self.stage = DrainStage::Owned(targets);
+        Ok(Next::Call(IoCall::child(owned)))
+    }
+
+    fn project(&mut self, targets: Vec<(Ulid, Ulid)>) -> DrainTurn {
+        self.stage = DrainStage::Project;
+        let logged = ProjectLoggedOperation::new(targets, true, self.local_node);
+        Ok(Next::Call(IoCall::child(logged)))
+    }
+}
+
 /// Replays one page of the event log into the projection; answers what it projected and where
 /// the next page starts, so a shell can stop at a page boundary. Events a queued applied batch
 /// owns are left to the applied drain, which projects them in acceptance order.
@@ -1395,18 +1312,6 @@ pub struct ReplayPageOperation {
     /// The page's events while the owned ones are looked up.
     events: Option<Vec<MetadataEventRecord>>,
     projecting: bool,
-}
-
-impl ReplayPageOperation {
-    pub fn new(after: Option<Key>, local_node: Option<NodeId>) -> Self {
-        Self {
-            after,
-            local_node,
-            next: None,
-            events: None,
-            projecting: false,
-        }
-    }
 }
 
 impl Operation for ReplayPageOperation {
@@ -1446,6 +1351,18 @@ impl Operation for ReplayPageOperation {
     }
 }
 
+impl ReplayPageOperation {
+    pub fn new(after: Option<Key>, local_node: Option<NodeId>) -> Self {
+        Self {
+            after,
+            local_node,
+            next: None,
+            events: None,
+            projecting: false,
+        }
+    }
+}
+
 /// Whether a batch's dot is in the local graph; a node without the graph store has nothing to
 /// apply, and a deleted graph applies nothing more.
 #[derive(Debug, PartialEq)]
@@ -1453,16 +1370,6 @@ pub struct DotAppliedOperation {
     graph_iri: String,
     actor: [u8; 32],
     counter: u64,
-}
-
-impl DotAppliedOperation {
-    pub fn new(graph_iri: &str, batch: &aruna_core::metadata::MetadataBatch) -> Self {
-        Self {
-            graph_iri: graph_iri.to_string(),
-            actor: batch.actor,
-            counter: batch.counter,
-        }
-    }
 }
 
 impl Operation for DotAppliedOperation {
@@ -1482,16 +1389,20 @@ impl Operation for DotAppliedOperation {
     }
 }
 
+impl DotAppliedOperation {
+    pub fn new(graph_iri: &str, batch: &aruna_core::metadata::MetadataBatch) -> Self {
+        Self {
+            graph_iri: graph_iri.to_string(),
+            actor: batch.actor,
+            counter: batch.counter,
+        }
+    }
+}
+
 /// Wakes the projection drain after `after`; the runner persists the timer first.
 #[derive(Debug, PartialEq)]
 pub struct ProjectionWakeOperation {
     after: Duration,
-}
-
-impl ProjectionWakeOperation {
-    pub fn new(after: Duration) -> Self {
-        Self { after }
-    }
 }
 
 impl Operation for ProjectionWakeOperation {
@@ -1512,22 +1423,16 @@ impl Operation for ProjectionWakeOperation {
     }
 }
 
+impl ProjectionWakeOperation {
+    pub fn new(after: Duration) -> Self {
+        Self { after }
+    }
+}
+
 /// Arms the projection drain at start when a pending marker survived the restart.
 #[derive(Debug, PartialEq)]
 pub struct ProjectionTimerOperation {
     waking: bool,
-}
-
-impl ProjectionTimerOperation {
-    pub fn new() -> Self {
-        Self { waking: false }
-    }
-}
-
-impl Default for ProjectionTimerOperation {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Operation for ProjectionTimerOperation {
@@ -1561,29 +1466,24 @@ impl Operation for ProjectionTimerOperation {
     }
 }
 
+impl ProjectionTimerOperation {
+    pub fn new() -> Self {
+        Self { waking: false }
+    }
+}
+
+impl Default for ProjectionTimerOperation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One projection timer run: drains a page of pending markers and, when the queue held none,
 /// replays the whole event log page by page as the fallback. Outputs when the timer runs again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectionRunOperation {
     local_node: Option<NodeId>,
     replaying: bool,
-}
-
-type RunTurn = Result<Next<Option<Duration>>, IoError>;
-
-impl ProjectionRunOperation {
-    pub fn new(local_node: Option<NodeId>) -> Self {
-        Self {
-            local_node,
-            replaying: false,
-        }
-    }
-
-    fn replay_page(&mut self, after: Option<Key>) -> RunTurn {
-        self.replaying = true;
-        let page = ReplayPageOperation::new(after, self.local_node);
-        Ok(Next::Call(IoCall::child(page)))
-    }
 }
 
 impl Operation for ProjectionRunOperation {
@@ -1616,6 +1516,106 @@ impl Operation for ProjectionRunOperation {
             }
         }
     }
+}
+
+impl ProjectionRunOperation {
+    pub fn new(local_node: Option<NodeId>) -> Self {
+        Self {
+            local_node,
+            replaying: false,
+        }
+    }
+
+    fn replay_page(&mut self, after: Option<Key>) -> RunTurn {
+        self.replaying = true;
+        let page = ReplayPageOperation::new(after, self.local_node);
+        Ok(Next::Call(IoCall::child(page)))
+    }
+}
+
+fn exceeds_clock_skew(event: &MetadataEventRecord, now_ms: u64, max_skew_ms: u64) -> bool {
+    let limit = now_ms.saturating_add(max_skew_ms);
+    event.record.updated_at_ms > limit || event.occurred_at_ms > limit
+}
+
+/// Sorts the holders an event carries: the create event freezes its origins, so replays never
+/// mint new holders.
+fn expand_event_holders(mut event: MetadataEventRecord) -> MetadataEventRecord {
+    event.record.last_event_id = event.event_id;
+    let mut holders = event.record.holder_node_ids.clone();
+    sort_node_ids(&mut holders);
+    event.record.holder_node_ids = holders;
+    event
+}
+
+/// A realm config read result where a missing config is `None`.
+fn optional_config(
+    result: Result<RealmConfigDocument, GetConfigError>,
+) -> Result<Option<RealmConfigDocument>, MetadataProjectionError> {
+    match result {
+        Ok(config) => Ok(Some(config)),
+        Err(GetConfigError::DocumentNotFound) => Ok(None),
+        Err(GetConfigError::StorageError(error)) => Err(error.into()),
+        Err(GetConfigError::ConversionError(error)) => Err(error.into()),
+        Err(other) => Err(MetadataProjectionError::UnexpectedEvent(other.to_string())),
+    }
+}
+
+/// Whether a batch's dot is in the graph; a node without the graph store has nothing to apply.
+fn dot_answer(event: Event) -> Result<bool, MetadataProjectionError> {
+    match event {
+        Event::Metadata(MetadataEvent::ContainsDotResult { contains, .. }) => Ok(contains),
+        Event::Metadata(MetadataEvent::Error {
+            error: MetadataError::HandleMissing,
+            ..
+        }) => Ok(true),
+        Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error.into()),
+        other => Err(MetadataProjectionError::UnexpectedEvent(
+            other.label().to_string(),
+        )),
+    }
+}
+
+fn author_message_read(event: &MetadataEventRecord) -> IoCall {
+    let key = event_log_key(event.record.document_id, event.event_id);
+    read_row(COMMIT_MESSAGE_KEYSPACE, key)
+}
+
+fn message_value(result: IoResult) -> Result<Option<String>, MetadataProjectionError> {
+    result
+        .value()?
+        .map(|bytes| decode::<String>(&bytes))
+        .transpose()
+}
+
+fn audit_record(event: &MetadataEventRecord, message: Option<&str>) -> MetadataAuditRecord {
+    let kind = format!(
+        "kind={} holders={}",
+        event.payload.materialization_kind(),
+        event.record.holder_node_ids.len()
+    );
+    MetadataAuditRecord {
+        realm_id: event.record.realm_id,
+        group_id: event.record.group_id,
+        document_id: event.record.document_id,
+        graph_iri: event.record.graph_iri.clone(),
+        user_id: event.user_id,
+        node_id: event.node_id,
+        operation: event.payload.audit_operation(),
+        occurred_at_ms: event.occurred_at_ms,
+        details: Some(match message {
+            Some(message) => format!("{kind}; {message}"),
+            None => kind,
+        }),
+    }
+}
+
+fn effect_call(effect: Effect) -> IoCall {
+    IoCall::Effect(Box::new(effect))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, MetadataProjectionError> {
+    Ok(postcard::from_bytes(bytes).map_err(ConversionError::from)?)
 }
 
 #[cfg(test)]

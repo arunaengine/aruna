@@ -15,6 +15,16 @@ use ulid::Ulid;
 
 use crate::s3::listing::{ListMarker, build_page, retain_after_marker};
 
+#[derive(Debug, PartialEq)]
+pub struct ListUploadsInput {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub key_marker: Option<String>,
+    pub upload_id_marker: Option<Ulid>,
+    pub max_uploads: usize,
+}
+
 #[derive(Debug, Error, PartialEq)]
 pub enum ListUploadsError {
     #[error(transparent)]
@@ -36,18 +46,6 @@ impl From<IoError> for ListUploadsError {
     }
 }
 
-type Step = Result<Next<ListUploadsResult>, ListUploadsError>;
-
-#[derive(Debug, PartialEq)]
-pub struct ListUploadsInput {
-    pub bucket: String,
-    pub prefix: Option<String>,
-    pub delimiter: Option<String>,
-    pub key_marker: Option<String>,
-    pub upload_id_marker: Option<Ulid>,
-    pub max_uploads: usize,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct ListUploadsOperation {
     input: ListUploadsInput,
@@ -57,6 +55,38 @@ pub struct ListUploadsOperation {
     scan_round_limit: usize,
     max_scan_rows: usize,
     include_in_progress: bool,
+}
+
+type Step = Result<Next<ListUploadsResult>, ListUploadsError>;
+
+impl Operation for ListUploadsOperation {
+    type Output = ListUploadsResult;
+    type Error = ListUploadsError;
+
+    fn first(&mut self) -> Step {
+        // Mirror the key listings: max_uploads=0 returns an empty,
+        // non-truncated result instead of truncating without a resume marker.
+        if self.input.max_uploads == 0 {
+            return Ok(Next::Done(ListUploadsResult {
+                uploads: Vec::new(),
+                common_prefixes: Vec::new(),
+                is_truncated: false,
+                next_key_marker: None,
+                next_upload_marker: None,
+            }));
+        }
+        self.upload_round()
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        let (values, next) = result.page()?;
+        self.uploads_read(values, next)
+    }
+
+    /// The upload pages are read in one snapshot, so a state change between pages never shows.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
 }
 
 impl ListUploadsOperation {
@@ -195,36 +225,6 @@ impl ListUploadsOperation {
             next_key_marker,
             next_upload_marker,
         })
-    }
-}
-
-impl Operation for ListUploadsOperation {
-    type Output = ListUploadsResult;
-    type Error = ListUploadsError;
-
-    fn first(&mut self) -> Step {
-        // Mirror the key listings: max_uploads=0 returns an empty,
-        // non-truncated result instead of truncating without a resume marker.
-        if self.input.max_uploads == 0 {
-            return Ok(Next::Done(ListUploadsResult {
-                uploads: Vec::new(),
-                common_prefixes: Vec::new(),
-                is_truncated: false,
-                next_key_marker: None,
-                next_upload_marker: None,
-            }));
-        }
-        self.upload_round()
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        let (values, next) = result.page()?;
-        self.uploads_read(values, next)
-    }
-
-    /// The upload pages are read in one snapshot, so a state change between pages never shows.
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
     }
 }
 

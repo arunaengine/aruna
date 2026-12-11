@@ -54,13 +54,6 @@ pub struct ReleaseFile {
     pub has_blob: bool,
 }
 
-/// A delete claim and its entry under the file's rule.
-#[derive(Clone, Debug, PartialEq)]
-struct Claim {
-    key: Key,
-    index: Key,
-}
-
 impl ReleaseFile {
     fn claim(&self) -> Result<Claim, MigrationError> {
         let key = claim_key(&self.location, &self.version)?;
@@ -82,42 +75,6 @@ impl ReleaseFile {
     }
 }
 
-/// Stores the claim with `value` and its entry under the file's rule, which removes the rule's
-/// claims with the rule, or drops both with `None`.
-fn claim_call(claim: &Claim, value: Option<&[u8]>) -> IoCall {
-    let Some(value) = value else {
-        return IoCall::Delete(vec![
-            (DELETE_CLAIM_KEYSPACE, claim.key.clone()),
-            (CLAIM_INDEX_KEYSPACE, claim.index.clone()),
-        ]);
-    };
-    IoCall::Write(vec![
-        (
-            DELETE_CLAIM_KEYSPACE,
-            claim.key.clone(),
-            value.to_vec().into(),
-        ),
-        (CLAIM_INDEX_KEYSPACE, claim.index.clone(), Vec::new().into()),
-    ])
-}
-
-fn imported_row(value: &Option<Value>) -> Result<Option<ImportedObject>, MigrationError> {
-    Ok(value
-        .as_deref()
-        .map(ImportedObject::from_bytes)
-        .transpose()?)
-}
-
-#[derive(Debug, PartialEq)]
-enum ReleaseStep {
-    Claim,
-    Tail,
-    Claimed,
-    Synced,
-    Released,
-    Cleared,
-}
-
 /// Deletes the old file of a rename at its recorded backend version, then the import row naming
 /// it; any other reference keeps both, and `false` retries. A durable claim of that version
 /// comes first and holds until the release settles, against new readers of the file.
@@ -128,46 +85,21 @@ pub struct ReleaseRenamedOperation {
     step: ReleaseStep,
 }
 
-impl ReleaseRenamedOperation {
-    pub fn new(file: ReleaseFile) -> Self {
-        Self {
-            file,
-            claim: None,
-            step: ReleaseStep::Claim,
-        }
-    }
+/// A delete claim and its entry under the file's rule.
+#[derive(Clone, Debug, PartialEq)]
+struct Claim {
+    key: Key,
+    index: Key,
+}
 
-    fn claim(&self) -> Result<&Claim, MigrationError> {
-        (self.claim.as_ref()).ok_or_else(|| MigrationError::Failed("no claim".to_string()))
-    }
-
-    fn tail(&mut self, call: IoCall) -> Turn<bool> {
-        self.step = ReleaseStep::Tail;
-        Ok(Next::Call(call))
-    }
-
-    fn claim_read(&mut self, value: Option<Value>) -> Turn<bool> {
-        let claim = self.claim()?.clone();
-        // A completed tombstone is never written over or cleared: those bytes are gone.
-        match value.as_deref() {
-            // An unversioned tombstone lasts only until the row of the deleted file is gone.
-            Some(value) if value == TOMBSTONE && self.file.version.is_empty() => {
-                let forget = ForgetDeletedOperation::new(self.file.clone(), claim);
-                self.tail(IoCall::child(forget))
-            }
-            Some(value) if value == TOMBSTONE => Ok(Next::Done(true)),
-            // A delete was sent without a known outcome: only that delete is finished, never
-            // undone.
-            Some(value) if value == DELETING => {
-                let finish = FinishDeleteOperation::new(self.file.clone(), claim);
-                self.tail(IoCall::child(finish))
-            }
-            _ => {
-                self.step = ReleaseStep::Claimed;
-                Ok(Next::Call(claim_call(&claim, Some(PENDING))))
-            }
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum ReleaseStep {
+    Claim,
+    Tail,
+    Claimed,
+    Synced,
+    Released,
+    Cleared,
 }
 
 impl Operation for ReleaseRenamedOperation {
@@ -221,14 +153,135 @@ impl Operation for ReleaseRenamedOperation {
     }
 }
 
+impl ReleaseRenamedOperation {
+    pub fn new(file: ReleaseFile) -> Self {
+        Self {
+            file,
+            claim: None,
+            step: ReleaseStep::Claim,
+        }
+    }
+
+    fn claim(&self) -> Result<&Claim, MigrationError> {
+        (self.claim.as_ref()).ok_or_else(|| MigrationError::Failed("no claim".to_string()))
+    }
+
+    fn tail(&mut self, call: IoCall) -> Turn<bool> {
+        self.step = ReleaseStep::Tail;
+        Ok(Next::Call(call))
+    }
+
+    fn claim_read(&mut self, value: Option<Value>) -> Turn<bool> {
+        let claim = self.claim()?.clone();
+        // A completed tombstone is never written over or cleared: those bytes are gone.
+        match value.as_deref() {
+            // An unversioned tombstone lasts only until the row of the deleted file is gone.
+            Some(value) if value == TOMBSTONE && self.file.version.is_empty() => {
+                let forget = ForgetDeletedOperation::new(self.file.clone(), claim);
+                self.tail(IoCall::child(forget))
+            }
+            Some(value) if value == TOMBSTONE => Ok(Next::Done(true)),
+            // A delete was sent without a known outcome: only that delete is finished, never
+            // undone.
+            Some(value) if value == DELETING => {
+                let finish = FinishDeleteOperation::new(self.file.clone(), claim);
+                self.tail(IoCall::child(finish))
+            }
+            _ => {
+                self.step = ReleaseStep::Claimed;
+                Ok(Next::Call(claim_call(&claim, Some(PENDING))))
+            }
+        }
+    }
+}
+
+/// Drops a page of the claims and tombstones of a removed rule; a claim whose delete was sent
+/// stays until its release settles it. Outputs `true` once none is left.
 #[derive(Debug, PartialEq)]
-enum FinishStep {
-    Synced,
-    Row,
-    Delete,
-    Tombstone,
-    TombstoneSynced,
-    Forget,
+pub struct DropClaimsOperation {
+    pages: PrefixPages,
+    read: usize,
+    seen: bool,
+    step: DropStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum DropStep {
+    Page,
+    Claims(Vec<(Key, Key)>),
+    Deleted,
+}
+
+impl Operation for DropClaimsOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        self.next_page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match std::mem::replace(&mut self.step, DropStep::Deleted) {
+            DropStep::Page => {
+                let rows = self.pages.take(result)?;
+                self.seen |= !rows.is_empty();
+                if rows.is_empty() {
+                    return self.next_page();
+                }
+                let keys: Vec<(Key, Key)> = (rows.into_iter())
+                    .map(|(key, _)| {
+                        let claim: Key = key.get(16..).unwrap_or_default().to_vec().into();
+                        (key, claim)
+                    })
+                    .collect();
+                let reads = (keys.iter())
+                    .map(|(_, claim)| (DELETE_CLAIM_KEYSPACE, claim.clone()))
+                    .collect();
+                self.step = DropStep::Claims(keys);
+                Ok(Next::Call(IoCall::Read(reads)))
+            }
+            DropStep::Claims(keys) => {
+                let mut deletes = Vec::with_capacity(keys.len() * 2);
+                for ((key, claim), value) in keys.into_iter().zip(result.values()?) {
+                    if value.as_deref() == Some(DELETING) {
+                        continue;
+                    }
+                    deletes.push((DELETE_CLAIM_KEYSPACE, claim));
+                    deletes.push((CLAIM_INDEX_KEYSPACE, key));
+                }
+                if deletes.is_empty() {
+                    return self.next_page();
+                }
+                self.step = DropStep::Deleted;
+                Ok(Next::Call(IoCall::Delete(deletes)))
+            }
+            DropStep::Deleted => {
+                result.done()?;
+                Ok(Next::Done(false))
+            }
+        }
+    }
+}
+
+impl DropClaimsOperation {
+    pub fn new(import_id: Ulid) -> Self {
+        let prefix = import_id.to_bytes().to_vec();
+        Self {
+            pages: PrefixPages::new(CLAIM_INDEX_KEYSPACE, prefix, RULE_PAGE),
+            read: 0,
+            seen: false,
+            step: DropStep::Page,
+        }
+    }
+
+    fn next_page(&mut self) -> Turn<bool> {
+        if self.pages.done() || self.read == DROP_PAGES {
+            return Ok(Next::Done(!self.seen));
+        }
+        self.read += 1;
+        self.step = DropStep::Page;
+        Ok(Next::Call(self.pages.call()))
+    }
 }
 
 /// Sends the delete of a claim marked deleting once more; it answers for a missing file too.
@@ -240,49 +293,14 @@ struct FinishDeleteOperation {
     step: FinishStep,
 }
 
-impl FinishDeleteOperation {
-    fn new(file: ReleaseFile, claim: Claim) -> Self {
-        Self {
-            file,
-            claim,
-            step: FinishStep::Synced,
-        }
-    }
-
-    fn call(&mut self, step: FinishStep, call: IoCall) -> Turn<bool> {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn send_delete(&mut self, etag: Option<String>) -> Turn<bool> {
-        let delete = self.file.delete_call(etag);
-        self.call(FinishStep::Delete, delete)
-    }
-
-    fn deleted(&mut self, event: Event) -> Turn<bool> {
-        match event.into_blob() {
-            Ok(BlobEvent::DeleteFinished) => {
-                let write = claim_call(&self.claim, Some(TOMBSTONE));
-                self.call(FinishStep::Tombstone, write)
-            }
-            // Other bytes at an unversioned path stay, and so does the claim: an earlier send
-            // may still land.
-            Ok(BlobEvent::Error(BlobError::CleanupUnsupported)) if self.file.version.is_empty() => {
-                Ok(Next::Done(true))
-            }
-            Ok(event) => {
-                let event = Event::blob(event);
-                {
-                    warn!(event = event.label(), "A sent delete could not be finished");
-                    Ok(Next::Done(false))
-                }
-            }
-            Err(event) => {
-                warn!(event = event.label(), "A sent delete could not be finished");
-                Ok(Next::Done(false))
-            }
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum FinishStep {
+    Synced,
+    Row,
+    Delete,
+    Tombstone,
+    TombstoneSynced,
+    Forget,
 }
 
 impl Operation for FinishDeleteOperation {
@@ -331,12 +349,49 @@ impl Operation for FinishDeleteOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum ForgetStep {
-    Row,
-    Pinned(Option<Value>),
-    Dropped,
-    Cleared,
+impl FinishDeleteOperation {
+    fn new(file: ReleaseFile, claim: Claim) -> Self {
+        Self {
+            file,
+            claim,
+            step: FinishStep::Synced,
+        }
+    }
+
+    fn call(&mut self, step: FinishStep, call: IoCall) -> Turn<bool> {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn send_delete(&mut self, etag: Option<String>) -> Turn<bool> {
+        let delete = self.file.delete_call(etag);
+        self.call(FinishStep::Delete, delete)
+    }
+
+    fn deleted(&mut self, event: Event) -> Turn<bool> {
+        match event.into_blob() {
+            Ok(BlobEvent::DeleteFinished) => {
+                let write = claim_call(&self.claim, Some(TOMBSTONE));
+                self.call(FinishStep::Tombstone, write)
+            }
+            // Other bytes at an unversioned path stay, and so does the claim: an earlier send
+            // may still land.
+            Ok(BlobEvent::Error(BlobError::CleanupUnsupported)) if self.file.version.is_empty() => {
+                Ok(Next::Done(true))
+            }
+            Ok(event) => {
+                let event = Event::blob(event);
+                {
+                    warn!(event = event.label(), "A sent delete could not be finished");
+                    Ok(Next::Done(false))
+                }
+            }
+            Err(event) => {
+                warn!(event = event.label(), "A sent delete could not be finished");
+                Ok(Next::Done(false))
+            }
+        }
+    }
 }
 
 /// Drops the row that named the deleted file, unless another location of the path keeps it;
@@ -348,22 +403,12 @@ struct ForgetDeletedOperation {
     step: ForgetStep,
 }
 
-impl ForgetDeletedOperation {
-    fn new(file: ReleaseFile, claim: Claim) -> Self {
-        Self {
-            file,
-            claim,
-            step: ForgetStep::Row,
-        }
-    }
-
-    fn after_row(&mut self) -> Turn<bool> {
-        if !self.file.version.is_empty() {
-            return Ok(Next::Done(true));
-        }
-        self.step = ForgetStep::Cleared;
-        Ok(Next::Call(claim_call(&self.claim, None)))
-    }
+#[derive(Debug, PartialEq)]
+enum ForgetStep {
+    Row,
+    Pinned(Option<Value>),
+    Dropped,
+    Cleared,
 }
 
 impl Operation for ForgetDeletedOperation {
@@ -412,13 +457,35 @@ impl Operation for ForgetDeletedOperation {
     }
 }
 
-/// How a release ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Released {
-    /// Something still reads the file, or the storage cannot delete one version: it stays.
-    Kept,
-    Deleted,
-    Retry,
+impl ForgetDeletedOperation {
+    fn new(file: ReleaseFile, claim: Claim) -> Self {
+        Self {
+            file,
+            claim,
+            step: ForgetStep::Row,
+        }
+    }
+
+    fn after_row(&mut self) -> Turn<bool> {
+        if !self.file.version.is_empty() {
+            return Ok(Next::Done(true));
+        }
+        self.step = ForgetStep::Cleared;
+        Ok(Next::Call(claim_call(&self.claim, None)))
+    }
+}
+
+/// Releases a claimed file: it goes when nothing reads it, its old location retires first, and
+/// the claim records each step that cannot be undone.
+#[derive(Debug, PartialEq)]
+struct ReleaseClaimedOperation {
+    file: ReleaseFile,
+    claim: Claim,
+    step: ClaimedStep,
+    observed: Option<Value>,
+    etag: Option<String>,
+    shared: bool,
+    now_ms: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -437,17 +504,88 @@ enum ClaimedStep {
     Cleared,
 }
 
-/// Releases a claimed file: it goes when nothing reads it, its old location retires first, and
-/// the claim records each step that cannot be undone.
-#[derive(Debug, PartialEq)]
-struct ReleaseClaimedOperation {
-    file: ReleaseFile,
-    claim: Claim,
-    step: ClaimedStep,
-    observed: Option<Value>,
-    etag: Option<String>,
-    shared: bool,
-    now_ms: u64,
+impl Operation for ReleaseClaimedOperation {
+    type Output = Released;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<Released> {
+        Ok(Next::Call(read_row(
+            IMPORTED_OBJECT_KEYSPACE,
+            self.file.row_key(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Released> {
+        match self.step {
+            ClaimedStep::Row => self.row_read(result.value()?),
+            ClaimedStep::Referenced => match result.child::<bool, MigrationError>()? {
+                Ok(true) => Ok(Next::Done(Released::Kept)),
+                Ok(false) => {
+                    let pinned = PinnedOperation::new(&self.file.location, &self.file.version);
+                    self.call(ClaimedStep::Pinned, IoCall::child(pinned))
+                }
+                Err(error) => {
+                    warn!(%error, "References of a renamed file could not be read");
+                    Ok(Next::Done(Released::Retry))
+                }
+            },
+            // A stored location of the file, also one waiting for reclaim, may still be reused;
+            // one of another backend version at the path keeps the path's row.
+            ClaimedStep::Pinned => match result.child::<Option<bool>, MigrationError>()? {
+                Ok(Some(shared)) => {
+                    self.shared = shared;
+                    self.retire()
+                }
+                Ok(None) => Ok(Next::Done(Released::Retry)),
+                Err(error) => {
+                    warn!(%error, "Locations of a renamed file could not be read");
+                    Ok(Next::Done(Released::Retry))
+                }
+            },
+            ClaimedStep::Retired => self.retired(result.child()?),
+            // The rename and the retirement are on disk before the file is deleted.
+            ClaimedStep::RetireSynced => {
+                result.done()?;
+                if !self.file.has_blob {
+                    return Ok(Next::Done(Released::Retry));
+                }
+                // From here the claim is never cleared: the delete may land whatever it answers.
+                let write = claim_call(&self.claim, Some(DELETING));
+                self.call(ClaimedStep::Deleting, write)
+            }
+            ClaimedStep::Deleting => {
+                result.done()?;
+                self.call(ClaimedStep::DeletingSynced, IoCall::Sync)
+            }
+            ClaimedStep::DeletingSynced => {
+                result.done()?;
+                let etag = self.etag.take().filter(|_| self.file.version.is_empty());
+                let delete = self.file.delete_call(etag);
+                self.call(ClaimedStep::Delete, delete)
+            }
+            ClaimedStep::Delete => self.deleted(result.event()?),
+            ClaimedStep::Tombstone => {
+                result.done()?;
+                self.call(ClaimedStep::TombstoneSynced, IoCall::Sync)
+            }
+            ClaimedStep::TombstoneSynced => {
+                result.done()?;
+                self.drop_row()
+            }
+            ClaimedStep::Dropped => match result.child::<bool, MigrationError>()?? {
+                true => self.clear_claim(),
+                false => Ok(Next::Done(Released::Retry)),
+            },
+            ClaimedStep::Cleared => {
+                result.done()?;
+                Ok(Next::Done(Released::Deleted))
+            }
+        }
+    }
 }
 
 impl ReleaseClaimedOperation {
@@ -551,221 +689,6 @@ impl ReleaseClaimedOperation {
     }
 }
 
-impl Operation for ReleaseClaimedOperation {
-    type Output = Released;
-    type Error = MigrationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn<Released> {
-        Ok(Next::Call(read_row(
-            IMPORTED_OBJECT_KEYSPACE,
-            self.file.row_key(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Released> {
-        match self.step {
-            ClaimedStep::Row => self.row_read(result.value()?),
-            ClaimedStep::Referenced => match result.child::<bool, MigrationError>()? {
-                Ok(true) => Ok(Next::Done(Released::Kept)),
-                Ok(false) => {
-                    let pinned = PinnedOperation::new(&self.file.location, &self.file.version);
-                    self.call(ClaimedStep::Pinned, IoCall::child(pinned))
-                }
-                Err(error) => {
-                    warn!(%error, "References of a renamed file could not be read");
-                    Ok(Next::Done(Released::Retry))
-                }
-            },
-            // A stored location of the file, also one waiting for reclaim, may still be reused;
-            // one of another backend version at the path keeps the path's row.
-            ClaimedStep::Pinned => match result.child::<Option<bool>, MigrationError>()? {
-                Ok(Some(shared)) => {
-                    self.shared = shared;
-                    self.retire()
-                }
-                Ok(None) => Ok(Next::Done(Released::Retry)),
-                Err(error) => {
-                    warn!(%error, "Locations of a renamed file could not be read");
-                    Ok(Next::Done(Released::Retry))
-                }
-            },
-            ClaimedStep::Retired => self.retired(result.child()?),
-            // The rename and the retirement are on disk before the file is deleted.
-            ClaimedStep::RetireSynced => {
-                result.done()?;
-                if !self.file.has_blob {
-                    return Ok(Next::Done(Released::Retry));
-                }
-                // From here the claim is never cleared: the delete may land whatever it answers.
-                let write = claim_call(&self.claim, Some(DELETING));
-                self.call(ClaimedStep::Deleting, write)
-            }
-            ClaimedStep::Deleting => {
-                result.done()?;
-                self.call(ClaimedStep::DeletingSynced, IoCall::Sync)
-            }
-            ClaimedStep::DeletingSynced => {
-                result.done()?;
-                let etag = self.etag.take().filter(|_| self.file.version.is_empty());
-                let delete = self.file.delete_call(etag);
-                self.call(ClaimedStep::Delete, delete)
-            }
-            ClaimedStep::Delete => self.deleted(result.event()?),
-            ClaimedStep::Tombstone => {
-                result.done()?;
-                self.call(ClaimedStep::TombstoneSynced, IoCall::Sync)
-            }
-            ClaimedStep::TombstoneSynced => {
-                result.done()?;
-                self.drop_row()
-            }
-            ClaimedStep::Dropped => match result.child::<bool, MigrationError>()?? {
-                true => self.clear_claim(),
-                false => Ok(Next::Done(Released::Retry)),
-            },
-            ClaimedStep::Cleared => {
-                result.done()?;
-                Ok(Next::Done(Released::Deleted))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DropStep {
-    Page,
-    Claims(Vec<(Key, Key)>),
-    Deleted,
-}
-
-/// Drops a page of the claims and tombstones of a removed rule; a claim whose delete was sent
-/// stays until its release settles it. Outputs `true` once none is left.
-#[derive(Debug, PartialEq)]
-pub struct DropClaimsOperation {
-    pages: PrefixPages,
-    read: usize,
-    seen: bool,
-    step: DropStep,
-}
-
-impl DropClaimsOperation {
-    pub fn new(import_id: Ulid) -> Self {
-        let prefix = import_id.to_bytes().to_vec();
-        Self {
-            pages: PrefixPages::new(CLAIM_INDEX_KEYSPACE, prefix, RULE_PAGE),
-            read: 0,
-            seen: false,
-            step: DropStep::Page,
-        }
-    }
-
-    fn next_page(&mut self) -> Turn<bool> {
-        if self.pages.done() || self.read == DROP_PAGES {
-            return Ok(Next::Done(!self.seen));
-        }
-        self.read += 1;
-        self.step = DropStep::Page;
-        Ok(Next::Call(self.pages.call()))
-    }
-}
-
-impl Operation for DropClaimsOperation {
-    type Output = bool;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<bool> {
-        self.next_page()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<bool> {
-        match std::mem::replace(&mut self.step, DropStep::Deleted) {
-            DropStep::Page => {
-                let rows = self.pages.take(result)?;
-                self.seen |= !rows.is_empty();
-                if rows.is_empty() {
-                    return self.next_page();
-                }
-                let keys: Vec<(Key, Key)> = (rows.into_iter())
-                    .map(|(key, _)| {
-                        let claim: Key = key.get(16..).unwrap_or_default().to_vec().into();
-                        (key, claim)
-                    })
-                    .collect();
-                let reads = (keys.iter())
-                    .map(|(_, claim)| (DELETE_CLAIM_KEYSPACE, claim.clone()))
-                    .collect();
-                self.step = DropStep::Claims(keys);
-                Ok(Next::Call(IoCall::Read(reads)))
-            }
-            DropStep::Claims(keys) => {
-                let mut deletes = Vec::with_capacity(keys.len() * 2);
-                for ((key, claim), value) in keys.into_iter().zip(result.values()?) {
-                    if value.as_deref() == Some(DELETING) {
-                        continue;
-                    }
-                    deletes.push((DELETE_CLAIM_KEYSPACE, claim));
-                    deletes.push((CLAIM_INDEX_KEYSPACE, key));
-                }
-                if deletes.is_empty() {
-                    return self.next_page();
-                }
-                self.step = DropStep::Deleted;
-                Ok(Next::Call(IoCall::Delete(deletes)))
-            }
-            DropStep::Deleted => {
-                result.done()?;
-                Ok(Next::Done(false))
-            }
-        }
-    }
-}
-
-fn same_path(left: &BackendLocation, right: &BackendLocation) -> bool {
-    (&left.root, &left.storage_bucket, &left.backend_path)
-        == (&right.root, &right.storage_bucket, &right.backend_path)
-}
-
-fn version_read(location: &BackendLocation) -> IoCall {
-    read_row(BACKEND_VERSION_KEYSPACE, version_key(location.ulid))
-}
-
-/// Whether a backend version row names other bytes than `version`.
-fn other_version(value: Option<Value>, version: &str) -> Result<bool, MigrationError> {
-    let found = value
-        .map(|value| String::from_utf8(value.to_vec()))
-        .transpose()
-        .map_err(MigrationError::failed)?;
-    Ok(found.is_some_and(|found| found != version))
-}
-
-fn iter_rows(event: Event) -> Result<PageRows, MigrationError> {
-    match event {
-        Event::Storage(StorageEvent::IterResult {
-            values,
-            next_start_after,
-        }) => Ok((values, next_start_after)),
-        other => Err(MigrationError::Failed(format!(
-            "could not read rows: {}",
-            other.label()
-        ))),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ReferenceStep {
-    Aliases,
-    Version,
-    Location,
-    Provider,
-    Owners,
-    Rules,
-    RuleRow,
-}
-
 /// Whether a version, an archive owner or another rule's row still names the copy.
 #[derive(Debug, PartialEq)]
 struct ReferencedOperation {
@@ -779,6 +702,61 @@ struct ReferencedOperation {
     aliases: VecDeque<HashIndex>,
     rules: PrefixPages,
     found_rules: VecDeque<Value>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ReferenceStep {
+    Aliases,
+    Version,
+    Location,
+    Provider,
+    Owners,
+    Rules,
+    RuleRow,
+}
+
+impl Operation for ReferencedOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        self.wanted = Some(self.location.location_key()?);
+        self.read_aliases()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match self.step {
+            ReferenceStep::Aliases => {
+                let (rows, next) = iter_rows(result.event()?)?;
+                self.more = next;
+                self.aliases = (rows.iter())
+                    .map(|(key, _)| HashIndex::from_bytes(key.as_ref()))
+                    .collect::<Result<_, _>>()?;
+                self.next_alias()
+            }
+            ReferenceStep::Version => self.version_read(result.value()?),
+            ReferenceStep::Location => self.location_read(result.value()?),
+            ReferenceStep::Provider => match other_version(result.value()?, &self.version)? {
+                true => self.next_alias(),
+                false => Ok(Next::Done(true)),
+            },
+            ReferenceStep::Owners => {
+                if !iter_rows(result.event()?)?.0.is_empty() {
+                    return Ok(Next::Done(true));
+                }
+                self.next_rule()
+            }
+            ReferenceStep::Rules => {
+                let rows = self.rules.take(result)?;
+                self.found_rules = rows.into_iter().map(|(_, value)| value).collect();
+                self.next_rule()
+            }
+            ReferenceStep::RuleRow => match result.value()? {
+                Some(_) => Ok(Next::Done(true)),
+                None => self.next_rule(),
+            },
+        }
+    }
 }
 
 impl ReferencedOperation {
@@ -886,56 +864,6 @@ impl ReferencedOperation {
     }
 }
 
-impl Operation for ReferencedOperation {
-    type Output = bool;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<bool> {
-        self.wanted = Some(self.location.location_key()?);
-        self.read_aliases()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<bool> {
-        match self.step {
-            ReferenceStep::Aliases => {
-                let (rows, next) = iter_rows(result.event()?)?;
-                self.more = next;
-                self.aliases = (rows.iter())
-                    .map(|(key, _)| HashIndex::from_bytes(key.as_ref()))
-                    .collect::<Result<_, _>>()?;
-                self.next_alias()
-            }
-            ReferenceStep::Version => self.version_read(result.value()?),
-            ReferenceStep::Location => self.location_read(result.value()?),
-            ReferenceStep::Provider => match other_version(result.value()?, &self.version)? {
-                true => self.next_alias(),
-                false => Ok(Next::Done(true)),
-            },
-            ReferenceStep::Owners => {
-                if !iter_rows(result.event()?)?.0.is_empty() {
-                    return Ok(Next::Done(true));
-                }
-                self.next_rule()
-            }
-            ReferenceStep::Rules => {
-                let rows = self.rules.take(result)?;
-                self.found_rules = rows.into_iter().map(|(_, value)| value).collect();
-                self.next_rule()
-            }
-            ReferenceStep::RuleRow => match result.value()? {
-                Some(_) => Ok(Next::Done(true)),
-                None => self.next_rule(),
-            },
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum PinnedStep {
-    Page,
-    Provider,
-}
-
 /// `None` while another location row of these bytes on the same storage reads the same file:
 /// reclaim drops such rows without touching the file, so the release waits for them. Else
 /// whether a row reads another backend version at the same path, which keeps the path in use.
@@ -949,6 +877,39 @@ struct PinnedOperation {
     rows: VecDeque<(Key, Value)>,
     shared: bool,
     step: PinnedStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum PinnedStep {
+    Page,
+    Provider,
+}
+
+impl Operation for PinnedOperation {
+    type Output = Option<bool>;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<Option<bool>> {
+        self.read_page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Option<bool>> {
+        match self.step {
+            PinnedStep::Page => {
+                let (rows, next) = iter_rows(result.event()?)?;
+                self.rows = rows.into();
+                self.more = next;
+                self.next_row()
+            }
+            PinnedStep::Provider => match other_version(result.value()?, &self.version)? {
+                true => {
+                    self.shared = true;
+                    self.next_row()
+                }
+                false => Ok(Next::Done(None)),
+            },
+        }
+    }
 }
 
 impl PinnedOperation {
@@ -998,33 +959,6 @@ impl PinnedOperation {
     }
 }
 
-impl Operation for PinnedOperation {
-    type Output = Option<bool>;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<Option<bool>> {
-        self.read_page()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Option<bool>> {
-        match self.step {
-            PinnedStep::Page => {
-                let (rows, next) = iter_rows(result.event()?)?;
-                self.rows = rows.into();
-                self.more = next;
-                self.next_row()
-            }
-            PinnedStep::Provider => match other_version(result.value()?, &self.version)? {
-                true => {
-                    self.shared = true;
-                    self.next_row()
-                }
-                false => Ok(Next::Done(None)),
-            },
-        }
-    }
-}
-
 /// Deletes the row only if it is still the one read before the file went; an import may have
 /// committed a replacement meanwhile.
 #[derive(Debug, PartialEq)]
@@ -1032,16 +966,6 @@ struct DropRowOperation {
     key: Key,
     observed: Vec<u8>,
     deleting: bool,
-}
-
-impl DropRowOperation {
-    fn new(key: Key, observed: Vec<u8>) -> Self {
-        Self {
-            key,
-            observed,
-            deleting: false,
-        }
-    }
 }
 
 impl Operation for DropRowOperation {
@@ -1070,6 +994,82 @@ impl Operation for DropRowOperation {
         self.deleting = true;
         let row = (IMPORTED_OBJECT_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Delete(vec![row])))
+    }
+}
+
+impl DropRowOperation {
+    fn new(key: Key, observed: Vec<u8>) -> Self {
+        Self {
+            key,
+            observed,
+            deleting: false,
+        }
+    }
+}
+
+/// How a release ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Released {
+    /// Something still reads the file, or the storage cannot delete one version: it stays.
+    Kept,
+    Deleted,
+    Retry,
+}
+
+/// Stores the claim with `value` and its entry under the file's rule, which removes the rule's
+/// claims with the rule, or drops both with `None`.
+fn claim_call(claim: &Claim, value: Option<&[u8]>) -> IoCall {
+    let Some(value) = value else {
+        return IoCall::Delete(vec![
+            (DELETE_CLAIM_KEYSPACE, claim.key.clone()),
+            (CLAIM_INDEX_KEYSPACE, claim.index.clone()),
+        ]);
+    };
+    IoCall::Write(vec![
+        (
+            DELETE_CLAIM_KEYSPACE,
+            claim.key.clone(),
+            value.to_vec().into(),
+        ),
+        (CLAIM_INDEX_KEYSPACE, claim.index.clone(), Vec::new().into()),
+    ])
+}
+
+fn imported_row(value: &Option<Value>) -> Result<Option<ImportedObject>, MigrationError> {
+    Ok(value
+        .as_deref()
+        .map(ImportedObject::from_bytes)
+        .transpose()?)
+}
+
+fn same_path(left: &BackendLocation, right: &BackendLocation) -> bool {
+    (&left.root, &left.storage_bucket, &left.backend_path)
+        == (&right.root, &right.storage_bucket, &right.backend_path)
+}
+
+fn version_read(location: &BackendLocation) -> IoCall {
+    read_row(BACKEND_VERSION_KEYSPACE, version_key(location.ulid))
+}
+
+/// Whether a backend version row names other bytes than `version`.
+fn other_version(value: Option<Value>, version: &str) -> Result<bool, MigrationError> {
+    let found = value
+        .map(|value| String::from_utf8(value.to_vec()))
+        .transpose()
+        .map_err(MigrationError::failed)?;
+    Ok(found.is_some_and(|found| found != version))
+}
+
+fn iter_rows(event: Event) -> Result<PageRows, MigrationError> {
+    match event {
+        Event::Storage(StorageEvent::IterResult {
+            values,
+            next_start_after,
+        }) => Ok((values, next_start_after)),
+        other => Err(MigrationError::Failed(format!(
+            "could not read rows: {}",
+            other.label()
+        ))),
     }
 }
 

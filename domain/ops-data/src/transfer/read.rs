@@ -64,16 +64,102 @@ pub struct TokenRead {
     pub limits: RoCrateLimits,
 }
 
+/// One holder-backed read: the local version facts plus the caller's scoped
+/// credential, so the routed result is never less constrained than the record.
 #[derive(Debug, PartialEq)]
-enum RoutedStep {
-    Local,
-    Keep,
-    Again,
-    Pull,
-    User(Box<RoutedRead>),
-    Holders,
-    /// The read of a kept copy, whose stream the blob backend holds while it is read.
-    Pin(Box<GetObjectResult>),
+pub(super) struct RoutedRead {
+    pub(super) user_id: UserId,
+    pub(super) realm_id: RealmId,
+    pub(super) blake3: [u8; 32],
+    pub(super) version_id: Option<Ulid>,
+    pub(super) metadata: HashMap<String, String>,
+    pub(super) version_created_at: Option<SystemTime>,
+    pub(super) source_policies: Vec<PlacementPolicyRef>,
+    pub(super) restrictions: Option<Vec<PathRestriction>>,
+}
+
+/// How the consulted holders failed, folded so the final answer keeps the most
+/// informative cause. A read where no holder served is absence only when every
+/// holder confirmed absence.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HolderFailures {
+    /// Whether at least one holder answered at all, so zero holders stay
+    /// distinguishable from every holder confirming absence.
+    pub(super) contacted: bool,
+    governed: bool,
+    denied: bool,
+    integrity: bool,
+    unavailable: bool,
+    pub(super) metadata_only: bool,
+    /// A holder refused because its copy's bucket is locked there.
+    locked: Option<Ulid>,
+}
+
+impl HolderFailures {
+    pub(super) fn record(&mut self, error: BaoReadError) {
+        self.contacted = true;
+        match error {
+            BaoReadError::Refused(BaoReadRefusal::NotFound) => {}
+            BaoReadError::Refused(BaoReadRefusal::ReadDenied) => self.denied = true,
+            BaoReadError::Refused(BaoReadRefusal::HashMismatch) => self.integrity = true,
+            BaoReadError::Refused(BaoReadRefusal::BucketLocked(bucket_id)) => {
+                self.locked = Some(bucket_id);
+            }
+            // A member keeping only the record proves no absence: the bytes are elsewhere.
+            BaoReadError::Refused(
+                BaoReadRefusal::BackendFailure
+                | BaoReadRefusal::RealmPeerDenied
+                | BaoReadRefusal::InvalidTarget
+                | BaoReadRefusal::HeldBy { .. },
+            ) => self.unavailable = true,
+            BaoReadError::GovernedUnavailable
+            | BaoReadError::PolicyRequired { .. }
+            | BaoReadError::PolicyDenied { .. }
+            | BaoReadError::Gate(_)
+            | BaoReadError::NoDestination => self.governed = true,
+            BaoReadError::Blob(_)
+            | BaoReadError::Conversion(_)
+            | BaoReadError::Unexpected { .. }
+            | BaoReadError::NotFinished
+            | BaoReadError::Io(_)
+            | BaoReadError::ManagedCopy(_) => self.unavailable = true,
+        }
+    }
+
+    pub fn into_error(self) -> GetObjectError {
+        if let Some(bucket_id) = self.locked {
+            return locked(BucketKeyError::Locked(bucket_id));
+        }
+        if self.governed {
+            GetObjectError::GovernedUnavailable
+        } else if self.integrity {
+            GetObjectError::HolderIntegrityFailure
+        } else if self.denied {
+            GetObjectError::HolderAccessDenied
+        } else if self.unavailable || self.metadata_only || !self.contacted {
+            GetObjectError::HoldersUnavailable
+        } else {
+            GetObjectError::NoSuchKey
+        }
+    }
+
+    pub fn consider(
+        &mut self,
+        result: Result<BaoReadOutput, BaoReadError>,
+    ) -> Option<BaoReadOutput> {
+        match result {
+            Ok(output @ BaoReadOutput::Stream { .. }) => Some(output),
+            Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
+                self.contacted = true;
+                self.metadata_only = true;
+                None
+            }
+            Err(error) => {
+                self.record(error);
+                None
+            }
+        }
+    }
 }
 
 /// Reads an object, continuing at the realm's holders when a User node has the record but not
@@ -87,6 +173,62 @@ pub struct GetRoutedOperation {
     /// The first read, while a member keeps the reference it names.
     held: Option<Read>,
     step: RoutedStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum RoutedStep {
+    Local,
+    Keep,
+    Again,
+    Pull,
+    User(Box<RoutedRead>),
+    Holders,
+    /// The read of a kept copy, whose stream the blob backend holds while it is read.
+    Pin(Box<GetObjectResult>),
+}
+
+impl Operation for GetRoutedOperation {
+    type Output = GetObjectResult;
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> Turn<GetObjectResult> {
+        Ok(Next::Call(self.read_local()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
+        match std::mem::replace(&mut self.step, RoutedStep::Pull) {
+            RoutedStep::Local => self.first_read(result.child()?),
+            RoutedStep::Keep => {
+                let kept = result.child::<bool, IoError>()?.unwrap_or(false);
+                let earlier = self.held.take().ok_or(IoError::Unfinished)?;
+                if !kept {
+                    return self.finish_read(earlier);
+                }
+                let again = self.read_local();
+                self.call(RoutedStep::Again, again)
+            }
+            RoutedStep::Again => self.finish_read(result.child()?),
+            RoutedStep::Pull => Ok(Next::Done(
+                result.child::<GetObjectResult, GetObjectError>()??,
+            )),
+            RoutedStep::User(read) => {
+                if !result.child::<bool, IoError>()?.unwrap_or(false) {
+                    return Err(GetObjectError::GetObjectFailed);
+                }
+                let holders = HolderReadOperation::new(*read, false);
+                self.call(RoutedStep::Holders, IoCall::child(holders))
+            }
+            RoutedStep::Pin(read) => {
+                let mut read = *read;
+                read.blob = pinned(result)?;
+                Ok(Next::Done(read))
+            }
+            RoutedStep::Holders => {
+                let found = result.child::<HolderRead, GetObjectError>()??;
+                self.routed(found)
+            }
+        }
+    }
 }
 
 impl GetRoutedOperation {
@@ -201,158 +343,6 @@ impl GetRoutedOperation {
     }
 }
 
-fn pull_request(
-    input: &GetObjectInput,
-    restrictions: Option<Vec<PathRestriction>>,
-    held: HeldElsewhere,
-) -> PullRequest {
-    PullRequest {
-        bucket: input.bucket.clone(),
-        key: input.key.clone(),
-        range: input.range.clone(),
-        auth: AuthContext {
-            user_id: input.user_identity,
-            realm_id: input.realm_id,
-            path_restrictions: restrictions,
-            session: None,
-        },
-        held,
-    }
-}
-
-impl Operation for GetRoutedOperation {
-    type Output = GetObjectResult;
-    type Error = GetObjectError;
-
-    fn first(&mut self) -> Turn<GetObjectResult> {
-        Ok(Next::Call(self.read_local()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
-        match std::mem::replace(&mut self.step, RoutedStep::Pull) {
-            RoutedStep::Local => self.first_read(result.child()?),
-            RoutedStep::Keep => {
-                let kept = result.child::<bool, IoError>()?.unwrap_or(false);
-                let earlier = self.held.take().ok_or(IoError::Unfinished)?;
-                if !kept {
-                    return self.finish_read(earlier);
-                }
-                let again = self.read_local();
-                self.call(RoutedStep::Again, again)
-            }
-            RoutedStep::Again => self.finish_read(result.child()?),
-            RoutedStep::Pull => Ok(Next::Done(
-                result.child::<GetObjectResult, GetObjectError>()??,
-            )),
-            RoutedStep::User(read) => {
-                if !result.child::<bool, IoError>()?.unwrap_or(false) {
-                    return Err(GetObjectError::GetObjectFailed);
-                }
-                let holders = HolderReadOperation::new(*read, false);
-                self.call(RoutedStep::Holders, IoCall::child(holders))
-            }
-            RoutedStep::Pin(read) => {
-                let mut read = *read;
-                read.blob = pinned(result)?;
-                Ok(Next::Done(read))
-            }
-            RoutedStep::Holders => {
-                let found = result.child::<HolderRead, GetObjectError>()??;
-                self.routed(found)
-            }
-        }
-    }
-}
-
-/// Whether `location` is a copy a member keeps on use, which eviction may remove.
-fn kept_copy(location: &BackendLocation) -> bool {
-    HiddenBlobKey::try_from(location)
-        .and_then(|key| key.namespace())
-        .is_ok_and(|namespace| namespace == ATTACHMENT_NAMESPACE || namespace == CACHE_NAMESPACE)
-}
-
-/// Keeps a reference's bytes. Outputs `true` once they are kept before the read is served.
-#[derive(Debug, PartialEq)]
-struct KeepReadOperation {
-    keep: Option<SourceKeep>,
-    starting: bool,
-}
-
-impl KeepReadOperation {
-    fn new(keep: SourceKeep) -> Self {
-        Self {
-            keep: Some(keep),
-            starting: false,
-        }
-    }
-}
-
-impl Operation for KeepReadOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        let keep = self.keep.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(KeepFirstOperation::new(keep))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        if self.starting {
-            result.event()?;
-            return Ok(Next::Done(false));
-        }
-        match result.child::<KeepStart, IoError>()? {
-            Ok(KeepStart::Settled(kept)) => Ok(Next::Done(kept)),
-            Ok(KeepStart::Background(source)) => {
-                self.starting = true;
-                Ok(Next::Call(IoCall::background(source)))
-            }
-            Err(_) => Ok(Next::Done(false)),
-        }
-    }
-}
-
-/// Reads through the holders and starts the fill the read asks for beside it.
-#[derive(Debug, PartialEq)]
-struct PullReadOperation {
-    request: Option<PullRequest>,
-    read: Option<GetObjectResult>,
-}
-
-impl PullReadOperation {
-    fn new(request: PullRequest) -> Self {
-        Self {
-            request: Some(request),
-            read: None,
-        }
-    }
-}
-
-impl Operation for PullReadOperation {
-    type Output = GetObjectResult;
-    type Error = GetObjectError;
-
-    fn first(&mut self) -> Turn<GetObjectResult> {
-        let request = self.request.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Call(IoCall::child(PullThroughOperation::new(
-            request,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
-        if let Some(read) = self.read.take() {
-            result.event()?;
-            return Ok(Next::Done(read));
-        }
-        let pulled = result.child::<Pulled, GetObjectError>()??;
-        let Some(fill) = pulled.fill else {
-            return Ok(Next::Done(pulled.result));
-        };
-        self.read = Some(pulled.result);
-        Ok(Next::Call(IoCall::background(fill)))
-    }
-}
-
 /// Reads a copy source like [`ReadLocalOperation`]; a record-only version of a distributed
 /// bucket is read through a holder of its range under the caller's authority.
 #[derive(Debug, PartialEq)]
@@ -361,21 +351,6 @@ pub struct ReadSourceOperation {
     restrictions: Option<Vec<PathRestriction>>,
     token: Option<TokenRead>,
     pulling: bool,
-}
-
-impl ReadSourceOperation {
-    pub fn new(
-        input: GetObjectInput,
-        restrictions: Option<Vec<PathRestriction>>,
-        token: Option<TokenRead>,
-    ) -> Self {
-        Self {
-            input,
-            restrictions,
-            token,
-            pulling: false,
-        }
-    }
 }
 
 impl Operation for ReadSourceOperation {
@@ -406,11 +381,19 @@ impl Operation for ReadSourceOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum LocalStep {
-    Get,
-    Object,
-    Read,
+impl ReadSourceOperation {
+    pub fn new(
+        input: GetObjectInput,
+        restrictions: Option<Vec<PathRestriction>>,
+        token: Option<TokenRead>,
+    ) -> Self {
+        Self {
+            input,
+            restrictions,
+            token,
+            pulling: false,
+        }
+    }
 }
 
 /// Reads the local copy; with a token, a locked or pending version is read with the object key
@@ -423,19 +406,11 @@ pub struct ReadLocalOperation {
     step: LocalStep,
 }
 
-impl ReadLocalOperation {
-    pub fn new(
-        input: GetObjectInput,
-        restrictions: Option<Vec<PathRestriction>>,
-        token: Option<TokenRead>,
-    ) -> Self {
-        Self {
-            input,
-            restrictions,
-            token,
-            step: LocalStep::Get,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum LocalStep {
+    Get,
+    Object,
+    Read,
 }
 
 impl Operation for ReadLocalOperation {
@@ -488,19 +463,19 @@ impl Operation for ReadLocalOperation {
     }
 }
 
-fn head_call(input: &GetObjectInput) -> IoCall {
-    IoCall::child(HeadObjectOperation::new(HeadObjectInput {
-        bucket: input.bucket.clone(),
-        key: input.key.clone(),
-        version_id: None,
-    }))
-}
-
-/// The current version a head names.
-fn head_version(result: IoResult) -> Result<Ulid, GetObjectError> {
-    let head = (result.child::<HeadObjectResult, HeadObjectError>()?)
-        .map_err(|_| GetObjectError::GetObjectFailed)?;
-    (head.resolved_version_id.or(head.version_id)).ok_or(GetObjectError::NoSuchKey)
+impl ReadLocalOperation {
+    pub fn new(
+        input: GetObjectInput,
+        restrictions: Option<Vec<PathRestriction>>,
+        token: Option<TokenRead>,
+    ) -> Self {
+        Self {
+            input,
+            restrictions,
+            token,
+            step: LocalStep::Get,
+        }
+    }
 }
 
 /// Reads a version with the object key of a request header; without a version id, the current
@@ -512,6 +487,28 @@ pub struct KeyedReadOperation {
     private: Option<SharedSecret>,
     limits: RoCrateLimits,
     reading: bool,
+}
+
+impl Operation for KeyedReadOperation {
+    type Output = GetObjectResult;
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> Turn<GetObjectResult> {
+        match self.input.version_id {
+            Some(_) => self.read(),
+            None => Ok(Next::Call(head_call(&self.input))),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
+        if self.reading {
+            return Ok(Next::Done(
+                result.child::<GetObjectResult, GetObjectError>()??,
+            ));
+        }
+        self.input.version_id = Some(head_version(result)?);
+        self.read()
+    }
 }
 
 impl KeyedReadOperation {
@@ -542,135 +539,15 @@ impl KeyedReadOperation {
     }
 }
 
-impl Operation for KeyedReadOperation {
-    type Output = GetObjectResult;
-    type Error = GetObjectError;
-
-    fn first(&mut self) -> Turn<GetObjectResult> {
-        match self.input.version_id {
-            Some(_) => self.read(),
-            None => Ok(Next::Call(head_call(&self.input))),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
-        if self.reading {
-            return Ok(Next::Done(
-                result.child::<GetObjectResult, GetObjectError>()??,
-            ));
-        }
-        self.input.version_id = Some(head_version(result)?);
-        self.read()
-    }
-}
-
+/// Reads a pinned version with an object key; a pending version is promoted under that key once.
 #[derive(Debug, PartialEq)]
-enum TokenStep {
-    Head,
-    Envelope,
-    Grants(Box<ObjectEnvelope>),
-}
-
-/// Pins the version and opens its object key with a grant of the credential that covers it.
-#[derive(Debug, PartialEq)]
-struct TokenObjectOperation {
-    input: Option<GetObjectInput>,
-    credential: TokenCredential,
-    step: TokenStep,
-}
-
-impl TokenObjectOperation {
-    fn new(input: GetObjectInput, credential: &TokenCredential) -> Self {
-        Self {
-            input: Some(input),
-            credential: credential.clone(),
-            step: TokenStep::Head,
-        }
-    }
-
-    fn input(&self) -> Result<&GetObjectInput, IoError> {
-        self.input.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn read_envelope(&mut self, version: Ulid) -> Turn<(GetObjectInput, SharedSecret)> {
-        let input = self.input()?;
-        let read = EnvelopeOperation::new(input.bucket.clone(), input.key.clone(), version);
-        self.step = TokenStep::Envelope;
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn read_grants(&mut self, envelope: ObjectEnvelope) -> Turn<(GetObjectInput, SharedSecret)> {
-        let key = envelope.context.parameters.key;
-        let user = self.input()?.user_identity.to_storage_key();
-        let page = IoCall::Page {
-            space: ABE_GRANT_KEYSPACE,
-            prefix: [&key.bucket_id.to_bytes()[..], &user].concat().into(),
-            after: None,
-            limit: MAX_REQUESTS + 1,
-        };
-        self.step = TokenStep::Grants(Box::new(envelope));
-        Ok(Next::Call(page))
-    }
-
-    fn open(
-        &mut self,
-        envelope: &ObjectEnvelope,
-        rows: Vec<(Key, Value)>,
-    ) -> Turn<(GetObjectInput, SharedSecret)> {
-        let input = self.input.take().ok_or(IoError::Unfinished)?;
-        let credential = &self.credential;
-        let mut error = locked(BucketKeyError::Locked(
-            envelope.context.parameters.key.bucket_id,
-        ));
-        for (_, value) in rows {
-            let Ok(grant) = KeyGrant::from_bytes(&value) else {
-                continue;
-            };
-            let request = &grant.context.request;
-            if request.credential_id.as_deref() != Some(credential.access_key.as_str())
-                || request.parameters != envelope.context.parameters
-                || !request.epochs.contains(&envelope.context.epoch)
-                || !request.covers(&input.key)
-            {
-                continue;
-            }
-            match grant.open_object(credential.token.bytes(), envelope) {
-                Ok(private) => return Ok(Next::Done((input, private))),
-                Err(AbeError::WrongKey) => error = locked(BucketKeyError::InvalidToken),
-                Err(other) => error = other.into(),
-            }
-        }
-        Err(error)
-    }
-}
-
-impl Operation for TokenObjectOperation {
-    type Output = (GetObjectInput, SharedSecret);
-    type Error = GetObjectError;
-
-    fn first(&mut self) -> Turn<(GetObjectInput, SharedSecret)> {
-        match self.input()?.version_id {
-            Some(version) => self.read_envelope(version),
-            None => Ok(Next::Call(head_call(self.input()?))),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<(GetObjectInput, SharedSecret)> {
-        match std::mem::replace(&mut self.step, TokenStep::Head) {
-            TokenStep::Head => {
-                let version = head_version(result)?;
-                if let Some(input) = self.input.as_mut() {
-                    input.version_id = Some(version);
-                }
-                self.read_envelope(version)
-            }
-            TokenStep::Envelope => {
-                let read = result.child::<(ObjectEnvelope, EnvelopeArchive), AbeError>()?;
-                self.read_grants(read?.0)
-            }
-            TokenStep::Grants(envelope) => self.open(&envelope, result.page()?.0),
-        }
-    }
+pub struct ReadObjectOperation {
+    input: GetObjectInput,
+    restrictions: Option<Vec<PathRestriction>>,
+    private: SharedSecret,
+    limits: RoCrateLimits,
+    promoted: bool,
+    step: ObjectStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -681,15 +558,29 @@ enum ObjectStep {
     Promote,
 }
 
-/// Reads a pinned version with an object key; a pending version is promoted under that key once.
-#[derive(Debug, PartialEq)]
-pub struct ReadObjectOperation {
-    input: GetObjectInput,
-    restrictions: Option<Vec<PathRestriction>>,
-    private: SharedSecret,
-    limits: RoCrateLimits,
-    promoted: bool,
-    step: ObjectStep,
+impl Operation for ReadObjectOperation {
+    type Output = GetObjectResult;
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> Turn<GetObjectResult> {
+        self.read_envelope()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
+        match std::mem::replace(&mut self.step, ObjectStep::Promote) {
+            ObjectStep::Envelope => {
+                let read = result.child::<(ObjectEnvelope, EnvelopeArchive), AbeError>()?;
+                let (envelope, mapping) = read?;
+                self.read_with(envelope, mapping)
+            }
+            ObjectStep::Get(envelope, mapped) => self.read_done(*envelope, mapped, result.child()?),
+            ObjectStep::Admit(archive) => self.admitted(archive, result.event()?),
+            ObjectStep::Promote => {
+                result.child::<(), GetObjectError>()??;
+                self.read_envelope()
+            }
+        }
+    }
 }
 
 impl ReadObjectOperation {
@@ -770,31 +661,6 @@ impl ReadObjectOperation {
     }
 }
 
-impl Operation for ReadObjectOperation {
-    type Output = GetObjectResult;
-    type Error = GetObjectError;
-
-    fn first(&mut self) -> Turn<GetObjectResult> {
-        self.read_envelope()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
-        match std::mem::replace(&mut self.step, ObjectStep::Promote) {
-            ObjectStep::Envelope => {
-                let read = result.child::<(ObjectEnvelope, EnvelopeArchive), AbeError>()?;
-                let (envelope, mapping) = read?;
-                self.read_with(envelope, mapping)
-            }
-            ObjectStep::Get(envelope, mapped) => self.read_done(*envelope, mapped, result.child()?),
-            ObjectStep::Admit(archive) => self.admitted(archive, result.event()?),
-            ObjectStep::Promote => {
-                result.child::<(), GetObjectError>()??;
-                self.read_envelope()
-            }
-        }
-    }
-}
-
 /// Promotes a pending archive under a read lease, as an unlock would.
 #[derive(Debug, PartialEq)]
 pub(super) struct PromoteLeasedOperation {
@@ -804,28 +670,6 @@ pub(super) struct PromoteLeasedOperation {
     limits: RoCrateLimits,
     /// A rejected archive is being dropped; the read fails either way.
     dropping: bool,
-}
-
-impl PromoteLeasedOperation {
-    pub(super) fn new(
-        origin: (RealmId, NodeId),
-        archive: ArchiveKey,
-        lease: ReadLease,
-        limits: &RoCrateLimits,
-    ) -> Self {
-        Self {
-            origin,
-            archive,
-            lease: Some(lease),
-            limits: limits.clone(),
-            dropping: false,
-        }
-    }
-
-    fn drop_archive(&mut self, drop: DropReceivedOperation) -> Turn<()> {
-        self.dropping = true;
-        Ok(Next::Call(IoCall::child(drop)))
-    }
 }
 
 impl Operation for PromoteLeasedOperation {
@@ -868,11 +712,26 @@ impl Operation for PromoteLeasedOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum InfoStep {
-    Get,
-    User(Box<RoutedRead>),
-    Holders,
+impl PromoteLeasedOperation {
+    pub(super) fn new(
+        origin: (RealmId, NodeId),
+        archive: ArchiveKey,
+        lease: ReadLease,
+        limits: &RoCrateLimits,
+    ) -> Self {
+        Self {
+            origin,
+            archive,
+            lease: Some(lease),
+            limits: limits.clone(),
+            dropping: false,
+        }
+    }
+
+    fn drop_archive(&mut self, drop: DropReceivedOperation) -> Turn<()> {
+        self.dropping = true;
+        Ok(Next::Call(IoCall::child(drop)))
+    }
 }
 
 /// Resolves complete object facts without transferring holder bytes.
@@ -881,6 +740,51 @@ pub struct ObjectInfoOperation {
     input: GetObjectInput,
     restrictions: Option<Vec<PathRestriction>>,
     step: InfoStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum InfoStep {
+    Get,
+    User(Box<RoutedRead>),
+    Holders,
+}
+
+impl Operation for ObjectInfoOperation {
+    type Output = ObjectInfo;
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> Turn<ObjectInfo> {
+        if self.input.range.is_some() {
+            return Err(GetObjectError::InvalidRange);
+        }
+        let get = GetObjectOperation::new(self.input.clone())
+            .with_restrictions(self.restrictions.clone());
+        Ok(Next::Call(IoCall::child(get)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<ObjectInfo> {
+        match std::mem::replace(&mut self.step, InfoStep::Holders) {
+            InfoStep::Get => self.got(result.child()?),
+            InfoStep::User(read) => {
+                // Elsewhere than on a User node a missing local blob is a fault.
+                if !result.child::<bool, IoError>()?.unwrap_or(false) {
+                    return Err(GetObjectError::BlobNotLocal {
+                        blake3: read.blake3,
+                        version_id: read.version_id,
+                        metadata: read.metadata,
+                        version_created_at: read.version_created_at,
+                        source_policies: read.source_policies,
+                    });
+                }
+                let holders = HolderReadOperation::new(*read, true);
+                Ok(Next::Call(IoCall::child(holders)))
+            }
+            InfoStep::Holders => match result.child::<HolderRead, GetObjectError>()?? {
+                HolderRead::Info(info) => Ok(Next::Done(*info)),
+                HolderRead::Blob(_) => Err(GetObjectError::GetObjectFailed),
+            },
+        }
+    }
 }
 
 impl ObjectInfoOperation {
@@ -922,155 +826,195 @@ impl ObjectInfoOperation {
     }
 }
 
-impl Operation for ObjectInfoOperation {
-    type Output = ObjectInfo;
+/// Keeps a reference's bytes. Outputs `true` once they are kept before the read is served.
+#[derive(Debug, PartialEq)]
+struct KeepReadOperation {
+    keep: Option<SourceKeep>,
+    starting: bool,
+}
+
+impl Operation for KeepReadOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        let keep = self.keep.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(KeepFirstOperation::new(keep))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        if self.starting {
+            result.event()?;
+            return Ok(Next::Done(false));
+        }
+        match result.child::<KeepStart, IoError>()? {
+            Ok(KeepStart::Settled(kept)) => Ok(Next::Done(kept)),
+            Ok(KeepStart::Background(source)) => {
+                self.starting = true;
+                Ok(Next::Call(IoCall::background(source)))
+            }
+            Err(_) => Ok(Next::Done(false)),
+        }
+    }
+}
+
+impl KeepReadOperation {
+    fn new(keep: SourceKeep) -> Self {
+        Self {
+            keep: Some(keep),
+            starting: false,
+        }
+    }
+}
+
+/// Reads through the holders and starts the fill the read asks for beside it.
+#[derive(Debug, PartialEq)]
+struct PullReadOperation {
+    request: Option<PullRequest>,
+    read: Option<GetObjectResult>,
+}
+
+impl Operation for PullReadOperation {
+    type Output = GetObjectResult;
     type Error = GetObjectError;
 
-    fn first(&mut self) -> Turn<ObjectInfo> {
-        if self.input.range.is_some() {
-            return Err(GetObjectError::InvalidRange);
-        }
-        let get = GetObjectOperation::new(self.input.clone())
-            .with_restrictions(self.restrictions.clone());
-        Ok(Next::Call(IoCall::child(get)))
+    fn first(&mut self) -> Turn<GetObjectResult> {
+        let request = self.request.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(PullThroughOperation::new(
+            request,
+        ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<ObjectInfo> {
-        match std::mem::replace(&mut self.step, InfoStep::Holders) {
-            InfoStep::Get => self.got(result.child()?),
-            InfoStep::User(read) => {
-                // Elsewhere than on a User node a missing local blob is a fault.
-                if !result.child::<bool, IoError>()?.unwrap_or(false) {
-                    return Err(GetObjectError::BlobNotLocal {
-                        blake3: read.blake3,
-                        version_id: read.version_id,
-                        metadata: read.metadata,
-                        version_created_at: read.version_created_at,
-                        source_policies: read.source_policies,
-                    });
+    fn next(&mut self, result: IoResult) -> Turn<GetObjectResult> {
+        if let Some(read) = self.read.take() {
+            result.event()?;
+            return Ok(Next::Done(read));
+        }
+        let pulled = result.child::<Pulled, GetObjectError>()??;
+        let Some(fill) = pulled.fill else {
+            return Ok(Next::Done(pulled.result));
+        };
+        self.read = Some(pulled.result);
+        Ok(Next::Call(IoCall::background(fill)))
+    }
+}
+
+impl PullReadOperation {
+    fn new(request: PullRequest) -> Self {
+        Self {
+            request: Some(request),
+            read: None,
+        }
+    }
+}
+
+/// Pins the version and opens its object key with a grant of the credential that covers it.
+#[derive(Debug, PartialEq)]
+struct TokenObjectOperation {
+    input: Option<GetObjectInput>,
+    credential: TokenCredential,
+    step: TokenStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum TokenStep {
+    Head,
+    Envelope,
+    Grants(Box<ObjectEnvelope>),
+}
+
+impl Operation for TokenObjectOperation {
+    type Output = (GetObjectInput, SharedSecret);
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> Turn<(GetObjectInput, SharedSecret)> {
+        match self.input()?.version_id {
+            Some(version) => self.read_envelope(version),
+            None => Ok(Next::Call(head_call(self.input()?))),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<(GetObjectInput, SharedSecret)> {
+        match std::mem::replace(&mut self.step, TokenStep::Head) {
+            TokenStep::Head => {
+                let version = head_version(result)?;
+                if let Some(input) = self.input.as_mut() {
+                    input.version_id = Some(version);
                 }
-                let holders = HolderReadOperation::new(*read, true);
-                Ok(Next::Call(IoCall::child(holders)))
+                self.read_envelope(version)
             }
-            InfoStep::Holders => match result.child::<HolderRead, GetObjectError>()?? {
-                HolderRead::Info(info) => Ok(Next::Done(*info)),
-                HolderRead::Blob(_) => Err(GetObjectError::GetObjectFailed),
-            },
-        }
-    }
-}
-
-/// One holder-backed read: the local version facts plus the caller's scoped
-/// credential, so the routed result is never less constrained than the record.
-#[derive(Debug, PartialEq)]
-pub(super) struct RoutedRead {
-    pub(super) user_id: UserId,
-    pub(super) realm_id: RealmId,
-    pub(super) blake3: [u8; 32],
-    pub(super) version_id: Option<Ulid>,
-    pub(super) metadata: HashMap<String, String>,
-    pub(super) version_created_at: Option<SystemTime>,
-    pub(super) source_policies: Vec<PlacementPolicyRef>,
-    pub(super) restrictions: Option<Vec<PathRestriction>>,
-}
-
-/// How the consulted holders failed, folded so the final answer keeps the most
-/// informative cause. A read where no holder served is absence only when every
-/// holder confirmed absence.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct HolderFailures {
-    /// Whether at least one holder answered at all, so zero holders stay
-    /// distinguishable from every holder confirming absence.
-    pub(super) contacted: bool,
-    governed: bool,
-    denied: bool,
-    integrity: bool,
-    unavailable: bool,
-    pub(super) metadata_only: bool,
-    /// A holder refused because its copy's bucket is locked there.
-    locked: Option<Ulid>,
-}
-
-impl HolderFailures {
-    pub(super) fn record(&mut self, error: BaoReadError) {
-        self.contacted = true;
-        match error {
-            BaoReadError::Refused(BaoReadRefusal::NotFound) => {}
-            BaoReadError::Refused(BaoReadRefusal::ReadDenied) => self.denied = true,
-            BaoReadError::Refused(BaoReadRefusal::HashMismatch) => self.integrity = true,
-            BaoReadError::Refused(BaoReadRefusal::BucketLocked(bucket_id)) => {
-                self.locked = Some(bucket_id);
+            TokenStep::Envelope => {
+                let read = result.child::<(ObjectEnvelope, EnvelopeArchive), AbeError>()?;
+                self.read_grants(read?.0)
             }
-            // A member keeping only the record proves no absence: the bytes are elsewhere.
-            BaoReadError::Refused(
-                BaoReadRefusal::BackendFailure
-                | BaoReadRefusal::RealmPeerDenied
-                | BaoReadRefusal::InvalidTarget
-                | BaoReadRefusal::HeldBy { .. },
-            ) => self.unavailable = true,
-            BaoReadError::GovernedUnavailable
-            | BaoReadError::PolicyRequired { .. }
-            | BaoReadError::PolicyDenied { .. }
-            | BaoReadError::Gate(_)
-            | BaoReadError::NoDestination => self.governed = true,
-            BaoReadError::Blob(_)
-            | BaoReadError::Conversion(_)
-            | BaoReadError::Unexpected { .. }
-            | BaoReadError::NotFinished
-            | BaoReadError::Io(_)
-            | BaoReadError::ManagedCopy(_) => self.unavailable = true,
+            TokenStep::Grants(envelope) => self.open(&envelope, result.page()?.0),
+        }
+    }
+}
+
+impl TokenObjectOperation {
+    fn new(input: GetObjectInput, credential: &TokenCredential) -> Self {
+        Self {
+            input: Some(input),
+            credential: credential.clone(),
+            step: TokenStep::Head,
         }
     }
 
-    pub fn into_error(self) -> GetObjectError {
-        if let Some(bucket_id) = self.locked {
-            return locked(BucketKeyError::Locked(bucket_id));
-        }
-        if self.governed {
-            GetObjectError::GovernedUnavailable
-        } else if self.integrity {
-            GetObjectError::HolderIntegrityFailure
-        } else if self.denied {
-            GetObjectError::HolderAccessDenied
-        } else if self.unavailable || self.metadata_only || !self.contacted {
-            GetObjectError::HoldersUnavailable
-        } else {
-            GetObjectError::NoSuchKey
-        }
+    fn input(&self) -> Result<&GetObjectInput, IoError> {
+        self.input.as_ref().ok_or(IoError::Unfinished)
     }
 
-    pub fn consider(
+    fn read_envelope(&mut self, version: Ulid) -> Turn<(GetObjectInput, SharedSecret)> {
+        let input = self.input()?;
+        let read = EnvelopeOperation::new(input.bucket.clone(), input.key.clone(), version);
+        self.step = TokenStep::Envelope;
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn read_grants(&mut self, envelope: ObjectEnvelope) -> Turn<(GetObjectInput, SharedSecret)> {
+        let key = envelope.context.parameters.key;
+        let user = self.input()?.user_identity.to_storage_key();
+        let page = IoCall::Page {
+            space: ABE_GRANT_KEYSPACE,
+            prefix: [&key.bucket_id.to_bytes()[..], &user].concat().into(),
+            after: None,
+            limit: MAX_REQUESTS + 1,
+        };
+        self.step = TokenStep::Grants(Box::new(envelope));
+        Ok(Next::Call(page))
+    }
+
+    fn open(
         &mut self,
-        result: Result<BaoReadOutput, BaoReadError>,
-    ) -> Option<BaoReadOutput> {
-        match result {
-            Ok(output @ BaoReadOutput::Stream { .. }) => Some(output),
-            Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
-                self.contacted = true;
-                self.metadata_only = true;
-                None
+        envelope: &ObjectEnvelope,
+        rows: Vec<(Key, Value)>,
+    ) -> Turn<(GetObjectInput, SharedSecret)> {
+        let input = self.input.take().ok_or(IoError::Unfinished)?;
+        let credential = &self.credential;
+        let mut error = locked(BucketKeyError::Locked(
+            envelope.context.parameters.key.bucket_id,
+        ));
+        for (_, value) in rows {
+            let Ok(grant) = KeyGrant::from_bytes(&value) else {
+                continue;
+            };
+            let request = &grant.context.request;
+            if request.credential_id.as_deref() != Some(credential.access_key.as_str())
+                || request.parameters != envelope.context.parameters
+                || !request.epochs.contains(&envelope.context.epoch)
+                || !request.covers(&input.key)
+            {
+                continue;
             }
-            Err(error) => {
-                self.record(error);
-                None
+            match grant.open_object(credential.token.bytes(), envelope) {
+                Ok(private) => return Ok(Next::Done((input, private))),
+                Err(AbeError::WrongKey) => error = locked(BucketKeyError::InvalidToken),
+                Err(other) => error = other.into(),
             }
         }
+        Err(error)
     }
-}
-
-/// What the holders gave a routed read.
-#[derive(Debug, PartialEq)]
-enum HolderRead {
-    Blob(Box<GetObjectResult>),
-    Info(Box<ObjectInfo>),
-}
-
-#[derive(Debug, PartialEq)]
-enum HolderStep {
-    Node,
-    Holders,
-    Summary,
-    Read,
 }
 
 /// Asks the holders of a blob one after another for its bytes or only its facts.
@@ -1082,6 +1026,52 @@ struct HolderReadOperation {
     summary: Option<MultipartObjectSummary>,
     failures: HolderFailures,
     step: HolderStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum HolderStep {
+    Node,
+    Holders,
+    Summary,
+    Read,
+}
+
+impl Operation for HolderReadOperation {
+    type Output = HolderRead;
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> Turn<HolderRead> {
+        Ok(Next::Call(Effect::Net(NetEffect::LocalNode).into()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<HolderRead> {
+        match self.step {
+            HolderStep::Node => {
+                let Event::Net(NetEvent::LocalNode(Some(node))) = result.event()? else {
+                    return Err(GetObjectError::GetObjectFailed);
+                };
+                let read = self.read()?;
+                let holders = GetHoldersOperation::new(read.blake3, read.realm_id, node);
+                self.step = HolderStep::Holders;
+                Ok(Next::Call(IoCall::child(holders)))
+            }
+            HolderStep::Holders => {
+                let holders = (result.child::<Vec<NodeId>, GetHoldersError>()?)
+                    .map_err(|_| GetObjectError::GetObjectFailed)?;
+                self.holders = holders.into();
+                self.read_summary()
+            }
+            HolderStep::Summary => {
+                self.summary =
+                    summary_from_value(result.value()?).map_err(|error| match error {
+                        LookupError::Conversion(error) => GetObjectError::ConversionError(error),
+                        _ => GetObjectError::GetObjectFailed,
+                    })?;
+                self.next_holder()
+            }
+            HolderStep::Read => self.answered(result.child()?),
+        }
+    }
 }
 
 impl HolderReadOperation {
@@ -1176,42 +1166,52 @@ impl HolderReadOperation {
     }
 }
 
-impl Operation for HolderReadOperation {
-    type Output = HolderRead;
-    type Error = GetObjectError;
+/// What the holders gave a routed read.
+#[derive(Debug, PartialEq)]
+enum HolderRead {
+    Blob(Box<GetObjectResult>),
+    Info(Box<ObjectInfo>),
+}
 
-    fn first(&mut self) -> Turn<HolderRead> {
-        Ok(Next::Call(Effect::Net(NetEffect::LocalNode).into()))
+fn pull_request(
+    input: &GetObjectInput,
+    restrictions: Option<Vec<PathRestriction>>,
+    held: HeldElsewhere,
+) -> PullRequest {
+    PullRequest {
+        bucket: input.bucket.clone(),
+        key: input.key.clone(),
+        range: input.range.clone(),
+        auth: AuthContext {
+            user_id: input.user_identity,
+            realm_id: input.realm_id,
+            path_restrictions: restrictions,
+            session: None,
+        },
+        held,
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Turn<HolderRead> {
-        match self.step {
-            HolderStep::Node => {
-                let Event::Net(NetEvent::LocalNode(Some(node))) = result.event()? else {
-                    return Err(GetObjectError::GetObjectFailed);
-                };
-                let read = self.read()?;
-                let holders = GetHoldersOperation::new(read.blake3, read.realm_id, node);
-                self.step = HolderStep::Holders;
-                Ok(Next::Call(IoCall::child(holders)))
-            }
-            HolderStep::Holders => {
-                let holders = (result.child::<Vec<NodeId>, GetHoldersError>()?)
-                    .map_err(|_| GetObjectError::GetObjectFailed)?;
-                self.holders = holders.into();
-                self.read_summary()
-            }
-            HolderStep::Summary => {
-                self.summary =
-                    summary_from_value(result.value()?).map_err(|error| match error {
-                        LookupError::Conversion(error) => GetObjectError::ConversionError(error),
-                        _ => GetObjectError::GetObjectFailed,
-                    })?;
-                self.next_holder()
-            }
-            HolderStep::Read => self.answered(result.child()?),
-        }
-    }
+/// Whether `location` is a copy a member keeps on use, which eviction may remove.
+fn kept_copy(location: &BackendLocation) -> bool {
+    HiddenBlobKey::try_from(location)
+        .and_then(|key| key.namespace())
+        .is_ok_and(|namespace| namespace == ATTACHMENT_NAMESPACE || namespace == CACHE_NAMESPACE)
+}
+
+fn head_call(input: &GetObjectInput) -> IoCall {
+    IoCall::child(HeadObjectOperation::new(HeadObjectInput {
+        bucket: input.bucket.clone(),
+        key: input.key.clone(),
+        version_id: None,
+    }))
+}
+
+/// The current version a head names.
+fn head_version(result: IoResult) -> Result<Ulid, GetObjectError> {
+    let head = (result.child::<HeadObjectResult, HeadObjectError>()?)
+        .map_err(|_| GetObjectError::GetObjectFailed)?;
+    (head.resolved_version_id.or(head.version_id)).ok_or(GetObjectError::NoSuchKey)
 }
 
 /// Holder hashes describe the bytes; the local version describes logical multipart facts.

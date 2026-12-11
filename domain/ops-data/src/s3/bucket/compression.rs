@@ -29,16 +29,6 @@ use aruna_core::types::{GroupId, Key, Value};
 use std::time::Duration;
 use thiserror::Error;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PutCompressionState {
-    ReadBucket,
-    CheckLinks,
-    ReadMigration,
-    CheckUnlocked,
-    ReadKey,
-    WriteBucket,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum PutCompressionError {
     #[error(transparent)]
@@ -89,6 +79,55 @@ pub struct PutCompressionOperation {
     links: Option<LinkScan>,
     migration: Option<CompressionMigration>,
     state: PutCompressionState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PutCompressionState {
+    ReadBucket,
+    CheckLinks,
+    ReadMigration,
+    CheckUnlocked,
+    ReadKey,
+    WriteBucket,
+}
+
+impl Operation for PutCompressionOperation {
+    type Output = Option<CompressionMigration>;
+    type Error = PutCompressionError;
+
+    fn first(&mut self) -> CompressionTurn {
+        self.compression.checked()?;
+        let read = read_row(S3_BUCKET_KEYSPACE, self.key());
+        self.call(PutCompressionState::ReadBucket, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> CompressionTurn {
+        match self.state {
+            PutCompressionState::ReadBucket => self.read_migration(result.value()?),
+            PutCompressionState::CheckLinks => {
+                let (rows, next) = result.page()?;
+                self.links_scanned(rows, next)
+            }
+            PutCompressionState::ReadMigration => self.read_rows(values::<3>(result)?),
+            PutCompressionState::CheckUnlocked => match result.blob()? {
+                BlobEvent::KeyStatus { generations } => self.check_unlocked(&generations),
+                other => Err(PutCompressionError::InvalidStateEvent {
+                    state: "CheckUnlocked",
+                    expected: "KeyStatus",
+                    received: other.label(),
+                }),
+            },
+            PutCompressionState::ReadKey => self.write_sealed(result.value()?),
+            PutCompressionState::WriteBucket => {
+                result.done()?;
+                self.written()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl PutCompressionOperation {
@@ -299,55 +338,10 @@ impl PutCompressionOperation {
     }
 }
 
-impl Operation for PutCompressionOperation {
-    type Output = Option<CompressionMigration>;
-    type Error = PutCompressionError;
-
-    fn first(&mut self) -> CompressionTurn {
-        self.compression.checked()?;
-        let read = read_row(S3_BUCKET_KEYSPACE, self.key());
-        self.call(PutCompressionState::ReadBucket, read)
-    }
-
-    fn next(&mut self, result: IoResult) -> CompressionTurn {
-        match self.state {
-            PutCompressionState::ReadBucket => self.read_migration(result.value()?),
-            PutCompressionState::CheckLinks => {
-                let (rows, next) = result.page()?;
-                self.links_scanned(rows, next)
-            }
-            PutCompressionState::ReadMigration => self.read_rows(values::<3>(result)?),
-            PutCompressionState::CheckUnlocked => match result.blob()? {
-                BlobEvent::KeyStatus { generations } => self.check_unlocked(&generations),
-                other => Err(PutCompressionError::InvalidStateEvent {
-                    state: "CheckUnlocked",
-                    expected: "KeyStatus",
-                    received: other.label(),
-                }),
-            },
-            PutCompressionState::ReadKey => self.write_sealed(result.value()?),
-            PutCompressionState::WriteBucket => {
-                result.done()?;
-                self.written()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
 /// Reads this node's migration record of one bucket, if a setting change created one.
 #[derive(Debug, PartialEq)]
 pub struct MigrationStatusOperation {
     bucket: String,
-}
-
-impl MigrationStatusOperation {
-    pub fn new(bucket: String) -> Self {
-        Self { bucket }
-    }
 }
 
 impl Operation for MigrationStatusOperation {
@@ -365,6 +359,12 @@ impl Operation for MigrationStatusOperation {
             .map(|value| CompressionMigration::from_bytes(value.as_ref()))
             .transpose()?;
         Ok(Next::Done(record))
+    }
+}
+
+impl MigrationStatusOperation {
+    pub fn new(bucket: String) -> Self {
+        Self { bucket }
     }
 }
 

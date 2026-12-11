@@ -208,6 +208,21 @@ impl VfsGrant {
     }
 }
 
+/// Admits one action again from live state: an open handle, a cached decision, a mount or a
+/// filename never carries authority. Runs without a transaction and opens none.
+#[derive(Debug, PartialEq)]
+pub struct AuthorizeVfsOperation {
+    context: VfsAccessContext,
+    request: VfsRequest,
+    step: AuthStep,
+    access: Option<UserAccess>,
+    bucket: Option<BucketInfo>,
+    incarnation: u128,
+    encryption: BucketEncryption,
+    built: Option<(String, AuthContext, UserAccess)>,
+    scope: Option<SubpathScope>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthStep {
     Access,
@@ -222,19 +237,35 @@ enum AuthStep {
 
 type AuthTurn = Result<Next<VfsGrant>, VfsError>;
 
-/// Admits one action again from live state: an open handle, a cached decision, a mount or a
-/// filename never carries authority. Runs without a transaction and opens none.
-#[derive(Debug, PartialEq)]
-pub struct AuthorizeVfsOperation {
-    context: VfsAccessContext,
-    request: VfsRequest,
-    step: AuthStep,
-    access: Option<UserAccess>,
-    bucket: Option<BucketInfo>,
-    incarnation: u128,
-    encryption: BucketEncryption,
-    built: Option<(String, AuthContext, UserAccess)>,
-    scope: Option<SubpathScope>,
+impl Operation for AuthorizeVfsOperation {
+    type Output = VfsGrant;
+    type Error = VfsError;
+
+    fn first(&mut self) -> AuthTurn {
+        self.confined()?;
+        let read = GetAccessOperation::new(self.context.access_key.clone());
+        self.call(AuthStep::Access, IoCall::child(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> AuthTurn {
+        match self.step {
+            AuthStep::Access => self.access_read(result),
+            AuthStep::Owner => self.owner_admitted(result),
+            AuthStep::Bucket => self.bucket_read(result),
+            AuthStep::Rows => self.rows_read(result),
+            AuthStep::Guard => self.guard_read(result),
+            AuthStep::Authorize => self.authorized(result),
+            AuthStep::Rules => self.rules_read(result),
+            AuthStep::Enforce => self.enforced(result),
+        }
+    }
+
+    fn expected_error(error: &VfsError) -> bool {
+        matches!(
+            error,
+            VfsError::Denied | VfsError::ReadOnly | VfsError::CrossExport | VfsError::StaleHandle
+        )
+    }
 }
 
 impl AuthorizeVfsOperation {
@@ -451,37 +482,6 @@ fn authorize_error(error: AuthorizeError) -> VfsError {
         AuthorizeError::Storage(error) => VfsError::Storage(error.to_string()),
         AuthorizeError::CheckFailed(reason) => VfsError::Unavailable(reason),
         _ => VfsError::Denied,
-    }
-}
-
-impl Operation for AuthorizeVfsOperation {
-    type Output = VfsGrant;
-    type Error = VfsError;
-
-    fn first(&mut self) -> AuthTurn {
-        self.confined()?;
-        let read = GetAccessOperation::new(self.context.access_key.clone());
-        self.call(AuthStep::Access, IoCall::child(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> AuthTurn {
-        match self.step {
-            AuthStep::Access => self.access_read(result),
-            AuthStep::Owner => self.owner_admitted(result),
-            AuthStep::Bucket => self.bucket_read(result),
-            AuthStep::Rows => self.rows_read(result),
-            AuthStep::Guard => self.guard_read(result),
-            AuthStep::Authorize => self.authorized(result),
-            AuthStep::Rules => self.rules_read(result),
-            AuthStep::Enforce => self.enforced(result),
-        }
-    }
-
-    fn expected_error(error: &VfsError) -> bool {
-        matches!(
-            error,
-            VfsError::Denied | VfsError::ReadOnly | VfsError::CrossExport | VfsError::StaleHandle
-        )
     }
 }
 

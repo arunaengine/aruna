@@ -23,19 +23,6 @@ use aruna_ops_identity::auth::enforcement::{PolicyBulkOperation, PolicyEvaluator
 use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 
-#[derive(Debug, PartialEq)]
-enum LocalStep {
-    /// The sealed position the scan resumes after is opened.
-    Open,
-    /// The position a cut scan stopped at is sealed.
-    Seal,
-    Scan,
-    LoadPolicies,
-    CheckAnonymous,
-}
-
-type LocalTurn = Result<Next<BucketPage>, SearchBucketsError>;
-
 /// Runs one node's bucket search, dropping hits denied by realm/group policies.
 /// Policy state is read once per candidate group; unreadable groups stay invisible,
 /// and scans continue so hidden buckets cannot shorten the page.
@@ -54,6 +41,82 @@ pub struct LocalBucketSearch {
     next_start_after: Option<Key>,
     /// A readable hit of a database search, waiting for the anonymous check.
     checking: Option<BucketSearchHit>,
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalStep {
+    /// The sealed position the scan resumes after is opened.
+    Open,
+    /// The position a cut scan stopped at is sealed.
+    Seal,
+    Scan,
+    LoadPolicies,
+    CheckAnonymous,
+}
+
+type LocalTurn = Result<Next<BucketPage>, SearchBucketsError>;
+
+impl Operation for LocalBucketSearch {
+    type Output = BucketPage;
+    type Error = SearchBucketsError;
+
+    fn first(&mut self) -> LocalTurn {
+        if (self.input.extras.as_ref()).is_some_and(|extras| !extras_valid(extras)) {
+            return Err(SearchBucketsError::Extras);
+        }
+        // A cut scan's position comes back sealed, as it may name a bucket the caller cannot read.
+        match self.input.start_after.clone() {
+            Some(after) if sealed_position(&after) => {
+                self.step = LocalStep::Open;
+                Ok(Next::Call(
+                    Effect::Net(NetEffect::OpenPosition(after.to_vec())).into(),
+                ))
+            }
+            after => {
+                self.start_after = after;
+                self.scan()
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> LocalTurn {
+        match self.step {
+            // A position this node cannot open retires its scan instead of failing every page.
+            LocalStep::Open => match result.event()? {
+                Event::Net(NetEvent::PositionOpened(Some(plain))) => {
+                    self.start_after = Some(Key::from(plain));
+                    self.scan()
+                }
+                _ => Ok(Next::Done(BucketPage {
+                    retired: true,
+                    ..BucketPage::default()
+                })),
+            },
+            LocalStep::Seal => match result.event()? {
+                Event::Net(NetEvent::PositionSealed(Some(sealed))) => self.page(Some(sealed)),
+                _ => Err(SearchBucketsError::Position),
+            },
+            LocalStep::Scan => {
+                let output = result.child::<SearchBucketsOutput, SearchBucketsError>()??;
+                self.scanned(output)
+            }
+            LocalStep::LoadPolicies => {
+                let loaded = result.child::<PolicyEvaluators, PolicyEnforcementError>()??;
+                self.evaluators.extend(loaded);
+                self.decide_hits()
+            }
+            LocalStep::CheckAnonymous => {
+                let public = result.child::<(), AuthorizeError>()?.is_ok();
+                let mut hit = self.checking.take().ok_or(IoError::Unfinished)?;
+                hit.public = public;
+                self.visible.push(hit);
+                if self.visible.len() >= self.limit {
+                    return self.page(None);
+                }
+                self.decide_hits()
+            }
+        }
+    }
 }
 
 impl LocalBucketSearch {
@@ -181,69 +244,6 @@ impl LocalBucketSearch {
 pub(super) fn extras_valid(extras: &PolicyRequestExtras) -> bool {
     let tool = extras.operation.strip_prefix("mcp:");
     tool.is_some_and(|tool| !tool.is_empty()) && extras.headers.is_empty() && extras.body.is_none()
-}
-
-impl Operation for LocalBucketSearch {
-    type Output = BucketPage;
-    type Error = SearchBucketsError;
-
-    fn first(&mut self) -> LocalTurn {
-        if (self.input.extras.as_ref()).is_some_and(|extras| !extras_valid(extras)) {
-            return Err(SearchBucketsError::Extras);
-        }
-        // A cut scan's position comes back sealed, as it may name a bucket the caller cannot read.
-        match self.input.start_after.clone() {
-            Some(after) if sealed_position(&after) => {
-                self.step = LocalStep::Open;
-                Ok(Next::Call(
-                    Effect::Net(NetEffect::OpenPosition(after.to_vec())).into(),
-                ))
-            }
-            after => {
-                self.start_after = after;
-                self.scan()
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> LocalTurn {
-        match self.step {
-            // A position this node cannot open retires its scan instead of failing every page.
-            LocalStep::Open => match result.event()? {
-                Event::Net(NetEvent::PositionOpened(Some(plain))) => {
-                    self.start_after = Some(Key::from(plain));
-                    self.scan()
-                }
-                _ => Ok(Next::Done(BucketPage {
-                    retired: true,
-                    ..BucketPage::default()
-                })),
-            },
-            LocalStep::Seal => match result.event()? {
-                Event::Net(NetEvent::PositionSealed(Some(sealed))) => self.page(Some(sealed)),
-                _ => Err(SearchBucketsError::Position),
-            },
-            LocalStep::Scan => {
-                let output = result.child::<SearchBucketsOutput, SearchBucketsError>()??;
-                self.scanned(output)
-            }
-            LocalStep::LoadPolicies => {
-                let loaded = result.child::<PolicyEvaluators, PolicyEnforcementError>()??;
-                self.evaluators.extend(loaded);
-                self.decide_hits()
-            }
-            LocalStep::CheckAnonymous => {
-                let public = result.child::<(), AuthorizeError>()?.is_ok();
-                let mut hit = self.checking.take().ok_or(IoError::Unfinished)?;
-                hit.public = public;
-                self.visible.push(hit);
-                if self.visible.len() >= self.limit {
-                    return self.page(None);
-                }
-                self.decide_hits()
-            }
-        }
-    }
 }
 
 #[cfg(test)]

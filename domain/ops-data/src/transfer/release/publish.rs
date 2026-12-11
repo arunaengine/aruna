@@ -86,10 +86,6 @@ impl From<IoError> for PublishError {
     }
 }
 
-fn unavailable(error: impl std::fmt::Display) -> PublishError {
-    PublishError::Unavailable(error.to_string())
-}
-
 type PublishTurn<T> = Result<Next<T>, PublishError>;
 
 /// What a publisher declares about a release besides its files.
@@ -230,6 +226,31 @@ pub struct ReleaseFilesOperation {
     current: Option<String>,
 }
 
+impl Operation for ReleaseFilesOperation {
+    type Output = FilesPage;
+    type Error = PublishError;
+
+    fn first(&mut self) -> PublishTurn<FilesPage> {
+        self.list()
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishTurn<FilesPage> {
+        if let Some(key) = self.current.take() {
+            let origin = result.child::<OriginView, OriginError>()?;
+            self.add_file(key, origin.map_err(unavailable)?);
+            return self.next_key();
+        }
+        let listed = result.child::<ListBucketResult, ListBucketError>()?;
+        let listed = listed.map_err(unavailable)?;
+        self.last = (listed.objects.last()).map(|object| object.head.key.clone());
+        self.more = listed.continuation_token;
+        self.keys = (listed.objects.into_iter())
+            .map(|object| object.head.key)
+            .collect();
+        self.next_key()
+    }
+}
+
 impl ReleaseFilesOperation {
     pub fn new(
         scope: BucketScope<'_>,
@@ -320,31 +341,6 @@ impl ReleaseFilesOperation {
     }
 }
 
-impl Operation for ReleaseFilesOperation {
-    type Output = FilesPage;
-    type Error = PublishError;
-
-    fn first(&mut self) -> PublishTurn<FilesPage> {
-        self.list()
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishTurn<FilesPage> {
-        if let Some(key) = self.current.take() {
-            let origin = result.child::<OriginView, OriginError>()?;
-            self.add_file(key, origin.map_err(unavailable)?);
-            return self.next_key();
-        }
-        let listed = result.child::<ListBucketResult, ListBucketError>()?;
-        let listed = listed.map_err(unavailable)?;
-        self.last = (listed.objects.last()).map(|object| object.head.key.clone());
-        self.more = listed.continuation_token;
-        self.keys = (listed.objects.into_iter())
-            .map(|object| object.head.key)
-            .collect();
-        self.next_key()
-    }
-}
-
 /// Every current file under a prefix in a range, page by page.
 #[derive(Debug, PartialEq)]
 struct AllFilesOperation {
@@ -354,15 +350,6 @@ struct AllFilesOperation {
     skip: String,
     range: Option<KeyRange>,
     files: Vec<ReleaseFile>,
-}
-
-impl AllFilesOperation {
-    fn page(&self, after: Option<String>) -> IoCall {
-        let asked = (self.prefix.as_str(), self.skip.as_str());
-        let at = (self.range.as_ref(), after);
-        let page = ReleaseFilesOperation::new(self.scope.scope(), &self.access, asked, at);
-        IoCall::child(page)
-    }
 }
 
 impl Operation for AllFilesOperation {
@@ -380,6 +367,15 @@ impl Operation for AllFilesOperation {
             Some(next) => Ok(Next::Call(self.page(Some(next)))),
             None => Ok(Next::Done(std::mem::take(&mut self.files))),
         }
+    }
+}
+
+impl AllFilesOperation {
+    fn page(&self, after: Option<String>) -> IoCall {
+        let asked = (self.prefix.as_str(), self.skip.as_str());
+        let at = (self.range.as_ref(), after);
+        let page = ReleaseFilesOperation::new(self.scope.scope(), &self.access, asked, at);
+        IoCall::child(page)
     }
 }
 
@@ -419,6 +415,18 @@ pub struct Published {
     pub replayed: bool,
 }
 
+/// The current files under the prefix, each range listed by its own coordinator; a range no
+/// coordinator lists now refuses the publish, since a copy may be behind.
+#[derive(Debug, PartialEq)]
+struct CoordinatedFilesOperation {
+    scope: OwnedScope,
+    access: Access,
+    input: PublishInput,
+    plans: VecDeque<RangePlan>,
+    files: Vec<ReleaseFile>,
+    step: CoordinatedStep,
+}
+
 /// How one key range of a release is listed.
 #[derive(Debug, PartialEq)]
 enum RangePlan {
@@ -432,83 +440,6 @@ enum CoordinatedStep {
     Fence(Box<DistributionView>),
     Local,
     Remote(KeyRange, NodeId),
-}
-
-/// The current files under the prefix, each range listed by its own coordinator; a range no
-/// coordinator lists now refuses the publish, since a copy may be behind.
-#[derive(Debug, PartialEq)]
-struct CoordinatedFilesOperation {
-    scope: OwnedScope,
-    access: Access,
-    input: PublishInput,
-    plans: VecDeque<RangePlan>,
-    files: Vec<ReleaseFile>,
-    step: CoordinatedStep,
-}
-
-fn range_refused(range: &KeyRange) -> PublishError {
-    PublishError::Unavailable(format!(
-        "range {} could not be listed by its coordinator",
-        range.range_id
-    ))
-}
-
-impl CoordinatedFilesOperation {
-    fn new(scope: OwnedScope, access: Access, input: PublishInput) -> Self {
-        Self {
-            scope,
-            access,
-            input,
-            plans: VecDeque::new(),
-            files: Vec::new(),
-            step: CoordinatedStep::View,
-        }
-    }
-
-    fn list_files(&mut self, range: Option<KeyRange>) -> PublishTurn<Vec<ReleaseFile>> {
-        self.step = CoordinatedStep::Local;
-        Ok(Next::Call(IoCall::child(AllFilesOperation {
-            scope: self.scope.clone(),
-            access: self.access.clone(),
-            prefix: self.input.spec.prefix.clone(),
-            skip: self.input.key.clone(),
-            range,
-            files: Vec::new(),
-        })))
-    }
-
-    fn ask(
-        &mut self,
-        range: KeyRange,
-        node_id: NodeId,
-        after: Option<String>,
-    ) -> PublishTurn<Vec<ReleaseFile>> {
-        let Some(bearer) = self.input.bearer.clone() else {
-            return Err(range_refused(&range));
-        };
-        let ask = HolderAsk::Files {
-            range_id: range.range_id,
-            prefix: self.input.spec.prefix.clone(),
-            skip: self.input.key.clone(),
-            after,
-        };
-        let holder = AskHolderOperation::new(node_id, &bearer, &self.scope.bucket, ask);
-        self.step = CoordinatedStep::Remote(range, node_id);
-        Ok(Next::Call(IoCall::child(holder)))
-    }
-
-    fn next_range(&mut self) -> PublishTurn<Vec<ReleaseFile>> {
-        match self.plans.pop_front() {
-            Some(RangePlan::Here(range)) => self.list_files(Some(range)),
-            Some(RangePlan::At(range, Some(node_id))) => self.ask(range, node_id, None),
-            Some(RangePlan::At(range, None)) => Err(range_refused(&range)),
-            None => {
-                let mut files = std::mem::take(&mut self.files);
-                files.sort_by(|left, right| left.key.cmp(&right.key));
-                Ok(Next::Done(files))
-            }
-        }
-    }
 }
 
 impl Operation for CoordinatedFilesOperation {
@@ -579,23 +510,77 @@ impl Operation for CoordinatedFilesOperation {
     }
 }
 
+impl CoordinatedFilesOperation {
+    fn new(scope: OwnedScope, access: Access, input: PublishInput) -> Self {
+        Self {
+            scope,
+            access,
+            input,
+            plans: VecDeque::new(),
+            files: Vec::new(),
+            step: CoordinatedStep::View,
+        }
+    }
+
+    fn list_files(&mut self, range: Option<KeyRange>) -> PublishTurn<Vec<ReleaseFile>> {
+        self.step = CoordinatedStep::Local;
+        Ok(Next::Call(IoCall::child(AllFilesOperation {
+            scope: self.scope.clone(),
+            access: self.access.clone(),
+            prefix: self.input.spec.prefix.clone(),
+            skip: self.input.key.clone(),
+            range,
+            files: Vec::new(),
+        })))
+    }
+
+    fn ask(
+        &mut self,
+        range: KeyRange,
+        node_id: NodeId,
+        after: Option<String>,
+    ) -> PublishTurn<Vec<ReleaseFile>> {
+        let Some(bearer) = self.input.bearer.clone() else {
+            return Err(range_refused(&range));
+        };
+        let ask = HolderAsk::Files {
+            range_id: range.range_id,
+            prefix: self.input.spec.prefix.clone(),
+            skip: self.input.key.clone(),
+            after,
+        };
+        let holder = AskHolderOperation::new(node_id, &bearer, &self.scope.bucket, ask);
+        self.step = CoordinatedStep::Remote(range, node_id);
+        Ok(Next::Call(IoCall::child(holder)))
+    }
+
+    fn next_range(&mut self) -> PublishTurn<Vec<ReleaseFile>> {
+        match self.plans.pop_front() {
+            Some(RangePlan::Here(range)) => self.list_files(Some(range)),
+            Some(RangePlan::At(range, Some(node_id))) => self.ask(range, node_id, None),
+            Some(RangePlan::At(range, None)) => Err(range_refused(&range)),
+            None => {
+                let mut files = std::mem::take(&mut self.files);
+                files.sort_by(|left, right| left.key.cmp(&right.key));
+                Ok(Next::Done(files))
+            }
+        }
+    }
+}
+
+fn range_refused(range: &KeyRange) -> PublishError {
+    PublishError::Unavailable(format!(
+        "range {} could not be listed by its coordinator",
+        range.range_id
+    ))
+}
+
 /// Every release row of a bucket this node holds, in key order.
 #[derive(Debug, PartialEq)]
 struct ReleaseRowsOperation {
     prefix: Vec<u8>,
     pages: PrefixPages,
     rows: Vec<(Ulid, ReleasePointer)>,
-}
-
-impl ReleaseRowsOperation {
-    fn new(bucket: &str) -> Self {
-        let prefix = release_prefix(bucket);
-        Self {
-            pages: PrefixPages::new(BUCKET_RELEASE_KEYSPACE, prefix.clone(), ROW_PAGE),
-            prefix,
-            rows: Vec::new(),
-        }
-    }
 }
 
 impl Operation for ReleaseRowsOperation {
@@ -622,17 +607,19 @@ impl Operation for ReleaseRowsOperation {
     }
 }
 
+impl ReleaseRowsOperation {
+    fn new(bucket: &str) -> Self {
+        let prefix = release_prefix(bucket);
+        Self {
+            pages: PrefixPages::new(BUCKET_RELEASE_KEYSPACE, prefix.clone(), ROW_PAGE),
+            prefix,
+            rows: Vec::new(),
+        }
+    }
+}
+
 /// A version row a write must still read as given: keyspace, key and row.
 type Guard = (&'static str, Key, Option<Row>);
-
-#[derive(Debug, PartialEq)]
-enum PutStep {
-    Config,
-    Routing(Box<RealmConfigDocument>),
-    Gate(Box<RealmConfigDocument>, Box<RoutingSnapshot>),
-    Put,
-    Complete(Ulid),
-}
 
 /// Writes the release crate as one version tagged with its label and prefix; `None` when the
 /// key's head is no longer the given one, so nothing was written. Each guard must still read as
@@ -649,61 +636,13 @@ struct PutCrateOperation {
     step: PutStep,
 }
 
-impl PutCrateOperation {
-    fn put(
-        &mut self,
-        realm: &RealmConfigDocument,
-        routing: RoutingSnapshot,
-        gate: Option<GateContext>,
-    ) -> PublishTurn<Option<Ulid>> {
-        let scope = &self.scope;
-        let input = &self.input;
-        let group_id = scope.info.group_id;
-        let bytes = std::mem::take(&mut self.bytes);
-        let size = bytes.len() as u64;
-        let tags = HashMap::from([
-            (RELEASE_TAG.to_string(), input.spec.label.clone()),
-            (RELEASE_PREFIX_TAG.to_string(), input.spec.prefix.clone()),
-            (
-                aruna_core::structs::storage::blob::CONTENT_TYPE_KEY.to_string(),
-                "application/ld+json".to_string(),
-            ),
-        ]);
-        let mut operation = PutObjectOperation::new(PutObjectConfig {
-            user_id: input.auth.user_id,
-            group_id,
-            realm_id: scope.realm_id,
-            node_id: scope.node_id,
-            request: PutObjectInput {
-                bucket: scope.bucket.clone(),
-                key: input.key.clone(),
-                content_length: Some(size),
-                body: Some(BackendStream::once(Bytes::from(bytes))),
-            },
-            expected_checksums: Vec::new(),
-            checksum_type: None,
-            exists: false,
-            version_source: None,
-            preassigned_version_id: None,
-            quota_ceiling: realm.quota.effective_group_ceiling(&group_id),
-            routing,
-        })
-        .with_metadata(tags)
-        .with_expected_head(self.head)
-        .with_restrictions(input.auth.path_restrictions.clone());
-        if let Some(gate) = gate {
-            operation = operation.with_gate(gate);
-        }
-        let guards = std::mem::take(&mut self.guards);
-        if !guards.is_empty() {
-            operation = operation.with_fence(guards, Vec::new());
-        }
-        if let Some(table) = input.table {
-            operation = operation.with_table(table);
-        }
-        self.step = PutStep::Put;
-        Ok(Next::Call(IoCall::child(operation)))
-    }
+#[derive(Debug, PartialEq)]
+enum PutStep {
+    Config,
+    Routing(Box<RealmConfigDocument>),
+    Gate(Box<RealmConfigDocument>, Box<RoutingSnapshot>),
+    Put,
+    Complete(Ulid),
 }
 
 impl Operation for PutCrateOperation {
@@ -769,17 +708,61 @@ impl Operation for PutCrateOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PublishStep {
-    BucketWrite,
-    Admin,
-    Curator,
-    Access,
-    Files,
-    Guards,
-    Head,
-    Rows(Ulid),
-    Put,
+impl PutCrateOperation {
+    fn put(
+        &mut self,
+        realm: &RealmConfigDocument,
+        routing: RoutingSnapshot,
+        gate: Option<GateContext>,
+    ) -> PublishTurn<Option<Ulid>> {
+        let scope = &self.scope;
+        let input = &self.input;
+        let group_id = scope.info.group_id;
+        let bytes = std::mem::take(&mut self.bytes);
+        let size = bytes.len() as u64;
+        let tags = HashMap::from([
+            (RELEASE_TAG.to_string(), input.spec.label.clone()),
+            (RELEASE_PREFIX_TAG.to_string(), input.spec.prefix.clone()),
+            (
+                aruna_core::structs::storage::blob::CONTENT_TYPE_KEY.to_string(),
+                "application/ld+json".to_string(),
+            ),
+        ]);
+        let mut operation = PutObjectOperation::new(PutObjectConfig {
+            user_id: input.auth.user_id,
+            group_id,
+            realm_id: scope.realm_id,
+            node_id: scope.node_id,
+            request: PutObjectInput {
+                bucket: scope.bucket.clone(),
+                key: input.key.clone(),
+                content_length: Some(size),
+                body: Some(BackendStream::once(Bytes::from(bytes))),
+            },
+            expected_checksums: Vec::new(),
+            checksum_type: None,
+            exists: false,
+            version_source: None,
+            preassigned_version_id: None,
+            quota_ceiling: realm.quota.effective_group_ceiling(&group_id),
+            routing,
+        })
+        .with_metadata(tags)
+        .with_expected_head(self.head)
+        .with_restrictions(input.auth.path_restrictions.clone());
+        if let Some(gate) = gate {
+            operation = operation.with_gate(gate);
+        }
+        let guards = std::mem::take(&mut self.guards);
+        if !guards.is_empty() {
+            operation = operation.with_fence(guards, Vec::new());
+        }
+        if let Some(table) = input.table {
+            operation = operation.with_table(table);
+        }
+        self.step = PutStep::Put;
+        Ok(Next::Call(IoCall::child(operation)))
+    }
 }
 
 /// Publishes a release on the node that writes its key: the caller needs bucket WRITE and admin
@@ -799,7 +782,101 @@ pub struct PublishReleaseOperation {
     step: PublishStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum PublishStep {
+    BucketWrite,
+    Admin,
+    Curator,
+    Access,
+    Files,
+    Guards,
+    Head,
+    Rows(Ulid),
+    Put,
+}
+
 type ReleaseTurn = PublishTurn<Published>;
+
+impl Operation for PublishReleaseOperation {
+    type Output = Published;
+    type Error = PublishError;
+
+    fn first(&mut self) -> ReleaseTurn {
+        let scope = &self.scope;
+        let group_id = scope.info.group_id;
+        let path = bucket_permission_path(scope.realm_id, group_id, scope.node_id, &scope.bucket);
+        self.allowed_call(&path, PublishStep::BucketWrite)
+    }
+
+    fn next(&mut self, result: IoResult) -> ReleaseTurn {
+        let realm_id = self.scope.realm_id;
+        match std::mem::replace(&mut self.step, PublishStep::Put) {
+            PublishStep::BucketWrite => {
+                if !write_allowed(result)? {
+                    return Err(PublishError::Forbidden("no WRITE on the bucket"));
+                }
+                let admin = group_admin_path(realm_id, self.scope.info.group_id);
+                self.allowed_call(&admin, PublishStep::Admin)
+            }
+            PublishStep::Admin => match write_allowed(result)? {
+                true => self.load_access(),
+                false => self.allowed_call(&curator_path(realm_id), PublishStep::Curator),
+            },
+            PublishStep::Curator => match write_allowed(result)? {
+                true => self.load_access(),
+                false => Err(PublishError::Forbidden("neither group admin nor curator")),
+            },
+            PublishStep::Access => {
+                let access = result.child::<Access, ReleaseError>()??;
+                let files =
+                    CoordinatedFilesOperation::new(self.scope.clone(), access, self.input.clone());
+                self.step = PublishStep::Files;
+                Ok(Next::Call(IoCall::child(files)))
+            }
+            PublishStep::Files => {
+                self.read_guards(result.child::<Vec<ReleaseFile>, PublishError>()??)
+            }
+            PublishStep::Guards => {
+                let values = result.values()?;
+                if values.iter().any(Option::is_none) {
+                    return Err(PublishError::Conflict(CHANGED.to_string()));
+                }
+                let keys = std::mem::take(&mut self.guard_keys);
+                self.guards = (keys.into_iter().zip(values))
+                    .map(|(key, value)| (BLOB_VERSIONS_KEYSPACE, key, value))
+                    .collect();
+                self.read_head()
+            }
+            PublishStep::Head => match result.child::<OriginView, OriginError>()? {
+                Ok(current) if current.content_hash == Some(self.hash) => {
+                    let rows = ReleaseRowsOperation::new(&self.scope.bucket);
+                    self.step = PublishStep::Rows(current.version_id);
+                    Ok(Next::Call(IoCall::child(rows)))
+                }
+                Ok(current) => self.write(Some(current.version_id)),
+                Err(OriginError::VersionMissing) => self.write(None),
+                Err(error) => Err(unavailable(error)),
+            },
+            PublishStep::Rows(version_id) => {
+                let rows = result.child::<Vec<(Ulid, ReleasePointer)>, PublishError>()??;
+                let spec = &self.input.spec;
+                let same = rows.iter().any(|(row, pointer)| {
+                    *row == version_id
+                        && pointer.label == spec.label
+                        && pointer.prefix == spec.prefix
+                });
+                match same {
+                    true => self.published(version_id, true),
+                    false => self.write(Some(version_id)),
+                }
+            }
+            PublishStep::Put => match result.child::<Option<Ulid>, PublishError>()?? {
+                Some(version_id) => self.published(version_id, false),
+                None => self.read_head(),
+            },
+        }
+    }
+}
 
 impl PublishReleaseOperation {
     pub fn new(scope: BucketScope<'_>, input: PublishInput, routing: NodeRouting) -> Self {
@@ -917,85 +994,18 @@ fn write_allowed(result: IoResult) -> Result<bool, PublishError> {
     }
 }
 
-impl Operation for PublishReleaseOperation {
-    type Output = Published;
-    type Error = PublishError;
-
-    fn first(&mut self) -> ReleaseTurn {
-        let scope = &self.scope;
-        let group_id = scope.info.group_id;
-        let path = bucket_permission_path(scope.realm_id, group_id, scope.node_id, &scope.bucket);
-        self.allowed_call(&path, PublishStep::BucketWrite)
-    }
-
-    fn next(&mut self, result: IoResult) -> ReleaseTurn {
-        let realm_id = self.scope.realm_id;
-        match std::mem::replace(&mut self.step, PublishStep::Put) {
-            PublishStep::BucketWrite => {
-                if !write_allowed(result)? {
-                    return Err(PublishError::Forbidden("no WRITE on the bucket"));
-                }
-                let admin = group_admin_path(realm_id, self.scope.info.group_id);
-                self.allowed_call(&admin, PublishStep::Admin)
-            }
-            PublishStep::Admin => match write_allowed(result)? {
-                true => self.load_access(),
-                false => self.allowed_call(&curator_path(realm_id), PublishStep::Curator),
-            },
-            PublishStep::Curator => match write_allowed(result)? {
-                true => self.load_access(),
-                false => Err(PublishError::Forbidden("neither group admin nor curator")),
-            },
-            PublishStep::Access => {
-                let access = result.child::<Access, ReleaseError>()??;
-                let files =
-                    CoordinatedFilesOperation::new(self.scope.clone(), access, self.input.clone());
-                self.step = PublishStep::Files;
-                Ok(Next::Call(IoCall::child(files)))
-            }
-            PublishStep::Files => {
-                self.read_guards(result.child::<Vec<ReleaseFile>, PublishError>()??)
-            }
-            PublishStep::Guards => {
-                let values = result.values()?;
-                if values.iter().any(Option::is_none) {
-                    return Err(PublishError::Conflict(CHANGED.to_string()));
-                }
-                let keys = std::mem::take(&mut self.guard_keys);
-                self.guards = (keys.into_iter().zip(values))
-                    .map(|(key, value)| (BLOB_VERSIONS_KEYSPACE, key, value))
-                    .collect();
-                self.read_head()
-            }
-            PublishStep::Head => match result.child::<OriginView, OriginError>()? {
-                Ok(current) if current.content_hash == Some(self.hash) => {
-                    let rows = ReleaseRowsOperation::new(&self.scope.bucket);
-                    self.step = PublishStep::Rows(current.version_id);
-                    Ok(Next::Call(IoCall::child(rows)))
-                }
-                Ok(current) => self.write(Some(current.version_id)),
-                Err(OriginError::VersionMissing) => self.write(None),
-                Err(error) => Err(unavailable(error)),
-            },
-            PublishStep::Rows(version_id) => {
-                let rows = result.child::<Vec<(Ulid, ReleasePointer)>, PublishError>()??;
-                let spec = &self.input.spec;
-                let same = rows.iter().any(|(row, pointer)| {
-                    *row == version_id
-                        && pointer.label == spec.label
-                        && pointer.prefix == spec.prefix
-                });
-                match same {
-                    true => self.published(version_id, true),
-                    false => self.write(Some(version_id)),
-                }
-            }
-            PublishStep::Put => match result.child::<Option<Ulid>, PublishError>()?? {
-                Some(version_id) => self.published(version_id, false),
-                None => self.read_head(),
-            },
-        }
-    }
+/// A holder's answer for its ranges, for the caller it validated from the request's bearer
+/// itself. It answers only for ranges it coordinates now.
+#[derive(Debug, PartialEq)]
+pub struct HolderAnswerOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    auth: AuthContext,
+    bucket: String,
+    ask: Option<HolderAsk>,
+    scope: Option<OwnedScope>,
+    access: Option<Access>,
+    step: HolderStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1018,28 +1028,94 @@ struct AskedFiles {
     after: Option<String>,
 }
 
-/// A holder's answer for its ranges, for the caller it validated from the request's bearer
-/// itself. It answers only for ranges it coordinates now.
-#[derive(Debug, PartialEq)]
-pub struct HolderAnswerOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    auth: AuthContext,
-    bucket: String,
-    ask: Option<HolderAsk>,
-    scope: Option<OwnedScope>,
-    access: Option<Access>,
-    step: HolderStep,
-}
-
 type HolderTurn = PublishTurn<HolderAnswer>;
 
-fn no_files() -> HolderTurn {
-    Ok(Next::Done(HolderAnswer::Files(RangeFiles {
-        files: Vec::new(),
-        refused: true,
-        next: None,
-    })))
+impl Operation for HolderAnswerOperation {
+    type Output = HolderAnswer;
+    type Error = PublishError;
+
+    fn first(&mut self) -> HolderTurn {
+        let bucket = GetBucketOperation::new(self.bucket.clone());
+        Ok(Next::Call(IoCall::child(bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> HolderTurn {
+        match std::mem::replace(&mut self.step, HolderStep::Files) {
+            HolderStep::Bucket => {
+                let info = result.child::<BucketInfo, GetBucketError>()?;
+                let scope = OwnedScope {
+                    realm_id: self.realm_id,
+                    node_id: self.node_id,
+                    bucket: self.bucket.clone(),
+                    info: info.map_err(unavailable)?,
+                };
+                let load = LoadAccessOperation::new(scope.scope(), &self.auth);
+                self.scope = Some(scope);
+                self.step = HolderStep::Access;
+                Ok(Next::Call(IoCall::child(load)))
+            }
+            HolderStep::Access => {
+                self.access = Some(result.child::<Access, ReleaseError>()??);
+                self.answer()
+            }
+            HolderStep::Members => {
+                let output = result.child::<MembersOutput, ReleaseError>()??;
+                Ok(Next::Done(HolderAnswer::Members(RangeMembers {
+                    answers: output.answers,
+                    releases: output.releases,
+                    complete: output.complete,
+                    refused: output.refused,
+                })))
+            }
+            HolderStep::View(asked) => {
+                let view = (result.child::<Option<DistributionView>, StatusError>()?)
+                    .map_err(unavailable)?
+                    .ok_or_else(|| unavailable("no record of the set"))?;
+                let binding =
+                    (self.scope()?.info.distribution.as_ref()).ok_or(IoError::Unfinished)?;
+                let fence = local_fence(binding.set_id);
+                self.step = HolderStep::Fence(asked, Box::new(view));
+                Ok(Next::Call(IoCall::child(fence)))
+            }
+            HolderStep::Fence(asked, view) => {
+                let fence = result.child::<LocalFence, GuardError>()?;
+                let fence = fence.map_err(unavailable)?;
+                let binding =
+                    (self.scope()?.info.distribution.as_ref()).ok_or(IoError::Unfinished)?;
+                let member_id = binding.member_id;
+                let snapshot = view.snapshot();
+                let range = (snapshot.config.ranges.iter())
+                    .find(|range| range.range_id == asked.range_id)
+                    .filter(|range| snapshot.lists_locally(member_id, range, &fence));
+                match range {
+                    Some(range) => self.list_range(*asked, range),
+                    None => no_files(),
+                }
+            }
+            HolderStep::Files => {
+                let (files, next) = result.child::<FilesPage, PublishError>()??;
+                Ok(Next::Done(HolderAnswer::Files(RangeFiles {
+                    files,
+                    refused: false,
+                    next,
+                })))
+            }
+            HolderStep::Chunk => {
+                let read = result.child::<(CrateBytes, u64), CrateReadError>()?;
+                match read {
+                    Ok((found, size)) if found.metadata.contains_key(RELEASE_TAG) => {
+                        let bytes = found.bytes;
+                        let chunk = CrateChunk { bytes, size };
+                        Ok(Next::Done(HolderAnswer::Crate(Some(chunk))))
+                    }
+                    Ok(_) | Err(CrateReadError::Missing) => {
+                        Ok(Next::Done(HolderAnswer::Crate(None)))
+                    }
+                    Err(CrateReadError::Failed(reason)) => Err(PublishError::Unavailable(reason)),
+                }
+            }
+        }
+    }
 }
 
 impl HolderAnswerOperation {
@@ -1139,92 +1215,16 @@ impl HolderAnswerOperation {
     }
 }
 
-impl Operation for HolderAnswerOperation {
-    type Output = HolderAnswer;
-    type Error = PublishError;
+fn no_files() -> HolderTurn {
+    Ok(Next::Done(HolderAnswer::Files(RangeFiles {
+        files: Vec::new(),
+        refused: true,
+        next: None,
+    })))
+}
 
-    fn first(&mut self) -> HolderTurn {
-        let bucket = GetBucketOperation::new(self.bucket.clone());
-        Ok(Next::Call(IoCall::child(bucket)))
-    }
-
-    fn next(&mut self, result: IoResult) -> HolderTurn {
-        match std::mem::replace(&mut self.step, HolderStep::Files) {
-            HolderStep::Bucket => {
-                let info = result.child::<BucketInfo, GetBucketError>()?;
-                let scope = OwnedScope {
-                    realm_id: self.realm_id,
-                    node_id: self.node_id,
-                    bucket: self.bucket.clone(),
-                    info: info.map_err(unavailable)?,
-                };
-                let load = LoadAccessOperation::new(scope.scope(), &self.auth);
-                self.scope = Some(scope);
-                self.step = HolderStep::Access;
-                Ok(Next::Call(IoCall::child(load)))
-            }
-            HolderStep::Access => {
-                self.access = Some(result.child::<Access, ReleaseError>()??);
-                self.answer()
-            }
-            HolderStep::Members => {
-                let output = result.child::<MembersOutput, ReleaseError>()??;
-                Ok(Next::Done(HolderAnswer::Members(RangeMembers {
-                    answers: output.answers,
-                    releases: output.releases,
-                    complete: output.complete,
-                    refused: output.refused,
-                })))
-            }
-            HolderStep::View(asked) => {
-                let view = (result.child::<Option<DistributionView>, StatusError>()?)
-                    .map_err(unavailable)?
-                    .ok_or_else(|| unavailable("no record of the set"))?;
-                let binding =
-                    (self.scope()?.info.distribution.as_ref()).ok_or(IoError::Unfinished)?;
-                let fence = local_fence(binding.set_id);
-                self.step = HolderStep::Fence(asked, Box::new(view));
-                Ok(Next::Call(IoCall::child(fence)))
-            }
-            HolderStep::Fence(asked, view) => {
-                let fence = result.child::<LocalFence, GuardError>()?;
-                let fence = fence.map_err(unavailable)?;
-                let binding =
-                    (self.scope()?.info.distribution.as_ref()).ok_or(IoError::Unfinished)?;
-                let member_id = binding.member_id;
-                let snapshot = view.snapshot();
-                let range = (snapshot.config.ranges.iter())
-                    .find(|range| range.range_id == asked.range_id)
-                    .filter(|range| snapshot.lists_locally(member_id, range, &fence));
-                match range {
-                    Some(range) => self.list_range(*asked, range),
-                    None => no_files(),
-                }
-            }
-            HolderStep::Files => {
-                let (files, next) = result.child::<FilesPage, PublishError>()??;
-                Ok(Next::Done(HolderAnswer::Files(RangeFiles {
-                    files,
-                    refused: false,
-                    next,
-                })))
-            }
-            HolderStep::Chunk => {
-                let read = result.child::<(CrateBytes, u64), CrateReadError>()?;
-                match read {
-                    Ok((found, size)) if found.metadata.contains_key(RELEASE_TAG) => {
-                        let bytes = found.bytes;
-                        let chunk = CrateChunk { bytes, size };
-                        Ok(Next::Done(HolderAnswer::Crate(Some(chunk))))
-                    }
-                    Ok(_) | Err(CrateReadError::Missing) => {
-                        Ok(Next::Done(HolderAnswer::Crate(None)))
-                    }
-                    Err(CrateReadError::Failed(reason)) => Err(PublishError::Unavailable(reason)),
-                }
-            }
-        }
-    }
+fn unavailable(error: impl std::fmt::Display) -> PublishError {
+    PublishError::Unavailable(error.to_string())
 }
 
 #[cfg(test)]

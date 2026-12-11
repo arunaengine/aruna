@@ -78,6 +78,15 @@ type Job = (Vec<u8>, BlobJobRecord);
 type Serving = Option<(NodeId, RealmId)>;
 type Relationships = HashMap<(String, Ulid), SyncRelationship>;
 
+type BatchTurn = Turn<BlobDrainResult>;
+
+/// A source check that ended without a usable authorization, with the bucket's group if known.
+pub(super) type SourceRefusal = (SourceAuthorizationError, Option<GroupId>);
+
+type JobResult = Result<BlobJobOutcome, String>;
+
+type JobTurn = Turn<JobRun>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobDrainResult {
     pub processed: usize,
@@ -105,14 +114,6 @@ pub(super) struct ReplicationScanCursor {
     pub(super) after: Option<Vec<u8>>,
     #[serde(rename = "next_due_at_ms")]
     pub(super) next_due_ms: Option<u64>,
-}
-
-fn cursor_key() -> Key {
-    ByteView::from(REPLICATION_CURSOR_KEY.to_vec())
-}
-
-fn cursor_read() -> IoCall {
-    read_row(NODE_STATE_KEYSPACE, cursor_key())
 }
 
 /// Sets the drain's timer from the queue when the node starts.
@@ -154,14 +155,6 @@ impl Operation for RestoreDrainOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum TimerStep {
-    Obligations,
-    Bootstrap,
-    Scan,
-    Cursor(Option<Duration>),
-}
-
 /// When the drain must run next, from the obligations, bootstraps and due jobs.
 #[derive(Debug, PartialEq)]
 pub struct NextTimerOperation {
@@ -169,29 +162,12 @@ pub struct NextTimerOperation {
     step: TimerStep,
 }
 
-impl NextTimerOperation {
-    pub fn new() -> Self {
-        Self {
-            now_ms: 0,
-            step: TimerStep::Obligations,
-        }
-    }
-
-    fn advance(
-        &mut self,
-        cursor: ReplicationScanCursor,
-        after: Option<Duration>,
-    ) -> Turn<Option<Duration>> {
-        self.step = TimerStep::Cursor(after);
-        let advance = AdvanceCursorOperation::new(cursor);
-        Ok(Next::Call(IoCall::child(advance)))
-    }
-}
-
-impl Default for NextTimerOperation {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug, PartialEq)]
+enum TimerStep {
+    Obligations,
+    Bootstrap,
+    Scan,
+    Cursor(Option<Duration>),
 }
 
 impl Operation for NextTimerOperation {
@@ -246,18 +222,29 @@ impl Operation for NextTimerOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum BatchStep {
-    Repair,
-    Bootstrap,
-    Scan,
-    Deliver,
-    Relationships,
-    Job(Box<Job>),
-    Retired,
-    Rescheduled,
-    Parked,
-    Cursor,
+impl NextTimerOperation {
+    pub fn new() -> Self {
+        Self {
+            now_ms: 0,
+            step: TimerStep::Obligations,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        cursor: ReplicationScanCursor,
+        after: Option<Duration>,
+    ) -> Turn<Option<Duration>> {
+        self.step = TimerStep::Cursor(after);
+        let advance = AdvanceCursorOperation::new(cursor);
+        Ok(Next::Call(IoCall::child(advance)))
+    }
+}
+
+impl Default for NextTimerOperation {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// One drain: obligations become jobs, member jobs of reference records go out in pages, and
@@ -286,7 +273,98 @@ pub struct ProcessBatchOperation<T> {
     failed: usize,
 }
 
-type BatchTurn = Turn<BlobDrainResult>;
+#[derive(Debug, PartialEq)]
+enum BatchStep {
+    Repair,
+    Bootstrap,
+    Scan,
+    Deliver,
+    Relationships,
+    Job(Box<Job>),
+    Retired,
+    Rescheduled,
+    Parked,
+    Cursor,
+}
+
+impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
+    type Output = BlobDrainResult;
+    type Error = BlobQueueError;
+
+    fn first(&mut self) -> BatchTurn {
+        self.started_ms = self.now_ms;
+        Ok(Next::Call(
+            IoCall::child(ProcessObligationsOperation::new()),
+        ))
+    }
+
+    fn next(&mut self, result: IoResult) -> BatchTurn {
+        match std::mem::replace(&mut self.step, BatchStep::Cursor) {
+            BatchStep::Repair => {
+                self.repair = result.child::<LiveRepairResult, BlobQueueError>()??;
+                let cursors = self.catch_up.clone();
+                let bootstrap = ProcessBootstrapOperation::new(self.serving, cursors);
+                self.call(BatchStep::Bootstrap, IoCall::child(bootstrap))
+            }
+            BatchStep::Bootstrap => {
+                self.bootstrap = match result.child::<Waited, BlobQueueError>()? {
+                    Ok((waiting, cursors)) => {
+                        self.catch_up = cursors;
+                        waiting
+                    }
+                    Err(error) => {
+                        warn!(%error, "Distributed bucket bootstrap failed; retrying");
+                        true
+                    }
+                };
+                let scan = ScanJobsOperation::new(self.now_ms, PAGE_RECORDS);
+                self.call(BatchStep::Scan, IoCall::child(scan))
+            }
+            BatchStep::Scan => {
+                let scan = result.child::<BlobJobScan, BlobQueueError>()??;
+                self.scanned(scan)
+            }
+            BatchStep::Deliver => {
+                let pages = result.child::<PageReport, BlobQueueError>()??;
+                self.delivered(pages)
+            }
+            BatchStep::Relationships => {
+                self.relationships = result.child::<Relationships, BlobQueueError>()??;
+                self.next_job()
+            }
+            BatchStep::Job(job) => {
+                let run = result.child::<JobRun, BlobQueueError>()?;
+                let run = run.unwrap_or_else(|error| JobRun {
+                    result: Err(error.to_string()),
+                    cached: None,
+                });
+                self.job_done(*job, run)
+            }
+            BatchStep::Retired => {
+                result.child::<(), BlobQueueError>()??;
+                self.next_job()
+            }
+            BatchStep::Rescheduled => {
+                result.done()?;
+                self.next_job()
+            }
+            BatchStep::Parked => {
+                if let Some(due_at_ms) = result.child::<Option<u64>, BlobQueueError>()?? {
+                    self.next_due_ms = min_due_at(self.next_due_ms, due_at_ms);
+                }
+                self.next_job()
+            }
+            BatchStep::Cursor => {
+                result.child::<(), BlobQueueError>()??;
+                self.finish()
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+}
 
 impl<T: PageTransport> ProcessBatchOperation<T> {
     pub fn new(transport: T, routing: NodeRouting, serving: Serving) -> Self {
@@ -468,88 +546,6 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
     }
 }
 
-impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
-    type Output = BlobDrainResult;
-    type Error = BlobQueueError;
-
-    fn first(&mut self) -> BatchTurn {
-        self.started_ms = self.now_ms;
-        Ok(Next::Call(
-            IoCall::child(ProcessObligationsOperation::new()),
-        ))
-    }
-
-    fn next(&mut self, result: IoResult) -> BatchTurn {
-        match std::mem::replace(&mut self.step, BatchStep::Cursor) {
-            BatchStep::Repair => {
-                self.repair = result.child::<LiveRepairResult, BlobQueueError>()??;
-                let cursors = self.catch_up.clone();
-                let bootstrap = ProcessBootstrapOperation::new(self.serving, cursors);
-                self.call(BatchStep::Bootstrap, IoCall::child(bootstrap))
-            }
-            BatchStep::Bootstrap => {
-                self.bootstrap = match result.child::<Waited, BlobQueueError>()? {
-                    Ok((waiting, cursors)) => {
-                        self.catch_up = cursors;
-                        waiting
-                    }
-                    Err(error) => {
-                        warn!(%error, "Distributed bucket bootstrap failed; retrying");
-                        true
-                    }
-                };
-                let scan = ScanJobsOperation::new(self.now_ms, PAGE_RECORDS);
-                self.call(BatchStep::Scan, IoCall::child(scan))
-            }
-            BatchStep::Scan => {
-                let scan = result.child::<BlobJobScan, BlobQueueError>()??;
-                self.scanned(scan)
-            }
-            BatchStep::Deliver => {
-                let pages = result.child::<PageReport, BlobQueueError>()??;
-                self.delivered(pages)
-            }
-            BatchStep::Relationships => {
-                self.relationships = result.child::<Relationships, BlobQueueError>()??;
-                self.next_job()
-            }
-            BatchStep::Job(job) => {
-                let run = result.child::<JobRun, BlobQueueError>()?;
-                let run = run.unwrap_or_else(|error| JobRun {
-                    result: Err(error.to_string()),
-                    cached: None,
-                });
-                self.job_done(*job, run)
-            }
-            BatchStep::Retired => {
-                result.child::<(), BlobQueueError>()??;
-                self.next_job()
-            }
-            BatchStep::Rescheduled => {
-                result.done()?;
-                self.next_job()
-            }
-            BatchStep::Parked => {
-                if let Some(due_at_ms) = result.child::<Option<u64>, BlobQueueError>()?? {
-                    self.next_due_ms = min_due_at(self.next_due_ms, due_at_ms);
-                }
-                self.next_job()
-            }
-            BatchStep::Cursor => {
-                result.child::<(), BlobQueueError>()??;
-                self.finish()
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-}
-
-/// A source check that ended without a usable authorization, with the bucket's group if known.
-pub(super) type SourceRefusal = (SourceAuthorizationError, Option<GroupId>);
-
 /// Loads what the source node allows a job's caller, for the bucket's group.
 #[derive(Debug, PartialEq)]
 pub(super) struct LoadAuthOperation {
@@ -557,17 +553,6 @@ pub(super) struct LoadAuthOperation {
     source_node_id: NodeId,
     bucket: String,
     group_id: Option<GroupId>,
-}
-
-impl LoadAuthOperation {
-    pub(super) fn new(auth_context: AuthContext, source_node_id: NodeId, bucket: &str) -> Self {
-        Self {
-            auth_context: Some(auth_context),
-            source_node_id,
-            bucket: bucket.to_string(),
-            group_id: None,
-        }
-    }
 }
 
 impl Operation for LoadAuthOperation {
@@ -598,45 +583,15 @@ impl Operation for LoadAuthOperation {
     }
 }
 
-pub(super) fn mark_failure(relationship: &mut SyncRelationship, error: &str) {
-    relationship.status.last_error = Some(error.to_string());
-    relationship.status.counters.failures = relationship.status.counters.failures.saturating_add(1);
-    relationship.status.counters.consecutive_failures = relationship
-        .status
-        .counters
-        .consecutive_failures
-        .saturating_add(1);
-}
-
-pub(super) fn mark_progress(
-    relationship: &mut SyncRelationship,
-    (replicated, bytes): (u64, u64),
-    now_ms: u64,
-) {
-    relationship.status.last_synced_at =
-        Some(SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms));
-    relationship.status.counters.versions_synced = relationship
-        .status
-        .counters
-        .versions_synced
-        .saturating_add(replicated);
-    relationship.status.counters.bytes_synced = relationship
-        .status
-        .counters
-        .bytes_synced
-        .saturating_add(bytes);
-}
-
-pub(super) fn mark_success(relationship: &mut SyncRelationship, synced: (u64, u64), now_ms: u64) {
-    mark_progress(relationship, synced, now_ms);
-    relationship.status.last_error = None;
-    relationship.status.counters.consecutive_failures = 0;
-}
-
-/// The stable failure category of a scope-level error. Only a peer rejection
-/// carries one through; everything else is retryable.
-fn scope_failure(error: &ReplicateScopeError) -> ReplicationFailure {
-    error.failure()
+impl LoadAuthOperation {
+    pub(super) fn new(auth_context: AuthContext, source_node_id: NodeId, bucket: &str) -> Self {
+        Self {
+            auth_context: Some(auth_context),
+            source_node_id,
+            bucket: bucket.to_string(),
+            group_id: None,
+        }
+    }
 }
 
 /// Stores a relationship's status and wakes the mirror repair. Outputs whether the status was
@@ -645,15 +600,6 @@ fn scope_failure(error: &ReplicateScopeError) -> ReplicationFailure {
 pub(super) struct StoreRelationshipOperation {
     relationship: Option<SyncRelationship>,
     stored: bool,
-}
-
-impl StoreRelationshipOperation {
-    pub(super) fn new(relationship: SyncRelationship) -> Self {
-        Self {
-            relationship: Some(relationship),
-            stored: false,
-        }
-    }
 }
 
 impl Operation for StoreRelationshipOperation {
@@ -684,121 +630,364 @@ impl Operation for StoreRelationshipOperation {
     }
 }
 
-/// The event of a finished or failed sync of `relationship`; `None` without a source bucket.
-fn sync_event(
-    relationship: &SyncRelationship,
-    group_id: GroupId,
-    versions_synced: u64,
-    error: Option<&str>,
-    (now_ms, event_id): (u64, Ulid),
-) -> Option<WatchEvent> {
-    let bucket = relationship.source.bucket()?;
-    let node_id = relationship.source.node_id;
-    let (kind, detail) = match error {
-        Some(error) => (
-            WatchEventKind::SyncFailed,
-            WatchEventDetail::SyncFailed {
-                group_id,
-                node_id,
-                bucket: bucket.to_string(),
-                relationship_id: relationship.id,
-                error: error.to_string(),
+impl StoreRelationshipOperation {
+    pub(super) fn new(relationship: SyncRelationship) -> Self {
+        Self {
+            relationship: Some(relationship),
+            stored: false,
+        }
+    }
+}
+
+/// Reads the relationships the jobs name, each once.
+#[derive(Debug, PartialEq)]
+pub(super) struct JobRelationshipsOperation {
+    keys: Vec<(String, Ulid)>,
+}
+
+impl Operation for JobRelationshipsOperation {
+    type Output = Relationships;
+    type Error = BlobQueueError;
+
+    fn first(&mut self) -> Turn<Relationships> {
+        if self.keys.is_empty() {
+            return Ok(Next::Done(HashMap::new()));
+        }
+        let reads = (self.keys.iter())
+            .map(|(bucket, relationship_id)| {
+                let key = sync_relationship_key(bucket, *relationship_id).into();
+                (RELATIONSHIP_OUT_KEYSPACE, key)
+            })
+            .collect();
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Relationships> {
+        let values = result.values()?;
+        if values.len() != self.keys.len() {
+            return Err(BlobQueueError::UnexpectedEvent(
+                "blob replication relationship read count mismatch".to_string(),
+            ));
+        }
+        let mut relationships = HashMap::with_capacity(self.keys.len());
+        for ((bucket, relationship_id), value) in
+            std::mem::take(&mut self.keys).into_iter().zip(values)
+        {
+            let Some(value) = value else {
+                continue;
+            };
+            let key = sync_relationship_key(&bucket, relationship_id);
+            let relationship = SyncRelationship::from_bytes(&value)?;
+            validate_sync_key(&bucket, &ByteView::from(key), &relationship)?;
+            if relationship.id != relationship_id {
+                return Err(ConversionError::FromStrError(
+                    "sync relationship id does not match requested id".to_string(),
+                )
+                .into());
+            }
+            relationships.insert((bucket, relationship_id), relationship);
+        }
+        Ok(Next::Done(relationships))
+    }
+}
+
+impl JobRelationshipsOperation {
+    pub(super) fn new(jobs: &[Job]) -> Self {
+        let mut requested = HashSet::new();
+        let mut keys = Vec::new();
+        for (_, job) in jobs {
+            let Some(relationship_id) = job.relationship_id else {
+                continue;
+            };
+            let identity = (job.input.bucket.clone(), relationship_id);
+            if requested.insert(identity.clone()) {
+                keys.push(identity);
+            }
+        }
+        Self { keys }
+    }
+}
+
+/// Moves the stored scan cursor forward; an older candidate only lowers its next due time.
+#[derive(Debug, PartialEq)]
+pub(super) struct AdvanceCursorOperation {
+    candidate: ReplicationScanCursor,
+    writing: bool,
+}
+
+impl Operation for AdvanceCursorOperation {
+    type Output = ();
+    type Error = BlobQueueError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Turn<()> {
+        Ok(Next::Call(cursor_read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        if self.writing {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        let (current, valid) = match result.value()? {
+            None => (ReplicationScanCursor::default(), true),
+            Some(value) => match postcard::from_bytes(value.as_ref()) {
+                Ok(cursor) => (cursor, true),
+                Err(_) => (ReplicationScanCursor::default(), false),
             },
-        ),
-        None => (
-            WatchEventKind::SyncCompleted,
-            WatchEventDetail::SyncCompleted {
-                group_id,
-                node_id,
-                bucket: bucket.to_string(),
-                relationship_id: relationship.id,
-                versions_synced,
-            },
-        ),
-    };
-    Some(WatchEvent {
-        event_id,
-        realm_id: relationship.source.realm_id,
-        kind,
-        path: watch_resource_path(
-            group_id,
-            node_id,
-            bucket,
-            relationship.source.key_prefix().unwrap_or_default(),
-        ),
-        actor: relationship.created_by,
-        occurred_at_ms: now_ms,
-        detail,
-    })
-}
-
-pub(super) fn job_source_auth<'a>(
-    job: &'a BlobJobRecord,
-    creator: &'a AuthContext,
-) -> &'a AuthContext {
-    if job.reference_advance.is_some()
-        && job
-            .origin
-            .as_ref()
-            .is_some_and(|origin| origin.hop_count == 0)
-    {
-        &job.input.auth_context
-    } else {
-        creator
+        };
+        let merged = cursor_merge(std::mem::take(&mut self.candidate), current.clone());
+        if valid && merged == current {
+            return Ok(Next::Done(()));
+        }
+        let value = postcard::to_allocvec(&merged).map_err(ConversionError::from)?;
+        self.writing = true;
+        let row = (NODE_STATE_KEYSPACE, cursor_key(), value.into());
+        Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
 
-fn relationship_bucket<'a>(
-    job: &BlobJobRecord,
-    relationship: &'a SyncRelationship,
-    relationship_id: Ulid,
-) -> Result<&'a str, BlobJobOutcome> {
-    if relationship.state != SyncState::Enabled {
-        info!(
-            %relationship_id,
-            state = ?relationship.state,
-            "Skipping replication job for disabled sync relationship"
-        );
-        return Err(BlobJobOutcome::Retired);
+impl AdvanceCursorOperation {
+    pub(super) fn new(candidate: ReplicationScanCursor) -> Self {
+        Self {
+            candidate,
+            writing: false,
+        }
     }
-    if job.reference_advance.is_some()
-        && relationship.mode != SyncMode::Reference
-        && relationship.reference_handling != ReferenceHandling::Preserve
-    {
-        return Err(BlobJobOutcome::Failed);
+}
+
+/// Reads one page of the job queue after the stored cursor, repairs rows under foreign keys and
+/// collects the jobs due now.
+#[derive(Debug, PartialEq)]
+pub(super) struct ScanJobsOperation {
+    now_ms: u64,
+    limit: usize,
+    step: ScanStep,
+    cursor: ReplicationScanCursor,
+    rows: VecDeque<(Key, Value)>,
+    next_start: Option<Key>,
+    page_empty: bool,
+    last_key: Option<Vec<u8>>,
+    jobs: Vec<Job>,
+    next_due_ms: Option<u64>,
+    canonical_changed: bool,
+    /// The scan meets each key once; only after a key repair may a job already be taken.
+    repaired: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum ScanStep {
+    Cursor,
+    Page,
+    Dropped,
+    Canonical(Box<RepairRow>),
+    /// The repaired row is written; the old key goes next.
+    Written(Box<RepairRow>),
+    /// The old key is gone; the job goes on under its canonical key.
+    Moved(Box<(Vec<u8>, BlobJobRecord)>),
+    Refreshed(Box<(Vec<u8>, BlobJobRecord)>),
+}
+
+impl Operation for ScanJobsOperation {
+    type Output = BlobJobScan;
+    type Error = BlobQueueError;
+
+    fn first(&mut self) -> Turn<BlobJobScan> {
+        Ok(Next::Call(cursor_read()))
     }
-    relationship.source.bucket().ok_or(BlobJobOutcome::Failed)
+
+    fn next(&mut self, result: IoResult) -> Turn<BlobJobScan> {
+        match std::mem::replace(&mut self.step, ScanStep::Dropped) {
+            ScanStep::Cursor => {
+                self.cursor = (result.value()?)
+                    .and_then(|value| postcard::from_bytes(value.as_ref()).ok())
+                    .unwrap_or_default();
+                // A pass from the start drops the last pass's due time, which may be past.
+                let from_start = self.cursor.after.is_none();
+                self.next_due_ms = self.cursor.next_due_ms.filter(|_| !from_start);
+                let page = IoCall::Page {
+                    space: REPLICATION_JOB_KEYSPACE,
+                    prefix: Key::from(Vec::new()),
+                    after: self.cursor.after.clone().map(ByteView::from),
+                    limit: PAGE_RECORDS,
+                };
+                self.call(ScanStep::Page, page)
+            }
+            ScanStep::Page => {
+                let (rows, next) = result.page()?;
+                self.page_empty = rows.is_empty();
+                self.rows = rows.into();
+                self.next_start = next;
+                self.next_row()
+            }
+            ScanStep::Dropped => {
+                result.done()?;
+                self.next_row()
+            }
+            ScanStep::Canonical(row) => self.canonical_read(*row, result.value()?),
+            ScanStep::Written(row) => {
+                result.done()?;
+                let RepairRow {
+                    key,
+                    job,
+                    canonical,
+                } = *row;
+                self.canonical_changed = true;
+                self.jobs.retain(|(existing, _)| *existing != canonical);
+                let delete = Self::delete_call(key);
+                self.call(ScanStep::Moved(Box::new((canonical, job))), delete)
+            }
+            ScanStep::Moved(moved) => {
+                result.done()?;
+                let (key, job) = *moved;
+                self.continue_with(key, job)
+            }
+            ScanStep::Refreshed(row) => {
+                let (key, job) = *row;
+                let job = match result.value()? {
+                    Some(value) => BlobJobRecord::from_bytes(&value)?,
+                    None => job,
+                };
+                self.continue_with(key, job)
+            }
+        }
+    }
 }
 
-type JobResult = Result<BlobJobOutcome, String>;
+impl ScanJobsOperation {
+    pub(super) fn new(now_ms: u64, limit: usize) -> Self {
+        Self {
+            now_ms,
+            limit,
+            step: ScanStep::Cursor,
+            cursor: ReplicationScanCursor::default(),
+            rows: VecDeque::new(),
+            next_start: None,
+            page_empty: false,
+            last_key: None,
+            jobs: Vec::new(),
+            next_due_ms: None,
+            canonical_changed: false,
+            repaired: false,
+        }
+    }
 
-/// How one job's run ended, and the relationship status it stored, with whether it was taken.
-#[derive(Debug, PartialEq)]
-struct JobRun {
-    result: JobResult,
-    cached: Option<(SyncRelationship, bool)>,
-}
+    fn call(&mut self, step: ScanStep, call: IoCall) -> Turn<BlobJobScan> {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
 
-/// What follows a stored relationship status.
-#[derive(Debug, PartialEq)]
-enum AfterStore {
-    Finish(JobResult),
-    /// The failure path goes on after a refused plaintext copy failed the relationship.
-    Failure(Option<ReplicationFailure>, String),
-}
+    fn delete_call(key: Vec<u8>) -> IoCall {
+        let row = (REPLICATION_JOB_KEYSPACE, ByteView::from(key));
+        IoCall::Delete(vec![row])
+    }
 
-#[derive(Debug, PartialEq)]
-enum JobStep {
-    Quota,
-    Gate,
-    Member,
-    RelationAuth,
-    WriterAuth,
-    Plaintext(Box<SourceAuthorization>),
-    Scope,
-    Store(Option<(u64, Option<String>)>, Box<AfterStore>),
-    Emit(Box<AfterStore>),
-    Armed(Box<AfterStore>),
+    fn scan(
+        &mut self,
+        has_more_due: bool,
+        next_cursor: ReplicationScanCursor,
+    ) -> Turn<BlobJobScan> {
+        Ok(Next::Done(BlobJobScan {
+            next_cursor,
+            generation: self.cursor.generation,
+            jobs: std::mem::take(&mut self.jobs),
+            has_more_due,
+            next_due_ms: self.next_due_ms,
+        }))
+    }
+
+    fn next_row(&mut self) -> Turn<BlobJobScan> {
+        while let Some((key, value)) = self.rows.pop_front() {
+            let key = key.to_vec();
+            self.last_key = Some(key.clone());
+            let job = match BlobJobRecord::from_bytes(&value) {
+                Ok(job) => job,
+                Err(error) => {
+                    warn!(error = %error, key = ?key, "Deleting malformed blob replication job");
+                    return self.call(ScanStep::Dropped, Self::delete_call(key));
+                }
+            };
+            let canonical = blob_job_key(&job)?.to_vec();
+            if canonical != key {
+                self.repaired = true;
+                warn!(key = ?key, "Repairing blob replication job stored under non-canonical key");
+                let read = read_row(REPLICATION_JOB_KEYSPACE, canonical.clone());
+                let row = RepairRow {
+                    key,
+                    job,
+                    canonical,
+                };
+                return self.call(ScanStep::Canonical(Box::new(row)), read);
+            }
+            if self.canonical_changed {
+                let read = read_row(REPLICATION_JOB_KEYSPACE, canonical);
+                return self.call(ScanStep::Refreshed(Box::new((key, job))), read);
+            }
+            if let Some(done) = self.take_job(key, job) {
+                return done;
+            }
+        }
+        if let Some(next) = self.next_start.take() {
+            let cursor = ReplicationScanCursor {
+                generation: self.cursor.generation,
+                after: Some(next.to_vec()),
+                next_due_ms: self.next_due_ms,
+            };
+            return self.scan(true, cursor);
+        }
+        let generation = match self.page_empty && self.cursor.after.is_none() {
+            true => self.cursor.generation,
+            false => self.cursor.generation.saturating_add(1),
+        };
+        let cursor = ReplicationScanCursor {
+            generation,
+            after: None,
+            next_due_ms: self.next_due_ms,
+        };
+        self.scan(false, cursor)
+    }
+
+    /// Notes a job that is not due, or takes a due one; a full batch ends the scan.
+    fn take_job(&mut self, key: Vec<u8>, job: BlobJobRecord) -> Option<Turn<BlobJobScan>> {
+        if job.due_at_ms == PARKED_DUE {
+            return None;
+        }
+        if job.due_at_ms > self.now_ms {
+            self.next_due_ms = min_due_at(self.next_due_ms, job.due_at_ms);
+            return None;
+        }
+        if !merge_due_job(&mut self.jobs, key, job, (self.repaired, self.limit)) {
+            return None;
+        }
+        let cursor = ReplicationScanCursor {
+            generation: self.cursor.generation,
+            after: self.last_key.take(),
+            next_due_ms: self.next_due_ms,
+        };
+        Some(self.scan(true, cursor))
+    }
+
+    fn continue_with(&mut self, key: Vec<u8>, job: BlobJobRecord) -> Turn<BlobJobScan> {
+        match self.take_job(key, job) {
+            Some(done) => done,
+            None => self.next_row(),
+        }
+    }
+
+    fn canonical_read(&mut self, row: RepairRow, value: Option<Value>) -> Turn<BlobJobScan> {
+        let existing = (value.as_deref())
+            .map(BlobJobRecord::from_bytes)
+            .transpose()?;
+        if let Some(existing) = existing.filter(|existing| blob_job_preferred(existing, &row.job)) {
+            let delete = Self::delete_call(row.key);
+            return self.call(ScanStep::Moved(Box::new((row.canonical, existing))), delete);
+        }
+        let write = blob_job_entry(&row.job)?;
+        self.call(ScanStep::Written(Box::new(row)), IoCall::Write(vec![write]))
+    }
 }
 
 /// Runs one replication job and keeps its relationship's status.
@@ -818,7 +1007,103 @@ struct ProcessJobOperation {
     cached: Option<(SyncRelationship, bool)>,
 }
 
-type JobTurn = Turn<JobRun>;
+#[derive(Debug, PartialEq)]
+enum JobStep {
+    Quota,
+    Gate,
+    Member,
+    RelationAuth,
+    WriterAuth,
+    Plaintext(Box<SourceAuthorization>),
+    Scope,
+    Store(Option<(u64, Option<String>)>, Box<AfterStore>),
+    Emit(Box<AfterStore>),
+    Armed(Box<AfterStore>),
+}
+
+impl Operation for ProcessJobOperation {
+    type Output = JobRun;
+    type Error = BlobQueueError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> JobTurn {
+        if self.job.reference_advance.is_some() && self.job.relationship_id.is_none() {
+            return self.finish(Ok(BlobJobOutcome::Failed));
+        }
+        let quota = QuotaOperation::new(self.routing.clone());
+        Ok(Next::Call(IoCall::child(quota)))
+    }
+
+    fn next(&mut self, result: IoResult) -> JobTurn {
+        match std::mem::replace(&mut self.step, JobStep::Scope) {
+            JobStep::Quota => match result.child::<NodeRouting, RoutingInputsError>()? {
+                Ok(routing) => {
+                    self.node_routing = Some(routing);
+                    // Reference materialization writes real bytes on this node, so the job
+                    // carries this node's destination details; a node mid-transition refuses.
+                    let realm_id = self.job.input.auth_context.realm_id;
+                    let gate = GateOperation::new(realm_id, self.now_ms);
+                    self.call(JobStep::Gate, IoCall::child(gate))
+                }
+                // Retrying a record that will never decode only pins the queue at its backoff
+                // ceiling; the drain repair re-enqueues once it is repaired.
+                Err(error) if error.storage().is_none() => {
+                    error!(error = %error, "Dropping blob replication job with undecodable routing inputs");
+                    self.finish(Ok(BlobJobOutcome::Failed))
+                }
+                Err(error) => self.finish(Err(error.to_string())),
+            },
+            JobStep::Gate => match result.child::<Option<GateContext>, GateContextError>()? {
+                Ok(gate) => self.gated(gate),
+                Err(error) => self.finish(Err(error.to_string())),
+            },
+            JobStep::Member => match result.child::<Option<BoundRecord>, RecordError>()? {
+                Ok(record) => self.record_read(record),
+                Err(error) => self.finish(Err(error.to_string())),
+            },
+            JobStep::RelationAuth => {
+                let loaded = result
+                    .child::<Result<SourceAuthorization, SourceRefusal>, BlobQueueError>()??;
+                self.relation_auth(loaded)
+            }
+            JobStep::WriterAuth => {
+                let loaded = result
+                    .child::<Result<SourceAuthorization, SourceRefusal>, BlobQueueError>()??;
+                self.writer_auth(loaded)
+            }
+            JobStep::Plaintext(authorization) => match result.child::<bool, PlaintextError>()? {
+                Ok(plaintext) => self.plaintext_known(*authorization, plaintext),
+                Err(error) => self.finish(Err(error.to_string())),
+            },
+            JobStep::Scope => self.scope_done(result.child()?),
+            JobStep::Store(watch, after) => {
+                let stored = result.child::<Result<bool, String>, BlobQueueError>()??;
+                self.stored(watch, *after, stored)
+            }
+            // A queued event leaves with the drain; a failed queue write only warns.
+            JobStep::Emit(after) => match outside_answer(result).and_then(IoResult::done) {
+                Ok(()) => self.call(JobStep::Armed(after), IoCall::from(schedule_watch_drain())),
+                Err(error) => {
+                    warn!(%error, "A sync watch event could not be queued");
+                    self.after_store(*after)
+                }
+            },
+            JobStep::Armed(after) => {
+                if let Err(error) = result.event() {
+                    warn!(%error, "The watch drain could not be armed");
+                }
+                self.after_store(*after)
+            }
+        }
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+}
 
 impl ProcessJobOperation {
     fn new(
@@ -1217,239 +1502,19 @@ impl ProcessJobOperation {
     }
 }
 
-impl Operation for ProcessJobOperation {
-    type Output = JobRun;
-    type Error = BlobQueueError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> JobTurn {
-        if self.job.reference_advance.is_some() && self.job.relationship_id.is_none() {
-            return self.finish(Ok(BlobJobOutcome::Failed));
-        }
-        let quota = QuotaOperation::new(self.routing.clone());
-        Ok(Next::Call(IoCall::child(quota)))
-    }
-
-    fn next(&mut self, result: IoResult) -> JobTurn {
-        match std::mem::replace(&mut self.step, JobStep::Scope) {
-            JobStep::Quota => match result.child::<NodeRouting, RoutingInputsError>()? {
-                Ok(routing) => {
-                    self.node_routing = Some(routing);
-                    // Reference materialization writes real bytes on this node, so the job
-                    // carries this node's destination details; a node mid-transition refuses.
-                    let realm_id = self.job.input.auth_context.realm_id;
-                    let gate = GateOperation::new(realm_id, self.now_ms);
-                    self.call(JobStep::Gate, IoCall::child(gate))
-                }
-                // Retrying a record that will never decode only pins the queue at its backoff
-                // ceiling; the drain repair re-enqueues once it is repaired.
-                Err(error) if error.storage().is_none() => {
-                    error!(error = %error, "Dropping blob replication job with undecodable routing inputs");
-                    self.finish(Ok(BlobJobOutcome::Failed))
-                }
-                Err(error) => self.finish(Err(error.to_string())),
-            },
-            JobStep::Gate => match result.child::<Option<GateContext>, GateContextError>()? {
-                Ok(gate) => self.gated(gate),
-                Err(error) => self.finish(Err(error.to_string())),
-            },
-            JobStep::Member => match result.child::<Option<BoundRecord>, RecordError>()? {
-                Ok(record) => self.record_read(record),
-                Err(error) => self.finish(Err(error.to_string())),
-            },
-            JobStep::RelationAuth => {
-                let loaded = result
-                    .child::<Result<SourceAuthorization, SourceRefusal>, BlobQueueError>()??;
-                self.relation_auth(loaded)
-            }
-            JobStep::WriterAuth => {
-                let loaded = result
-                    .child::<Result<SourceAuthorization, SourceRefusal>, BlobQueueError>()??;
-                self.writer_auth(loaded)
-            }
-            JobStep::Plaintext(authorization) => match result.child::<bool, PlaintextError>()? {
-                Ok(plaintext) => self.plaintext_known(*authorization, plaintext),
-                Err(error) => self.finish(Err(error.to_string())),
-            },
-            JobStep::Scope => self.scope_done(result.child()?),
-            JobStep::Store(watch, after) => {
-                let stored = result.child::<Result<bool, String>, BlobQueueError>()??;
-                self.stored(watch, *after, stored)
-            }
-            // A queued event leaves with the drain; a failed queue write only warns.
-            JobStep::Emit(after) => match outside_answer(result).and_then(IoResult::done) {
-                Ok(()) => self.call(JobStep::Armed(after), IoCall::from(schedule_watch_drain())),
-                Err(error) => {
-                    warn!(%error, "A sync watch event could not be queued");
-                    self.after_store(*after)
-                }
-            },
-            JobStep::Armed(after) => {
-                if let Err(error) = result.event() {
-                    warn!(%error, "The watch drain could not be armed");
-                }
-                self.after_store(*after)
-            }
-        }
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
-/// Reads the relationships the jobs name, each once.
+/// How one job's run ended, and the relationship status it stored, with whether it was taken.
 #[derive(Debug, PartialEq)]
-pub(super) struct JobRelationshipsOperation {
-    keys: Vec<(String, Ulid)>,
+struct JobRun {
+    result: JobResult,
+    cached: Option<(SyncRelationship, bool)>,
 }
 
-impl JobRelationshipsOperation {
-    pub(super) fn new(jobs: &[Job]) -> Self {
-        let mut requested = HashSet::new();
-        let mut keys = Vec::new();
-        for (_, job) in jobs {
-            let Some(relationship_id) = job.relationship_id else {
-                continue;
-            };
-            let identity = (job.input.bucket.clone(), relationship_id);
-            if requested.insert(identity.clone()) {
-                keys.push(identity);
-            }
-        }
-        Self { keys }
-    }
-}
-
-impl Operation for JobRelationshipsOperation {
-    type Output = Relationships;
-    type Error = BlobQueueError;
-
-    fn first(&mut self) -> Turn<Relationships> {
-        if self.keys.is_empty() {
-            return Ok(Next::Done(HashMap::new()));
-        }
-        let reads = (self.keys.iter())
-            .map(|(bucket, relationship_id)| {
-                let key = sync_relationship_key(bucket, *relationship_id).into();
-                (RELATIONSHIP_OUT_KEYSPACE, key)
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Relationships> {
-        let values = result.values()?;
-        if values.len() != self.keys.len() {
-            return Err(BlobQueueError::UnexpectedEvent(
-                "blob replication relationship read count mismatch".to_string(),
-            ));
-        }
-        let mut relationships = HashMap::with_capacity(self.keys.len());
-        for ((bucket, relationship_id), value) in
-            std::mem::take(&mut self.keys).into_iter().zip(values)
-        {
-            let Some(value) = value else {
-                continue;
-            };
-            let key = sync_relationship_key(&bucket, relationship_id);
-            let relationship = SyncRelationship::from_bytes(&value)?;
-            validate_sync_key(&bucket, &ByteView::from(key), &relationship)?;
-            if relationship.id != relationship_id {
-                return Err(ConversionError::FromStrError(
-                    "sync relationship id does not match requested id".to_string(),
-                )
-                .into());
-            }
-            relationships.insert((bucket, relationship_id), relationship);
-        }
-        Ok(Next::Done(relationships))
-    }
-}
-
-fn cursor_newer(candidate: &ReplicationScanCursor, current: &ReplicationScanCursor) -> bool {
-    if candidate.generation != current.generation {
-        return candidate.generation > current.generation;
-    }
-    match (&candidate.after, &current.after) {
-        (Some(candidate), Some(current)) => candidate > current,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => false,
-    }
-}
-
-fn cursor_merge(
-    candidate: ReplicationScanCursor,
-    current: ReplicationScanCursor,
-) -> ReplicationScanCursor {
-    if cursor_newer(&candidate, &current) {
-        candidate
-    } else {
-        ReplicationScanCursor {
-            next_due_ms: match (candidate.next_due_ms, current.next_due_ms) {
-                (Some(candidate), Some(current)) => Some(candidate.min(current)),
-                (Some(candidate), None) => Some(candidate),
-                (None, Some(current)) => Some(current),
-                (None, None) => None,
-            },
-            ..current
-        }
-    }
-}
-
-/// Moves the stored scan cursor forward; an older candidate only lowers its next due time.
+/// What follows a stored relationship status.
 #[derive(Debug, PartialEq)]
-pub(super) struct AdvanceCursorOperation {
-    candidate: ReplicationScanCursor,
-    writing: bool,
-}
-
-impl AdvanceCursorOperation {
-    pub(super) fn new(candidate: ReplicationScanCursor) -> Self {
-        Self {
-            candidate,
-            writing: false,
-        }
-    }
-}
-
-impl Operation for AdvanceCursorOperation {
-    type Output = ();
-    type Error = BlobQueueError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Turn<()> {
-        Ok(Next::Call(cursor_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        if self.writing {
-            result.done()?;
-            return Ok(Next::Done(()));
-        }
-        let (current, valid) = match result.value()? {
-            None => (ReplicationScanCursor::default(), true),
-            Some(value) => match postcard::from_bytes(value.as_ref()) {
-                Ok(cursor) => (cursor, true),
-                Err(_) => (ReplicationScanCursor::default(), false),
-            },
-        };
-        let merged = cursor_merge(std::mem::take(&mut self.candidate), current.clone());
-        if valid && merged == current {
-            return Ok(Next::Done(()));
-        }
-        let value = postcard::to_allocvec(&merged).map_err(ConversionError::from)?;
-        self.writing = true;
-        let row = (NODE_STATE_KEYSPACE, cursor_key(), value.into());
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
+enum AfterStore {
+    Finish(JobResult),
+    /// The failure path goes on after a refused plaintext copy failed the relationship.
+    Failure(Option<ReplicationFailure>, String),
 }
 
 /// A job found under a key that is not its own, while its canonical row is looked at.
@@ -1460,234 +1525,54 @@ struct RepairRow {
     canonical: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq)]
-enum ScanStep {
-    Cursor,
-    Page,
-    Dropped,
-    Canonical(Box<RepairRow>),
-    /// The repaired row is written; the old key goes next.
-    Written(Box<RepairRow>),
-    /// The old key is gone; the job goes on under its canonical key.
-    Moved(Box<(Vec<u8>, BlobJobRecord)>),
-    Refreshed(Box<(Vec<u8>, BlobJobRecord)>),
+pub(super) fn mark_failure(relationship: &mut SyncRelationship, error: &str) {
+    relationship.status.last_error = Some(error.to_string());
+    relationship.status.counters.failures = relationship.status.counters.failures.saturating_add(1);
+    relationship.status.counters.consecutive_failures = relationship
+        .status
+        .counters
+        .consecutive_failures
+        .saturating_add(1);
 }
 
-/// Reads one page of the job queue after the stored cursor, repairs rows under foreign keys and
-/// collects the jobs due now.
-#[derive(Debug, PartialEq)]
-pub(super) struct ScanJobsOperation {
+pub(super) fn mark_progress(
+    relationship: &mut SyncRelationship,
+    (replicated, bytes): (u64, u64),
     now_ms: u64,
-    limit: usize,
-    step: ScanStep,
-    cursor: ReplicationScanCursor,
-    rows: VecDeque<(Key, Value)>,
-    next_start: Option<Key>,
-    page_empty: bool,
-    last_key: Option<Vec<u8>>,
-    jobs: Vec<Job>,
-    next_due_ms: Option<u64>,
-    canonical_changed: bool,
-    /// The scan meets each key once; only after a key repair may a job already be taken.
-    repaired: bool,
+) {
+    relationship.status.last_synced_at =
+        Some(SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms));
+    relationship.status.counters.versions_synced = relationship
+        .status
+        .counters
+        .versions_synced
+        .saturating_add(replicated);
+    relationship.status.counters.bytes_synced = relationship
+        .status
+        .counters
+        .bytes_synced
+        .saturating_add(bytes);
 }
 
-impl ScanJobsOperation {
-    pub(super) fn new(now_ms: u64, limit: usize) -> Self {
-        Self {
-            now_ms,
-            limit,
-            step: ScanStep::Cursor,
-            cursor: ReplicationScanCursor::default(),
-            rows: VecDeque::new(),
-            next_start: None,
-            page_empty: false,
-            last_key: None,
-            jobs: Vec::new(),
-            next_due_ms: None,
-            canonical_changed: false,
-            repaired: false,
-        }
-    }
-
-    fn call(&mut self, step: ScanStep, call: IoCall) -> Turn<BlobJobScan> {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn delete_call(key: Vec<u8>) -> IoCall {
-        let row = (REPLICATION_JOB_KEYSPACE, ByteView::from(key));
-        IoCall::Delete(vec![row])
-    }
-
-    fn scan(
-        &mut self,
-        has_more_due: bool,
-        next_cursor: ReplicationScanCursor,
-    ) -> Turn<BlobJobScan> {
-        Ok(Next::Done(BlobJobScan {
-            next_cursor,
-            generation: self.cursor.generation,
-            jobs: std::mem::take(&mut self.jobs),
-            has_more_due,
-            next_due_ms: self.next_due_ms,
-        }))
-    }
-
-    fn next_row(&mut self) -> Turn<BlobJobScan> {
-        while let Some((key, value)) = self.rows.pop_front() {
-            let key = key.to_vec();
-            self.last_key = Some(key.clone());
-            let job = match BlobJobRecord::from_bytes(&value) {
-                Ok(job) => job,
-                Err(error) => {
-                    warn!(error = %error, key = ?key, "Deleting malformed blob replication job");
-                    return self.call(ScanStep::Dropped, Self::delete_call(key));
-                }
-            };
-            let canonical = blob_job_key(&job)?.to_vec();
-            if canonical != key {
-                self.repaired = true;
-                warn!(key = ?key, "Repairing blob replication job stored under non-canonical key");
-                let read = read_row(REPLICATION_JOB_KEYSPACE, canonical.clone());
-                let row = RepairRow {
-                    key,
-                    job,
-                    canonical,
-                };
-                return self.call(ScanStep::Canonical(Box::new(row)), read);
-            }
-            if self.canonical_changed {
-                let read = read_row(REPLICATION_JOB_KEYSPACE, canonical);
-                return self.call(ScanStep::Refreshed(Box::new((key, job))), read);
-            }
-            if let Some(done) = self.take_job(key, job) {
-                return done;
-            }
-        }
-        if let Some(next) = self.next_start.take() {
-            let cursor = ReplicationScanCursor {
-                generation: self.cursor.generation,
-                after: Some(next.to_vec()),
-                next_due_ms: self.next_due_ms,
-            };
-            return self.scan(true, cursor);
-        }
-        let generation = match self.page_empty && self.cursor.after.is_none() {
-            true => self.cursor.generation,
-            false => self.cursor.generation.saturating_add(1),
-        };
-        let cursor = ReplicationScanCursor {
-            generation,
-            after: None,
-            next_due_ms: self.next_due_ms,
-        };
-        self.scan(false, cursor)
-    }
-
-    /// Notes a job that is not due, or takes a due one; a full batch ends the scan.
-    fn take_job(&mut self, key: Vec<u8>, job: BlobJobRecord) -> Option<Turn<BlobJobScan>> {
-        if job.due_at_ms == PARKED_DUE {
-            return None;
-        }
-        if job.due_at_ms > self.now_ms {
-            self.next_due_ms = min_due_at(self.next_due_ms, job.due_at_ms);
-            return None;
-        }
-        if !merge_due_job(&mut self.jobs, key, job, (self.repaired, self.limit)) {
-            return None;
-        }
-        let cursor = ReplicationScanCursor {
-            generation: self.cursor.generation,
-            after: self.last_key.take(),
-            next_due_ms: self.next_due_ms,
-        };
-        Some(self.scan(true, cursor))
-    }
-
-    fn continue_with(&mut self, key: Vec<u8>, job: BlobJobRecord) -> Turn<BlobJobScan> {
-        match self.take_job(key, job) {
-            Some(done) => done,
-            None => self.next_row(),
-        }
-    }
-
-    fn canonical_read(&mut self, row: RepairRow, value: Option<Value>) -> Turn<BlobJobScan> {
-        let existing = (value.as_deref())
-            .map(BlobJobRecord::from_bytes)
-            .transpose()?;
-        if let Some(existing) = existing.filter(|existing| blob_job_preferred(existing, &row.job)) {
-            let delete = Self::delete_call(row.key);
-            return self.call(ScanStep::Moved(Box::new((row.canonical, existing))), delete);
-        }
-        let write = blob_job_entry(&row.job)?;
-        self.call(ScanStep::Written(Box::new(row)), IoCall::Write(vec![write]))
-    }
+pub(super) fn mark_success(relationship: &mut SyncRelationship, synced: (u64, u64), now_ms: u64) {
+    mark_progress(relationship, synced, now_ms);
+    relationship.status.last_error = None;
+    relationship.status.counters.consecutive_failures = 0;
 }
 
-impl Operation for ScanJobsOperation {
-    type Output = BlobJobScan;
-    type Error = BlobQueueError;
-
-    fn first(&mut self) -> Turn<BlobJobScan> {
-        Ok(Next::Call(cursor_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<BlobJobScan> {
-        match std::mem::replace(&mut self.step, ScanStep::Dropped) {
-            ScanStep::Cursor => {
-                self.cursor = (result.value()?)
-                    .and_then(|value| postcard::from_bytes(value.as_ref()).ok())
-                    .unwrap_or_default();
-                // A pass from the start drops the last pass's due time, which may be past.
-                let from_start = self.cursor.after.is_none();
-                self.next_due_ms = self.cursor.next_due_ms.filter(|_| !from_start);
-                let page = IoCall::Page {
-                    space: REPLICATION_JOB_KEYSPACE,
-                    prefix: Key::from(Vec::new()),
-                    after: self.cursor.after.clone().map(ByteView::from),
-                    limit: PAGE_RECORDS,
-                };
-                self.call(ScanStep::Page, page)
-            }
-            ScanStep::Page => {
-                let (rows, next) = result.page()?;
-                self.page_empty = rows.is_empty();
-                self.rows = rows.into();
-                self.next_start = next;
-                self.next_row()
-            }
-            ScanStep::Dropped => {
-                result.done()?;
-                self.next_row()
-            }
-            ScanStep::Canonical(row) => self.canonical_read(*row, result.value()?),
-            ScanStep::Written(row) => {
-                result.done()?;
-                let RepairRow {
-                    key,
-                    job,
-                    canonical,
-                } = *row;
-                self.canonical_changed = true;
-                self.jobs.retain(|(existing, _)| *existing != canonical);
-                let delete = Self::delete_call(key);
-                self.call(ScanStep::Moved(Box::new((canonical, job))), delete)
-            }
-            ScanStep::Moved(moved) => {
-                result.done()?;
-                let (key, job) = *moved;
-                self.continue_with(key, job)
-            }
-            ScanStep::Refreshed(row) => {
-                let (key, job) = *row;
-                let job = match result.value()? {
-                    Some(value) => BlobJobRecord::from_bytes(&value)?,
-                    None => job,
-                };
-                self.continue_with(key, job)
-            }
-        }
+pub(super) fn job_source_auth<'a>(
+    job: &'a BlobJobRecord,
+    creator: &'a AuthContext,
+) -> &'a AuthContext {
+    if job.reference_advance.is_some()
+        && job
+            .origin
+            .as_ref()
+            .is_some_and(|origin| origin.hop_count == 0)
+    {
+        &job.input.auth_context
+    } else {
+        creator
     }
 }
 
@@ -1721,6 +1606,121 @@ pub(super) fn reschedule_call(
         ByteView::from(next_job.to_bytes()?),
     );
     Ok((IoCall::Write(vec![row]), due_at_ms))
+}
+
+fn cursor_key() -> Key {
+    ByteView::from(REPLICATION_CURSOR_KEY.to_vec())
+}
+
+fn cursor_read() -> IoCall {
+    read_row(NODE_STATE_KEYSPACE, cursor_key())
+}
+
+/// The stable failure category of a scope-level error. Only a peer rejection
+/// carries one through; everything else is retryable.
+fn scope_failure(error: &ReplicateScopeError) -> ReplicationFailure {
+    error.failure()
+}
+
+/// The event of a finished or failed sync of `relationship`; `None` without a source bucket.
+fn sync_event(
+    relationship: &SyncRelationship,
+    group_id: GroupId,
+    versions_synced: u64,
+    error: Option<&str>,
+    (now_ms, event_id): (u64, Ulid),
+) -> Option<WatchEvent> {
+    let bucket = relationship.source.bucket()?;
+    let node_id = relationship.source.node_id;
+    let (kind, detail) = match error {
+        Some(error) => (
+            WatchEventKind::SyncFailed,
+            WatchEventDetail::SyncFailed {
+                group_id,
+                node_id,
+                bucket: bucket.to_string(),
+                relationship_id: relationship.id,
+                error: error.to_string(),
+            },
+        ),
+        None => (
+            WatchEventKind::SyncCompleted,
+            WatchEventDetail::SyncCompleted {
+                group_id,
+                node_id,
+                bucket: bucket.to_string(),
+                relationship_id: relationship.id,
+                versions_synced,
+            },
+        ),
+    };
+    Some(WatchEvent {
+        event_id,
+        realm_id: relationship.source.realm_id,
+        kind,
+        path: watch_resource_path(
+            group_id,
+            node_id,
+            bucket,
+            relationship.source.key_prefix().unwrap_or_default(),
+        ),
+        actor: relationship.created_by,
+        occurred_at_ms: now_ms,
+        detail,
+    })
+}
+
+fn relationship_bucket<'a>(
+    job: &BlobJobRecord,
+    relationship: &'a SyncRelationship,
+    relationship_id: Ulid,
+) -> Result<&'a str, BlobJobOutcome> {
+    if relationship.state != SyncState::Enabled {
+        info!(
+            %relationship_id,
+            state = ?relationship.state,
+            "Skipping replication job for disabled sync relationship"
+        );
+        return Err(BlobJobOutcome::Retired);
+    }
+    if job.reference_advance.is_some()
+        && relationship.mode != SyncMode::Reference
+        && relationship.reference_handling != ReferenceHandling::Preserve
+    {
+        return Err(BlobJobOutcome::Failed);
+    }
+    relationship.source.bucket().ok_or(BlobJobOutcome::Failed)
+}
+
+fn cursor_newer(candidate: &ReplicationScanCursor, current: &ReplicationScanCursor) -> bool {
+    if candidate.generation != current.generation {
+        return candidate.generation > current.generation;
+    }
+    match (&candidate.after, &current.after) {
+        (Some(candidate), Some(current)) => candidate > current,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => false,
+    }
+}
+
+fn cursor_merge(
+    candidate: ReplicationScanCursor,
+    current: ReplicationScanCursor,
+) -> ReplicationScanCursor {
+    if cursor_newer(&candidate, &current) {
+        candidate
+    } else {
+        ReplicationScanCursor {
+            next_due_ms: match (candidate.next_due_ms, current.next_due_ms) {
+                (Some(candidate), Some(current)) => Some(candidate.min(current)),
+                (Some(candidate), None) => Some(candidate),
+                (None, Some(current)) => Some(current),
+                (None, None) => None,
+            },
+            ..current
+        }
+    }
 }
 
 #[cfg(test)]

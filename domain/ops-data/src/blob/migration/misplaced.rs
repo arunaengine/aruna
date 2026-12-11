@@ -41,6 +41,12 @@ const COUNT_PAGE: usize = 256;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
 
+/// Entries one rename preview page shows by default and at most.
+pub const DEFAULT_PAGE: usize = 100;
+pub const MAX_PAGE: usize = 1000;
+/// Index rows one storage read returns, so other requests go on between the reads.
+const INDEX_PAGE: usize = 1024;
+
 /// Versions under a prefix that are not where the rules place a new write of their key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Misplaced {
@@ -55,23 +61,78 @@ pub struct Misplaced {
     pub withheld: u64,
 }
 
-/// A version the count still has to look at.
-#[derive(Debug, PartialEq)]
-struct CountRow {
-    key: VersionKey,
-    plain: Option<PlainTarget>,
-    source: BlobLocationKey,
-    target: (BackendRef, EncodingClass),
+/// Decides per key what a rename plan shows, or counts as writable.
+pub trait KeyRule: Send + std::fmt::Debug + PartialEq + 'static {
+    fn allows(&self, key: &str) -> bool;
 }
 
+/// Every key.
 #[derive(Debug, PartialEq)]
-enum CountStep {
-    Encryption,
-    Routing,
-    Page,
-    Broken(CountRow),
-    Location(CountRow),
-    Linked(VersionKey),
+pub struct AnyKey;
+
+impl KeyRule for AnyKey {
+    fn allows(&self, _key: &str) -> bool {
+        true
+    }
+}
+
+/// The keys the caller holds `permission` on.
+#[derive(Debug, PartialEq)]
+pub struct AccessRule {
+    access: Arc<BucketAccess>,
+    permission: Permission,
+}
+
+impl AccessRule {
+    pub fn new(access: Arc<BucketAccess>, permission: Permission) -> Self {
+        Self { access, permission }
+    }
+}
+
+impl KeyRule for AccessRule {
+    fn allows(&self, key: &str) -> bool {
+        self.access.allows(Some(key), &self.permission)
+    }
+}
+
+/// What a rename of a rule's files would do, as far as the caller may read their keys.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RenamePlan {
+    /// Files an earlier pattern named for their version, and their bytes.
+    pub files: u64,
+    pub bytes: u64,
+    /// Of them, files whose copy passes through the node unless the provider keeps a version.
+    pub streamed_files: u64,
+    pub streamed_bytes: u64,
+    /// Of them, files whose new name another file of the rule already holds.
+    pub taken_files: u64,
+    /// Of them, files the caller may not write; they keep their name.
+    pub withheld_files: u64,
+    /// The rule's other files, which keep their name.
+    pub unchanged_files: u64,
+    pub unchanged_bytes: u64,
+    /// Always `true`: the plan covers every file of the rule.
+    pub complete: bool,
+}
+
+/// The plan of a rename and one page of the files it renames.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RenamePage {
+    pub plan: RenamePlan,
+    /// The old and the new path, and whether the caller may write the key.
+    pub entries: Vec<(String, String, bool)>,
+    /// The index row of the last listed file, after which the next page starts.
+    pub next: Option<Vec<u8>>,
+}
+
+/// Which files of a rename plan are listed.
+#[derive(Debug, Default, PartialEq)]
+pub struct RenameQuery {
+    /// Only keys holding this text count.
+    pub filter: Option<String>,
+    /// The index row to list after.
+    pub after: Option<Vec<u8>>,
+    pub limit: usize,
 }
 
 /// Counts what a move of `prefix` would move, with the move's own skips: an encrypted bucket
@@ -89,6 +150,70 @@ pub struct CountMisplacedOperation {
     seen: usize,
     scanned: usize,
     misplaced: Misplaced,
+}
+
+#[derive(Debug, PartialEq)]
+enum CountStep {
+    Encryption,
+    Routing,
+    Page,
+    Broken(CountRow),
+    Location(CountRow),
+    Linked(VersionKey),
+}
+
+impl Operation for CountMisplacedOperation {
+    type Output = Misplaced;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<Misplaced> {
+        Ok(Next::Call(encryption_read(&self.bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Misplaced> {
+        match std::mem::replace(&mut self.step, CountStep::Page) {
+            CountStep::Encryption => {
+                if is_encrypted(result.value()?)? {
+                    return self.finish();
+                }
+                self.step = CountStep::Routing;
+                let call = routing_call(self.routing.clone(), &self.bucket);
+                Ok(Next::Call(call))
+            }
+            CountStep::Routing => {
+                self.snapshot = routing_result(result)?;
+                match self.snapshot {
+                    Some(_) => self.read_page(),
+                    None => self.finish(),
+                }
+            }
+            CountStep::Page => {
+                let (rows, more) = result.page()?;
+                self.rows = rows.into();
+                self.more = more;
+                self.next_row()
+            }
+            CountStep::Broken(row) => match result.value()? {
+                Some(_) => self.next_row(),
+                None => {
+                    let read = read_row(BLOB_LOCATIONS_KEYSPACE, row.source.to_bytes());
+                    self.step = CountStep::Location(row);
+                    Ok(Next::Call(read))
+                }
+            },
+            CountStep::Location(row) => self.location_read(row, result.value()?),
+            CountStep::Linked(key) => {
+                let row = result.value()?;
+                let row = (row.as_deref())
+                    .map(ImportedObject::from_bytes)
+                    .transpose()?;
+                match row.is_some_and(|row| row.version_id == key.version_id) {
+                    true => self.next_row(),
+                    false => self.counted(),
+                }
+            }
+        }
+    }
 }
 
 impl CountMisplacedOperation {
@@ -223,142 +348,26 @@ impl CountMisplacedOperation {
     }
 }
 
-fn no_routing() -> MigrationError {
-    MigrationError::Failed("the move has no routing".to_string())
-}
-
-impl Operation for CountMisplacedOperation {
-    type Output = Misplaced;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<Misplaced> {
-        Ok(Next::Call(encryption_read(&self.bucket)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Misplaced> {
-        match std::mem::replace(&mut self.step, CountStep::Page) {
-            CountStep::Encryption => {
-                if is_encrypted(result.value()?)? {
-                    return self.finish();
-                }
-                self.step = CountStep::Routing;
-                let call = routing_call(self.routing.clone(), &self.bucket);
-                Ok(Next::Call(call))
-            }
-            CountStep::Routing => {
-                self.snapshot = routing_result(result)?;
-                match self.snapshot {
-                    Some(_) => self.read_page(),
-                    None => self.finish(),
-                }
-            }
-            CountStep::Page => {
-                let (rows, more) = result.page()?;
-                self.rows = rows.into();
-                self.more = more;
-                self.next_row()
-            }
-            CountStep::Broken(row) => match result.value()? {
-                Some(_) => self.next_row(),
-                None => {
-                    let read = read_row(BLOB_LOCATIONS_KEYSPACE, row.source.to_bytes());
-                    self.step = CountStep::Location(row);
-                    Ok(Next::Call(read))
-                }
-            },
-            CountStep::Location(row) => self.location_read(row, result.value()?),
-            CountStep::Linked(key) => {
-                let row = result.value()?;
-                let row = (row.as_deref())
-                    .map(ImportedObject::from_bytes)
-                    .transpose()?;
-                match row.is_some_and(|row| row.version_id == key.version_id) {
-                    true => self.next_row(),
-                    false => self.counted(),
-                }
-            }
-        }
-    }
-}
-
-/// Entries one rename preview page shows by default and at most.
-pub const DEFAULT_PAGE: usize = 100;
-pub const MAX_PAGE: usize = 1000;
-/// Index rows one storage read returns, so other requests go on between the reads.
-const INDEX_PAGE: usize = 1024;
-
-/// Decides per key what a rename plan shows, or counts as writable.
-pub trait KeyRule: Send + std::fmt::Debug + PartialEq + 'static {
-    fn allows(&self, key: &str) -> bool;
-}
-
-/// Every key.
+/// Plans a rename of `rule`'s files from the rule's own index in one pass, without asking
+/// the provider, and lists up to `limit` of them in path order after the row `after`, each
+/// checked against its version. Keys `readable` refuses are left out.
 #[derive(Debug, PartialEq)]
-pub struct AnyKey;
-
-impl KeyRule for AnyKey {
-    fn allows(&self, _key: &str) -> bool {
-        true
-    }
-}
-
-/// The keys the caller holds `permission` on.
-#[derive(Debug, PartialEq)]
-pub struct AccessRule {
-    access: Arc<BucketAccess>,
-    permission: Permission,
-}
-
-impl AccessRule {
-    pub fn new(access: Arc<BucketAccess>, permission: Permission) -> Self {
-        Self { access, permission }
-    }
-}
-
-impl KeyRule for AccessRule {
-    fn allows(&self, key: &str) -> bool {
-        self.access.allows(Some(key), &self.permission)
-    }
-}
-
-/// What a rename of a rule's files would do, as far as the caller may read their keys.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RenamePlan {
-    /// Files an earlier pattern named for their version, and their bytes.
-    pub files: u64,
-    pub bytes: u64,
-    /// Of them, files whose copy passes through the node unless the provider keeps a version.
-    pub streamed_files: u64,
-    pub streamed_bytes: u64,
-    /// Of them, files whose new name another file of the rule already holds.
-    pub taken_files: u64,
-    /// Of them, files the caller may not write; they keep their name.
-    pub withheld_files: u64,
-    /// The rule's other files, which keep their name.
-    pub unchanged_files: u64,
-    pub unchanged_bytes: u64,
-    /// Always `true`: the plan covers every file of the rule.
-    pub complete: bool,
-}
-
-/// The plan of a rename and one page of the files it renames.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RenamePage {
-    pub plan: RenamePlan,
-    /// The old and the new path, and whether the caller may write the key.
-    pub entries: Vec<(String, String, bool)>,
-    /// The index row of the last listed file, after which the next page starts.
-    pub next: Option<Vec<u8>>,
-}
-
-/// Which files of a rename plan are listed.
-#[derive(Debug, Default, PartialEq)]
-pub struct RenameQuery {
-    /// Only keys holding this text count.
-    pub filter: Option<String>,
-    /// The index row to list after.
-    pub after: Option<Vec<u8>>,
-    pub limit: usize,
+pub struct RenamePageOperation<R, W> {
+    routing: NodeRouting,
+    rule: BackendImport,
+    readable: R,
+    writable: W,
+    query: RenameQuery,
+    step: PlanStep,
+    snapshot: Option<RoutingSnapshot>,
+    earlier: Earlier,
+    native: bool,
+    index: PrefixPages,
+    candidates: Vec<Candidate>,
+    keys: Vec<VersionKey>,
+    places: Vec<(usize, PlainTarget)>,
+    renames: Vec<(String, ImportedObject, String)>,
+    page: RenamePage,
 }
 
 /// An index row a rename may touch.
@@ -383,26 +392,47 @@ enum PlanStep {
     Taken,
 }
 
-/// Plans a rename of `rule`'s files from the rule's own index in one pass, without asking
-/// the provider, and lists up to `limit` of them in path order after the row `after`, each
-/// checked against its version. Keys `readable` refuses are left out.
-#[derive(Debug, PartialEq)]
-pub struct RenamePageOperation<R, W> {
-    routing: NodeRouting,
-    rule: BackendImport,
-    readable: R,
-    writable: W,
-    query: RenameQuery,
-    step: PlanStep,
-    snapshot: Option<RoutingSnapshot>,
-    earlier: Earlier,
-    native: bool,
-    index: PrefixPages,
-    candidates: Vec<Candidate>,
-    keys: Vec<VersionKey>,
-    places: Vec<(usize, PlainTarget)>,
-    renames: Vec<(String, ImportedObject, String)>,
-    page: RenamePage,
+impl<R: KeyRule, W: KeyRule> Operation for RenamePageOperation<R, W> {
+    type Output = RenamePage;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<RenamePage> {
+        Ok(Next::Call(encryption_read(&self.rule.bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<RenamePage> {
+        match self.step {
+            PlanStep::Encryption => {
+                if is_encrypted(result.value()?)? {
+                    return self.finish();
+                }
+                let call = routing_call(self.routing.clone(), &self.rule.bucket);
+                self.call(PlanStep::Routing, call)
+            }
+            PlanStep::Routing => self.routed(routing_result(result)?),
+            PlanStep::Earlier => {
+                self.earlier = result.child::<Earlier, MigrationError>()??;
+                // Only S3 copies inside the provider; other storages pass files through the node.
+                let read = read_row(STORAGE_BACKEND_KEYSPACE, backend_key(self.rule.backend_id));
+                self.call(PlanStep::Backend, read)
+            }
+            PlanStep::Backend => {
+                let storage = result.value()?;
+                let storage = (storage.as_deref())
+                    .map(GroupStorage::from_bytes)
+                    .transpose()?;
+                self.native = storage.is_some_and(|storage| storage.kind == GroupBackendKind::S3);
+                self.read_index()
+            }
+            PlanStep::Index => {
+                let rows = self.index.take(result)?;
+                self.index_read(rows)
+            }
+            PlanStep::Versions => self.versions_read(result.values()?),
+            PlanStep::Locations => self.locations_read(result.values()?),
+            PlanStep::Taken => self.taken_read(result.values()?),
+        }
+    }
 }
 
 impl<R: KeyRule, W: KeyRule> RenamePageOperation<R, W> {
@@ -642,47 +672,17 @@ impl<R: KeyRule, W: KeyRule> RenamePageOperation<R, W> {
     }
 }
 
-impl<R: KeyRule, W: KeyRule> Operation for RenamePageOperation<R, W> {
-    type Output = RenamePage;
-    type Error = MigrationError;
+/// A version the count still has to look at.
+#[derive(Debug, PartialEq)]
+struct CountRow {
+    key: VersionKey,
+    plain: Option<PlainTarget>,
+    source: BlobLocationKey,
+    target: (BackendRef, EncodingClass),
+}
 
-    fn first(&mut self) -> Turn<RenamePage> {
-        Ok(Next::Call(encryption_read(&self.rule.bucket)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<RenamePage> {
-        match self.step {
-            PlanStep::Encryption => {
-                if is_encrypted(result.value()?)? {
-                    return self.finish();
-                }
-                let call = routing_call(self.routing.clone(), &self.rule.bucket);
-                self.call(PlanStep::Routing, call)
-            }
-            PlanStep::Routing => self.routed(routing_result(result)?),
-            PlanStep::Earlier => {
-                self.earlier = result.child::<Earlier, MigrationError>()??;
-                // Only S3 copies inside the provider; other storages pass files through the node.
-                let read = read_row(STORAGE_BACKEND_KEYSPACE, backend_key(self.rule.backend_id));
-                self.call(PlanStep::Backend, read)
-            }
-            PlanStep::Backend => {
-                let storage = result.value()?;
-                let storage = (storage.as_deref())
-                    .map(GroupStorage::from_bytes)
-                    .transpose()?;
-                self.native = storage.is_some_and(|storage| storage.kind == GroupBackendKind::S3);
-                self.read_index()
-            }
-            PlanStep::Index => {
-                let rows = self.index.take(result)?;
-                self.index_read(rows)
-            }
-            PlanStep::Versions => self.versions_read(result.values()?),
-            PlanStep::Locations => self.locations_read(result.values()?),
-            PlanStep::Taken => self.taken_read(result.values()?),
-        }
-    }
+fn no_routing() -> MigrationError {
+    MigrationError::Failed("the move has no routing".to_string())
 }
 
 /// The key an index row keeps its file at, the file's path and the record.

@@ -27,6 +27,16 @@ use aruna_core::replication_protocol::VersionReplicationManifest;
 use aruna_core::structs::storage::replication_queue::BlobJobRecord;
 use aruna_core::structs::storage::replication_queue::ReplicateScopeTarget;
 
+type Step = Result<Next<Vec<Built>>, BuildError>;
+
+/// Queued member jobs of one bucket, member and publication.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildInput {
+    pub bucket: String,
+    pub publication: Publication,
+    pub jobs: Vec<BlobJobRecord>,
+}
+
 /// What a page does with one queued job.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Built {
@@ -61,16 +71,6 @@ impl From<IoError> for BuildError {
     }
 }
 
-type Step = Result<Next<Vec<Built>>, BuildError>;
-
-/// Queued member jobs of one bucket, member and publication.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildInput {
-    pub bucket: String,
-    pub publication: Publication,
-    pub jobs: Vec<BlobJobRecord>,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct PageBuildOperation {
     input: BuildInput,
@@ -79,6 +79,23 @@ pub struct PageBuildOperation {
     heads: Vec<Option<CurrentVersionPointer>>,
     /// The root digests read, in read order, once the rows were taken.
     roots: Option<Vec<[u8; 32]>>,
+}
+
+impl Operation for PageBuildOperation {
+    type Output = Vec<Built>;
+    type Error = BuildError;
+
+    fn first(&mut self) -> Step {
+        Ok(Next::Call(IoCall::Read(self.rows()?)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        let values = result.values()?;
+        match self.roots.take() {
+            Some(digests) => self.accept_roots(digests, values),
+            None => self.accept_rows(values),
+        }
+    }
 }
 
 impl PageBuildOperation {
@@ -252,21 +269,4 @@ pub(crate) fn reference_manifest(
         version_hop: version.hop,
         sync_source: Some((bucket, key.clone())),
     })
-}
-
-impl Operation for PageBuildOperation {
-    type Output = Vec<Built>;
-    type Error = BuildError;
-
-    fn first(&mut self) -> Step {
-        Ok(Next::Call(IoCall::Read(self.rows()?)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        let values = result.values()?;
-        match self.roots.take() {
-            Some(digests) => self.accept_roots(digests, values),
-            None => self.accept_rows(values),
-        }
-    }
 }

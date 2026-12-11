@@ -58,12 +58,6 @@ pub(super) fn older_candidates(
         .collect()
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) enum OlderStage {
-    Event(MetadataMaterializationRecord),
-    Prune,
-}
-
 // An unadvanced, live job for an earlier event of the same document must run
 // first, so this one waits for the next batch. Orphan jobs met on the way are deleted.
 #[derive(Debug, PartialEq)]
@@ -72,22 +66,10 @@ pub(super) struct OlderJobOperation {
     pub(super) stage: OlderStage,
 }
 
-impl OlderJobOperation {
-    pub(super) fn new(pending: Vec<MetadataMaterializationRecord>) -> Self {
-        Self {
-            pending: pending.into(),
-            stage: OlderStage::Prune,
-        }
-    }
-
-    pub(super) fn check(&mut self) -> MaterializationTurn<bool> {
-        let Some(pending) = self.pending.pop_front() else {
-            return Ok(Next::Done(false));
-        };
-        let read = event_read(pending.document_id, pending.event_id);
-        self.stage = OlderStage::Event(pending);
-        Ok(Next::Call(IoCall::Read(vec![read])))
-    }
+#[derive(Debug, PartialEq)]
+pub(super) enum OlderStage {
+    Event(MetadataMaterializationRecord),
+    Prune,
 }
 
 impl Operation for OlderJobOperation {
@@ -127,11 +109,40 @@ impl Operation for OlderJobOperation {
     }
 }
 
+impl OlderJobOperation {
+    pub(super) fn new(pending: Vec<MetadataMaterializationRecord>) -> Self {
+        Self {
+            pending: pending.into(),
+            stage: OlderStage::Prune,
+        }
+    }
+
+    pub(super) fn check(&mut self) -> MaterializationTurn<bool> {
+        let Some(pending) = self.pending.pop_front() else {
+            return Ok(Next::Done(false));
+        };
+        let read = event_read(pending.document_id, pending.event_id);
+        self.stage = OlderStage::Event(pending);
+        Ok(Next::Call(IoCall::Read(vec![read])))
+    }
+}
+
+/// Applies one job's event to the graph store, marks its Git snapshot for the capture drain and
+/// projects its IRI and data link rows, all left for the finish transaction to store. An event that
+/// fails is rescheduled or parked; a terminal failure finishes with a failed status.
 #[derive(Debug, PartialEq)]
-pub(super) struct MaterializedCreateEvent {
-    pub(super) raw_revision: Option<MetadataRawRevision>,
-    pub(super) raw_state_write: (&'static str, ByteView, ByteView),
-    pub(super) validation_write: Option<(&'static str, ByteView, ByteView)>,
+pub(super) struct MaterializationJobOperation {
+    pub(super) job_key: Vec<u8>,
+    pub(super) job: MetadataMaterializationRecord,
+    pub(super) status: Option<MaterializationStatusRecord>,
+    pub(super) cache: RawStateCache,
+    pub(super) node: GitNode,
+    pub(super) event: Option<MetadataEventRecord>,
+    pub(super) now_ms: u64,
+    pub(super) apply_started_ms: u64,
+    pub(super) craqle_elapsed: Duration,
+    pub(super) capture: Option<CaptureMark>,
+    pub(super) stage: JobStage,
 }
 
 #[derive(Debug, PartialEq)]
@@ -153,22 +164,100 @@ pub(super) enum JobStage {
     Project(Box<MaterializedCreateEvent>),
 }
 
-/// Applies one job's event to the graph store, marks its Git snapshot for the capture drain and
-/// projects its IRI and data link rows, all left for the finish transaction to store. An event that
-/// fails is rescheduled or parked; a terminal failure finishes with a failed status.
 #[derive(Debug, PartialEq)]
-pub(super) struct MaterializationJobOperation {
-    pub(super) job_key: Vec<u8>,
-    pub(super) job: MetadataMaterializationRecord,
-    pub(super) status: Option<MaterializationStatusRecord>,
-    pub(super) cache: RawStateCache,
-    pub(super) node: GitNode,
-    pub(super) event: Option<MetadataEventRecord>,
-    pub(super) now_ms: u64,
-    pub(super) apply_started_ms: u64,
-    pub(super) craqle_elapsed: Duration,
-    pub(super) capture: Option<CaptureMark>,
-    pub(super) stage: JobStage,
+pub(super) struct MaterializedCreateEvent {
+    pub(super) raw_revision: Option<MetadataRawRevision>,
+    pub(super) raw_state_write: (&'static str, ByteView, ByteView),
+    pub(super) validation_write: Option<(&'static str, ByteView, ByteView)>,
+}
+
+impl Operation for MaterializationJobOperation {
+    type Output = ProcessedMaterializationJob;
+    type Error = MetadataMaterializationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> MaterializationTurn<ProcessedMaterializationJob> {
+        let read = event_read(self.job.document_id, self.job.event_id);
+        Ok(Next::Call(IoCall::Read(vec![read])))
+    }
+
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<ProcessedMaterializationJob> {
+        match std::mem::replace(&mut self.stage, JobStage::Removed) {
+            JobStage::Event => self.read(result),
+            JobStage::Removed => {
+                result.done()?;
+                self.finish(ProcessedMaterializationJob::default())
+            }
+            JobStage::Deleted => {
+                let deleted = result.child::<bool, GraphDeletedError>()?;
+                if !deleted
+                    .map_err(GraphDeletedError::into_error::<MetadataMaterializationError>)?
+                {
+                    return self.apply();
+                }
+                let message = "metadata graph was deleted before materialization".to_string();
+                let event = self.event()?;
+                let status = materialization_failure_status(
+                    &self.job,
+                    event,
+                    (message, self.job.failures),
+                    true,
+                    self.now_ms,
+                );
+                self.settled(Some(status))
+            }
+            JobStage::Render(materialized) => match graph_event(result) {
+                Ok(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
+                    let event_id = self.job.event_id;
+                    self.write_mark(*materialized, (event_id, jsonld))
+                }
+                Ok(other) => self.defer(&unexpected(other)),
+                Err(error) => self.defer(&error),
+            },
+            JobStage::Mark(materialized) => {
+                if let Err(error) = result.done() {
+                    return self.defer(&MetadataMaterializationError::from(error));
+                }
+                let event = self.event()?;
+                let checkpoint = CheckpointOperation::new(self.node.node(), event.record.clone());
+                self.stage = JobStage::Checkpoint(materialized);
+                Ok(Next::Call(IoCall::child(checkpoint)))
+            }
+            JobStage::Checkpoint(materialized) => {
+                let event = self.event()?;
+                let document_id = event.record.document_id;
+                // The next materialization of this document checks the window again.
+                match result.child::<(), CheckpointError>() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        warn!(document_id = %document_id, %error, "Metadata checkpoint failed")
+                    }
+                    Err(error) => {
+                        warn!(document_id = %document_id, %error, "Metadata checkpoint failed")
+                    }
+                }
+                let document = (document_id, event.event_id, event.record.graph_iri.clone());
+                self.stage = JobStage::Project(materialized);
+                Ok(Next::Call(IoCall::child(ProjectRowsOperation::new(
+                    document,
+                ))))
+            }
+            JobStage::Project(materialized) => {
+                match result.child::<(LinkRows, usize), MetadataIriError>() {
+                    Ok(Ok((rows, _))) => self.projected(*materialized, rows),
+                    Ok(Err(error)) => self.defer(&MetadataMaterializationError::from(error)),
+                    Err(error) => self.defer(&MetadataMaterializationError::from(error)),
+                }
+            }
+            stage => match self.applied(stage, result) {
+                Err(error) => self.apply_failed(error),
+                turn => turn,
+            },
+        }
+    }
 }
 
 impl MaterializationJobOperation {
@@ -484,95 +573,6 @@ impl MaterializationJobOperation {
         };
         let elapsed = self.craqle_elapsed;
         self.finish(ProcessedMaterializationJob::completed(completed, elapsed))
-    }
-}
-
-impl Operation for MaterializationJobOperation {
-    type Output = ProcessedMaterializationJob;
-    type Error = MetadataMaterializationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> MaterializationTurn<ProcessedMaterializationJob> {
-        let read = event_read(self.job.document_id, self.job.event_id);
-        Ok(Next::Call(IoCall::Read(vec![read])))
-    }
-
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<ProcessedMaterializationJob> {
-        match std::mem::replace(&mut self.stage, JobStage::Removed) {
-            JobStage::Event => self.read(result),
-            JobStage::Removed => {
-                result.done()?;
-                self.finish(ProcessedMaterializationJob::default())
-            }
-            JobStage::Deleted => {
-                let deleted = result.child::<bool, GraphDeletedError>()?;
-                if !deleted
-                    .map_err(GraphDeletedError::into_error::<MetadataMaterializationError>)?
-                {
-                    return self.apply();
-                }
-                let message = "metadata graph was deleted before materialization".to_string();
-                let event = self.event()?;
-                let status = materialization_failure_status(
-                    &self.job,
-                    event,
-                    (message, self.job.failures),
-                    true,
-                    self.now_ms,
-                );
-                self.settled(Some(status))
-            }
-            JobStage::Render(materialized) => match graph_event(result) {
-                Ok(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
-                    let event_id = self.job.event_id;
-                    self.write_mark(*materialized, (event_id, jsonld))
-                }
-                Ok(other) => self.defer(&unexpected(other)),
-                Err(error) => self.defer(&error),
-            },
-            JobStage::Mark(materialized) => {
-                if let Err(error) = result.done() {
-                    return self.defer(&MetadataMaterializationError::from(error));
-                }
-                let event = self.event()?;
-                let checkpoint = CheckpointOperation::new(self.node.node(), event.record.clone());
-                self.stage = JobStage::Checkpoint(materialized);
-                Ok(Next::Call(IoCall::child(checkpoint)))
-            }
-            JobStage::Checkpoint(materialized) => {
-                let event = self.event()?;
-                let document_id = event.record.document_id;
-                // The next materialization of this document checks the window again.
-                match result.child::<(), CheckpointError>() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        warn!(document_id = %document_id, %error, "Metadata checkpoint failed")
-                    }
-                    Err(error) => {
-                        warn!(document_id = %document_id, %error, "Metadata checkpoint failed")
-                    }
-                }
-                let document = (document_id, event.event_id, event.record.graph_iri.clone());
-                self.stage = JobStage::Project(materialized);
-                Ok(Next::Call(IoCall::child(ProjectRowsOperation::new(
-                    document,
-                ))))
-            }
-            JobStage::Project(materialized) => {
-                match result.child::<(LinkRows, usize), MetadataIriError>() {
-                    Ok(Ok((rows, _))) => self.projected(*materialized, rows),
-                    Ok(Err(error)) => self.defer(&MetadataMaterializationError::from(error)),
-                    Err(error) => self.defer(&MetadataMaterializationError::from(error)),
-                }
-            }
-            stage => match self.applied(stage, result) {
-                Err(error) => self.apply_failed(error),
-                turn => turn,
-            },
-        }
     }
 }
 

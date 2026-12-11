@@ -69,45 +69,11 @@ pub(super) const GROUP_SCAN_PAGE: usize = 10_000;
 
 type Document = MetadataRegistryRecord;
 
-fn config_call(realm_id: RealmId) -> IoCall {
-    IoCall::child(GetConfigOperation::new(realm_id))
-}
-
-fn config_answer(result: IoResult) -> Result<RealmConfigDocument, SyncRefusal> {
-    let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-    config.map_err(|error| {
-        config_unavailable(&error);
-        SyncRefusal::Unavailable
-    })
-}
-
-fn node_ids(ids: NodeRealm) -> Result<(NodeId, RealmId), SyncRefusal> {
-    ids.ok_or(SyncRefusal::Unavailable)
-}
-
-/// The caller a device's token stands for, once the realm config binds the device to it.
-fn peer_caller(
-    result: IoResult,
-    config: &RealmConfigDocument,
-    (peer, realm_id): (NodeId, RealmId),
-) -> Result<AuthContext, SyncRefusal> {
-    let checked = result.child::<AuthContext, PeerAuthRefusal>()?;
-    let auth = checked.map_err(|refusal| match refusal {
-        PeerAuthRefusal::Unauthorized => SyncRefusal::Unauthorized,
-        PeerAuthRefusal::Unavailable(_) => SyncRefusal::Unavailable,
-    })?;
-    // The documents are this realm's own; nothing about another realm is served.
-    if auth.realm_id != realm_id || !peer_acts_for(config, peer, auth.user_id) {
-        return Err(SyncRefusal::Unauthorized);
-    }
-    Ok(auth)
-}
-
-fn metadata_event(result: IoResult) -> Result<MetadataEvent, SyncRefusal> {
-    match result.event()? {
-        Event::Metadata(event) => Ok(event),
-        _ => Err(SyncRefusal::Unavailable),
-    }
+/// Answers one device request with its reply message; a refusal travels in the reply.
+#[derive(Debug, PartialEq)]
+pub struct ServeDeviceOperation {
+    kind: ServeKind,
+    call: Result<IoCall, Option<MetadataTransportMessage>>,
 }
 
 /// Which request a device sent.
@@ -116,23 +82,6 @@ enum ServeKind {
     Documents,
     Graph,
     Batch,
-}
-
-/// Answers one device request with its reply message; a refusal travels in the reply.
-#[derive(Debug, PartialEq)]
-pub struct ServeDeviceOperation {
-    kind: ServeKind,
-    call: Result<IoCall, Option<MetadataTransportMessage>>,
-}
-
-impl ServeDeviceOperation {
-    fn unexpected(kind: ServeKind) -> Self {
-        let message = reject("unexpected metadata control message");
-        Self {
-            kind,
-            call: Err(Some(message)),
-        }
-    }
 }
 
 /// Serves the realm-wide documents to one of the realm's devices. A device runs no document
@@ -218,17 +167,14 @@ impl Operation for ServeDeviceOperation {
     }
 }
 
-/// What the pending call of reading the realm documents answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DocumentsStep {
-    Config,
-    Peer,
-    Rows,
-    Infos,
-    Names,
-    Groups,
-    Urls,
-    Clock,
+impl ServeDeviceOperation {
+    fn unexpected(kind: ServeKind) -> Self {
+        let message = reject("unexpected metadata control message");
+        Self {
+            kind,
+            call: Err(Some(message)),
+        }
+    }
 }
 
 /// The realm documents for one device. Realm infrastructure only, bound to the device's owner.
@@ -249,84 +195,20 @@ struct ReadDocumentsOperation {
     urls: Vec<String>,
 }
 
-type DocumentsTurn = Result<Next<RealmDocuments>, SyncRefusal>;
-
-impl ReadDocumentsOperation {
-    fn new(ids: NodeRealm, peer: NodeId, auth_token: AuthToken) -> Self {
-        Self {
-            ids,
-            peer,
-            auth_token: Some(auth_token),
-            step: DocumentsStep::Config,
-            config: None,
-            user_id: None,
-            realm_config: Vec::new(),
-            realm_authorization: None,
-            owner: None,
-            node_infos: Vec::new(),
-            displays: None,
-            groups: Vec::new(),
-            urls: Vec::new(),
-        }
-    }
-
-    fn config(&self) -> Result<&RealmConfigDocument, IoError> {
-        self.config.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn configured(&mut self, config: RealmConfigDocument) -> DocumentsTurn {
-        // Only realm infrastructure answers: a device holds no realm state to serve.
-        if !is_sync_eligible(&config, node_ids(self.ids)?.0) {
-            return Err(SyncRefusal::Unavailable);
-        }
-        self.config = Some(config);
-        self.step = DocumentsStep::Peer;
-        let token = self.auth_token.take().ok_or(SyncRefusal::Unauthorized)?;
-        Ok(Next::Call(IoCall::child(WritePeerOperation::new(
-            self.peer, token,
-        ))))
-    }
-
-    /// The realm config, its authorization, and the token subject's own user document: for a
-    /// device that is its owner by the peer check.
-    fn read_rows(&mut self, user_id: UserId) -> DocumentsTurn {
-        let realm_id = node_ids(self.ids)?.1;
-        let row = |target: DocumentTarget| {
-            let space = target.storage_keyspace();
-            (space, target.storage_key())
-        };
-        self.user_id = Some(user_id);
-        self.step = DocumentsStep::Rows;
-        Ok(Next::Call(IoCall::Read(vec![
-            row(DocumentTarget::RealmConfig { realm_id }),
-            row(DocumentTarget::RealmAuthorization { realm_id }),
-            row(DocumentTarget::User { user_id }),
-        ])))
-    }
-
-    fn management_call(&self) -> Result<IoCall, IoError> {
-        let nodes = (self.config()?.nodes.iter())
-            .filter(|node| matches!(node.kind, RealmNodeKind::Management))
-            .filter_map(|node| NodeId::from_str(&node.node_id).ok())
-            .collect();
-        Ok(IoCall::child(ManagementUrlsOperation::new(nodes)))
-    }
-
-    fn finish(&mut self, clock: AdminDocumentClock) -> DocumentsTurn {
-        let displays = self.displays.take().ok_or(IoError::Unfinished)?;
-        Ok(Next::Done(RealmDocuments {
-            realm_config: std::mem::take(&mut self.realm_config),
-            realm_authorization: self.realm_authorization.take(),
-            owner: self.owner.take(),
-            groups: std::mem::take(&mut self.groups),
-            node_infos: std::mem::take(&mut self.node_infos),
-            management_urls: std::mem::take(&mut self.urls),
-            clock,
-            node_names: displays.names,
-            node_places: displays.places,
-        }))
-    }
+/// What the pending call of reading the realm documents answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentsStep {
+    Config,
+    Peer,
+    Rows,
+    Infos,
+    Names,
+    Groups,
+    Urls,
+    Clock,
 }
+
+type DocumentsTurn = Result<Next<RealmDocuments>, SyncRefusal>;
 
 impl Operation for ReadDocumentsOperation {
     type Output = RealmDocuments;
@@ -409,7 +291,82 @@ impl Operation for ReadDocumentsOperation {
     }
 }
 
-type NodeInfos = BTreeMap<NodeId, NodeInfoDocument>;
+impl ReadDocumentsOperation {
+    fn new(ids: NodeRealm, peer: NodeId, auth_token: AuthToken) -> Self {
+        Self {
+            ids,
+            peer,
+            auth_token: Some(auth_token),
+            step: DocumentsStep::Config,
+            config: None,
+            user_id: None,
+            realm_config: Vec::new(),
+            realm_authorization: None,
+            owner: None,
+            node_infos: Vec::new(),
+            displays: None,
+            groups: Vec::new(),
+            urls: Vec::new(),
+        }
+    }
+
+    fn config(&self) -> Result<&RealmConfigDocument, IoError> {
+        self.config.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn configured(&mut self, config: RealmConfigDocument) -> DocumentsTurn {
+        // Only realm infrastructure answers: a device holds no realm state to serve.
+        if !is_sync_eligible(&config, node_ids(self.ids)?.0) {
+            return Err(SyncRefusal::Unavailable);
+        }
+        self.config = Some(config);
+        self.step = DocumentsStep::Peer;
+        let token = self.auth_token.take().ok_or(SyncRefusal::Unauthorized)?;
+        Ok(Next::Call(IoCall::child(WritePeerOperation::new(
+            self.peer, token,
+        ))))
+    }
+
+    /// The realm config, its authorization, and the token subject's own user document: for a
+    /// device that is its owner by the peer check.
+    fn read_rows(&mut self, user_id: UserId) -> DocumentsTurn {
+        let realm_id = node_ids(self.ids)?.1;
+        let row = |target: DocumentTarget| {
+            let space = target.storage_keyspace();
+            (space, target.storage_key())
+        };
+        self.user_id = Some(user_id);
+        self.step = DocumentsStep::Rows;
+        Ok(Next::Call(IoCall::Read(vec![
+            row(DocumentTarget::RealmConfig { realm_id }),
+            row(DocumentTarget::RealmAuthorization { realm_id }),
+            row(DocumentTarget::User { user_id }),
+        ])))
+    }
+
+    fn management_call(&self) -> Result<IoCall, IoError> {
+        let nodes = (self.config()?.nodes.iter())
+            .filter(|node| matches!(node.kind, RealmNodeKind::Management))
+            .filter_map(|node| NodeId::from_str(&node.node_id).ok())
+            .collect();
+        Ok(IoCall::child(ManagementUrlsOperation::new(nodes)))
+    }
+
+    fn finish(&mut self, clock: AdminDocumentClock) -> DocumentsTurn {
+        let displays = self.displays.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Done(RealmDocuments {
+            realm_config: std::mem::take(&mut self.realm_config),
+            realm_authorization: self.realm_authorization.take(),
+            owner: self.owner.take(),
+            groups: std::mem::take(&mut self.groups),
+            node_infos: std::mem::take(&mut self.node_infos),
+            management_urls: std::mem::take(&mut self.urls),
+            clock,
+            node_names: displays.names,
+            node_places: displays.places,
+        }))
+    }
+}
 
 /// The api urls the realm's management nodes published, in node-id order so repeated answers
 /// pin the same peer. A device relays its management-only routes to these.
@@ -418,11 +375,7 @@ struct ManagementUrlsOperation {
     nodes: Vec<NodeId>,
 }
 
-impl ManagementUrlsOperation {
-    fn new(nodes: Vec<NodeId>) -> Self {
-        Self { nodes }
-    }
-}
+type NodeInfos = BTreeMap<NodeId, NodeInfoDocument>;
 
 impl Operation for ManagementUrlsOperation {
     type Output = Vec<String>;
@@ -451,6 +404,12 @@ impl Operation for ManagementUrlsOperation {
     }
 }
 
+impl ManagementUrlsOperation {
+    fn new(nodes: Vec<NodeId>) -> Self {
+        Self { nodes }
+    }
+}
+
 /// The caller's own groups, as the documents this node stores. A list that fails yields
 /// nothing: one unreadable group must not cost the device the realm configuration.
 #[derive(Debug, PartialEq)]
@@ -464,42 +423,6 @@ pub(super) struct DeviceGroupsOperation {
 }
 
 type GroupsTurn = Result<Next<Vec<DeviceGroupDocuments>>, IoError>;
-
-impl DeviceGroupsOperation {
-    pub(super) fn new(user_id: UserId) -> Self {
-        Self {
-            user_id,
-            offset: 0,
-            page_len: 0,
-            queue: VecDeque::new(),
-            asked: None,
-            documents: Vec::new(),
-        }
-    }
-
-    fn page(&self) -> Next<Vec<DeviceGroupDocuments>> {
-        let list = ListGroupOperation::with_pagination(GROUP_SCAN_PAGE, self.offset);
-        Next::Call(IoCall::child(list))
-    }
-
-    fn finish(&mut self) -> GroupsTurn {
-        Ok(Next::Done(std::mem::take(&mut self.documents)))
-    }
-
-    fn advance(&mut self) -> GroupsTurn {
-        if let Some(group_id) = self.queue.pop_front() {
-            self.asked = Some(group_id);
-            let read = GetGroupOperation::new(GetGroupConfig { group_id });
-            return Ok(Next::Call(IoCall::child(read)));
-        }
-        self.asked = None;
-        if self.page_len < GROUP_SCAN_PAGE {
-            return self.finish();
-        }
-        self.offset = self.offset.saturating_add(self.page_len);
-        Ok(self.page())
-    }
-}
 
 impl Operation for DeviceGroupsOperation {
     type Output = Vec<DeviceGroupDocuments>;
@@ -540,41 +463,40 @@ impl Operation for DeviceGroupsOperation {
     }
 }
 
-/// Whether the owner holds a role in this group. A device caches its owner's groups only; a
-/// realm-scale group list is not theirs to hold.
-fn holds_any_role(authorization: &GroupAuthorizationDocument, user_id: UserId) -> bool {
-    (authorization.roles.values()).any(|role| role.assigned_users.contains(&user_id))
-}
-
-fn sync_refusal(error: MetadataApiError) -> SyncRefusal {
-    match error {
-        MetadataApiError::Unauthorized => SyncRefusal::Unauthorized,
-        MetadataApiError::Forbidden => SyncRefusal::Forbidden,
-        MetadataApiError::NotFound => SyncRefusal::NotFound,
-        _ => SyncRefusal::Unavailable,
+impl DeviceGroupsOperation {
+    pub(super) fn new(user_id: UserId) -> Self {
+        Self {
+            user_id,
+            offset: 0,
+            page_len: 0,
+            queue: VecDeque::new(),
+            asked: None,
+            documents: Vec::new(),
+        }
     }
-}
 
-fn live_answer(result: IoResult) -> Result<Document, SyncRefusal> {
-    match result.child::<Option<Document>, LiveRecordsError>()? {
-        Ok(Some(record)) => Ok(record),
-        Ok(None) => Err(SyncRefusal::NotFound),
-        Err(_) => Err(SyncRefusal::Unavailable),
+    fn page(&self) -> Next<Vec<DeviceGroupDocuments>> {
+        let list = ListGroupOperation::with_pagination(GROUP_SCAN_PAGE, self.offset);
+        Next::Call(IoCall::child(list))
     }
-}
 
-/// What the pending call of reading a graph answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GraphStep {
-    Config,
-    Peer,
-    Live,
-    Readable,
-    Snapshot,
-    Raw,
-    Materialized,
-    Versioned,
-    Current,
+    fn finish(&mut self) -> GroupsTurn {
+        Ok(Next::Done(std::mem::take(&mut self.documents)))
+    }
+
+    fn advance(&mut self) -> GroupsTurn {
+        if let Some(group_id) = self.queue.pop_front() {
+            self.asked = Some(group_id);
+            let read = GetGroupOperation::new(GetGroupConfig { group_id });
+            return Ok(Next::Call(IoCall::child(read)));
+        }
+        self.asked = None;
+        if self.page_len < GROUP_SCAN_PAGE {
+            return self.finish();
+        }
+        self.offset = self.offset.saturating_add(self.page_len);
+        Ok(self.page())
+    }
 }
 
 /// One document's graph state for a device. Only a holder answers, for the owner the realm
@@ -593,78 +515,21 @@ struct ReadGraphOperation {
     scaffold: Option<String>,
 }
 
-type GraphTurn = Result<Next<GraphState>, SyncRefusal>;
-
-impl ReadGraphOperation {
-    fn new(ids: NodeRealm, peer: NodeId, auth_token: AuthToken, document_id: Ulid) -> Self {
-        Self {
-            ids,
-            peer,
-            auth_token: Some(auth_token),
-            document_id,
-            step: GraphStep::Config,
-            config: None,
-            auth: None,
-            record: None,
-            snapshot: None,
-            scaffold: None,
-        }
-    }
-
-    fn record(&self) -> Result<&Document, IoError> {
-        self.record.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn live_call(&mut self, step: GraphStep) -> GraphTurn {
-        self.step = step;
-        let live = LiveRecordOperation::new(self.document_id);
-        Ok(Next::Call(IoCall::child(live)))
-    }
-
-    fn finish(
-        &mut self,
-        displayed_jsonld: String,
-        dataset_digest: Option<[u8; 32]>,
-        findings: u32,
-    ) -> GraphTurn {
-        Ok(Next::Done(GraphState {
-            record: self.record.take().ok_or(IoError::Unfinished)?,
-            snapshot: self.snapshot.take().ok_or(IoError::Unfinished)?,
-            displayed_jsonld,
-            dataset_digest,
-            findings,
-        }))
-    }
-
-    /// A document created as a scaffold has no authored text yet; its graph is what it shows.
-    fn raw_read(&mut self, raw: Option<MetadataRawView>) -> GraphTurn {
-        let Some(raw) = raw else {
-            self.step = GraphStep::Materialized;
-            let check = RecordMaterializedOperation::new(self.record()?);
-            return Ok(Next::Call(IoCall::child(check)));
-        };
-        let revision = raw.revision;
-        let findings = revision.merged.map_or(0, |merged| merged.findings);
-        self.finish(revision.jsonld, revision.dataset_digest, findings)
-    }
-
-    /// Anything that may have moved between the snapshot and the render is refused, so the
-    /// device asks again.
-    fn versioned(&mut self, event: MetadataEvent) -> GraphTurn {
-        let MetadataEvent::VersionedExport {
-            jsonld, version, ..
-        } = event
-        else {
-            return Err(SyncRefusal::Unavailable);
-        };
-        let snapshot = self.snapshot.as_ref().ok_or(IoError::Unfinished)?;
-        if version != graph_version(&snapshot.clock) {
-            return Err(SyncRefusal::Unavailable);
-        }
-        self.scaffold = Some(jsonld);
-        self.live_call(GraphStep::Current)
-    }
+/// What the pending call of reading a graph answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GraphStep {
+    Config,
+    Peer,
+    Live,
+    Readable,
+    Snapshot,
+    Raw,
+    Materialized,
+    Versioned,
+    Current,
 }
+
+type GraphTurn = Result<Next<GraphState>, SyncRefusal>;
 
 impl Operation for ReadGraphOperation {
     type Output = GraphState;
@@ -754,23 +619,75 @@ impl Operation for ReadGraphOperation {
     }
 }
 
-fn caller_refusal(error: ForwardAuthError) -> SyncRefusal {
-    match error {
-        ForwardAuthError::Unauthorized => SyncRefusal::Unauthorized,
-        ForwardAuthError::Forbidden => SyncRefusal::Forbidden,
-        ForwardAuthError::Unavailable(_) => SyncRefusal::Unavailable,
+impl ReadGraphOperation {
+    fn new(ids: NodeRealm, peer: NodeId, auth_token: AuthToken, document_id: Ulid) -> Self {
+        Self {
+            ids,
+            peer,
+            auth_token: Some(auth_token),
+            document_id,
+            step: GraphStep::Config,
+            config: None,
+            auth: None,
+            record: None,
+            snapshot: None,
+            scaffold: None,
+        }
     }
-}
 
-/// What the pending call of applying a device batch answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BatchStep {
-    Config,
-    Caller,
-    Held,
-    Write,
-    Dots,
-    Update,
+    fn record(&self) -> Result<&Document, IoError> {
+        self.record.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn live_call(&mut self, step: GraphStep) -> GraphTurn {
+        self.step = step;
+        let live = LiveRecordOperation::new(self.document_id);
+        Ok(Next::Call(IoCall::child(live)))
+    }
+
+    fn finish(
+        &mut self,
+        displayed_jsonld: String,
+        dataset_digest: Option<[u8; 32]>,
+        findings: u32,
+    ) -> GraphTurn {
+        Ok(Next::Done(GraphState {
+            record: self.record.take().ok_or(IoError::Unfinished)?,
+            snapshot: self.snapshot.take().ok_or(IoError::Unfinished)?,
+            displayed_jsonld,
+            dataset_digest,
+            findings,
+        }))
+    }
+
+    /// A document created as a scaffold has no authored text yet; its graph is what it shows.
+    fn raw_read(&mut self, raw: Option<MetadataRawView>) -> GraphTurn {
+        let Some(raw) = raw else {
+            self.step = GraphStep::Materialized;
+            let check = RecordMaterializedOperation::new(self.record()?);
+            return Ok(Next::Call(IoCall::child(check)));
+        };
+        let revision = raw.revision;
+        let findings = revision.merged.map_or(0, |merged| merged.findings);
+        self.finish(revision.jsonld, revision.dataset_digest, findings)
+    }
+
+    /// Anything that may have moved between the snapshot and the render is refused, so the
+    /// device asks again.
+    fn versioned(&mut self, event: MetadataEvent) -> GraphTurn {
+        let MetadataEvent::VersionedExport {
+            jsonld, version, ..
+        } = event
+        else {
+            return Err(SyncRefusal::Unavailable);
+        };
+        let snapshot = self.snapshot.as_ref().ok_or(IoError::Unfinished)?;
+        if version != graph_version(&snapshot.clock) {
+            return Err(SyncRefusal::Unavailable);
+        }
+        self.scaffold = Some(jsonld);
+        self.live_call(GraphStep::Current)
+    }
 }
 
 /// Checks and applies one edit a device made on its replica.
@@ -786,7 +703,75 @@ struct DeviceBatchOperation {
     dots: VecDeque<([u8; 32], u64)>,
 }
 
+/// What the pending call of applying a device batch answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BatchStep {
+    Config,
+    Caller,
+    Held,
+    Write,
+    Dots,
+    Update,
+}
+
 type BatchTurn = Result<Next<Document>, SyncRefusal>;
+
+impl Operation for DeviceBatchOperation {
+    type Output = Document;
+    type Error = SyncRefusal;
+
+    fn first(&mut self) -> BatchTurn {
+        Ok(Next::Call(config_call(node_ids(self.ids)?.1)))
+    }
+
+    fn next(&mut self, result: IoResult) -> BatchTurn {
+        let (node_id, realm_id) = node_ids(self.ids)?;
+        match self.step {
+            BatchStep::Config => {
+                let config = config_answer(result)?;
+                if !is_sync_eligible(&config, node_id) {
+                    return Err(SyncRefusal::Unavailable);
+                }
+                self.config = Some(config);
+                self.step = BatchStep::Caller;
+                let caller = ForwardedCallerOperation::new(self.peer, realm_id, &self.message);
+                Ok(Next::Call(IoCall::child(caller)))
+            }
+            BatchStep::Caller => {
+                let auth = result.child::<AuthContext, ForwardAuthError>()?;
+                self.auth = Some(auth.map_err(caller_refusal)?);
+                self.held()
+            }
+            BatchStep::Held => match result.child::<Document, HeldRecordError>()? {
+                Ok(record) => self.checked_graph(record),
+                Err(HeldRecordError::NotFound) => Err(SyncRefusal::NotFound),
+                Err(HeldRecordError::Unavailable(_)) => Err(SyncRefusal::Unavailable),
+            },
+            BatchStep::Write => {
+                let allowed = result.child::<(), AuthorizeError>()?;
+                allowed
+                    .map_err(ForwardAuthError::from)
+                    .map_err(caller_refusal)?;
+                self.next_dot()
+            }
+            BatchStep::Dots => match metadata_event(result)? {
+                MetadataEvent::ContainsDotResult { contains: true, .. } => self.next_dot(),
+                _ => Err(SyncRefusal::Unavailable),
+            },
+            BatchStep::Update => match result.child::<Document, UpdateDocumentError>()? {
+                Ok(record) => Ok(Next::Done(record)),
+                Err(UpdateDocumentError::MetadataError(MetadataError::InvalidInput(message))) => {
+                    Err(SyncRefusal::Invalid(message))
+                }
+                Err(error) => {
+                    let document_id = self.record()?.document_id;
+                    warn!(%document_id, %error, "A device edit did not apply");
+                    Err(SyncRefusal::Unavailable)
+                }
+            },
+        }
+    }
+}
 
 impl DeviceBatchOperation {
     fn new(ids: NodeRealm, peer: NodeId, message: MetadataTransportMessage) -> Self {
@@ -895,60 +880,75 @@ impl DeviceBatchOperation {
     }
 }
 
-impl Operation for DeviceBatchOperation {
-    type Output = Document;
-    type Error = SyncRefusal;
+fn config_call(realm_id: RealmId) -> IoCall {
+    IoCall::child(GetConfigOperation::new(realm_id))
+}
 
-    fn first(&mut self) -> BatchTurn {
-        Ok(Next::Call(config_call(node_ids(self.ids)?.1)))
+fn config_answer(result: IoResult) -> Result<RealmConfigDocument, SyncRefusal> {
+    let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+    config.map_err(|error| {
+        config_unavailable(&error);
+        SyncRefusal::Unavailable
+    })
+}
+
+fn node_ids(ids: NodeRealm) -> Result<(NodeId, RealmId), SyncRefusal> {
+    ids.ok_or(SyncRefusal::Unavailable)
+}
+
+/// The caller a device's token stands for, once the realm config binds the device to it.
+fn peer_caller(
+    result: IoResult,
+    config: &RealmConfigDocument,
+    (peer, realm_id): (NodeId, RealmId),
+) -> Result<AuthContext, SyncRefusal> {
+    let checked = result.child::<AuthContext, PeerAuthRefusal>()?;
+    let auth = checked.map_err(|refusal| match refusal {
+        PeerAuthRefusal::Unauthorized => SyncRefusal::Unauthorized,
+        PeerAuthRefusal::Unavailable(_) => SyncRefusal::Unavailable,
+    })?;
+    // The documents are this realm's own; nothing about another realm is served.
+    if auth.realm_id != realm_id || !peer_acts_for(config, peer, auth.user_id) {
+        return Err(SyncRefusal::Unauthorized);
     }
+    Ok(auth)
+}
 
-    fn next(&mut self, result: IoResult) -> BatchTurn {
-        let (node_id, realm_id) = node_ids(self.ids)?;
-        match self.step {
-            BatchStep::Config => {
-                let config = config_answer(result)?;
-                if !is_sync_eligible(&config, node_id) {
-                    return Err(SyncRefusal::Unavailable);
-                }
-                self.config = Some(config);
-                self.step = BatchStep::Caller;
-                let caller = ForwardedCallerOperation::new(self.peer, realm_id, &self.message);
-                Ok(Next::Call(IoCall::child(caller)))
-            }
-            BatchStep::Caller => {
-                let auth = result.child::<AuthContext, ForwardAuthError>()?;
-                self.auth = Some(auth.map_err(caller_refusal)?);
-                self.held()
-            }
-            BatchStep::Held => match result.child::<Document, HeldRecordError>()? {
-                Ok(record) => self.checked_graph(record),
-                Err(HeldRecordError::NotFound) => Err(SyncRefusal::NotFound),
-                Err(HeldRecordError::Unavailable(_)) => Err(SyncRefusal::Unavailable),
-            },
-            BatchStep::Write => {
-                let allowed = result.child::<(), AuthorizeError>()?;
-                allowed
-                    .map_err(ForwardAuthError::from)
-                    .map_err(caller_refusal)?;
-                self.next_dot()
-            }
-            BatchStep::Dots => match metadata_event(result)? {
-                MetadataEvent::ContainsDotResult { contains: true, .. } => self.next_dot(),
-                _ => Err(SyncRefusal::Unavailable),
-            },
-            BatchStep::Update => match result.child::<Document, UpdateDocumentError>()? {
-                Ok(record) => Ok(Next::Done(record)),
-                Err(UpdateDocumentError::MetadataError(MetadataError::InvalidInput(message))) => {
-                    Err(SyncRefusal::Invalid(message))
-                }
-                Err(error) => {
-                    let document_id = self.record()?.document_id;
-                    warn!(%document_id, %error, "A device edit did not apply");
-                    Err(SyncRefusal::Unavailable)
-                }
-            },
-        }
+fn metadata_event(result: IoResult) -> Result<MetadataEvent, SyncRefusal> {
+    match result.event()? {
+        Event::Metadata(event) => Ok(event),
+        _ => Err(SyncRefusal::Unavailable),
+    }
+}
+
+/// Whether the owner holds a role in this group. A device caches its owner's groups only; a
+/// realm-scale group list is not theirs to hold.
+fn holds_any_role(authorization: &GroupAuthorizationDocument, user_id: UserId) -> bool {
+    (authorization.roles.values()).any(|role| role.assigned_users.contains(&user_id))
+}
+
+fn sync_refusal(error: MetadataApiError) -> SyncRefusal {
+    match error {
+        MetadataApiError::Unauthorized => SyncRefusal::Unauthorized,
+        MetadataApiError::Forbidden => SyncRefusal::Forbidden,
+        MetadataApiError::NotFound => SyncRefusal::NotFound,
+        _ => SyncRefusal::Unavailable,
+    }
+}
+
+fn live_answer(result: IoResult) -> Result<Document, SyncRefusal> {
+    match result.child::<Option<Document>, LiveRecordsError>()? {
+        Ok(Some(record)) => Ok(record),
+        Ok(None) => Err(SyncRefusal::NotFound),
+        Err(_) => Err(SyncRefusal::Unavailable),
+    }
+}
+
+fn caller_refusal(error: ForwardAuthError) -> SyncRefusal {
+    match error {
+        ForwardAuthError::Unauthorized => SyncRefusal::Unauthorized,
+        ForwardAuthError::Forbidden => SyncRefusal::Forbidden,
+        ForwardAuthError::Unavailable(_) => SyncRefusal::Unavailable,
     }
 }
 

@@ -130,6 +130,78 @@ pub struct DeleteBucketOperation {
     notified: bool,
 }
 
+impl Operation for DeleteBucketOperation {
+    type Output = ();
+    type Error = DeleteBucketError;
+
+    fn first(&mut self) -> Turn {
+        let key: Key = self.bucket.as_bytes().into();
+        let reads = vec![
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (BUCKET_CREATION_KEYSPACE, key),
+        ];
+        self.call(DeleteBucketState::ReadBucket, IoCall::Read(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            DeleteBucketState::ReadBucket => self.handle_bucket_read(result.values()?),
+            DeleteBucketState::CheckCurrentObjects => self.objects_checked(result.page()?.0),
+            DeleteBucketState::CheckVersions => self.handle_versions_checked(result.page()?.0),
+            DeleteBucketState::CheckMultipartUploads => self.uploads_checked(result.page()?.0),
+            DeleteBucketState::ScanOutRelationships | DeleteBucketState::ScanInRelationships => {
+                let (rows, next) = result.page()?;
+                self.handle_relationship_scan(rows, next)
+            }
+            DeleteBucketState::WriteRepairs => {
+                result.done()?;
+                self.read_encryption()
+            }
+            DeleteBucketState::ReadEncryption => self.encryption_read(result.value()?),
+            DeleteBucketState::ScanKeyRows => {
+                let (rows, next) = result.page()?;
+                self.key_rows_scanned(rows, next)
+            }
+            DeleteBucketState::ScanLinks => {
+                let (rows, next) = result.page()?;
+                self.links_scanned(rows, next)
+            }
+            DeleteBucketState::ReadStorages => self.storages_read(result.values()?),
+            DeleteBucketState::WriteLinks => {
+                result.done()?;
+                self.delete_bucket_records()
+            }
+            DeleteBucketState::ScanTableRows(space) => self.table_rows_read(space, result.page()?),
+            DeleteBucketState::DeleteBucket => {
+                result.done()?;
+                self.handle_bucket_deleted()
+            }
+            DeleteBucketState::UpdateUsage => self.handle_usage_update(result),
+            DeleteBucketState::QueueTrail => {
+                result.done()?;
+                self.read_members()
+            }
+            DeleteBucketState::ReadMembers => self.queue_notices(result.value()?),
+            DeleteBucketState::QueueNotices => {
+                result.done()?;
+                self.deleted()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+}
+
 impl DeleteBucketOperation {
     const SCAN_LIMIT: usize = 10_000;
 
@@ -605,78 +677,6 @@ impl DeleteBucketOperation {
             calls.push(wake(TaskKey::RunBackendImports));
         }
         Ok(Next::Then { output: (), calls })
-    }
-}
-
-impl Operation for DeleteBucketOperation {
-    type Output = ();
-    type Error = DeleteBucketError;
-
-    fn first(&mut self) -> Turn {
-        let key: Key = self.bucket.as_bytes().into();
-        let reads = vec![
-            (S3_BUCKET_KEYSPACE, key.clone()),
-            (BUCKET_CREATION_KEYSPACE, key),
-        ];
-        self.call(DeleteBucketState::ReadBucket, IoCall::Read(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            DeleteBucketState::ReadBucket => self.handle_bucket_read(result.values()?),
-            DeleteBucketState::CheckCurrentObjects => self.objects_checked(result.page()?.0),
-            DeleteBucketState::CheckVersions => self.handle_versions_checked(result.page()?.0),
-            DeleteBucketState::CheckMultipartUploads => self.uploads_checked(result.page()?.0),
-            DeleteBucketState::ScanOutRelationships | DeleteBucketState::ScanInRelationships => {
-                let (rows, next) = result.page()?;
-                self.handle_relationship_scan(rows, next)
-            }
-            DeleteBucketState::WriteRepairs => {
-                result.done()?;
-                self.read_encryption()
-            }
-            DeleteBucketState::ReadEncryption => self.encryption_read(result.value()?),
-            DeleteBucketState::ScanKeyRows => {
-                let (rows, next) = result.page()?;
-                self.key_rows_scanned(rows, next)
-            }
-            DeleteBucketState::ScanLinks => {
-                let (rows, next) = result.page()?;
-                self.links_scanned(rows, next)
-            }
-            DeleteBucketState::ReadStorages => self.storages_read(result.values()?),
-            DeleteBucketState::WriteLinks => {
-                result.done()?;
-                self.delete_bucket_records()
-            }
-            DeleteBucketState::ScanTableRows(space) => self.table_rows_read(space, result.page()?),
-            DeleteBucketState::DeleteBucket => {
-                result.done()?;
-                self.handle_bucket_deleted()
-            }
-            DeleteBucketState::UpdateUsage => self.handle_usage_update(result),
-            DeleteBucketState::QueueTrail => {
-                result.done()?;
-                self.read_members()
-            }
-            DeleteBucketState::ReadMembers => self.queue_notices(result.value()?),
-            DeleteBucketState::QueueNotices => {
-                result.done()?;
-                self.deleted()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 

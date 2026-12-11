@@ -31,90 +31,18 @@ use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
 
 type ExportTurn = Result<Next<ExportMetadataResult>, MetadataReadError>;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum LocalStage {
-    Record,
-    Raw,
-}
-
-/// Serves one registered Profile with no caller at all. The `profiles/` path, the graph IRI and
-/// the revision fence are the whole authorization; every other document is reported as not found.
+/// One registered Profile revision, from any holder that serves exactly that revision.
 #[derive(Debug, PartialEq)]
-pub struct ProfileLocalOperation {
+pub struct ProfileExportOperation {
+    local_node: Option<NodeId>,
     realm_id: RealmId,
     profile_id: Ulid,
     expected_revision: Ulid,
-    stage: LocalStage,
-    record: Option<MetadataRegistryRecord>,
-}
-
-impl ProfileLocalOperation {
-    pub fn new(realm_id: RealmId, profile_id: Ulid, expected_revision: Ulid) -> Self {
-        Self {
-            realm_id,
-            profile_id,
-            expected_revision,
-            stage: LocalStage::Record,
-            record: None,
-        }
-    }
-
-    fn record_read(&mut self, result: IoResult) -> ExportTurn {
-        let record = result
-            .child::<Option<MetadataRegistryRecord>, LiveRecordsError>()?
-            .map_err(|_| MetadataReadError::Unavailable)?
-            .ok_or(MetadataReadError::NotFound)?;
-        if record.realm_id != self.realm_id
-            || record.document_id != self.profile_id
-            || !record.document_path.starts_with(PROFILE_DOCUMENT_PREFIX)
-            || record.graph_iri != MetadataRegistryRecord::graph_iri_for(self.profile_id)
-        {
-            return Err(MetadataReadError::NotFound);
-        }
-        if record.last_event_id != self.expected_revision {
-            return Err(MetadataReadError::Unavailable);
-        }
-        self.record = Some(record);
-        self.stage = LocalStage::Raw;
-        Ok(Next::Call(IoCall::child(RawDisplayOperation::new(
-            self.profile_id,
-        ))))
-    }
-
-    fn raw_read(&mut self, result: IoResult) -> ExportTurn {
-        let raw = result
-            .child::<Option<MetadataRawView>, RawReadError>()?
-            .map_err(|_| MetadataReadError::Unavailable)?
-            .ok_or(MetadataReadError::NotFound)?;
-        if raw.revision.winning_event_id != self.expected_revision {
-            return Err(MetadataReadError::Unavailable);
-        }
-        let record = self.record.take().ok_or(MetadataReadError::Unavailable)?;
-        let dataset_digest = raw.revision.dataset_digest;
-        Ok(Next::Done(ExportMetadataResult::Raw {
-            record,
-            raw,
-            dataset_digest,
-        }))
-    }
-}
-
-impl Operation for ProfileLocalOperation {
-    type Output = ExportMetadataResult;
-    type Error = MetadataReadError;
-
-    fn first(&mut self) -> ExportTurn {
-        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
-            self.profile_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> ExportTurn {
-        match self.stage {
-            LocalStage::Record => self.record_read(result),
-            LocalStage::Raw => self.raw_read(result),
-        }
-    }
+    stage: ExportStage,
+    peers: Vec<NodeId>,
+    message: Option<MetadataTransportMessage>,
+    holder_count: usize,
+    answers: Vec<(NodeId, Result<ExportMetadataResult, MetadataReadError>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,18 +57,42 @@ enum ExportStage {
     Owner,
 }
 
-/// One registered Profile revision, from any holder that serves exactly that revision.
-#[derive(Debug, PartialEq)]
-pub struct ProfileExportOperation {
-    local_node: Option<NodeId>,
-    realm_id: RealmId,
-    profile_id: Ulid,
-    expected_revision: Ulid,
-    stage: ExportStage,
-    peers: Vec<NodeId>,
-    message: Option<MetadataTransportMessage>,
-    holder_count: usize,
-    answers: Vec<(NodeId, Result<ExportMetadataResult, MetadataReadError>)>,
+impl Operation for ProfileExportOperation {
+    type Output = ExportMetadataResult;
+    type Error = MetadataReadError;
+
+    fn first(&mut self) -> ExportTurn {
+        if self.local_node.is_none() {
+            self.stage = ExportStage::Local;
+            self.holder_count = 1;
+            return Ok(Next::Call(self.local()));
+        }
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ExportTurn {
+        match self.stage {
+            ExportStage::Config => self.config_read(result),
+            ExportStage::Local => {
+                let local = result.child::<ExportMetadataResult, MetadataReadError>()?;
+                match (self.local_node, self.message.is_some()) {
+                    // Without a network this node's own copy is the whole answer.
+                    (None, _) | (_, false) => local.map(Next::Done),
+                    (Some(local_node), true) => {
+                        self.answers.push((local_node, local));
+                        self.ask_peers()
+                    }
+                }
+            }
+            ExportStage::Peers => self.peers_read(result),
+            ExportStage::Owner => result
+                .child::<ExportMetadataResult, MetadataApiError>()?
+                .map_err(crate::metadata::forward::write::read_error)
+                .map(Next::Done),
+        }
+    }
 }
 
 impl ProfileExportOperation {
@@ -269,6 +221,92 @@ impl ProfileExportOperation {
     }
 }
 
+/// Serves one registered Profile with no caller at all. The `profiles/` path, the graph IRI and
+/// the revision fence are the whole authorization; every other document is reported as not found.
+#[derive(Debug, PartialEq)]
+pub struct ProfileLocalOperation {
+    realm_id: RealmId,
+    profile_id: Ulid,
+    expected_revision: Ulid,
+    stage: LocalStage,
+    record: Option<MetadataRegistryRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LocalStage {
+    Record,
+    Raw,
+}
+
+impl Operation for ProfileLocalOperation {
+    type Output = ExportMetadataResult;
+    type Error = MetadataReadError;
+
+    fn first(&mut self) -> ExportTurn {
+        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
+            self.profile_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ExportTurn {
+        match self.stage {
+            LocalStage::Record => self.record_read(result),
+            LocalStage::Raw => self.raw_read(result),
+        }
+    }
+}
+
+impl ProfileLocalOperation {
+    pub fn new(realm_id: RealmId, profile_id: Ulid, expected_revision: Ulid) -> Self {
+        Self {
+            realm_id,
+            profile_id,
+            expected_revision,
+            stage: LocalStage::Record,
+            record: None,
+        }
+    }
+
+    fn record_read(&mut self, result: IoResult) -> ExportTurn {
+        let record = result
+            .child::<Option<MetadataRegistryRecord>, LiveRecordsError>()?
+            .map_err(|_| MetadataReadError::Unavailable)?
+            .ok_or(MetadataReadError::NotFound)?;
+        if record.realm_id != self.realm_id
+            || record.document_id != self.profile_id
+            || !record.document_path.starts_with(PROFILE_DOCUMENT_PREFIX)
+            || record.graph_iri != MetadataRegistryRecord::graph_iri_for(self.profile_id)
+        {
+            return Err(MetadataReadError::NotFound);
+        }
+        if record.last_event_id != self.expected_revision {
+            return Err(MetadataReadError::Unavailable);
+        }
+        self.record = Some(record);
+        self.stage = LocalStage::Raw;
+        Ok(Next::Call(IoCall::child(RawDisplayOperation::new(
+            self.profile_id,
+        ))))
+    }
+
+    fn raw_read(&mut self, result: IoResult) -> ExportTurn {
+        let raw = result
+            .child::<Option<MetadataRawView>, RawReadError>()?
+            .map_err(|_| MetadataReadError::Unavailable)?
+            .ok_or(MetadataReadError::NotFound)?;
+        if raw.revision.winning_event_id != self.expected_revision {
+            return Err(MetadataReadError::Unavailable);
+        }
+        let record = self.record.take().ok_or(MetadataReadError::Unavailable)?;
+        let dataset_digest = raw.revision.dataset_digest;
+        Ok(Next::Done(ExportMetadataResult::Raw {
+            record,
+            raw,
+            dataset_digest,
+        }))
+    }
+}
+
 /// One holder's export answer; anything but an export answer leaves the holder unavailable.
 fn export_answer(
     answer: Result<MetadataTransportMessage, String>,
@@ -276,44 +314,6 @@ fn export_answer(
     match answer {
         Ok(MetadataTransportMessage::ExportAnswer { result }) => result.map(|export| *export),
         Ok(_) | Err(_) => Err(MetadataReadError::Unavailable),
-    }
-}
-
-impl Operation for ProfileExportOperation {
-    type Output = ExportMetadataResult;
-    type Error = MetadataReadError;
-
-    fn first(&mut self) -> ExportTurn {
-        if self.local_node.is_none() {
-            self.stage = ExportStage::Local;
-            self.holder_count = 1;
-            return Ok(Next::Call(self.local()));
-        }
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> ExportTurn {
-        match self.stage {
-            ExportStage::Config => self.config_read(result),
-            ExportStage::Local => {
-                let local = result.child::<ExportMetadataResult, MetadataReadError>()?;
-                match (self.local_node, self.message.is_some()) {
-                    // Without a network this node's own copy is the whole answer.
-                    (None, _) | (_, false) => local.map(Next::Done),
-                    (Some(local_node), true) => {
-                        self.answers.push((local_node, local));
-                        self.ask_peers()
-                    }
-                }
-            }
-            ExportStage::Peers => self.peers_read(result),
-            ExportStage::Owner => result
-                .child::<ExportMetadataResult, MetadataApiError>()?
-                .map_err(crate::metadata::forward::write::read_error)
-                .map(Next::Done),
-        }
     }
 }
 

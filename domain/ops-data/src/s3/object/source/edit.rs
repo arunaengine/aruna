@@ -98,13 +98,6 @@ impl From<IoError> for SourceEditError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SourceEditState {
-    Guards,
-    Scan,
-    Write,
-}
-
 type Step = Result<Next<SourceEditResult>, SourceEditError>;
 
 #[derive(Debug, PartialEq)]
@@ -112,6 +105,43 @@ pub struct SourceEditOperation {
     input: SourceEditInput,
     state: SourceEditState,
     result: SourceEditResult,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceEditState {
+    Guards,
+    Scan,
+    Write,
+}
+
+impl Operation for SourceEditOperation {
+    type Output = SourceEditResult;
+    type Error = SourceEditError;
+
+    fn first(&mut self) -> Step {
+        self.read_guards()
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            SourceEditState::Guards => {
+                self.check_guards(result.values()?)?;
+                self.scan()
+            }
+            SourceEditState::Scan => {
+                let (values, next) = result.page()?;
+                self.edit_page(values, next)
+            }
+            SourceEditState::Write => {
+                result.done()?;
+                Ok(Next::Done(self.result.clone()))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl SourceEditOperation {
@@ -248,6 +278,16 @@ enum Addition {
     None,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Removal {
+    Removed,
+    /// Every source matched, so the binding keeps them all.
+    Last,
+    /// The first source matched, and no checksums prove the bytes of the next one.
+    Unproven,
+    None,
+}
+
 /// Adds the mapped path of the first source the mapping covers, unless the binding has it or
 /// `readable` refuses it.
 fn added(
@@ -288,16 +328,6 @@ fn added(
         connector_id: Some(connector.connector_id),
     });
     Addition::Added
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum Removal {
-    Removed,
-    /// Every source matched, so the binding keeps them all.
-    Last,
-    /// The first source matched, and no checksums prove the bytes of the next one.
-    Unproven,
-    None,
 }
 
 /// Removes the matching sources. When the first one goes, the next becomes first and the
@@ -342,36 +372,6 @@ fn removed(
         observed.last_modified = None;
     }
     Removal::Removed
-}
-
-impl Operation for SourceEditOperation {
-    type Output = SourceEditResult;
-    type Error = SourceEditError;
-
-    fn first(&mut self) -> Step {
-        self.read_guards()
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            SourceEditState::Guards => {
-                self.check_guards(result.values()?)?;
-                self.scan()
-            }
-            SourceEditState::Scan => {
-                let (values, next) = result.page()?;
-                self.edit_page(values, next)
-            }
-            SourceEditState::Write => {
-                result.done()?;
-                Ok(Next::Done(self.result.clone()))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
 }
 
 #[cfg(test)]

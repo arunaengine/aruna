@@ -29,6 +29,59 @@ use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use ulid::Ulid;
 
+#[derive(Debug, PartialEq)]
+pub struct HeadObjectInput {
+    pub bucket: String,
+    pub key: String,
+    pub version_id: Option<Ulid>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadObjectResult {
+    pub location: Option<BackendLocation>,
+    pub metadata: HashMap<String, String>,
+    pub source_metadata: Option<SourceMetadata>,
+    pub last_refresh: Option<SystemTime>,
+    pub version_created_at: Option<SystemTime>,
+    pub version_id: Option<Ulid>,
+    pub resolved_version_id: Option<Ulid>,
+    pub checksum_type: MultipartChecksumType,
+    pub composite_hashes: HashMap<String, Vec<u8>>,
+    pub part_count: Option<usize>,
+    /// Refs stored on the version that was described. A derived write unions
+    /// them with its destination default and never drops one.
+    pub source_policies: Vec<PlacementPolicyRef>,
+    /// Where the version's bytes come from, for a reference and a snapshot alike.
+    pub source_binding: Option<VersionSourceBinding>,
+}
+
+impl HeadObjectResult {
+    /// Evaluates a strong S3 `If-Match` precondition against this head result (with optional
+    /// remote read info for versions held on another node).
+    pub fn matches_if_match(
+        &self,
+        condition: &ObjectIfMatch,
+        remote_info: Option<&aruna_core::structs::storage::object_read::ObjectInfo>,
+    ) -> bool {
+        if let Some(etag) = remote_info.and_then(|info| info.etag.as_deref()) {
+            return condition.matches(Some(etag));
+        }
+        if let Some(md5) = self
+            .location
+            .as_ref()
+            .and_then(|loc| loc.hashes.get(HASH_MD5))
+            .map(hex::encode)
+        {
+            return condition.matches(Some(md5.as_str()));
+        }
+        let ref_etag = self
+            .source_metadata
+            .as_ref()
+            .and_then(|meta| meta.etag.as_deref());
+        condition.matches(ref_etag)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HeadObjectState {
     Lookup,
@@ -84,97 +137,6 @@ impl From<VersionLookupError> for HeadObjectError {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub struct HeadObjectInput {
-    pub bucket: String,
-    pub key: String,
-    pub version_id: Option<Ulid>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct HeadObjectResult {
-    pub location: Option<BackendLocation>,
-    pub metadata: HashMap<String, String>,
-    pub source_metadata: Option<SourceMetadata>,
-    pub last_refresh: Option<SystemTime>,
-    pub version_created_at: Option<SystemTime>,
-    pub version_id: Option<Ulid>,
-    pub resolved_version_id: Option<Ulid>,
-    pub checksum_type: MultipartChecksumType,
-    pub composite_hashes: HashMap<String, Vec<u8>>,
-    pub part_count: Option<usize>,
-    /// Refs stored on the version that was described. A derived write unions
-    /// them with its destination default and never drops one.
-    pub source_policies: Vec<PlacementPolicyRef>,
-    /// Where the version's bytes come from, for a reference and a snapshot alike.
-    pub source_binding: Option<VersionSourceBinding>,
-}
-
-impl HeadObjectResult {
-    /// Evaluates a strong S3 `If-Match` precondition against this head result (with optional
-    /// remote read info for versions held on another node).
-    pub fn matches_if_match(
-        &self,
-        condition: &ObjectIfMatch,
-        remote_info: Option<&aruna_core::structs::storage::object_read::ObjectInfo>,
-    ) -> bool {
-        if let Some(etag) = remote_info.and_then(|info| info.etag.as_deref()) {
-            return condition.matches(Some(etag));
-        }
-        if let Some(md5) = self
-            .location
-            .as_ref()
-            .and_then(|loc| loc.hashes.get(HASH_MD5))
-            .map(hex::encode)
-        {
-            return condition.matches(Some(md5.as_str()));
-        }
-        let ref_etag = self
-            .source_metadata
-            .as_ref()
-            .and_then(|meta| meta.etag.as_deref());
-        condition.matches(ref_etag)
-    }
-}
-
-pub(crate) enum HeadMatch {
-    Matched,
-    Refused,
-    Read(IoCall),
-}
-
-pub(crate) fn match_head(head: Option<&BlobVersion>, condition: &ObjectIfMatch) -> HeadMatch {
-    let Some(head) = head.filter(|version| !version.is_deleted()) else {
-        return HeadMatch::Refused;
-    };
-    match condition {
-        ObjectIfMatch::Any => HeadMatch::Matched,
-        ObjectIfMatch::Weak => HeadMatch::Refused,
-        ObjectIfMatch::Strong(_) => match &head.state {
-            BlobVersionState::Materialized { .. } => match head.location_key() {
-                Some(key) => HeadMatch::Read(read_row(BLOB_LOCATIONS_KEYSPACE, key.to_bytes())),
-                None => HeadMatch::Refused,
-            },
-            BlobVersionState::PendingContent { archive, .. } => {
-                HeadMatch::Read(read_row(PENDING_LOCATION_KEYSPACE, archive.to_bytes()))
-            }
-            BlobVersionState::Reference {
-                cached_metadata, ..
-            } if condition.matches(cached_metadata.etag.as_deref()) => HeadMatch::Matched,
-            BlobVersionState::Reference { .. } | BlobVersionState::Deleted => HeadMatch::Refused,
-        },
-    }
-}
-
-pub(crate) fn match_location(condition: &ObjectIfMatch, value: Option<Value>) -> bool {
-    let actual = value
-        .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())
-        .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
-    condition.matches(actual.as_deref())
-}
-
-type HeadTurn = Result<Next<HeadObjectResult>, HeadObjectError>;
-
 /// Reads the version in one snapshot in a child; a reference to another Aruna node then asks
 /// that source for its current metadata, outside the snapshot.
 #[derive(Debug, PartialEq)]
@@ -183,6 +145,46 @@ pub struct HeadObjectOperation {
     input: HeadObjectInput,
     state: HeadObjectState,
     found: Option<FoundVersion>,
+}
+
+type HeadTurn = Result<Next<HeadObjectResult>, HeadObjectError>;
+
+impl Operation for HeadObjectOperation {
+    type Output = HeadObjectResult;
+    type Error = HeadObjectError;
+
+    fn first(&mut self) -> HeadTurn {
+        Ok(Next::Call(IoCall::child(VersionLookup::new(
+            self.input.bucket.clone(),
+            self.input.key.clone(),
+            self.input.version_id,
+            false,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> HeadTurn {
+        match self.state {
+            HeadObjectState::Lookup => {
+                self.looked_up(result.child::<FoundVersion, VersionLookupError>()?)
+            }
+            HeadObjectState::ResolveReferenceAccess => self.access_resolved(result.event()?),
+            HeadObjectState::HeadReferenceSource => self.source_answered(result.event()?),
+        }
+    }
+
+    // A missing key or version is a normal answer, for example when an import checks a key first.
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker
+        )
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl HeadObjectOperation {
@@ -283,42 +285,40 @@ impl HeadObjectOperation {
     }
 }
 
-impl Operation for HeadObjectOperation {
-    type Output = HeadObjectResult;
-    type Error = HeadObjectError;
+pub(crate) enum HeadMatch {
+    Matched,
+    Refused,
+    Read(IoCall),
+}
 
-    fn first(&mut self) -> HeadTurn {
-        Ok(Next::Call(IoCall::child(VersionLookup::new(
-            self.input.bucket.clone(),
-            self.input.key.clone(),
-            self.input.version_id,
-            false,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> HeadTurn {
-        match self.state {
-            HeadObjectState::Lookup => {
-                self.looked_up(result.child::<FoundVersion, VersionLookupError>()?)
+pub(crate) fn match_head(head: Option<&BlobVersion>, condition: &ObjectIfMatch) -> HeadMatch {
+    let Some(head) = head.filter(|version| !version.is_deleted()) else {
+        return HeadMatch::Refused;
+    };
+    match condition {
+        ObjectIfMatch::Any => HeadMatch::Matched,
+        ObjectIfMatch::Weak => HeadMatch::Refused,
+        ObjectIfMatch::Strong(_) => match &head.state {
+            BlobVersionState::Materialized { .. } => match head.location_key() {
+                Some(key) => HeadMatch::Read(read_row(BLOB_LOCATIONS_KEYSPACE, key.to_bytes())),
+                None => HeadMatch::Refused,
+            },
+            BlobVersionState::PendingContent { archive, .. } => {
+                HeadMatch::Read(read_row(PENDING_LOCATION_KEYSPACE, archive.to_bytes()))
             }
-            HeadObjectState::ResolveReferenceAccess => self.access_resolved(result.event()?),
-            HeadObjectState::HeadReferenceSource => self.source_answered(result.event()?),
-        }
+            BlobVersionState::Reference {
+                cached_metadata, ..
+            } if condition.matches(cached_metadata.etag.as_deref()) => HeadMatch::Matched,
+            BlobVersionState::Reference { .. } | BlobVersionState::Deleted => HeadMatch::Refused,
+        },
     }
+}
 
-    // A missing key or version is a normal answer, for example when an import checks a key first.
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            HeadObjectError::NoSuchKey
-                | HeadObjectError::NoSuchVersion
-                | HeadObjectError::DeleteMarker
-        )
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+pub(crate) fn match_location(condition: &ObjectIfMatch, value: Option<Value>) -> bool {
+    let actual = value
+        .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())
+        .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
+    condition.matches(actual.as_deref())
 }
 
 #[cfg(test)]

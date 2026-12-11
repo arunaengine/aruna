@@ -51,14 +51,6 @@ type Turn<T> = Result<Next<T>, BlobQueueError>;
 type Obligation = (Vec<u8>, LiveObligationRecord);
 type Retired = (Vec<u8>, Option<LiveReplicationContinuation>);
 
-fn unexpected(event: &Event) -> BlobQueueError {
-    BlobQueueError::UnexpectedEvent(event.label().to_string())
-}
-
-fn cursor_key() -> Key {
-    ByteView::from(OBLIGATION_CURSOR_KEY.to_vec())
-}
-
 #[derive(Debug, PartialEq)]
 pub(super) struct RelationshipPage {
     pub(super) values: Vec<(Vec<u8>, SyncRelationship)>,
@@ -81,50 +73,6 @@ pub(super) struct LiveRepairResult {
     pub(super) oldest_ms: Option<u64>,
 }
 
-fn hop_exhausted(obligation: &LiveObligationRecord) -> bool {
-    (obligation.origin.as_ref()).is_some_and(|origin| origin.hop_count >= 4)
-}
-
-/// The relationship each bucket's obligations start reading at: the earliest any of them needs.
-fn relationship_starts(obligations: &[Obligation]) -> HashMap<String, Option<Vec<u8>>> {
-    let mut starts = HashMap::<String, Option<Vec<u8>>>::new();
-    for (_, obligation) in obligations {
-        let done =
-            (obligation.continuation.as_ref()).is_some_and(|cursor| cursor.relationships_complete);
-        if hop_exhausted(obligation) || done {
-            continue;
-        }
-        let start =
-            (obligation.continuation.as_ref()).and_then(|cursor| cursor.relationship_after.clone());
-        starts
-            .entry(obligation.bucket.clone())
-            .and_modify(|current| {
-                let replace = match (current.as_ref(), start.as_ref()) {
-                    (Some(current), Some(start)) => start < current,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-                if replace {
-                    *current = start.clone();
-                }
-            })
-            .or_insert(start);
-    }
-    starts
-}
-
-#[derive(Debug, PartialEq)]
-enum PassStep {
-    Cursor,
-    Page,
-    Malformed,
-    Record(String),
-    Relationships(String),
-    Jobs(Box<Obligation>),
-    Stored(usize),
-    Retired,
-}
-
 /// One pass over the live obligations: those without sync work are retired together with their
 /// member jobs, and a bounded number of the others becomes replication jobs.
 #[derive(Debug, PartialEq)]
@@ -145,6 +93,80 @@ pub(super) struct ProcessObligationsOperation {
     member_work: Vec<BlobJobRecord>,
     worked: usize,
     result: LiveRepairResult,
+}
+
+#[derive(Debug, PartialEq)]
+enum PassStep {
+    Cursor,
+    Page,
+    Malformed,
+    Record(String),
+    Relationships(String),
+    Jobs(Box<Obligation>),
+    Stored(usize),
+    Retired,
+}
+
+impl Operation for ProcessObligationsOperation {
+    type Output = LiveRepairResult;
+    type Error = BlobQueueError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Turn<LiveRepairResult> {
+        Ok(Next::Call(read_row(NODE_STATE_KEYSPACE, cursor_key())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<LiveRepairResult> {
+        match std::mem::replace(&mut self.step, PassStep::Retired) {
+            PassStep::Cursor => {
+                self.after = (result.value()?)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.to_vec());
+                self.read_page()
+            }
+            PassStep::Page => {
+                let (rows, next) = result.page()?;
+                self.page_read(rows, next)
+            }
+            PassStep::Malformed => {
+                result.child::<(), BlobQueueError>()??;
+                self.next_malformed()
+            }
+            PassStep::Record(bucket) => {
+                let record = (result.child::<Option<BoundRecord>, RecordError>()?)
+                    .map_err(|error| BlobQueueError::UnexpectedEvent(error.to_string()))?;
+                self.records.insert(bucket, record);
+                self.next_record()
+            }
+            PassStep::Relationships(bucket) => {
+                let page = result.child::<RelationshipPage, BlobQueueError>()??;
+                self.relationship_work = self.relationship_work.saturating_add(page.values.len());
+                self.relationships.insert(bucket, page);
+                self.next_relationships()
+            }
+            PassStep::Jobs(obligation) => {
+                let write = result.child::<LiveRepairWrite, BlobQueueError>()??;
+                self.jobs_written(*obligation, write)
+            }
+            PassStep::Stored(queued) => {
+                result.child::<(), BlobQueueError>()??;
+                self.result.processed = self.result.processed.saturating_add(1);
+                self.result.queued = self.result.queued.saturating_add(queued);
+                self.next_obligation()
+            }
+            PassStep::Retired => {
+                result.child::<(), BlobQueueError>()??;
+                Ok(Next::Done(std::mem::take(&mut self.result)))
+            }
+        }
+    }
 }
 
 impl ProcessObligationsOperation {
@@ -323,84 +345,6 @@ impl ProcessObligationsOperation {
     }
 }
 
-impl Operation for ProcessObligationsOperation {
-    type Output = LiveRepairResult;
-    type Error = BlobQueueError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Turn<LiveRepairResult> {
-        Ok(Next::Call(read_row(NODE_STATE_KEYSPACE, cursor_key())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<LiveRepairResult> {
-        match std::mem::replace(&mut self.step, PassStep::Retired) {
-            PassStep::Cursor => {
-                self.after = (result.value()?)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| value.to_vec());
-                self.read_page()
-            }
-            PassStep::Page => {
-                let (rows, next) = result.page()?;
-                self.page_read(rows, next)
-            }
-            PassStep::Malformed => {
-                result.child::<(), BlobQueueError>()??;
-                self.next_malformed()
-            }
-            PassStep::Record(bucket) => {
-                let record = (result.child::<Option<BoundRecord>, RecordError>()?)
-                    .map_err(|error| BlobQueueError::UnexpectedEvent(error.to_string()))?;
-                self.records.insert(bucket, record);
-                self.next_record()
-            }
-            PassStep::Relationships(bucket) => {
-                let page = result.child::<RelationshipPage, BlobQueueError>()??;
-                self.relationship_work = self.relationship_work.saturating_add(page.values.len());
-                self.relationships.insert(bucket, page);
-                self.next_relationships()
-            }
-            PassStep::Jobs(obligation) => {
-                let write = result.child::<LiveRepairWrite, BlobQueueError>()??;
-                self.jobs_written(*obligation, write)
-            }
-            PassStep::Stored(queued) => {
-                result.child::<(), BlobQueueError>()??;
-                self.result.processed = self.result.processed.saturating_add(1);
-                self.result.queued = self.result.queued.saturating_add(queued);
-                self.next_obligation()
-            }
-            PassStep::Retired => {
-                result.child::<(), BlobQueueError>()??;
-                Ok(Next::Done(std::mem::take(&mut self.result)))
-            }
-        }
-    }
-}
-
-/// The cursor row; an empty value starts the next pass at the first obligation.
-fn cursor_entry(after: Option<Vec<u8>>) -> (&'static str, Key, Value) {
-    (
-        NODE_STATE_KEYSPACE,
-        cursor_key(),
-        ByteView::from(after.unwrap_or_default()),
-    )
-}
-
-#[derive(Debug, PartialEq)]
-enum RetireStep {
-    Existing,
-    Cursor,
-    Transaction,
-}
-
 /// Queues the jobs and deletes the obligations, a continued one only while it still holds the
 /// continuation read, with the obligation cursor moved along, in one transaction.
 #[derive(Debug, PartialEq)]
@@ -411,19 +355,11 @@ pub(super) struct RetireObligationsOperation {
     step: RetireStep,
 }
 
-impl RetireObligationsOperation {
-    pub(super) fn new(
-        obligations: Vec<Retired>,
-        jobs: Vec<BlobJobRecord>,
-        cursor: (Option<Vec<u8>>, Option<Vec<u8>>),
-    ) -> Self {
-        Self {
-            obligations,
-            jobs,
-            cursor,
-            step: RetireStep::Existing,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum RetireStep {
+    Existing,
+    Cursor,
+    Transaction,
 }
 
 impl Operation for RetireObligationsOperation {
@@ -469,184 +405,17 @@ impl Operation for RetireObligationsOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum RowsStep {
-    Read,
-    Written,
-    Deleted,
-}
-
-/// The transaction of a retirement.
-#[derive(Debug, PartialEq)]
-struct RetireRowsOperation {
-    /// Continued obligations, deleted only while they hold the continuation read.
-    continued: Vec<Retired>,
-    /// Obligations any rewrite of which owes just the jobs queued here.
-    fresh: Vec<Vec<u8>>,
-    writes: Vec<(&'static str, Key, Value)>,
-    deletes: Vec<(&'static str, Key)>,
-    step: RowsStep,
-    failure: Option<ConversionError>,
-}
-
-impl RetireRowsOperation {
-    fn new(
+impl RetireObligationsOperation {
+    pub(super) fn new(
         obligations: Vec<Retired>,
         jobs: Vec<BlobJobRecord>,
-        existing: Vec<Option<Value>>,
-        cursor: Option<Vec<u8>>,
+        cursor: (Option<Vec<u8>>, Option<Vec<u8>>),
     ) -> Self {
-        // Only a drain sets continuations; any other rewrite owes just the jobs queued here.
-        let (fresh, continued): (Vec<_>, Vec<_>) =
-            (obligations.into_iter()).partition(|(_, expected)| expected.is_none());
-        let mut writes = Vec::with_capacity(jobs.len() + 1);
-        let mut failure = None;
-        for (job, value) in jobs.iter().zip(existing) {
-            let kept = value
-                .as_deref()
-                .and_then(|value| BlobJobRecord::from_bytes(value).ok())
-                .is_some_and(|existing| blob_job_preferred(&existing, job));
-            if kept {
-                continue;
-            }
-            match blob_job_entry(job) {
-                Ok(entry) => writes.push(entry),
-                Err(error) => failure = Some(error),
-            }
-        }
-        writes.push(cursor_entry(cursor));
         Self {
-            continued,
-            fresh: fresh.into_iter().map(|(key, _)| key).collect(),
-            writes,
-            deletes: Vec::new(),
-            step: RowsStep::Read,
-            failure,
-        }
-    }
-
-    fn unchanged(&self, values: Vec<Option<Value>>) -> Vec<(&'static str, Key)> {
-        let still = |(expected, value): (&Option<LiveReplicationContinuation>, Option<Value>)| {
-            value
-                .as_deref()
-                .is_some_and(|value| match LiveObligationRecord::from_bytes(value) {
-                    Ok(record) => record.continuation == *expected,
-                    Err(_) => expected.is_none(),
-                })
-        };
-        (self.continued.iter())
-            .zip(values)
-            .filter(|((_, expected), value)| still((expected, value.clone())))
-            .map(|((key, _), _)| key.clone())
-            .chain(self.fresh.iter().cloned())
-            .map(|key| (REPLICATION_OBLIGATION_KEYSPACE, key.into()))
-            .collect()
-    }
-}
-
-impl Operation for RetireRowsOperation {
-    type Output = ();
-    type Error = BlobQueueError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Turn<()> {
-        if let Some(error) = self.failure.take() {
-            return Err(error.into());
-        }
-        let reads = (self.continued.iter())
-            .map(|(key, _)| {
-                let key = ByteView::from(key.clone());
-                (REPLICATION_OBLIGATION_KEYSPACE, key)
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        match self.step {
-            RowsStep::Read => {
-                self.deletes = self.unchanged(result.values()?);
-                self.step = RowsStep::Written;
-                let writes = std::mem::take(&mut self.writes);
-                Ok(Next::Call(IoCall::Write(writes)))
-            }
-            RowsStep::Written => {
-                result.done()?;
-                self.step = RowsStep::Deleted;
-                let deletes = std::mem::take(&mut self.deletes);
-                Ok(Next::Call(IoCall::Delete(deletes)))
-            }
-            RowsStep::Deleted => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-}
-
-/// The stored row of each job, from one range read while the range holds no other rows, as
-/// lookups key by key cost far more than a range in these churned keyspaces.
-#[derive(Debug, PartialEq)]
-struct ExistingJobsOperation {
-    keys: Vec<Key>,
-    by_key: bool,
-}
-
-impl ExistingJobsOperation {
-    fn new(jobs: &[BlobJobRecord]) -> Result<Self, BlobQueueError> {
-        let keys = jobs.iter().map(blob_job_key).collect::<Result<_, _>>()?;
-        Ok(Self {
-            keys,
-            by_key: false,
-        })
-    }
-}
-
-impl Operation for ExistingJobsOperation {
-    type Output = Vec<Option<Value>>;
-    type Error = BlobQueueError;
-
-    fn first(&mut self) -> Turn<Vec<Option<Value>>> {
-        let (Some(first), Some(last)) = (self.keys.iter().min(), self.keys.iter().max()) else {
-            return Ok(Next::Done(Vec::new()));
-        };
-        let range = StorageEffect::IterRange {
-            key_space: REPLICATION_JOB_KEYSPACE,
-            start: IterStart::At(first.clone()),
-            end: IterEnd::Through(last.clone()),
-            limit: self.keys.len(),
-            max_bytes: PAGE_BYTES,
-            txn_id: None,
-        };
-        Ok(Next::Call(Effect::Storage(range).into()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Vec<Option<Value>>> {
-        if self.by_key {
-            return Ok(Next::Done(result.values()?));
-        }
-        match result.event()? {
-            Event::Storage(StorageEvent::IterResult {
-                values,
-                next_start_after: None,
-            }) => {
-                let rows: HashMap<_, _> = values.into_iter().collect();
-                let found = self.keys.iter().map(|key| rows.get(key).cloned());
-                Ok(Next::Done(found.collect()))
-            }
-            // A range holding more rows than the jobs is read key by key.
-            Event::Storage(StorageEvent::IterResult { .. }) => {
-                self.by_key = true;
-                let reads = (self.keys.iter())
-                    .map(|key| (REPLICATION_JOB_KEYSPACE, key.clone()))
-                    .collect();
-                Ok(Next::Call(IoCall::Read(reads)))
-            }
-            Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
-            other => Err(unexpected(&other)),
+            obligations,
+            jobs,
+            cursor,
+            step: RetireStep::Existing,
         }
     }
 }
@@ -656,15 +425,6 @@ impl Operation for ExistingJobsOperation {
 pub(super) struct WriteObligationOperation {
     record: LiveObligationRecord,
     writing: bool,
-}
-
-impl WriteObligationOperation {
-    pub(super) fn new(record: LiveObligationRecord) -> Self {
-        Self {
-            record,
-            writing: false,
-        }
-    }
 }
 
 impl Operation for WriteObligationOperation {
@@ -709,22 +469,21 @@ impl Operation for WriteObligationOperation {
     }
 }
 
+impl WriteObligationOperation {
+    pub(super) fn new(record: LiveObligationRecord) -> Self {
+        Self {
+            record,
+            writing: false,
+        }
+    }
+}
+
 /// Deletes an obligation while it still holds the expected continuation.
 #[derive(Debug, PartialEq)]
 pub(super) struct DeleteObligationOperation {
     key: Key,
     expected: Option<LiveReplicationContinuation>,
     deleting: bool,
-}
-
-impl DeleteObligationOperation {
-    pub(super) fn new(key: Vec<u8>, expected: Option<LiveReplicationContinuation>) -> Self {
-        Self {
-            key: key.into(),
-            expected,
-            deleting: false,
-        }
-    }
 }
 
 impl Operation for DeleteObligationOperation {
@@ -761,6 +520,16 @@ impl Operation for DeleteObligationOperation {
     }
 }
 
+impl DeleteObligationOperation {
+    pub(super) fn new(key: Vec<u8>, expected: Option<LiveReplicationContinuation>) -> Self {
+        Self {
+            key: key.into(),
+            expected,
+            deleting: false,
+        }
+    }
+}
+
 /// Reads a bucket's outgoing relationships after `start`, at most `limit`.
 #[derive(Debug, PartialEq)]
 pub(super) struct ReadRelationshipsOperation {
@@ -768,34 +537,6 @@ pub(super) struct ReadRelationshipsOperation {
     after: Option<Vec<u8>>,
     limit: usize,
     values: Vec<(Vec<u8>, SyncRelationship)>,
-}
-
-impl ReadRelationshipsOperation {
-    pub(super) fn new(bucket: &str, start: Option<Vec<u8>>, limit: usize) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            after: start,
-            limit,
-            values: Vec::with_capacity(limit.min(REPLICATION_PAGE_SIZE)),
-        }
-    }
-
-    fn read_page(&mut self) -> Turn<RelationshipPage> {
-        let limit = (self.limit - self.values.len()).min(REPLICATION_PAGE_SIZE);
-        Ok(Next::Call(IoCall::Page {
-            space: RELATIONSHIP_OUT_KEYSPACE,
-            prefix: sync_relationship_prefix(&self.bucket).into(),
-            after: self.after.take().map(Into::into),
-            limit,
-        }))
-    }
-
-    fn finish(&mut self, next: Option<Vec<u8>>) -> Turn<RelationshipPage> {
-        Ok(Next::Done(RelationshipPage {
-            values: std::mem::take(&mut self.values),
-            next,
-        }))
-    }
 }
 
 impl Operation for ReadRelationshipsOperation {
@@ -830,84 +571,32 @@ impl Operation for ReadRelationshipsOperation {
     }
 }
 
-/// The relationship jobs one obligation owes now, and how far they take its cursor.
-fn relationship_jobs(
-    obligation: &LiveObligationRecord,
-    upstream_sources: &[ArunaArn],
-    page: &RelationshipPage,
-    cursor: &mut LiveReplicationContinuation,
-    now_ms: u64,
-    ids: &mut IdMint,
-) -> Option<Vec<BlobJobRecord>> {
-    let mut jobs = Vec::with_capacity(REPLICATION_JOB_LIMIT);
-    let mut found = false;
-    let mut complete = page.next.is_none();
-    for (index, (key, relationship)) in page.values.iter().enumerate() {
-        if (cursor.relationship_after.as_ref()).is_some_and(|after| key <= after) {
-            continue;
-        }
-        found = true;
-        cursor.relationship_after = Some(key.clone());
-        if obligation.reference_advance.is_some()
-            && relationship.mode != SyncMode::Reference
-            && relationship.reference_handling != ReferenceHandling::Preserve
-        {
-            continue;
-        }
-        let job = relationship_job(
-            obligation.local_node_id,
-            RelationshipJobTarget {
-                bucket: &obligation.bucket,
-                key: &obligation.key,
-                version_id: obligation.version_id,
-                delete_marker: obligation.delete_marker,
-            },
-            relationship.clone(),
-            obligation.origin.as_ref(),
-            upstream_sources,
-            now_ms,
-            ids.mint(now_ms),
-        );
-        let job = job.map(|mut job| match obligation.reference_advance {
-            Some(advance) => {
-                job.input.auth_context = obligation.auth_context.clone();
-                job.writer_auth_context = None;
-                job.with_reference_advance(advance)
-            }
-            None => job.with_writer_auth(obligation.auth_context.clone()),
-        });
-        if let Some(job) = job {
-            if jobs.len() == REPLICATION_JOB_LIMIT {
-                complete = false;
-                break;
-            }
-            jobs.push(job);
-            if jobs.len() == REPLICATION_JOB_LIMIT {
-                complete = index + 1 == page.values.len() && page.next.is_none();
-                break;
-            }
+impl ReadRelationshipsOperation {
+    pub(super) fn new(bucket: &str, start: Option<Vec<u8>>, limit: usize) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            after: start,
+            limit,
+            values: Vec::with_capacity(limit.min(REPLICATION_PAGE_SIZE)),
         }
     }
-    if !found {
-        if page.next.is_some() {
-            return None;
-        }
-        cursor.relationship_after = None;
-        cursor.relationships_complete = true;
-    } else if complete {
-        cursor.relationship_after = None;
-        cursor.relationships_complete = true;
-    } else {
-        cursor.relationships_complete = false;
-    }
-    Some(jobs)
-}
 
-#[derive(Debug, PartialEq)]
-enum LiveStep {
-    Inbound,
-    Members,
-    Relationships,
+    fn read_page(&mut self) -> Turn<RelationshipPage> {
+        let limit = (self.limit - self.values.len()).min(REPLICATION_PAGE_SIZE);
+        Ok(Next::Call(IoCall::Page {
+            space: RELATIONSHIP_OUT_KEYSPACE,
+            prefix: sync_relationship_prefix(&self.bucket).into(),
+            after: self.after.take().map(Into::into),
+            limit,
+        }))
+    }
+
+    fn finish(&mut self, next: Option<Vec<u8>>) -> Turn<RelationshipPage> {
+        Ok(Next::Done(RelationshipPage {
+            values: std::mem::take(&mut self.values),
+            next,
+        }))
+    }
 }
 
 /// Queues the member and relationship jobs one obligation owes now.
@@ -924,11 +613,66 @@ pub(super) struct WriteJobsOperation {
     ids: IdMint,
 }
 
-fn no_progress() -> LiveRepairWrite {
-    LiveRepairWrite {
-        queued: 0,
-        continuation: None,
-        progressed: false,
+#[derive(Debug, PartialEq)]
+enum LiveStep {
+    Inbound,
+    Members,
+    Relationships,
+}
+
+impl Operation for WriteJobsOperation {
+    type Output = LiveRepairWrite;
+    type Error = BlobQueueError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Turn<LiveRepairWrite> {
+        let obligation = &self.obligation;
+        if hop_exhausted(obligation) {
+            warn!(
+                bucket = %obligation.bucket,
+                key = %obligation.key,
+                version_id = %obligation.version_id,
+                "Retiring live replication obligation at the hop limit"
+            );
+            return Ok(Next::Done(LiveRepairWrite {
+                queued: 0,
+                continuation: None,
+                progressed: true,
+            }));
+        }
+        match obligation.origin.as_ref() {
+            Some(origin) => {
+                let key = sync_relationship_key(&obligation.bucket, origin.relationship_id);
+                Ok(Next::Call(read_row(RELATIONSHIP_IN_KEYSPACE, key)))
+            }
+            None => self.queue_members(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<LiveRepairWrite> {
+        match self.step {
+            LiveStep::Inbound => {
+                self.inbound_read(result.value()?)?;
+                self.queue_members()
+            }
+            LiveStep::Members => {
+                let write = result.child::<LiveRepairWrite, BlobQueueError>()??;
+                self.queued = write.queued;
+                self.queue_relationships()
+            }
+            LiveStep::Relationships => {
+                let mut write = result.child::<LiveRepairWrite, BlobQueueError>()??;
+                write.queued = write.queued.saturating_add(self.queued);
+                Ok(Next::Done(write))
+            }
+        }
     }
 }
 
@@ -1016,59 +760,185 @@ impl WriteJobsOperation {
     }
 }
 
-impl Operation for WriteJobsOperation {
-    type Output = LiveRepairWrite;
+/// The transaction of a retirement.
+#[derive(Debug, PartialEq)]
+struct RetireRowsOperation {
+    /// Continued obligations, deleted only while they hold the continuation read.
+    continued: Vec<Retired>,
+    /// Obligations any rewrite of which owes just the jobs queued here.
+    fresh: Vec<Vec<u8>>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
+    step: RowsStep,
+    failure: Option<ConversionError>,
+}
+
+#[derive(Debug, PartialEq)]
+enum RowsStep {
+    Read,
+    Written,
+    Deleted,
+}
+
+impl Operation for RetireRowsOperation {
+    type Output = ();
     type Error = BlobQueueError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Turn<LiveRepairWrite> {
-        let obligation = &self.obligation;
-        if hop_exhausted(obligation) {
-            warn!(
-                bucket = %obligation.bucket,
-                key = %obligation.key,
-                version_id = %obligation.version_id,
-                "Retiring live replication obligation at the hop limit"
-            );
-            return Ok(Next::Done(LiveRepairWrite {
-                queued: 0,
-                continuation: None,
-                progressed: true,
-            }));
+    fn first(&mut self) -> Turn<()> {
+        if let Some(error) = self.failure.take() {
+            return Err(error.into());
         }
-        match obligation.origin.as_ref() {
-            Some(origin) => {
-                let key = sync_relationship_key(&obligation.bucket, origin.relationship_id);
-                Ok(Next::Call(read_row(RELATIONSHIP_IN_KEYSPACE, key)))
-            }
-            None => self.queue_members(),
-        }
+        let reads = (self.continued.iter())
+            .map(|(key, _)| {
+                let key = ByteView::from(key.clone());
+                (REPLICATION_OBLIGATION_KEYSPACE, key)
+            })
+            .collect();
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<LiveRepairWrite> {
+    fn next(&mut self, result: IoResult) -> Turn<()> {
         match self.step {
-            LiveStep::Inbound => {
-                self.inbound_read(result.value()?)?;
-                self.queue_members()
+            RowsStep::Read => {
+                self.deletes = self.unchanged(result.values()?);
+                self.step = RowsStep::Written;
+                let writes = std::mem::take(&mut self.writes);
+                Ok(Next::Call(IoCall::Write(writes)))
             }
-            LiveStep::Members => {
-                let write = result.child::<LiveRepairWrite, BlobQueueError>()??;
-                self.queued = write.queued;
-                self.queue_relationships()
+            RowsStep::Written => {
+                result.done()?;
+                self.step = RowsStep::Deleted;
+                let deletes = std::mem::take(&mut self.deletes);
+                Ok(Next::Call(IoCall::Delete(deletes)))
             }
-            LiveStep::Relationships => {
-                let mut write = result.child::<LiveRepairWrite, BlobQueueError>()??;
-                write.queued = write.queued.saturating_add(self.queued);
-                Ok(Next::Done(write))
+            RowsStep::Deleted => {
+                result.done()?;
+                Ok(Next::Done(()))
             }
         }
+    }
+}
+
+impl RetireRowsOperation {
+    fn new(
+        obligations: Vec<Retired>,
+        jobs: Vec<BlobJobRecord>,
+        existing: Vec<Option<Value>>,
+        cursor: Option<Vec<u8>>,
+    ) -> Self {
+        // Only a drain sets continuations; any other rewrite owes just the jobs queued here.
+        let (fresh, continued): (Vec<_>, Vec<_>) =
+            (obligations.into_iter()).partition(|(_, expected)| expected.is_none());
+        let mut writes = Vec::with_capacity(jobs.len() + 1);
+        let mut failure = None;
+        for (job, value) in jobs.iter().zip(existing) {
+            let kept = value
+                .as_deref()
+                .and_then(|value| BlobJobRecord::from_bytes(value).ok())
+                .is_some_and(|existing| blob_job_preferred(&existing, job));
+            if kept {
+                continue;
+            }
+            match blob_job_entry(job) {
+                Ok(entry) => writes.push(entry),
+                Err(error) => failure = Some(error),
+            }
+        }
+        writes.push(cursor_entry(cursor));
+        Self {
+            continued,
+            fresh: fresh.into_iter().map(|(key, _)| key).collect(),
+            writes,
+            deletes: Vec::new(),
+            step: RowsStep::Read,
+            failure,
+        }
+    }
+
+    fn unchanged(&self, values: Vec<Option<Value>>) -> Vec<(&'static str, Key)> {
+        let still = |(expected, value): (&Option<LiveReplicationContinuation>, Option<Value>)| {
+            value
+                .as_deref()
+                .is_some_and(|value| match LiveObligationRecord::from_bytes(value) {
+                    Ok(record) => record.continuation == *expected,
+                    Err(_) => expected.is_none(),
+                })
+        };
+        (self.continued.iter())
+            .zip(values)
+            .filter(|((_, expected), value)| still((expected, value.clone())))
+            .map(|((key, _), _)| key.clone())
+            .chain(self.fresh.iter().cloned())
+            .map(|key| (REPLICATION_OBLIGATION_KEYSPACE, key.into()))
+            .collect()
+    }
+}
+
+/// The stored row of each job, from one range read while the range holds no other rows, as
+/// lookups key by key cost far more than a range in these churned keyspaces.
+#[derive(Debug, PartialEq)]
+struct ExistingJobsOperation {
+    keys: Vec<Key>,
+    by_key: bool,
+}
+
+impl Operation for ExistingJobsOperation {
+    type Output = Vec<Option<Value>>;
+    type Error = BlobQueueError;
+
+    fn first(&mut self) -> Turn<Vec<Option<Value>>> {
+        let (Some(first), Some(last)) = (self.keys.iter().min(), self.keys.iter().max()) else {
+            return Ok(Next::Done(Vec::new()));
+        };
+        let range = StorageEffect::IterRange {
+            key_space: REPLICATION_JOB_KEYSPACE,
+            start: IterStart::At(first.clone()),
+            end: IterEnd::Through(last.clone()),
+            limit: self.keys.len(),
+            max_bytes: PAGE_BYTES,
+            txn_id: None,
+        };
+        Ok(Next::Call(Effect::Storage(range).into()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Vec<Option<Value>>> {
+        if self.by_key {
+            return Ok(Next::Done(result.values()?));
+        }
+        match result.event()? {
+            Event::Storage(StorageEvent::IterResult {
+                values,
+                next_start_after: None,
+            }) => {
+                let rows: HashMap<_, _> = values.into_iter().collect();
+                let found = self.keys.iter().map(|key| rows.get(key).cloned());
+                Ok(Next::Done(found.collect()))
+            }
+            // A range holding more rows than the jobs is read key by key.
+            Event::Storage(StorageEvent::IterResult { .. }) => {
+                self.by_key = true;
+                let reads = (self.keys.iter())
+                    .map(|key| (REPLICATION_JOB_KEYSPACE, key.clone()))
+                    .collect();
+                Ok(Next::Call(IoCall::Read(reads)))
+            }
+            Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
+            other => Err(unexpected(&other)),
+        }
+    }
+}
+
+impl ExistingJobsOperation {
+    fn new(jobs: &[BlobJobRecord]) -> Result<Self, BlobQueueError> {
+        let keys = jobs.iter().map(blob_job_key).collect::<Result<_, _>>()?;
+        Ok(Self {
+            keys,
+            by_key: false,
+        })
     }
 }
 
@@ -1078,24 +948,6 @@ struct PersistJobsOperation {
     jobs: Vec<BlobJobRecord>,
     continuation: Option<LiveReplicationContinuation>,
     writing: Option<usize>,
-}
-
-impl PersistJobsOperation {
-    fn new(jobs: Vec<BlobJobRecord>, continuation: Option<LiveReplicationContinuation>) -> Self {
-        Self {
-            jobs,
-            continuation,
-            writing: None,
-        }
-    }
-
-    fn finish(&mut self, queued: usize) -> Turn<LiveRepairWrite> {
-        Ok(Next::Done(LiveRepairWrite {
-            queued,
-            continuation: self.continuation.take(),
-            progressed: true,
-        }))
-    }
 }
 
 impl Operation for PersistJobsOperation {
@@ -1138,6 +990,154 @@ impl Operation for PersistJobsOperation {
         }
         self.writing = Some(writes.len());
         Ok(Next::Call(IoCall::Write(writes)))
+    }
+}
+
+impl PersistJobsOperation {
+    fn new(jobs: Vec<BlobJobRecord>, continuation: Option<LiveReplicationContinuation>) -> Self {
+        Self {
+            jobs,
+            continuation,
+            writing: None,
+        }
+    }
+
+    fn finish(&mut self, queued: usize) -> Turn<LiveRepairWrite> {
+        Ok(Next::Done(LiveRepairWrite {
+            queued,
+            continuation: self.continuation.take(),
+            progressed: true,
+        }))
+    }
+}
+
+fn unexpected(event: &Event) -> BlobQueueError {
+    BlobQueueError::UnexpectedEvent(event.label().to_string())
+}
+
+fn cursor_key() -> Key {
+    ByteView::from(OBLIGATION_CURSOR_KEY.to_vec())
+}
+
+fn hop_exhausted(obligation: &LiveObligationRecord) -> bool {
+    (obligation.origin.as_ref()).is_some_and(|origin| origin.hop_count >= 4)
+}
+
+/// The relationship each bucket's obligations start reading at: the earliest any of them needs.
+fn relationship_starts(obligations: &[Obligation]) -> HashMap<String, Option<Vec<u8>>> {
+    let mut starts = HashMap::<String, Option<Vec<u8>>>::new();
+    for (_, obligation) in obligations {
+        let done =
+            (obligation.continuation.as_ref()).is_some_and(|cursor| cursor.relationships_complete);
+        if hop_exhausted(obligation) || done {
+            continue;
+        }
+        let start =
+            (obligation.continuation.as_ref()).and_then(|cursor| cursor.relationship_after.clone());
+        starts
+            .entry(obligation.bucket.clone())
+            .and_modify(|current| {
+                let replace = match (current.as_ref(), start.as_ref()) {
+                    (Some(current), Some(start)) => start < current,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if replace {
+                    *current = start.clone();
+                }
+            })
+            .or_insert(start);
+    }
+    starts
+}
+
+/// The cursor row; an empty value starts the next pass at the first obligation.
+fn cursor_entry(after: Option<Vec<u8>>) -> (&'static str, Key, Value) {
+    (
+        NODE_STATE_KEYSPACE,
+        cursor_key(),
+        ByteView::from(after.unwrap_or_default()),
+    )
+}
+
+/// The relationship jobs one obligation owes now, and how far they take its cursor.
+fn relationship_jobs(
+    obligation: &LiveObligationRecord,
+    upstream_sources: &[ArunaArn],
+    page: &RelationshipPage,
+    cursor: &mut LiveReplicationContinuation,
+    now_ms: u64,
+    ids: &mut IdMint,
+) -> Option<Vec<BlobJobRecord>> {
+    let mut jobs = Vec::with_capacity(REPLICATION_JOB_LIMIT);
+    let mut found = false;
+    let mut complete = page.next.is_none();
+    for (index, (key, relationship)) in page.values.iter().enumerate() {
+        if (cursor.relationship_after.as_ref()).is_some_and(|after| key <= after) {
+            continue;
+        }
+        found = true;
+        cursor.relationship_after = Some(key.clone());
+        if obligation.reference_advance.is_some()
+            && relationship.mode != SyncMode::Reference
+            && relationship.reference_handling != ReferenceHandling::Preserve
+        {
+            continue;
+        }
+        let job = relationship_job(
+            obligation.local_node_id,
+            RelationshipJobTarget {
+                bucket: &obligation.bucket,
+                key: &obligation.key,
+                version_id: obligation.version_id,
+                delete_marker: obligation.delete_marker,
+            },
+            relationship.clone(),
+            obligation.origin.as_ref(),
+            upstream_sources,
+            now_ms,
+            ids.mint(now_ms),
+        );
+        let job = job.map(|mut job| match obligation.reference_advance {
+            Some(advance) => {
+                job.input.auth_context = obligation.auth_context.clone();
+                job.writer_auth_context = None;
+                job.with_reference_advance(advance)
+            }
+            None => job.with_writer_auth(obligation.auth_context.clone()),
+        });
+        if let Some(job) = job {
+            if jobs.len() == REPLICATION_JOB_LIMIT {
+                complete = false;
+                break;
+            }
+            jobs.push(job);
+            if jobs.len() == REPLICATION_JOB_LIMIT {
+                complete = index + 1 == page.values.len() && page.next.is_none();
+                break;
+            }
+        }
+    }
+    if !found {
+        if page.next.is_some() {
+            return None;
+        }
+        cursor.relationship_after = None;
+        cursor.relationships_complete = true;
+    } else if complete {
+        cursor.relationship_after = None;
+        cursor.relationships_complete = true;
+    } else {
+        cursor.relationships_complete = false;
+    }
+    Some(jobs)
+}
+
+fn no_progress() -> LiveRepairWrite {
+    LiveRepairWrite {
+        queued: 0,
+        continuation: None,
+        progressed: false,
     }
 }
 

@@ -47,9 +47,6 @@ pub const MAX_RENAME_KEYS: usize = 1000;
 
 const PAGE: usize = 256;
 
-/// Rows deleted under the old keys and rows written under the new ones.
-type RowMoves = (Vec<(&'static str, Key)>, Vec<(&'static str, Key, Value)>);
-
 /// Release rows verified before an applied rename, plus every `(key, version_id)` pair
 /// checked against those releases. Without this fence, an applied rename proceeds only when
 /// the bucket has no release marker row.
@@ -130,92 +127,6 @@ impl From<IoError> for RenameError {
     }
 }
 
-type RenameTurn = Result<Next<RenamePlan>, RenameError>;
-
-/// Why `to` cannot be a key, if it cannot.
-pub fn check_target(to: &str) -> Result<(), String> {
-    if to.is_empty() {
-        return Err("the new key would be empty".to_string());
-    }
-    if to.len() > MAX_KEY_LEN {
-        return Err(format!("the new key `{to}` is too long"));
-    }
-    ensure_confined_path(Path::new(to)).map_err(|error| error.to_string())
-}
-
-/// Where `key` goes when the folder `from` becomes `to`; `None` outside `from`.
-pub fn renamed_key(from: &str, to: &str, key: &str) -> Option<String> {
-    key.strip_prefix(from).map(|rest| format!("{to}{rest}"))
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ScanKind {
-    Relations,
-    Queued,
-    Rules,
-    Uploads,
-    Select,
-    Versions(usize),
-    Target(usize),
-    Copies(usize),
-    Broken(usize),
-    Renamed(usize),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Scan {
-    kind: ScanKind,
-    space: &'static str,
-    prefix: Vec<u8>,
-    limit: usize,
-    start: Option<Key>,
-}
-
-impl Scan {
-    fn new(kind: ScanKind, space: &'static str, prefix: Vec<u8>, limit: usize) -> Self {
-        Self {
-            kind,
-            space,
-            prefix,
-            limit,
-            start: None,
-        }
-    }
-}
-
-/// The rows of one key the transaction read.
-#[derive(Debug, Default, PartialEq)]
-struct Found {
-    head: Option<Value>,
-    target_head: bool,
-    from_watch: bool,
-    target_watch: bool,
-    target_versions: bool,
-    versions: Vec<(VersionKey, Value)>,
-    copies: Vec<(Key, ManagedCopyRecord)>,
-    broken: Vec<(VersionKey, Value)>,
-    /// Path index rows that exist for the key's versions.
-    indexed: Vec<HashIndex>,
-    rows: Vec<(Key, ImportedObject)>,
-    /// Rows an earlier rename or a second copy put at this key: index row, own key, value.
-    renamed: Vec<(Key, Vec<u8>, Value)>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RenameState {
-    Guard,
-    Bucket,
-    Scan,
-    Runs,
-    Heads,
-    Locations,
-    Rows,
-    Index,
-    Releases,
-    Delete,
-    Write,
-}
-
 /// Reads every row of the selected keys in one write transaction, checks for collisions and
 /// moves the rows, so a concurrent write, import start or rule change makes it fail whole.
 #[derive(Debug, PartialEq)]
@@ -244,6 +155,106 @@ pub struct RenameKeysOperation {
     plan: Option<RenamePlan>,
     now_ms: u64,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenameState {
+    Guard,
+    Bucket,
+    Scan,
+    Runs,
+    Heads,
+    Locations,
+    Rows,
+    Index,
+    Releases,
+    Delete,
+    Write,
+}
+
+type RenameTurn = Result<Next<RenamePlan>, RenameError>;
+
+impl Operation for RenameKeysOperation {
+    type Output = RenamePlan;
+    type Error = RenameError;
+
+    fn first(&mut self) -> RenameTurn {
+        self.items = self.validate()?;
+        let guard = BucketGuardOperation::new(self.input.bucket.as_str());
+        self.call(RenameState::Guard, IoCall::child(guard))
+    }
+
+    fn next(&mut self, result: IoResult) -> RenameTurn {
+        match self.state {
+            // A table bucket changes only through its catalog; offered ones keep their rules.
+            RenameState::Guard => match result.child::<(), BucketGuardError>()? {
+                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.read_bucket(),
+                Err(error @ BucketGuardError::TableBucket(_)) => {
+                    Err(RenameError::Conflict(error.to_string()))
+                }
+                Err(BucketGuardError::Storage(error)) => Err(RenameError::Storage(error)),
+                Err(BucketGuardError::Conversion(error)) => Err(RenameError::Conversion(error)),
+            },
+            RenameState::Bucket => self.bucket_read(values::<5>(result)?),
+            RenameState::Scan => {
+                let (rows, next) = result.page()?;
+                self.scanned(rows, next)
+            }
+            RenameState::Runs => self.runs_read(result.values()?),
+            RenameState::Heads => self.heads_read(result.values()?),
+            RenameState::Locations => self.locations_read(result.values()?),
+            RenameState::Rows => self.rows_read(result.values()?),
+            RenameState::Index => self.index_read(result.values()?),
+            RenameState::Releases => self.releases_read(result.values()?),
+            RenameState::Delete => {
+                result.done()?;
+                let writes = std::mem::take(&mut self.writes);
+                self.call(RenameState::Write, IoCall::Write(writes))
+            }
+            RenameState::Write => {
+                result.done()?;
+                let plan = self.plan.take().ok_or(RenameError::Unexpected("Write"))?;
+                let keys = std::mem::take(&mut self.changed_heads);
+                if let Some(observe) = crate::s3::observe_heads(&self.input.bucket, keys) {
+                    return Ok(Next::Then {
+                        output: plan,
+                        calls: vec![observe],
+                    });
+                }
+                Ok(Next::Done(plan))
+            }
+        }
+    }
+
+    /// A preview only reads, from one snapshot; a rename moves the rows it read.
+    fn transaction(&self) -> TransactionMode {
+        match self.input.apply {
+            true => TransactionMode::Write,
+            false => TransactionMode::ReadSnapshot,
+        }
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.heads_mutated && !self.rolled_back {
+            let keys = std::mem::take(&mut self.changed_heads);
+            return crate::s3::observe_heads(&self.input.bucket, keys)
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl RenameKeysOperation {
@@ -999,6 +1010,78 @@ impl RenameKeysOperation {
     }
 }
 
+/// Why `to` cannot be a key, if it cannot.
+pub fn check_target(to: &str) -> Result<(), String> {
+    if to.is_empty() {
+        return Err("the new key would be empty".to_string());
+    }
+    if to.len() > MAX_KEY_LEN {
+        return Err(format!("the new key `{to}` is too long"));
+    }
+    ensure_confined_path(Path::new(to)).map_err(|error| error.to_string())
+}
+
+/// Where `key` goes when the folder `from` becomes `to`; `None` outside `from`.
+pub fn renamed_key(from: &str, to: &str, key: &str) -> Option<String> {
+    key.strip_prefix(from).map(|rest| format!("{to}{rest}"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanKind {
+    Relations,
+    Queued,
+    Rules,
+    Uploads,
+    Select,
+    Versions(usize),
+    Target(usize),
+    Copies(usize),
+    Broken(usize),
+    Renamed(usize),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Scan {
+    kind: ScanKind,
+    space: &'static str,
+    prefix: Vec<u8>,
+    limit: usize,
+    start: Option<Key>,
+}
+
+impl Scan {
+    fn new(kind: ScanKind, space: &'static str, prefix: Vec<u8>, limit: usize) -> Self {
+        Self {
+            kind,
+            space,
+            prefix,
+            limit,
+            start: None,
+        }
+    }
+}
+
+/// The rows of one key the transaction read.
+#[derive(Debug, Default, PartialEq)]
+struct Found {
+    head: Option<Value>,
+    target_head: bool,
+    from_watch: bool,
+    target_watch: bool,
+    target_versions: bool,
+    versions: Vec<(VersionKey, Value)>,
+    copies: Vec<(Key, ManagedCopyRecord)>,
+    broken: Vec<(VersionKey, Value)>,
+    /// Path index rows that exist for the key's versions.
+    indexed: Vec<HashIndex>,
+    rows: Vec<(Key, ImportedObject)>,
+    /// Rows an earlier rename or a second copy put at this key: index row, own key, value.
+    renamed: Vec<(Key, Vec<u8>, Value)>,
+}
+
+/// Rows deleted under the old keys and rows written under the new ones.
+type RowMoves = (Vec<(&'static str, Key)>, Vec<(&'static str, Key, Value)>);
+
 /// Fills the versions of one item and the reason it cannot move, if any.
 fn describe(
     item: &mut RenameItem,
@@ -1048,89 +1131,6 @@ fn describe(
         None
     };
     Ok(())
-}
-
-impl Operation for RenameKeysOperation {
-    type Output = RenamePlan;
-    type Error = RenameError;
-
-    fn first(&mut self) -> RenameTurn {
-        self.items = self.validate()?;
-        let guard = BucketGuardOperation::new(self.input.bucket.as_str());
-        self.call(RenameState::Guard, IoCall::child(guard))
-    }
-
-    fn next(&mut self, result: IoResult) -> RenameTurn {
-        match self.state {
-            // A table bucket changes only through its catalog; offered ones keep their rules.
-            RenameState::Guard => match result.child::<(), BucketGuardError>()? {
-                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.read_bucket(),
-                Err(error @ BucketGuardError::TableBucket(_)) => {
-                    Err(RenameError::Conflict(error.to_string()))
-                }
-                Err(BucketGuardError::Storage(error)) => Err(RenameError::Storage(error)),
-                Err(BucketGuardError::Conversion(error)) => Err(RenameError::Conversion(error)),
-            },
-            RenameState::Bucket => self.bucket_read(values::<5>(result)?),
-            RenameState::Scan => {
-                let (rows, next) = result.page()?;
-                self.scanned(rows, next)
-            }
-            RenameState::Runs => self.runs_read(result.values()?),
-            RenameState::Heads => self.heads_read(result.values()?),
-            RenameState::Locations => self.locations_read(result.values()?),
-            RenameState::Rows => self.rows_read(result.values()?),
-            RenameState::Index => self.index_read(result.values()?),
-            RenameState::Releases => self.releases_read(result.values()?),
-            RenameState::Delete => {
-                result.done()?;
-                let writes = std::mem::take(&mut self.writes);
-                self.call(RenameState::Write, IoCall::Write(writes))
-            }
-            RenameState::Write => {
-                result.done()?;
-                let plan = self.plan.take().ok_or(RenameError::Unexpected("Write"))?;
-                let keys = std::mem::take(&mut self.changed_heads);
-                if let Some(observe) = crate::s3::observe_heads(&self.input.bucket, keys) {
-                    return Ok(Next::Then {
-                        output: plan,
-                        calls: vec![observe],
-                    });
-                }
-                Ok(Next::Done(plan))
-            }
-        }
-    }
-
-    /// A preview only reads, from one snapshot; a rename moves the rows it read.
-    fn transaction(&self) -> TransactionMode {
-        match self.input.apply {
-            true => TransactionMode::Write,
-            false => TransactionMode::ReadSnapshot,
-        }
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.heads_mutated && !self.rolled_back {
-            let keys = std::mem::take(&mut self.changed_heads);
-            return crate::s3::observe_heads(&self.input.bucket, keys)
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
 }
 
 #[cfg(test)]

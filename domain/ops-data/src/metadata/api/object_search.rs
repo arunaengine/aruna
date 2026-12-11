@@ -41,89 +41,6 @@ use aruna_core::search::SearchNodePage;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::load_config::config_unavailable;
 
-/// How the object fanout asks each node, from where the cursor left that node.
-#[derive(Debug, PartialEq)]
-struct ObjectCalls {
-    auth_token: Option<AuthToken>,
-    input: SearchObjectsInput,
-    starts: HashMap<NodeId, Option<Vec<u8>>>,
-    /// Whether this node keeps range indexes for distributed buckets.
-    ranged: bool,
-}
-
-impl ObjectCalls {
-    fn start(&self, node: NodeId) -> Option<Vec<u8>> {
-        self.starts.get(&node).cloned().flatten()
-    }
-}
-
-impl NodeCalls for ObjectCalls {
-    type Part = SearchNodePage;
-
-    fn local(&self, node: NodeId) -> Effect {
-        let input = SearchObjectsInput {
-            node_id: node,
-            start_after: self.start(node),
-            ..self.input.clone()
-        };
-        let search = SearchObjectsOperation::new(input, self.ranged);
-        Effect::SubOperation(boxed_suboperation(search, |result| {
-            Event::Child(ChildOutcome::new(result))
-        }))
-    }
-
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
-        let message = MetadataTransportMessage::SearchObjects {
-            auth_token: self.auth_token.clone(),
-            query: self.input.query.clone(),
-            key_match: self.input.key_match,
-            bucket: self.input.bucket.clone(),
-            limit: self.input.limit,
-            start_after: self.start(node),
-            as_of: self.input.as_of,
-        };
-        peer_request(node, &message, timeout)
-    }
-
-    fn read(
-        &self,
-        node: NodeId,
-        local: bool,
-        event: Event,
-    ) -> Result<SearchNodePage, MetadataReadError> {
-        if local {
-            return child_part::<SearchNodePage, SearchObjectsError>(event);
-        }
-        match peer_answer(node, event)? {
-            MetadataTransportMessage::ObjectSearchResults { result } => result,
-            _ => Err(MetadataReadError::Unavailable),
-        }
-    }
-
-    fn record(&self, span: &Span, result: &Result<SearchNodePage, MetadataReadError>) {
-        record_object_result(span, result);
-    }
-}
-
-/// The skipped bucket searches of one page and what the realm-wide part answered.
-#[derive(Debug, PartialEq)]
-struct Answered {
-    partitions: ObjectSearchPartitions,
-    parts: Vec<(NodeId, SearchNodePage)>,
-    stats: MetadataFanoutStats,
-    searched: Vec<PendingBucket>,
-}
-
-#[derive(Debug, PartialEq)]
-enum ObjectStage {
-    Start,
-    Signers(String),
-    Discovery,
-    Fanout(ObjectSearchPartitions),
-    Skipped(Box<Answered>),
-    Sign(Box<(ObjectExecution, ObjectCursor)>),
-}
-
 /// One page of an object search. A realm-wide page also searches up to
 /// [`MAX_SKIPPED_SEARCHES`] distributed buckets it skipped, each through its range indexes from
 /// where the cursor left it, all within the same deadline; the rest wait in the cursor.
@@ -137,6 +54,25 @@ pub struct ObjectSearchOperation {
     deadline_ms: Option<u64>,
     now_ms: u64,
     stage: ObjectStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum ObjectStage {
+    Start,
+    Signers(String),
+    Discovery,
+    Fanout(ObjectSearchPartitions),
+    Skipped(Box<Answered>),
+    Sign(Box<(ObjectExecution, ObjectCursor)>),
+}
+
+/// The skipped bucket searches of one page and what the realm-wide part answered.
+#[derive(Debug, PartialEq)]
+struct Answered {
+    partitions: ObjectSearchPartitions,
+    parts: Vec<(NodeId, SearchNodePage)>,
+    stats: MetadataFanoutStats,
+    searched: Vec<PendingBucket>,
 }
 
 /// The object search a caller asked for; `ranged` says whether this node keeps range indexes.
@@ -155,6 +91,89 @@ pub fn search_objects(
         deadline_ms: None,
         now_ms: 0,
         stage: ObjectStage::Start,
+    }
+}
+
+impl Operation for ObjectSearchOperation {
+    type Output = ObjectExecution;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
+        self.deadline_ms
+            .get_or_insert(now_ms.saturating_add(budget));
+    }
+
+    fn first(&mut self) -> Result<Next<ObjectExecution>, MetadataApiError> {
+        let request = (self.request.take())
+            .ok_or_else(|| MetadataApiError::Internal("search already started".to_string()))?;
+        let plan = plan_object_search(self.realm_id, request)?;
+        let (mode, cursor, targets) = (plan.mode, plan.cursor.clone(), plan.target_nodes.clone());
+        self.plan = Some(plan);
+        match (cursor, mode, targets) {
+            (Some(raw), ObjectQueryMode::Local, _) => self.resumed(&raw, &[self.local_node]),
+            (Some(raw), _, _) => {
+                self.stage = ObjectStage::Signers(raw);
+                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+                    self.realm_id,
+                ))))
+            }
+            (None, ObjectQueryMode::Local, _) => self.fresh((vec![self.local_node], false)),
+            (None, _, Some(nodes)) => self.fresh((deduplicate_fanout_nodes(nodes), false)),
+            (None, _, None) => {
+                self.stage = ObjectStage::Discovery;
+                let wait = self.remaining();
+                Ok(Next::Call(discovery_call(
+                    self.realm_id,
+                    self.local_node,
+                    wait,
+                )))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ObjectExecution>, MetadataApiError> {
+        match std::mem::replace(&mut self.stage, ObjectStage::Start) {
+            ObjectStage::Start => Err(MetadataApiError::Internal("search not started".to_string())),
+            ObjectStage::Signers(raw) => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config
+                    .inspect_err(config_unavailable)
+                    .map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                let signers = config
+                    .node_ids()
+                    .map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                self.resumed(&raw, &signers)
+            }
+            ObjectStage::Discovery => {
+                let discovery = discovery_answer(result, self.local_node);
+                self.fresh((discovery.nodes, discovery.failed))
+            }
+            ObjectStage::Fanout(partitions) => {
+                let parts = result.child::<FanoutParts<SearchNodePage>, MetadataApiError>()??;
+                self.answered(partitions, parts)
+            }
+            ObjectStage::Skipped(answered) => {
+                let IoResult::Group(GroupEvent::Finished { results }) = result else {
+                    return self.assembled(*answered, Vec::new());
+                };
+                self.assembled(*answered, results)
+            }
+            ObjectStage::Sign(signing) => {
+                let Ok(Event::Net(NetEvent::CursorSigned(Some(signature)))) = result.event() else {
+                    return Err(MetadataApiError::Internal(
+                        "net handle unavailable for object search cursor signing".to_string(),
+                    ));
+                };
+                let (mut execution, mut cursor) = *signing;
+                cursor.signature = signature;
+                let encoded = (cursor.encode())
+                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
+                execution.next_cursor = Some(encoded);
+                Ok(Next::Done(execution))
+            }
+        }
     }
 }
 
@@ -382,86 +401,67 @@ impl ObjectSearchOperation {
     }
 }
 
-impl Operation for ObjectSearchOperation {
-    type Output = ObjectExecution;
-    type Error = MetadataApiError;
+/// How the object fanout asks each node, from where the cursor left that node.
+#[derive(Debug, PartialEq)]
+struct ObjectCalls {
+    auth_token: Option<AuthToken>,
+    input: SearchObjectsInput,
+    starts: HashMap<NodeId, Option<Vec<u8>>>,
+    /// Whether this node keeps range indexes for distributed buckets.
+    ranged: bool,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
-        self.deadline_ms
-            .get_or_insert(now_ms.saturating_add(budget));
+impl ObjectCalls {
+    fn start(&self, node: NodeId) -> Option<Vec<u8>> {
+        self.starts.get(&node).cloned().flatten()
+    }
+}
+
+impl NodeCalls for ObjectCalls {
+    type Part = SearchNodePage;
+
+    fn local(&self, node: NodeId) -> Effect {
+        let input = SearchObjectsInput {
+            node_id: node,
+            start_after: self.start(node),
+            ..self.input.clone()
+        };
+        let search = SearchObjectsOperation::new(input, self.ranged);
+        Effect::SubOperation(boxed_suboperation(search, |result| {
+            Event::Child(ChildOutcome::new(result))
+        }))
     }
 
-    fn first(&mut self) -> Result<Next<ObjectExecution>, MetadataApiError> {
-        let request = (self.request.take())
-            .ok_or_else(|| MetadataApiError::Internal("search already started".to_string()))?;
-        let plan = plan_object_search(self.realm_id, request)?;
-        let (mode, cursor, targets) = (plan.mode, plan.cursor.clone(), plan.target_nodes.clone());
-        self.plan = Some(plan);
-        match (cursor, mode, targets) {
-            (Some(raw), ObjectQueryMode::Local, _) => self.resumed(&raw, &[self.local_node]),
-            (Some(raw), _, _) => {
-                self.stage = ObjectStage::Signers(raw);
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.realm_id,
-                ))))
-            }
-            (None, ObjectQueryMode::Local, _) => self.fresh((vec![self.local_node], false)),
-            (None, _, Some(nodes)) => self.fresh((deduplicate_fanout_nodes(nodes), false)),
-            (None, _, None) => {
-                self.stage = ObjectStage::Discovery;
-                let wait = self.remaining();
-                Ok(Next::Call(discovery_call(
-                    self.realm_id,
-                    self.local_node,
-                    wait,
-                )))
-            }
+    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+        let message = MetadataTransportMessage::SearchObjects {
+            auth_token: self.auth_token.clone(),
+            query: self.input.query.clone(),
+            key_match: self.input.key_match,
+            bucket: self.input.bucket.clone(),
+            limit: self.input.limit,
+            start_after: self.start(node),
+            as_of: self.input.as_of,
+        };
+        peer_request(node, &message, timeout)
+    }
+
+    fn read(
+        &self,
+        node: NodeId,
+        local: bool,
+        event: Event,
+    ) -> Result<SearchNodePage, MetadataReadError> {
+        if local {
+            return child_part::<SearchNodePage, SearchObjectsError>(event);
+        }
+        match peer_answer(node, event)? {
+            MetadataTransportMessage::ObjectSearchResults { result } => result,
+            _ => Err(MetadataReadError::Unavailable),
         }
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<ObjectExecution>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, ObjectStage::Start) {
-            ObjectStage::Start => Err(MetadataApiError::Internal("search not started".to_string())),
-            ObjectStage::Signers(raw) => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config
-                    .inspect_err(config_unavailable)
-                    .map_err(|_| MetadataApiError::ServiceUnavailable)?;
-                let signers = config
-                    .node_ids()
-                    .map_err(|_| MetadataApiError::ServiceUnavailable)?;
-                self.resumed(&raw, &signers)
-            }
-            ObjectStage::Discovery => {
-                let discovery = discovery_answer(result, self.local_node);
-                self.fresh((discovery.nodes, discovery.failed))
-            }
-            ObjectStage::Fanout(partitions) => {
-                let parts = result.child::<FanoutParts<SearchNodePage>, MetadataApiError>()??;
-                self.answered(partitions, parts)
-            }
-            ObjectStage::Skipped(answered) => {
-                let IoResult::Group(GroupEvent::Finished { results }) = result else {
-                    return self.assembled(*answered, Vec::new());
-                };
-                self.assembled(*answered, results)
-            }
-            ObjectStage::Sign(signing) => {
-                let Ok(Event::Net(NetEvent::CursorSigned(Some(signature)))) = result.event() else {
-                    return Err(MetadataApiError::Internal(
-                        "net handle unavailable for object search cursor signing".to_string(),
-                    ));
-                };
-                let (mut execution, mut cursor) = *signing;
-                cursor.signature = signature;
-                let encoded = (cursor.encode())
-                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
-                execution.next_cursor = Some(encoded);
-                Ok(Next::Done(execution))
-            }
-        }
+    fn record(&self, span: &Span, result: &Result<SearchNodePage, MetadataReadError>) {
+        record_object_result(span, result);
     }
 }
 

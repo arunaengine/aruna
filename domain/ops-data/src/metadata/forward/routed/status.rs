@@ -32,108 +32,6 @@ use aruna_ops_identity::realm::load_config::config_unavailable;
 
 type StatusTurn = Result<Next<ProfileValidationStatus>, MetadataApiError>;
 
-/// The live record of `result`, or not found.
-fn live_record(result: IoResult) -> Result<MetadataRegistryRecord, MetadataApiError> {
-    let record = result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
-    record.ok_or(MetadataApiError::NotFound)
-}
-
-#[derive(Debug, PartialEq)]
-enum LocalStage {
-    Record,
-    Readable,
-    Status,
-}
-
-/// This node's Profile status of one live document the caller may read, recomputed when asked.
-#[derive(Debug, PartialEq)]
-pub struct LocalStatusOperation {
-    realm_id: RealmId,
-    document_id: Ulid,
-    auth: Option<AuthContext>,
-    local_node: Option<NodeId>,
-    revalidate: bool,
-    record: Option<MetadataRegistryRecord>,
-    stage: LocalStage,
-}
-
-impl LocalStatusOperation {
-    /// A `record` already read is checked as it is; without one the document is read first.
-    pub fn new(
-        (realm_id, local_node): (RealmId, Option<NodeId>),
-        request: GetVisibleRequest,
-        record: Option<MetadataRegistryRecord>,
-        revalidate: bool,
-    ) -> Self {
-        Self {
-            realm_id,
-            document_id: request.document_id,
-            auth: request.auth,
-            local_node,
-            revalidate,
-            record,
-            stage: LocalStage::Record,
-        }
-    }
-
-    fn readable(&mut self, record: MetadataRegistryRecord) -> StatusTurn {
-        let readable =
-            RecordReadableOperation::new(self.realm_id, self.auth.clone(), record.clone());
-        self.record = Some(record);
-        self.stage = LocalStage::Readable;
-        Ok(Next::Call(IoCall::child(readable)))
-    }
-}
-
-impl Operation for LocalStatusOperation {
-    type Output = ProfileValidationStatus;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> StatusTurn {
-        if let Some(record) = self.record.take() {
-            return self.readable(record);
-        }
-        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
-            self.document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> StatusTurn {
-        match self.stage {
-            LocalStage::Record => {
-                let record = live_record(result)?;
-                self.readable(record)
-            }
-            LocalStage::Readable => {
-                result.child::<(), MetadataApiError>()??;
-                let record = self
-                    .record
-                    .take()
-                    .ok_or(MetadataApiError::ServiceUnavailable)?;
-                self.stage = LocalStage::Status;
-                Ok(Next::Call(match self.revalidate {
-                    true => IoCall::child(RevalidateOperation::new(self.local_node, record)),
-                    false => IoCall::child(ValidationStatusOperation::new(record)),
-                }))
-            }
-            LocalStage::Status => {
-                let status = result.child::<ProfileValidationStatus, MetadataError>()?;
-                Ok(Next::Done(
-                    status.map_err(|_| MetadataApiError::ServiceUnavailable)?,
-                ))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum RoutedStage {
-    Record,
-    Local,
-    Config,
-    Holders,
-}
-
 /// Reads or recomputes Profile status on the document's holders, this node among them, all at
 /// once under one deadline. Each holder performs the same READ check as the ordinary metadata
 /// route, and a status of the current revision wins over an older one.
@@ -147,6 +45,58 @@ pub struct RoutedStatusOperation {
     stage: RoutedStage,
     expected_revision: Ulid,
     holders: Vec<NodeId>,
+}
+
+#[derive(Debug, PartialEq)]
+enum RoutedStage {
+    Record,
+    Local,
+    Config,
+    Holders,
+}
+
+impl Operation for RoutedStatusOperation {
+    type Output = ProfileValidationStatus;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> StatusTurn {
+        let record = LiveRecordOperation::new(self.request.document_id);
+        Ok(Next::Call(IoCall::child(record)))
+    }
+
+    fn next(&mut self, result: IoResult) -> StatusTurn {
+        match self.stage {
+            RoutedStage::Record => {
+                let record = live_record(result)?;
+                if self.local_node.is_none() {
+                    self.stage = RoutedStage::Local;
+                    return Ok(Next::Call(IoCall::child(self.local(Some(record)))));
+                }
+                self.expected_revision = record.last_event_id;
+                self.stage = RoutedStage::Config;
+                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+                    self.realm_id,
+                ))))
+            }
+            RoutedStage::Local => Ok(Next::Done(
+                result.child::<ProfileValidationStatus, MetadataApiError>()??,
+            )),
+            RoutedStage::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|error| {
+                    config_unavailable(&error);
+                    MetadataApiError::ServiceUnavailable
+                })?;
+                self.route(config)
+            }
+            RoutedStage::Holders => {
+                let IoResult::Group(GroupEvent::Finished { results }) = result else {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                };
+                self.collect(results)
+            }
+        }
+    }
 }
 
 impl RoutedStatusOperation {
@@ -271,48 +221,98 @@ impl RoutedStatusOperation {
     }
 }
 
-impl Operation for RoutedStatusOperation {
+/// This node's Profile status of one live document the caller may read, recomputed when asked.
+#[derive(Debug, PartialEq)]
+pub struct LocalStatusOperation {
+    realm_id: RealmId,
+    document_id: Ulid,
+    auth: Option<AuthContext>,
+    local_node: Option<NodeId>,
+    revalidate: bool,
+    record: Option<MetadataRegistryRecord>,
+    stage: LocalStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalStage {
+    Record,
+    Readable,
+    Status,
+}
+
+impl Operation for LocalStatusOperation {
     type Output = ProfileValidationStatus;
     type Error = MetadataApiError;
 
     fn first(&mut self) -> StatusTurn {
-        let record = LiveRecordOperation::new(self.request.document_id);
-        Ok(Next::Call(IoCall::child(record)))
+        if let Some(record) = self.record.take() {
+            return self.readable(record);
+        }
+        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
+            self.document_id,
+        ))))
     }
 
     fn next(&mut self, result: IoResult) -> StatusTurn {
         match self.stage {
-            RoutedStage::Record => {
+            LocalStage::Record => {
                 let record = live_record(result)?;
-                if self.local_node.is_none() {
-                    self.stage = RoutedStage::Local;
-                    return Ok(Next::Call(IoCall::child(self.local(Some(record)))));
-                }
-                self.expected_revision = record.last_event_id;
-                self.stage = RoutedStage::Config;
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.realm_id,
-                ))))
+                self.readable(record)
             }
-            RoutedStage::Local => Ok(Next::Done(
-                result.child::<ProfileValidationStatus, MetadataApiError>()??,
-            )),
-            RoutedStage::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|error| {
-                    config_unavailable(&error);
-                    MetadataApiError::ServiceUnavailable
-                })?;
-                self.route(config)
+            LocalStage::Readable => {
+                result.child::<(), MetadataApiError>()??;
+                let record = self
+                    .record
+                    .take()
+                    .ok_or(MetadataApiError::ServiceUnavailable)?;
+                self.stage = LocalStage::Status;
+                Ok(Next::Call(match self.revalidate {
+                    true => IoCall::child(RevalidateOperation::new(self.local_node, record)),
+                    false => IoCall::child(ValidationStatusOperation::new(record)),
+                }))
             }
-            RoutedStage::Holders => {
-                let IoResult::Group(GroupEvent::Finished { results }) = result else {
-                    return Err(MetadataApiError::ServiceUnavailable);
-                };
-                self.collect(results)
+            LocalStage::Status => {
+                let status = result.child::<ProfileValidationStatus, MetadataError>()?;
+                Ok(Next::Done(
+                    status.map_err(|_| MetadataApiError::ServiceUnavailable)?,
+                ))
             }
         }
     }
+}
+
+impl LocalStatusOperation {
+    /// A `record` already read is checked as it is; without one the document is read first.
+    pub fn new(
+        (realm_id, local_node): (RealmId, Option<NodeId>),
+        request: GetVisibleRequest,
+        record: Option<MetadataRegistryRecord>,
+        revalidate: bool,
+    ) -> Self {
+        Self {
+            realm_id,
+            document_id: request.document_id,
+            auth: request.auth,
+            local_node,
+            revalidate,
+            record,
+            stage: LocalStage::Record,
+        }
+    }
+
+    fn readable(&mut self, record: MetadataRegistryRecord) -> StatusTurn {
+        let readable =
+            RecordReadableOperation::new(self.realm_id, self.auth.clone(), record.clone());
+        self.record = Some(record);
+        self.stage = LocalStage::Readable;
+        Ok(Next::Call(IoCall::child(readable)))
+    }
+}
+
+/// The live record of `result`, or not found.
+fn live_record(result: IoResult) -> Result<MetadataRegistryRecord, MetadataApiError> {
+    let record = result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
+    record.ok_or(MetadataApiError::NotFound)
 }
 
 #[cfg(test)]

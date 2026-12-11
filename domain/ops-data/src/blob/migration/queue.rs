@@ -58,43 +58,6 @@ type Turn<T> = Result<Next<T>, MigrationError>;
 type Serving = Option<(NodeId, RealmId)>;
 type QuotaOrigin = Option<(QuotaConfig, RealmId, NodeId)>;
 
-fn empty_prefix() -> Key {
-    Key::from(Vec::new())
-}
-
-fn soonest(next: &mut Option<Duration>, after: Duration) {
-    *next = Some(next.map_or(after, |next| next.min(after)));
-}
-
-fn read_transition(bucket: &str) -> IoCall {
-    read_row(TRANSITION_KEYSPACE, bucket.as_bytes().to_vec())
-}
-
-fn decode_transition(value: Option<Value>) -> Result<Option<EncryptionTransition>, MigrationError> {
-    Ok(value
-        .map(|value| EncryptionTransition::from_bytes(value.as_ref()))
-        .transpose()?)
-}
-
-/// Takes the answer to a timer effect; a node without a task handler has nothing to wake.
-fn timer_set(result: IoResult) -> Result<(), MigrationError> {
-    match result.event()? {
-        Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(()),
-        Event::Task(TaskEvent::Error { message, .. }) if message == NO_TASK_HANDLE => Ok(()),
-        Event::Task(TaskEvent::Error { message, .. }) => Err(MigrationError::Failed(message)),
-        other => Err(MigrationError::Failed(format!(
-            "could not set a timer: {}",
-            other.label()
-        ))),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ResumeStep {
-    Page,
-    Wake,
-}
-
 /// Clears matching retry deadlines and wakes the worker when a source key becomes usable.
 #[derive(Debug, PartialEq)]
 pub struct ResumeTransitionsOperation {
@@ -103,19 +66,10 @@ pub struct ResumeTransitionsOperation {
     resumed: bool,
 }
 
-impl ResumeTransitionsOperation {
-    pub fn new(key: BucketKeyRef) -> Self {
-        Self {
-            key,
-            step: ResumeStep::Page,
-            resumed: false,
-        }
-    }
-
-    fn page(&self, after: Option<Key>) -> Turn<()> {
-        let page = ResumePageOperation::new(self.key, after);
-        Ok(Next::Call(IoCall::child(page)))
-    }
+#[derive(Debug, PartialEq)]
+enum ResumeStep {
+    Page,
+    Wake,
 }
 
 impl Operation for ResumeTransitionsOperation {
@@ -152,70 +106,19 @@ impl Operation for ResumeTransitionsOperation {
     }
 }
 
-/// Clears the deadlines of one page of transitions in one transaction. Outputs whether any
-/// matched and the key to continue after.
-#[derive(Debug, PartialEq)]
-struct ResumePageOperation {
-    key: BucketKeyRef,
-    after: Option<Key>,
-    written: Option<(bool, Option<Key>)>,
-}
-
-impl ResumePageOperation {
-    fn new(key: BucketKeyRef, after: Option<Key>) -> Self {
+impl ResumeTransitionsOperation {
+    pub fn new(key: BucketKeyRef) -> Self {
         Self {
             key,
-            after,
-            written: None,
+            step: ResumeStep::Page,
+            resumed: false,
         }
     }
-}
 
-impl Operation for ResumePageOperation {
-    type Output = (bool, Option<Key>);
-    type Error = MigrationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
+    fn page(&self, after: Option<Key>) -> Turn<()> {
+        let page = ResumePageOperation::new(self.key, after);
+        Ok(Next::Call(IoCall::child(page)))
     }
-
-    fn first(&mut self) -> Turn<(bool, Option<Key>)> {
-        Ok(Next::Call(IoCall::Page {
-            space: TRANSITION_KEYSPACE,
-            prefix: empty_prefix(),
-            after: self.after.take(),
-            limit: BUCKET_PAGE,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<(bool, Option<Key>)> {
-        if let Some(written) = self.written.take() {
-            result.done()?;
-            return Ok(Next::Done(written));
-        }
-        let (rows, cursor) = result.page()?;
-        let mut writes = Vec::new();
-        for (row, value) in rows {
-            let mut record = EncryptionTransition::from_bytes(&value)?;
-            if record.source != Some(self.key) || record.finished_at_ms.is_some() {
-                continue;
-            }
-            record.retry_at_ms = None;
-            writes.push((TRANSITION_KEYSPACE, row, record.to_bytes()?.into()));
-        }
-        if writes.is_empty() {
-            return Ok(Next::Done((false, cursor)));
-        }
-        self.written = Some((true, cursor));
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum QueueStep {
-    Page,
-    Record(String),
-    Advance,
 }
 
 /// Advances every queued transition by one page. Outputs when the task must run again.
@@ -227,6 +130,47 @@ pub struct ProcessTransitionsOperation {
     buckets: VecDeque<Key>,
     step: QueueStep,
     next: Option<Duration>,
+}
+
+#[derive(Debug, PartialEq)]
+enum QueueStep {
+    Page,
+    Record(String),
+    Advance,
+}
+
+impl Operation for ProcessTransitionsOperation {
+    type Output = Option<Duration>;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<Option<Duration>> {
+        Ok(Next::Call(self.pages.call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Option<Duration>> {
+        match std::mem::replace(&mut self.step, QueueStep::Advance) {
+            QueueStep::Page => {
+                let rows = self.pages.take(result)?;
+                self.buckets = rows.into_iter().map(|(key, _)| key).collect();
+                self.next_bucket()
+            }
+            QueueStep::Record(bucket) => {
+                let record = decode_transition(result.value()?)?;
+                self.record_read(bucket, record)
+            }
+            QueueStep::Advance => {
+                let wait = result.child::<Option<Duration>, MigrationError>()??;
+                if let Some(wait) = wait {
+                    soonest(&mut self.next, wait);
+                }
+                self.next_bucket()
+            }
+        }
+    }
 }
 
 impl ProcessTransitionsOperation {
@@ -273,38 +217,76 @@ impl ProcessTransitionsOperation {
     }
 }
 
-impl Operation for ProcessTransitionsOperation {
-    type Output = Option<Duration>;
+/// Clears the deadlines of one page of transitions in one transaction. Outputs whether any
+/// matched and the key to continue after.
+#[derive(Debug, PartialEq)]
+struct ResumePageOperation {
+    key: BucketKeyRef,
+    after: Option<Key>,
+    written: Option<(bool, Option<Key>)>,
+}
+
+impl Operation for ResumePageOperation {
+    type Output = (bool, Option<Key>);
     type Error = MigrationError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
 
-    fn first(&mut self) -> Turn<Option<Duration>> {
-        Ok(Next::Call(self.pages.call()))
+    fn first(&mut self) -> Turn<(bool, Option<Key>)> {
+        Ok(Next::Call(IoCall::Page {
+            space: TRANSITION_KEYSPACE,
+            prefix: empty_prefix(),
+            after: self.after.take(),
+            limit: BUCKET_PAGE,
+        }))
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<Option<Duration>> {
-        match std::mem::replace(&mut self.step, QueueStep::Advance) {
-            QueueStep::Page => {
-                let rows = self.pages.take(result)?;
-                self.buckets = rows.into_iter().map(|(key, _)| key).collect();
-                self.next_bucket()
+    fn next(&mut self, result: IoResult) -> Turn<(bool, Option<Key>)> {
+        if let Some(written) = self.written.take() {
+            result.done()?;
+            return Ok(Next::Done(written));
+        }
+        let (rows, cursor) = result.page()?;
+        let mut writes = Vec::new();
+        for (row, value) in rows {
+            let mut record = EncryptionTransition::from_bytes(&value)?;
+            if record.source != Some(self.key) || record.finished_at_ms.is_some() {
+                continue;
             }
-            QueueStep::Record(bucket) => {
-                let record = decode_transition(result.value()?)?;
-                self.record_read(bucket, record)
-            }
-            QueueStep::Advance => {
-                let wait = result.child::<Option<Duration>, MigrationError>()??;
-                if let Some(wait) = wait {
-                    soonest(&mut self.next, wait);
-                }
-                self.next_bucket()
-            }
+            record.retry_at_ms = None;
+            writes.push((TRANSITION_KEYSPACE, row, record.to_bytes()?.into()));
+        }
+        if writes.is_empty() {
+            return Ok(Next::Done((false, cursor)));
+        }
+        self.written = Some((true, cursor));
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+}
+
+impl ResumePageOperation {
+    fn new(key: BucketKeyRef, after: Option<Key>) -> Self {
+        Self {
+            key,
+            after,
+            written: None,
         }
     }
+}
+
+/// One step of a bucket's transition: a page of versions, or a cleanup check after the pass.
+#[derive(Debug, PartialEq)]
+struct AdvanceTransitionOperation {
+    bucket: String,
+    record: EncryptionTransition,
+    serving: Serving,
+    now_ms: u64,
+    step: AdvanceStep,
+    versions: VecDeque<Key>,
+    more: bool,
+    quota: QuotaOrigin,
 }
 
 #[derive(Debug, PartialEq)]
@@ -320,17 +302,78 @@ enum AdvanceStep {
     Resumed,
 }
 
-/// One step of a bucket's transition: a page of versions, or a cleanup check after the pass.
-#[derive(Debug, PartialEq)]
-struct AdvanceTransitionOperation {
-    bucket: String,
-    record: EncryptionTransition,
-    serving: Serving,
-    now_ms: u64,
-    step: AdvanceStep,
-    versions: VecDeque<Key>,
-    more: bool,
-    quota: QuotaOrigin,
+impl Operation for AdvanceTransitionOperation {
+    type Output = Option<Duration>;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<Option<Duration>> {
+        let record = &mut self.record;
+        record.retry_at_ms = None;
+        if record.state == TransitionState::Finished {
+            let finish = FinishTransitionOperation::new(&self.bucket, self.record.clone());
+            return self.call(AdvanceStep::Tail, IoCall::child(finish));
+        }
+        if record.state == TransitionState::Cleanup {
+            return self.settle();
+        }
+        if record.cursor.is_none() {
+            // A new pass counts its own waits and failures.
+            record.remaining = 0;
+            record.failed = 0;
+            record.state = TransitionState::Running;
+        }
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_VERSIONS_KEYSPACE,
+            prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
+            after: record.cursor.clone().map(Into::into),
+            limit: PAGE,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Option<Duration>> {
+        match std::mem::replace(&mut self.step, AdvanceStep::Tail) {
+            AdvanceStep::Page => {
+                let (rows, next) = result.page()?;
+                self.more = next.is_some();
+                self.versions = rows.into_iter().map(|(key, _)| key).collect();
+                if self.versions.is_empty() {
+                    return self.page_done();
+                }
+                let quota = QuotaOriginOperation::new(self.serving);
+                self.call(AdvanceStep::Quota, IoCall::child(quota))
+            }
+            AdvanceStep::Quota => {
+                self.quota = result.child::<QuotaOrigin, MigrationError>()??;
+                self.next_version()
+            }
+            AdvanceStep::Rewrite(key) => self.rewritten(key, result.child()?),
+            AdvanceStep::Tail => {
+                let wait = result.child::<Option<Duration>, MigrationError>()??;
+                Ok(Next::Done(wait))
+            }
+            AdvanceStep::StoredMore => {
+                result.child::<StoredTransition, MigrationError>()??;
+                Ok(Next::Done(Some(MIGRATION_CONTINUE)))
+            }
+            AdvanceStep::StoredWait(wait) => self.stored(result, wait),
+            AdvanceStep::Unlocked(key, wait) => {
+                // A node that cannot tell holds no unlock.
+                if !result.child::<bool, IoError>()?.unwrap_or(false) {
+                    return Ok(Next::Done(wait));
+                }
+                let resume = ResumeTransitionsOperation::new(key);
+                self.call(AdvanceStep::Resumed, IoCall::child(resume))
+            }
+            AdvanceStep::Resumed => {
+                result.child::<(), MigrationError>()??;
+                Ok(Next::Done(Some(Duration::ZERO)))
+            }
+        }
+    }
 }
 
 impl AdvanceTransitionOperation {
@@ -441,90 +484,10 @@ impl AdvanceTransitionOperation {
     }
 }
 
-impl Operation for AdvanceTransitionOperation {
-    type Output = Option<Duration>;
-    type Error = MigrationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn<Option<Duration>> {
-        let record = &mut self.record;
-        record.retry_at_ms = None;
-        if record.state == TransitionState::Finished {
-            let finish = FinishTransitionOperation::new(&self.bucket, self.record.clone());
-            return self.call(AdvanceStep::Tail, IoCall::child(finish));
-        }
-        if record.state == TransitionState::Cleanup {
-            return self.settle();
-        }
-        if record.cursor.is_none() {
-            // A new pass counts its own waits and failures.
-            record.remaining = 0;
-            record.failed = 0;
-            record.state = TransitionState::Running;
-        }
-        Ok(Next::Call(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE,
-            prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
-            after: record.cursor.clone().map(Into::into),
-            limit: PAGE,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Option<Duration>> {
-        match std::mem::replace(&mut self.step, AdvanceStep::Tail) {
-            AdvanceStep::Page => {
-                let (rows, next) = result.page()?;
-                self.more = next.is_some();
-                self.versions = rows.into_iter().map(|(key, _)| key).collect();
-                if self.versions.is_empty() {
-                    return self.page_done();
-                }
-                let quota = QuotaOriginOperation::new(self.serving);
-                self.call(AdvanceStep::Quota, IoCall::child(quota))
-            }
-            AdvanceStep::Quota => {
-                self.quota = result.child::<QuotaOrigin, MigrationError>()??;
-                self.next_version()
-            }
-            AdvanceStep::Rewrite(key) => self.rewritten(key, result.child()?),
-            AdvanceStep::Tail => {
-                let wait = result.child::<Option<Duration>, MigrationError>()??;
-                Ok(Next::Done(wait))
-            }
-            AdvanceStep::StoredMore => {
-                result.child::<StoredTransition, MigrationError>()??;
-                Ok(Next::Done(Some(MIGRATION_CONTINUE)))
-            }
-            AdvanceStep::StoredWait(wait) => self.stored(result, wait),
-            AdvanceStep::Unlocked(key, wait) => {
-                // A node that cannot tell holds no unlock.
-                if !result.child::<bool, IoError>()?.unwrap_or(false) {
-                    return Ok(Next::Done(wait));
-                }
-                let resume = ResumeTransitionsOperation::new(key);
-                self.call(AdvanceStep::Resumed, IoCall::child(resume))
-            }
-            AdvanceStep::Resumed => {
-                result.child::<(), MigrationError>()??;
-                Ok(Next::Done(Some(Duration::ZERO)))
-            }
-        }
-    }
-}
-
 /// The realm quota and origin that the envelope charges of rewritten versions must fit.
 #[derive(Debug, PartialEq)]
 struct QuotaOriginOperation {
     serving: Serving,
-}
-
-impl QuotaOriginOperation {
-    fn new(serving: Serving) -> Self {
-        Self { serving }
-    }
 }
 
 impl Operation for QuotaOriginOperation {
@@ -551,14 +514,10 @@ impl Operation for QuotaOriginOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum SettleStep {
-    Page,
-    Forget,
-    Reclaim,
-    StoredLeft,
-    StoredFinal,
-    Finish,
+impl QuotaOriginOperation {
+    fn new(serving: Serving) -> Self {
+        Self { serving }
+    }
 }
 
 /// Counts old copies whose location rows still exist and forgets removed ones. With none
@@ -574,44 +533,14 @@ struct SettleTransitionOperation {
     step: SettleStep,
 }
 
-impl SettleTransitionOperation {
-    fn new(bucket: &str, record: EncryptionTransition) -> Self {
-        let prefix: Key = cleanup_prefix(bucket).into();
-        Self {
-            bucket: bucket.to_string(),
-            record,
-            prefix_len: prefix.len(),
-            pages: PrefixPages::new(TRANSITION_CLEANUP_KEYSPACE, prefix, PAGE),
-            left: 0,
-            now_ms: 0,
-            step: SettleStep::Page,
-        }
-    }
-
-    fn call(&mut self, step: SettleStep, call: IoCall) -> Turn<Option<Duration>> {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn store(&mut self, step: SettleStep) -> Turn<Option<Duration>> {
-        let store = StoreTransitionOperation::new(&self.bucket, self.record.clone());
-        self.call(step, IoCall::child(store))
-    }
-
-    fn next_page(&mut self) -> Turn<Option<Duration>> {
-        if !self.pages.done() {
-            let page = self.pages.call();
-            return self.call(SettleStep::Page, page);
-        }
-        self.record.cleanup_remaining = self.left;
-        if self.left > 0 {
-            let wait = RECHECK.as_millis() as u64;
-            self.record.retry_at_ms = Some(self.now_ms.saturating_add(wait));
-            return self.store(SettleStep::StoredLeft);
-        }
-        let reclaim = ReclaimUploadsOperation::new(&self.record);
-        self.call(SettleStep::Reclaim, IoCall::child(reclaim))
-    }
+#[derive(Debug, PartialEq)]
+enum SettleStep {
+    Page,
+    Forget,
+    Reclaim,
+    StoredLeft,
+    StoredFinal,
+    Finish,
 }
 
 impl Operation for SettleTransitionOperation {
@@ -668,12 +597,44 @@ impl Operation for SettleTransitionOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum FinishStep {
-    Wake,
-    Drain,
-    Forget,
-    Store,
+impl SettleTransitionOperation {
+    fn new(bucket: &str, record: EncryptionTransition) -> Self {
+        let prefix: Key = cleanup_prefix(bucket).into();
+        Self {
+            bucket: bucket.to_string(),
+            record,
+            prefix_len: prefix.len(),
+            pages: PrefixPages::new(TRANSITION_CLEANUP_KEYSPACE, prefix, PAGE),
+            left: 0,
+            now_ms: 0,
+            step: SettleStep::Page,
+        }
+    }
+
+    fn call(&mut self, step: SettleStep, call: IoCall) -> Turn<Option<Duration>> {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn store(&mut self, step: SettleStep) -> Turn<Option<Duration>> {
+        let store = StoreTransitionOperation::new(&self.bucket, self.record.clone());
+        self.call(step, IoCall::child(store))
+    }
+
+    fn next_page(&mut self) -> Turn<Option<Duration>> {
+        if !self.pages.done() {
+            let page = self.pages.call();
+            return self.call(SettleStep::Page, page);
+        }
+        self.record.cleanup_remaining = self.left;
+        if self.left > 0 {
+            let wait = RECHECK.as_millis() as u64;
+            self.record.retry_at_ms = Some(self.now_ms.saturating_add(wait));
+            return self.store(SettleStep::StoredLeft);
+        }
+        let reclaim = ReclaimUploadsOperation::new(&self.record);
+        self.call(SettleStep::Reclaim, IoCall::child(reclaim))
+    }
 }
 
 /// Wakes the copies parked on a retired source, drops its unlock and ends the transition.
@@ -685,21 +646,12 @@ struct FinishTransitionOperation {
     step: FinishStep,
 }
 
-impl FinishTransitionOperation {
-    fn new(bucket: &str, record: EncryptionTransition) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            record,
-            now_ms: 0,
-            step: FinishStep::Wake,
-        }
-    }
-
-    fn forget(&mut self) -> Turn<Option<Duration>> {
-        self.step = FinishStep::Forget;
-        let forget = ForgetRetiredOperation::new(&self.record);
-        Ok(Next::Call(IoCall::child(forget)))
-    }
+#[derive(Debug, PartialEq)]
+enum FinishStep {
+    Wake,
+    Drain,
+    Forget,
+    Store,
 }
 
 impl Operation for FinishTransitionOperation {
@@ -750,21 +702,21 @@ impl Operation for FinishTransitionOperation {
     }
 }
 
-/// The sessions of a retired source generation; admitted leases keep their own key handle.
-fn retired_sessions(generations: &[UnlockStatus], record: &EncryptionTransition) -> Vec<KeyTicket> {
-    let Some(source) = record.source else {
-        return Vec::new();
-    };
-    if record.target.plan.map(|plan| plan.key) == Some(source) {
-        return Vec::new();
+impl FinishTransitionOperation {
+    fn new(bucket: &str, record: EncryptionTransition) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            record,
+            now_ms: 0,
+            step: FinishStep::Wake,
+        }
     }
-    let sessions = generations.iter().filter(|status| status.key == source);
-    sessions
-        .map(|status| KeyTicket {
-            key: status.key,
-            session_id: status.session_id,
-        })
-        .collect()
+
+    fn forget(&mut self) -> Turn<Option<Duration>> {
+        self.step = FinishStep::Forget;
+        let forget = ForgetRetiredOperation::new(&self.record);
+        Ok(Next::Call(IoCall::child(forget)))
+    }
 }
 
 /// Drops a retired generation from the unlock registry, so it no longer takes a generation
@@ -773,25 +725,6 @@ fn retired_sessions(generations: &[UnlockStatus], record: &EncryptionTransition)
 struct ForgetRetiredOperation {
     record: EncryptionTransition,
     tickets: Option<VecDeque<KeyTicket>>,
-}
-
-impl ForgetRetiredOperation {
-    fn new(record: &EncryptionTransition) -> Self {
-        Self {
-            record: record.clone(),
-            tickets: None,
-        }
-    }
-
-    fn next_ticket(&mut self) -> ForgetTurn {
-        match self.tickets.as_mut().and_then(VecDeque::pop_front) {
-            Some(ticket) => {
-                let discard = Effect::blob(BlobEffect::DiscardKey { ticket });
-                Ok(Next::Call(discard.into()))
-            }
-            None => Ok(Next::Done(())),
-        }
-    }
 }
 
 type ForgetTurn = Result<Next<()>, IoError>;
@@ -823,23 +756,23 @@ impl Operation for ForgetRetiredOperation {
     }
 }
 
-/// How many of `locations` are sealed to `source` and still need `record`.
-fn uses_key(
-    locations: &[BackendLocation],
-    source: BucketKeyRef,
-    record: &EncryptionTransition,
-) -> u64 {
-    let sealed = locations
-        .iter()
-        .filter(|location| location.format.bucket_key() == Some(source) && record.needs(location));
-    sealed.count() as u64
-}
+impl ForgetRetiredOperation {
+    fn new(record: &EncryptionTransition) -> Self {
+        Self {
+            record: record.clone(),
+            tickets: None,
+        }
+    }
 
-#[derive(Debug, PartialEq)]
-enum ForgetStep {
-    Queued,
-    Locations(Vec<Key>),
-    Deleted,
+    fn next_ticket(&mut self) -> ForgetTurn {
+        match self.tickets.as_mut().and_then(VecDeque::pop_front) {
+            Some(ticket) => {
+                let discard = Effect::blob(BlobEffect::DiscardKey { ticket });
+                Ok(Next::Call(discard.into()))
+            }
+            None => Ok(Next::Done(())),
+        }
+    }
 }
 
 /// Forgets deleted copies in one transaction; concurrent reclaim is in its snapshot or fails
@@ -853,6 +786,52 @@ struct ForgetRemovedOperation {
     queued: HashSet<Vec<u8>>,
     left: u64,
     step: ForgetStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ForgetStep {
+    Queued,
+    Locations(Vec<Key>),
+    Deleted,
+}
+
+impl Operation for ForgetRemovedOperation {
+    type Output = u64;
+    type Error = MigrationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Turn<u64> {
+        if self.keys.is_empty() {
+            return Ok(Next::Done(0));
+        }
+        Ok(Next::Call(self.pages.call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<u64> {
+        match std::mem::replace(&mut self.step, ForgetStep::Deleted) {
+            ForgetStep::Queued => {
+                self.step = ForgetStep::Queued;
+                for (_, value) in self.pages.take(result)? {
+                    let work = BlobCleanupWork::from_bytes(value.as_ref())?;
+                    if let Some(Ok(key)) = work.location().map(BackendLocation::location_key) {
+                        self.queued.insert(key.to_bytes());
+                    }
+                }
+                if self.pages.done() {
+                    return self.check_locations();
+                }
+                Ok(Next::Call(self.pages.call()))
+            }
+            ForgetStep::Locations(keys) => self.locations_read(keys, result.values()?),
+            ForgetStep::Deleted => {
+                result.done()?;
+                Ok(Next::Done(self.left))
+            }
+        }
+    }
 }
 
 impl ForgetRemovedOperation {
@@ -902,54 +881,245 @@ impl ForgetRemovedOperation {
     }
 }
 
-impl Operation for ForgetRemovedOperation {
-    type Output = u64;
+/// Stores progress unless a newer change replaced it; retirement keeps the queue until copies
+/// wake.
+#[derive(Debug, PartialEq)]
+struct StoreTransitionOperation {
+    key: Key,
+    bucket: String,
+    record: EncryptionTransition,
+    now_ms: u64,
+    step: StoreStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum StoreStep {
+    Current,
+    Scan(Box<SourceScan>),
+    SourceKey,
+    Written(Option<VaultEntry>),
+    Left,
+    Vault,
+}
+
+impl Operation for StoreTransitionOperation {
+    type Output = StoredTransition;
     type Error = MigrationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
     }
 
-    fn first(&mut self) -> Turn<u64> {
-        if self.keys.is_empty() {
-            return Ok(Next::Done(0));
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<StoredTransition> {
+        Ok(Next::Call(read_row(TRANSITION_KEYSPACE, self.key.clone())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<StoredTransition> {
+        match std::mem::replace(&mut self.step, StoreStep::Left) {
+            StoreStep::Current => self.current(decode_transition(result.value()?)?),
+            StoreStep::Scan(mut scan) => match scan.step(result)? {
+                Some(call) => {
+                    self.step = StoreStep::Scan(scan);
+                    Ok(Next::Call(call))
+                }
+                None => self.scanned(&scan),
+            },
+            StoreStep::SourceKey => self.source_read(result.value()?),
+            StoreStep::Written(vault) => {
+                result.done()?;
+                self.written(vault)
+            }
+            StoreStep::Left => {
+                result.done()?;
+                self.done(true)
+            }
+            StoreStep::Vault => match result.event()? {
+                Event::Storage(
+                    StorageEvent::WriteResult { .. } | StorageEvent::DeleteResult { .. },
+                ) => self.done(true),
+                other => Err(MigrationError::Failed(format!(
+                    "could not remove the source key copy: {}",
+                    other.label()
+                ))),
+            },
         }
-        Ok(Next::Call(self.pages.call()))
+    }
+}
+
+impl StoreTransitionOperation {
+    fn new(bucket: &str, record: EncryptionTransition) -> Self {
+        Self {
+            key: bucket.as_bytes().to_vec().into(),
+            bucket: bucket.to_string(),
+            record,
+            now_ms: 0,
+            step: StoreStep::Current,
+        }
+    }
+
+    fn done(&mut self, stored: bool) -> Turn<StoredTransition> {
+        let record = self.record.clone();
+        Ok(Next::Done(StoredTransition { stored, record }))
+    }
+
+    fn progress_row(&self) -> Result<(&'static str, Key, Value), MigrationError> {
+        let value = self.record.to_bytes()?.into();
+        Ok((TRANSITION_KEYSPACE, self.key.clone(), value))
+    }
+
+    fn current(&mut self, stored: Option<EncryptionTransition>) -> Turn<StoredTransition> {
+        let record = &self.record;
+        let owned = stored.is_some_and(|stored| {
+            stored.started_at_ms == record.started_at_ms && stored.kind == record.kind
+        });
+        if !owned {
+            return self.done(false);
+        }
+        if self.record.state != TransitionState::Finished {
+            return self.write(Vec::new(), None);
+        }
+        let mut scan = SourceScan::new(&self.bucket, &self.record)?;
+        let first = scan.start();
+        self.step = StoreStep::Scan(Box::new(scan));
+        Ok(Next::Call(first))
+    }
+
+    fn scanned(&mut self, scan: &SourceScan) -> Turn<StoredTransition> {
+        let (pending, versions) = (scan.pending, scan.versions);
+        if pending + versions > 0 {
+            let record = &mut self.record;
+            record.finished_at_ms = None;
+            record.cursor = None;
+            record.remaining = pending + versions;
+            record.state = match versions > 0 {
+                true => TransitionState::Running,
+                false => TransitionState::Blocked,
+            };
+            record.blocked_reason = (versions == 0).then(|| PENDING_REASON.to_string());
+            let wait = RECHECK.as_millis() as u64;
+            record.retry_at_ms = Some(self.now_ms.saturating_add(wait));
+        }
+        let unfinished = self.record.finished_at_ms.is_none();
+        if unfinished
+            && self.record.state == TransitionState::Finished
+            && let Some(source) = retiring(&self.record)
+        {
+            self.step = StoreStep::SourceKey;
+            return Ok(Next::Call(read_row(BUCKET_KEY_KEYSPACE, source.key())));
+        }
+        self.write(Vec::new(), None)
+    }
+
+    /// No copy needs the source generation any more: it retires and its node copy is removed.
+    fn source_read(&mut self, value: Option<Value>) -> Turn<StoredTransition> {
+        let Some(value) = value else {
+            return self.write(Vec::new(), None);
+        };
+        let Some(source) = self.record.source else {
+            return self.write(Vec::new(), None);
+        };
+        let mut key = BucketKeyRecord::from_bytes(value.as_ref())?;
+        let vault = key.vault_entry.take().or(self.record.source_vault);
+        key.state = KeyState::Retired;
+        let row = (
+            BUCKET_KEY_KEYSPACE,
+            source.key().into(),
+            key.to_bytes()?.into(),
+        );
+        let vault = vault.map(|id| VaultEntry::new(VaultPurpose::BucketKey, id));
+        self.write(vec![row], vault)
+    }
+
+    fn write(
+        &mut self,
+        mut rows: Vec<(&'static str, Key, Value)>,
+        vault: Option<VaultEntry>,
+    ) -> Turn<StoredTransition> {
+        rows.insert(0, self.progress_row()?);
+        self.step = StoreStep::Written(vault);
+        Ok(Next::Call(IoCall::Write(rows)))
+    }
+
+    fn written(&mut self, vault: Option<VaultEntry>) -> Turn<StoredTransition> {
+        if self.record.finished_at_ms.is_some() {
+            self.step = StoreStep::Left;
+            let row = (TRANSITION_QUEUE_KEYSPACE, self.key.clone());
+            return Ok(Next::Call(IoCall::Delete(vec![row])));
+        }
+        match vault {
+            Some(entry) => {
+                self.step = StoreStep::Vault;
+                let delete = StorageEffect::VaultDelete {
+                    entry,
+                    txn_id: None,
+                };
+                Ok(Next::Call(Effect::Storage(delete).into()))
+            }
+            None => self.done(true),
+        }
+    }
+}
+
+/// Uploads that captured the retiring source can never complete, so their envelopes go, one
+/// page per atomic batch. Outputs how many went.
+#[derive(Debug, PartialEq)]
+struct ReclaimUploadsOperation {
+    source: Option<BucketKeyRef>,
+    pages: PrefixPages,
+    count: u64,
+    deleting: bool,
+}
+
+impl Operation for ReclaimUploadsOperation {
+    type Output = u64;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<u64> {
+        match self.source {
+            Some(_) => Ok(Next::Call(self.pages.call())),
+            None => Ok(Next::Done(0)),
+        }
     }
 
     fn next(&mut self, result: IoResult) -> Turn<u64> {
-        match std::mem::replace(&mut self.step, ForgetStep::Deleted) {
-            ForgetStep::Queued => {
-                self.step = ForgetStep::Queued;
-                for (_, value) in self.pages.take(result)? {
-                    let work = BlobCleanupWork::from_bytes(value.as_ref())?;
-                    if let Some(Ok(key)) = work.location().map(BackendLocation::location_key) {
-                        self.queued.insert(key.to_bytes());
-                    }
-                }
-                if self.pages.done() {
-                    return self.check_locations();
-                }
-                Ok(Next::Call(self.pages.call()))
-            }
-            ForgetStep::Locations(keys) => self.locations_read(keys, result.values()?),
-            ForgetStep::Deleted => {
-                result.done()?;
-                Ok(Next::Done(self.left))
-            }
+        if std::mem::take(&mut self.deleting) {
+            result.done()?;
+            return self.next_page();
         }
+        let source = self.source;
+        let deletes: Vec<_> = (self.pages.take(result)?.into_iter())
+            .filter(|(_, value)| envelope_key(value) == source)
+            .map(|(upload, _)| (ABE_PENDING_KEYSPACE, upload))
+            .collect();
+        if deletes.is_empty() {
+            return self.next_page();
+        }
+        self.count += deletes.len() as u64;
+        self.deleting = true;
+        Ok(Next::Call(IoCall::Delete(deletes)))
     }
 }
 
-/// The retiring source generation of `record`, if it has one.
-fn retiring(record: &EncryptionTransition) -> Option<BucketKeyRef> {
-    let source = record.source?;
-    (record.target.plan.map(|plan| plan.key) != Some(source)).then_some(source)
-}
+impl ReclaimUploadsOperation {
+    fn new(record: &EncryptionTransition) -> Self {
+        Self {
+            source: retiring(record),
+            pages: PrefixPages::new(ABE_PENDING_KEYSPACE, empty_prefix(), PAGE),
+            count: 0,
+            deleting: false,
+        }
+    }
 
-fn envelope_key(bytes: &[u8]) -> Option<BucketKeyRef> {
-    let envelope = postcard::from_bytes::<ObjectEnvelope>(bytes).ok()?;
-    Some(envelope.context.parameters.key)
+    fn next_page(&mut self) -> Turn<u64> {
+        match self.pages.done() {
+            true => Ok(Next::Done(self.count)),
+            false => Ok(Next::Call(self.pages.call())),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1124,245 +1294,75 @@ struct StoredTransition {
     record: EncryptionTransition,
 }
 
-#[derive(Debug, PartialEq)]
-enum StoreStep {
-    Current,
-    Scan(Box<SourceScan>),
-    SourceKey,
-    Written(Option<VaultEntry>),
-    Left,
-    Vault,
+fn empty_prefix() -> Key {
+    Key::from(Vec::new())
 }
 
-/// Stores progress unless a newer change replaced it; retirement keeps the queue until copies
-/// wake.
-#[derive(Debug, PartialEq)]
-struct StoreTransitionOperation {
-    key: Key,
-    bucket: String,
-    record: EncryptionTransition,
-    now_ms: u64,
-    step: StoreStep,
+fn soonest(next: &mut Option<Duration>, after: Duration) {
+    *next = Some(next.map_or(after, |next| next.min(after)));
 }
 
-impl StoreTransitionOperation {
-    fn new(bucket: &str, record: EncryptionTransition) -> Self {
-        Self {
-            key: bucket.as_bytes().to_vec().into(),
-            bucket: bucket.to_string(),
-            record,
-            now_ms: 0,
-            step: StoreStep::Current,
-        }
-    }
+fn read_transition(bucket: &str) -> IoCall {
+    read_row(TRANSITION_KEYSPACE, bucket.as_bytes().to_vec())
+}
 
-    fn done(&mut self, stored: bool) -> Turn<StoredTransition> {
-        let record = self.record.clone();
-        Ok(Next::Done(StoredTransition { stored, record }))
-    }
+fn decode_transition(value: Option<Value>) -> Result<Option<EncryptionTransition>, MigrationError> {
+    Ok(value
+        .map(|value| EncryptionTransition::from_bytes(value.as_ref()))
+        .transpose()?)
+}
 
-    fn progress_row(&self) -> Result<(&'static str, Key, Value), MigrationError> {
-        let value = self.record.to_bytes()?.into();
-        Ok((TRANSITION_KEYSPACE, self.key.clone(), value))
-    }
-
-    fn current(&mut self, stored: Option<EncryptionTransition>) -> Turn<StoredTransition> {
-        let record = &self.record;
-        let owned = stored.is_some_and(|stored| {
-            stored.started_at_ms == record.started_at_ms && stored.kind == record.kind
-        });
-        if !owned {
-            return self.done(false);
-        }
-        if self.record.state != TransitionState::Finished {
-            return self.write(Vec::new(), None);
-        }
-        let mut scan = SourceScan::new(&self.bucket, &self.record)?;
-        let first = scan.start();
-        self.step = StoreStep::Scan(Box::new(scan));
-        Ok(Next::Call(first))
-    }
-
-    fn scanned(&mut self, scan: &SourceScan) -> Turn<StoredTransition> {
-        let (pending, versions) = (scan.pending, scan.versions);
-        if pending + versions > 0 {
-            let record = &mut self.record;
-            record.finished_at_ms = None;
-            record.cursor = None;
-            record.remaining = pending + versions;
-            record.state = match versions > 0 {
-                true => TransitionState::Running,
-                false => TransitionState::Blocked,
-            };
-            record.blocked_reason = (versions == 0).then(|| PENDING_REASON.to_string());
-            let wait = RECHECK.as_millis() as u64;
-            record.retry_at_ms = Some(self.now_ms.saturating_add(wait));
-        }
-        let unfinished = self.record.finished_at_ms.is_none();
-        if unfinished
-            && self.record.state == TransitionState::Finished
-            && let Some(source) = retiring(&self.record)
-        {
-            self.step = StoreStep::SourceKey;
-            return Ok(Next::Call(read_row(BUCKET_KEY_KEYSPACE, source.key())));
-        }
-        self.write(Vec::new(), None)
-    }
-
-    /// No copy needs the source generation any more: it retires and its node copy is removed.
-    fn source_read(&mut self, value: Option<Value>) -> Turn<StoredTransition> {
-        let Some(value) = value else {
-            return self.write(Vec::new(), None);
-        };
-        let Some(source) = self.record.source else {
-            return self.write(Vec::new(), None);
-        };
-        let mut key = BucketKeyRecord::from_bytes(value.as_ref())?;
-        let vault = key.vault_entry.take().or(self.record.source_vault);
-        key.state = KeyState::Retired;
-        let row = (
-            BUCKET_KEY_KEYSPACE,
-            source.key().into(),
-            key.to_bytes()?.into(),
-        );
-        let vault = vault.map(|id| VaultEntry::new(VaultPurpose::BucketKey, id));
-        self.write(vec![row], vault)
-    }
-
-    fn write(
-        &mut self,
-        mut rows: Vec<(&'static str, Key, Value)>,
-        vault: Option<VaultEntry>,
-    ) -> Turn<StoredTransition> {
-        rows.insert(0, self.progress_row()?);
-        self.step = StoreStep::Written(vault);
-        Ok(Next::Call(IoCall::Write(rows)))
-    }
-
-    fn written(&mut self, vault: Option<VaultEntry>) -> Turn<StoredTransition> {
-        if self.record.finished_at_ms.is_some() {
-            self.step = StoreStep::Left;
-            let row = (TRANSITION_QUEUE_KEYSPACE, self.key.clone());
-            return Ok(Next::Call(IoCall::Delete(vec![row])));
-        }
-        match vault {
-            Some(entry) => {
-                self.step = StoreStep::Vault;
-                let delete = StorageEffect::VaultDelete {
-                    entry,
-                    txn_id: None,
-                };
-                Ok(Next::Call(Effect::Storage(delete).into()))
-            }
-            None => self.done(true),
-        }
+/// Takes the answer to a timer effect; a node without a task handler has nothing to wake.
+fn timer_set(result: IoResult) -> Result<(), MigrationError> {
+    match result.event()? {
+        Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(()),
+        Event::Task(TaskEvent::Error { message, .. }) if message == NO_TASK_HANDLE => Ok(()),
+        Event::Task(TaskEvent::Error { message, .. }) => Err(MigrationError::Failed(message)),
+        other => Err(MigrationError::Failed(format!(
+            "could not set a timer: {}",
+            other.label()
+        ))),
     }
 }
 
-impl Operation for StoreTransitionOperation {
-    type Output = StoredTransition;
-    type Error = MigrationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
+/// The sessions of a retired source generation; admitted leases keep their own key handle.
+fn retired_sessions(generations: &[UnlockStatus], record: &EncryptionTransition) -> Vec<KeyTicket> {
+    let Some(source) = record.source else {
+        return Vec::new();
+    };
+    if record.target.plan.map(|plan| plan.key) == Some(source) {
+        return Vec::new();
     }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn<StoredTransition> {
-        Ok(Next::Call(read_row(TRANSITION_KEYSPACE, self.key.clone())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<StoredTransition> {
-        match std::mem::replace(&mut self.step, StoreStep::Left) {
-            StoreStep::Current => self.current(decode_transition(result.value()?)?),
-            StoreStep::Scan(mut scan) => match scan.step(result)? {
-                Some(call) => {
-                    self.step = StoreStep::Scan(scan);
-                    Ok(Next::Call(call))
-                }
-                None => self.scanned(&scan),
-            },
-            StoreStep::SourceKey => self.source_read(result.value()?),
-            StoreStep::Written(vault) => {
-                result.done()?;
-                self.written(vault)
-            }
-            StoreStep::Left => {
-                result.done()?;
-                self.done(true)
-            }
-            StoreStep::Vault => match result.event()? {
-                Event::Storage(
-                    StorageEvent::WriteResult { .. } | StorageEvent::DeleteResult { .. },
-                ) => self.done(true),
-                other => Err(MigrationError::Failed(format!(
-                    "could not remove the source key copy: {}",
-                    other.label()
-                ))),
-            },
-        }
-    }
+    let sessions = generations.iter().filter(|status| status.key == source);
+    sessions
+        .map(|status| KeyTicket {
+            key: status.key,
+            session_id: status.session_id,
+        })
+        .collect()
 }
 
-/// Uploads that captured the retiring source can never complete, so their envelopes go, one
-/// page per atomic batch. Outputs how many went.
-#[derive(Debug, PartialEq)]
-struct ReclaimUploadsOperation {
-    source: Option<BucketKeyRef>,
-    pages: PrefixPages,
-    count: u64,
-    deleting: bool,
+/// How many of `locations` are sealed to `source` and still need `record`.
+fn uses_key(
+    locations: &[BackendLocation],
+    source: BucketKeyRef,
+    record: &EncryptionTransition,
+) -> u64 {
+    let sealed = locations
+        .iter()
+        .filter(|location| location.format.bucket_key() == Some(source) && record.needs(location));
+    sealed.count() as u64
 }
 
-impl ReclaimUploadsOperation {
-    fn new(record: &EncryptionTransition) -> Self {
-        Self {
-            source: retiring(record),
-            pages: PrefixPages::new(ABE_PENDING_KEYSPACE, empty_prefix(), PAGE),
-            count: 0,
-            deleting: false,
-        }
-    }
-
-    fn next_page(&mut self) -> Turn<u64> {
-        match self.pages.done() {
-            true => Ok(Next::Done(self.count)),
-            false => Ok(Next::Call(self.pages.call())),
-        }
-    }
+/// The retiring source generation of `record`, if it has one.
+fn retiring(record: &EncryptionTransition) -> Option<BucketKeyRef> {
+    let source = record.source?;
+    (record.target.plan.map(|plan| plan.key) != Some(source)).then_some(source)
 }
 
-impl Operation for ReclaimUploadsOperation {
-    type Output = u64;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<u64> {
-        match self.source {
-            Some(_) => Ok(Next::Call(self.pages.call())),
-            None => Ok(Next::Done(0)),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<u64> {
-        if std::mem::take(&mut self.deleting) {
-            result.done()?;
-            return self.next_page();
-        }
-        let source = self.source;
-        let deletes: Vec<_> = (self.pages.take(result)?.into_iter())
-            .filter(|(_, value)| envelope_key(value) == source)
-            .map(|(upload, _)| (ABE_PENDING_KEYSPACE, upload))
-            .collect();
-        if deletes.is_empty() {
-            return self.next_page();
-        }
-        self.count += deletes.len() as u64;
-        self.deleting = true;
-        Ok(Next::Call(IoCall::Delete(deletes)))
-    }
+fn envelope_key(bytes: &[u8]) -> Option<BucketKeyRef> {
+    let envelope = postcard::from_bytes::<ObjectEnvelope>(bytes).ok()?;
+    Some(envelope.context.parameters.key)
 }
 
 #[cfg(test)]

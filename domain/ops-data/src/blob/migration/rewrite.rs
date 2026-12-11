@@ -103,18 +103,6 @@ impl From<IoError> for RewriteError {
 
 type Step = Result<Next<RewriteOutcome>, RewriteError>;
 
-/// A read outside the publishing transaction, so the rewrite never holds it open.
-fn outside(call: IoCall) -> IoCall {
-    StagedCall::Outside(call).into_call()
-}
-
-fn parsed<T>(
-    value: Option<Value>,
-    parse: impl FnOnce(&[u8]) -> Result<T, ConversionError>,
-) -> Result<Option<T>, RewriteError> {
-    Ok(value.map(|value| parse(value.as_ref())).transpose()?)
-}
-
 /// Moves one version of a bucket in a transition to a copy in the target format.
 #[derive(Debug, PartialEq)]
 pub struct RewriteVersionOperation {
@@ -145,6 +133,69 @@ pub struct RewriteVersionOperation {
     deletes: Vec<(&'static str, Key)>,
     /// A scoped re-key of the current generation, outside any transition.
     rekey: bool,
+}
+
+impl Operation for RewriteVersionOperation {
+    type Output = RewriteOutcome;
+    type Error = RewriteError;
+
+    fn first(&mut self) -> Step {
+        let read = read_row(BLOB_VERSIONS_KEYSPACE, self.version_key.to_bytes()?);
+        self.state = RewriteState::ReadVersion;
+        Ok(Next::Call(outside(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            RewriteState::ReadVersion => self.handle_version(outside_answer(result)?.value()?),
+            RewriteState::ReadLocation => self.handle_location(outside_answer(result)?.value()?),
+            RewriteState::ReadEnvelope => {
+                let values = outside_answer(result)?.values()?;
+                self.handle_envelope(keyed(&values))
+            }
+            RewriteState::KeepEnvelope => self.handle_kept(outside_answer(result)?.value()?),
+            RewriteState::CreateEnvelope => self.handle_created(result.event()?),
+            RewriteState::Admit => self.handle_admit(result.event()?),
+            RewriteState::Rewrite => self.handle_rewritten(result.event()?),
+            RewriteState::ReadSettings => self.handle_settings(keyed(&result.values()?)),
+            RewriteState::CheckVersion => self.handle_check(result.value()?),
+            RewriteState::CheckCopy => self.handle_copy(result.value()?),
+            RewriteState::ReadTarget => self.handle_target(result.value()?),
+            RewriteState::WriteRows => {
+                result.done()?;
+                self.handle_rows()
+            }
+            RewriteState::DropOwner => {
+                result.done()?;
+                self.drop_envelope()
+            }
+            RewriteState::DropEnvelope => {
+                result.done()?;
+                self.update_usage()
+            }
+            RewriteState::Quota => self.handle_quota(result),
+            RewriteState::UpdateUsage => self.handle_usage(result),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// Nothing committed, so no row owns a written copy.
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.lease = None;
+        self.owns_row = false;
+        self.leave()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl RewriteVersionOperation {
@@ -408,67 +459,16 @@ impl RewriteVersionOperation {
     }
 }
 
-impl Operation for RewriteVersionOperation {
-    type Output = RewriteOutcome;
-    type Error = RewriteError;
+/// A read outside the publishing transaction, so the rewrite never holds it open.
+fn outside(call: IoCall) -> IoCall {
+    StagedCall::Outside(call).into_call()
+}
 
-    fn first(&mut self) -> Step {
-        let read = read_row(BLOB_VERSIONS_KEYSPACE, self.version_key.to_bytes()?);
-        self.state = RewriteState::ReadVersion;
-        Ok(Next::Call(outside(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            RewriteState::ReadVersion => self.handle_version(outside_answer(result)?.value()?),
-            RewriteState::ReadLocation => self.handle_location(outside_answer(result)?.value()?),
-            RewriteState::ReadEnvelope => {
-                let values = outside_answer(result)?.values()?;
-                self.handle_envelope(keyed(&values))
-            }
-            RewriteState::KeepEnvelope => self.handle_kept(outside_answer(result)?.value()?),
-            RewriteState::CreateEnvelope => self.handle_created(result.event()?),
-            RewriteState::Admit => self.handle_admit(result.event()?),
-            RewriteState::Rewrite => self.handle_rewritten(result.event()?),
-            RewriteState::ReadSettings => self.handle_settings(keyed(&result.values()?)),
-            RewriteState::CheckVersion => self.handle_check(result.value()?),
-            RewriteState::CheckCopy => self.handle_copy(result.value()?),
-            RewriteState::ReadTarget => self.handle_target(result.value()?),
-            RewriteState::WriteRows => {
-                result.done()?;
-                self.handle_rows()
-            }
-            RewriteState::DropOwner => {
-                result.done()?;
-                self.drop_envelope()
-            }
-            RewriteState::DropEnvelope => {
-                result.done()?;
-                self.update_usage()
-            }
-            RewriteState::Quota => self.handle_quota(result),
-            RewriteState::UpdateUsage => self.handle_usage(result),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// Nothing committed, so no row owns a written copy.
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.lease = None;
-        self.owns_row = false;
-        self.leave()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+fn parsed<T>(
+    value: Option<Value>,
+    parse: impl FnOnce(&[u8]) -> Result<T, ConversionError>,
+) -> Result<Option<T>, RewriteError> {
+    Ok(value.map(|value| parse(value.as_ref())).transpose()?)
 }
 
 #[cfg(test)]

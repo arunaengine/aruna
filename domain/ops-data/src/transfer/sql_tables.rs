@@ -68,20 +68,6 @@ pub struct AdmittedTables {
     pub keys: Vec<ReadReach>,
 }
 
-#[derive(Debug, PartialEq)]
-enum Step {
-    Bucket,
-    List,
-    Allow,
-}
-
-/// The table being admitted: its name and its files so far.
-#[derive(Debug, PartialEq)]
-struct Admitting {
-    alias: String,
-    files: Vec<InputFile>,
-}
-
 /// Admits every table in name order; a prefix lists all its pages before any file is allowed.
 #[derive(Debug, PartialEq)]
 pub struct AdmitTablesOperation {
@@ -99,34 +85,52 @@ pub struct AdmitTablesOperation {
     step: Step,
 }
 
-type Turn = Result<Next<AdmittedTables>, AdmitTablesError>;
-
-fn invalid(message: impl Into<String>) -> AdmitTablesError {
-    AdmitTablesError::Invalid(message.into())
+#[derive(Debug, PartialEq)]
+enum Step {
+    Bucket,
+    List,
+    Allow,
 }
 
-/// One named key as the worker reads it: a valid key of a supported format.
-pub fn input_file(
-    bucket: &str,
-    key: &str,
-    version_id: Option<String>,
-) -> Result<InputFile, AdmitTablesError> {
-    if key.is_empty() || ensure_confined_path(Path::new(key)).is_err() {
-        return Err(invalid("the key is not a valid object key"));
+/// The table being admitted: its name and its files so far.
+#[derive(Debug, PartialEq)]
+struct Admitting {
+    alias: String,
+    files: Vec<InputFile>,
+}
+
+type Turn = Result<Next<AdmittedTables>, AdmitTablesError>;
+
+impl Operation for AdmitTablesOperation {
+    type Output = AdmittedTables;
+    type Error = AdmitTablesError;
+
+    fn first(&mut self) -> Turn {
+        if self.scope.is_some() {
+            return self.next_table();
+        }
+        let read = ReadableBucketOperation::new(self.bucket.clone());
+        Ok(Next::Call(IoCall::child(read)))
     }
-    let (format, compression) = FileFormat::of_key(key).ok_or_else(|| {
-        invalid(format!(
-            "`{key}` names no supported format: .parquet, .arrow, .csv, .tsv, .jsonl or \
-             .xlsx, text optionally .gz or .zst"
-        ))
-    })?;
-    Ok(InputFile {
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        version_id,
-        format,
-        compression,
-    })
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.step {
+            Step::Bucket => {
+                self.scope = Some(result.child::<(BucketInfo, u128), ReadableError>()??);
+                self.next_table()
+            }
+            Step::List => {
+                let page = result.child::<ListBucketResult, ListBucketError>()?;
+                let page = page.map_err(|error| AdmitTablesError::Storage(error.to_string()))?;
+                self.listed(page)
+            }
+            Step::Allow => {
+                let allowed = result.child::<(), AuthorizeError>()?;
+                allowed.map_err(AdmitTablesError::Authorize)?;
+                self.allow_next()
+            }
+        }
+    }
 }
 
 impl AdmitTablesOperation {
@@ -293,36 +297,32 @@ impl AdmitTablesOperation {
     }
 }
 
-impl Operation for AdmitTablesOperation {
-    type Output = AdmittedTables;
-    type Error = AdmitTablesError;
-
-    fn first(&mut self) -> Turn {
-        if self.scope.is_some() {
-            return self.next_table();
-        }
-        let read = ReadableBucketOperation::new(self.bucket.clone());
-        Ok(Next::Call(IoCall::child(read)))
+/// One named key as the worker reads it: a valid key of a supported format.
+pub fn input_file(
+    bucket: &str,
+    key: &str,
+    version_id: Option<String>,
+) -> Result<InputFile, AdmitTablesError> {
+    if key.is_empty() || ensure_confined_path(Path::new(key)).is_err() {
+        return Err(invalid("the key is not a valid object key"));
     }
+    let (format, compression) = FileFormat::of_key(key).ok_or_else(|| {
+        invalid(format!(
+            "`{key}` names no supported format: .parquet, .arrow, .csv, .tsv, .jsonl or \
+             .xlsx, text optionally .gz or .zst"
+        ))
+    })?;
+    Ok(InputFile {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        version_id,
+        format,
+        compression,
+    })
+}
 
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.step {
-            Step::Bucket => {
-                self.scope = Some(result.child::<(BucketInfo, u128), ReadableError>()??);
-                self.next_table()
-            }
-            Step::List => {
-                let page = result.child::<ListBucketResult, ListBucketError>()?;
-                let page = page.map_err(|error| AdmitTablesError::Storage(error.to_string()))?;
-                self.listed(page)
-            }
-            Step::Allow => {
-                let allowed = result.child::<(), AuthorizeError>()?;
-                allowed.map_err(AdmitTablesError::Authorize)?;
-                self.allow_next()
-            }
-        }
-    }
+fn invalid(message: impl Into<String>) -> AdmitTablesError {
+    AdmitTablesError::Invalid(message.into())
 }
 
 #[cfg(test)]

@@ -31,6 +31,18 @@ use tracing::warn;
 
 type ForwardTurn = Result<Next<MetadataTransportMessage>, IoError>;
 
+/// Answers a peer's forwarded bucket creation or write check, for a caller the peer's token
+/// names, on a node that takes part in the realm's replication.
+#[derive(Debug, PartialEq)]
+pub struct BucketForwardOperation {
+    local: Option<(NodeId, RealmId)>,
+    peer: NodeId,
+    token: Option<AuthToken>,
+    ask: BucketAsk,
+    now_ms: u64,
+    step: ForwardStep,
+}
+
 /// What a peer asks of this node's bucket records.
 #[derive(Debug, PartialEq)]
 enum BucketAsk {
@@ -55,16 +67,104 @@ enum ForwardStep {
     Existing,
 }
 
-/// Answers a peer's forwarded bucket creation or write check, for a caller the peer's token
-/// names, on a node that takes part in the realm's replication.
-#[derive(Debug, PartialEq)]
-pub struct BucketForwardOperation {
-    local: Option<(NodeId, RealmId)>,
-    peer: NodeId,
-    token: Option<AuthToken>,
-    ask: BucketAsk,
-    now_ms: u64,
-    step: ForwardStep,
+impl Operation for BucketForwardOperation {
+    type Output = MetadataTransportMessage;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> ForwardTurn {
+        if matches!(self.ask, BucketAsk::Other(_)) {
+            return self.answer(Ok(true));
+        }
+        let Some((_, realm_id)) = self.local else {
+            return self.refuse(SyncRefusal::Unavailable);
+        };
+        self.read_config(realm_id, ForwardStep::Config)
+    }
+
+    fn next(&mut self, result: IoResult) -> ForwardTurn {
+        match std::mem::replace(&mut self.step, ForwardStep::Create) {
+            ForwardStep::Config => {
+                let (node_id, _) = self.ids()?;
+                let config = match result.child::<RealmConfigDocument, GetConfigError>()? {
+                    Ok(config) => config,
+                    Err(error) => {
+                        config_unavailable(&error);
+                        return self.refuse(SyncRefusal::Unavailable);
+                    }
+                };
+                if !is_sync_eligible(&config, node_id) {
+                    return self.refuse(SyncRefusal::Unavailable);
+                }
+                self.step = ForwardStep::Peer;
+                let token = self.token.take().ok_or(IoError::Unfinished)?;
+                let check = WritePeerOperation::new(self.peer, token);
+                Ok(Next::Call(IoCall::child(check)))
+            }
+            ForwardStep::Peer => match result.child::<AuthContext, PeerAuthRefusal>()? {
+                Ok(auth) => {
+                    let realm_id = auth.realm_id;
+                    self.read_config(realm_id, ForwardStep::PeerConfig(Box::new(auth)))
+                }
+                Err(PeerAuthRefusal::Unauthorized) => self.refuse(SyncRefusal::Unauthorized),
+                Err(PeerAuthRefusal::Unavailable(_)) => self.refuse(SyncRefusal::Unavailable),
+            },
+            ForwardStep::PeerConfig(auth) => {
+                let config = match result.child::<RealmConfigDocument, GetConfigError>()? {
+                    Ok(config) => config,
+                    Err(error) => {
+                        config_unavailable(&error);
+                        return self.refuse(SyncRefusal::Unavailable);
+                    }
+                };
+                match peer_acts_for(&config, self.peer, auth.user_id) {
+                    true => self.caller_known(auth),
+                    false => self.refuse(SyncRefusal::Unauthorized),
+                }
+            }
+            ForwardStep::Bucket(auth) => {
+                let (node_id, realm_id) = self.ids()?;
+                let info = match result.child::<BucketInfo, GetBucketError>()? {
+                    Ok(info) => info,
+                    Err(GetBucketError::NotFound) => return self.refuse(SyncRefusal::NotFound),
+                    Err(_) => return self.refuse(SyncRefusal::Unavailable),
+                };
+                let BucketAsk::Check { bucket, prefix } = &self.ask else {
+                    return Err(IoError::Unfinished);
+                };
+                let group_id = info.group_id;
+                let path = match prefix.is_empty() {
+                    true => bucket_permission_path(realm_id, group_id, node_id, bucket),
+                    false => object_permission_path(realm_id, group_id, node_id, bucket, prefix),
+                };
+                self.authorize(auth, path, "s3.PutObject")
+            }
+            ForwardStep::Authorize(auth) => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => self.create(&auth),
+                Err(error) => self.refuse(pull_refusal(error)),
+            },
+            ForwardStep::Create => match result.child::<BucketInfo, CreateBucketError>()? {
+                Ok(_) => self.answer(Ok(true)),
+                Err(error @ CreateBucketError::ProviderBucket(_)) => {
+                    self.refuse(SyncRefusal::Invalid(error.to_string()))
+                }
+                Err(CreateBucketError::BucketAlreadyExists)
+                    if matches!(self.ask, BucketAsk::Create { .. }) =>
+                {
+                    self.answer(Ok(false))
+                }
+                // A create that lost the commit race to one of the same name reports existence.
+                Err(_) => self.read_bucket(ForwardStep::Existing),
+            },
+            ForwardStep::Existing => match result.child::<BucketInfo, GetBucketError>()? {
+                Ok(info) => self.existing(&info),
+                Err(_) => self.refuse(SyncRefusal::Unavailable),
+            },
+        }
+    }
 }
 
 impl BucketForwardOperation {
@@ -212,106 +312,6 @@ impl BucketForwardOperation {
                 self.answer(accept_existing(info, *group_id, bucket).map(|()| true))
             }
             _ => self.answer(Ok(false)),
-        }
-    }
-}
-
-impl Operation for BucketForwardOperation {
-    type Output = MetadataTransportMessage;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> ForwardTurn {
-        if matches!(self.ask, BucketAsk::Other(_)) {
-            return self.answer(Ok(true));
-        }
-        let Some((_, realm_id)) = self.local else {
-            return self.refuse(SyncRefusal::Unavailable);
-        };
-        self.read_config(realm_id, ForwardStep::Config)
-    }
-
-    fn next(&mut self, result: IoResult) -> ForwardTurn {
-        match std::mem::replace(&mut self.step, ForwardStep::Create) {
-            ForwardStep::Config => {
-                let (node_id, _) = self.ids()?;
-                let config = match result.child::<RealmConfigDocument, GetConfigError>()? {
-                    Ok(config) => config,
-                    Err(error) => {
-                        config_unavailable(&error);
-                        return self.refuse(SyncRefusal::Unavailable);
-                    }
-                };
-                if !is_sync_eligible(&config, node_id) {
-                    return self.refuse(SyncRefusal::Unavailable);
-                }
-                self.step = ForwardStep::Peer;
-                let token = self.token.take().ok_or(IoError::Unfinished)?;
-                let check = WritePeerOperation::new(self.peer, token);
-                Ok(Next::Call(IoCall::child(check)))
-            }
-            ForwardStep::Peer => match result.child::<AuthContext, PeerAuthRefusal>()? {
-                Ok(auth) => {
-                    let realm_id = auth.realm_id;
-                    self.read_config(realm_id, ForwardStep::PeerConfig(Box::new(auth)))
-                }
-                Err(PeerAuthRefusal::Unauthorized) => self.refuse(SyncRefusal::Unauthorized),
-                Err(PeerAuthRefusal::Unavailable(_)) => self.refuse(SyncRefusal::Unavailable),
-            },
-            ForwardStep::PeerConfig(auth) => {
-                let config = match result.child::<RealmConfigDocument, GetConfigError>()? {
-                    Ok(config) => config,
-                    Err(error) => {
-                        config_unavailable(&error);
-                        return self.refuse(SyncRefusal::Unavailable);
-                    }
-                };
-                match peer_acts_for(&config, self.peer, auth.user_id) {
-                    true => self.caller_known(auth),
-                    false => self.refuse(SyncRefusal::Unauthorized),
-                }
-            }
-            ForwardStep::Bucket(auth) => {
-                let (node_id, realm_id) = self.ids()?;
-                let info = match result.child::<BucketInfo, GetBucketError>()? {
-                    Ok(info) => info,
-                    Err(GetBucketError::NotFound) => return self.refuse(SyncRefusal::NotFound),
-                    Err(_) => return self.refuse(SyncRefusal::Unavailable),
-                };
-                let BucketAsk::Check { bucket, prefix } = &self.ask else {
-                    return Err(IoError::Unfinished);
-                };
-                let group_id = info.group_id;
-                let path = match prefix.is_empty() {
-                    true => bucket_permission_path(realm_id, group_id, node_id, bucket),
-                    false => object_permission_path(realm_id, group_id, node_id, bucket, prefix),
-                };
-                self.authorize(auth, path, "s3.PutObject")
-            }
-            ForwardStep::Authorize(auth) => match result.child::<(), AuthorizeError>()? {
-                Ok(()) => self.create(&auth),
-                Err(error) => self.refuse(pull_refusal(error)),
-            },
-            ForwardStep::Create => match result.child::<BucketInfo, CreateBucketError>()? {
-                Ok(_) => self.answer(Ok(true)),
-                Err(error @ CreateBucketError::ProviderBucket(_)) => {
-                    self.refuse(SyncRefusal::Invalid(error.to_string()))
-                }
-                Err(CreateBucketError::BucketAlreadyExists)
-                    if matches!(self.ask, BucketAsk::Create { .. }) =>
-                {
-                    self.answer(Ok(false))
-                }
-                // A create that lost the commit race to one of the same name reports existence.
-                Err(_) => self.read_bucket(ForwardStep::Existing),
-            },
-            ForwardStep::Existing => match result.child::<BucketInfo, GetBucketError>()? {
-                Ok(info) => self.existing(&info),
-                Err(_) => self.refuse(SyncRefusal::Unavailable),
-            },
         }
     }
 }

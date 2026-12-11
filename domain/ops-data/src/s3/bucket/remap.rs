@@ -62,40 +62,6 @@ pub struct RemapPage {
     pub blocked: Option<String>,
 }
 
-/// The call for the keys of a bucket under `prefix` after `after`.
-fn head_call(bucket: &str, prefix: &str, after: Option<&str>) -> Result<IoCall, ConversionError> {
-    let after = after.map(|after| BlobHeadKey::new(bucket, after).to_bytes());
-    Ok(IoCall::Page {
-        space: BLOB_HEAD_KEYSPACE,
-        prefix: BlobHeadKey::object_prefix(bucket, prefix)?.into(),
-        after: after.transpose()?.map(Into::into),
-        limit: HEAD_PAGE,
-    })
-}
-
-/// The keys and head rows of a page, and whether it was the last one.
-fn head_rows(result: IoResult) -> Result<(Vec<(String, Value)>, bool), RenameError> {
-    let (rows, next) = result.page()?;
-    let mut keys = Vec::with_capacity(rows.len());
-    for (key, value) in rows {
-        keys.push((BlobHeadKey::from_bytes(&key)?.key, value));
-    }
-    Ok((keys, next.is_none()))
-}
-
-fn shown(plan: &RemapPlan, scope: &RemapScope, filter: Option<&str>, key: &str) -> bool {
-    plan.selects(key)
-        && filter.is_none_or(|filter| key.contains(filter))
-        && scope.access.allows(Some(key), &Permission::READ)
-}
-
-/// A key a cursor may name: one the caller may read.
-fn readable(scope: &RemapScope, key: &str) -> bool {
-    scope.access.allows(Some(key), &Permission::READ)
-}
-
-type CountTurn = Result<Next<(u64, bool)>, RenameError>;
-
 /// Counts the selected keys the caller may read and that contain `filter`. Outputs the count and
 /// whether it covers every key.
 #[derive(Debug, PartialEq)]
@@ -108,23 +74,7 @@ pub struct CountSelectedOperation {
     after: Option<String>,
 }
 
-impl CountSelectedOperation {
-    pub fn new(plan: &RemapPlan, scope: &RemapScope, filter: Option<&str>) -> Self {
-        Self {
-            plan: plan.clone(),
-            scope: scope.clone(),
-            filter: filter.map(str::to_string),
-            total: 0,
-            scanned: 0,
-            after: None,
-        }
-    }
-
-    fn page(&self) -> CountTurn {
-        let call = head_call(&self.scope.bucket, &self.plan.from, self.after.as_deref())?;
-        Ok(Next::Call(call))
-    }
-}
+type CountTurn = Result<Next<(u64, bool)>, RenameError>;
 
 impl Operation for CountSelectedOperation {
     type Output = (u64, bool);
@@ -154,115 +104,23 @@ impl Operation for CountSelectedOperation {
     }
 }
 
-/// The entries of the checked keys, and a reason that holds for the whole bucket.
-type CheckedKeys = (Vec<RemapEntry>, Option<String>);
-
-/// Pairs each key with its new key and the reason it stays. A reason for the whole bucket, such
-/// as a running import, is answered apart and leaves the entries without one.
-#[derive(Debug, PartialEq)]
-struct CheckKeys {
-    plan: RemapPlan,
-    scope: RemapScope,
-    keys: Vec<String>,
-    entries: Vec<RemapEntry>,
-}
-
-impl CheckKeys {
-    fn new(plan: &RemapPlan, scope: &RemapScope, keys: Vec<String>) -> Self {
+impl CountSelectedOperation {
+    pub fn new(plan: &RemapPlan, scope: &RemapScope, filter: Option<&str>) -> Self {
         Self {
             plan: plan.clone(),
             scope: scope.clone(),
-            keys,
-            entries: Vec::new(),
+            filter: filter.map(str::to_string),
+            total: 0,
+            scanned: 0,
+            after: None,
         }
     }
 
-    fn entry(&self, from: String, targets: &mut HashSet<String>) -> RemapEntry {
-        let to = self.plan.target(&from).unwrap_or_default();
-        let write = |key: &str| self.scope.access.allows(Some(key), &Permission::WRITE);
-        let conflict = if let Err(reason) = check_target(&to) {
-            Some(reason)
-        } else if self.plan.selects(&to) {
-            Some(format!("the new key `{to}` matches the pattern too"))
-        } else if !write(&from) || !write(&to) {
-            Some("no write access to the key or its new key".to_string())
-        } else if !targets.insert(to.clone()) {
-            Some(format!("another key gets the new key `{to}` as well"))
-        } else {
-            None
-        };
-        RemapEntry { from, to, conflict }
+    fn page(&self) -> CountTurn {
+        let call = head_call(&self.scope.bucket, &self.plan.from, self.after.as_deref())?;
+        Ok(Next::Call(call))
     }
 }
-
-/// The keys of the entries nothing keeps from moving.
-fn free_pairs(entries: &[RemapEntry]) -> Vec<(String, String)> {
-    (entries.iter())
-        .filter(|entry| entry.conflict.is_none())
-        .map(|entry| (entry.from.clone(), entry.to.clone()))
-        .collect()
-}
-
-impl Operation for CheckKeys {
-    type Output = CheckedKeys;
-    type Error = RenameError;
-
-    fn first(&mut self) -> Result<Next<CheckedKeys>, RenameError> {
-        let mut targets = HashSet::new();
-        let keys = std::mem::take(&mut self.keys);
-        let entries = (keys.into_iter())
-            .map(|from| self.entry(from, &mut targets))
-            .collect();
-        self.entries = entries;
-        let pairs = free_pairs(&self.entries);
-        if pairs.is_empty() {
-            return Ok(Next::Done((std::mem::take(&mut self.entries), None)));
-        }
-        let preview = RenameKeysOperation::new(input(&self.scope, pairs, false));
-        Ok(Next::Call(IoCall::child(preview)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<CheckedKeys>, RenameError> {
-        let mut entries = std::mem::take(&mut self.entries);
-        let plan = match result.child::<RenamePlan, RenameError>()? {
-            Ok(plan) => plan,
-            Err(RenameError::Conflict(reason)) => return Ok(Next::Done((entries, Some(reason)))),
-            Err(error) => return Err(error),
-        };
-        let reasons: HashMap<_, _> = (plan.items.into_iter())
-            .map(|item| (item.from, item.conflict))
-            .collect();
-        for entry in entries.iter_mut().filter(|entry| entry.conflict.is_none()) {
-            entry.conflict = reasons.get(&entry.from).cloned().flatten();
-        }
-        Ok(Next::Done((entries, None)))
-    }
-}
-
-fn input(scope: &RemapScope, pairs: Vec<(String, String)>, apply: bool) -> RenameInput {
-    RenameInput {
-        realm_id: scope.realm_id,
-        node_id: scope.node_id,
-        group_id: scope.group_id,
-        bucket: scope.bucket.clone(),
-        from: String::new(),
-        to: String::new(),
-        keys: None,
-        pairs,
-        apply,
-        cutoff_ms: None,
-        job: None,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum PreviewStep {
-    Count,
-    Scan,
-    Check,
-}
-
-type PreviewTurn = Result<Next<RemapPage>, RenameError>;
 
 /// One preview page of the selected keys after `after` the caller may read, with the reason
 /// each would stay, and the totals.
@@ -278,6 +136,42 @@ pub struct RemapPreviewOperation {
     keys: Vec<String>,
     scanned: usize,
     seen: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PreviewStep {
+    Count,
+    Scan,
+    Check,
+}
+
+type PreviewTurn = Result<Next<RemapPage>, RenameError>;
+
+impl Operation for RemapPreviewOperation {
+    type Output = RemapPage;
+    type Error = RenameError;
+
+    fn first(&mut self) -> PreviewTurn {
+        self.plan.check().map_err(RenameError::Invalid)?;
+        let count = CountSelectedOperation::new(&self.plan, &self.scope, self.filter.as_deref());
+        self.call(PreviewStep::Count, IoCall::child(count))
+    }
+
+    fn next(&mut self, result: IoResult) -> PreviewTurn {
+        match self.step {
+            PreviewStep::Count => {
+                (self.page.total, self.page.complete) =
+                    result.child::<(u64, bool), RenameError>()??;
+                self.scan()
+            }
+            PreviewStep::Scan => self.scanned(result),
+            PreviewStep::Check => {
+                (self.page.entries, self.page.blocked) =
+                    result.child::<CheckedKeys, RenameError>()??;
+                Ok(Next::Done(std::mem::take(&mut self.page)))
+            }
+        }
+    }
 }
 
 impl RemapPreviewOperation {
@@ -346,42 +240,6 @@ impl RemapPreviewOperation {
     }
 }
 
-impl Operation for RemapPreviewOperation {
-    type Output = RemapPage;
-    type Error = RenameError;
-
-    fn first(&mut self) -> PreviewTurn {
-        self.plan.check().map_err(RenameError::Invalid)?;
-        let count = CountSelectedOperation::new(&self.plan, &self.scope, self.filter.as_deref());
-        self.call(PreviewStep::Count, IoCall::child(count))
-    }
-
-    fn next(&mut self, result: IoResult) -> PreviewTurn {
-        match self.step {
-            PreviewStep::Count => {
-                (self.page.total, self.page.complete) =
-                    result.child::<(u64, bool), RenameError>()??;
-                self.scan()
-            }
-            PreviewStep::Scan => self.scanned(result),
-            PreviewStep::Check => {
-                (self.page.entries, self.page.blocked) =
-                    result.child::<CheckedKeys, RenameError>()??;
-                Ok(Next::Done(std::mem::take(&mut self.page)))
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum JobPageStep {
-    Scan,
-    Check,
-    Apply,
-}
-
-type JobTurn = Result<Next<JobStep>, RenameError>;
-
 /// Re-maps the next keys after the job's cursor; keys changed after the start or with a reason
 /// stay, and a reason for the whole bucket makes the page wait. The keys move with the job's
 /// progress, and only while the job is stored as `job`, so a paused or aborted job stops.
@@ -394,6 +252,32 @@ pub struct RemapJobOperation {
     progress: JobStep,
     keys: Vec<String>,
     scanned: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JobPageStep {
+    Scan,
+    Check,
+    Apply,
+}
+
+type JobTurn = Result<Next<JobStep>, RenameError>;
+
+impl Operation for RemapJobOperation {
+    type Output = JobStep;
+    type Error = RenameError;
+
+    fn first(&mut self) -> JobTurn {
+        self.scan()
+    }
+
+    fn next(&mut self, result: IoResult) -> JobTurn {
+        match self.step {
+            JobPageStep::Scan => self.scanned(result),
+            JobPageStep::Check => self.checked(result.child::<CheckedKeys, RenameError>()??),
+            JobPageStep::Apply => self.applied(result.child::<RenamePlan, RenameError>()?),
+        }
+    }
 }
 
 impl RemapJobOperation {
@@ -502,20 +386,136 @@ impl RemapJobOperation {
     }
 }
 
-impl Operation for RemapJobOperation {
-    type Output = JobStep;
+/// Pairs each key with its new key and the reason it stays. A reason for the whole bucket, such
+/// as a running import, is answered apart and leaves the entries without one.
+#[derive(Debug, PartialEq)]
+struct CheckKeys {
+    plan: RemapPlan,
+    scope: RemapScope,
+    keys: Vec<String>,
+    entries: Vec<RemapEntry>,
+}
+
+/// The entries of the checked keys, and a reason that holds for the whole bucket.
+type CheckedKeys = (Vec<RemapEntry>, Option<String>);
+
+impl Operation for CheckKeys {
+    type Output = CheckedKeys;
     type Error = RenameError;
 
-    fn first(&mut self) -> JobTurn {
-        self.scan()
+    fn first(&mut self) -> Result<Next<CheckedKeys>, RenameError> {
+        let mut targets = HashSet::new();
+        let keys = std::mem::take(&mut self.keys);
+        let entries = (keys.into_iter())
+            .map(|from| self.entry(from, &mut targets))
+            .collect();
+        self.entries = entries;
+        let pairs = free_pairs(&self.entries);
+        if pairs.is_empty() {
+            return Ok(Next::Done((std::mem::take(&mut self.entries), None)));
+        }
+        let preview = RenameKeysOperation::new(input(&self.scope, pairs, false));
+        Ok(Next::Call(IoCall::child(preview)))
     }
 
-    fn next(&mut self, result: IoResult) -> JobTurn {
-        match self.step {
-            JobPageStep::Scan => self.scanned(result),
-            JobPageStep::Check => self.checked(result.child::<CheckedKeys, RenameError>()??),
-            JobPageStep::Apply => self.applied(result.child::<RenamePlan, RenameError>()?),
+    fn next(&mut self, result: IoResult) -> Result<Next<CheckedKeys>, RenameError> {
+        let mut entries = std::mem::take(&mut self.entries);
+        let plan = match result.child::<RenamePlan, RenameError>()? {
+            Ok(plan) => plan,
+            Err(RenameError::Conflict(reason)) => return Ok(Next::Done((entries, Some(reason)))),
+            Err(error) => return Err(error),
+        };
+        let reasons: HashMap<_, _> = (plan.items.into_iter())
+            .map(|item| (item.from, item.conflict))
+            .collect();
+        for entry in entries.iter_mut().filter(|entry| entry.conflict.is_none()) {
+            entry.conflict = reasons.get(&entry.from).cloned().flatten();
         }
+        Ok(Next::Done((entries, None)))
+    }
+}
+
+impl CheckKeys {
+    fn new(plan: &RemapPlan, scope: &RemapScope, keys: Vec<String>) -> Self {
+        Self {
+            plan: plan.clone(),
+            scope: scope.clone(),
+            keys,
+            entries: Vec::new(),
+        }
+    }
+
+    fn entry(&self, from: String, targets: &mut HashSet<String>) -> RemapEntry {
+        let to = self.plan.target(&from).unwrap_or_default();
+        let write = |key: &str| self.scope.access.allows(Some(key), &Permission::WRITE);
+        let conflict = if let Err(reason) = check_target(&to) {
+            Some(reason)
+        } else if self.plan.selects(&to) {
+            Some(format!("the new key `{to}` matches the pattern too"))
+        } else if !write(&from) || !write(&to) {
+            Some("no write access to the key or its new key".to_string())
+        } else if !targets.insert(to.clone()) {
+            Some(format!("another key gets the new key `{to}` as well"))
+        } else {
+            None
+        };
+        RemapEntry { from, to, conflict }
+    }
+}
+
+/// The call for the keys of a bucket under `prefix` after `after`.
+fn head_call(bucket: &str, prefix: &str, after: Option<&str>) -> Result<IoCall, ConversionError> {
+    let after = after.map(|after| BlobHeadKey::new(bucket, after).to_bytes());
+    Ok(IoCall::Page {
+        space: BLOB_HEAD_KEYSPACE,
+        prefix: BlobHeadKey::object_prefix(bucket, prefix)?.into(),
+        after: after.transpose()?.map(Into::into),
+        limit: HEAD_PAGE,
+    })
+}
+
+/// The keys and head rows of a page, and whether it was the last one.
+fn head_rows(result: IoResult) -> Result<(Vec<(String, Value)>, bool), RenameError> {
+    let (rows, next) = result.page()?;
+    let mut keys = Vec::with_capacity(rows.len());
+    for (key, value) in rows {
+        keys.push((BlobHeadKey::from_bytes(&key)?.key, value));
+    }
+    Ok((keys, next.is_none()))
+}
+
+fn shown(plan: &RemapPlan, scope: &RemapScope, filter: Option<&str>, key: &str) -> bool {
+    plan.selects(key)
+        && filter.is_none_or(|filter| key.contains(filter))
+        && scope.access.allows(Some(key), &Permission::READ)
+}
+
+/// A key a cursor may name: one the caller may read.
+fn readable(scope: &RemapScope, key: &str) -> bool {
+    scope.access.allows(Some(key), &Permission::READ)
+}
+
+/// The keys of the entries nothing keeps from moving.
+fn free_pairs(entries: &[RemapEntry]) -> Vec<(String, String)> {
+    (entries.iter())
+        .filter(|entry| entry.conflict.is_none())
+        .map(|entry| (entry.from.clone(), entry.to.clone()))
+        .collect()
+}
+
+fn input(scope: &RemapScope, pairs: Vec<(String, String)>, apply: bool) -> RenameInput {
+    RenameInput {
+        realm_id: scope.realm_id,
+        node_id: scope.node_id,
+        group_id: scope.group_id,
+        bucket: scope.bucket.clone(),
+        from: String::new(),
+        to: String::new(),
+        keys: None,
+        pairs,
+        apply,
+        cutoff_ms: None,
+        job: None,
     }
 }
 

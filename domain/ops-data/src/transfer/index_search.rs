@@ -41,21 +41,7 @@ const RANGE_CONCURRENCY: usize = 4;
 /// A range's page of a search, and the key a building index covers through.
 type RangeFound = (KeyPage, Option<String>);
 
-#[derive(Debug, PartialEq)]
-enum RangeStep {
-    Record,
-    /// The sealed position the page starts after is opened.
-    Open(Box<DistributionView>),
-    /// The position the page ends at is sealed.
-    Seal,
-    States(Vec<Ulid>, KeyQuery),
-    Search(Vec<(Ulid, Option<Option<String>>)>),
-    Through(Ulid, String),
-    ThroughCheck(Ulid, String, VecDeque<Candidate>, Option<Candidate>),
-    Keys,
-    Walk,
-    Progress,
-}
+type RangeTurn = SearchTurn<SearchNodePage>;
 
 /// One page of a distributed bucket. Ranges are read in key order and continue by key; a
 /// missing or building index is reported as incomplete, with its progress, and never replaced
@@ -85,7 +71,110 @@ pub(super) struct RangeSearchOperation {
     step: RangeStep,
 }
 
-type RangeTurn = SearchTurn<SearchNodePage>;
+#[derive(Debug, PartialEq)]
+enum RangeStep {
+    Record,
+    /// The sealed position the page starts after is opened.
+    Open(Box<DistributionView>),
+    /// The position the page ends at is sealed.
+    Seal,
+    States(Vec<Ulid>, KeyQuery),
+    Search(Vec<(Ulid, Option<Option<String>>)>),
+    Through(Ulid, String),
+    ThroughCheck(Ulid, String, VecDeque<Candidate>, Option<Candidate>),
+    Keys,
+    Walk,
+    Progress,
+}
+
+impl Operation for RangeSearchOperation {
+    type Output = SearchNodePage;
+    type Error = SearchObjectsError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> RangeTurn {
+        let read = ReadRecordOperation::new(self.binding.set_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> RangeTurn {
+        match std::mem::replace(&mut self.step, RangeStep::Keys) {
+            RangeStep::Record => {
+                let record = result.child::<Option<DistributionView>, RecordError>()?;
+                let record = record.map_err(|error| SearchObjectsError::Storage(error.to_string()));
+                match record? {
+                    Some(view) => self.record_read(view),
+                    // Without the record the ranges are unknown, so nothing is covered.
+                    None => {
+                        let empty = (Vec::new(), Vec::new());
+                        let found = page(empty.0, empty.1, true, None, (1, 0), self.now_ms);
+                        Ok(Next::Done(found))
+                    }
+                }
+            }
+            RangeStep::Open(view) => {
+                let opened = match result.event()? {
+                    Event::Net(NetEvent::PositionOpened(opened)) => opened,
+                    _ => None,
+                };
+                let plain = opened.ok_or(SearchObjectsError::Position)?;
+                let after = BlobHeadKey::from_bytes(&plain)?.key;
+                self.windowed(*view, Some(after))
+            }
+            RangeStep::Seal => match result.event()? {
+                Event::Net(NetEvent::PositionSealed(Some(sealed))) => self.finish(Some(sealed)),
+                _ => Err(SearchObjectsError::Storage(
+                    "search position not sealed".to_string(),
+                )),
+            },
+            RangeStep::States(chunk, query) => self.search_chunk(chunk, query, result.values()?),
+            RangeStep::Search(slots) => self.searched(slots, result),
+            RangeStep::Through(range_id, through) => {
+                let found = result.child::<Vec<Candidate>, SearchObjectsError>()??;
+                self.check_through((range_id, through), found.into())
+            }
+            RangeStep::ThroughCheck(range_id, through, pending, candidate) => {
+                let candidate = candidate.ok_or(SearchObjectsError::Unavailable)?;
+                let input = &self.input;
+                match self.walk.check.answer(input, &candidate.hit, result)? {
+                    Checked::Call(call) => {
+                        self.step =
+                            RangeStep::ThroughCheck(range_id, through, pending, Some(candidate));
+                        Ok(Next::Call(call))
+                    }
+                    Checked::Decided(true) => self.through_known(range_id, through, true),
+                    Checked::Decided(false) => self.check_through((range_id, through), pending),
+                }
+            }
+            RangeStep::Keys => {
+                let found = result.child::<Vec<Candidate>, SearchObjectsError>()??;
+                self.walk.add(found);
+                let turn = self.walk.advance(&self.input)?;
+                self.walked(turn)
+            }
+            RangeStep::Walk => {
+                let turn = self.walk.answer(&self.input, result)?;
+                self.walked(turn)
+            }
+            RangeStep::Progress => {
+                // Progress is a hint, so a failed read leaves it out.
+                let read = result.child::<BTreeMap<Ulid, IndexProgress>, FeedError>()?;
+                let progress = read.unwrap_or_default();
+                let mut found = self
+                    .done_page
+                    .take()
+                    .ok_or(SearchObjectsError::Unavailable)?;
+                found.index_progress = (self.unready.iter())
+                    .filter_map(|(range_id, _)| Some((*range_id, *progress.get(range_id)?)))
+                    .collect();
+                Ok(Next::Done(found))
+            }
+        }
+    }
+}
 
 impl RangeSearchOperation {
     pub(super) fn new(
@@ -399,117 +488,6 @@ impl RangeSearchOperation {
     }
 }
 
-/// The generation, covered key and query a stored index state allows searching with.
-fn searchable(
-    state: Option<IndexState>,
-    query: &KeyQuery,
-) -> Option<(u64, Option<String>, KeyQuery)> {
-    let mut query = query.clone();
-    match state? {
-        IndexState::Ready { generation } => Some((generation, None, query)),
-        IndexState::Building {
-            generation,
-            cursor: Some(cursor),
-        } => {
-            let through = Position::decode(&cursor).ok()?.key;
-            if !ends_by(&query.end, &through) {
-                query.end = Bound::Included(through.clone());
-            }
-            Some((generation, Some(through), query))
-        }
-        IndexState::Building { cursor: None, .. } => None,
-    }
-}
-
-impl Operation for RangeSearchOperation {
-    type Output = SearchNodePage;
-    type Error = SearchObjectsError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> RangeTurn {
-        let read = ReadRecordOperation::new(self.binding.set_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> RangeTurn {
-        match std::mem::replace(&mut self.step, RangeStep::Keys) {
-            RangeStep::Record => {
-                let record = result.child::<Option<DistributionView>, RecordError>()?;
-                let record = record.map_err(|error| SearchObjectsError::Storage(error.to_string()));
-                match record? {
-                    Some(view) => self.record_read(view),
-                    // Without the record the ranges are unknown, so nothing is covered.
-                    None => {
-                        let empty = (Vec::new(), Vec::new());
-                        let found = page(empty.0, empty.1, true, None, (1, 0), self.now_ms);
-                        Ok(Next::Done(found))
-                    }
-                }
-            }
-            RangeStep::Open(view) => {
-                let opened = match result.event()? {
-                    Event::Net(NetEvent::PositionOpened(opened)) => opened,
-                    _ => None,
-                };
-                let plain = opened.ok_or(SearchObjectsError::Position)?;
-                let after = BlobHeadKey::from_bytes(&plain)?.key;
-                self.windowed(*view, Some(after))
-            }
-            RangeStep::Seal => match result.event()? {
-                Event::Net(NetEvent::PositionSealed(Some(sealed))) => self.finish(Some(sealed)),
-                _ => Err(SearchObjectsError::Storage(
-                    "search position not sealed".to_string(),
-                )),
-            },
-            RangeStep::States(chunk, query) => self.search_chunk(chunk, query, result.values()?),
-            RangeStep::Search(slots) => self.searched(slots, result),
-            RangeStep::Through(range_id, through) => {
-                let found = result.child::<Vec<Candidate>, SearchObjectsError>()??;
-                self.check_through((range_id, through), found.into())
-            }
-            RangeStep::ThroughCheck(range_id, through, pending, candidate) => {
-                let candidate = candidate.ok_or(SearchObjectsError::Unavailable)?;
-                let input = &self.input;
-                match self.walk.check.answer(input, &candidate.hit, result)? {
-                    Checked::Call(call) => {
-                        self.step =
-                            RangeStep::ThroughCheck(range_id, through, pending, Some(candidate));
-                        Ok(Next::Call(call))
-                    }
-                    Checked::Decided(true) => self.through_known(range_id, through, true),
-                    Checked::Decided(false) => self.check_through((range_id, through), pending),
-                }
-            }
-            RangeStep::Keys => {
-                let found = result.child::<Vec<Candidate>, SearchObjectsError>()??;
-                self.walk.add(found);
-                let turn = self.walk.advance(&self.input)?;
-                self.walked(turn)
-            }
-            RangeStep::Walk => {
-                let turn = self.walk.answer(&self.input, result)?;
-                self.walked(turn)
-            }
-            RangeStep::Progress => {
-                // Progress is a hint, so a failed read leaves it out.
-                let read = result.child::<BTreeMap<Ulid, IndexProgress>, FeedError>()?;
-                let progress = read.unwrap_or_default();
-                let mut found = self
-                    .done_page
-                    .take()
-                    .ok_or(SearchObjectsError::Unavailable)?;
-                found.index_progress = (self.unready.iter())
-                    .filter_map(|(range_id, _)| Some((*range_id, *progress.get(range_id)?)))
-                    .collect();
-                Ok(Next::Done(found))
-            }
-        }
-    }
-}
-
 /// The hits of the current heads of `keys`, in their order, from one read snapshot; keys without
 /// a live head are left out, so a lagging index never returns a deleted object.
 #[derive(Debug, PartialEq)]
@@ -519,25 +497,6 @@ struct ResolveKeysOperation {
     heads: Vec<(BlobHeadKey, Vec<u8>)>,
     hits: HitBuilder,
     building: bool,
-}
-
-impl ResolveKeysOperation {
-    fn new(input: &SearchObjectsInput, bucket: &str, keys: &[String]) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            keys: keys.to_vec(),
-            heads: Vec::new(),
-            hits: HitBuilder::new(input.clone()),
-            building: false,
-        }
-    }
-
-    fn built(turn: BuildTurn) -> SearchTurn<Vec<Candidate>> {
-        Ok(match turn {
-            BuildTurn::Call(call) => Next::Call(call),
-            BuildTurn::Done(candidates) => Next::Done(candidates),
-        })
-    }
 }
 
 impl Operation for ResolveKeysOperation {
@@ -579,6 +538,47 @@ impl Operation for ResolveKeysOperation {
         self.building = true;
         // The index leaves very common metadata prefixes out, so versions are matched again.
         Self::built(self.hits.start(candidates)?)
+    }
+}
+
+impl ResolveKeysOperation {
+    fn new(input: &SearchObjectsInput, bucket: &str, keys: &[String]) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            keys: keys.to_vec(),
+            heads: Vec::new(),
+            hits: HitBuilder::new(input.clone()),
+            building: false,
+        }
+    }
+
+    fn built(turn: BuildTurn) -> SearchTurn<Vec<Candidate>> {
+        Ok(match turn {
+            BuildTurn::Call(call) => Next::Call(call),
+            BuildTurn::Done(candidates) => Next::Done(candidates),
+        })
+    }
+}
+
+/// The generation, covered key and query a stored index state allows searching with.
+fn searchable(
+    state: Option<IndexState>,
+    query: &KeyQuery,
+) -> Option<(u64, Option<String>, KeyQuery)> {
+    let mut query = query.clone();
+    match state? {
+        IndexState::Ready { generation } => Some((generation, None, query)),
+        IndexState::Building {
+            generation,
+            cursor: Some(cursor),
+        } => {
+            let through = Position::decode(&cursor).ok()?.key;
+            if !ends_by(&query.end, &through) {
+                query.end = Bound::Included(through.clone());
+            }
+            Some((generation, Some(through), query))
+        }
+        IndexState::Building { cursor: None, .. } => None,
     }
 }
 

@@ -77,6 +77,78 @@ const MAX_DRIFT_ATTEMPTS: u8 = 3;
 /// successor. Rate-limits a READ-only caller pointing at a source they control.
 pub const MIN_ADVANCE_INTERVAL: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GetObjectInput {
+    pub bucket: String,
+    pub key: String,
+    pub version_id: Option<Ulid>,
+    pub range: Option<ObjectRangeRequest>,
+    pub group_id: Ulid,
+    pub user_identity: UserId,
+    /// Realm serving the read; the user may belong to another realm.
+    pub realm_id: RealmId,
+    /// Local node recorded on the replication obligation of a drift successor.
+    pub node_id: NodeId,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct GetObjectResult {
+    pub blob: BackendStream<Result<Bytes, StreamError>>,
+    pub location: Option<BackendLocation>,
+    pub metadata: HashMap<String, String>,
+    pub info: ObjectInfo,
+    pub source_metadata: Option<SourceMetadata>,
+    pub source_binding: Option<VersionSourceBinding>,
+    pub last_refresh: Option<SystemTime>,
+    pub version_id: Option<Ulid>,
+    pub resolved_version_id: Option<Ulid>,
+    pub resolved_range: Option<ResolvedObjectRange>,
+    /// Refs stored on the version that was read. A copy unions them with its
+    /// destination default, so a copy is never less constrained than its source.
+    pub source_policies: Vec<PlacementPolicyRef>,
+    /// The one source of a reference that delivered the bytes.
+    pub served_source: Option<VersionSourceBinding>,
+    /// True when the served bytes are bound by materialized storage, enforced digests, or an
+    /// upstream `If-Match`-enforcing source validator.
+    pub reference_bound: bool,
+}
+
+impl GetObjectResult {
+    /// Returns true when the served bytes are pinned to one immutable byte identity.
+    pub fn reference_byte_bound(&self) -> bool {
+        self.location.is_some() || self.source_metadata.is_none() || self.reference_bound
+    }
+
+    /// Evaluates a strong S3 `If-Match` precondition against this read result, rejecting
+    /// unbound external references when an exact ETag match is required.
+    pub fn matches_if_match(
+        &self,
+        condition: &aruna_core::structs::storage::backend_import::ObjectIfMatch,
+    ) -> bool {
+        if matches!(
+            condition,
+            aruna_core::structs::storage::backend_import::ObjectIfMatch::Strong(_)
+        ) && !self.reference_byte_bound()
+        {
+            return false;
+        }
+        let actual = self.info.etag.as_deref().or_else(|| {
+            self.source_metadata
+                .as_ref()
+                .and_then(|meta| meta.etag.as_deref())
+        });
+        if actual.is_some() {
+            return condition.matches(actual);
+        }
+        let md5 = self
+            .location
+            .as_ref()
+            .and_then(|loc| loc.hashes.get(HASH_MD5))
+            .map(hex::encode);
+        condition.matches(md5.as_deref())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GetObjectState {
     GetVersion,
@@ -219,78 +291,6 @@ pub enum GetObjectError {
     Abe(#[from] aruna_core::structs::storage::abe::AbeError),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct GetObjectInput {
-    pub bucket: String,
-    pub key: String,
-    pub version_id: Option<Ulid>,
-    pub range: Option<ObjectRangeRequest>,
-    pub group_id: Ulid,
-    pub user_identity: UserId,
-    /// Realm serving the read; the user may belong to another realm.
-    pub realm_id: RealmId,
-    /// Local node recorded on the replication obligation of a drift successor.
-    pub node_id: NodeId,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct GetObjectResult {
-    pub blob: BackendStream<Result<Bytes, StreamError>>,
-    pub location: Option<BackendLocation>,
-    pub metadata: HashMap<String, String>,
-    pub info: ObjectInfo,
-    pub source_metadata: Option<SourceMetadata>,
-    pub source_binding: Option<VersionSourceBinding>,
-    pub last_refresh: Option<SystemTime>,
-    pub version_id: Option<Ulid>,
-    pub resolved_version_id: Option<Ulid>,
-    pub resolved_range: Option<ResolvedObjectRange>,
-    /// Refs stored on the version that was read. A copy unions them with its
-    /// destination default, so a copy is never less constrained than its source.
-    pub source_policies: Vec<PlacementPolicyRef>,
-    /// The one source of a reference that delivered the bytes.
-    pub served_source: Option<VersionSourceBinding>,
-    /// True when the served bytes are bound by materialized storage, enforced digests, or an
-    /// upstream `If-Match`-enforcing source validator.
-    pub reference_bound: bool,
-}
-
-impl GetObjectResult {
-    /// Returns true when the served bytes are pinned to one immutable byte identity.
-    pub fn reference_byte_bound(&self) -> bool {
-        self.location.is_some() || self.source_metadata.is_none() || self.reference_bound
-    }
-
-    /// Evaluates a strong S3 `If-Match` precondition against this read result, rejecting
-    /// unbound external references when an exact ETag match is required.
-    pub fn matches_if_match(
-        &self,
-        condition: &aruna_core::structs::storage::backend_import::ObjectIfMatch,
-    ) -> bool {
-        if matches!(
-            condition,
-            aruna_core::structs::storage::backend_import::ObjectIfMatch::Strong(_)
-        ) && !self.reference_byte_bound()
-        {
-            return false;
-        }
-        let actual = self.info.etag.as_deref().or_else(|| {
-            self.source_metadata
-                .as_ref()
-                .and_then(|meta| meta.etag.as_deref())
-        });
-        if actual.is_some() {
-            return condition.matches(actual);
-        }
-        let md5 = self
-            .location
-            .as_ref()
-            .and_then(|loc| loc.hashes.get(HASH_MD5))
-            .map(hex::encode);
-        condition.matches(md5.as_deref())
-    }
-}
-
 impl From<IoError> for GetObjectError {
     fn from(error: IoError) -> Self {
         Self::StorageError(error.into())
@@ -302,8 +302,6 @@ impl From<InvalidRange> for GetObjectError {
         Self::InvalidRange
     }
 }
-
-type Turn = Result<Next<GetObjectResult>, GetObjectError>;
 
 #[derive(Debug, PartialEq)]
 pub struct GetObjectOperation {
@@ -383,6 +381,67 @@ pub struct GetObjectOperation {
         aruna_core::structs::storage::abe::EnvelopeArchive,
         aruna_core::compute::SharedSecret,
     )>,
+}
+
+type Turn = Result<Next<GetObjectResult>, GetObjectError>;
+
+impl Operation for GetObjectOperation {
+    type Output = GetObjectResult;
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> Turn {
+        self.read_first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            GetObjectState::CheckEncryption => self.encryption_checked(result.value()?),
+            GetObjectState::Restarted => {
+                let output = result.child::<GetObjectResult, GetObjectError>()??;
+                Ok(Next::Done(output))
+            }
+            GetObjectState::GetVersion => self.handle_received_version(result.value()?),
+            GetObjectState::CheckManagedCopy => self.handle_managed_copy(result.values()?),
+            GetObjectState::GetBlobLocation => self.location_read(result.value()?),
+            GetObjectState::GetCurrentVersion => self.current_version_received(result.value()?),
+            GetObjectState::ReadKept => self.kept_read(keyed(&result.values()?)),
+            GetObjectState::ReadSourceBucket => self.source_bucket_read(result.value()?),
+            GetObjectState::ReadSourceKept => self.source_kept_read(keyed(&result.values()?)),
+            GetObjectState::ResolveReferenceAccess => {
+                self.reference_access_resolved(result.event()?)
+            }
+            GetObjectState::ReadSourceWeights => self.weights_read(result.values()?),
+            GetObjectState::RankSources => self.sources_ranked(result.event()?),
+            GetObjectState::ReadMultipartSummary => self.summary_read(result.value()?),
+            GetObjectState::HeadReferenceSource => self.reference_head_received(result.event()?),
+            GetObjectState::AdvanceReference => self.reference_advanced(result),
+            GetObjectState::QueueSuccessorReplication => {
+                self.handle_successor_queued(result.event()?)
+            }
+            GetObjectState::GetBlob => self.handle_received_blob(result.event()?),
+            GetObjectState::ReadReferenceSource => self.reference_source_received(result.event()?),
+            GetObjectState::QueueChangedRefresh => self.handle_refresh_queued(result.event()?),
+            GetObjectState::SpoolReference => self.handle_reference_spooled(result.event()?),
+            GetObjectState::AdmitRead => self.read_admitted(result.event()?),
+            GetObjectState::ReadContentSettings => self.content_settings_read(result.value()?),
+            GetObjectState::AdmitPlain => self.plain_admitted(result.event()?),
+            GetObjectState::ReadReferenceSettings => self.reference_settings_read(result.value()?),
+            GetObjectState::CheckReferenceKey => self.reference_key_checked(result.event()?),
+            GetObjectState::Init => Err(GetObjectError::InvalidState {
+                current: GetObjectState::Init,
+                expected: GetObjectState::GetVersion,
+            }),
+        }
+    }
+
+    /// The record reads see one snapshot of the bucket.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl GetObjectOperation {
@@ -1735,63 +1794,13 @@ impl GetObjectOperation {
     }
 }
 
-impl Operation for GetObjectOperation {
-    type Output = GetObjectResult;
-    type Error = GetObjectError;
+/// A reference version has no archive, so its lease names the bucket id, which no archive uses.
+pub fn reference_archive(key: BucketKeyRef) -> ArchiveKey {
+    ArchiveKey::new(key.bucket_id, BackendRef::node_default())
+}
 
-    fn first(&mut self) -> Turn {
-        self.read_first()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            GetObjectState::CheckEncryption => self.encryption_checked(result.value()?),
-            GetObjectState::Restarted => {
-                let output = result.child::<GetObjectResult, GetObjectError>()??;
-                Ok(Next::Done(output))
-            }
-            GetObjectState::GetVersion => self.handle_received_version(result.value()?),
-            GetObjectState::CheckManagedCopy => self.handle_managed_copy(result.values()?),
-            GetObjectState::GetBlobLocation => self.location_read(result.value()?),
-            GetObjectState::GetCurrentVersion => self.current_version_received(result.value()?),
-            GetObjectState::ReadKept => self.kept_read(keyed(&result.values()?)),
-            GetObjectState::ReadSourceBucket => self.source_bucket_read(result.value()?),
-            GetObjectState::ReadSourceKept => self.source_kept_read(keyed(&result.values()?)),
-            GetObjectState::ResolveReferenceAccess => {
-                self.reference_access_resolved(result.event()?)
-            }
-            GetObjectState::ReadSourceWeights => self.weights_read(result.values()?),
-            GetObjectState::RankSources => self.sources_ranked(result.event()?),
-            GetObjectState::ReadMultipartSummary => self.summary_read(result.value()?),
-            GetObjectState::HeadReferenceSource => self.reference_head_received(result.event()?),
-            GetObjectState::AdvanceReference => self.reference_advanced(result),
-            GetObjectState::QueueSuccessorReplication => {
-                self.handle_successor_queued(result.event()?)
-            }
-            GetObjectState::GetBlob => self.handle_received_blob(result.event()?),
-            GetObjectState::ReadReferenceSource => self.reference_source_received(result.event()?),
-            GetObjectState::QueueChangedRefresh => self.handle_refresh_queued(result.event()?),
-            GetObjectState::SpoolReference => self.handle_reference_spooled(result.event()?),
-            GetObjectState::AdmitRead => self.read_admitted(result.event()?),
-            GetObjectState::ReadContentSettings => self.content_settings_read(result.value()?),
-            GetObjectState::AdmitPlain => self.plain_admitted(result.event()?),
-            GetObjectState::ReadReferenceSettings => self.reference_settings_read(result.value()?),
-            GetObjectState::CheckReferenceKey => self.reference_key_checked(result.event()?),
-            GetObjectState::Init => Err(GetObjectError::InvalidState {
-                current: GetObjectState::Init,
-                expected: GetObjectState::GetVersion,
-            }),
-        }
-    }
-
-    /// The record reads see one snapshot of the bucket.
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+pub fn locked(error: BucketKeyError) -> GetObjectError {
+    GetObjectError::ConversionError(ConversionError::BucketKey(error))
 }
 
 /// How a reference advance ended.
@@ -1806,16 +1815,6 @@ enum AdvanceEnd {
     Distributed,
     /// The head moved meanwhile; the read starts again against the winner.
     Conflict,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AdvanceStep {
-    ReadBucket,
-    ReadHead,
-    ReadVersion,
-    WriteSuccessor,
-    DeleteWatch,
-    UpdateUsage,
 }
 
 /// Writes the same-binding successor of a drifted reference and moves the head to it, in one
@@ -1844,7 +1843,65 @@ struct AdvanceReference {
     rolled_back: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdvanceStep {
+    ReadBucket,
+    ReadHead,
+    ReadVersion,
+    WriteSuccessor,
+    DeleteWatch,
+    UpdateUsage,
+}
+
 type AdvanceTurn = Result<Next<AdvanceEnd>, GetObjectError>;
+
+impl Operation for AdvanceReference {
+    type Output = AdvanceEnd;
+    type Error = GetObjectError;
+
+    fn first(&mut self) -> AdvanceTurn {
+        let read = read_row(S3_BUCKET_KEYSPACE, self.input.bucket.as_bytes().to_vec());
+        self.read(AdvanceStep::ReadBucket, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> AdvanceTurn {
+        match self.step {
+            AdvanceStep::ReadBucket => self.bucket_read(result.value()?),
+            AdvanceStep::ReadHead => self.head_read(result.values()?),
+            AdvanceStep::ReadVersion => self.version_read(result.value()?),
+            AdvanceStep::WriteSuccessor | AdvanceStep::DeleteWatch => {
+                result.done()?;
+                self.successor_written()
+            }
+            AdvanceStep::UpdateUsage => self.usage_updated(result),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+}
 
 impl AdvanceReference {
     fn read(&mut self, step: AdvanceStep, call: IoCall) -> AdvanceTurn {
@@ -2018,63 +2075,6 @@ impl AdvanceReference {
             calls,
         })
     }
-}
-
-impl Operation for AdvanceReference {
-    type Output = AdvanceEnd;
-    type Error = GetObjectError;
-
-    fn first(&mut self) -> AdvanceTurn {
-        let read = read_row(S3_BUCKET_KEYSPACE, self.input.bucket.as_bytes().to_vec());
-        self.read(AdvanceStep::ReadBucket, read)
-    }
-
-    fn next(&mut self, result: IoResult) -> AdvanceTurn {
-        match self.step {
-            AdvanceStep::ReadBucket => self.bucket_read(result.value()?),
-            AdvanceStep::ReadHead => self.head_read(result.values()?),
-            AdvanceStep::ReadVersion => self.version_read(result.value()?),
-            AdvanceStep::WriteSuccessor | AdvanceStep::DeleteWatch => {
-                result.done()?;
-                self.successor_written()
-            }
-            AdvanceStep::UpdateUsage => self.usage_updated(result),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.head_written && !self.rolled_back {
-            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
-                .into_iter()
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-}
-
-/// A reference version has no archive, so its lease names the bucket id, which no archive uses.
-pub fn reference_archive(key: BucketKeyRef) -> ArchiveKey {
-    ArchiveKey::new(key.bucket_id, BackendRef::node_default())
-}
-
-pub fn locked(error: BucketKeyError) -> GetObjectError {
-    GetObjectError::ConversionError(ConversionError::BucketKey(error))
 }
 
 #[cfg(test)]

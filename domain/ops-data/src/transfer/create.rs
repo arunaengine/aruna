@@ -98,10 +98,6 @@ impl From<IoError> for CreateError {
     }
 }
 
-fn no_transport() -> CreateError {
-    CreateError::Invalid("this node has no realm transport".to_string())
-}
-
 /// One member after an admission attempt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberOutcome {
@@ -121,46 +117,6 @@ pub struct CreationReport {
     pub error: Option<String>,
 }
 
-/// Plans the members and ranges of a new set; every member gets a fresh id.
-pub fn plan_layout(
-    set_id: Ulid,
-    input: &CreateInput,
-    (mint, now_ms): (&mut IdMint, u64),
-) -> Result<Layout, DistributionError> {
-    let mut assign = |nodes: &[NodeId]| -> Vec<(Ulid, NodeId)> {
-        nodes
-            .iter()
-            .map(|node| (mint.mint(now_ms), *node))
-            .collect()
-    };
-    let nodes = assign(&input.nodes);
-    let mut layout = match &input.layout {
-        LayoutKind::Replica => replica_layout(set_id, &nodes)?,
-        // Each range has one coordinator, and every sharding member must coordinate one.
-        LayoutKind::Sharding { boundaries, .. } if boundaries.len() + 1 < nodes.len() => {
-            return Err(DistributionError::Malformed(
-                "every member needs a range: give one boundary per member after the first",
-            ));
-        }
-        LayoutKind::Sharding {
-            boundaries,
-            replicas,
-        } => shard_layout(set_id, &nodes, boundaries, *replicas)?,
-    };
-    for (node, strategy) in &input.edges {
-        add_edges(&mut layout, &assign(&[*node]), *strategy)?;
-    }
-    Ok(layout)
-}
-
-/// What the pending call of a set creation answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CreateStep {
-    Config,
-    Publish,
-    Admit,
-}
-
 /// Creates the set with this node as its publisher, then admits every member it can.
 #[derive(Debug, PartialEq)]
 pub struct CreateSetOperation {
@@ -176,65 +132,12 @@ pub struct CreateSetOperation {
     mint: IdMint,
 }
 
-/// The creation of a set on this node; see [`CreateSetOperation`].
-pub fn create_set(
-    here: Here,
-    auth: &AuthContext,
-    bearer: Option<AuthToken>,
-    input: CreateInput,
-) -> CreateSetOperation {
-    CreateSetOperation {
-        now_ms: 0,
-        mint: IdMint::default(),
-        entropy: 0,
-        here,
-        auth: auth.clone(),
-        bearer,
-        input: Some(input),
-        set_id: None,
-        step: CreateStep::Config,
-    }
-}
-
-impl CreateSetOperation {
-    /// Publishes the create revision once every chosen node may hold a member.
-    fn publish(&mut self, config: Option<RealmConfigDocument>) -> Creating {
-        let config = config.ok_or_else(|| {
-            PublishRefusal::Unavailable("the realm configuration is not available".to_string())
-        })?;
-        let input = self.input.take().ok_or(IoError::Unfinished)?;
-        let (publisher, _) = self.here.ids.ok_or_else(no_transport)?;
-        let nodes = (input.nodes.iter()).chain(input.edges.iter().map(|(node, _)| node));
-        if let Some(node) = nodes.into_iter().find(|n| !is_sync_eligible(&config, **n)) {
-            return Err(CreateError::Invalid(format!(
-                "node {node} is not a realm infrastructure node and cannot hold a member"
-            )));
-        }
-        let root = SetRoot {
-            publisher,
-            owner_group: input.owner_group,
-            nonce: self.entropy.to_be_bytes(),
-        };
-        let set_id = root.set_id();
-        let layout = plan_layout(set_id, &input, (&mut self.mint, self.now_ms))?;
-        let request = DistributionRequest::Create {
-            root,
-            config: DistributionConfig {
-                bucket: input.bucket,
-                owner_group: input.owner_group,
-                node_set: None,
-                members: layout.members,
-                ranges: layout.ranges,
-                settings: input.settings,
-            },
-        };
-        let ids = (set_id, self.mint.mint(self.now_ms));
-        let auth = Some(self.auth.clone());
-        let publish = PublishLocalOperation::new(self.here.ids, ids, request, auth);
-        self.set_id = Some(set_id);
-        self.step = CreateStep::Publish;
-        Ok(Next::Call(IoCall::child(publish)))
-    }
+/// What the pending call of a set creation answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateStep {
+    Config,
+    Publish,
+    Admit,
 }
 
 type Creating = Result<Next<CreationReport>, CreateError>;
@@ -288,14 +191,45 @@ impl Operation for CreateSetOperation {
     }
 }
 
-/// What the pending call of an admission round answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AdmitStep {
-    View,
-    Wait,
-    Member,
-    Submit,
-    Activate,
+impl CreateSetOperation {
+    /// Publishes the create revision once every chosen node may hold a member.
+    fn publish(&mut self, config: Option<RealmConfigDocument>) -> Creating {
+        let config = config.ok_or_else(|| {
+            PublishRefusal::Unavailable("the realm configuration is not available".to_string())
+        })?;
+        let input = self.input.take().ok_or(IoError::Unfinished)?;
+        let (publisher, _) = self.here.ids.ok_or_else(no_transport)?;
+        let nodes = (input.nodes.iter()).chain(input.edges.iter().map(|(node, _)| node));
+        if let Some(node) = nodes.into_iter().find(|n| !is_sync_eligible(&config, **n)) {
+            return Err(CreateError::Invalid(format!(
+                "node {node} is not a realm infrastructure node and cannot hold a member"
+            )));
+        }
+        let root = SetRoot {
+            publisher,
+            owner_group: input.owner_group,
+            nonce: self.entropy.to_be_bytes(),
+        };
+        let set_id = root.set_id();
+        let layout = plan_layout(set_id, &input, (&mut self.mint, self.now_ms))?;
+        let request = DistributionRequest::Create {
+            root,
+            config: DistributionConfig {
+                bucket: input.bucket,
+                owner_group: input.owner_group,
+                node_set: None,
+                members: layout.members,
+                ranges: layout.ranges,
+                settings: input.settings,
+            },
+        };
+        let ids = (set_id, self.mint.mint(self.now_ms));
+        let auth = Some(self.auth.clone());
+        let publish = PublishLocalOperation::new(self.here.ids, ids, request, auth);
+        self.set_id = Some(set_id);
+        self.step = CreateStep::Publish;
+        Ok(Next::Call(IoCall::child(publish)))
+    }
 }
 
 /// Admits unadmitted members against `sizes`, where a range no admitted member holds is empty,
@@ -319,18 +253,59 @@ pub struct AdmitPendingOperation {
     members: Vec<MemberOutcome>,
 }
 
+/// What the pending call of an admission round answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmitStep {
+    View,
+    Wait,
+    Member,
+    Submit,
+    Activate,
+}
+
 type Admitting = Result<Next<CreationReport>, CreateError>;
 
-/// The admission of a set's pending members; see [`AdmitPendingOperation`].
-pub fn admit_pending(
-    here: Here,
-    auth: &AuthContext,
-    bearer: Option<AuthToken>,
-    accepted: (Ulid, Option<DistributionRevision>),
-    sizes: &[RangeSize],
-) -> AdmitPendingOperation {
-    let caller = (auth.clone(), bearer);
-    AdmitPendingOperation::new(here, caller, accepted, sizes.to_vec())
+impl Operation for AdmitPendingOperation {
+    type Output = CreationReport;
+    type Error = CreateError;
+
+    fn first(&mut self) -> Admitting {
+        self.local()?;
+        self.read_view()
+    }
+
+    fn next(&mut self, result: IoResult) -> Admitting {
+        match self.step {
+            AdmitStep::View => {
+                let view = result.child::<Option<DistributionView>, StatusError>()??;
+                self.viewed(view)
+            }
+            AdmitStep::Wait => self.read_view(),
+            AdmitStep::Member => match self.statement(result)? {
+                Ok(statement) => {
+                    let publisher = self.snapshot()?.root.publisher;
+                    let submit = SubmitOperation::new(self.here.ids, publisher, statement);
+                    self.step = AdmitStep::Submit;
+                    Ok(Next::Call(IoCall::child(submit)))
+                }
+                Err(refusal) => {
+                    self.record(Err(refusal_text(&refusal)))?;
+                    self.admit_next()
+                }
+            },
+            AdmitStep::Submit => {
+                let submitted = result.child::<(), PublishRefusal>()?;
+                self.record(submitted.map_err(|refusal| refusal.to_string()))?;
+                self.admit_next()
+            }
+            AdmitStep::Activate => Ok(
+                match result.child::<DistributionRevision, PublishRefusal>()? {
+                    Ok(_) => self.report(true, None),
+                    Err(refusal) => self.report(false, Some(refusal.to_string())),
+                },
+            ),
+        }
+    }
 }
 
 impl AdmitPendingOperation {
@@ -540,47 +515,72 @@ impl AdmitPendingOperation {
     }
 }
 
-impl Operation for AdmitPendingOperation {
-    type Output = CreationReport;
-    type Error = CreateError;
-
-    fn first(&mut self) -> Admitting {
-        self.local()?;
-        self.read_view()
+/// The creation of a set on this node; see [`CreateSetOperation`].
+pub fn create_set(
+    here: Here,
+    auth: &AuthContext,
+    bearer: Option<AuthToken>,
+    input: CreateInput,
+) -> CreateSetOperation {
+    CreateSetOperation {
+        now_ms: 0,
+        mint: IdMint::default(),
+        entropy: 0,
+        here,
+        auth: auth.clone(),
+        bearer,
+        input: Some(input),
+        set_id: None,
+        step: CreateStep::Config,
     }
+}
 
-    fn next(&mut self, result: IoResult) -> Admitting {
-        match self.step {
-            AdmitStep::View => {
-                let view = result.child::<Option<DistributionView>, StatusError>()??;
-                self.viewed(view)
-            }
-            AdmitStep::Wait => self.read_view(),
-            AdmitStep::Member => match self.statement(result)? {
-                Ok(statement) => {
-                    let publisher = self.snapshot()?.root.publisher;
-                    let submit = SubmitOperation::new(self.here.ids, publisher, statement);
-                    self.step = AdmitStep::Submit;
-                    Ok(Next::Call(IoCall::child(submit)))
-                }
-                Err(refusal) => {
-                    self.record(Err(refusal_text(&refusal)))?;
-                    self.admit_next()
-                }
-            },
-            AdmitStep::Submit => {
-                let submitted = result.child::<(), PublishRefusal>()?;
-                self.record(submitted.map_err(|refusal| refusal.to_string()))?;
-                self.admit_next()
-            }
-            AdmitStep::Activate => Ok(
-                match result.child::<DistributionRevision, PublishRefusal>()? {
-                    Ok(_) => self.report(true, None),
-                    Err(refusal) => self.report(false, Some(refusal.to_string())),
-                },
-            ),
+/// The admission of a set's pending members; see [`AdmitPendingOperation`].
+pub fn admit_pending(
+    here: Here,
+    auth: &AuthContext,
+    bearer: Option<AuthToken>,
+    accepted: (Ulid, Option<DistributionRevision>),
+    sizes: &[RangeSize],
+) -> AdmitPendingOperation {
+    let caller = (auth.clone(), bearer);
+    AdmitPendingOperation::new(here, caller, accepted, sizes.to_vec())
+}
+
+/// Plans the members and ranges of a new set; every member gets a fresh id.
+pub fn plan_layout(
+    set_id: Ulid,
+    input: &CreateInput,
+    (mint, now_ms): (&mut IdMint, u64),
+) -> Result<Layout, DistributionError> {
+    let mut assign = |nodes: &[NodeId]| -> Vec<(Ulid, NodeId)> {
+        nodes
+            .iter()
+            .map(|node| (mint.mint(now_ms), *node))
+            .collect()
+    };
+    let nodes = assign(&input.nodes);
+    let mut layout = match &input.layout {
+        LayoutKind::Replica => replica_layout(set_id, &nodes)?,
+        // Each range has one coordinator, and every sharding member must coordinate one.
+        LayoutKind::Sharding { boundaries, .. } if boundaries.len() + 1 < nodes.len() => {
+            return Err(DistributionError::Malformed(
+                "every member needs a range: give one boundary per member after the first",
+            ));
         }
+        LayoutKind::Sharding {
+            boundaries,
+            replicas,
+        } => shard_layout(set_id, &nodes, boundaries, *replicas)?,
+    };
+    for (node, strategy) in &input.edges {
+        add_edges(&mut layout, &assign(&[*node]), *strategy)?;
     }
+    Ok(layout)
+}
+
+fn no_transport() -> CreateError {
+    CreateError::Invalid("this node has no realm transport".to_string())
 }
 
 /// Whether `head` is `revision` or a later revision.

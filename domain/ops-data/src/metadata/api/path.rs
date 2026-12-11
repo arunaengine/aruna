@@ -33,263 +33,7 @@ use aruna_ops_identity::forward::fetch::{FanoutOperation, FetchError, PeerAnswer
 use aruna_core::metadata::protocol::metadata_request;
 use aruna_core::structured_id::StructuredId;
 
-pub(super) fn select_forward_peers(
-    config: &RealmConfigDocument,
-    realm_id: RealmId,
-    group_id: GroupId,
-    normalized: &str,
-    local_node: NodeId,
-) -> Result<Vec<NodeId>, MetadataApiError> {
-    let mut subject = meta_bucket_subject(realm_id, group_id, normalized);
-    subject.extend_from_slice(local_node.as_bytes());
-    let mut ranked = Vec::with_capacity(QUERY_MAX_NODES);
-    for node in config
-        .nodes
-        .iter()
-        .filter(|node| node.kind.is_sync_eligible())
-    {
-        let Ok(peer) = node.node_id.parse::<NodeId>() else {
-            continue;
-        };
-        if peer == local_node || ranked.iter().any(|(candidate, _)| *candidate == peer) {
-            continue;
-        }
-        let score = neg_log2_q48(selector_hash(ROLE_NODE, &subject, peer.as_bytes()));
-        if ranked.len() < QUERY_MAX_NODES {
-            ranked.push((peer, score));
-            continue;
-        }
-        let Some((worst_index, (worst_peer, worst_score))) =
-            ranked.iter().enumerate().max_by(|(_, left), (_, right)| {
-                left.1
-                    .cmp(&right.1)
-                    .then_with(|| left.0.as_bytes().cmp(right.0.as_bytes()))
-            })
-        else {
-            continue;
-        };
-        if score < *worst_score
-            || (score == *worst_score && peer.as_bytes() < worst_peer.as_bytes())
-        {
-            ranked[worst_index] = (peer, score);
-        }
-    }
-    ranked.sort_unstable_by(|left, right| {
-        left.1
-            .cmp(&right.1)
-            .then_with(|| left.0.as_bytes().cmp(right.0.as_bytes()))
-    });
-    Ok(ranked.into_iter().map(|(peer, _)| peer).collect())
-}
-
-pub(super) fn reduce_path_response(
-    success: Option<MetadataLookupResult>,
-    auth_error: Option<MetadataReadError>,
-    divergent: bool,
-    not_found: bool,
-    unavailable: bool,
-) -> Result<MetadataLookupResult, MetadataApiError> {
-    let conflict = divergent || (success.is_some() && (not_found || unavailable));
-    match reduce_holder_reads(
-        success,
-        auth_error,
-        not_found,
-        conflict,
-        unavailable,
-        AuthFailure::Fatal,
-    ) {
-        ReadDecision::Success(result) => Ok(result),
-        ReadDecision::NotFound => Err(MetadataApiError::NotFound),
-        ReadDecision::Auth(MetadataReadError::Unauthorized) => Err(MetadataApiError::Unauthorized),
-        ReadDecision::Auth(MetadataReadError::Forbidden) => Err(MetadataApiError::Forbidden),
-        ReadDecision::Auth(_) | ReadDecision::Unavailable => {
-            Err(MetadataApiError::ServiceUnavailable)
-        }
-    }
-}
-
-pub(super) fn validate_path_resolution(
-    realm_id: RealmId,
-    group_id: GroupId,
-    document_path: &str,
-    resolution: &MetadataPathResolution,
-) -> Result<(), MetadataApiError> {
-    let normalized = MetadataRegistryRecord::normalize_document_path(document_path);
-    let winner_id = MetaResourceId::from_bytes(resolution.winner.document_id.to_bytes())
-        .map_err(|_| MetadataApiError::ServiceUnavailable)?;
-    if resolution.winner.realm_id != realm_id
-        || resolution.winner.group_id != group_id
-        || resolution.winner.document_path != normalized
-        || resolution.winner.graph_iri
-            != MetadataRegistryRecord::graph_iri_for(resolution.winner.document_id)
-    {
-        return Err(MetadataApiError::ServiceUnavailable);
-    }
-    let mut seen = HashSet::from([winner_id]);
-    for conflict in &resolution.conflicts {
-        let conflict = MetaResourceId::from_bytes(conflict.to_bytes())
-            .map_err(|_| MetadataApiError::ServiceUnavailable)?;
-        if !seen.insert(conflict) {
-            return Err(MetadataApiError::ServiceUnavailable);
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn validate_path_candidate(
-    config: &RealmConfigDocument,
-    realm_id: RealmId,
-    group_id: GroupId,
-    document_path: &str,
-    candidate: &MetadataPathCandidate,
-) -> Result<PlacementRef, MetadataApiError> {
-    if candidate.claim.requested_path != document_path {
-        return Err(MetadataApiError::ServiceUnavailable);
-    }
-    let placement = registry_placement_for(config, group_id, candidate.claim.document_id.as_ulid());
-    if let Some(record) = candidate.record.as_ref()
-        && (record.realm_id != realm_id
-            || record.group_id != group_id
-            || record.document_id != candidate.claim.document_id.as_ulid()
-            || record.establishing_event_id != candidate.claim.establishing_event_id
-            || record.document_path != document_path
-            || record.graph_iri != MetadataRegistryRecord::graph_iri_for(record.document_id)
-            || record.permission_path
-                != MetadataRegistryRecord::permission_path_for(
-                    &realm_id,
-                    group_id,
-                    document_path,
-                    record.document_id,
-                )
-            || registry_placement(config, record) != placement)
-    {
-        return Err(MetadataApiError::ServiceUnavailable);
-    }
-    Ok(placement)
-}
-
 type Candidates = Vec<MetadataPathCandidate>;
-
-#[derive(Debug, PartialEq)]
-enum LocalStage {
-    Claims,
-    Config,
-    Access,
-}
-
-/// The claims of one group path this node holds, in claim order, each with its record when the
-/// caller may read it. With `local_node`, only claims whose registry placement this node holds
-/// count.
-#[derive(Debug, PartialEq)]
-pub struct LocalPathOperation {
-    realm_id: RealmId,
-    group_id: GroupId,
-    document_path: String,
-    auth: Option<AuthContext>,
-    local_node: Option<NodeId>,
-    stage: LocalStage,
-    records: Vec<MetadataRegistryRecord>,
-}
-
-impl LocalPathOperation {
-    pub fn new(
-        realm_id: RealmId,
-        (group_id, document_path): (GroupId, &str),
-        auth: Option<AuthContext>,
-        local_node: Option<NodeId>,
-    ) -> Self {
-        Self {
-            realm_id,
-            group_id,
-            document_path: document_path.to_string(),
-            auth,
-            local_node,
-            stage: LocalStage::Claims,
-            records: Vec::new(),
-        }
-    }
-
-    fn access(&mut self) -> Result<Next<Candidates>, MetadataApiError> {
-        self.stage = LocalStage::Access;
-        let access = ReadAccessOperation::new(self.realm_id, self.auth.clone(), &self.records);
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn candidates(&mut self, access: &ReadAccess) -> Result<Candidates, MetadataApiError> {
-        let mut candidates = std::mem::take(&mut self.records)
-            .into_iter()
-            .map(|record| {
-                let document_id = MetaResourceId::from_bytes(record.document_id.to_bytes())
-                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
-                let claim = PathClaimRecord {
-                    document_id,
-                    establishing_event_id: record.establishing_event_id,
-                    requested_path: record.document_path.clone(),
-                };
-                let record = access.shows(&record).then_some(record);
-                Ok(MetadataPathCandidate { claim, record })
-            })
-            .collect::<Result<Candidates, MetadataApiError>>()?;
-        candidates.sort_by_key(|candidate| {
-            let claim = &candidate.claim;
-            (claim.document_id, claim.establishing_event_id)
-        });
-        Ok(candidates)
-    }
-}
-
-impl Operation for LocalPathOperation {
-    type Output = Candidates;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<Candidates>, MetadataApiError> {
-        let scan = CandidateScan::Claims {
-            realm_id: self.realm_id,
-        };
-        let claims = CandidatesOperation::new(Some(self.group_id), scan);
-        Ok(Next::Call(IoCall::child(claims)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Candidates>, MetadataApiError> {
-        match self.stage {
-            LocalStage::Claims => {
-                let mut records =
-                    result.child::<Vec<MetadataRegistryRecord>, MetadataApiError>()??;
-                records.retain(|record| record.document_path == self.document_path);
-                self.records = records;
-                if self.local_node.is_none() {
-                    return self.access();
-                }
-                self.stage = LocalStage::Config;
-                let config = GetConfigOperation::new(self.realm_id);
-                Ok(Next::Call(IoCall::child(config)))
-            }
-            LocalStage::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|_| MetadataApiError::ServiceUnavailable)?;
-                registry_strategy(&config).ok_or(MetadataApiError::ServiceUnavailable)?;
-                if let Some(node) = self.local_node {
-                    self.records.retain(|record| {
-                        holds_placement(&config, &registry_placement(&config, record), node)
-                    });
-                }
-                self.access()
-            }
-            LocalStage::Access => {
-                let access = result.child::<ReadAccess, MetadataApiError>()??;
-                Ok(Next::Done(self.candidates(&access)?))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum LookupStage {
-    Local,
-    Config,
-    Forward,
-    Holders,
-}
 
 /// Resolves a group path to its winning document under one deadline. Without a local node, or
 /// for a local lookup, this node's claims decide; a node outside the sync set forwards to ranked
@@ -308,6 +52,66 @@ pub struct LookupPathOperation {
     config: Option<RealmConfigDocument>,
     holders: Vec<PathHolderSelection>,
     replica_counts: Vec<usize>,
+}
+
+#[derive(Debug, PartialEq)]
+enum LookupStage {
+    Local,
+    Config,
+    Forward,
+    Holders,
+}
+
+impl Operation for LookupPathOperation {
+    type Output = MetadataLookupResult;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.started_ms.get_or_insert(now_ms);
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<MetadataLookupResult>, MetadataApiError> {
+        if self.normalized.is_empty() {
+            return Err(MetadataApiError::BadRequest);
+        }
+        if self.local_only || self.local_node.is_none() {
+            self.stage = LookupStage::Local;
+            return Ok(Next::Call(IoCall::child(self.local_path())));
+        }
+        self.stage = LookupStage::Config;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<MetadataLookupResult>, MetadataApiError> {
+        match self.stage {
+            LookupStage::Local => {
+                let candidates = result.child::<Candidates, MetadataApiError>()??;
+                Ok(Next::Done(reduce_path_candidates(candidates)?))
+            }
+            LookupStage::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                let local_node = self
+                    .local_node
+                    .ok_or(MetadataApiError::ServiceUnavailable)?;
+                self.configured(config, local_node)
+            }
+            LookupStage::Forward => {
+                let answers = result.child::<Vec<PeerAnswer>, FetchError>()?;
+                let answers = answers.map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                Ok(Next::Done(self.forwarded(answers)?))
+            }
+            LookupStage::Holders => {
+                let IoResult::Group(GroupEvent::Finished { results }) = result else {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                };
+                Ok(Next::Done(self.merged(results)?))
+            }
+        }
+    }
 }
 
 impl LookupPathOperation {
@@ -589,56 +393,252 @@ impl LookupPathOperation {
     }
 }
 
-impl Operation for LookupPathOperation {
-    type Output = MetadataLookupResult;
+/// The claims of one group path this node holds, in claim order, each with its record when the
+/// caller may read it. With `local_node`, only claims whose registry placement this node holds
+/// count.
+#[derive(Debug, PartialEq)]
+pub struct LocalPathOperation {
+    realm_id: RealmId,
+    group_id: GroupId,
+    document_path: String,
+    auth: Option<AuthContext>,
+    local_node: Option<NodeId>,
+    stage: LocalStage,
+    records: Vec<MetadataRegistryRecord>,
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalStage {
+    Claims,
+    Config,
+    Access,
+}
+
+impl Operation for LocalPathOperation {
+    type Output = Candidates;
     type Error = MetadataApiError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.started_ms.get_or_insert(now_ms);
-        self.now_ms = now_ms;
+    fn first(&mut self) -> Result<Next<Candidates>, MetadataApiError> {
+        let scan = CandidateScan::Claims {
+            realm_id: self.realm_id,
+        };
+        let claims = CandidatesOperation::new(Some(self.group_id), scan);
+        Ok(Next::Call(IoCall::child(claims)))
     }
 
-    fn first(&mut self) -> Result<Next<MetadataLookupResult>, MetadataApiError> {
-        if self.normalized.is_empty() {
-            return Err(MetadataApiError::BadRequest);
-        }
-        if self.local_only || self.local_node.is_none() {
-            self.stage = LookupStage::Local;
-            return Ok(Next::Call(IoCall::child(self.local_path())));
-        }
-        self.stage = LookupStage::Config;
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<MetadataLookupResult>, MetadataApiError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Candidates>, MetadataApiError> {
         match self.stage {
-            LookupStage::Local => {
-                let candidates = result.child::<Candidates, MetadataApiError>()??;
-                Ok(Next::Done(reduce_path_candidates(candidates)?))
+            LocalStage::Claims => {
+                let mut records =
+                    result.child::<Vec<MetadataRegistryRecord>, MetadataApiError>()??;
+                records.retain(|record| record.document_path == self.document_path);
+                self.records = records;
+                if self.local_node.is_none() {
+                    return self.access();
+                }
+                self.stage = LocalStage::Config;
+                let config = GetConfigOperation::new(self.realm_id);
+                Ok(Next::Call(IoCall::child(config)))
             }
-            LookupStage::Config => {
+            LocalStage::Config => {
                 let config = result.child::<RealmConfigDocument, GetConfigError>()?;
                 let config = config.map_err(|_| MetadataApiError::ServiceUnavailable)?;
-                let local_node = self
-                    .local_node
-                    .ok_or(MetadataApiError::ServiceUnavailable)?;
-                self.configured(config, local_node)
+                registry_strategy(&config).ok_or(MetadataApiError::ServiceUnavailable)?;
+                if let Some(node) = self.local_node {
+                    self.records.retain(|record| {
+                        holds_placement(&config, &registry_placement(&config, record), node)
+                    });
+                }
+                self.access()
             }
-            LookupStage::Forward => {
-                let answers = result.child::<Vec<PeerAnswer>, FetchError>()?;
-                let answers = answers.map_err(|_| MetadataApiError::ServiceUnavailable)?;
-                Ok(Next::Done(self.forwarded(answers)?))
-            }
-            LookupStage::Holders => {
-                let IoResult::Group(GroupEvent::Finished { results }) = result else {
-                    return Err(MetadataApiError::ServiceUnavailable);
-                };
-                Ok(Next::Done(self.merged(results)?))
+            LocalStage::Access => {
+                let access = result.child::<ReadAccess, MetadataApiError>()??;
+                Ok(Next::Done(self.candidates(&access)?))
             }
         }
     }
+}
+
+impl LocalPathOperation {
+    pub fn new(
+        realm_id: RealmId,
+        (group_id, document_path): (GroupId, &str),
+        auth: Option<AuthContext>,
+        local_node: Option<NodeId>,
+    ) -> Self {
+        Self {
+            realm_id,
+            group_id,
+            document_path: document_path.to_string(),
+            auth,
+            local_node,
+            stage: LocalStage::Claims,
+            records: Vec::new(),
+        }
+    }
+
+    fn access(&mut self) -> Result<Next<Candidates>, MetadataApiError> {
+        self.stage = LocalStage::Access;
+        let access = ReadAccessOperation::new(self.realm_id, self.auth.clone(), &self.records);
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn candidates(&mut self, access: &ReadAccess) -> Result<Candidates, MetadataApiError> {
+        let mut candidates = std::mem::take(&mut self.records)
+            .into_iter()
+            .map(|record| {
+                let document_id = MetaResourceId::from_bytes(record.document_id.to_bytes())
+                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
+                let claim = PathClaimRecord {
+                    document_id,
+                    establishing_event_id: record.establishing_event_id,
+                    requested_path: record.document_path.clone(),
+                };
+                let record = access.shows(&record).then_some(record);
+                Ok(MetadataPathCandidate { claim, record })
+            })
+            .collect::<Result<Candidates, MetadataApiError>>()?;
+        candidates.sort_by_key(|candidate| {
+            let claim = &candidate.claim;
+            (claim.document_id, claim.establishing_event_id)
+        });
+        Ok(candidates)
+    }
+}
+
+pub(super) fn select_forward_peers(
+    config: &RealmConfigDocument,
+    realm_id: RealmId,
+    group_id: GroupId,
+    normalized: &str,
+    local_node: NodeId,
+) -> Result<Vec<NodeId>, MetadataApiError> {
+    let mut subject = meta_bucket_subject(realm_id, group_id, normalized);
+    subject.extend_from_slice(local_node.as_bytes());
+    let mut ranked = Vec::with_capacity(QUERY_MAX_NODES);
+    for node in config
+        .nodes
+        .iter()
+        .filter(|node| node.kind.is_sync_eligible())
+    {
+        let Ok(peer) = node.node_id.parse::<NodeId>() else {
+            continue;
+        };
+        if peer == local_node || ranked.iter().any(|(candidate, _)| *candidate == peer) {
+            continue;
+        }
+        let score = neg_log2_q48(selector_hash(ROLE_NODE, &subject, peer.as_bytes()));
+        if ranked.len() < QUERY_MAX_NODES {
+            ranked.push((peer, score));
+            continue;
+        }
+        let Some((worst_index, (worst_peer, worst_score))) =
+            ranked.iter().enumerate().max_by(|(_, left), (_, right)| {
+                left.1
+                    .cmp(&right.1)
+                    .then_with(|| left.0.as_bytes().cmp(right.0.as_bytes()))
+            })
+        else {
+            continue;
+        };
+        if score < *worst_score
+            || (score == *worst_score && peer.as_bytes() < worst_peer.as_bytes())
+        {
+            ranked[worst_index] = (peer, score);
+        }
+    }
+    ranked.sort_unstable_by(|left, right| {
+        left.1
+            .cmp(&right.1)
+            .then_with(|| left.0.as_bytes().cmp(right.0.as_bytes()))
+    });
+    Ok(ranked.into_iter().map(|(peer, _)| peer).collect())
+}
+
+pub(super) fn reduce_path_response(
+    success: Option<MetadataLookupResult>,
+    auth_error: Option<MetadataReadError>,
+    divergent: bool,
+    not_found: bool,
+    unavailable: bool,
+) -> Result<MetadataLookupResult, MetadataApiError> {
+    let conflict = divergent || (success.is_some() && (not_found || unavailable));
+    match reduce_holder_reads(
+        success,
+        auth_error,
+        not_found,
+        conflict,
+        unavailable,
+        AuthFailure::Fatal,
+    ) {
+        ReadDecision::Success(result) => Ok(result),
+        ReadDecision::NotFound => Err(MetadataApiError::NotFound),
+        ReadDecision::Auth(MetadataReadError::Unauthorized) => Err(MetadataApiError::Unauthorized),
+        ReadDecision::Auth(MetadataReadError::Forbidden) => Err(MetadataApiError::Forbidden),
+        ReadDecision::Auth(_) | ReadDecision::Unavailable => {
+            Err(MetadataApiError::ServiceUnavailable)
+        }
+    }
+}
+
+pub(super) fn validate_path_resolution(
+    realm_id: RealmId,
+    group_id: GroupId,
+    document_path: &str,
+    resolution: &MetadataPathResolution,
+) -> Result<(), MetadataApiError> {
+    let normalized = MetadataRegistryRecord::normalize_document_path(document_path);
+    let winner_id = MetaResourceId::from_bytes(resolution.winner.document_id.to_bytes())
+        .map_err(|_| MetadataApiError::ServiceUnavailable)?;
+    if resolution.winner.realm_id != realm_id
+        || resolution.winner.group_id != group_id
+        || resolution.winner.document_path != normalized
+        || resolution.winner.graph_iri
+            != MetadataRegistryRecord::graph_iri_for(resolution.winner.document_id)
+    {
+        return Err(MetadataApiError::ServiceUnavailable);
+    }
+    let mut seen = HashSet::from([winner_id]);
+    for conflict in &resolution.conflicts {
+        let conflict = MetaResourceId::from_bytes(conflict.to_bytes())
+            .map_err(|_| MetadataApiError::ServiceUnavailable)?;
+        if !seen.insert(conflict) {
+            return Err(MetadataApiError::ServiceUnavailable);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_path_candidate(
+    config: &RealmConfigDocument,
+    realm_id: RealmId,
+    group_id: GroupId,
+    document_path: &str,
+    candidate: &MetadataPathCandidate,
+) -> Result<PlacementRef, MetadataApiError> {
+    if candidate.claim.requested_path != document_path {
+        return Err(MetadataApiError::ServiceUnavailable);
+    }
+    let placement = registry_placement_for(config, group_id, candidate.claim.document_id.as_ulid());
+    if let Some(record) = candidate.record.as_ref()
+        && (record.realm_id != realm_id
+            || record.group_id != group_id
+            || record.document_id != candidate.claim.document_id.as_ulid()
+            || record.establishing_event_id != candidate.claim.establishing_event_id
+            || record.document_path != document_path
+            || record.graph_iri != MetadataRegistryRecord::graph_iri_for(record.document_id)
+            || record.permission_path
+                != MetadataRegistryRecord::permission_path_for(
+                    &realm_id,
+                    group_id,
+                    document_path,
+                    record.document_id,
+                )
+            || registry_placement(config, record) != placement)
+    {
+        return Err(MetadataApiError::ServiceUnavailable);
+    }
+    Ok(placement)
 }
 
 #[cfg(test)]

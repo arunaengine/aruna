@@ -35,6 +35,9 @@ use super::held::{HeldElsewhere, admitted};
 use crate::connectors::resolver::{ResolveBindingInput, ResolveBindingOperation};
 use aruna_core::structs::storage::blob::strong_validator;
 
+const MISMATCH: &str = "the source bytes do not match the record";
+const NO_REFERENCE: &str = "the version is no reference";
+
 /// One reference a read served from its source.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceKeep {
@@ -69,8 +72,13 @@ impl From<IoError> for PlanError {
     }
 }
 
-fn plan_fault(error: impl std::fmt::Display) -> PlanError {
-    PlanError(error.to_string())
+/// Reads the version and this member's strategy; outputs `None` when nothing is to be kept.
+#[derive(Debug, PartialEq)]
+pub(crate) struct KeepPlanOperation {
+    keep: SourceKeep,
+    state: PlanState,
+    version: Option<(BlobVersion, [u8; 32])>,
+    binding: Option<DistributionBinding>,
 }
 
 /// The row the pending read asks for.
@@ -84,13 +92,23 @@ enum PlanState {
 
 type PlanNext = Result<Next<Option<Plan>>, PlanError>;
 
-/// Reads the version and this member's strategy; outputs `None` when nothing is to be kept.
-#[derive(Debug, PartialEq)]
-pub(crate) struct KeepPlanOperation {
-    keep: SourceKeep,
-    state: PlanState,
-    version: Option<(BlobVersion, [u8; 32])>,
-    binding: Option<DistributionBinding>,
+impl Operation for KeepPlanOperation {
+    type Output = Option<Plan>;
+    type Error = PlanError;
+
+    fn first(&mut self) -> PlanNext {
+        let keep = &self.keep;
+        let key = VersionKey::new(&keep.bucket, &keep.key, keep.version_id).to_bytes();
+        self.read(
+            PlanState::Version,
+            BLOB_VERSIONS_KEYSPACE,
+            key.map_err(plan_fault)?,
+        )
+    }
+
+    fn next(&mut self, result: IoResult) -> PlanNext {
+        self.decide(result.value()?)
+    }
 }
 
 impl KeepPlanOperation {
@@ -178,60 +196,6 @@ impl KeepPlanOperation {
     }
 }
 
-/// The plan of a member that keeps what a read through it served, if its strategy keeps it.
-fn plan(
-    keep: &SourceKeep,
-    view: &DistributionView,
-    binding: &DistributionBinding,
-    version: BlobVersion,
-    identity: [u8; 32],
-) -> Option<Plan> {
-    let snapshot = view.snapshot();
-    let member = snapshot.member(binding.member_id)?;
-    let behaviour = snapshot.config.range_behaviour(member);
-    // A passthrough range read keeps nothing, like a read through a holder.
-    let (kind, pull) = match PullPlan::choose(member.strategy, behaviour, keep.ranged, true) {
-        pull @ (PullPlan::FillFirst(kind) | PullPlan::ServeAndFill(kind)) => (kind, pull),
-        PullPlan::Stream | PullPlan::SpoolFirst => return None,
-    };
-    let BlobVersionState::Reference {
-        cached_metadata, ..
-    } = &version.state
-    else {
-        return None;
-    };
-    if !admitted(kind, cached_metadata.content_length) {
-        return None;
-    }
-    Some(Plan {
-        kind,
-        pull,
-        set_id: binding.set_id,
-        member_id: binding.member_id,
-        identity,
-        version,
-    })
-}
-
-impl Operation for KeepPlanOperation {
-    type Output = Option<Plan>;
-    type Error = PlanError;
-
-    fn first(&mut self) -> PlanNext {
-        let keep = &self.keep;
-        let key = VersionKey::new(&keep.bucket, &keep.key, keep.version_id).to_bytes();
-        self.read(
-            PlanState::Version,
-            BLOB_VERSIONS_KEYSPACE,
-            key.map_err(plan_fault)?,
-        )
-    }
-
-    fn next(&mut self, result: IoResult) -> PlanNext {
-        self.decide(result.value()?)
-    }
-}
-
 #[derive(Debug, Error, PartialEq)]
 #[error("{0}")]
 pub(crate) struct SpoolError(String);
@@ -242,12 +206,19 @@ impl From<IoError> for SpoolError {
     }
 }
 
-fn spool_error(reason: impl Into<String>) -> SpoolError {
-    SpoolError(reason.into())
-}
-
 /// A verified hidden copy: its location, BLAKE3 digest and size.
 pub(crate) type SpooledCopy = (BackendLocation, [u8; 32], u64);
+
+/// Reads the whole source object into a hidden copy and checks it against the record: the
+/// recorded ETag binds the read, or the recorded digests must match the copy. A copy that does
+/// not match is deleted again.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SpoolSourceOperation {
+    keep: SourceKeep,
+    plan: Plan,
+    step: SpoolStep,
+    enforced: Vec<ExpectedChecksum>,
+}
 
 /// What the pending call of a source copy answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -260,18 +231,51 @@ enum SpoolStep {
 
 type SpoolNext = Result<Next<SpooledCopy>, SpoolError>;
 
-const MISMATCH: &str = "the source bytes do not match the record";
-const NO_REFERENCE: &str = "the version is no reference";
+impl Operation for SpoolSourceOperation {
+    type Output = SpooledCopy;
+    type Error = SpoolError;
 
-/// Reads the whole source object into a hidden copy and checks it against the record: the
-/// recorded ETag binds the read, or the recorded digests must match the copy. A copy that does
-/// not match is deleted again.
-#[derive(Debug, PartialEq)]
-pub(crate) struct SpoolSourceOperation {
-    keep: SourceKeep,
-    plan: Plan,
-    step: SpoolStep,
-    enforced: Vec<ExpectedChecksum>,
+    fn first(&mut self) -> SpoolNext {
+        let BlobVersionState::Reference { source, .. } = &self.plan.version.state else {
+            return Err(spool_error(NO_REFERENCE));
+        };
+        let resolve = ResolveBindingOperation::new(ResolveBindingInput {
+            source: source.clone(),
+            group_id: Some(self.keep.group_id),
+        });
+        Ok(Next::Call(IoCall::child(resolve)))
+    }
+
+    fn next(&mut self, result: IoResult) -> SpoolNext {
+        match self.step {
+            SpoolStep::Resolve => {
+                let resolved = result.child::<ResolvedSourceAccess, SourceResolutionError>()?;
+                self.read(resolved.map_err(|error| spool_error(error.to_string()))?)
+            }
+            SpoolStep::Read => match result.event()?.into_staging() {
+                Ok(StagingSourceEvent::ReadResult { metadata, stream }) => {
+                    self.spool(metadata, stream)
+                }
+                Ok(StagingSourceEvent::Error { error }) => Err(spool_error(error.to_string())),
+                _ => Err(spool_error("unexpected answer to the source read")),
+            },
+            SpoolStep::Spool => match result.event()?.into_blob() {
+                Ok(BlobEvent::HiddenSpooled {
+                    location,
+                    blake3,
+                    size,
+                }) => self.check((location, blake3, size)),
+                Ok(BlobEvent::Error(error)) => Err(spool_error(error.to_string())),
+                _ => Err(spool_error("unexpected answer to the copy write")),
+            },
+            SpoolStep::Drop => {
+                if let Ok(BlobEvent::Error(error)) = (result.event()?).into_blob() {
+                    warn!(%error, "A dropped kept copy is left to the hidden sweep");
+                }
+                Err(spool_error(MISMATCH))
+            }
+        }
+    }
 }
 
 impl SpoolSourceOperation {
@@ -351,51 +355,47 @@ impl SpoolSourceOperation {
     }
 }
 
-impl Operation for SpoolSourceOperation {
-    type Output = SpooledCopy;
-    type Error = SpoolError;
+fn plan_fault(error: impl std::fmt::Display) -> PlanError {
+    PlanError(error.to_string())
+}
 
-    fn first(&mut self) -> SpoolNext {
-        let BlobVersionState::Reference { source, .. } = &self.plan.version.state else {
-            return Err(spool_error(NO_REFERENCE));
-        };
-        let resolve = ResolveBindingOperation::new(ResolveBindingInput {
-            source: source.clone(),
-            group_id: Some(self.keep.group_id),
-        });
-        Ok(Next::Call(IoCall::child(resolve)))
+/// The plan of a member that keeps what a read through it served, if its strategy keeps it.
+fn plan(
+    keep: &SourceKeep,
+    view: &DistributionView,
+    binding: &DistributionBinding,
+    version: BlobVersion,
+    identity: [u8; 32],
+) -> Option<Plan> {
+    let snapshot = view.snapshot();
+    let member = snapshot.member(binding.member_id)?;
+    let behaviour = snapshot.config.range_behaviour(member);
+    // A passthrough range read keeps nothing, like a read through a holder.
+    let (kind, pull) = match PullPlan::choose(member.strategy, behaviour, keep.ranged, true) {
+        pull @ (PullPlan::FillFirst(kind) | PullPlan::ServeAndFill(kind)) => (kind, pull),
+        PullPlan::Stream | PullPlan::SpoolFirst => return None,
+    };
+    let BlobVersionState::Reference {
+        cached_metadata, ..
+    } = &version.state
+    else {
+        return None;
+    };
+    if !admitted(kind, cached_metadata.content_length) {
+        return None;
     }
+    Some(Plan {
+        kind,
+        pull,
+        set_id: binding.set_id,
+        member_id: binding.member_id,
+        identity,
+        version,
+    })
+}
 
-    fn next(&mut self, result: IoResult) -> SpoolNext {
-        match self.step {
-            SpoolStep::Resolve => {
-                let resolved = result.child::<ResolvedSourceAccess, SourceResolutionError>()?;
-                self.read(resolved.map_err(|error| spool_error(error.to_string()))?)
-            }
-            SpoolStep::Read => match result.event()?.into_staging() {
-                Ok(StagingSourceEvent::ReadResult { metadata, stream }) => {
-                    self.spool(metadata, stream)
-                }
-                Ok(StagingSourceEvent::Error { error }) => Err(spool_error(error.to_string())),
-                _ => Err(spool_error("unexpected answer to the source read")),
-            },
-            SpoolStep::Spool => match result.event()?.into_blob() {
-                Ok(BlobEvent::HiddenSpooled {
-                    location,
-                    blake3,
-                    size,
-                }) => self.check((location, blake3, size)),
-                Ok(BlobEvent::Error(error)) => Err(spool_error(error.to_string())),
-                _ => Err(spool_error("unexpected answer to the copy write")),
-            },
-            SpoolStep::Drop => {
-                if let Ok(BlobEvent::Error(error)) = (result.event()?).into_blob() {
-                    warn!(%error, "A dropped kept copy is left to the hidden sweep");
-                }
-                Err(spool_error(MISMATCH))
-            }
-        }
-    }
+fn spool_error(reason: impl Into<String>) -> SpoolError {
+    SpoolError(reason.into())
 }
 
 #[cfg(test)]

@@ -35,111 +35,21 @@ use ulid::Ulid;
 
 const PART_SCAN_LIMIT: usize = 10_000;
 
-#[derive(Debug, PartialEq)]
-pub enum LookupError {
-    Conversion(ConversionError),
-    Managed(ManagedCopyError),
-    Missing,
-}
-
-/// Which node a registration must name: the reader's local node, or the node of
-/// the subject row read alongside the registration.
-pub enum ExpectedNode {
-    Exact(NodeId),
-    Subject,
-}
-
-/// The registration and subject rows of a copy check, in this order.
-pub fn copy_check_call(copy_key: &ManagedCopyKey) -> Result<IoCall, ManagedCopyError> {
-    Ok(IoCall::Read(vec![
-        (MANAGED_COPY_KEYSPACE, copy_key.to_bytes()?.into()),
-        (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
-    ]))
-}
-
-fn keyed_values(values: Vec<Option<Value>>) -> Vec<(Key, Option<Value>)> {
-    (values.into_iter())
-        .map(|value| (Key::from(Vec::new()), value))
-        .collect()
-}
-
-/// Checks the values [`copy_check_call`] read.
-pub fn check_copy_values(
-    values: Vec<Option<Value>>,
-    pending_copy: &mut Option<ManagedCopyKey>,
-    pending_location: &mut Option<BlobLocationKey>,
-    refs: &[PlacementPolicyRef],
-    node_id: ExpectedNode,
-) -> Result<BlobLocationKey, LookupError> {
-    let (copy, subject) = split_serve_reads(keyed_values(values)).map_err(LookupError::Managed)?;
-    let (Some(copy_key), Some(location_key)) = (pending_copy.take(), pending_location.take())
-    else {
-        return Err(LookupError::Missing);
-    };
-    let node_id = match node_id {
-        ExpectedNode::Exact(node_id) => Some(node_id),
-        ExpectedNode::Subject => Some(subject.subject.node_id),
-    };
-    validate_registration(
-        copy.as_deref(),
-        &CopyRequest {
-            key: &copy_key,
-            node_id,
-            blake3: Some(location_key.blake3_hash),
-            refs,
-            subject_generation: Some(subject.subject.generation),
-        },
-    )
-    .map_err(LookupError::Managed)?;
-    Ok(location_key)
-}
-
-/// The registration check of a governed version whose content hash is still pending. The
-/// registered copy must name exactly `archive`; no hash is compared or assumed.
-fn check_pending_values(
-    values: Vec<Option<Value>>,
-    copy_key: &ManagedCopyKey,
-    archive: &ArchiveKey,
-    refs: &[PlacementPolicyRef],
-) -> Result<(), ManagedCopyError> {
-    let (copy, subject) = split_serve_reads(keyed_values(values))?;
-    let request = CopyRequest {
-        key: copy_key,
-        node_id: Some(subject.subject.node_id),
-        blake3: None,
-        refs,
-        subject_generation: Some(subject.subject.generation),
-    };
-    let record = validate_registration(copy.as_deref(), &request)?;
-    match &ArchiveKey::of(&record.location) == archive {
-        true => Ok(()),
-        false => Err(ManagedCopyError::Mismatched),
-    }
-}
-
-pub fn location_from_value(value: Option<Value>) -> Result<Option<BackendLocation>, LookupError> {
-    match value {
-        Some(value) => Ok(Some(
-            BackendLocation::from_bytes(value.as_ref()).map_err(LookupError::Conversion)?,
-        )),
-        None => Ok(None),
-    }
-}
-
-/// The call that reads a version's multipart summary.
-pub fn summary_call(version_id: Ulid) -> Result<IoCall, ConversionError> {
-    let key = MultipartObjectKey::summary(version_id).to_bytes()?;
-    Ok(read_row(OBJECT_METADATA_KEYSPACE, key))
-}
-
-pub fn summary_from_value(
-    value: Option<Value>,
-) -> Result<Option<MultipartObjectSummary>, LookupError> {
-    value
-        .map(|value| {
-            MultipartObjectSummary::from_bytes(value.as_ref()).map_err(LookupError::Conversion)
-        })
-        .transpose()
+/// What one snapshot read found about a version.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FoundVersion {
+    pub location: Option<BackendLocation>,
+    pub metadata: HashMap<String, String>,
+    pub source_metadata: Option<SourceMetadata>,
+    pub last_refresh: Option<SystemTime>,
+    pub created_at: Option<SystemTime>,
+    pub version_id: Option<Ulid>,
+    pub summary: Option<MultipartObjectSummary>,
+    pub parts: Vec<MultipartObjectPart>,
+    pub source_policies: Vec<PlacementPolicyRef>,
+    pub source_binding: Option<VersionSourceBinding>,
+    /// A reference to another Aruna node, whose current metadata the caller asks for.
+    pub native_reference: Option<VersionSourceBinding>,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -176,34 +86,6 @@ impl From<LookupError> for VersionLookupError {
     }
 }
 
-/// What one snapshot read found about a version.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct FoundVersion {
-    pub location: Option<BackendLocation>,
-    pub metadata: HashMap<String, String>,
-    pub source_metadata: Option<SourceMetadata>,
-    pub last_refresh: Option<SystemTime>,
-    pub created_at: Option<SystemTime>,
-    pub version_id: Option<Ulid>,
-    pub summary: Option<MultipartObjectSummary>,
-    pub parts: Vec<MultipartObjectPart>,
-    pub source_policies: Vec<PlacementPolicyRef>,
-    pub source_binding: Option<VersionSourceBinding>,
-    /// A reference to another Aruna node, whose current metadata the caller asks for.
-    pub native_reference: Option<VersionSourceBinding>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum LookupState {
-    ReadHead,
-    ReadVersion,
-    CheckCopy,
-    CheckPending,
-    ReadLocation,
-    ReadSummary,
-    ReadParts,
-}
-
 /// Resolves a version and everything a reader may learn about it from one read snapshot. A
 /// governed version answers only through this node's registration of its copy.
 #[derive(Debug, PartialEq)]
@@ -219,7 +101,58 @@ pub struct VersionLookup {
     pending_archive: Option<ArchiveKey>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LookupState {
+    ReadHead,
+    ReadVersion,
+    CheckCopy,
+    CheckPending,
+    ReadLocation,
+    ReadSummary,
+    ReadParts,
+}
+
 type LookupTurn = Result<Next<FoundVersion>, VersionLookupError>;
+
+impl Operation for VersionLookup {
+    type Output = FoundVersion;
+    type Error = VersionLookupError;
+
+    fn first(&mut self) -> LookupTurn {
+        if let Some(version_id) = self.version_id {
+            return self.read_version(version_id);
+        }
+        let key = BlobHeadKey::new(&self.bucket, &self.key).to_bytes()?;
+        let read = read_row(BLOB_HEAD_KEYSPACE, key);
+        self.call(LookupState::ReadHead, read)
+    }
+
+    fn next(&mut self, result: IoResult) -> LookupTurn {
+        match self.state {
+            LookupState::ReadHead => self.head_read(result.value()?),
+            LookupState::ReadVersion => self.version_read(result.value()?),
+            LookupState::CheckCopy => self.copy_checked(result.values()?),
+            LookupState::CheckPending => self.pending_checked(result.values()?),
+            LookupState::ReadLocation => self.location_read(result.value()?),
+            LookupState::ReadSummary => self.summary_read(result.value()?),
+            LookupState::ReadParts => self.parts_read(result.page()?.0),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
+    // A missing key or version is a normal answer, for example when an import checks a key first.
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            VersionLookupError::NoSuchKey
+                | VersionLookupError::NoSuchVersion
+                | VersionLookupError::DeleteMarker
+        )
+    }
+}
 
 impl VersionLookup {
     pub fn new(bucket: String, key: String, version_id: Option<Ulid>, include_parts: bool) -> Self {
@@ -409,44 +342,111 @@ impl VersionLookup {
     }
 }
 
-impl Operation for VersionLookup {
-    type Output = FoundVersion;
-    type Error = VersionLookupError;
+#[derive(Debug, PartialEq)]
+pub enum LookupError {
+    Conversion(ConversionError),
+    Managed(ManagedCopyError),
+    Missing,
+}
 
-    fn first(&mut self) -> LookupTurn {
-        if let Some(version_id) = self.version_id {
-            return self.read_version(version_id);
-        }
-        let key = BlobHeadKey::new(&self.bucket, &self.key).to_bytes()?;
-        let read = read_row(BLOB_HEAD_KEYSPACE, key);
-        self.call(LookupState::ReadHead, read)
-    }
+/// Which node a registration must name: the reader's local node, or the node of
+/// the subject row read alongside the registration.
+pub enum ExpectedNode {
+    Exact(NodeId),
+    Subject,
+}
 
-    fn next(&mut self, result: IoResult) -> LookupTurn {
-        match self.state {
-            LookupState::ReadHead => self.head_read(result.value()?),
-            LookupState::ReadVersion => self.version_read(result.value()?),
-            LookupState::CheckCopy => self.copy_checked(result.values()?),
-            LookupState::CheckPending => self.pending_checked(result.values()?),
-            LookupState::ReadLocation => self.location_read(result.value()?),
-            LookupState::ReadSummary => self.summary_read(result.value()?),
-            LookupState::ReadParts => self.parts_read(result.page()?.0),
-        }
-    }
+/// The registration and subject rows of a copy check, in this order.
+pub fn copy_check_call(copy_key: &ManagedCopyKey) -> Result<IoCall, ManagedCopyError> {
+    Ok(IoCall::Read(vec![
+        (MANAGED_COPY_KEYSPACE, copy_key.to_bytes()?.into()),
+        (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
+    ]))
+}
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
+/// Checks the values [`copy_check_call`] read.
+pub fn check_copy_values(
+    values: Vec<Option<Value>>,
+    pending_copy: &mut Option<ManagedCopyKey>,
+    pending_location: &mut Option<BlobLocationKey>,
+    refs: &[PlacementPolicyRef],
+    node_id: ExpectedNode,
+) -> Result<BlobLocationKey, LookupError> {
+    let (copy, subject) = split_serve_reads(keyed_values(values)).map_err(LookupError::Managed)?;
+    let (Some(copy_key), Some(location_key)) = (pending_copy.take(), pending_location.take())
+    else {
+        return Err(LookupError::Missing);
+    };
+    let node_id = match node_id {
+        ExpectedNode::Exact(node_id) => Some(node_id),
+        ExpectedNode::Subject => Some(subject.subject.node_id),
+    };
+    validate_registration(
+        copy.as_deref(),
+        &CopyRequest {
+            key: &copy_key,
+            node_id,
+            blake3: Some(location_key.blake3_hash),
+            refs,
+            subject_generation: Some(subject.subject.generation),
+        },
+    )
+    .map_err(LookupError::Managed)?;
+    Ok(location_key)
+}
 
-    // A missing key or version is a normal answer, for example when an import checks a key first.
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            VersionLookupError::NoSuchKey
-                | VersionLookupError::NoSuchVersion
-                | VersionLookupError::DeleteMarker
-        )
+pub fn location_from_value(value: Option<Value>) -> Result<Option<BackendLocation>, LookupError> {
+    match value {
+        Some(value) => Ok(Some(
+            BackendLocation::from_bytes(value.as_ref()).map_err(LookupError::Conversion)?,
+        )),
+        None => Ok(None),
     }
+}
+
+/// The call that reads a version's multipart summary.
+pub fn summary_call(version_id: Ulid) -> Result<IoCall, ConversionError> {
+    let key = MultipartObjectKey::summary(version_id).to_bytes()?;
+    Ok(read_row(OBJECT_METADATA_KEYSPACE, key))
+}
+
+pub fn summary_from_value(
+    value: Option<Value>,
+) -> Result<Option<MultipartObjectSummary>, LookupError> {
+    value
+        .map(|value| {
+            MultipartObjectSummary::from_bytes(value.as_ref()).map_err(LookupError::Conversion)
+        })
+        .transpose()
+}
+
+/// The registration check of a governed version whose content hash is still pending. The
+/// registered copy must name exactly `archive`; no hash is compared or assumed.
+fn check_pending_values(
+    values: Vec<Option<Value>>,
+    copy_key: &ManagedCopyKey,
+    archive: &ArchiveKey,
+    refs: &[PlacementPolicyRef],
+) -> Result<(), ManagedCopyError> {
+    let (copy, subject) = split_serve_reads(keyed_values(values))?;
+    let request = CopyRequest {
+        key: copy_key,
+        node_id: Some(subject.subject.node_id),
+        blake3: None,
+        refs,
+        subject_generation: Some(subject.subject.generation),
+    };
+    let record = validate_registration(copy.as_deref(), &request)?;
+    match &ArchiveKey::of(&record.location) == archive {
+        true => Ok(()),
+        false => Err(ManagedCopyError::Mismatched),
+    }
+}
+
+fn keyed_values(values: Vec<Option<Value>>) -> Vec<(Key, Option<Value>)> {
+    (values.into_iter())
+        .map(|value| (Key::from(Vec::new()), value))
+        .collect()
 }
 
 #[cfg(test)]

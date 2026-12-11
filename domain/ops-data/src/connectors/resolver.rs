@@ -54,51 +54,10 @@ pub struct ResolveBindingInput {
     pub group_id: Option<GroupId>,
 }
 
-/// Connector pages one source root match reads; a group has few connectors.
-const MATCH_PAGES: usize = 8;
-
-/// The call a binding resolution waits for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResolveBindingState {
-    /// Reads the root record a stored compact binding names, to put its settings back.
-    ReadRoot,
-    /// Looks for a connector of the group with the reference's source root.
-    MatchConnector,
-    ReadSecret,
-    ReadOfferedDirectory,
-    ReadRepository,
-    ReadRepositorySecret,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct ResolveConnectorOperation {
     input: ResolveConnectorInput,
     connector: Option<SourceConnector>,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct ResolveBindingOperation {
-    input: ResolveBindingInput,
-    state: ResolveBindingState,
-    pages: usize,
-    /// The current weight hint of the connector matched by source root, passed to the reader.
-    matched_weight: Option<String>,
-}
-
-type Resolved = Result<Next<ResolvedSourceAccess>, SourceResolutionError>;
-
-/// Passes `effect` through as the next call.
-fn call(effect: Effect) -> Resolved {
-    Ok(Next::Call(effect.into()))
-}
-
-impl ResolveConnectorOperation {
-    pub fn new(input: ResolveConnectorInput) -> Self {
-        Self {
-            input,
-            connector: None,
-        }
-    }
 }
 
 impl Operation for ResolveConnectorOperation {
@@ -134,6 +93,67 @@ impl Operation for ResolveConnectorOperation {
             secret_fingerprint: secret.as_ref().map(secret_fingerprint),
             access,
         }))
+    }
+}
+
+impl ResolveConnectorOperation {
+    pub fn new(input: ResolveConnectorInput) -> Self {
+        Self {
+            input,
+            connector: None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ResolveBindingOperation {
+    input: ResolveBindingInput,
+    state: ResolveBindingState,
+    pages: usize,
+    /// The current weight hint of the connector matched by source root, passed to the reader.
+    matched_weight: Option<String>,
+}
+
+/// Connector pages one source root match reads; a group has few connectors.
+const MATCH_PAGES: usize = 8;
+
+/// The call a binding resolution waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResolveBindingState {
+    /// Reads the root record a stored compact binding names, to put its settings back.
+    ReadRoot,
+    /// Looks for a connector of the group with the reference's source root.
+    MatchConnector,
+    ReadSecret,
+    ReadOfferedDirectory,
+    ReadRepository,
+    ReadRepositorySecret,
+}
+
+impl Operation for ResolveBindingOperation {
+    type Output = ResolvedSourceAccess;
+    type Error = SourceResolutionError;
+
+    fn first(&mut self) -> Resolved {
+        self.resolve()
+    }
+
+    fn next(&mut self, result: IoResult) -> Resolved {
+        let event = result.event()?;
+        match self.state {
+            ResolveBindingState::ReadRoot => self.root_read(event),
+            ResolveBindingState::MatchConnector => self.matched(event),
+            ResolveBindingState::ReadSecret => self.secret_read(event),
+            ResolveBindingState::ReadOfferedDirectory => Ok(Next::Done(resolve_offered_access(
+                &self.input.source,
+                event,
+            )?)),
+            ResolveBindingState::ReadRepository => self.repository_read(event),
+            ResolveBindingState::ReadRepositorySecret => {
+                let secret = crate::connectors::harvest_rows::parse_secret_read(event)?;
+                self.finish_repository(secret.map(|secret| secret.secret_config))
+            }
+        }
     }
 }
 
@@ -250,33 +270,6 @@ impl ResolveBindingOperation {
             &self.input.source,
             secret,
         )?))
-    }
-}
-
-impl Operation for ResolveBindingOperation {
-    type Output = ResolvedSourceAccess;
-    type Error = SourceResolutionError;
-
-    fn first(&mut self) -> Resolved {
-        self.resolve()
-    }
-
-    fn next(&mut self, result: IoResult) -> Resolved {
-        let event = result.event()?;
-        match self.state {
-            ResolveBindingState::ReadRoot => self.root_read(event),
-            ResolveBindingState::MatchConnector => self.matched(event),
-            ResolveBindingState::ReadSecret => self.secret_read(event),
-            ResolveBindingState::ReadOfferedDirectory => Ok(Next::Done(resolve_offered_access(
-                &self.input.source,
-                event,
-            )?)),
-            ResolveBindingState::ReadRepository => self.repository_read(event),
-            ResolveBindingState::ReadRepositorySecret => {
-                let secret = crate::connectors::harvest_rows::parse_secret_read(event)?;
-                self.finish_repository(secret.map(|secret| secret.secret_config))
-            }
-        }
     }
 }
 
@@ -400,6 +393,82 @@ pub fn build_binding_access(
     )
 }
 
+/// Reads the device-local registration a local-directory binding names. The
+/// binding carries the offered bucket, never a path: the root exists only here.
+pub fn read_offered_effect(source: &VersionSourceBinding) -> Result<Effect, SourceResolutionError> {
+    if source.strategy != StagingStrategy::Reference || source.connector_id.is_some() {
+        return Err(SourceResolutionError::ResolveFailed);
+    }
+    validate_source_path(&source.descriptor.source_path, false)?;
+    let bucket = source
+        .descriptor
+        .public_config
+        .get(OFFERED_DIRECTORY_BUCKET)
+        .filter(|bucket| !bucket.is_empty())
+        .ok_or(SourceResolutionError::ResolveFailed)?;
+    Ok(Effect::Storage(StorageEffect::Read {
+        key_space: OFFERED_DIRECTORY_KEYSPACE,
+        key: bucket.as_bytes().into(),
+        txn_id: None,
+    }))
+}
+
+pub fn binding_secret_effect(
+    source: &VersionSourceBinding,
+    txn_id: Option<TxnId>,
+) -> Result<Effect, SourceResolutionError> {
+    let Some(connector_id) = source.connector_id else {
+        return Err(SourceResolutionError::ResolveFailed);
+    };
+
+    Ok(read_secret_effect(connector_id, txn_id))
+}
+
+pub fn resolve_binding_access(
+    source: &VersionSourceBinding,
+    event: Event,
+) -> Result<ResolvedSourceAccess, SourceResolutionError> {
+    let Some(connector_id) = source.connector_id else {
+        return Err(SourceResolutionError::ResolveFailed);
+    };
+    let secret = parse_secret_read(event, connector_id).map_err(SourceResolutionError::from)?;
+
+    build_binding_access(source, secret.map(|secret| secret.secret_config))
+}
+
+pub fn validate_source_path(path: &str, allow_root: bool) -> Result<(), SourceResolutionError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return allow_root
+            .then_some(())
+            .ok_or(SourceResolutionError::InvalidSourcePath);
+    }
+
+    let mut has_normal_component = false;
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Normal(_) => has_normal_component = true,
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(SourceResolutionError::InvalidSourcePath);
+            }
+        }
+    }
+
+    has_normal_component
+        .then_some(())
+        .ok_or(SourceResolutionError::InvalidSourcePath)
+}
+
+type Resolved = Result<Next<ResolvedSourceAccess>, SourceResolutionError>;
+
+/// Passes `effect` through as the next call.
+fn call(effect: Effect) -> Resolved {
+    Ok(Next::Call(effect.into()))
+}
+
 fn build_native_access(
     source: &VersionSourceBinding,
 ) -> Result<ResolvedSourceAccess, SourceResolutionError> {
@@ -447,26 +516,6 @@ fn build_native_access(
         path: source.descriptor.source_path.clone(),
         version: Some(version.to_string()),
     })
-}
-
-/// Reads the device-local registration a local-directory binding names. The
-/// binding carries the offered bucket, never a path: the root exists only here.
-pub fn read_offered_effect(source: &VersionSourceBinding) -> Result<Effect, SourceResolutionError> {
-    if source.strategy != StagingStrategy::Reference || source.connector_id.is_some() {
-        return Err(SourceResolutionError::ResolveFailed);
-    }
-    validate_source_path(&source.descriptor.source_path, false)?;
-    let bucket = source
-        .descriptor
-        .public_config
-        .get(OFFERED_DIRECTORY_BUCKET)
-        .filter(|bucket| !bucket.is_empty())
-        .ok_or(SourceResolutionError::ResolveFailed)?;
-    Ok(Effect::Storage(StorageEffect::Read {
-        key_space: OFFERED_DIRECTORY_KEYSPACE,
-        key: bucket.as_bytes().into(),
-        txn_id: None,
-    }))
 }
 
 fn resolve_offered_access(
@@ -537,55 +586,6 @@ fn repository_read_effect(source: &VersionSourceBinding) -> Result<Effect, Sourc
 
 fn same_endpoint(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
-}
-
-pub fn binding_secret_effect(
-    source: &VersionSourceBinding,
-    txn_id: Option<TxnId>,
-) -> Result<Effect, SourceResolutionError> {
-    let Some(connector_id) = source.connector_id else {
-        return Err(SourceResolutionError::ResolveFailed);
-    };
-
-    Ok(read_secret_effect(connector_id, txn_id))
-}
-
-pub fn resolve_binding_access(
-    source: &VersionSourceBinding,
-    event: Event,
-) -> Result<ResolvedSourceAccess, SourceResolutionError> {
-    let Some(connector_id) = source.connector_id else {
-        return Err(SourceResolutionError::ResolveFailed);
-    };
-    let secret = parse_secret_read(event, connector_id).map_err(SourceResolutionError::from)?;
-
-    build_binding_access(source, secret.map(|secret| secret.secret_config))
-}
-
-pub fn validate_source_path(path: &str, allow_root: bool) -> Result<(), SourceResolutionError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return allow_root
-            .then_some(())
-            .ok_or(SourceResolutionError::InvalidSourcePath);
-    }
-
-    let mut has_normal_component = false;
-    for component in Path::new(trimmed).components() {
-        match component {
-            Component::Normal(_) => has_normal_component = true,
-            Component::CurDir
-            | Component::ParentDir
-            | Component::RootDir
-            | Component::Prefix(_) => {
-                return Err(SourceResolutionError::InvalidSourcePath);
-            }
-        }
-    }
-
-    has_normal_component
-        .then_some(())
-        .ok_or(SourceResolutionError::InvalidSourcePath)
 }
 
 #[cfg(test)]

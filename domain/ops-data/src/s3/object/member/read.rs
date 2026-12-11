@@ -246,16 +246,6 @@ pub struct MemberTarget {
     pub node_id: NodeId,
 }
 
-#[derive(Debug, PartialEq)]
-enum CallStep {
-    Urls,
-    Sign { base: String, headers: Vec<Header> },
-    Answer,
-    Avoid(MemberRefusal),
-}
-
-type CallTurn = Result<Next<MemberBody>, MemberRefusal>;
-
 /// One S3 request at one member under a delegation bound to exactly this request. A read is
 /// limited in how long the member may take and skips a failing member for a while.
 #[derive(Debug, PartialEq)]
@@ -268,6 +258,74 @@ pub struct MemberCallOperation {
     now_ms: u64,
     step: CallStep,
     mint: IdMint,
+}
+
+#[derive(Debug, PartialEq)]
+enum CallStep {
+    Urls,
+    Sign { base: String, headers: Vec<Header> },
+    Answer,
+    Avoid(MemberRefusal),
+}
+
+type CallTurn = Result<Next<MemberBody>, MemberRefusal>;
+
+impl Operation for MemberCallOperation {
+    type Output = MemberBody;
+    type Error = MemberRefusal;
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> CallTurn {
+        let urls = NodeUrlsOperation::new(self.target.node_id);
+        Ok(Next::Call(IoCall::child(urls)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CallTurn {
+        match std::mem::replace(&mut self.step, CallStep::Answer) {
+            CallStep::Urls => {
+                let urls = result.child::<Option<NodeUrls>, NodeInfoError>()?;
+                match urls.ok().flatten().and_then(|urls| urls.s3) {
+                    Some(base) => self.sign(base),
+                    None => self.failed(self.unreached(false)),
+                }
+            }
+            CallStep::Sign { base, headers } => match result.event()? {
+                Event::Net(NetEvent::DelegationSign(Some(signed))) => {
+                    self.send(&base, headers, *signed)
+                }
+                Event::Net(NetEvent::DelegationSign(None)) => {
+                    let refusal = MemberRefusal::Failed("this node did not sign".to_string());
+                    self.failed(refusal)
+                }
+                other => Err(unexpected("Event::Net(NetEvent::DelegationSign)", &other)),
+            },
+            CallStep::Answer => match result.event()? {
+                Event::Outbound(OutboundEvent::MemberAnswered(answer)) => match *answer {
+                    MemberAnswer::Body(body) => Ok(Next::Done(body)),
+                    MemberAnswer::Refused { status, body } => self.failed(MemberRefusal::Refused {
+                        node_id: self.target.node_id,
+                        status,
+                        code: xml_field(&body, "Code"),
+                        message: xml_field(&body, "Message").unwrap_or_default(),
+                    }),
+                    MemberAnswer::Silent | MemberAnswer::Lost => self.failed(self.unreached(false)),
+                    MemberAnswer::Late => self.failed(self.unreached(true)),
+                },
+                other => Err(unexpected("OutboundEvent::MemberAnswered", &other)),
+            },
+            CallStep::Avoid(refusal) => {
+                result.event()?;
+                Err(refusal)
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl MemberCallOperation {
@@ -441,70 +499,6 @@ impl MemberCallOperation {
     }
 }
 
-impl Operation for MemberCallOperation {
-    type Output = MemberBody;
-    type Error = MemberRefusal;
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> CallTurn {
-        let urls = NodeUrlsOperation::new(self.target.node_id);
-        Ok(Next::Call(IoCall::child(urls)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CallTurn {
-        match std::mem::replace(&mut self.step, CallStep::Answer) {
-            CallStep::Urls => {
-                let urls = result.child::<Option<NodeUrls>, NodeInfoError>()?;
-                match urls.ok().flatten().and_then(|urls| urls.s3) {
-                    Some(base) => self.sign(base),
-                    None => self.failed(self.unreached(false)),
-                }
-            }
-            CallStep::Sign { base, headers } => match result.event()? {
-                Event::Net(NetEvent::DelegationSign(Some(signed))) => {
-                    self.send(&base, headers, *signed)
-                }
-                Event::Net(NetEvent::DelegationSign(None)) => {
-                    let refusal = MemberRefusal::Failed("this node did not sign".to_string());
-                    self.failed(refusal)
-                }
-                other => Err(unexpected("Event::Net(NetEvent::DelegationSign)", &other)),
-            },
-            CallStep::Answer => match result.event()? {
-                Event::Outbound(OutboundEvent::MemberAnswered(answer)) => match *answer {
-                    MemberAnswer::Body(body) => Ok(Next::Done(body)),
-                    MemberAnswer::Refused { status, body } => self.failed(MemberRefusal::Refused {
-                        node_id: self.target.node_id,
-                        status,
-                        code: xml_field(&body, "Code"),
-                        message: xml_field(&body, "Message").unwrap_or_default(),
-                    }),
-                    MemberAnswer::Silent | MemberAnswer::Lost => self.failed(self.unreached(false)),
-                    MemberAnswer::Late => self.failed(self.unreached(true)),
-                },
-                other => Err(unexpected("OutboundEvent::MemberAnswered", &other)),
-            },
-            CallStep::Avoid(refusal) => {
-                result.event()?;
-                Err(refusal)
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum TextStep {
-    Call,
-    Collect,
-}
-
 /// The text of a member's answer: of a call this operation makes, or of a body already here.
 /// A broken or oversized answer is a refusal, never an empty text.
 #[derive(Debug, PartialEq)]
@@ -514,31 +508,10 @@ pub struct MemberTextOperation {
     step: TextStep,
 }
 
-impl MemberTextOperation {
-    pub fn of_call(call: MemberCallOperation) -> Self {
-        Self {
-            call: Some(call),
-            body: None,
-            step: TextStep::Call,
-        }
-    }
-
-    pub fn of_body(body: MemberBody) -> Self {
-        Self {
-            call: None,
-            body: Some(body),
-            step: TextStep::Collect,
-        }
-    }
-
-    fn collect(&mut self, body: MemberBody) -> Result<Next<String>, MemberRefusal> {
-        self.step = TextStep::Collect;
-        let collect = JobEffect::CollectUpTo {
-            stream: body.stream,
-            limit: MAX_TEXT_BYTES,
-        };
-        Ok(Next::Call(Effect::Job(collect).into()))
-    }
+#[derive(Debug, PartialEq)]
+enum TextStep {
+    Call,
+    Collect,
 }
 
 impl Operation for MemberTextOperation {
@@ -572,12 +545,50 @@ impl Operation for MemberTextOperation {
     }
 }
 
-fn unexpected(expected: &'static str, got: &Event) -> MemberRefusal {
-    IoError::Unexpected {
-        expected,
-        got: got.label(),
+impl MemberTextOperation {
+    pub fn of_call(call: MemberCallOperation) -> Self {
+        Self {
+            call: Some(call),
+            body: None,
+            step: TextStep::Call,
+        }
     }
-    .into()
+
+    pub fn of_body(body: MemberBody) -> Self {
+        Self {
+            call: None,
+            body: Some(body),
+            step: TextStep::Collect,
+        }
+    }
+
+    fn collect(&mut self, body: MemberBody) -> Result<Next<String>, MemberRefusal> {
+        self.step = TextStep::Collect;
+        let collect = JobEffect::CollectUpTo {
+            stream: body.stream,
+            limit: MAX_TEXT_BYTES,
+        };
+        Ok(Next::Call(Effect::Job(collect).into()))
+    }
+}
+
+/// Finds where `object` is answered and reads it there for a caller this node verified. Over S3
+/// only a current version may come from a copy, and only while its coordinator cannot answer;
+/// over REST the holders are asked in turn, the coordinator last.
+#[derive(Debug, PartialEq)]
+pub struct MemberReadOperation {
+    ids: Option<(NodeId, RealmId)>,
+    access: ReadAccess,
+    binding: DistributionBinding,
+    object: MemberKey,
+    origin: ReadOrigin,
+    seed: u128,
+    now_ms: u64,
+    range_id: Option<Ulid>,
+    coordinator: Option<NodeId>,
+    holder: Option<NodeId>,
+    copies: VecDeque<NodeId>,
+    step: ReadStep,
 }
 
 /// Who asks for the read, which decides how far it may travel.
@@ -621,23 +632,128 @@ enum ReadStep {
 
 type ReadTurn = Result<Next<MemberRead>, MemberFailure>;
 
-/// Finds where `object` is answered and reads it there for a caller this node verified. Over S3
-/// only a current version may come from a copy, and only while its coordinator cannot answer;
-/// over REST the holders are asked in turn, the coordinator last.
-#[derive(Debug, PartialEq)]
-pub struct MemberReadOperation {
-    ids: Option<(NodeId, RealmId)>,
-    access: ReadAccess,
-    binding: DistributionBinding,
-    object: MemberKey,
-    origin: ReadOrigin,
-    seed: u128,
-    now_ms: u64,
-    range_id: Option<Ulid>,
-    coordinator: Option<NodeId>,
-    holder: Option<NodeId>,
-    copies: VecDeque<NodeId>,
-    step: ReadStep,
+impl Operation for MemberReadOperation {
+    type Output = MemberRead;
+    type Error = MemberFailure;
+
+    fn first(&mut self) -> ReadTurn {
+        let (binding, key) = (&self.binding, &self.object.key);
+        let pinned = self.object.version.is_some();
+        let by_route = pinned || self.is_rest();
+        match self.origin {
+            ReadOrigin::Delegated { copy_read } if pinned || copy_read => {
+                Ok(Next::Done(MemberRead::Local(None)))
+            }
+            ReadOrigin::Caller if by_route => {
+                self.step = ReadStep::Route;
+                Ok(Next::Call(IoCall::child(route_read(binding, key, false))))
+            }
+            _ => {
+                self.step = ReadStep::Coordinator;
+                Ok(Next::Call(IoCall::child(read_coordinator(binding, key))))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadTurn {
+        match std::mem::replace(&mut self.step, ReadStep::Holder) {
+            ReadStep::Coordinator => match result.child::<Option<(Ulid, NodeId)>, GuardError>()? {
+                Ok(coordinator) => self.coordinator_known(coordinator),
+                Err(error) => self.failed(MemberRefusal::Route(error)),
+            },
+            ReadStep::Route => match result.child::<ReadRoute, GuardError>()? {
+                Ok(ReadRoute::Holder { range_id, node_id }) => {
+                    self.range_id = Some(range_id);
+                    self.coordinator = Some(node_id);
+                    let holders = key_holders(self.binding.set_id, &self.object.key);
+                    self.step = match self.is_rest() {
+                        true => ReadStep::RestHolders,
+                        false => ReadStep::Holders,
+                    };
+                    Ok(Next::Call(IoCall::child(holders)))
+                }
+                Ok(ReadRoute::Local { .. }) => Ok(Next::Done(MemberRead::Local(None))),
+                Err(error) => self.failed(MemberRefusal::Route(error)),
+            },
+            ReadStep::RestHolders => {
+                let holders = result.child::<Vec<NodeId>, IoError>()?.unwrap_or_default();
+                let coordinator = self.coordinator.ok_or(IoError::Unfinished)?;
+                let ReadAccess::Rest(ask) = &self.access else {
+                    return Err(IoError::Unfinished.into());
+                };
+                let local = ask.local;
+                self.copies = (holders.into_iter())
+                    .filter(|holder| *holder != local && *holder != coordinator)
+                    .chain([coordinator])
+                    .collect();
+                self.next_rest()
+            }
+            ReadStep::RestAnswer => {
+                let answer = result.child::<RestAnswer, IoError>()??;
+                self.rest_answered(answer)
+            }
+            ReadStep::Holders => {
+                let holders = result.child::<Vec<NodeId>, IoError>()?.unwrap_or_default();
+                let choice = HolderChoiceOperation::new(&holders, self.now_ms);
+                self.step = ReadStep::Choice;
+                Ok(Next::Call(IoCall::child(choice)))
+            }
+            ReadStep::Choice => {
+                let choice = result.child::<Vec<HolderCandidate>, HolderChoiceError>()?;
+                let coordinator = self.coordinator.ok_or(IoError::Unfinished)?;
+                let chosen = pick(choice.unwrap_or_default(), self.seed);
+                self.ask_holder(chosen.map_or(coordinator, |chosen| chosen.node_id))
+            }
+            ReadStep::Holder => match result.child::<MemberBody, MemberRefusal>()? {
+                Ok(body) => Self::remote(body, None),
+                // A replica may lag behind the coordinator, which is asked once.
+                Err(refusal)
+                    if refusal.status() == NOT_FOUND && self.holder != self.coordinator =>
+                {
+                    self.step = ReadStep::Coordinating;
+                    Ok(Next::Call(self.ask_coordinator()?))
+                }
+                Err(refusal) => self.failed(refusal),
+            },
+            ReadStep::Coordinating => match result.child::<MemberBody, MemberRefusal>()? {
+                Ok(body) => Self::remote(body, None),
+                Err(refusal) => self.failed(refusal),
+            },
+            ReadStep::Missed => match result.child::<MemberBody, MemberRefusal>()? {
+                Ok(body) => Self::remote(body, None),
+                Err(refusal) if refusal.unreachable() => {
+                    Ok(Next::Done(MemberRead::Local(self.range_id)))
+                }
+                Err(refusal) => Err(refusal.into()),
+            },
+            ReadStep::Readers(refusal) => {
+                let readers = result.child::<(Ulid, bool, Vec<NodeId>), GuardError>()?;
+                let (range_id, here, copies) = readers.map_err(MemberRefusal::Route)?;
+                if here {
+                    return Ok(Next::Done(MemberRead::Local(Some(range_id))));
+                }
+                self.range_id = Some(range_id);
+                self.copies = copies.into();
+                self.next_copy(refusal)
+            }
+            ReadStep::Copy(first_refusal) => match result.child::<MemberBody, MemberRefusal>()? {
+                Ok(body) => Self::remote(body, self.range_id),
+                Err(failed) if failed.unreachable() => self.next_copy(first_refusal),
+                Err(refusal) => Err(MemberFailure {
+                    refusal,
+                    stale: self.range_id,
+                }),
+            },
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.seed = entropy;
+    }
 }
 
 impl MemberReadOperation {
@@ -820,135 +936,19 @@ impl MemberReadOperation {
     }
 }
 
+fn unexpected(expected: &'static str, got: &Event) -> MemberRefusal {
+    IoError::Unexpected {
+        expected,
+        got: got.label(),
+    }
+    .into()
+}
+
 /// The message of a REST refusal.
 fn rest_message(body: &str) -> String {
     (serde_json::from_str::<serde_json::Value>(body).ok())
         .and_then(|value| value.get("error")?.as_str().map(str::to_string))
         .unwrap_or_default()
-}
-
-impl Operation for MemberReadOperation {
-    type Output = MemberRead;
-    type Error = MemberFailure;
-
-    fn first(&mut self) -> ReadTurn {
-        let (binding, key) = (&self.binding, &self.object.key);
-        let pinned = self.object.version.is_some();
-        let by_route = pinned || self.is_rest();
-        match self.origin {
-            ReadOrigin::Delegated { copy_read } if pinned || copy_read => {
-                Ok(Next::Done(MemberRead::Local(None)))
-            }
-            ReadOrigin::Caller if by_route => {
-                self.step = ReadStep::Route;
-                Ok(Next::Call(IoCall::child(route_read(binding, key, false))))
-            }
-            _ => {
-                self.step = ReadStep::Coordinator;
-                Ok(Next::Call(IoCall::child(read_coordinator(binding, key))))
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadTurn {
-        match std::mem::replace(&mut self.step, ReadStep::Holder) {
-            ReadStep::Coordinator => match result.child::<Option<(Ulid, NodeId)>, GuardError>()? {
-                Ok(coordinator) => self.coordinator_known(coordinator),
-                Err(error) => self.failed(MemberRefusal::Route(error)),
-            },
-            ReadStep::Route => match result.child::<ReadRoute, GuardError>()? {
-                Ok(ReadRoute::Holder { range_id, node_id }) => {
-                    self.range_id = Some(range_id);
-                    self.coordinator = Some(node_id);
-                    let holders = key_holders(self.binding.set_id, &self.object.key);
-                    self.step = match self.is_rest() {
-                        true => ReadStep::RestHolders,
-                        false => ReadStep::Holders,
-                    };
-                    Ok(Next::Call(IoCall::child(holders)))
-                }
-                Ok(ReadRoute::Local { .. }) => Ok(Next::Done(MemberRead::Local(None))),
-                Err(error) => self.failed(MemberRefusal::Route(error)),
-            },
-            ReadStep::RestHolders => {
-                let holders = result.child::<Vec<NodeId>, IoError>()?.unwrap_or_default();
-                let coordinator = self.coordinator.ok_or(IoError::Unfinished)?;
-                let ReadAccess::Rest(ask) = &self.access else {
-                    return Err(IoError::Unfinished.into());
-                };
-                let local = ask.local;
-                self.copies = (holders.into_iter())
-                    .filter(|holder| *holder != local && *holder != coordinator)
-                    .chain([coordinator])
-                    .collect();
-                self.next_rest()
-            }
-            ReadStep::RestAnswer => {
-                let answer = result.child::<RestAnswer, IoError>()??;
-                self.rest_answered(answer)
-            }
-            ReadStep::Holders => {
-                let holders = result.child::<Vec<NodeId>, IoError>()?.unwrap_or_default();
-                let choice = HolderChoiceOperation::new(&holders, self.now_ms);
-                self.step = ReadStep::Choice;
-                Ok(Next::Call(IoCall::child(choice)))
-            }
-            ReadStep::Choice => {
-                let choice = result.child::<Vec<HolderCandidate>, HolderChoiceError>()?;
-                let coordinator = self.coordinator.ok_or(IoError::Unfinished)?;
-                let chosen = pick(choice.unwrap_or_default(), self.seed);
-                self.ask_holder(chosen.map_or(coordinator, |chosen| chosen.node_id))
-            }
-            ReadStep::Holder => match result.child::<MemberBody, MemberRefusal>()? {
-                Ok(body) => Self::remote(body, None),
-                // A replica may lag behind the coordinator, which is asked once.
-                Err(refusal)
-                    if refusal.status() == NOT_FOUND && self.holder != self.coordinator =>
-                {
-                    self.step = ReadStep::Coordinating;
-                    Ok(Next::Call(self.ask_coordinator()?))
-                }
-                Err(refusal) => self.failed(refusal),
-            },
-            ReadStep::Coordinating => match result.child::<MemberBody, MemberRefusal>()? {
-                Ok(body) => Self::remote(body, None),
-                Err(refusal) => self.failed(refusal),
-            },
-            ReadStep::Missed => match result.child::<MemberBody, MemberRefusal>()? {
-                Ok(body) => Self::remote(body, None),
-                Err(refusal) if refusal.unreachable() => {
-                    Ok(Next::Done(MemberRead::Local(self.range_id)))
-                }
-                Err(refusal) => Err(refusal.into()),
-            },
-            ReadStep::Readers(refusal) => {
-                let readers = result.child::<(Ulid, bool, Vec<NodeId>), GuardError>()?;
-                let (range_id, here, copies) = readers.map_err(MemberRefusal::Route)?;
-                if here {
-                    return Ok(Next::Done(MemberRead::Local(Some(range_id))));
-                }
-                self.range_id = Some(range_id);
-                self.copies = copies.into();
-                self.next_copy(refusal)
-            }
-            ReadStep::Copy(first_refusal) => match result.child::<MemberBody, MemberRefusal>()? {
-                Ok(body) => Self::remote(body, self.range_id),
-                Err(failed) if failed.unreachable() => self.next_copy(first_refusal),
-                Err(refusal) => Err(MemberFailure {
-                    refusal,
-                    stale: self.range_id,
-                }),
-            },
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.seed = entropy;
-    }
 }
 
 #[cfg(test)]

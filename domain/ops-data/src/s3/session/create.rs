@@ -32,15 +32,6 @@ pub struct CreateS3Config {
     pub issued_by: [u8; 32],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum CreatePhase {
-    Secret,
-    Index,
-    Sessions,
-    Delete,
-    Write,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct CreateS3Operation {
     /// The key id is minted when the run starts.
@@ -54,6 +45,67 @@ pub struct CreateS3Operation {
     /// The owner index as it is read, then as it is written.
     index: BTreeSet<String>,
     phase: CreatePhase,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CreatePhase {
+    Secret,
+    Index,
+    Sessions,
+    Delete,
+    Write,
+}
+
+impl Operation for CreateS3Operation {
+    type Output = S3SessionCredentials;
+    type Error = S3SessionError;
+
+    fn first(&mut self) -> Result<Next<S3SessionCredentials>, S3SessionError> {
+        // Minted once, so a rerun after a conflict keeps the key id.
+        if std::mem::take(&mut self.mint_key) {
+            self.key_id = self.ids.mint(self.now_ms).to_string();
+        }
+        let ttl = (self.config.expiry.duration_since(self.config.now))
+            .map_err(|_| S3SessionError::InvalidExpiry)?;
+        if ttl.is_zero() || ttl > SESSION_MAX_TTL {
+            return Err(S3SessionError::InvalidExpiry);
+        }
+        self.phase = CreatePhase::Secret;
+        Ok(Next::Call(draw_secret(SESSION_SECRETS_LEN)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<S3SessionCredentials>, S3SessionError> {
+        match self.phase {
+            CreatePhase::Secret => self.secret_drawn(drawn_secret(result)?),
+            CreatePhase::Index => self.index_read(result.values()?),
+            CreatePhase::Sessions => self.sessions_read(result.values()?),
+            CreatePhase::Delete => {
+                result.done()?;
+                self.write()
+            }
+            CreatePhase::Write => {
+                result.done()?;
+                let pending = self.pending.take().ok_or(S3SessionError::Failed)?;
+                Ok(Next::Done(pending))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        error.expected()
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl CreateS3Operation {
@@ -207,58 +259,6 @@ impl CreateS3Operation {
             (SESSION_OWNER_KEYSPACE, owner.clone(), index_bytes),
             (SESSION_EXPIRY_KEYSPACE, expiry, owner),
         ])))
-    }
-}
-
-impl Operation for CreateS3Operation {
-    type Output = S3SessionCredentials;
-    type Error = S3SessionError;
-
-    fn first(&mut self) -> Result<Next<S3SessionCredentials>, S3SessionError> {
-        // Minted once, so a rerun after a conflict keeps the key id.
-        if std::mem::take(&mut self.mint_key) {
-            self.key_id = self.ids.mint(self.now_ms).to_string();
-        }
-        let ttl = (self.config.expiry.duration_since(self.config.now))
-            .map_err(|_| S3SessionError::InvalidExpiry)?;
-        if ttl.is_zero() || ttl > SESSION_MAX_TTL {
-            return Err(S3SessionError::InvalidExpiry);
-        }
-        self.phase = CreatePhase::Secret;
-        Ok(Next::Call(draw_secret(SESSION_SECRETS_LEN)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<S3SessionCredentials>, S3SessionError> {
-        match self.phase {
-            CreatePhase::Secret => self.secret_drawn(drawn_secret(result)?),
-            CreatePhase::Index => self.index_read(result.values()?),
-            CreatePhase::Sessions => self.sessions_read(result.values()?),
-            CreatePhase::Delete => {
-                result.done()?;
-                self.write()
-            }
-            CreatePhase::Write => {
-                result.done()?;
-                let pending = self.pending.take().ok_or(S3SessionError::Failed)?;
-                Ok(Next::Done(pending))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        error.expected()
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 

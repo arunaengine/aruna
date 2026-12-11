@@ -52,15 +52,6 @@ pub enum InventoryUploadsError {
     Unexpected(&'static str),
 }
 
-/// What the pending call reads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum State {
-    Scan,
-    Records,
-}
-
-type Step = Result<Next<ListUploadsResult>, InventoryUploadsError>;
-
 #[derive(Debug, PartialEq)]
 pub struct InventoryUploadsOperation {
     input: InventoryUploadsInput,
@@ -74,6 +65,40 @@ pub struct InventoryUploadsOperation {
     last: Option<(String, Option<Ulid>)>,
     rounds: usize,
     truncated: bool,
+}
+
+/// What the pending call reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Scan,
+    Records,
+}
+
+type Step = Result<Next<ListUploadsResult>, InventoryUploadsError>;
+
+impl Operation for InventoryUploadsOperation {
+    type Output = ListUploadsResult;
+    type Error = InventoryUploadsError;
+
+    fn first(&mut self) -> Step {
+        self.begin()
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            State::Scan => match result.event()? {
+                Event::Storage(StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                }) => self.scanned(values, next_start_after.is_some()),
+                Event::Storage(StorageEvent::Error { error }) => {
+                    Err(IoError::Storage(error).into())
+                }
+                other => Err(InventoryUploadsError::Unexpected(other.label())),
+            },
+            State::Records => self.records(result.values()?),
+        }
+    }
 }
 
 impl InventoryUploadsOperation {
@@ -244,31 +269,6 @@ impl InventoryUploadsOperation {
             next_key_marker,
             next_upload_marker,
         })
-    }
-}
-
-impl Operation for InventoryUploadsOperation {
-    type Output = ListUploadsResult;
-    type Error = InventoryUploadsError;
-
-    fn first(&mut self) -> Step {
-        self.begin()
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            State::Scan => match result.event()? {
-                Event::Storage(StorageEvent::IterResult {
-                    values,
-                    next_start_after,
-                }) => self.scanned(values, next_start_after.is_some()),
-                Event::Storage(StorageEvent::Error { error }) => {
-                    Err(IoError::Storage(error).into())
-                }
-                other => Err(InventoryUploadsError::Unexpected(other.label())),
-            },
-            State::Records => self.records(result.values()?),
-        }
     }
 }
 

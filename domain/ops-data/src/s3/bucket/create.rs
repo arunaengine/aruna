@@ -35,6 +35,9 @@ use aruna_ops_identity::groups::fence::group_fence_key;
 use aruna_ops_identity::groups::storage_routing::routing_key;
 use thiserror::Error;
 
+/// Rules one scan page of the automatic link check reads.
+const LINK_PAGE: usize = 256;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CreateBucketState {
     CheckExists,
@@ -98,8 +101,66 @@ pub struct CreateBucketOperation {
     table: bool,
 }
 
-/// Rules one scan page of the automatic link check reads.
-const LINK_PAGE: usize = 256;
+impl Operation for CreateBucketOperation {
+    type Output = BucketInfo;
+    type Error = CreateBucketError;
+
+    fn first(&mut self) -> Turn {
+        self.state = CreateBucketState::CheckExists;
+        let key: Key = self.bucket.as_bytes().into();
+        Ok(Next::Call(self.staged(IoCall::Read(vec![
+            (S3_BUCKET_KEYSPACE, key),
+            group_fence_key(self.bucket_info.group_id),
+        ]))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        let result = match self.preflight {
+            true => outside_answer(result)?,
+            false => result,
+        };
+        match self.state {
+            CreateBucketState::CheckExists => self.handle_bucket_checked(result.values()?),
+            CreateBucketState::ReadRouting => self.routing_read(result.value()?),
+            CreateBucketState::ReadStorage => self.storage_read(result.values()?),
+            CreateBucketState::ScanLinks => {
+                let (rows, next) = result.page()?;
+                self.links_scanned(rows, next)
+            }
+            CreateBucketState::Ensure => self.bucket_ensured(result.event()?),
+            CreateBucketState::CreateBucket => {
+                result.done()?;
+                self.handle_bucket_created()
+            }
+            CreateBucketState::UpdateUsage => self.handle_usage_update(result),
+            CreateBucketState::Link => {
+                let link = self.link.as_mut();
+                let link = link.ok_or(CreateBucketError::CreateBucketFailed)?;
+                let turn = link.next(result);
+                self.linked(turn)
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        if let Some(link) = self.link.as_mut() {
+            link.stamp(now_ms);
+        }
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.entropy = entropy;
+        self.ids = IdMint::new(entropy);
+        if let Some(link) = self.link.as_mut() {
+            link.seed(entropy.wrapping_add(1));
+        }
+    }
+}
 
 impl CreateBucketOperation {
     pub fn new(bucket: String, bucket_info: BucketInfo) -> Self {
@@ -392,67 +453,6 @@ impl CreateBucketOperation {
             output: self.bucket_info.clone(),
             calls,
         })
-    }
-}
-
-impl Operation for CreateBucketOperation {
-    type Output = BucketInfo;
-    type Error = CreateBucketError;
-
-    fn first(&mut self) -> Turn {
-        self.state = CreateBucketState::CheckExists;
-        let key: Key = self.bucket.as_bytes().into();
-        Ok(Next::Call(self.staged(IoCall::Read(vec![
-            (S3_BUCKET_KEYSPACE, key),
-            group_fence_key(self.bucket_info.group_id),
-        ]))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        let result = match self.preflight {
-            true => outside_answer(result)?,
-            false => result,
-        };
-        match self.state {
-            CreateBucketState::CheckExists => self.handle_bucket_checked(result.values()?),
-            CreateBucketState::ReadRouting => self.routing_read(result.value()?),
-            CreateBucketState::ReadStorage => self.storage_read(result.values()?),
-            CreateBucketState::ScanLinks => {
-                let (rows, next) = result.page()?;
-                self.links_scanned(rows, next)
-            }
-            CreateBucketState::Ensure => self.bucket_ensured(result.event()?),
-            CreateBucketState::CreateBucket => {
-                result.done()?;
-                self.handle_bucket_created()
-            }
-            CreateBucketState::UpdateUsage => self.handle_usage_update(result),
-            CreateBucketState::Link => {
-                let link = self.link.as_mut();
-                let link = link.ok_or(CreateBucketError::CreateBucketFailed)?;
-                let turn = link.next(result);
-                self.linked(turn)
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        if let Some(link) = self.link.as_mut() {
-            link.stamp(now_ms);
-        }
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.entropy = entropy;
-        self.ids = IdMint::new(entropy);
-        if let Some(link) = self.link.as_mut() {
-            link.seed(entropy.wrapping_add(1));
-        }
     }
 }
 

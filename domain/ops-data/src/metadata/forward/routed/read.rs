@@ -37,6 +37,23 @@ use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
 
 type ReadTurn = Result<Next<MetadataRegistryRecord>, MetadataApiError>;
 
+/// Reads one registry record directly when this node is the sole holder, or on all holders under
+/// one deadline so denials and deletions hold. A device answers from its pinned replica, or an
+/// unselected replica while offline, and keeps the owner's online read.
+#[derive(Debug, PartialEq)]
+pub struct RoutedReadOperation {
+    local_node: Option<NodeId>,
+    realm_id: RealmId,
+    request: GetVisibleRequest,
+    forward_token: Option<AuthToken>,
+    now_ms: u64,
+    stage: ReadStage,
+    config: Option<RealmConfigDocument>,
+    replica: Option<ReplicaRecord>,
+    placement: Option<PlacementRef>,
+    holders: Vec<NodeId>,
+}
+
 #[derive(Debug, PartialEq)]
 enum ReadOutcome {
     Found(MetadataRegistryRecord),
@@ -60,21 +77,46 @@ enum ReadStage {
     Kept(MetadataRegistryRecord),
 }
 
-/// Reads one registry record directly when this node is the sole holder, or on all holders under
-/// one deadline so denials and deletions hold. A device answers from its pinned replica, or an
-/// unselected replica while offline, and keeps the owner's online read.
-#[derive(Debug, PartialEq)]
-pub struct RoutedReadOperation {
-    local_node: Option<NodeId>,
-    realm_id: RealmId,
-    request: GetVisibleRequest,
-    forward_token: Option<AuthToken>,
-    now_ms: u64,
-    stage: ReadStage,
-    config: Option<RealmConfigDocument>,
-    replica: Option<ReplicaRecord>,
-    placement: Option<PlacementRef>,
-    holders: Vec<NodeId>,
+impl Operation for RoutedReadOperation {
+    type Output = MetadataRegistryRecord;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> ReadTurn {
+        if self.local_node.is_none() {
+            self.stage = ReadStage::Local;
+            return Ok(Next::Call(IoCall::child(self.visible())));
+        }
+        let config = GetConfigOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(config)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadTurn {
+        match std::mem::replace(&mut self.stage, ReadStage::Config) {
+            ReadStage::Local => Ok(Next::Done(
+                result.child::<MetadataRegistryRecord, MetadataApiError>()??,
+            )),
+            ReadStage::Config => self.configured(result),
+            ReadStage::Replica => self.replica_read(result),
+            ReadStage::SoleLocal => self.sole_local_answered(result),
+            ReadStage::Holders => {
+                let IoResult::Group(GroupEvent::Finished { results }) = result else {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                };
+                self.collect(results)
+            }
+            ReadStage::Avoid(outcome) => self.finish_routed(*outcome),
+            ReadStage::Readable(record) => {
+                result.child::<(), MetadataApiError>()??;
+                Ok(Next::Done(record))
+            }
+            // Keeping is best effort: a full cache or a failed write never fails the read.
+            ReadStage::Kept(record) => Ok(Next::Done(record)),
+        }
+    }
 }
 
 impl RoutedReadOperation {
@@ -305,48 +347,6 @@ impl RoutedReadOperation {
                 Ok(Next::Call(IoCall::child(readable)))
             }
             (error, _) => Err(error),
-        }
-    }
-}
-
-impl Operation for RoutedReadOperation {
-    type Output = MetadataRegistryRecord;
-    type Error = MetadataApiError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> ReadTurn {
-        if self.local_node.is_none() {
-            self.stage = ReadStage::Local;
-            return Ok(Next::Call(IoCall::child(self.visible())));
-        }
-        let config = GetConfigOperation::new(self.realm_id);
-        Ok(Next::Call(IoCall::child(config)))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadTurn {
-        match std::mem::replace(&mut self.stage, ReadStage::Config) {
-            ReadStage::Local => Ok(Next::Done(
-                result.child::<MetadataRegistryRecord, MetadataApiError>()??,
-            )),
-            ReadStage::Config => self.configured(result),
-            ReadStage::Replica => self.replica_read(result),
-            ReadStage::SoleLocal => self.sole_local_answered(result),
-            ReadStage::Holders => {
-                let IoResult::Group(GroupEvent::Finished { results }) = result else {
-                    return Err(MetadataApiError::ServiceUnavailable);
-                };
-                self.collect(results)
-            }
-            ReadStage::Avoid(outcome) => self.finish_routed(*outcome),
-            ReadStage::Readable(record) => {
-                result.child::<(), MetadataApiError>()??;
-                Ok(Next::Done(record))
-            }
-            // Keeping is best effort: a full cache or a failed write never fails the read.
-            ReadStage::Kept(record) => Ok(Next::Done(record)),
         }
     }
 }

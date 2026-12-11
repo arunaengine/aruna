@@ -92,91 +92,6 @@ impl From<IoError> for RebuildStatsError {
 
 type Walking = Result<Next<UsageCounters>, RebuildStatsError>;
 
-/// The call that hands `effect` to storage.
-fn storage(effect: StorageEffect) -> Walking {
-    Ok(Next::Call(IoCall::from(Effect::Storage(effect))))
-}
-
-/// A walk position: walk index, quota bucket and the start of the next page.
-type Position = (usize, usize, Option<IterStart>);
-
-/// The walks in their order. Buckets come first for the bucket groups; the versions of
-/// buckets whose group has a quota come before all other versions.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Walk {
-    Buckets,
-    QuotaVersions,
-    QuotaEnvelopes,
-    Versions,
-    Envelopes,
-    Copies,
-    Blobs,
-    Pending,
-    Uploads,
-}
-
-/// The walks in their order; a saved position names one by its index.
-const WALKS: [Walk; 9] = [
-    Walk::Buckets,
-    Walk::QuotaVersions,
-    Walk::QuotaEnvelopes,
-    Walk::Versions,
-    Walk::Envelopes,
-    Walk::Copies,
-    Walk::Blobs,
-    Walk::Pending,
-    Walk::Uploads,
-];
-
-impl Walk {
-    fn index(self) -> usize {
-        WALKS
-            .iter()
-            .position(|walk| *walk == self)
-            .unwrap_or(WALKS.len())
-    }
-
-    fn key_space(self) -> &'static str {
-        match self {
-            Walk::Buckets => S3_BUCKET_KEYSPACE,
-            Walk::QuotaVersions | Walk::Versions => BLOB_VERSIONS_KEYSPACE,
-            Walk::QuotaEnvelopes | Walk::Envelopes => ABE_VERSION_KEYSPACE,
-            Walk::Copies => ABE_COPY_KEYSPACE,
-            Walk::Blobs => BLOB_LOCATIONS_KEYSPACE,
-            Walk::Pending => PENDING_LOCATION_KEYSPACE,
-            Walk::Uploads => UPLOAD_KEYSPACE,
-        }
-    }
-
-    fn next(self) -> Option<Walk> {
-        match self {
-            Walk::Buckets => Some(Walk::QuotaVersions),
-            Walk::QuotaVersions => Some(Walk::QuotaEnvelopes),
-            Walk::QuotaEnvelopes => Some(Walk::Versions),
-            Walk::Versions => Some(Walk::Envelopes),
-            Walk::Envelopes => Some(Walk::Copies),
-            Walk::Copies => Some(Walk::Blobs),
-            Walk::Blobs => Some(Walk::Pending),
-            Walk::Pending => Some(Walk::Uploads),
-            Walk::Uploads => None,
-        }
-    }
-
-    /// Walks one quota bucket at a time through its version key prefix.
-    fn scoped(self) -> bool {
-        matches!(self, Walk::QuotaVersions | Walk::QuotaEnvelopes)
-    }
-
-    /// Node-wide version walks that seek past the quota buckets already walked.
-    fn skips_quota(self) -> bool {
-        matches!(self, Walk::Versions | Walk::Envelopes)
-    }
-
-    fn versions(self) -> bool {
-        matches!(self, Walk::QuotaVersions | Walk::Versions)
-    }
-}
-
 /// Recomputes all usage counters without stopping writers: storage begins the rebuild and
 /// answers a snapshot, every page adds its counts from that snapshot to the rebuild rows, and
 /// storage swaps them in at the end. Memory grows with buckets and one page, never objects.
@@ -185,18 +100,6 @@ pub struct RebuildStatsOperation {
     realm_id: Option<RealmId>,
     /// The walk's totals while storage swaps the rebuild rows in.
     walked: Option<UsageCounters>,
-}
-
-impl RebuildStatsOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Walks the buckets of groups with a quota in this realm first.
-    pub fn with_realm(mut self, realm_id: RealmId) -> Self {
-        self.realm_id = Some(realm_id);
-        self
-    }
 }
 
 impl Operation for RebuildStatsOperation {
@@ -227,16 +130,15 @@ impl Operation for RebuildStatsOperation {
     }
 }
 
-/// A refusal of `received` where `state` expects `expected`.
-fn unexpected(
-    state: RebuildStatsState,
-    expected: &'static str,
-    received: &Event,
-) -> RebuildStatsError {
-    RebuildStatsError::InvalidStateEvent {
-        state,
-        expected,
-        received: received.label(),
+impl RebuildStatsOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Walks the buckets of groups with a quota in this realm first.
+    pub fn with_realm(mut self, realm_id: RealmId) -> Self {
+        self.realm_id = Some(realm_id);
+        self
     }
 }
 
@@ -265,6 +167,40 @@ struct UsageWalkOperation {
     generation: Option<Ulid>,
     /// The saved position to resume at after the bucket walk recounted the bucket map.
     resume: Option<Position>,
+}
+
+impl Operation for UsageWalkOperation {
+    type Output = UsageCounters;
+    type Error = RebuildStatsError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::UsageRebuild
+    }
+
+    fn first(&mut self) -> Walking {
+        self.state = RebuildStatsState::ReadProgress;
+        storage(StorageEffect::Read {
+            key_space: USAGE_STATS_KEYSPACE,
+            key: Key::from(USAGE_PROGRESS_KEY.to_vec()),
+            txn_id: None,
+        })
+    }
+
+    fn next(&mut self, result: IoResult) -> Walking {
+        if self.state == RebuildStatsState::Book {
+            result.child::<(), RebuildStatsError>()??;
+            return self.advance();
+        }
+        let event = result.event()?;
+        match self.state {
+            RebuildStatsState::ReadProgress => self.handle_progress(event),
+            RebuildStatsState::ReadConfig => self.handle_config(event),
+            RebuildStatsState::Page => self.handle_page(event),
+            RebuildStatsState::Joins => self.handle_joins(event),
+            RebuildStatsState::Fallback => self.handle_copy(event),
+            _ => self.unexpected("no event", event),
+        }
+    }
 }
 
 impl UsageWalkOperation {
@@ -671,54 +607,6 @@ impl UsageWalkOperation {
     }
 }
 
-/// The saved progress; a begun rebuild always has one.
-fn marker_progress(value: Option<Value>) -> Result<RebuildProgress, RebuildStatsError> {
-    let value = value.ok_or(RebuildStatsError::RebuildFailed)?;
-    Ok(RebuildProgress::from_bytes(value.as_ref())?)
-}
-
-impl Operation for UsageWalkOperation {
-    type Output = UsageCounters;
-    type Error = RebuildStatsError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::UsageRebuild
-    }
-
-    fn first(&mut self) -> Walking {
-        self.state = RebuildStatsState::ReadProgress;
-        storage(StorageEffect::Read {
-            key_space: USAGE_STATS_KEYSPACE,
-            key: Key::from(USAGE_PROGRESS_KEY.to_vec()),
-            txn_id: None,
-        })
-    }
-
-    fn next(&mut self, result: IoResult) -> Walking {
-        if self.state == RebuildStatsState::Book {
-            result.child::<(), RebuildStatsError>()??;
-            return self.advance();
-        }
-        let event = result.event()?;
-        match self.state {
-            RebuildStatsState::ReadProgress => self.handle_progress(event),
-            RebuildStatsState::ReadConfig => self.handle_config(event),
-            RebuildStatsState::Page => self.handle_page(event),
-            RebuildStatsState::Joins => self.handle_joins(event),
-            RebuildStatsState::Fallback => self.handle_copy(event),
-            _ => self.unexpected("no event", event),
-        }
-    }
-}
-
-/// What a page booking waits for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BookStep {
-    Marker,
-    Added,
-    Saved,
-}
-
 /// Books one page in its own write transaction: only into the rebuild that the saved progress
 /// still names, then its counts and the position after it, committed together.
 #[derive(Debug, PartialEq)]
@@ -729,15 +617,12 @@ struct BookPageOperation {
     step: BookStep,
 }
 
-impl BookPageOperation {
-    fn new(generation: Ulid, deltas: CounterDeltas, progress: Vec<u8>) -> Self {
-        Self {
-            generation,
-            deltas: Some(deltas),
-            progress,
-            step: BookStep::Marker,
-        }
-    }
+/// What a page booking waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BookStep {
+    Marker,
+    Added,
+    Saved,
 }
 
 impl Operation for BookPageOperation {
@@ -783,6 +668,121 @@ impl Operation for BookPageOperation {
             }
         }
     }
+}
+
+impl BookPageOperation {
+    fn new(generation: Ulid, deltas: CounterDeltas, progress: Vec<u8>) -> Self {
+        Self {
+            generation,
+            deltas: Some(deltas),
+            progress,
+            step: BookStep::Marker,
+        }
+    }
+}
+
+/// A walk position: walk index, quota bucket and the start of the next page.
+type Position = (usize, usize, Option<IterStart>);
+
+/// The walks in their order. Buckets come first for the bucket groups; the versions of
+/// buckets whose group has a quota come before all other versions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Walk {
+    Buckets,
+    QuotaVersions,
+    QuotaEnvelopes,
+    Versions,
+    Envelopes,
+    Copies,
+    Blobs,
+    Pending,
+    Uploads,
+}
+
+/// The walks in their order; a saved position names one by its index.
+const WALKS: [Walk; 9] = [
+    Walk::Buckets,
+    Walk::QuotaVersions,
+    Walk::QuotaEnvelopes,
+    Walk::Versions,
+    Walk::Envelopes,
+    Walk::Copies,
+    Walk::Blobs,
+    Walk::Pending,
+    Walk::Uploads,
+];
+
+impl Walk {
+    fn index(self) -> usize {
+        WALKS
+            .iter()
+            .position(|walk| *walk == self)
+            .unwrap_or(WALKS.len())
+    }
+
+    fn key_space(self) -> &'static str {
+        match self {
+            Walk::Buckets => S3_BUCKET_KEYSPACE,
+            Walk::QuotaVersions | Walk::Versions => BLOB_VERSIONS_KEYSPACE,
+            Walk::QuotaEnvelopes | Walk::Envelopes => ABE_VERSION_KEYSPACE,
+            Walk::Copies => ABE_COPY_KEYSPACE,
+            Walk::Blobs => BLOB_LOCATIONS_KEYSPACE,
+            Walk::Pending => PENDING_LOCATION_KEYSPACE,
+            Walk::Uploads => UPLOAD_KEYSPACE,
+        }
+    }
+
+    fn next(self) -> Option<Walk> {
+        match self {
+            Walk::Buckets => Some(Walk::QuotaVersions),
+            Walk::QuotaVersions => Some(Walk::QuotaEnvelopes),
+            Walk::QuotaEnvelopes => Some(Walk::Versions),
+            Walk::Versions => Some(Walk::Envelopes),
+            Walk::Envelopes => Some(Walk::Copies),
+            Walk::Copies => Some(Walk::Blobs),
+            Walk::Blobs => Some(Walk::Pending),
+            Walk::Pending => Some(Walk::Uploads),
+            Walk::Uploads => None,
+        }
+    }
+
+    /// Walks one quota bucket at a time through its version key prefix.
+    fn scoped(self) -> bool {
+        matches!(self, Walk::QuotaVersions | Walk::QuotaEnvelopes)
+    }
+
+    /// Node-wide version walks that seek past the quota buckets already walked.
+    fn skips_quota(self) -> bool {
+        matches!(self, Walk::Versions | Walk::Envelopes)
+    }
+
+    fn versions(self) -> bool {
+        matches!(self, Walk::QuotaVersions | Walk::Versions)
+    }
+}
+
+/// The call that hands `effect` to storage.
+fn storage(effect: StorageEffect) -> Walking {
+    Ok(Next::Call(IoCall::from(Effect::Storage(effect))))
+}
+
+/// A refusal of `received` where `state` expects `expected`.
+fn unexpected(
+    state: RebuildStatsState,
+    expected: &'static str,
+    received: &Event,
+) -> RebuildStatsError {
+    RebuildStatsError::InvalidStateEvent {
+        state,
+        expected,
+        received: received.label(),
+    }
+}
+
+/// The saved progress; a begun rebuild always has one.
+fn marker_progress(value: Option<Value>) -> Result<RebuildProgress, RebuildStatsError> {
+    let value = value.ok_or(RebuildStatsError::RebuildFailed)?;
+    Ok(RebuildProgress::from_bytes(value.as_ref())?)
 }
 
 #[cfg(test)]

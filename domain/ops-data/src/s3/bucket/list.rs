@@ -56,6 +56,19 @@ pub struct ListBucketsOperation {
     scanned_rows: usize,
 }
 
+impl Operation for ListBucketsOperation {
+    type Output = ListBucketsResult;
+    type Error = ListBucketsError;
+
+    fn first(&mut self) -> Step {
+        self.emit_scan()
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        self.handle_bucket_list(result)
+    }
+}
+
 impl ListBucketsOperation {
     const DEFAULT_MAX_BUCKETS: usize = 10_000;
     const MAX_BUCKETS: usize = 10_000;
@@ -164,19 +177,6 @@ fn encode_cursor(key: &Key) -> Result<String, ConversionError> {
 
 fn decode_cursor(token: &str) -> Result<Key, ConversionError> {
     Ok(cursor::decode_value::<Vec<u8>>(token)?.into())
-}
-
-impl Operation for ListBucketsOperation {
-    type Output = ListBucketsResult;
-    type Error = ListBucketsError;
-
-    fn first(&mut self) -> Step {
-        self.emit_scan()
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        self.handle_bucket_list(result)
-    }
 }
 
 #[cfg(test)]

@@ -27,43 +27,6 @@ use std::collections::VecDeque;
 use thiserror::Error;
 use ulid::Ulid;
 
-/// The record of a lock of `ticket`, timed when there is no actor.
-fn lock_record(
-    ticket: KeyTicket,
-    actor: Option<UserId>,
-    node_id: NodeId,
-    (at_ms, event_id): (u64, Ulid),
-) -> BucketAuditRecord {
-    BucketAuditRecord {
-        event_id,
-        bucket_id: ticket.key.bucket_id,
-        at_ms,
-        action: match actor {
-            Some(_) => AuditAction::Lock,
-            None => AuditAction::TimedLock,
-        },
-        actor,
-        node_id,
-        generation: Some(ticket.key.generation),
-        session_id: Some(ticket.session_id),
-        intent_id: None,
-        sequence: None,
-        deadline_ms: None,
-        reason: None,
-        outcome: AuditOutcome::Applied,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LockStep {
-    ReadBucket,
-    ReadGrant,
-    LockKeys,
-    RearmTimer,
-    WriteAudit,
-    CancelTimers,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum LockError {
     #[error(transparent)]
@@ -129,6 +92,46 @@ pub struct LockBucketOperation {
     timers: VecDeque<(Effect, TaskKey)>,
     waiting: Option<TaskKey>,
     ids: IdMint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockStep {
+    ReadBucket,
+    ReadGrant,
+    LockKeys,
+    RearmTimer,
+    WriteAudit,
+    CancelTimers,
+}
+
+impl Operation for LockBucketOperation {
+    type Output = LockResult;
+    type Error = LockError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> LockTurn {
+        if self.input.caller.is_none() && self.bucket_id.is_some() {
+            return self.lock();
+        }
+        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
+        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
+        self.call(LockStep::ReadBucket, IoCall::Read(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> LockTurn {
+        match self.step {
+            LockStep::ReadBucket => self.authorize(result.values()?),
+            LockStep::ReadGrant => self.grant_read(result.value()?),
+            LockStep::WriteAudit => {
+                let stored = result.child::<bool, AuditError>()??;
+                self.finish(stored)
+            }
+            _ => self.event_answered(result.event()?),
+        }
+    }
 }
 
 impl LockBucketOperation {
@@ -327,36 +330,6 @@ impl LockBucketOperation {
     }
 }
 
-impl Operation for LockBucketOperation {
-    type Output = LockResult;
-    type Error = LockError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> LockTurn {
-        if self.input.caller.is_none() && self.bucket_id.is_some() {
-            return self.lock();
-        }
-        let (realm_id, group_id) = (self.input.realm_id, self.input.group_id);
-        let reads = authority_keys(&self.input.bucket, realm_id, group_id);
-        self.call(LockStep::ReadBucket, IoCall::Read(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> LockTurn {
-        match self.step {
-            LockStep::ReadBucket => self.authorize(result.values()?),
-            LockStep::ReadGrant => self.grant_read(result.value()?),
-            LockStep::WriteAudit => {
-                let stored = result.child::<bool, AuditError>()??;
-                self.finish(stored)
-            }
-            _ => self.event_answered(result.event()?),
-        }
-    }
-}
-
 /// Whether a task event answers an effect on the timer `key`; a failure counts as an answer.
 pub(crate) fn answers_timer(event: &TaskEvent, key: &TaskKey) -> bool {
     match event {
@@ -377,6 +350,33 @@ pub fn lock_timer(ticket: &KeyTicket) -> TaskKey {
         bucket_id: ticket.key.bucket_id,
         generation: ticket.key.generation,
         session_id: ticket.session_id,
+    }
+}
+
+/// The record of a lock of `ticket`, timed when there is no actor.
+fn lock_record(
+    ticket: KeyTicket,
+    actor: Option<UserId>,
+    node_id: NodeId,
+    (at_ms, event_id): (u64, Ulid),
+) -> BucketAuditRecord {
+    BucketAuditRecord {
+        event_id,
+        bucket_id: ticket.key.bucket_id,
+        at_ms,
+        action: match actor {
+            Some(_) => AuditAction::Lock,
+            None => AuditAction::TimedLock,
+        },
+        actor,
+        node_id,
+        generation: Some(ticket.key.generation),
+        session_id: Some(ticket.session_id),
+        intent_id: None,
+        sequence: None,
+        deadline_ms: None,
+        reason: None,
+        outcome: AuditOutcome::Applied,
     }
 }
 

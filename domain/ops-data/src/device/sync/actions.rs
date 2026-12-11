@@ -99,16 +99,6 @@ pub fn apply_action(
     }
 }
 
-/// What the pending call of an owner action answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ActionStep {
-    Folder,
-    Entry,
-    Listing,
-    Pending,
-    Audit,
-}
-
 /// Runs one owner action and answers the audit row it wrote.
 #[derive(Debug, PartialEq)]
 pub struct ApplyActionOperation {
@@ -125,7 +115,75 @@ pub struct ApplyActionOperation {
     ids: IdMint,
 }
 
+/// What the pending call of an owner action answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActionStep {
+    Folder,
+    Entry,
+    Listing,
+    Pending,
+    Audit,
+}
+
 type ActionTurn = Result<Next<SyncActionRecord>, ActionError>;
+
+impl Operation for ApplyActionOperation {
+    type Output = SyncActionRecord;
+    type Error = ActionError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    /// The folder's pass scope, so no reconcile writes a base row this action replaces or drops.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(folder_scope(self.input.folder_id))
+    }
+
+    fn first(&mut self) -> ActionTurn {
+        Ok(Next::Call(IoCall::child(read_bound(self.input.folder_id))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ActionTurn {
+        match self.step {
+            ActionStep::Folder => self.bound(result.child::<SyncedFolder, FolderError>()??),
+            ActionStep::Entry => {
+                let record = result.child::<SyncActionRecord, ActionError>()??;
+                Ok(Next::Done(record))
+            }
+            ActionStep::Listing => {
+                let (entries, next) =
+                    result.child::<(Vec<(String, SyncBase)>, Option<Key>), FolderError>()??;
+                self.pending = (entries.into_iter())
+                    .filter(|(_, base)| {
+                        matches!(
+                            base.entry,
+                            EntryState::Conflict { .. } | EntryState::PendingReplace { .. }
+                        )
+                    })
+                    .collect();
+                self.cursor = next;
+                self.next_pending()
+            }
+            ActionStep::Pending => {
+                match result.child::<SyncActionRecord, ActionError>()? {
+                    Ok(record) if record.outcome == ActionOutcome::Applied => self.applied += 1,
+                    Ok(_) | Err(_) => self.stale += 1,
+                }
+                self.next_pending()
+            }
+            ActionStep::Audit => {
+                row_written(result)?;
+                let record = self.record.take().ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(record))
+            }
+        }
+    }
+}
 
 impl ApplyActionOperation {
     /// A fresh action id and the time of this step.
@@ -205,106 +263,6 @@ impl ApplyActionOperation {
     }
 }
 
-impl Operation for ApplyActionOperation {
-    type Output = SyncActionRecord;
-    type Error = ActionError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    /// The folder's pass scope, so no reconcile writes a base row this action replaces or drops.
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(folder_scope(self.input.folder_id))
-    }
-
-    fn first(&mut self) -> ActionTurn {
-        Ok(Next::Call(IoCall::child(read_bound(self.input.folder_id))))
-    }
-
-    fn next(&mut self, result: IoResult) -> ActionTurn {
-        match self.step {
-            ActionStep::Folder => self.bound(result.child::<SyncedFolder, FolderError>()??),
-            ActionStep::Entry => {
-                let record = result.child::<SyncActionRecord, ActionError>()??;
-                Ok(Next::Done(record))
-            }
-            ActionStep::Listing => {
-                let (entries, next) =
-                    result.child::<(Vec<(String, SyncBase)>, Option<Key>), FolderError>()??;
-                self.pending = (entries.into_iter())
-                    .filter(|(_, base)| {
-                        matches!(
-                            base.entry,
-                            EntryState::Conflict { .. } | EntryState::PendingReplace { .. }
-                        )
-                    })
-                    .collect();
-                self.cursor = next;
-                self.next_pending()
-            }
-            ActionStep::Pending => {
-                match result.child::<SyncActionRecord, ActionError>()? {
-                    Ok(record) if record.outcome == ActionOutcome::Applied => self.applied += 1,
-                    Ok(_) | Err(_) => self.stale += 1,
-                }
-                self.next_pending()
-            }
-            ActionStep::Audit => {
-                row_written(result)?;
-                let record = self.record.take().ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(record))
-            }
-        }
-    }
-}
-
-/// The audit record of one action, with the id and time the run gives it.
-fn record_for(
-    input: &ApplyActionInput,
-    scope: ActionScope,
-    (action_id, at_ms): (Ulid, u64),
-) -> SyncActionRecord {
-    SyncActionRecord {
-        action_id,
-        folder_id: input.folder_id,
-        kind: input.kind,
-        scope,
-        actor: input.actor,
-        at_ms,
-        before: input.expected.as_ref().map(|expected| expected.blake3),
-        after: None,
-        outcome: ActionOutcome::Applied,
-        trashed_to: None,
-        entries: 1,
-    }
-}
-
-/// `rows` as a call whose failure reaches the action as an answer.
-fn write_call(rows: Vec<(&'static str, Key, aruna_core::types::Value)>) -> IoCall {
-    outside_call(IoCall::Write(rows))
-}
-
-fn row_written(result: IoResult) -> Result<(), ActionError> {
-    (outside_answer(result).and_then(IoResult::done)).map_err(|_| ActionError::Unavailable)
-}
-
-/// What the pending call of an action on one entry answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EntryStep {
-    Base,
-    Fetch,
-    Write,
-    Kept,
-    Armed,
-    Settled,
-    Removed,
-}
-
 /// Applies the owner's action to one entry.
 #[derive(Debug, PartialEq)]
 struct EntryActionOperation {
@@ -320,7 +278,89 @@ struct EntryActionOperation {
     ids: IdMint,
 }
 
+/// What the pending call of an action on one entry answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryStep {
+    Base,
+    Fetch,
+    Write,
+    Kept,
+    Armed,
+    Settled,
+    Removed,
+}
+
 type EntryTurn = Result<Next<SyncActionRecord>, ActionError>;
+
+impl Operation for EntryActionOperation {
+    type Output = SyncActionRecord;
+    type Error = ActionError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> EntryTurn {
+        let key = base_key(self.folder.folder_id, &self.relative);
+        Ok(Next::Call(outside_call(read_row(SYNC_BASE_KEYSPACE, key))))
+    }
+
+    fn next(&mut self, result: IoResult) -> EntryTurn {
+        match self.step {
+            EntryStep::Base => {
+                let row = outside_answer(result)
+                    .and_then(IoResult::value)
+                    .map_err(|_| ActionError::Unavailable)?;
+                let base = row.and_then(|bytes| SyncBase::from_bytes(&bytes).ok());
+                self.decide(base.ok_or(ActionError::NotFound)?)
+            }
+            EntryStep::Fetch => {
+                let fetched = result.child::<Blob, FetchError>()?;
+                self.write(fetched.map_err(|_| ActionError::RemoteUnavailable)?)
+            }
+            // Anything but the guarded write keeps the file and is audited as stale or failed.
+            EntryStep::Write => {
+                let outcome = result.child::<MaterializeOutcome, MaterializeError>()?;
+                let outcome = outcome.map_err(|_| ActionError::Unavailable)?;
+                let record = self.take_record()?;
+                Ok(Next::Done(SyncActionRecord {
+                    outcome: match outcome {
+                        MaterializeOutcome::Written | MaterializeOutcome::Copied { .. } => {
+                            ActionOutcome::Applied
+                        }
+                        MaterializeOutcome::Refused { .. } => ActionOutcome::Stale,
+                        MaterializeOutcome::Failed { message } => {
+                            ActionOutcome::Failed { reason: message }
+                        }
+                    },
+                    ..record
+                }))
+            }
+            EntryStep::Kept => {
+                row_written(result)?;
+                self.step = EntryStep::Armed;
+                let arm = ArmTimerOperation::new(TaskKey::DrainUploadOutbox);
+                Ok(Next::Call(IoCall::child(arm)))
+            }
+            EntryStep::Armed => {
+                result.child::<(), IoError>()?.ok();
+                Ok(Next::Done(self.take_record()?))
+            }
+            EntryStep::Settled => {
+                row_written(result)?;
+                Ok(Next::Done(self.take_record()?))
+            }
+            EntryStep::Removed => {
+                let removed = result.child::<SyncActionRecord, ActionError>()?;
+                Ok(Next::Done(removed.map_err(|_| ActionError::Unavailable)?))
+            }
+        }
+    }
+}
 
 impl EntryActionOperation {
     /// A fresh action id and the time of this step.
@@ -468,74 +508,34 @@ impl EntryActionOperation {
     }
 }
 
-impl Operation for EntryActionOperation {
-    type Output = SyncActionRecord;
-    type Error = ActionError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+/// The audit record of one action, with the id and time the run gives it.
+fn record_for(
+    input: &ApplyActionInput,
+    scope: ActionScope,
+    (action_id, at_ms): (Ulid, u64),
+) -> SyncActionRecord {
+    SyncActionRecord {
+        action_id,
+        folder_id: input.folder_id,
+        kind: input.kind,
+        scope,
+        actor: input.actor,
+        at_ms,
+        before: input.expected.as_ref().map(|expected| expected.blake3),
+        after: None,
+        outcome: ActionOutcome::Applied,
+        trashed_to: None,
+        entries: 1,
     }
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+/// `rows` as a call whose failure reaches the action as an answer.
+fn write_call(rows: Vec<(&'static str, Key, aruna_core::types::Value)>) -> IoCall {
+    outside_call(IoCall::Write(rows))
+}
 
-    fn first(&mut self) -> EntryTurn {
-        let key = base_key(self.folder.folder_id, &self.relative);
-        Ok(Next::Call(outside_call(read_row(SYNC_BASE_KEYSPACE, key))))
-    }
-
-    fn next(&mut self, result: IoResult) -> EntryTurn {
-        match self.step {
-            EntryStep::Base => {
-                let row = outside_answer(result)
-                    .and_then(IoResult::value)
-                    .map_err(|_| ActionError::Unavailable)?;
-                let base = row.and_then(|bytes| SyncBase::from_bytes(&bytes).ok());
-                self.decide(base.ok_or(ActionError::NotFound)?)
-            }
-            EntryStep::Fetch => {
-                let fetched = result.child::<Blob, FetchError>()?;
-                self.write(fetched.map_err(|_| ActionError::RemoteUnavailable)?)
-            }
-            // Anything but the guarded write keeps the file and is audited as stale or failed.
-            EntryStep::Write => {
-                let outcome = result.child::<MaterializeOutcome, MaterializeError>()?;
-                let outcome = outcome.map_err(|_| ActionError::Unavailable)?;
-                let record = self.take_record()?;
-                Ok(Next::Done(SyncActionRecord {
-                    outcome: match outcome {
-                        MaterializeOutcome::Written | MaterializeOutcome::Copied { .. } => {
-                            ActionOutcome::Applied
-                        }
-                        MaterializeOutcome::Refused { .. } => ActionOutcome::Stale,
-                        MaterializeOutcome::Failed { message } => {
-                            ActionOutcome::Failed { reason: message }
-                        }
-                    },
-                    ..record
-                }))
-            }
-            EntryStep::Kept => {
-                row_written(result)?;
-                self.step = EntryStep::Armed;
-                let arm = ArmTimerOperation::new(TaskKey::DrainUploadOutbox);
-                Ok(Next::Call(IoCall::child(arm)))
-            }
-            EntryStep::Armed => {
-                result.child::<(), IoError>()?.ok();
-                Ok(Next::Done(self.take_record()?))
-            }
-            EntryStep::Settled => {
-                row_written(result)?;
-                Ok(Next::Done(self.take_record()?))
-            }
-            EntryStep::Removed => {
-                let removed = result.child::<SyncActionRecord, ActionError>()?;
-                Ok(Next::Done(removed.map_err(|_| ActionError::Unavailable)?))
-            }
-        }
-    }
+fn row_written(result: IoResult) -> Result<(), ActionError> {
+    (outside_answer(result).and_then(IoResult::done)).map_err(|_| ActionError::Unavailable)
 }
 
 /// The bytes the last observation saw, which a bulk replace is guarded by. An

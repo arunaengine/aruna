@@ -34,76 +34,6 @@ pub const RECLAIM_SWEEP_RETRY: Duration = Duration::from_secs(60);
 
 const RECLAIM_PAGE_SIZE: usize = 128;
 
-/// When the sweep runs again after `outcome`, `None` for a failed run, with the retries and queue
-/// key it keeps, and whether it reached the end of the queue. A failing candidate climbs the
-/// retry ladder, so it cannot hold a one-minute rescan of the whole queue forever.
-pub fn reclaim_plan(outcome: Option<&ReclaimOutcome>, memory: &TimerMemory) -> (TimerPlan, bool) {
-    let plan = |after, memory| TimerPlan::keep(Some(after), memory);
-    let Some(outcome) = outcome else {
-        let (after, memory) = memory.next_retry(RECLAIM_SWEEP_RETRY, RECLAIM_SWEEP_AFTER);
-        return (plan(after, memory), false);
-    };
-    let cursor = outcome.next_start_after.as_ref().map(|key| key.to_vec());
-    let fresh = TimerMemory {
-        attempts: 0,
-        cursor: cursor.clone(),
-        ..TimerMemory::default()
-    };
-    match (outcome.capped, outcome.failed) {
-        (true, _) => (plan(RECLAIM_SWEEP_RETRY, fresh), false),
-        (false, 0) => (plan(RECLAIM_SWEEP_AFTER, fresh), true),
-        (false, _) => {
-            let (after, mut memory) = memory.next_retry(RECLAIM_SWEEP_RETRY, RECLAIM_SWEEP_AFTER);
-            memory.cursor = cursor;
-            (plan(after, memory), true)
-        }
-    }
-}
-
-/// One reclaim timer run: sweeps from the kept queue key and plans the next run. A sweep that
-/// reached the end of the queue hands the removal of emptied backends to the shell.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReclaimTimerOperation {
-    catalog: BackendCatalog,
-    now: SystemTime,
-    memory: TimerMemory,
-}
-
-impl ReclaimTimerOperation {
-    pub fn new(input: &TimerInput) -> Self {
-        Self {
-            catalog: input.routing.catalog.clone(),
-            now: SystemTime::UNIX_EPOCH + Duration::from_millis(input.now_ms),
-            memory: input.memory.clone(),
-        }
-    }
-}
-
-impl Operation for ReclaimTimerOperation {
-    type Output = TimerPlan;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<TimerPlan>, IoError> {
-        let start = self.memory.cursor.clone().map(Key::from);
-        let sweep = ReclaimSweepOperation::new(self.catalog.clone(), self.now, start);
-        Ok(Next::Call(IoCall::child(sweep)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<TimerPlan>, IoError> {
-        let swept = result.child::<ReclaimOutcome, ReclaimSweepError>()?;
-        if let Err(error) = &swept {
-            warn!(error = %error, "Failed to drain blob reclaim");
-        }
-        let (mut plan, drained) = reclaim_plan(swept.as_ref().ok(), &self.memory);
-        // Removal walks whole keyspaces too, so it only rides a sweep that reached the end of
-        // the queue, never the fast retries behind a backlog.
-        if drained {
-            plan.handoff = TimerHandoff::RemoveBackends;
-        }
-        Ok(Next::Done(plan))
-    }
-}
-
 /// Candidates one tick may drive. A longer queue is picked up at
 /// `RECLAIM_SWEEP_RETRY` rather than held against the task loop.
 pub(super) const RECLAIM_TICK_LIMIT: usize = 1024;
@@ -131,21 +61,19 @@ pub struct ReclaimOutcome {
     pub next_start_after: Option<Key>,
 }
 
-/// What the sweep looks at next, once the strategy of its backend is known.
-#[derive(Debug, PartialEq)]
-enum SweepItem {
-    Candidate(Key, ReclaimCandidateKey, ReclaimCandidate),
-    Pending(ArchiveKey),
-}
-
-#[derive(Debug, PartialEq)]
-enum SweepStep {
-    Queue,
-    Record(Ulid),
-    Reclaim(Option<Key>, BackendRef),
-    Stale,
-    Pending,
-    ReclaimPending,
+/// Queue depth for one backend, computed from the queues themselves so it can
+/// never drift. `truncated` reports that a scan hit its cap.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReclaimStatus {
+    pub pending_candidates: usize,
+    /// Physical deletes still owed to this backend. The drain runs on its own
+    /// timer, so a non-zero count is normal; `oldest_enqueued_at` is what says
+    /// whether the queue is moving.
+    pub queued_cleanups: usize,
+    /// Oldest of both queues: candidates by their stored enqueue time, queued
+    /// cleanups by the ULID they are keyed under.
+    pub oldest_enqueued_at: Option<SystemTime>,
+    pub truncated: bool,
 }
 
 type SweepTurn = Result<Next<ReclaimOutcome>, ReclaimSweepError>;
@@ -168,6 +96,54 @@ pub struct ReclaimSweepOperation {
     stale: Vec<Key>,
     item: Option<SweepItem>,
     pending: PrefixPages,
+}
+
+/// What the sweep looks at next, once the strategy of its backend is known.
+#[derive(Debug, PartialEq)]
+enum SweepItem {
+    Candidate(Key, ReclaimCandidateKey, ReclaimCandidate),
+    Pending(ArchiveKey),
+}
+
+#[derive(Debug, PartialEq)]
+enum SweepStep {
+    Queue,
+    Record(Ulid),
+    Reclaim(Option<Key>, BackendRef),
+    Stale,
+    Pending,
+    ReclaimPending,
+}
+
+impl Operation for ReclaimSweepOperation {
+    type Output = ReclaimOutcome;
+    type Error = ReclaimSweepError;
+
+    fn first(&mut self) -> SweepTurn {
+        self.read_queue()
+    }
+
+    fn next(&mut self, result: IoResult) -> SweepTurn {
+        match std::mem::replace(&mut self.step, SweepStep::Queue) {
+            SweepStep::Queue => {
+                let (rows, next) = result.page()?;
+                self.rows = rows.into();
+                self.more = next;
+                self.next_candidate()
+            }
+            SweepStep::Record(id) => self.record_read(id, result.value()?),
+            SweepStep::Reclaim(cursor, backend) => self.reclaimed(cursor, backend, result.child()?),
+            SweepStep::Stale => {
+                result.done()?;
+                self.after_page()
+            }
+            SweepStep::Pending => {
+                self.rows = self.pending.take(result)?.into();
+                self.next_pending()
+            }
+            SweepStep::ReclaimPending => self.pending_reclaimed(result.child()?),
+        }
+    }
 }
 
 impl ReclaimSweepOperation {
@@ -395,74 +371,48 @@ impl ReclaimSweepOperation {
     }
 }
 
-impl Operation for ReclaimSweepOperation {
-    type Output = ReclaimOutcome;
-    type Error = ReclaimSweepError;
+/// One reclaim timer run: sweeps from the kept queue key and plans the next run. A sweep that
+/// reached the end of the queue hands the removal of emptied backends to the shell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReclaimTimerOperation {
+    catalog: BackendCatalog,
+    now: SystemTime,
+    memory: TimerMemory,
+}
 
-    fn first(&mut self) -> SweepTurn {
-        self.read_queue()
+impl Operation for ReclaimTimerOperation {
+    type Output = TimerPlan;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<TimerPlan>, IoError> {
+        let start = self.memory.cursor.clone().map(Key::from);
+        let sweep = ReclaimSweepOperation::new(self.catalog.clone(), self.now, start);
+        Ok(Next::Call(IoCall::child(sweep)))
     }
 
-    fn next(&mut self, result: IoResult) -> SweepTurn {
-        match std::mem::replace(&mut self.step, SweepStep::Queue) {
-            SweepStep::Queue => {
-                let (rows, next) = result.page()?;
-                self.rows = rows.into();
-                self.more = next;
-                self.next_candidate()
-            }
-            SweepStep::Record(id) => self.record_read(id, result.value()?),
-            SweepStep::Reclaim(cursor, backend) => self.reclaimed(cursor, backend, result.child()?),
-            SweepStep::Stale => {
-                result.done()?;
-                self.after_page()
-            }
-            SweepStep::Pending => {
-                self.rows = self.pending.take(result)?.into();
-                self.next_pending()
-            }
-            SweepStep::ReclaimPending => self.pending_reclaimed(result.child()?),
+    fn next(&mut self, result: IoResult) -> Result<Next<TimerPlan>, IoError> {
+        let swept = result.child::<ReclaimOutcome, ReclaimSweepError>()?;
+        if let Err(error) = &swept {
+            warn!(error = %error, "Failed to drain blob reclaim");
+        }
+        let (mut plan, drained) = reclaim_plan(swept.as_ref().ok(), &self.memory);
+        // Removal walks whole keyspaces too, so it only rides a sweep that reached the end of
+        // the queue, never the fast retries behind a backlog.
+        if drained {
+            plan.handoff = TimerHandoff::RemoveBackends;
+        }
+        Ok(Next::Done(plan))
+    }
+}
+
+impl ReclaimTimerOperation {
+    pub fn new(input: &TimerInput) -> Self {
+        Self {
+            catalog: input.routing.catalog.clone(),
+            now: SystemTime::UNIX_EPOCH + Duration::from_millis(input.now_ms),
+            memory: input.memory.clone(),
         }
     }
-}
-
-fn decode_candidate(key: &Key, value: &[u8]) -> Option<(ReclaimCandidateKey, ReclaimCandidate)> {
-    match (
-        ReclaimCandidateKey::from_bytes(key.as_ref()),
-        ReclaimCandidate::from_bytes(value),
-    ) {
-        (Ok(key), Ok(candidate)) => Some((key, candidate)),
-        _ => {
-            warn!("Dropping undecodable reclaim candidate");
-            None
-        }
-    }
-}
-
-/// Queue depth for one backend, computed from the queues themselves so it can
-/// never drift. `truncated` reports that a scan hit its cap.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ReclaimStatus {
-    pub pending_candidates: usize,
-    /// Physical deletes still owed to this backend. The drain runs on its own
-    /// timer, so a non-zero count is normal; `oldest_enqueued_at` is what says
-    /// whether the queue is moving.
-    pub queued_cleanups: usize,
-    /// Oldest of both queues: candidates by their stored enqueue time, queued
-    /// cleanups by the ULID they are keyed under.
-    pub oldest_enqueued_at: Option<SystemTime>,
-    pub truncated: bool,
-}
-
-fn fold_oldest(oldest: &mut Option<SystemTime>, time: SystemTime) {
-    *oldest = Some(oldest.map_or(time, |current| current.min(time)));
-}
-
-/// Cleanup keys are generated ULIDs, so a row carries its own queue time.
-fn cleanup_time(key: &Key) -> Option<SystemTime> {
-    <[u8; 16]>::try_from(key.as_ref())
-        .ok()
-        .map(|bytes| Ulid::from_bytes(bytes).datetime())
 }
 
 const STATUS_SCAN_LIMIT: usize = 10_000;
@@ -479,6 +429,28 @@ pub struct BackendStatusOperation {
     backend: BackendRef,
     status: ReclaimStatus,
     candidates_read: bool,
+}
+
+impl Operation for BackendStatusOperation {
+    type Output = ReclaimStatus;
+    type Error = ReclaimSweepError;
+
+    fn first(&mut self) -> StatusTurn {
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_RECLAIM_KEYSPACE,
+            prefix: ReclaimCandidateKey::prefix(&self.backend).into(),
+            after: None,
+            limit: STATUS_SCAN_LIMIT,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> StatusTurn {
+        let (rows, next) = result.page()?;
+        match self.candidates_read {
+            true => self.cleanups(rows, next),
+            false => self.candidates(rows, next),
+        }
+    }
 }
 
 type StatusTurn = Result<Next<ReclaimStatus>, ReclaimSweepError>;
@@ -535,26 +507,54 @@ impl BackendStatusOperation {
     }
 }
 
-impl Operation for BackendStatusOperation {
-    type Output = ReclaimStatus;
-    type Error = ReclaimSweepError;
-
-    fn first(&mut self) -> StatusTurn {
-        Ok(Next::Call(IoCall::Page {
-            space: BLOB_RECLAIM_KEYSPACE,
-            prefix: ReclaimCandidateKey::prefix(&self.backend).into(),
-            after: None,
-            limit: STATUS_SCAN_LIMIT,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> StatusTurn {
-        let (rows, next) = result.page()?;
-        match self.candidates_read {
-            true => self.cleanups(rows, next),
-            false => self.candidates(rows, next),
+/// When the sweep runs again after `outcome`, `None` for a failed run, with the retries and queue
+/// key it keeps, and whether it reached the end of the queue. A failing candidate climbs the
+/// retry ladder, so it cannot hold a one-minute rescan of the whole queue forever.
+pub fn reclaim_plan(outcome: Option<&ReclaimOutcome>, memory: &TimerMemory) -> (TimerPlan, bool) {
+    let plan = |after, memory| TimerPlan::keep(Some(after), memory);
+    let Some(outcome) = outcome else {
+        let (after, memory) = memory.next_retry(RECLAIM_SWEEP_RETRY, RECLAIM_SWEEP_AFTER);
+        return (plan(after, memory), false);
+    };
+    let cursor = outcome.next_start_after.as_ref().map(|key| key.to_vec());
+    let fresh = TimerMemory {
+        attempts: 0,
+        cursor: cursor.clone(),
+        ..TimerMemory::default()
+    };
+    match (outcome.capped, outcome.failed) {
+        (true, _) => (plan(RECLAIM_SWEEP_RETRY, fresh), false),
+        (false, 0) => (plan(RECLAIM_SWEEP_AFTER, fresh), true),
+        (false, _) => {
+            let (after, mut memory) = memory.next_retry(RECLAIM_SWEEP_RETRY, RECLAIM_SWEEP_AFTER);
+            memory.cursor = cursor;
+            (plan(after, memory), true)
         }
     }
+}
+
+fn decode_candidate(key: &Key, value: &[u8]) -> Option<(ReclaimCandidateKey, ReclaimCandidate)> {
+    match (
+        ReclaimCandidateKey::from_bytes(key.as_ref()),
+        ReclaimCandidate::from_bytes(value),
+    ) {
+        (Ok(key), Ok(candidate)) => Some((key, candidate)),
+        _ => {
+            warn!("Dropping undecodable reclaim candidate");
+            None
+        }
+    }
+}
+
+fn fold_oldest(oldest: &mut Option<SystemTime>, time: SystemTime) {
+    *oldest = Some(oldest.map_or(time, |current| current.min(time)));
+}
+
+/// Cleanup keys are generated ULIDs, so a row carries its own queue time.
+fn cleanup_time(key: &Key) -> Option<SystemTime> {
+    <[u8; 16]>::try_from(key.as_ref())
+        .ok()
+        .map(|bytes| Ulid::from_bytes(bytes).datetime())
 }
 
 #[cfg(test)]

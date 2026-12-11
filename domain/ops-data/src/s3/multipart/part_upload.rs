@@ -42,18 +42,21 @@ use ulid::Ulid;
 /// transaction is contention, not a failed request. Each retry waits a jittered backoff.
 const CONFLICT_RETRIES: u8 = 8;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PartStep {
-    CheckFence,
-    ReadUpload,
-    ReadSaved,
-    WritePart,
-    Publish,
-    /// Waits out a lost record conflict before the next record transaction.
-    Backoff,
-    /// The record transaction answered with a failure, so no commit is in flight.
-    Refused,
-    Release,
+#[derive(Debug, PartialEq)]
+pub struct UploadPartInput {
+    pub bucket: String,
+    pub key: String,
+    pub upload_id: Ulid,
+    pub part_number: u16,
+    pub content_length: Option<u64>,
+    pub body: Option<BackendStream<Result<Bytes, StreamError>>>,
+    pub created_by: UserId,
+    pub expected_checksums: Vec<ExpectedChecksum>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UploadPartResult {
+    pub location: BackendLocation,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -109,31 +112,6 @@ impl From<UploadTargetError> for UploadPartError {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub struct UploadPartInput {
-    pub bucket: String,
-    pub key: String,
-    pub upload_id: Ulid,
-    pub part_number: u16,
-    pub content_length: Option<u64>,
-    pub body: Option<BackendStream<Result<Bytes, StreamError>>>,
-    pub created_by: UserId,
-    pub expected_checksums: Vec<ExpectedChecksum>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct UploadPartResult {
-    pub location: BackendLocation,
-}
-
-type PartTurn = Result<Next<UploadPartResult>, UploadPartError>;
-
-fn part_key(upload_id: Ulid, part_number: u16) -> Result<Key, ConversionError> {
-    Ok(MultipartPartKey::new(upload_id, part_number)
-        .to_bytes()?
-        .into())
-}
-
 /// Writes the part's bytes, then records them in a transaction of their own. Bytes no record
 /// owns are rolled back by `abort`; bytes a commit may own go to reconciliation.
 #[derive(Debug, PartialEq)]
@@ -154,6 +132,75 @@ pub struct UploadPartOperation {
     reconcile: Option<BackendLocation>,
     release: Option<Ulid>,
     finished: Option<UploadPartResult>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PartStep {
+    CheckFence,
+    ReadUpload,
+    ReadSaved,
+    WritePart,
+    Publish,
+    /// Waits out a lost record conflict before the next record transaction.
+    Backoff,
+    /// The record transaction answered with a failure, so no commit is in flight.
+    Refused,
+    Release,
+}
+
+type PartTurn = Result<Next<UploadPartResult>, UploadPartError>;
+
+impl Operation for UploadPartOperation {
+    type Output = UploadPartResult;
+    type Error = UploadPartError;
+
+    fn first(&mut self) -> PartTurn {
+        let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket));
+        self.call(PartStep::CheckFence, fence)
+    }
+
+    fn next(&mut self, result: IoResult) -> PartTurn {
+        match self.step {
+            PartStep::CheckFence => self.fence_checked(result.value()?),
+            PartStep::ReadUpload => self.upload_read(values::<4>(result)?),
+            PartStep::ReadSaved => self.write_piece(result.page()?.0),
+            PartStep::WritePart => self.write_finished(result.event()?),
+            PartStep::Publish => self.published(result.child::<(), UploadPartError>()?),
+            PartStep::Backoff => match result {
+                IoResult::Woke => self.publish(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            PartStep::Refused => Err(IoError::Unfinished.into()),
+            PartStep::Release => self.released(result.child::<(), StorageError>()?),
+        }
+    }
+
+    /// Rolls written bytes back, or leaves them to reconciliation when a commit may own them,
+    /// and releases their reservation, before the run ends.
+    fn abort(&mut self) -> Vec<IoCall> {
+        // The record transaction was cut off: its commit may have applied.
+        if self.step == PartStep::Publish
+            && let Some(location) = self.written_location.take()
+        {
+            self.release = Some(location.ulid);
+            self.reconcile = Some(location);
+        }
+        let mut calls = Vec::new();
+        if let Some(location) = self.reconcile.take() {
+            calls.extend(self.reconcile_row(location));
+        }
+        if let Some(location) = self.written_location.take() {
+            calls.push(IoCall::child(RollbackWrite::new(location)));
+        }
+        if let Some(id) = self.release.take() {
+            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
+        }
+        calls
+    }
 }
 
 impl UploadPartOperation {
@@ -456,80 +503,6 @@ impl UploadPartOperation {
     }
 }
 
-fn reconcile_work(location: BackendLocation, upload_id: Ulid, part_number: u16) -> BlobCleanupWork {
-    BlobCleanupWork::ReconcileWrite {
-        location,
-        owner: WriteOwner::UploadPart {
-            upload_id,
-            part_number,
-        },
-    }
-}
-
-impl Operation for UploadPartOperation {
-    type Output = UploadPartResult;
-    type Error = UploadPartError;
-
-    fn first(&mut self) -> PartTurn {
-        let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket));
-        self.call(PartStep::CheckFence, fence)
-    }
-
-    fn next(&mut self, result: IoResult) -> PartTurn {
-        match self.step {
-            PartStep::CheckFence => self.fence_checked(result.value()?),
-            PartStep::ReadUpload => self.upload_read(values::<4>(result)?),
-            PartStep::ReadSaved => self.write_piece(result.page()?.0),
-            PartStep::WritePart => self.write_finished(result.event()?),
-            PartStep::Publish => self.published(result.child::<(), UploadPartError>()?),
-            PartStep::Backoff => match result {
-                IoResult::Woke => self.publish(),
-                other => Err(IoError::Unexpected {
-                    expected: "IoResult::Woke",
-                    got: other.label(),
-                }
-                .into()),
-            },
-            PartStep::Refused => Err(IoError::Unfinished.into()),
-            PartStep::Release => self.released(result.child::<(), StorageError>()?),
-        }
-    }
-
-    /// Rolls written bytes back, or leaves them to reconciliation when a commit may own them,
-    /// and releases their reservation, before the run ends.
-    fn abort(&mut self) -> Vec<IoCall> {
-        // The record transaction was cut off: its commit may have applied.
-        if self.step == PartStep::Publish
-            && let Some(location) = self.written_location.take()
-        {
-            self.release = Some(location.ulid);
-            self.reconcile = Some(location);
-        }
-        let mut calls = Vec::new();
-        if let Some(location) = self.reconcile.take() {
-            calls.extend(self.reconcile_row(location));
-        }
-        if let Some(location) = self.written_location.take() {
-            calls.push(IoCall::child(RollbackWrite::new(location)));
-        }
-        if let Some(id) = self.release.take() {
-            calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
-        }
-        calls
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordStep {
-    Fence,
-    Backend,
-    Upload,
-    Existing,
-    Write,
-}
-
-type RecordTurn = Result<Next<()>, UploadPartError>;
-
 /// Records a written part in one transaction, with the row that reconciles its bytes and the
 /// cleanup of the part it replaces.
 #[derive(Debug, PartialEq)]
@@ -544,6 +517,52 @@ struct PartRecordWrite {
     backend_etag: Option<String>,
     piece: Option<PartPiece>,
     step: RecordStep,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecordStep {
+    Fence,
+    Backend,
+    Upload,
+    Existing,
+    Write,
+}
+
+type RecordTurn = Result<Next<()>, UploadPartError>;
+
+impl Operation for PartRecordWrite {
+    type Output = ();
+    type Error = UploadPartError;
+
+    fn first(&mut self) -> RecordTurn {
+        let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.bucket));
+        self.call(RecordStep::Fence, fence)
+    }
+
+    fn next(&mut self, result: IoResult) -> RecordTurn {
+        match self.step {
+            RecordStep::Fence => self.fence_checked(result.value()?),
+            RecordStep::Backend => self.backend_read(result.value()?),
+            RecordStep::Upload => self.upload_read(result.value()?),
+            RecordStep::Existing => self.existing_read(result.value()?),
+            RecordStep::Write => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl PartRecordWrite {
@@ -628,38 +647,19 @@ impl PartRecordWrite {
     }
 }
 
-impl Operation for PartRecordWrite {
-    type Output = ();
-    type Error = UploadPartError;
+fn part_key(upload_id: Ulid, part_number: u16) -> Result<Key, ConversionError> {
+    Ok(MultipartPartKey::new(upload_id, part_number)
+        .to_bytes()?
+        .into())
+}
 
-    fn first(&mut self) -> RecordTurn {
-        let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.bucket));
-        self.call(RecordStep::Fence, fence)
-    }
-
-    fn next(&mut self, result: IoResult) -> RecordTurn {
-        match self.step {
-            RecordStep::Fence => self.fence_checked(result.value()?),
-            RecordStep::Backend => self.backend_read(result.value()?),
-            RecordStep::Upload => self.upload_read(result.value()?),
-            RecordStep::Existing => self.existing_read(result.value()?),
-            RecordStep::Write => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+fn reconcile_work(location: BackendLocation, upload_id: Ulid, part_number: u16) -> BlobCleanupWork {
+    BlobCleanupWork::ReconcileWrite {
+        location,
+        owner: WriteOwner::UploadPart {
+            upload_id,
+            part_number,
+        },
     }
 }
 

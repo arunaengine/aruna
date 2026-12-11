@@ -32,6 +32,24 @@ const HOLDER_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 type QueryTurn = Result<Next<MetadataQueryExecution>, MetadataApiError>;
 
+/// Queries one live, readable document. A local query answers from this node; otherwise the
+/// document's replicas are asked one after the other, this node first when it holds one, and
+/// the first answer wins. A refusal is kept for when no replica answers.
+#[derive(Debug, PartialEq)]
+pub struct DocumentQueryOperation {
+    realm_id: RealmId,
+    local_node: NodeId,
+    request: DocumentQueryRequest,
+    stage: QueryStage,
+    record: Option<MetadataRegistryRecord>,
+    role: LocalRole,
+    holders: VecDeque<NodeId>,
+    remote_auth: Option<AuthToken>,
+    config_digest: [u8; 32],
+    stats: MetadataFanoutStats,
+    auth_error: Option<MetadataApiError>,
+}
+
 #[derive(Debug, PartialEq)]
 enum QueryStage {
     Record,
@@ -54,22 +72,63 @@ enum LocalRole {
     Replica,
 }
 
-/// Queries one live, readable document. A local query answers from this node; otherwise the
-/// document's replicas are asked one after the other, this node first when it holds one, and
-/// the first answer wins. A refusal is kept for when no replica answers.
-#[derive(Debug, PartialEq)]
-pub struct DocumentQueryOperation {
-    realm_id: RealmId,
-    local_node: NodeId,
-    request: DocumentQueryRequest,
-    stage: QueryStage,
-    record: Option<MetadataRegistryRecord>,
-    role: LocalRole,
-    holders: VecDeque<NodeId>,
-    remote_auth: Option<AuthToken>,
-    config_digest: [u8; 32],
-    stats: MetadataFanoutStats,
-    auth_error: Option<MetadataApiError>,
+impl Operation for DocumentQueryOperation {
+    type Output = MetadataQueryExecution;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> QueryTurn {
+        ensure_query_form(&self.request.query)?;
+        let record = LiveRecordOperation::new(self.request.document_id);
+        Ok(Next::Call(IoCall::child(record)))
+    }
+
+    fn next(&mut self, result: IoResult) -> QueryTurn {
+        match self.stage {
+            QueryStage::Record => {
+                let record =
+                    result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
+                let record = record.ok_or(MetadataApiError::NotFound)?;
+                let auth = self.request.auth.clone();
+                let readable = RecordReadableOperation::new(self.realm_id, auth, record.clone());
+                self.record = Some(record);
+                self.stage = QueryStage::Readable;
+                Ok(Next::Call(IoCall::child(readable)))
+            }
+            QueryStage::Readable => {
+                result.child::<(), MetadataApiError>()??;
+                if self.request.mode == Some(ApiQueryMode::Local) {
+                    return self.materialized(LocalRole::Only);
+                }
+                self.stage = QueryStage::Config;
+                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+                    self.realm_id,
+                ))))
+            }
+            QueryStage::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
+                Ok(config) => self.configured(config),
+                Err(_) if self.request.allow_partial => self.materialized(LocalRole::Fallback),
+                Err(_) => Err(MetadataApiError::ServiceUnavailable),
+            },
+            QueryStage::Materialized => match (materialized(result), &self.role) {
+                (Ok(()), _) => self.local_query(),
+                (Err(_), LocalRole::Replica) => {
+                    self.answered(self.local_node, Err(MetadataReadError::Unavailable))
+                }
+                (Err(error), _) => Err(error),
+            },
+            QueryStage::Local => {
+                let answer = queried(result);
+                self.local_answer(answer)
+            }
+            QueryStage::Remote(holder) => {
+                let answer = match peer_reply(holder, result)? {
+                    Ok(MetadataTransportMessage::DocumentQueryResults { result }) => result,
+                    _ => Err(MetadataReadError::Unavailable),
+                };
+                self.answered(holder, answer)
+            }
+        }
+    }
 }
 
 impl DocumentQueryOperation {
@@ -222,65 +281,6 @@ fn queried(result: IoResult) -> Result<MetadataQueryResults, MetadataApiError> {
     result
         .child::<MetadataQueryResults, MetadataError>()?
         .map_err(map_query_error)
-}
-
-impl Operation for DocumentQueryOperation {
-    type Output = MetadataQueryExecution;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> QueryTurn {
-        ensure_query_form(&self.request.query)?;
-        let record = LiveRecordOperation::new(self.request.document_id);
-        Ok(Next::Call(IoCall::child(record)))
-    }
-
-    fn next(&mut self, result: IoResult) -> QueryTurn {
-        match self.stage {
-            QueryStage::Record => {
-                let record =
-                    result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
-                let record = record.ok_or(MetadataApiError::NotFound)?;
-                let auth = self.request.auth.clone();
-                let readable = RecordReadableOperation::new(self.realm_id, auth, record.clone());
-                self.record = Some(record);
-                self.stage = QueryStage::Readable;
-                Ok(Next::Call(IoCall::child(readable)))
-            }
-            QueryStage::Readable => {
-                result.child::<(), MetadataApiError>()??;
-                if self.request.mode == Some(ApiQueryMode::Local) {
-                    return self.materialized(LocalRole::Only);
-                }
-                self.stage = QueryStage::Config;
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.realm_id,
-                ))))
-            }
-            QueryStage::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
-                Ok(config) => self.configured(config),
-                Err(_) if self.request.allow_partial => self.materialized(LocalRole::Fallback),
-                Err(_) => Err(MetadataApiError::ServiceUnavailable),
-            },
-            QueryStage::Materialized => match (materialized(result), &self.role) {
-                (Ok(()), _) => self.local_query(),
-                (Err(_), LocalRole::Replica) => {
-                    self.answered(self.local_node, Err(MetadataReadError::Unavailable))
-                }
-                (Err(error), _) => Err(error),
-            },
-            QueryStage::Local => {
-                let answer = queried(result);
-                self.local_answer(answer)
-            }
-            QueryStage::Remote(holder) => {
-                let answer = match peer_reply(holder, result)? {
-                    Ok(MetadataTransportMessage::DocumentQueryResults { result }) => result,
-                    _ => Err(MetadataReadError::Unavailable),
-                };
-                self.answered(holder, answer)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
