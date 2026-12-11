@@ -31,85 +31,6 @@ use super::reads::read_bound;
 use super::{BindFolderInput, FolderChange, FolderError, RealmBucketInput, UpdateFolderOperation};
 use aruna_core::structs::synced_folder::folder_bucket;
 
-type RemoteError = ReconcileFolderError;
-
-fn owner_auth(user_id: aruna_core::user::id::UserId, realm_id: RealmId) -> AuthContext {
-    AuthContext::new(user_id, realm_id)
-}
-
-fn remote_call(node: NodeId, message: &MetadataTransportMessage) -> Result<IoCall, RemoteError> {
-    peer_call(node, message).map_err(RemoteError::Unreachable)
-}
-
-fn remote_answer(result: IoResult) -> Result<MetadataTransportMessage, RemoteError> {
-    if no_peer_transport(&result) {
-        return Err(RemoteError::Unavailable);
-    }
-    peer_answer(result)?.map_err(RemoteError::Unreachable)
-}
-
-fn unexpected_reply(other: &MetadataTransportMessage) -> RemoteError {
-    let kind = transport_message_kind(other);
-    RemoteError::Unreachable(format!("unexpected metadata response: {kind}"))
-}
-
-fn arm_folders() -> IoCall {
-    IoCall::child(ArmTimerOperation::new(TaskKey::ReconcileSyncedFolders))
-}
-
-fn map_remote_error(error: RemoteError, remote: &RemoteBinding) -> FolderError {
-    match error {
-        RemoteError::Refused(SyncRefusal::NotFound) => FolderError::RemoteBucketMissing {
-            node: remote.node_id,
-            bucket: remote.bucket.clone(),
-        },
-        RemoteError::Refused(SyncRefusal::Unauthorized | SyncRefusal::Forbidden) => {
-            FolderError::RemoteForbidden {
-                bucket: remote.bucket.clone(),
-            }
-        }
-        RemoteError::Refused(SyncRefusal::Invalid(reason)) => FolderError::RemoteBucketConflict {
-            bucket: remote.bucket.clone(),
-            reason,
-        },
-        RemoteError::Unreachable(reason) => FolderError::RemoteUnreachable {
-            node: remote.node_id,
-            reason,
-        },
-        RemoteError::Refused(refusal) => FolderError::RemoteUnreachable {
-            node: remote.node_id,
-            reason: format!("{refusal:?}"),
-        },
-        RemoteError::Unavailable | RemoteError::Sweep(_) | RemoteError::Decide(_) => {
-            FolderError::Unavailable
-        }
-    }
-}
-
-/// Whether two roots are the same directory or one contains the other. The comparison is
-/// textual: a folder is bound by the path the owner gave.
-pub(super) fn overlaps(left: &str, right: &str) -> bool {
-    let left = left.trim_end_matches('/');
-    let right = right.trim_end_matches('/');
-    left == right
-        || right.starts_with(&format!("{left}/"))
-        || left.starts_with(&format!("{right}/"))
-}
-
-/// The count, overlap and bucket checks a new folder must pass against the bound ones.
-fn admit(bound: &[SyncedFolder], folder: &SyncedFolder) -> Result<(), FolderError> {
-    if bound.len() >= MAX_SYNCED_FOLDERS {
-        return Err(FolderError::TooManyFolders(MAX_SYNCED_FOLDERS));
-    }
-    if let Some(existing) = (bound.iter()).find(|bound| overlaps(&bound.root, &folder.root)) {
-        return Err(FolderError::RootOverlaps(existing.root.clone()));
-    }
-    if (bound.iter()).any(|bound| bound.local_bucket == folder.local_bucket) {
-        return Err(FolderError::BucketBound(folder.local_bucket.clone()));
-    }
-    Ok(())
-}
-
 /// Reserves a folder for a directory and answers before the directory is walked. The caller
 /// then finishes the binding, and the first reconcile pass observes the directory.
 pub fn bind_folder(input: BindFolderInput) -> BindFolderOperation {
@@ -141,20 +62,20 @@ pub fn bind_folder(input: BindFolderInput) -> BindFolderOperation {
     }
 }
 
-/// What the pending call of a bind answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BindStep {
-    Root,
-    Node,
-    Reserve,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct BindFolderOperation {
     realm_id: RealmId,
     folder: SyncedFolder,
     step: BindStep,
     now_ms: u64,
+}
+
+/// What the pending call of a bind answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BindStep {
+    Root,
+    Node,
+    Reserve,
 }
 
 impl Operation for BindFolderOperation {
@@ -202,25 +123,6 @@ pub(super) struct ReserveBindingOperation {
     writing: bool,
 }
 
-impl ReserveBindingOperation {
-    pub(super) fn new(folder: SyncedFolder) -> Self {
-        Self {
-            folder,
-            bound: Vec::new(),
-            writing: false,
-        }
-    }
-
-    fn page(after: Option<Key>) -> Next<()> {
-        Next::Call(IoCall::Page {
-            space: SYNCED_FOLDER_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after,
-            limit: MAX_SYNCED_FOLDERS,
-        })
-    }
-}
-
 impl Operation for ReserveBindingOperation {
     type Output = ();
     type Error = FolderError;
@@ -252,17 +154,30 @@ impl Operation for ReserveBindingOperation {
     }
 }
 
+impl ReserveBindingOperation {
+    pub(super) fn new(folder: SyncedFolder) -> Self {
+        Self {
+            folder,
+            bound: Vec::new(),
+            writing: false,
+        }
+    }
+
+    fn page(after: Option<Key>) -> Next<()> {
+        Next::Call(IoCall::Page {
+            space: SYNCED_FOLDER_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after,
+            limit: MAX_SYNCED_FOLDERS,
+        })
+    }
+}
+
 /// Refuses a node that cannot hold realm buckets, such as this computer.
 #[derive(Debug, PartialEq)]
 struct EnsureRealmOperation {
     realm_id: RealmId,
     node_id: NodeId,
-}
-
-impl EnsureRealmOperation {
-    fn new(realm_id: RealmId, node_id: NodeId) -> Self {
-        Self { realm_id, node_id }
-    }
 }
 
 impl Operation for EnsureRealmOperation {
@@ -285,92 +200,9 @@ impl Operation for EnsureRealmOperation {
     }
 }
 
-/// One page of the versions under a prefix, served by a realm node with the owner's authority.
-#[derive(Debug, PartialEq)]
-pub(in crate::device::sync) struct RequestVersionsOperation {
-    node_id: NodeId,
-    auth: AuthContext,
-    bucket: String,
-    prefix: String,
-    cursor: Option<aruna_core::structs::synced_folder::SyncListCursor>,
-    limit: SyncPageLimit,
-}
-
-impl RequestVersionsOperation {
-    pub(in crate::device::sync) fn new(
-        (remote, auth): (&RemoteBinding, AuthContext),
-        cursor: Option<aruna_core::structs::synced_folder::SyncListCursor>,
-        limit: SyncPageLimit,
-    ) -> Self {
-        Self {
-            node_id: remote.node_id,
-            auth,
-            bucket: remote.bucket.clone(),
-            prefix: remote.prefix.clone(),
-            cursor,
-            limit,
-        }
-    }
-}
-
-impl Operation for RequestVersionsOperation {
-    type Output = SyncVersionPage;
-    type Error = RemoteError;
-
-    fn first(&mut self) -> Result<Next<SyncVersionPage>, RemoteError> {
-        let message = MetadataTransportMessage::ForwardListVersions {
-            auth_token: AuthToken::internal(self.auth.clone()),
-            bucket: self.bucket.clone(),
-            prefix: self.prefix.clone(),
-            cursor: self.cursor.clone(),
-            limit: self.limit,
-        };
-        Ok(Next::Call(remote_call(self.node_id, &message)?))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<SyncVersionPage>, RemoteError> {
-        match remote_answer(result)? {
-            MetadataTransportMessage::ForwardedVersions { result: Ok(page) } => {
-                Ok(Next::Done(page))
-            }
-            MetadataTransportMessage::ForwardedVersions {
-                result: Err(refusal),
-            } => Err(RemoteError::Refused(refusal)),
-            other => Err(unexpected_reply(&other)),
-        }
-    }
-}
-
-/// Creates the remote bucket of a binding. The realm node accepts a bucket of the same group
-/// that already exists, so creating again is safe.
-#[derive(Debug, PartialEq)]
-struct ForwardCreateOperation {
-    auth: AuthContext,
-    remote: RemoteBinding,
-    group_id: GroupId,
-}
-
-impl Operation for ForwardCreateOperation {
-    type Output = ();
-    type Error = RemoteError;
-
-    fn first(&mut self) -> Result<Next<()>, RemoteError> {
-        let message = MetadataTransportMessage::ForwardCreateBucket {
-            auth_token: AuthToken::internal(self.auth.clone()),
-            bucket: self.remote.bucket.clone(),
-            group_id: self.group_id,
-        };
-        Ok(Next::Call(remote_call(self.remote.node_id, &message)?))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, RemoteError> {
-        match remote_answer(result)? {
-            MetadataTransportMessage::ForwardedBucketCreated { result } => {
-                result.map_err(RemoteError::Refused)?;
-                Ok(Next::Done(()))
-            }
-            other => Err(unexpected_reply(&other)),
-        }
+impl EnsureRealmOperation {
+    fn new(realm_id: RealmId, node_id: NodeId) -> Self {
+        Self { realm_id, node_id }
     }
 }
 
@@ -387,27 +219,6 @@ pub fn create_realm_bucket(input: RealmBucketInput) -> CreateRealmOperation {
 pub struct CreateRealmOperation {
     input: RealmBucketInput,
     asking: bool,
-}
-
-impl CreateRealmOperation {
-    fn remote(&self) -> RemoteBinding {
-        RemoteBinding {
-            node_id: self.input.node_id,
-            bucket: self.input.bucket.clone(),
-            prefix: String::new(),
-        }
-    }
-
-    /// The node decides existence inside its create transaction, so concurrent creates cannot
-    /// both succeed.
-    fn created(&self, result: IoResult) -> Result<bool, RemoteError> {
-        match remote_answer(result)? {
-            MetadataTransportMessage::ForwardedNewBucket { result } => {
-                result.map_err(RemoteError::Refused)
-            }
-            other => Err(unexpected_reply(&other)),
-        }
-    }
 }
 
 impl Operation for CreateRealmOperation {
@@ -442,6 +253,27 @@ impl Operation for CreateRealmOperation {
                 node: remote.node_id,
                 bucket: remote.bucket,
             }),
+        }
+    }
+}
+
+impl CreateRealmOperation {
+    fn remote(&self) -> RemoteBinding {
+        RemoteBinding {
+            node_id: self.input.node_id,
+            bucket: self.input.bucket.clone(),
+            prefix: String::new(),
+        }
+    }
+
+    /// The node decides existence inside its create transaction, so concurrent creates cannot
+    /// both succeed.
+    fn created(&self, result: IoResult) -> Result<bool, RemoteError> {
+        match remote_answer(result)? {
+            MetadataTransportMessage::ForwardedNewBucket { result } => {
+                result.map_err(RemoteError::Refused)
+            }
+            other => Err(unexpected_reply(&other)),
         }
     }
 }
@@ -492,6 +324,15 @@ pub fn finish_binding(folder_id: Ulid) -> FinishBindingOperation {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub struct FinishBindingOperation {
+    folder_id: Ulid,
+    step: FinishStep,
+    folder: Option<SyncedFolder>,
+    failure: Option<FolderError>,
+    now_ms: u64,
+}
+
 /// What the pending call of finishing a binding answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FinishStep {
@@ -504,81 +345,7 @@ enum FinishStep {
     Note,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct FinishBindingOperation {
-    folder_id: Ulid,
-    step: FinishStep,
-    folder: Option<SyncedFolder>,
-    failure: Option<FolderError>,
-    now_ms: u64,
-}
-
 type FinishTurn = Result<Next<SyncedFolder>, FolderError>;
-
-impl FinishBindingOperation {
-    fn folder(&self) -> Result<&SyncedFolder, IoError> {
-        self.folder.as_ref().ok_or(IoError::Unfinished)
-    }
-
-    fn auth(&self) -> Result<AuthContext, IoError> {
-        let owner = self.folder()?.created_by;
-        Ok(owner_auth(owner, owner.realm_id))
-    }
-
-    fn create_bucket(&mut self) -> FinishTurn {
-        let folder = self.folder()?;
-        let create = ForwardCreateOperation {
-            auth: self.auth()?,
-            remote: folder.remote.clone(),
-            group_id: folder.group_id,
-        };
-        self.step = FinishStep::Remote;
-        Ok(Next::Call(IoCall::child(create)))
-    }
-
-    fn check_bucket(&mut self) -> FinishTurn {
-        let auth = self.auth()?;
-        let remote = &self.folder()?.remote;
-        let page = SyncPageLimit::new(1);
-        let list = RequestVersionsOperation::new((remote, auth), None, page);
-        self.step = FinishStep::Remote;
-        Ok(Next::Call(IoCall::child(list)))
-    }
-
-    fn change(&mut self, change: FolderChange, step: FinishStep) -> FinishTurn {
-        self.step = step;
-        let update = UpdateFolderOperation::new(self.folder_id, change);
-        Ok(Next::Call(IoCall::child(update)))
-    }
-
-    fn settled(&mut self, remote: Result<(), FolderError>) -> FinishTurn {
-        match remote {
-            Ok(()) => self.change(FolderChange::Activate, FinishStep::Activate),
-            Err(
-                error @ (FolderError::RemoteBucketMissing { .. }
-                | FolderError::RemoteForbidden { .. }
-                | FolderError::RemoteBucketConflict { .. }),
-            ) => {
-                self.failure = Some(error);
-                self.step = FinishStep::Drop;
-                let drop = DropBindingOperation::new(self.folder_id);
-                Ok(Next::Call(IoCall::child(drop)))
-            }
-            Err(error) => {
-                let note = FolderChange::NoteError {
-                    reason: error.to_string(),
-                    at_ms: self.now_ms,
-                };
-                self.failure = Some(error);
-                self.change(note, FinishStep::Note)
-            }
-        }
-    }
-
-    fn failed(&mut self) -> FinishTurn {
-        Err(self.failure.take().unwrap_or(FolderError::Unavailable))
-    }
-}
 
 impl Operation for FinishBindingOperation {
     type Output = SyncedFolder;
@@ -655,20 +422,165 @@ impl Operation for FinishBindingOperation {
     }
 }
 
+impl FinishBindingOperation {
+    fn folder(&self) -> Result<&SyncedFolder, IoError> {
+        self.folder.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    fn auth(&self) -> Result<AuthContext, IoError> {
+        let owner = self.folder()?.created_by;
+        Ok(owner_auth(owner, owner.realm_id))
+    }
+
+    fn create_bucket(&mut self) -> FinishTurn {
+        let folder = self.folder()?;
+        let create = ForwardCreateOperation {
+            auth: self.auth()?,
+            remote: folder.remote.clone(),
+            group_id: folder.group_id,
+        };
+        self.step = FinishStep::Remote;
+        Ok(Next::Call(IoCall::child(create)))
+    }
+
+    fn check_bucket(&mut self) -> FinishTurn {
+        let auth = self.auth()?;
+        let remote = &self.folder()?.remote;
+        let page = SyncPageLimit::new(1);
+        let list = RequestVersionsOperation::new((remote, auth), None, page);
+        self.step = FinishStep::Remote;
+        Ok(Next::Call(IoCall::child(list)))
+    }
+
+    fn change(&mut self, change: FolderChange, step: FinishStep) -> FinishTurn {
+        self.step = step;
+        let update = UpdateFolderOperation::new(self.folder_id, change);
+        Ok(Next::Call(IoCall::child(update)))
+    }
+
+    fn settled(&mut self, remote: Result<(), FolderError>) -> FinishTurn {
+        match remote {
+            Ok(()) => self.change(FolderChange::Activate, FinishStep::Activate),
+            Err(
+                error @ (FolderError::RemoteBucketMissing { .. }
+                | FolderError::RemoteForbidden { .. }
+                | FolderError::RemoteBucketConflict { .. }),
+            ) => {
+                self.failure = Some(error);
+                self.step = FinishStep::Drop;
+                let drop = DropBindingOperation::new(self.folder_id);
+                Ok(Next::Call(IoCall::child(drop)))
+            }
+            Err(error) => {
+                let note = FolderChange::NoteError {
+                    reason: error.to_string(),
+                    at_ms: self.now_ms,
+                };
+                self.failure = Some(error);
+                self.change(note, FinishStep::Note)
+            }
+        }
+    }
+
+    fn failed(&mut self) -> FinishTurn {
+        Err(self.failure.take().unwrap_or(FolderError::Unavailable))
+    }
+}
+
+/// Creates the remote bucket of a binding. The realm node accepts a bucket of the same group
+/// that already exists, so creating again is safe.
+#[derive(Debug, PartialEq)]
+struct ForwardCreateOperation {
+    auth: AuthContext,
+    remote: RemoteBinding,
+    group_id: GroupId,
+}
+
+impl Operation for ForwardCreateOperation {
+    type Output = ();
+    type Error = RemoteError;
+
+    fn first(&mut self) -> Result<Next<()>, RemoteError> {
+        let message = MetadataTransportMessage::ForwardCreateBucket {
+            auth_token: AuthToken::internal(self.auth.clone()),
+            bucket: self.remote.bucket.clone(),
+            group_id: self.group_id,
+        };
+        Ok(Next::Call(remote_call(self.remote.node_id, &message)?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, RemoteError> {
+        match remote_answer(result)? {
+            MetadataTransportMessage::ForwardedBucketCreated { result } => {
+                result.map_err(RemoteError::Refused)?;
+                Ok(Next::Done(()))
+            }
+            other => Err(unexpected_reply(&other)),
+        }
+    }
+}
+
+/// One page of the versions under a prefix, served by a realm node with the owner's authority.
+#[derive(Debug, PartialEq)]
+pub(in crate::device::sync) struct RequestVersionsOperation {
+    node_id: NodeId,
+    auth: AuthContext,
+    bucket: String,
+    prefix: String,
+    cursor: Option<aruna_core::structs::synced_folder::SyncListCursor>,
+    limit: SyncPageLimit,
+}
+
+impl Operation for RequestVersionsOperation {
+    type Output = SyncVersionPage;
+    type Error = RemoteError;
+
+    fn first(&mut self) -> Result<Next<SyncVersionPage>, RemoteError> {
+        let message = MetadataTransportMessage::ForwardListVersions {
+            auth_token: AuthToken::internal(self.auth.clone()),
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+            cursor: self.cursor.clone(),
+            limit: self.limit,
+        };
+        Ok(Next::Call(remote_call(self.node_id, &message)?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<SyncVersionPage>, RemoteError> {
+        match remote_answer(result)? {
+            MetadataTransportMessage::ForwardedVersions { result: Ok(page) } => {
+                Ok(Next::Done(page))
+            }
+            MetadataTransportMessage::ForwardedVersions {
+                result: Err(refusal),
+            } => Err(RemoteError::Refused(refusal)),
+            other => Err(unexpected_reply(&other)),
+        }
+    }
+}
+
+impl RequestVersionsOperation {
+    pub(in crate::device::sync) fn new(
+        (remote, auth): (&RemoteBinding, AuthContext),
+        cursor: Option<aruna_core::structs::synced_folder::SyncListCursor>,
+        limit: SyncPageLimit,
+    ) -> Self {
+        Self {
+            node_id: remote.node_id,
+            auth,
+            bucket: remote.bucket.clone(),
+            prefix: remote.prefix.clone(),
+            cursor,
+            limit,
+        }
+    }
+}
+
 /// Removes a binding the realm refused, unless it changed meanwhile.
 #[derive(Debug, PartialEq)]
 struct DropBindingOperation {
     folder_id: Ulid,
     deleting: bool,
-}
-
-impl DropBindingOperation {
-    fn new(folder_id: Ulid) -> Self {
-        Self {
-            folder_id,
-            deleting: false,
-        }
-    }
 }
 
 impl Operation for DropBindingOperation {
@@ -699,6 +611,94 @@ impl Operation for DropBindingOperation {
         let row = (SYNCED_FOLDER_KEYSPACE, folder_key(self.folder_id));
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
+}
+
+impl DropBindingOperation {
+    fn new(folder_id: Ulid) -> Self {
+        Self {
+            folder_id,
+            deleting: false,
+        }
+    }
+}
+
+type RemoteError = ReconcileFolderError;
+
+/// The count, overlap and bucket checks a new folder must pass against the bound ones.
+fn admit(bound: &[SyncedFolder], folder: &SyncedFolder) -> Result<(), FolderError> {
+    if bound.len() >= MAX_SYNCED_FOLDERS {
+        return Err(FolderError::TooManyFolders(MAX_SYNCED_FOLDERS));
+    }
+    if let Some(existing) = (bound.iter()).find(|bound| overlaps(&bound.root, &folder.root)) {
+        return Err(FolderError::RootOverlaps(existing.root.clone()));
+    }
+    if (bound.iter()).any(|bound| bound.local_bucket == folder.local_bucket) {
+        return Err(FolderError::BucketBound(folder.local_bucket.clone()));
+    }
+    Ok(())
+}
+
+/// Whether two roots are the same directory or one contains the other. The comparison is
+/// textual: a folder is bound by the path the owner gave.
+pub(super) fn overlaps(left: &str, right: &str) -> bool {
+    let left = left.trim_end_matches('/');
+    let right = right.trim_end_matches('/');
+    left == right
+        || right.starts_with(&format!("{left}/"))
+        || left.starts_with(&format!("{right}/"))
+}
+
+fn map_remote_error(error: RemoteError, remote: &RemoteBinding) -> FolderError {
+    match error {
+        RemoteError::Refused(SyncRefusal::NotFound) => FolderError::RemoteBucketMissing {
+            node: remote.node_id,
+            bucket: remote.bucket.clone(),
+        },
+        RemoteError::Refused(SyncRefusal::Unauthorized | SyncRefusal::Forbidden) => {
+            FolderError::RemoteForbidden {
+                bucket: remote.bucket.clone(),
+            }
+        }
+        RemoteError::Refused(SyncRefusal::Invalid(reason)) => FolderError::RemoteBucketConflict {
+            bucket: remote.bucket.clone(),
+            reason,
+        },
+        RemoteError::Unreachable(reason) => FolderError::RemoteUnreachable {
+            node: remote.node_id,
+            reason,
+        },
+        RemoteError::Refused(refusal) => FolderError::RemoteUnreachable {
+            node: remote.node_id,
+            reason: format!("{refusal:?}"),
+        },
+        RemoteError::Unavailable | RemoteError::Sweep(_) | RemoteError::Decide(_) => {
+            FolderError::Unavailable
+        }
+    }
+}
+
+fn owner_auth(user_id: aruna_core::user::id::UserId, realm_id: RealmId) -> AuthContext {
+    AuthContext::new(user_id, realm_id)
+}
+
+fn remote_call(node: NodeId, message: &MetadataTransportMessage) -> Result<IoCall, RemoteError> {
+    peer_call(node, message).map_err(RemoteError::Unreachable)
+}
+
+fn remote_answer(result: IoResult) -> Result<MetadataTransportMessage, RemoteError> {
+    if no_peer_transport(&result) {
+        return Err(RemoteError::Unavailable);
+    }
+    peer_answer(result)?.map_err(RemoteError::Unreachable)
+}
+
+fn unexpected_reply(other: &MetadataTransportMessage) -> RemoteError {
+    let kind = transport_message_kind(other);
+    RemoteError::Unreachable(format!("unexpected metadata response: {kind}"))
+}
+
+fn arm_folders() -> IoCall {
+    IoCall::child(ArmTimerOperation::new(TaskKey::ReconcileSyncedFolders))
 }
 
 #[cfg(test)]
