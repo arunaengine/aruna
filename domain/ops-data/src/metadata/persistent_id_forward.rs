@@ -44,367 +44,8 @@ use aruna_ops_identity::forward::routing::{ForwardHoldersOperation, HolderWriteE
 use aruna_ops_identity::forward::transport::reject;
 use aruna_ops_identity::realm::load_config::config_unavailable;
 
-/// The one node that owns a document's PID state: rank-0 holder of the placement
-/// derived from the structured id, never the registry row (a delete removes it
-/// while the mapping must survive for a permanent 410). All nodes derive the same.
-pub fn pid_authority_node(
-    config: &RealmConfigDocument,
-    realm_id: RealmId,
-    document_id: Ulid,
-) -> Option<NodeId> {
-    let placement = resolve_metadata_id(config, realm_id, None, document_id).ok()?;
-    resolve_shard_holders(config, &placement).first().copied()
-}
-
-/// True only when the id provably names no metadata placement of this realm: it is no
-/// structured id, or its binding has another class or realm. Unknown, conflicting or partial
-/// bindings may still be replicating, so they stay an unreachable authority.
-fn outside_realm(config: &RealmConfigDocument, realm_id: RealmId, document_id: Ulid) -> bool {
-    let Ok(id) = MetaResourceId::from_bytes(document_id.to_bytes()) else {
-        return true;
-    };
-    let bucket_count = |strategy_id: Ulid| {
-        config
-            .strategy(&strategy_id)
-            .and_then(|strategy| u16::try_from(strategy.shard_count).ok())
-    };
-    match config.binding_directory().resolve_id(&id, bucket_count) {
-        Ok(binding) => {
-            binding.document_class != DocumentClass::Metadata
-                || matches!(binding.scope, PlacementScope::Realm(owner) if owner != realm_id)
-        }
-        Err(_) => false,
-    }
-}
-
-/// True when the id's handle has no binding here and lies in no granted handle range, so no
-/// node can have bound it yet; a covered handle may still be replicating its binding.
-fn unplaced(config: &RealmConfigDocument, document_id: Ulid) -> bool {
-    let Ok(id) = MetaResourceId::from_bytes(document_id.to_bytes()) else {
-        return false;
-    };
-    let handle = id.placement_handle();
-    let unbound = matches!(
-        config.binding_directory().resolve(handle),
-        Err(BindingError::Unknown(_))
-    );
-    unbound
-        && handle.get() >= FIRST_GRANTABLE_HANDLE
-        && !config
-            .placement_handle_ranges
-            .iter()
-            .any(|range| range.contains(handle.get()))
-}
-
-/// The realm config a PID route needs, or why it has none.
-fn pid_config(result: IoResult) -> Result<RealmConfigDocument, MetadataApiError> {
-    (result.child::<RealmConfigDocument, GetConfigError>()?).map_err(|error| {
-        config_unavailable(&error);
-        MetadataApiError::ServiceUnavailable
-    })
-}
-
-/// The mapping and whether this call changed it, from a mapping outcome.
-pub fn outcome_mapping(
-    outcome: PersistentIdOutcome,
-) -> Result<(PersistentIdMapping, bool), MetadataApiError> {
-    match outcome {
-        PersistentIdOutcome::Mapping { mapping, changed } => Ok((*mapping, changed)),
-        _ => Err(MetadataApiError::ServiceUnavailable),
-    }
-}
-
-/// The stored mapping, from a status outcome.
-pub fn outcome_status(
-    outcome: PersistentIdOutcome,
-) -> Result<Option<PersistentIdMapping>, MetadataApiError> {
-    match outcome {
-        PersistentIdOutcome::Status(mapping) => Ok(mapping.map(|mapping| *mapping)),
-        _ => Err(MetadataApiError::ServiceUnavailable),
-    }
-}
-
-/// The landing answer, from a resolution outcome.
-pub fn outcome_resolution(
-    outcome: PersistentIdOutcome,
-) -> Result<PersistentIdResolution, MetadataApiError> {
-    match outcome {
-        PersistentIdOutcome::Resolution(resolution) => Ok(resolution),
-        _ => Err(MetadataApiError::ServiceUnavailable),
-    }
-}
-
-fn write_denied(error: ForwardAuthError) -> MetadataApiError {
-    match error {
-        ForwardAuthError::Unauthorized => MetadataApiError::Unauthorized,
-        ForwardAuthError::Forbidden => MetadataApiError::Forbidden,
-        ForwardAuthError::Unavailable(_) => MetadataApiError::ServiceUnavailable,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ResolveStage {
-    Mapping,
-    Record(PersistentIdMapping),
-    Deleted(PersistentIdMapping),
-    Readable,
-}
-
-/// The authority's own landing answer: a withdrawn mapping of a public intent is a permanent
-/// 410, an active one redirects only while the document is anonymously readable now, and
-/// everything else is indistinguishable from unminted.
-#[derive(Debug, PartialEq)]
-pub struct LocalResolveOperation {
-    realm_id: RealmId,
-    document_id: Ulid,
-    expected_pid: String,
-    stage: ResolveStage,
-}
-
-impl LocalResolveOperation {
-    pub fn new(realm_id: RealmId, document_id: Ulid, expected_pid: String) -> Self {
-        Self {
-            realm_id,
-            document_id,
-            expected_pid,
-            stage: ResolveStage::Mapping,
-        }
-    }
-
-    fn mapped(&mut self, mapping: Option<PersistentIdMapping>) -> Next<PersistentIdResolution> {
-        let Some(mapping) = mapping.filter(|mapping| mapping.pid == self.expected_pid) else {
-            return Next::Done(PersistentIdResolution::Missing);
-        };
-        if mapping.is_retired() {
-            // The record may be gone, so a withdrawal keeps the visibility frozen at creation.
-            return Next::Done(match mapping.public {
-                Some(false) => PersistentIdResolution::Missing,
-                _ => PersistentIdResolution::Gone { pid: mapping.pid },
-            });
-        }
-        if !mapping.is_active() {
-            return Next::Done(PersistentIdResolution::Missing);
-        }
-        self.stage = ResolveStage::Record(mapping);
-        Next::Call(IoCall::child(DocumentRecordOperation::new(
-            self.document_id,
-        )))
-    }
-}
-
-impl Operation for LocalResolveOperation {
-    type Output = PersistentIdResolution;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<PersistentIdResolution>, MetadataApiError> {
-        Ok(Next::Call(IoCall::child(MappingReadOperation::new(
-            self.document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PersistentIdResolution>, MetadataApiError> {
-        let unavailable = |_| MetadataApiError::ServiceUnavailable;
-        match std::mem::replace(&mut self.stage, ResolveStage::Readable) {
-            ResolveStage::Mapping => {
-                let mapping = result.child::<Option<PersistentIdMapping>, PersistentIdError>()?;
-                Ok(self.mapped(mapping.map_err(pid_error)?))
-            }
-            ResolveStage::Record(mapping) => {
-                let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
-                match record.map_err(unavailable)? {
-                    Some(record) => {
-                        let readable = RecordReadableOperation::new(self.realm_id, None, record);
-                        Ok(Next::Call(IoCall::child(readable)))
-                    }
-                    // An active mapping without a registry row is a permanent 410 only once
-                    // this node has evidence the document was created here and is gone.
-                    None => {
-                        self.stage = ResolveStage::Deleted(mapping);
-                        let deleted = DeletedHereOperation::new(self.document_id);
-                        Ok(Next::Call(IoCall::child(deleted)))
-                    }
-                }
-            }
-            ResolveStage::Deleted(mapping) => {
-                match result.child::<bool, aruna_core::calls::IoError>()? {
-                    Ok(true) => Ok(Next::Done(PersistentIdResolution::Gone {
-                        pid: mapping.pid,
-                    })),
-                    _ => Err(MetadataApiError::ServiceUnavailable),
-                }
-            }
-            ResolveStage::Readable => match result.child::<(), MetadataApiError>()? {
-                Ok(()) => Ok(Next::Done(PersistentIdResolution::Redirect)),
-                Err(_) => Ok(Next::Done(PersistentIdResolution::Missing)),
-            },
-        }
-    }
-}
-
-/// The change a transition request asks for.
-fn transition(request: &PersistentIdRequest) -> Option<PidChange> {
-    let transition = match request.clone() {
-        PersistentIdRequest::Mint {
-            minted_by,
-            minted_at_ms,
-        } => PidTransition::Mint {
-            minted_by,
-            minted_at_ms,
-        },
-        PersistentIdRequest::Withdraw {
-            withdrawn_by,
-            reason,
-            withdrawn_at_ms,
-        } => PidTransition::Withdraw {
-            withdrawn_by,
-            reason,
-            withdrawn_at_ms,
-        },
-        PersistentIdRequest::Fail { failure } => PidTransition::Fail { failure },
-        PersistentIdRequest::AddIdentifiers {
-            identifiers,
-            occurred_at_ms,
-        } => {
-            return Some(PidChange::AddIdentifiers {
-                identifiers,
-                occurred_at_ms,
-            });
-        }
-        PersistentIdRequest::Resolve { .. } | PersistentIdRequest::Status => return None,
-    };
-    Some(PidChange::Transition(transition))
-}
-
 /// The realm a PID request is for and this node on the network, if it has one.
 pub type PidNode = (RealmId, Option<NodeId>);
-
-#[derive(Debug, PartialEq)]
-enum LocalStage {
-    Answer,
-    Record,
-    Checked,
-}
-
-/// Answers one PID request on this node as its authority. Adding identifiers needs the
-/// caller's WRITE on the document first.
-#[derive(Debug, PartialEq)]
-pub struct LocalPidOperation {
-    node: PidNode,
-    document_id: Ulid,
-    request: PersistentIdRequest,
-    caller: Option<AuthContext>,
-    stage: LocalStage,
-}
-
-impl LocalPidOperation {
-    pub fn new(
-        node: PidNode,
-        document_id: Ulid,
-        request: PersistentIdRequest,
-        caller: Option<AuthContext>,
-    ) -> Self {
-        Self {
-            node,
-            document_id,
-            request,
-            caller,
-            stage: LocalStage::Answer,
-        }
-    }
-
-    fn answer(&mut self) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
-        let (realm_id, local_node) = self.node;
-        self.stage = LocalStage::Answer;
-        let call = match &self.request {
-            PersistentIdRequest::Status => {
-                IoCall::child(MappingReadOperation::new(self.document_id))
-            }
-            PersistentIdRequest::Resolve { pid } => IoCall::child(LocalResolveOperation::new(
-                realm_id,
-                self.document_id,
-                pid.clone(),
-            )),
-            request => {
-                let change = transition(request).ok_or(MetadataApiError::BadRequest)?;
-                let change =
-                    PidChangeOperation::new((realm_id, local_node), self.document_id, change);
-                IoCall::child(change)
-            }
-        };
-        Ok(Next::Call(call))
-    }
-
-    fn answered(&self, result: IoResult) -> Result<PersistentIdOutcome, MetadataApiError> {
-        Ok(match &self.request {
-            PersistentIdRequest::Status => {
-                let mapping = result.child::<Option<PersistentIdMapping>, PersistentIdError>()?;
-                PersistentIdOutcome::Status(mapping.map_err(pid_error)?.map(Box::new))
-            }
-            PersistentIdRequest::Resolve { .. } => PersistentIdOutcome::Resolution(
-                result.child::<PersistentIdResolution, MetadataApiError>()??,
-            ),
-            _ => {
-                let changed = result.child::<(PersistentIdMapping, bool), PersistentIdError>()?;
-                let (mapping, changed) = changed.map_err(pid_error)?;
-                PersistentIdOutcome::Mapping {
-                    mapping: Box::new(mapping),
-                    changed,
-                }
-            }
-        })
-    }
-}
-
-impl Operation for LocalPidOperation {
-    type Output = PersistentIdOutcome;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
-        if !matches!(self.request, PersistentIdRequest::AddIdentifiers { .. }) {
-            return self.answer();
-        }
-        self.stage = LocalStage::Record;
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
-            self.document_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
-        match self.stage {
-            LocalStage::Record => {
-                let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
-                let record = record
-                    .map_err(|error| {
-                        MetadataApiError::Internal(format!(
-                            "metadata registry read failed: {error:?}"
-                        ))
-                    })?
-                    .ok_or(MetadataApiError::NotFound)?;
-                let caller = self.caller.as_ref().ok_or(MetadataApiError::Unauthorized)?;
-                self.stage = LocalStage::Checked;
-                Ok(Next::Call(IoCall::child(write_check(
-                    caller,
-                    &record.permission_path,
-                ))))
-            }
-            LocalStage::Checked => {
-                let checked = result.child::<(), AuthorizeError>()?;
-                checked
-                    .map_err(ForwardAuthError::from)
-                    .map_err(write_denied)?;
-                self.answer()
-            }
-            LocalStage::Answer => Ok(Next::Done(self.answered(result)?)),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum RouteStage {
-    Config,
-    Local,
-    Forward,
-}
 
 /// Runs one PID request on the document's authority: here when this node is it or has no
 /// network, otherwise forwarded to it.
@@ -416,6 +57,35 @@ pub struct PidRouteOperation {
     auth_token: Option<AuthToken>,
     caller: Option<AuthContext>,
     stage: RouteStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum RouteStage {
+    Config,
+    Local,
+    Forward,
+}
+
+impl Operation for PidRouteOperation {
+    type Output = PersistentIdOutcome;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
+        self.route()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
+        match self.stage {
+            RouteStage::Config => {
+                let config = pid_config(result)?;
+                self.configured(config)
+            }
+            RouteStage::Local => Ok(Next::Done(
+                result.child::<PersistentIdOutcome, MetadataApiError>()??,
+            )),
+            RouteStage::Forward => Ok(Next::Done(self.forwarded(result)?)),
+        }
+    }
 }
 
 impl PidRouteOperation {
@@ -524,38 +194,6 @@ impl PidRouteOperation {
     }
 }
 
-impl Operation for PidRouteOperation {
-    type Output = PersistentIdOutcome;
-    type Error = MetadataApiError;
-
-    fn first(&mut self) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
-        self.route()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
-        match self.stage {
-            RouteStage::Config => {
-                let config = pid_config(result)?;
-                self.configured(config)
-            }
-            RouteStage::Local => Ok(Next::Done(
-                result.child::<PersistentIdOutcome, MetadataApiError>()??,
-            )),
-            RouteStage::Forward => Ok(Next::Done(self.forwarded(result)?)),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ServeStage {
-    Config,
-    Read,
-    Caller,
-    Record(AuthContext),
-    Checked,
-    Answer,
-}
-
 /// Applies a PID transition, or answers a landing resolution or status read, forwarded to this
 /// node as the document's authority. A transition runs the origin's WRITE check again with the
 /// caller's authority, and a mint is attributed only to the token's own subject.
@@ -568,6 +206,63 @@ pub struct ServePidOperation {
     request: PersistentIdRequest,
     auth_token: Option<AuthToken>,
     stage: ServeStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum ServeStage {
+    Config,
+    Read,
+    Caller,
+    Record(AuthContext),
+    Checked,
+    Answer,
+}
+
+impl Operation for ServePidOperation {
+    type Output = MetadataTransportMessage;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> Result<Next<MetadataTransportMessage>, MetadataApiError> {
+        let (realm_id, _) = self.node;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<MetadataTransportMessage>, MetadataApiError> {
+        match std::mem::replace(&mut self.stage, ServeStage::Answer) {
+            ServeStage::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.inspect_err(config_unavailable).ok();
+                Ok(self.configured(config))
+            }
+            ServeStage::Read => {
+                let outcome = result.child::<PersistentIdOutcome, MetadataApiError>()?;
+                Ok(Self::served(outcome.map_err(|error| match self.request {
+                    PersistentIdRequest::Status => MetadataReadError::Unavailable,
+                    _ => read_error(error),
+                })))
+            }
+            ServeStage::Caller => match result.child::<AuthContext, ForwardAuthError>()? {
+                Ok(auth) => Ok(self.caller(auth)),
+                Err(error) => Ok(Next::Done(forward_auth_error(error))),
+            },
+            ServeStage::Record(auth) => {
+                match result.child::<Option<MetadataRegistryRecord>, StorageReadError>()? {
+                    Ok(record) => Ok(self.recorded(auth, record)),
+                    Err(error) => Ok(Next::Done(reject(format!(
+                        "metadata registry read failed: {error:?}"
+                    )))),
+                }
+            }
+            ServeStage::Checked => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => Ok(self.apply()),
+                Err(error) => Ok(Next::Done(forward_auth_error(error.into()))),
+            },
+            ServeStage::Answer => self.answered(result),
+        }
+    }
 }
 
 impl ServePidOperation {
@@ -723,50 +418,265 @@ impl ServePidOperation {
     }
 }
 
-impl Operation for ServePidOperation {
-    type Output = MetadataTransportMessage;
+/// Answers one PID request on this node as its authority. Adding identifiers needs the
+/// caller's WRITE on the document first.
+#[derive(Debug, PartialEq)]
+pub struct LocalPidOperation {
+    node: PidNode,
+    document_id: Ulid,
+    request: PersistentIdRequest,
+    caller: Option<AuthContext>,
+    stage: LocalStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalStage {
+    Answer,
+    Record,
+    Checked,
+}
+
+impl Operation for LocalPidOperation {
+    type Output = PersistentIdOutcome;
     type Error = MetadataApiError;
 
-    fn first(&mut self) -> Result<Next<MetadataTransportMessage>, MetadataApiError> {
-        let (realm_id, _) = self.node;
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
+    fn first(&mut self) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
+        if !matches!(self.request, PersistentIdRequest::AddIdentifiers { .. }) {
+            return self.answer();
+        }
+        self.stage = LocalStage::Record;
+        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
+            self.document_id,
+        ))))
     }
 
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<MetadataTransportMessage>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, ServeStage::Answer) {
-            ServeStage::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.inspect_err(config_unavailable).ok();
-                Ok(self.configured(config))
+    fn next(&mut self, result: IoResult) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
+        match self.stage {
+            LocalStage::Record => {
+                let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
+                let record = record
+                    .map_err(|error| {
+                        MetadataApiError::Internal(format!(
+                            "metadata registry read failed: {error:?}"
+                        ))
+                    })?
+                    .ok_or(MetadataApiError::NotFound)?;
+                let caller = self.caller.as_ref().ok_or(MetadataApiError::Unauthorized)?;
+                self.stage = LocalStage::Checked;
+                Ok(Next::Call(IoCall::child(write_check(
+                    caller,
+                    &record.permission_path,
+                ))))
             }
-            ServeStage::Read => {
-                let outcome = result.child::<PersistentIdOutcome, MetadataApiError>()?;
-                Ok(Self::served(outcome.map_err(|error| match self.request {
-                    PersistentIdRequest::Status => MetadataReadError::Unavailable,
-                    _ => read_error(error),
-                })))
+            LocalStage::Checked => {
+                let checked = result.child::<(), AuthorizeError>()?;
+                checked
+                    .map_err(ForwardAuthError::from)
+                    .map_err(write_denied)?;
+                self.answer()
             }
-            ServeStage::Caller => match result.child::<AuthContext, ForwardAuthError>()? {
-                Ok(auth) => Ok(self.caller(auth)),
-                Err(error) => Ok(Next::Done(forward_auth_error(error))),
-            },
-            ServeStage::Record(auth) => {
-                match result.child::<Option<MetadataRegistryRecord>, StorageReadError>()? {
-                    Ok(record) => Ok(self.recorded(auth, record)),
-                    Err(error) => Ok(Next::Done(reject(format!(
-                        "metadata registry read failed: {error:?}"
-                    )))),
+            LocalStage::Answer => Ok(Next::Done(self.answered(result)?)),
+        }
+    }
+}
+
+impl LocalPidOperation {
+    pub fn new(
+        node: PidNode,
+        document_id: Ulid,
+        request: PersistentIdRequest,
+        caller: Option<AuthContext>,
+    ) -> Self {
+        Self {
+            node,
+            document_id,
+            request,
+            caller,
+            stage: LocalStage::Answer,
+        }
+    }
+
+    fn answer(&mut self) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
+        let (realm_id, local_node) = self.node;
+        self.stage = LocalStage::Answer;
+        let call = match &self.request {
+            PersistentIdRequest::Status => {
+                IoCall::child(MappingReadOperation::new(self.document_id))
+            }
+            PersistentIdRequest::Resolve { pid } => IoCall::child(LocalResolveOperation::new(
+                realm_id,
+                self.document_id,
+                pid.clone(),
+            )),
+            request => {
+                let change = transition(request).ok_or(MetadataApiError::BadRequest)?;
+                let change =
+                    PidChangeOperation::new((realm_id, local_node), self.document_id, change);
+                IoCall::child(change)
+            }
+        };
+        Ok(Next::Call(call))
+    }
+
+    fn answered(&self, result: IoResult) -> Result<PersistentIdOutcome, MetadataApiError> {
+        Ok(match &self.request {
+            PersistentIdRequest::Status => {
+                let mapping = result.child::<Option<PersistentIdMapping>, PersistentIdError>()?;
+                PersistentIdOutcome::Status(mapping.map_err(pid_error)?.map(Box::new))
+            }
+            PersistentIdRequest::Resolve { .. } => PersistentIdOutcome::Resolution(
+                result.child::<PersistentIdResolution, MetadataApiError>()??,
+            ),
+            _ => {
+                let changed = result.child::<(PersistentIdMapping, bool), PersistentIdError>()?;
+                let (mapping, changed) = changed.map_err(pid_error)?;
+                PersistentIdOutcome::Mapping {
+                    mapping: Box::new(mapping),
+                    changed,
                 }
             }
-            ServeStage::Checked => match result.child::<(), AuthorizeError>()? {
-                Ok(()) => Ok(self.apply()),
-                Err(error) => Ok(Next::Done(forward_auth_error(error.into()))),
+        })
+    }
+}
+
+/// The authority's own landing answer: a withdrawn mapping of a public intent is a permanent
+/// 410, an active one redirects only while the document is anonymously readable now, and
+/// everything else is indistinguishable from unminted.
+#[derive(Debug, PartialEq)]
+pub struct LocalResolveOperation {
+    realm_id: RealmId,
+    document_id: Ulid,
+    expected_pid: String,
+    stage: ResolveStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum ResolveStage {
+    Mapping,
+    Record(PersistentIdMapping),
+    Deleted(PersistentIdMapping),
+    Readable,
+}
+
+impl Operation for LocalResolveOperation {
+    type Output = PersistentIdResolution;
+    type Error = MetadataApiError;
+
+    fn first(&mut self) -> Result<Next<PersistentIdResolution>, MetadataApiError> {
+        Ok(Next::Call(IoCall::child(MappingReadOperation::new(
+            self.document_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PersistentIdResolution>, MetadataApiError> {
+        let unavailable = |_| MetadataApiError::ServiceUnavailable;
+        match std::mem::replace(&mut self.stage, ResolveStage::Readable) {
+            ResolveStage::Mapping => {
+                let mapping = result.child::<Option<PersistentIdMapping>, PersistentIdError>()?;
+                Ok(self.mapped(mapping.map_err(pid_error)?))
+            }
+            ResolveStage::Record(mapping) => {
+                let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
+                match record.map_err(unavailable)? {
+                    Some(record) => {
+                        let readable = RecordReadableOperation::new(self.realm_id, None, record);
+                        Ok(Next::Call(IoCall::child(readable)))
+                    }
+                    // An active mapping without a registry row is a permanent 410 only once
+                    // this node has evidence the document was created here and is gone.
+                    None => {
+                        self.stage = ResolveStage::Deleted(mapping);
+                        let deleted = DeletedHereOperation::new(self.document_id);
+                        Ok(Next::Call(IoCall::child(deleted)))
+                    }
+                }
+            }
+            ResolveStage::Deleted(mapping) => {
+                match result.child::<bool, aruna_core::calls::IoError>()? {
+                    Ok(true) => Ok(Next::Done(PersistentIdResolution::Gone {
+                        pid: mapping.pid,
+                    })),
+                    _ => Err(MetadataApiError::ServiceUnavailable),
+                }
+            }
+            ResolveStage::Readable => match result.child::<(), MetadataApiError>()? {
+                Ok(()) => Ok(Next::Done(PersistentIdResolution::Redirect)),
+                Err(_) => Ok(Next::Done(PersistentIdResolution::Missing)),
             },
-            ServeStage::Answer => self.answered(result),
         }
+    }
+}
+
+impl LocalResolveOperation {
+    pub fn new(realm_id: RealmId, document_id: Ulid, expected_pid: String) -> Self {
+        Self {
+            realm_id,
+            document_id,
+            expected_pid,
+            stage: ResolveStage::Mapping,
+        }
+    }
+
+    fn mapped(&mut self, mapping: Option<PersistentIdMapping>) -> Next<PersistentIdResolution> {
+        let Some(mapping) = mapping.filter(|mapping| mapping.pid == self.expected_pid) else {
+            return Next::Done(PersistentIdResolution::Missing);
+        };
+        if mapping.is_retired() {
+            // The record may be gone, so a withdrawal keeps the visibility frozen at creation.
+            return Next::Done(match mapping.public {
+                Some(false) => PersistentIdResolution::Missing,
+                _ => PersistentIdResolution::Gone { pid: mapping.pid },
+            });
+        }
+        if !mapping.is_active() {
+            return Next::Done(PersistentIdResolution::Missing);
+        }
+        self.stage = ResolveStage::Record(mapping);
+        Next::Call(IoCall::child(DocumentRecordOperation::new(
+            self.document_id,
+        )))
+    }
+}
+
+/// The one node that owns a document's PID state: rank-0 holder of the placement
+/// derived from the structured id, never the registry row (a delete removes it
+/// while the mapping must survive for a permanent 410). All nodes derive the same.
+pub fn pid_authority_node(
+    config: &RealmConfigDocument,
+    realm_id: RealmId,
+    document_id: Ulid,
+) -> Option<NodeId> {
+    let placement = resolve_metadata_id(config, realm_id, None, document_id).ok()?;
+    resolve_shard_holders(config, &placement).first().copied()
+}
+
+/// The mapping and whether this call changed it, from a mapping outcome.
+pub fn outcome_mapping(
+    outcome: PersistentIdOutcome,
+) -> Result<(PersistentIdMapping, bool), MetadataApiError> {
+    match outcome {
+        PersistentIdOutcome::Mapping { mapping, changed } => Ok((*mapping, changed)),
+        _ => Err(MetadataApiError::ServiceUnavailable),
+    }
+}
+
+/// The stored mapping, from a status outcome.
+pub fn outcome_status(
+    outcome: PersistentIdOutcome,
+) -> Result<Option<PersistentIdMapping>, MetadataApiError> {
+    match outcome {
+        PersistentIdOutcome::Status(mapping) => Ok(mapping.map(|mapping| *mapping)),
+        _ => Err(MetadataApiError::ServiceUnavailable),
+    }
+}
+
+/// The landing answer, from a resolution outcome.
+pub fn outcome_resolution(
+    outcome: PersistentIdOutcome,
+) -> Result<PersistentIdResolution, MetadataApiError> {
+    match outcome {
+        PersistentIdOutcome::Resolution(resolution) => Ok(resolution),
+        _ => Err(MetadataApiError::ServiceUnavailable),
     }
 }
 
@@ -776,6 +686,96 @@ pub fn pid_error(error: PersistentIdError) -> MetadataApiError {
             MetadataApiError::NotFound
         }
         error => MetadataApiError::Internal(error.to_string()),
+    }
+}
+
+/// True only when the id provably names no metadata placement of this realm: it is no
+/// structured id, or its binding has another class or realm. Unknown, conflicting or partial
+/// bindings may still be replicating, so they stay an unreachable authority.
+fn outside_realm(config: &RealmConfigDocument, realm_id: RealmId, document_id: Ulid) -> bool {
+    let Ok(id) = MetaResourceId::from_bytes(document_id.to_bytes()) else {
+        return true;
+    };
+    let bucket_count = |strategy_id: Ulid| {
+        config
+            .strategy(&strategy_id)
+            .and_then(|strategy| u16::try_from(strategy.shard_count).ok())
+    };
+    match config.binding_directory().resolve_id(&id, bucket_count) {
+        Ok(binding) => {
+            binding.document_class != DocumentClass::Metadata
+                || matches!(binding.scope, PlacementScope::Realm(owner) if owner != realm_id)
+        }
+        Err(_) => false,
+    }
+}
+
+/// True when the id's handle has no binding here and lies in no granted handle range, so no
+/// node can have bound it yet; a covered handle may still be replicating its binding.
+fn unplaced(config: &RealmConfigDocument, document_id: Ulid) -> bool {
+    let Ok(id) = MetaResourceId::from_bytes(document_id.to_bytes()) else {
+        return false;
+    };
+    let handle = id.placement_handle();
+    let unbound = matches!(
+        config.binding_directory().resolve(handle),
+        Err(BindingError::Unknown(_))
+    );
+    unbound
+        && handle.get() >= FIRST_GRANTABLE_HANDLE
+        && !config
+            .placement_handle_ranges
+            .iter()
+            .any(|range| range.contains(handle.get()))
+}
+
+/// The realm config a PID route needs, or why it has none.
+fn pid_config(result: IoResult) -> Result<RealmConfigDocument, MetadataApiError> {
+    (result.child::<RealmConfigDocument, GetConfigError>()?).map_err(|error| {
+        config_unavailable(&error);
+        MetadataApiError::ServiceUnavailable
+    })
+}
+
+/// The change a transition request asks for.
+fn transition(request: &PersistentIdRequest) -> Option<PidChange> {
+    let transition = match request.clone() {
+        PersistentIdRequest::Mint {
+            minted_by,
+            minted_at_ms,
+        } => PidTransition::Mint {
+            minted_by,
+            minted_at_ms,
+        },
+        PersistentIdRequest::Withdraw {
+            withdrawn_by,
+            reason,
+            withdrawn_at_ms,
+        } => PidTransition::Withdraw {
+            withdrawn_by,
+            reason,
+            withdrawn_at_ms,
+        },
+        PersistentIdRequest::Fail { failure } => PidTransition::Fail { failure },
+        PersistentIdRequest::AddIdentifiers {
+            identifiers,
+            occurred_at_ms,
+        } => {
+            return Some(PidChange::AddIdentifiers {
+                identifiers,
+                occurred_at_ms,
+            });
+        }
+        PersistentIdRequest::Resolve { .. } | PersistentIdRequest::Status => return None,
+    };
+    Some(PidChange::Transition(transition))
+}
+
+fn write_denied(error: ForwardAuthError) -> MetadataApiError {
+    match error {
+        ForwardAuthError::Unauthorized => MetadataApiError::Unauthorized,
+        ForwardAuthError::Forbidden => MetadataApiError::Forbidden,
+        ForwardAuthError::Unavailable(_) => MetadataApiError::ServiceUnavailable,
     }
 }
 
