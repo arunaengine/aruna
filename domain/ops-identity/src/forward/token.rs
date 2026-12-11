@@ -56,6 +56,33 @@ pub struct ForwardRevokeOperation {
     asked: Option<NodeId>,
 }
 
+impl Operation for ForwardRevokeOperation {
+    type Output = ();
+    type Error = ForwardError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> RevokeTurn {
+        self.deadline_ms = self.now_ms + TOKEN_REVOKE_DEADLINE.as_millis() as u64;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> RevokeTurn {
+        if let Some(peer) = self.asked.take() {
+            let reply = peer_reply(peer, result)?;
+            return self.answered(peer, reply);
+        }
+        let config = result
+            .child::<RealmConfigDocument, GetConfigError>()?
+            .map_err(|_| ForwardError::Unavailable)?;
+        self.plan(&config)
+    }
+}
+
 impl ForwardRevokeOperation {
     /// `salt` varies the peer order between attempts at the same token.
     pub fn new(
@@ -150,59 +177,7 @@ impl ForwardRevokeOperation {
     }
 }
 
-impl Operation for ForwardRevokeOperation {
-    type Output = ();
-    type Error = ForwardError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> RevokeTurn {
-        self.deadline_ms = self.now_ms + TOKEN_REVOKE_DEADLINE.as_millis() as u64;
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> RevokeTurn {
-        if let Some(peer) = self.asked.take() {
-            let reply = peer_reply(peer, result)?;
-            return self.answered(peer, reply);
-        }
-        let config = result
-            .child::<RealmConfigDocument, GetConfigError>()?
-            .map_err(|_| ForwardError::Unavailable)?;
-        self.plan(&config)
-    }
-}
-
-fn rank_revoke_peers(peers: impl IntoIterator<Item = NodeId>, subject: &[u8]) -> Vec<NodeId> {
-    select_top_peers(peers, subject, REVOKE_PEER_LIMIT, |_| {})
-}
-
-#[derive(Debug, PartialEq)]
-enum ApplyStage {
-    Config,
-    Caller,
-    Claims,
-    Write,
-    Revoke,
-}
-
 type ApplyTurn = Result<Next<MetadataTransportMessage>, IoError>;
-
-fn done(message: MetadataTransportMessage) -> ApplyTurn {
-    Ok(Next::Done(message))
-}
-
-fn denied(error: WriteAuthError) -> ApplyTurn {
-    done(MetadataTransportMessage::ForwardedWriteDenied { error })
-}
-
-fn unavailable() -> ApplyTurn {
-    done(MetadataTransportMessage::ForwardedWriteUnavailable)
-}
 
 /// Runs a token revocation a peer forwarded: the caller may always retire its own token, and
 /// needs realm admin rights for anyone else's.
@@ -215,6 +190,61 @@ pub struct ApplyRevokeOperation {
     stage: ApplyStage,
     auth: Option<AuthContext>,
     revoke: Option<RevokeTokenConfig>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ApplyStage {
+    Config,
+    Caller,
+    Claims,
+    Write,
+    Revoke,
+}
+
+impl Operation for ApplyRevokeOperation {
+    type Output = MetadataTransportMessage;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> ApplyTurn {
+        let Some((_, realm_id)) = self.local else {
+            return unavailable();
+        };
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
+    }
+
+    fn next(&mut self, result: IoResult) -> ApplyTurn {
+        match self.stage {
+            ApplyStage::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
+                Ok(config) => self.check_caller(&config),
+                Err(_) => unavailable(),
+            },
+            ApplyStage::Caller => match result.child::<AuthContext, ForwardAuthError>()? {
+                Ok(auth) => self.read_claims(auth),
+                Err(error) => done(forward_auth_error(error)),
+            },
+            ApplyStage::Claims => match result.child::<TokenClaims, ArunaBearerError>()? {
+                Ok(claims) => self.admit(claims),
+                Err(error) => done(reject(format!("invalid token revocation target: {error}"))),
+            },
+            ApplyStage::Write => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => self.revoke_token(),
+                Err(error) => done(forward_auth_error(error.into())),
+            },
+            ApplyStage::Revoke => done(
+                match result.child::<RealmConfigDocument, RevokeTokenError>()? {
+                    Ok(_) => MetadataTransportMessage::ForwardedTokenRevoked,
+                    Err(RevokeTokenError::CapacityReached) => {
+                        MetadataTransportMessage::TokenRevocationCapacity
+                    }
+                    Err(error) => reject(format!("token revocation failed: {error}")),
+                },
+            ),
+        }
+    }
 }
 
 impl ApplyRevokeOperation {
@@ -339,50 +369,20 @@ impl ApplyRevokeOperation {
     }
 }
 
-impl Operation for ApplyRevokeOperation {
-    type Output = MetadataTransportMessage;
-    type Error = IoError;
+fn rank_revoke_peers(peers: impl IntoIterator<Item = NodeId>, subject: &[u8]) -> Vec<NodeId> {
+    select_top_peers(peers, subject, REVOKE_PEER_LIMIT, |_| {})
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+fn done(message: MetadataTransportMessage) -> ApplyTurn {
+    Ok(Next::Done(message))
+}
 
-    fn first(&mut self) -> ApplyTurn {
-        let Some((_, realm_id)) = self.local else {
-            return unavailable();
-        };
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
-    }
+fn denied(error: WriteAuthError) -> ApplyTurn {
+    done(MetadataTransportMessage::ForwardedWriteDenied { error })
+}
 
-    fn next(&mut self, result: IoResult) -> ApplyTurn {
-        match self.stage {
-            ApplyStage::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
-                Ok(config) => self.check_caller(&config),
-                Err(_) => unavailable(),
-            },
-            ApplyStage::Caller => match result.child::<AuthContext, ForwardAuthError>()? {
-                Ok(auth) => self.read_claims(auth),
-                Err(error) => done(forward_auth_error(error)),
-            },
-            ApplyStage::Claims => match result.child::<TokenClaims, ArunaBearerError>()? {
-                Ok(claims) => self.admit(claims),
-                Err(error) => done(reject(format!("invalid token revocation target: {error}"))),
-            },
-            ApplyStage::Write => match result.child::<(), AuthorizeError>()? {
-                Ok(()) => self.revoke_token(),
-                Err(error) => done(forward_auth_error(error.into())),
-            },
-            ApplyStage::Revoke => done(
-                match result.child::<RealmConfigDocument, RevokeTokenError>()? {
-                    Ok(_) => MetadataTransportMessage::ForwardedTokenRevoked,
-                    Err(RevokeTokenError::CapacityReached) => {
-                        MetadataTransportMessage::TokenRevocationCapacity
-                    }
-                    Err(error) => reject(format!("token revocation failed: {error}")),
-                },
-            ),
-        }
-    }
+fn unavailable() -> ApplyTurn {
+    done(MetadataTransportMessage::ForwardedWriteUnavailable)
 }
 
 #[cfg(test)]

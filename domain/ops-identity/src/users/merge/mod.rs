@@ -53,42 +53,6 @@ use crate::sync::outbox::record::schedule_drain_effect;
 use crate::users::vault::read::{ReadVaultConfig, ReadVaultOperation};
 use aruna_core::link::fresh_local;
 
-/// What the realm config records about the one node that runs account merges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Coordinator {
-    /// No node is recorded, as in a realm created before merges had a coordinator.
-    Unpinned,
-    /// The recorded node, a management node or one this node does not know yet; never treated
-    /// as absent, since peers defer a replacement of it too.
-    Pinned(NodeId),
-    /// The recorded node is known here as removed or as no longer a management node.
-    Left,
-}
-
-/// The merge coordinator the realm config names. Only that node hands the role on, so it stops
-/// merging before another one starts.
-pub fn coordinator(
-    config: &RealmConfigDocument,
-    state: Option<&AdminDocumentState>,
-) -> Coordinator {
-    let Some(pinned) = state.and_then(AdminDocumentState::materialized_merge_coordinator) else {
-        return Coordinator::Unpinned;
-    };
-    let name = pinned.to_string();
-    let kind = config
-        .nodes
-        .iter()
-        .find(|node| node.node_id == name)
-        .map(|node| &node.kind);
-    let removed = state.is_some_and(|state| state.removed_config_nodes().contains(&pinned));
-    match kind {
-        Some(RealmNodeKind::Management) => Coordinator::Pinned(pinned),
-        Some(_) => Coordinator::Left,
-        None if removed => Coordinator::Left,
-        None => Coordinator::Pinned(pinned),
-    }
-}
-
 /// Group authorization documents read per scan page.
 const SCAN_PAGE: usize = 256;
 
@@ -201,6 +165,30 @@ impl From<IoError> for MergeError {
     }
 }
 
+type MergeTurn = Result<Next<MergeOutcome>, MergeError>;
+
+/// Merges one account into another: checks both logins and the vault outside any transaction,
+/// then cuts off the merged account's credentials and moves its documents in one transaction.
+#[derive(Debug, PartialEq)]
+pub struct MergeUsersOperation {
+    config: MergeUsersConfig,
+    phase: Phase,
+    state: MergeState,
+    documents: Option<Documents>,
+    groups: Vec<GroupAuthorizationDocument>,
+    /// Roles of groups only the survivor holds a role in; they only limit which denies move.
+    survivor_groups: Vec<HashMap<RoleId, Role>>,
+    batch: Batch,
+    outcome: Option<MergeOutcome>,
+    pages: PrefixPages,
+    revocation: Option<Revocation>,
+    marks: Option<DueMarks>,
+    /// Payload digests of the merged account's vault that the checks found on the survivor.
+    vault: Vec<[u8; 32]>,
+    now_ms: u64,
+    ids: IdMint,
+}
+
 /// Where a merge stands. The checks before the transaction run in the outer operation; the
 /// transaction runs as a child of the same type in [`Phase::Write`].
 #[derive(Debug, Clone, PartialEq)]
@@ -235,54 +223,46 @@ enum Phase {
     Write,
 }
 
-/// The documents the merge transaction read, before any change.
-#[derive(Debug, PartialEq)]
-struct Documents {
-    survivor: User,
-    merged: User,
-    survivor_state: Option<Value>,
-    merged_state: Option<Value>,
-    survivor_revision: Option<Value>,
-    merged_revision: Option<Value>,
-    config: RealmConfigDocument,
-    config_state: Option<Value>,
-    realm_auth: Option<RealmAuthorizationDocument>,
-    realm_state: Option<Value>,
-    /// Accounts merged into the merged account earlier; they move to the survivor too.
-    secondaries: Vec<Account>,
-}
+impl Operation for MergeUsersOperation {
+    type Output = MergeOutcome;
+    type Error = MergeError;
 
-/// A stored user with its reducer state and sync revision.
-#[derive(Debug, PartialEq)]
-struct Account {
-    user: User,
-    state: Option<Value>,
-    revision: Option<Value>,
-}
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 
-/// Merges one account into another: checks both logins and the vault outside any transaction,
-/// then cuts off the merged account's credentials and moves its documents in one transaction.
-#[derive(Debug, PartialEq)]
-pub struct MergeUsersOperation {
-    config: MergeUsersConfig,
-    phase: Phase,
-    state: MergeState,
-    documents: Option<Documents>,
-    groups: Vec<GroupAuthorizationDocument>,
-    /// Roles of groups only the survivor holds a role in; they only limit which denies move.
-    survivor_groups: Vec<HashMap<RoleId, Role>>,
-    batch: Batch,
-    outcome: Option<MergeOutcome>,
-    pages: PrefixPages,
-    revocation: Option<Revocation>,
-    marks: Option<DueMarks>,
-    /// Payload digests of the merged account's vault that the checks found on the survivor.
-    vault: Vec<[u8; 32]>,
-    now_ms: u64,
-    ids: IdMint,
-}
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 
-type MergeTurn = Result<Next<MergeOutcome>, MergeError>;
+    fn transaction(&self) -> TransactionMode {
+        match self.phase {
+            Phase::Check => TransactionMode::None,
+            Phase::Write => TransactionMode::Write,
+        }
+    }
+
+    /// Inside the transaction the cutoff comes first, so no merge ever lands without it.
+    fn first(&mut self) -> MergeTurn {
+        if self.phase == Phase::Check {
+            return self.begin();
+        }
+        self.outcome = None;
+        self.state = MergeState::JoinedCutoff;
+        let mut revocation = Revocation::new(self.cutoff_config());
+        revocation.set_event(self.ids.mint(self.now_ms));
+        let first = revocation.first();
+        self.revocation = Some(revocation);
+        Ok(Next::Call(first))
+    }
+
+    fn next(&mut self, result: IoResult) -> MergeTurn {
+        match self.phase {
+            Phase::Check => self.check_step(result),
+            Phase::Write => self.write_step(result),
+        }
+    }
+}
 
 impl MergeUsersOperation {
     pub fn new(config: MergeUsersConfig) -> Self {
@@ -721,6 +701,67 @@ impl MergeUsersOperation {
     }
 }
 
+/// The documents the merge transaction read, before any change.
+#[derive(Debug, PartialEq)]
+struct Documents {
+    survivor: User,
+    merged: User,
+    survivor_state: Option<Value>,
+    merged_state: Option<Value>,
+    survivor_revision: Option<Value>,
+    merged_revision: Option<Value>,
+    config: RealmConfigDocument,
+    config_state: Option<Value>,
+    realm_auth: Option<RealmAuthorizationDocument>,
+    realm_state: Option<Value>,
+    /// Accounts merged into the merged account earlier; they move to the survivor too.
+    secondaries: Vec<Account>,
+}
+
+/// A stored user with its reducer state and sync revision.
+#[derive(Debug, PartialEq)]
+struct Account {
+    user: User,
+    state: Option<Value>,
+    revision: Option<Value>,
+}
+
+/// What the realm config records about the one node that runs account merges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coordinator {
+    /// No node is recorded, as in a realm created before merges had a coordinator.
+    Unpinned,
+    /// The recorded node, a management node or one this node does not know yet; never treated
+    /// as absent, since peers defer a replacement of it too.
+    Pinned(NodeId),
+    /// The recorded node is known here as removed or as no longer a management node.
+    Left,
+}
+
+/// The merge coordinator the realm config names. Only that node hands the role on, so it stops
+/// merging before another one starts.
+pub fn coordinator(
+    config: &RealmConfigDocument,
+    state: Option<&AdminDocumentState>,
+) -> Coordinator {
+    let Some(pinned) = state.and_then(AdminDocumentState::materialized_merge_coordinator) else {
+        return Coordinator::Unpinned;
+    };
+    let name = pinned.to_string();
+    let kind = config
+        .nodes
+        .iter()
+        .find(|node| node.node_id == name)
+        .map(|node| &node.kind);
+    let removed = state.is_some_and(|state| state.removed_config_nodes().contains(&pinned));
+    match kind {
+        Some(RealmNodeKind::Management) => Coordinator::Pinned(pinned),
+        Some(_) => Coordinator::Left,
+        None if removed => Coordinator::Left,
+        None => Coordinator::Pinned(pinned),
+    }
+}
+
 fn user_read(user_id: &UserId) -> (&'static str, ByteView) {
     let document = DocumentTarget::User { user_id: *user_id };
     (document.storage_keyspace(), document.storage_key())
@@ -738,45 +779,4 @@ fn parse_users(values: &[Option<Value>]) -> Result<[User; 2], MergeError> {
         User::from_bytes(value.as_ref().ok_or(MergeError::NotFound)?).map_err(Into::into)
     };
     Ok([parse(survivor)?, parse(merged)?])
-}
-
-impl Operation for MergeUsersOperation {
-    type Output = MergeOutcome;
-    type Error = MergeError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        match self.phase {
-            Phase::Check => TransactionMode::None,
-            Phase::Write => TransactionMode::Write,
-        }
-    }
-
-    /// Inside the transaction the cutoff comes first, so no merge ever lands without it.
-    fn first(&mut self) -> MergeTurn {
-        if self.phase == Phase::Check {
-            return self.begin();
-        }
-        self.outcome = None;
-        self.state = MergeState::JoinedCutoff;
-        let mut revocation = Revocation::new(self.cutoff_config());
-        revocation.set_event(self.ids.mint(self.now_ms));
-        let first = revocation.first();
-        self.revocation = Some(revocation);
-        Ok(Next::Call(first))
-    }
-
-    fn next(&mut self, result: IoResult) -> MergeTurn {
-        match self.phase {
-            Phase::Check => self.check_step(result),
-            Phase::Write => self.write_step(result),
-        }
-    }
 }

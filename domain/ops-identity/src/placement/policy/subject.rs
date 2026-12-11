@@ -22,6 +22,8 @@ use aruna_core::managed_copy::{COPY_PAGE_LIMIT, ManagedCopyError};
 use super::gate::{GateContext, PolicyGateError, PolicyGateOutcome, gate_decision, write_gate};
 use super::read::ReadPolicyError;
 
+type ScanTurn = Result<Next<SubjectScanResult>, SubjectScanError>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubjectScanMode {
     /// An observed subject change, a restart, or an interrupted revalidation.
@@ -63,18 +65,6 @@ pub enum SubjectScanError {
 }
 
 #[derive(Debug, PartialEq)]
-enum ScanState {
-    ReadRecord,
-    WriteRecord,
-    Scan,
-    Gate,
-    Transition,
-    Clear,
-}
-
-type ScanTurn = Result<Next<SubjectScanResult>, SubjectScanError>;
-
-#[derive(Debug, PartialEq)]
 pub struct SubjectScanOperation {
     config: SubjectScanConfig,
     state: ScanState,
@@ -84,6 +74,50 @@ pub struct SubjectScanOperation {
     pending: Vec<ManagedCopyRecord>,
     current: Option<ManagedCopyRecord>,
     result: SubjectScanResult,
+}
+
+#[derive(Debug, PartialEq)]
+enum ScanState {
+    ReadRecord,
+    WriteRecord,
+    Scan,
+    Gate,
+    Transition,
+    Clear,
+}
+
+impl Operation for SubjectScanOperation {
+    type Output = SubjectScanResult;
+    type Error = SubjectScanError;
+
+    fn first(&mut self) -> ScanTurn {
+        self.state = ScanState::ReadRecord;
+        let row = (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec()));
+        Ok(Next::Call(IoCall::Read(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ScanTurn {
+        match self.state {
+            ScanState::ReadRecord => {
+                let [value] = values::<1>(result)?;
+                self.handle_record(value)
+            }
+            ScanState::WriteRecord => {
+                result.done()?;
+                Ok(self.scan_page())
+            }
+            ScanState::Scan => self.handle_page(result),
+            ScanState::Gate => self.finish_gate(result),
+            ScanState::Transition => {
+                result.done()?;
+                self.next_copy()
+            }
+            ScanState::Clear => {
+                result.done()?;
+                Ok(self.complete())
+            }
+        }
+    }
 }
 
 impl SubjectScanOperation {
@@ -292,40 +326,6 @@ fn copy_row(record: &ManagedCopyRecord) -> Result<(KeySpace, Key, Value), Manage
         record.key().to_bytes()?.into(),
         record.to_bytes()?.into(),
     ))
-}
-
-impl Operation for SubjectScanOperation {
-    type Output = SubjectScanResult;
-    type Error = SubjectScanError;
-
-    fn first(&mut self) -> ScanTurn {
-        self.state = ScanState::ReadRecord;
-        let row = (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec()));
-        Ok(Next::Call(IoCall::Read(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ScanTurn {
-        match self.state {
-            ScanState::ReadRecord => {
-                let [value] = values::<1>(result)?;
-                self.handle_record(value)
-            }
-            ScanState::WriteRecord => {
-                result.done()?;
-                Ok(self.scan_page())
-            }
-            ScanState::Scan => self.handle_page(result),
-            ScanState::Gate => self.finish_gate(result),
-            ScanState::Transition => {
-                result.done()?;
-                self.next_copy()
-            }
-            ScanState::Clear => {
-                result.done()?;
-                Ok(self.complete())
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -39,58 +39,15 @@ const REPLAY_PAGES: usize = 4;
 /// Sets whose last replayed snapshot one pass keeps as fork evidence.
 const MAX_EVIDENCE: usize = 64;
 
-fn topic_key(prefix: &[u8], topic_id: irokle::TopicId) -> ByteView {
-    let mut key = prefix.to_vec();
-    key.extend_from_slice(topic_id.as_bytes());
-    ByteView::from(key)
-}
-
-/// The row that remembers where an overflowed batch of the topic started.
-pub fn overflow_key(topic_id: irokle::TopicId) -> ByteView {
-    topic_key(OVERFLOW_PREFIX, topic_id)
-}
-
-fn write_row(key: Key, value: Value) -> IoCall {
-    IoCall::Write(vec![(APPLIED_OPS_KEYSPACE, key, value)])
-}
-
-fn delete_rows(keys: Vec<Key>) -> IoCall {
-    IoCall::Delete(
-        keys.into_iter()
-            .map(|key| (APPLIED_OPS_KEYSPACE, key))
-            .collect(),
-    )
-}
-
-/// One distribution snapshot of a replayed page.
-#[derive(Debug, Clone, PartialEq)]
-struct ReplayEvent {
-    actor: irokle::ActorId,
-    target: DocumentTarget,
-    event: AdminDocumentEvent,
-    placement: PlacementRef,
-    signature: iroh::Signature,
-}
-
-/// The sweep over one overflowed topic.
+/// Replays distribution snapshots after each overflow checkpoint, a few pages per pass. A
+/// snapshot that still finds parking full is passed over, so later ones that can install or park
+/// are not starved; the next sweep restarts at the first one passed over.
 #[derive(Debug, PartialEq)]
-struct Sweep {
-    topic_id: irokle::TopicId,
-    key: Key,
-    scan_key: Key,
-    full_key: Key,
-    /// The checkpoint this sweep started from.
-    start: Value,
-    full: Option<Value>,
-    applied: Option<Value>,
-    pages: usize,
-    /// The encoded position of the page being replayed and of the page after it.
-    at: Value,
-    next: Value,
-    events: VecDeque<ReplayEvent>,
-    current: Option<ReplayEvent>,
-    evidence: HashMap<Ulid, AdminDocumentEvent>,
-    snapshot: Option<Arc<ConfigSnapshot>>,
+pub struct ReplayOverflowOperation {
+    realm_id: RealmId,
+    checkpoints: VecDeque<(Key, Value)>,
+    sweep: Option<Sweep>,
+    phase: Phase,
 }
 
 #[derive(Debug, PartialEq)]
@@ -109,37 +66,93 @@ enum Phase {
     EndingFull,
 }
 
-/// Replays distribution snapshots after each overflow checkpoint, a few pages per pass. A
-/// snapshot that still finds parking full is passed over, so later ones that can install or park
-/// are not starved; the next sweep restarts at the first one passed over.
-#[derive(Debug, PartialEq)]
-pub struct ReplayOverflowOperation {
-    realm_id: RealmId,
-    checkpoints: VecDeque<(Key, Value)>,
-    sweep: Option<Sweep>,
-    phase: Phase,
+impl Operation for ReplayOverflowOperation {
+    type Output = ();
+    type Error = ApplyError;
+
+    fn first(&mut self) -> ReplayNext {
+        Ok(Next::Call(IoCall::Page {
+            space: APPLIED_OPS_KEYSPACE,
+            prefix: ByteView::from(OVERFLOW_PREFIX.to_vec()),
+            after: None,
+            limit: MAX_OVERFLOW_TOPICS,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReplayNext {
+        match self.phase {
+            Phase::Listing => {
+                let (rows, _) = result.page()?;
+                self.checkpoints = rows.into();
+                self.next_checkpoint()
+            }
+            Phase::Removing | Phase::SavingScan | Phase::EndingFull => {
+                result.done()?;
+                self.next_checkpoint()
+            }
+            Phase::Reading => {
+                let [scan, full, applied] = values::<3>(result)?;
+                let sweep = self.sweep()?;
+                if let Some(scan) = scan {
+                    sweep.start = scan;
+                }
+                sweep.full = full;
+                sweep.applied = applied;
+                self.page_call()
+            }
+            Phase::Paging => self.on_page(result),
+            Phase::Checking => {
+                let (validation, snapshot) = result
+                    .child::<(AdminEventValidation, Option<Arc<ConfigSnapshot>>), ApplyError>()??;
+                self.sweep()?.snapshot = snapshot;
+                self.on_checked(validation)
+            }
+            Phase::Forking => {
+                if result.child::<bool, ApplyError>()?? {
+                    self.sweep()?.current = None;
+                    return self.next_event();
+                }
+                self.install()
+            }
+            Phase::Installing => {
+                let handled = result.child::<Handled, ApplyError>()??;
+                let sweep = self.sweep()?;
+                sweep.snapshot = None;
+                if handled == Handled::Full && sweep.full.is_none() {
+                    // The next sweep restarts at this page once parked snapshots have drained.
+                    sweep.full = Some(sweep.at.clone());
+                    let call = write_row(sweep.full_key.clone(), sweep.at.clone());
+                    return self.call(Phase::MarkingFull, call);
+                }
+                self.next_event()
+            }
+            Phase::MarkingFull => {
+                result.done()?;
+                self.next_event()
+            }
+            Phase::EndingScan => {
+                result.done()?;
+                let sweep = self.sweep()?;
+                let call = match sweep.full.clone() {
+                    Some(value) => write_row(sweep.key.clone(), value),
+                    None => delete_rows(vec![sweep.key.clone()]),
+                };
+                let moved = sweep.full.is_some();
+                match moved {
+                    true => self.call(Phase::MovingCheckpoint, call),
+                    false => self.call(Phase::EndingFull, call),
+                }
+            }
+            Phase::MovingCheckpoint => {
+                result.done()?;
+                let call = delete_rows(vec![self.sweep()?.full_key.clone()]);
+                self.call(Phase::EndingFull, call)
+            }
+        }
+    }
 }
 
 type ReplayNext = Result<Next<()>, ApplyError>;
-
-fn replay_event(event: DocumentEvent, actor: irokle::ActorId) -> Option<ReplayEvent> {
-    let DocumentEvent::AdminOperation {
-        target,
-        event,
-        placement,
-        origin_signature,
-    } = event
-    else {
-        return None;
-    };
-    matches!(event.target, AdminDocumentTarget::Distribution { .. }).then(|| ReplayEvent {
-        actor,
-        target,
-        event: *event,
-        placement,
-        signature: origin_signature,
-    })
-}
 
 impl ReplayOverflowOperation {
     pub fn new(realm_id: RealmId) -> Self {
@@ -329,90 +342,77 @@ impl ReplayOverflowOperation {
     }
 }
 
-impl Operation for ReplayOverflowOperation {
-    type Output = ();
-    type Error = ApplyError;
+/// The row that remembers where an overflowed batch of the topic started.
+pub fn overflow_key(topic_id: irokle::TopicId) -> ByteView {
+    topic_key(OVERFLOW_PREFIX, topic_id)
+}
 
-    fn first(&mut self) -> ReplayNext {
-        Ok(Next::Call(IoCall::Page {
-            space: APPLIED_OPS_KEYSPACE,
-            prefix: ByteView::from(OVERFLOW_PREFIX.to_vec()),
-            after: None,
-            limit: MAX_OVERFLOW_TOPICS,
-        }))
-    }
+/// One distribution snapshot of a replayed page.
+#[derive(Debug, Clone, PartialEq)]
+struct ReplayEvent {
+    actor: irokle::ActorId,
+    target: DocumentTarget,
+    event: AdminDocumentEvent,
+    placement: PlacementRef,
+    signature: iroh::Signature,
+}
 
-    fn next(&mut self, result: IoResult) -> ReplayNext {
-        match self.phase {
-            Phase::Listing => {
-                let (rows, _) = result.page()?;
-                self.checkpoints = rows.into();
-                self.next_checkpoint()
-            }
-            Phase::Removing | Phase::SavingScan | Phase::EndingFull => {
-                result.done()?;
-                self.next_checkpoint()
-            }
-            Phase::Reading => {
-                let [scan, full, applied] = values::<3>(result)?;
-                let sweep = self.sweep()?;
-                if let Some(scan) = scan {
-                    sweep.start = scan;
-                }
-                sweep.full = full;
-                sweep.applied = applied;
-                self.page_call()
-            }
-            Phase::Paging => self.on_page(result),
-            Phase::Checking => {
-                let (validation, snapshot) = result
-                    .child::<(AdminEventValidation, Option<Arc<ConfigSnapshot>>), ApplyError>()??;
-                self.sweep()?.snapshot = snapshot;
-                self.on_checked(validation)
-            }
-            Phase::Forking => {
-                if result.child::<bool, ApplyError>()?? {
-                    self.sweep()?.current = None;
-                    return self.next_event();
-                }
-                self.install()
-            }
-            Phase::Installing => {
-                let handled = result.child::<Handled, ApplyError>()??;
-                let sweep = self.sweep()?;
-                sweep.snapshot = None;
-                if handled == Handled::Full && sweep.full.is_none() {
-                    // The next sweep restarts at this page once parked snapshots have drained.
-                    sweep.full = Some(sweep.at.clone());
-                    let call = write_row(sweep.full_key.clone(), sweep.at.clone());
-                    return self.call(Phase::MarkingFull, call);
-                }
-                self.next_event()
-            }
-            Phase::MarkingFull => {
-                result.done()?;
-                self.next_event()
-            }
-            Phase::EndingScan => {
-                result.done()?;
-                let sweep = self.sweep()?;
-                let call = match sweep.full.clone() {
-                    Some(value) => write_row(sweep.key.clone(), value),
-                    None => delete_rows(vec![sweep.key.clone()]),
-                };
-                let moved = sweep.full.is_some();
-                match moved {
-                    true => self.call(Phase::MovingCheckpoint, call),
-                    false => self.call(Phase::EndingFull, call),
-                }
-            }
-            Phase::MovingCheckpoint => {
-                result.done()?;
-                let call = delete_rows(vec![self.sweep()?.full_key.clone()]);
-                self.call(Phase::EndingFull, call)
-            }
-        }
-    }
+/// The sweep over one overflowed topic.
+#[derive(Debug, PartialEq)]
+struct Sweep {
+    topic_id: irokle::TopicId,
+    key: Key,
+    scan_key: Key,
+    full_key: Key,
+    /// The checkpoint this sweep started from.
+    start: Value,
+    full: Option<Value>,
+    applied: Option<Value>,
+    pages: usize,
+    /// The encoded position of the page being replayed and of the page after it.
+    at: Value,
+    next: Value,
+    events: VecDeque<ReplayEvent>,
+    current: Option<ReplayEvent>,
+    evidence: HashMap<Ulid, AdminDocumentEvent>,
+    snapshot: Option<Arc<ConfigSnapshot>>,
+}
+
+fn topic_key(prefix: &[u8], topic_id: irokle::TopicId) -> ByteView {
+    let mut key = prefix.to_vec();
+    key.extend_from_slice(topic_id.as_bytes());
+    ByteView::from(key)
+}
+
+fn write_row(key: Key, value: Value) -> IoCall {
+    IoCall::Write(vec![(APPLIED_OPS_KEYSPACE, key, value)])
+}
+
+fn delete_rows(keys: Vec<Key>) -> IoCall {
+    IoCall::Delete(
+        keys.into_iter()
+            .map(|key| (APPLIED_OPS_KEYSPACE, key))
+            .collect(),
+    )
+}
+
+fn replay_event(event: DocumentEvent, actor: irokle::ActorId) -> Option<ReplayEvent> {
+    let DocumentEvent::AdminOperation {
+        target,
+        event,
+        placement,
+        origin_signature,
+    } = event
+    else {
+        return None;
+    };
+    matches!(event.target, AdminDocumentTarget::Distribution { .. }).then(|| ReplayEvent {
+        actor,
+        target,
+        event: *event,
+        placement,
+        signature: origin_signature,
+    })
 }
 
 #[cfg(test)]

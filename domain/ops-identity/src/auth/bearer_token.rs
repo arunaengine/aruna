@@ -35,25 +35,6 @@ impl From<IoError> for ArunaBearerError {
     }
 }
 
-fn config_call(realm_id: RealmId) -> IoCall {
-    IoCall::Read(vec![read_row(&DocumentTarget::RealmConfig { realm_id })])
-}
-
-/// The realm config of a read; `None` when the realm has none here.
-fn read_config(value: Option<Value>) -> Result<Option<RealmConfigDocument>, ArunaBearerError> {
-    value
-        .map(|bytes| RealmConfigDocument::from_bytes(&bytes))
-        .transpose()
-        .map_err(|error| {
-            warn!(error = %error, "Failed to decode realm config for token checks");
-            ArunaBearerError::RevocationUnavailable
-        })
-}
-
-fn now_secs(now_ms: u64) -> u64 {
-    now_ms / 1000
-}
-
 /// Whether the realm's replicated revocation set denies this token hash. This is the realm-wide
 /// authority; a realm without a config document denies, a failed read is unavailable.
 #[derive(Debug, PartialEq)]
@@ -331,16 +312,7 @@ pub enum IssuerKeys {
     Net,
 }
 
-#[derive(PartialEq)]
-enum DecodeStage {
-    Trust,
-    /// Waits for the net handle's answer on this issuer key of a trusted realm.
-    Key([u8; 32], RealmId),
-    /// Waits for the issuing realm's config.
-    Config(RealmId),
-    /// Waits for the owner of the linked login, which must be this user.
-    Link(UserId),
-}
+type DecodeTurn = Result<Next<TokenClaims>, ArunaBearerError>;
 
 /// Verifies a bearer token and answers its claims when it is still valid. The operation never
 /// prints the token.
@@ -353,14 +325,61 @@ pub struct DecodeTokenOperation {
     claims: Option<TokenClaims>,
 }
 
-impl std::fmt::Debug for DecodeTokenOperation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DecodeTokenOperation")
-            .finish_non_exhaustive()
-    }
+#[derive(PartialEq)]
+enum DecodeStage {
+    Trust,
+    /// Waits for the net handle's answer on this issuer key of a trusted realm.
+    Key([u8; 32], RealmId),
+    /// Waits for the issuing realm's config.
+    Config(RealmId),
+    /// Waits for the owner of the linked login, which must be this user.
+    Link(UserId),
 }
 
-type DecodeTurn = Result<Next<TokenClaims>, ArunaBearerError>;
+impl Operation for DecodeTokenOperation {
+    type Output = TokenClaims;
+    type Error = ArunaBearerError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> DecodeTurn {
+        match self.checks.trust.clone() {
+            IssuerTrust::Listed(trusted) => self.verify(trusted),
+            IssuerTrust::Stored => Ok(Next::Call(aruna_core::rows::read_row(
+                API_STATE_KEYSPACE,
+                REALMS_LIST_KEY,
+            ))),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> DecodeTurn {
+        match self.stage {
+            DecodeStage::Trust => {
+                let trusted = stored_realms(result.value());
+                self.verify(trusted)
+            }
+            DecodeStage::Key(bytes, realm) => {
+                // A key the net handle has not checked is built here, which rejects a bad one.
+                let key = match checked_key(result) {
+                    true => DecodingKey::from_ed_der(&bytes),
+                    false => raw_decoding_key(bytes)?,
+                };
+                self.check_signed(&key, Ok(realm))
+            }
+            DecodeStage::Config(realm) => self.config_read(realm, read_config(result.value()?)?),
+            DecodeStage::Link(user) => {
+                let owner = linked_owner(result)?;
+                let claims = self.claims.take().ok_or(ArunaBearerError::TokenRevoked)?;
+                match owner == Some(user) {
+                    true => Ok(Next::Done(claims)),
+                    false => Err(ArunaBearerError::TokenRevoked),
+                }
+            }
+        }
+    }
+}
 
 impl DecodeTokenOperation {
     pub fn new(token: &str, checks: TokenChecks) -> Self {
@@ -468,55 +487,36 @@ impl DecodeTokenOperation {
     }
 }
 
+impl std::fmt::Debug for DecodeTokenOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodeTokenOperation")
+            .finish_non_exhaustive()
+    }
+}
+
 /// The token's user and its linked login.
 fn token_users(claims: &TokenClaims) -> Result<(UserId, Option<UserId>), ArunaBearerError> {
     let via = claims.via.as_deref().map(UserId::from_string).transpose()?;
     Ok((UserId::from_string(&claims.sub)?, via))
 }
 
-impl Operation for DecodeTokenOperation {
-    type Output = TokenClaims;
-    type Error = ArunaBearerError;
+fn config_call(realm_id: RealmId) -> IoCall {
+    IoCall::Read(vec![read_row(&DocumentTarget::RealmConfig { realm_id })])
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+/// The realm config of a read; `None` when the realm has none here.
+fn read_config(value: Option<Value>) -> Result<Option<RealmConfigDocument>, ArunaBearerError> {
+    value
+        .map(|bytes| RealmConfigDocument::from_bytes(&bytes))
+        .transpose()
+        .map_err(|error| {
+            warn!(error = %error, "Failed to decode realm config for token checks");
+            ArunaBearerError::RevocationUnavailable
+        })
+}
 
-    fn first(&mut self) -> DecodeTurn {
-        match self.checks.trust.clone() {
-            IssuerTrust::Listed(trusted) => self.verify(trusted),
-            IssuerTrust::Stored => Ok(Next::Call(aruna_core::rows::read_row(
-                API_STATE_KEYSPACE,
-                REALMS_LIST_KEY,
-            ))),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> DecodeTurn {
-        match self.stage {
-            DecodeStage::Trust => {
-                let trusted = stored_realms(result.value());
-                self.verify(trusted)
-            }
-            DecodeStage::Key(bytes, realm) => {
-                // A key the net handle has not checked is built here, which rejects a bad one.
-                let key = match checked_key(result) {
-                    true => DecodingKey::from_ed_der(&bytes),
-                    false => raw_decoding_key(bytes)?,
-                };
-                self.check_signed(&key, Ok(realm))
-            }
-            DecodeStage::Config(realm) => self.config_read(realm, read_config(result.value()?)?),
-            DecodeStage::Link(user) => {
-                let owner = linked_owner(result)?;
-                let claims = self.claims.take().ok_or(ArunaBearerError::TokenRevoked)?;
-                match owner == Some(user) {
-                    true => Ok(Next::Done(claims)),
-                    false => Err(ArunaBearerError::TokenRevoked),
-                }
-            }
-        }
-    }
+fn now_secs(now_ms: u64) -> u64 {
+    now_ms / 1000
 }
 
 /// The stored trusted realm list; a failed read or an undecodable list trusts no realm.

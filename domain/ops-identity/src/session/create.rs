@@ -53,17 +53,6 @@ pub struct CreatedSession {
     pub session: UserSession,
 }
 
-/// What the session transaction waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
-    Index,
-    Sessions,
-    DeleteStale,
-    Write,
-}
-
-type SessionTurn = Result<Next<CreatedSession>, CreateSessionError>;
-
 #[derive(Debug, Error, PartialEq)]
 pub enum CreateSessionError {
     #[error(transparent)]
@@ -108,6 +97,8 @@ impl From<IoError> for CreateSessionError {
     }
 }
 
+type SessionTurn = Result<Next<CreatedSession>, CreateSessionError>;
+
 /// Mints the session's token, then reads the owner's sessions, drops the stale ones and writes
 /// the new session with its index in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -125,20 +116,67 @@ pub struct CreateSessionOperation {
     ids: IdMint,
 }
 
-pub fn bound_session_expiry(
-    now: u64,
-    requested: Option<u64>,
-    parent_expiry: u64,
-) -> Result<u64, CreateSessionError> {
-    let lifetime = requested.unwrap_or(MAX_SESSION_TTL).min(MAX_SESSION_TTL);
-    let expires_at = now
-        .checked_add(lifetime)
-        .ok_or(CreateSessionError::InvalidExpiry)?
-        .min(parent_expiry);
-    if lifetime == 0 || expires_at <= now {
-        return Err(CreateSessionError::InvalidExpiry);
+/// What the session transaction waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Index,
+    Sessions,
+    DeleteStale,
+    Write,
+}
+
+impl Operation for CreateSessionOperation {
+    type Output = CreatedSession;
+    type Error = CreateSessionError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
-    Ok(expires_at)
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> SessionTurn {
+        self.prepare_session()?;
+        self.state = Stage::Index;
+        Ok(Next::Call(IoCall::Read(vec![(
+            USER_OWNER_KEYSPACE,
+            owner_key(self.config.user_id),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> SessionTurn {
+        match self.state {
+            Stage::Index => {
+                let [value] = values::<1>(result)?;
+                self.handle_index(value)
+            }
+            Stage::Sessions => {
+                let IoResult::Values(values) = result else {
+                    return Err(CreateSessionError::NotFinished);
+                };
+                self.handle_sessions(values)
+            }
+            Stage::DeleteStale => {
+                result.done()?;
+                self.write_session()
+            }
+            Stage::Write => {
+                result.done()?;
+                let session = self
+                    .session
+                    .clone()
+                    .ok_or(CreateSessionError::NotFinished)?;
+                let token = self.token.take().ok_or(CreateSessionError::NotFinished)?;
+                Ok(Next::Done(CreatedSession { token, session }))
+            }
+        }
+    }
 }
 
 impl CreateSessionOperation {
@@ -321,58 +359,20 @@ impl CreateSessionOperation {
     }
 }
 
-impl Operation for CreateSessionOperation {
-    type Output = CreatedSession;
-    type Error = CreateSessionError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+pub fn bound_session_expiry(
+    now: u64,
+    requested: Option<u64>,
+    parent_expiry: u64,
+) -> Result<u64, CreateSessionError> {
+    let lifetime = requested.unwrap_or(MAX_SESSION_TTL).min(MAX_SESSION_TTL);
+    let expires_at = now
+        .checked_add(lifetime)
+        .ok_or(CreateSessionError::InvalidExpiry)?
+        .min(parent_expiry);
+    if lifetime == 0 || expires_at <= now {
+        return Err(CreateSessionError::InvalidExpiry);
     }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> SessionTurn {
-        self.prepare_session()?;
-        self.state = Stage::Index;
-        Ok(Next::Call(IoCall::Read(vec![(
-            USER_OWNER_KEYSPACE,
-            owner_key(self.config.user_id),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> SessionTurn {
-        match self.state {
-            Stage::Index => {
-                let [value] = values::<1>(result)?;
-                self.handle_index(value)
-            }
-            Stage::Sessions => {
-                let IoResult::Values(values) = result else {
-                    return Err(CreateSessionError::NotFinished);
-                };
-                self.handle_sessions(values)
-            }
-            Stage::DeleteStale => {
-                result.done()?;
-                self.write_session()
-            }
-            Stage::Write => {
-                result.done()?;
-                let session = self
-                    .session
-                    .clone()
-                    .ok_or(CreateSessionError::NotFinished)?;
-                let token = self.token.take().ok_or(CreateSessionError::NotFinished)?;
-                Ok(Next::Done(CreatedSession { token, session }))
-            }
-        }
-    }
+    Ok(expires_at)
 }
 
 #[cfg(test)]

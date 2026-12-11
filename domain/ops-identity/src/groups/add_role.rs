@@ -38,6 +38,8 @@ use aruna_core::placement::target_placement_ref;
 use aruna_core::structs::execution::notification::ResourceEvent;
 use aruna_core::structs::identity::auth::Permission;
 
+const GROUP_ROLE_NAMES: &[&str] = &["admin", "user"];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AddRoleConfig {
     pub auth_context: AuthContext,
@@ -47,29 +49,44 @@ pub struct AddRoleConfig {
     pub role: Role,
 }
 
-/// The group and its authorization document after the change, whether admin events reached the
-/// outbox, and the users the role newly made members.
-type AddedRole = (Group, GroupAuthorizationDocument, bool, Vec<UserId>);
+impl AddRoleConfig {
+    fn validate(&self) -> Result<(), AddRoleError> {
+        if reserved_role_name(&self.role.name) {
+            return Err(AddRoleError::ReservedRoleName);
+        }
 
-/// What the role creation waits for after the caller check.
-#[derive(Debug, PartialEq)]
-enum Step {
-    Check,
-    Write,
-    AnnounceGroup,
-    AnnounceAuthorization,
-}
+        if self
+            .role
+            .assigned_users
+            .iter()
+            .any(|user| user.is_nil() && !user.is_nil_in(self.realm_id))
+        {
+            return Err(AddRoleError::InvalidAssignedUser);
+        }
 
-/// Checks the caller, adds the role in a write transaction that reruns after a lost conflict,
-/// then wakes the outbox drain or announces both documents, and notifies new members.
-#[derive(Debug, PartialEq)]
-pub struct AddRoleOperation {
-    input: AddRoleConfig,
-    guard: Option<aruna_core::plugin_installs::InstallGuard>,
-    step: Step,
-    added: Option<AddedRole>,
-    now_ms: u64,
-    ids: IdMint,
+        if self.role.is_public(self.realm_id)
+            && self
+                .role
+                .permissions
+                .values()
+                .any(|permission| permission != &Permission::READ)
+        {
+            return Err(AddRoleError::InvalidPublicRole);
+        }
+
+        let subtree_root =
+            aruna_core::permission_path::role_subtree_root(self.realm_id, self.group_id);
+        if self
+            .role
+            .permissions
+            .keys()
+            .any(|pattern| !aruna_core::permission_path::role_path_confined(pattern, &subtree_root))
+        {
+            return Err(AddRoleError::UnconfinedRolePath);
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -127,49 +144,78 @@ impl From<IoError> for AddRoleError {
     }
 }
 
-const GROUP_ROLE_NAMES: &[&str] = &["admin", "user"];
+/// The group and its authorization document after the change, whether admin events reached the
+/// outbox, and the users the role newly made members.
+type AddedRole = (Group, GroupAuthorizationDocument, bool, Vec<UserId>);
 
-fn reserved_role_name(name: &str) -> bool {
-    GROUP_ROLE_NAMES.contains(&name.trim())
+/// Checks the caller, adds the role in a write transaction that reruns after a lost conflict,
+/// then wakes the outbox drain or announces both documents, and notifies new members.
+#[derive(Debug, PartialEq)]
+pub struct AddRoleOperation {
+    input: AddRoleConfig,
+    guard: Option<aruna_core::plugin_installs::InstallGuard>,
+    step: Step,
+    added: Option<AddedRole>,
+    now_ms: u64,
+    ids: IdMint,
 }
 
-impl AddRoleConfig {
-    fn validate(&self) -> Result<(), AddRoleError> {
-        if reserved_role_name(&self.role.name) {
-            return Err(AddRoleError::ReservedRoleName);
-        }
+/// What the role creation waits for after the caller check.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Check,
+    Write,
+    AnnounceGroup,
+    AnnounceAuthorization,
+}
 
-        if self
-            .role
-            .assigned_users
-            .iter()
-            .any(|user| user.is_nil() && !user.is_nil_in(self.realm_id))
-        {
-            return Err(AddRoleError::InvalidAssignedUser);
-        }
+impl Operation for AddRoleOperation {
+    type Output = (Group, GroupAuthorizationDocument);
+    type Error = AddRoleError;
 
-        if self.role.is_public(self.realm_id)
-            && self
-                .role
-                .permissions
-                .values()
-                .any(|permission| permission != &Permission::READ)
-        {
-            return Err(AddRoleError::InvalidPublicRole);
-        }
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 
-        let subtree_root =
-            aruna_core::permission_path::role_subtree_root(self.realm_id, self.group_id);
-        if self
-            .role
-            .permissions
-            .keys()
-            .any(|pattern| !aruna_core::permission_path::role_path_confined(pattern, &subtree_root))
-        {
-            return Err(AddRoleError::UnconfinedRolePath);
-        }
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 
-        Ok(())
+    fn first(&mut self) -> Result<Next<(Group, GroupAuthorizationDocument)>, AddRoleError> {
+        self.input.validate()?;
+        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
+            CheckPermissionsConfig {
+                auth_context: self.input.auth_context.clone(),
+                path: format!("/{}/g/{}/admin", self.input.realm_id, self.input.group_id),
+                required_permission: Permission::WRITE,
+            },
+        ))))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<(Group, GroupAuthorizationDocument)>, AddRoleError> {
+        match self.step {
+            Step::Check => {
+                if !result.child::<bool, AuthorizationError>()?? {
+                    return Err(AddRoleError::Unauthorized);
+                }
+                Ok(self.change())
+            }
+            Step::Write => self.written(result),
+            Step::AnnounceGroup => {
+                self.announced(result)?;
+                let group_id = self.input.group_id;
+                let document = DocumentTarget::GroupAuthorization { group_id };
+                self.announce(document, Step::AnnounceAuthorization)
+            }
+            Step::AnnounceAuthorization => {
+                self.announced(result)?;
+                let added = self.added.take().ok_or(AddRoleError::NotFinished)?;
+                Ok(self.finish(added, None))
+            }
+        }
     }
 }
 
@@ -288,67 +334,6 @@ impl AddRoleOperation {
     }
 }
 
-impl Operation for AddRoleOperation {
-    type Output = (Group, GroupAuthorizationDocument);
-    type Error = AddRoleError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<(Group, GroupAuthorizationDocument)>, AddRoleError> {
-        self.input.validate()?;
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: self.input.auth_context.clone(),
-                path: format!("/{}/g/{}/admin", self.input.realm_id, self.input.group_id),
-                required_permission: Permission::WRITE,
-            },
-        ))))
-    }
-
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<(Group, GroupAuthorizationDocument)>, AddRoleError> {
-        match self.step {
-            Step::Check => {
-                if !result.child::<bool, AuthorizationError>()?? {
-                    return Err(AddRoleError::Unauthorized);
-                }
-                Ok(self.change())
-            }
-            Step::Write => self.written(result),
-            Step::AnnounceGroup => {
-                self.announced(result)?;
-                let group_id = self.input.group_id;
-                let document = DocumentTarget::GroupAuthorization { group_id };
-                self.announce(document, Step::AnnounceAuthorization)
-            }
-            Step::AnnounceAuthorization => {
-                self.announced(result)?;
-                let added = self.added.take().ok_or(AddRoleError::NotFinished)?;
-                Ok(self.finish(added, None))
-            }
-        }
-    }
-}
-
-/// What the role transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Group,
-    Documents,
-    Write,
-    Delete,
-    Fence,
-    Marks,
-}
-
 /// Reads the group and its documents, writes the role, takes the bucket fence, and marks the
 /// group's key epochs due when the role narrows access, in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -365,6 +350,82 @@ struct RoleAddition {
     marks: DueMarks,
     ids: IdMint,
     now_ms: u64,
+}
+
+/// What the role transaction waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Group,
+    Documents,
+    Write,
+    Delete,
+    Fence,
+    Marks,
+}
+
+impl Operation for RoleAddition {
+    type Output = AddedRole;
+    type Error = AddRoleError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.marks.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        u32::from(super::CONFLICT_RETRIES)
+    }
+
+    fn first(&mut self) -> Result<Next<AddedRole>, AddRoleError> {
+        let key = self.input.group_id.to_bytes().to_vec();
+        Ok(Next::Call(read_row(GROUP_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AddedRole>, AddRoleError> {
+        match self.stage {
+            Stage::Group => self.read_documents(result),
+            Stage::Documents => {
+                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
+                let group = self.group.take().ok_or(AddRoleError::GroupNotFound)?;
+                self.emit_document_write(group, auth_doc, reducer, realm_config)
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.after_writes()
+            }
+            Stage::Fence => {
+                let IoResult::Values(values) = result else {
+                    return Err(AddRoleError::NotFinished);
+                };
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(AddRoleError::PlacementFenced);
+                }
+                self.after_fence()
+            }
+            Stage::Marks => match self.marks.next(result, true) {
+                Ok(Some(call)) => Ok(Next::Call(call)),
+                Ok(None) => self.finish(),
+                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
+            },
+        }
+    }
 }
 
 impl RoleAddition {
@@ -522,69 +583,8 @@ impl RoleAddition {
     }
 }
 
-impl Operation for RoleAddition {
-    type Output = AddedRole;
-    type Error = AddRoleError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        u32::from(super::CONFLICT_RETRIES)
-    }
-
-    fn first(&mut self) -> Result<Next<AddedRole>, AddRoleError> {
-        let key = self.input.group_id.to_bytes().to_vec();
-        Ok(Next::Call(read_row(GROUP_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AddedRole>, AddRoleError> {
-        match self.stage {
-            Stage::Group => self.read_documents(result),
-            Stage::Documents => {
-                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
-                let group = self.group.take().ok_or(AddRoleError::GroupNotFound)?;
-                self.emit_document_write(group, auth_doc, reducer, realm_config)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.after_writes()
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(AddRoleError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(AddRoleError::PlacementFenced);
-                }
-                self.after_fence()
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
-        }
-    }
+fn reserved_role_name(name: &str) -> bool {
+    GROUP_ROLE_NAMES.contains(&name.trim())
 }
 
 fn materialize_group_role(

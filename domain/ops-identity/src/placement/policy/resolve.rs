@@ -29,6 +29,8 @@ use super::read::{
     AuthenticPolicy, PolicySource, ReadPolicyConfig, ReadPolicyError, ReadPolicyOperation,
 };
 
+type ResolveTurn = Result<Next<ResolvedPolicy>, ReadPolicyError>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvePolicyConfig {
     pub realm_id: RealmId,
@@ -71,11 +73,56 @@ enum ResolveState {
     Store,
 }
 
-type ResolveTurn = Result<Next<ResolvedPolicy>, ReadPolicyError>;
+impl Operation for ResolvePolicyOperation {
+    type Output = ResolvedPolicy;
+    type Error = ReadPolicyError;
 
-/// A cache access runs as its own child, so its failure only costs latency.
-fn cache_call(call: IoCall) -> Next<ResolvedPolicy> {
-    Next::Call(StagedCall::Outside(call).into_call())
+    fn first(&mut self) -> ResolveTurn {
+        let read = (POLICY_CACHE_KEYSPACE, cache_key(&self.config.policy_ref));
+        Ok(cache_call(IoCall::Read(vec![read])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ResolveTurn {
+        match self.state {
+            ResolveState::ReadCache => match outside_answer(result).and_then(values::<1>) {
+                Ok([value]) => self.cache_read(value),
+                Err(error) => {
+                    warn!(error = %error, "Policy cache read failed");
+                    self.stats.misses = 1;
+                    self.start_read()
+                }
+            },
+            ResolveState::Revalidate => self.accept_cached(result.values()?),
+            ResolveState::Resolve => {
+                let read = result.child::<(AuthenticPolicy, PolicySource), ReadPolicyError>()?;
+                self.after_read(read)
+            }
+            ResolveState::Scan => match outside_answer(result).and_then(IoResult::page) {
+                Ok((rows, _)) => self.scanned(rows),
+                Err(error) => {
+                    warn!(error = %error, "Policy cache scan failed");
+                    self.finish()
+                }
+            },
+            ResolveState::Evict => match outside_answer(result).and_then(IoResult::done) {
+                Ok(()) => self.emit_store(),
+                Err(error) => {
+                    warn!(error = %error, "Policy cache eviction failed");
+                    self.finish()
+                }
+            },
+            ResolveState::Store => {
+                if let Err(error) = outside_answer(result).and_then(IoResult::done) {
+                    warn!(error = %error, "Policy cache write failed");
+                }
+                self.finish()
+            }
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        ReadPolicyOperation::expected_error(error)
+    }
 }
 
 impl ResolvePolicyOperation {
@@ -309,56 +356,9 @@ impl ResolvePolicyOperation {
     }
 }
 
-impl Operation for ResolvePolicyOperation {
-    type Output = ResolvedPolicy;
-    type Error = ReadPolicyError;
-
-    fn first(&mut self) -> ResolveTurn {
-        let read = (POLICY_CACHE_KEYSPACE, cache_key(&self.config.policy_ref));
-        Ok(cache_call(IoCall::Read(vec![read])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ResolveTurn {
-        match self.state {
-            ResolveState::ReadCache => match outside_answer(result).and_then(values::<1>) {
-                Ok([value]) => self.cache_read(value),
-                Err(error) => {
-                    warn!(error = %error, "Policy cache read failed");
-                    self.stats.misses = 1;
-                    self.start_read()
-                }
-            },
-            ResolveState::Revalidate => self.accept_cached(result.values()?),
-            ResolveState::Resolve => {
-                let read = result.child::<(AuthenticPolicy, PolicySource), ReadPolicyError>()?;
-                self.after_read(read)
-            }
-            ResolveState::Scan => match outside_answer(result).and_then(IoResult::page) {
-                Ok((rows, _)) => self.scanned(rows),
-                Err(error) => {
-                    warn!(error = %error, "Policy cache scan failed");
-                    self.finish()
-                }
-            },
-            ResolveState::Evict => match outside_answer(result).and_then(IoResult::done) {
-                Ok(()) => self.emit_store(),
-                Err(error) => {
-                    warn!(error = %error, "Policy cache eviction failed");
-                    self.finish()
-                }
-            },
-            ResolveState::Store => {
-                if let Err(error) = outside_answer(result).and_then(IoResult::done) {
-                    warn!(error = %error, "Policy cache write failed");
-                }
-                self.finish()
-            }
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        ReadPolicyOperation::expected_error(error)
-    }
+/// A cache access runs as its own child, so its failure only costs latency.
+fn cache_call(call: IoCall) -> Next<ResolvedPolicy> {
+    Next::Call(StagedCall::Outside(call).into_call())
 }
 
 #[cfg(test)]

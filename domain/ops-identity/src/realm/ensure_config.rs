@@ -37,6 +37,8 @@ use crate::sync::outbox::record::{
 };
 use aruna_core::placement::target_placement_ref;
 
+type EnsureTurn = Result<Next<RealmConfigDocument>, EnsureConfigError>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnsureConfigParams {
     pub actor: Actor,
@@ -47,38 +49,6 @@ pub struct EnsureConfigParams {
     pub create_if_missing: bool,
     pub reject_kind_mismatch: bool,
 }
-
-/// Ensures the target node's entry, handle range and job-control binding in the realm config in
-/// one write transaction; an unchanged config commits nothing. Callers rerun it after a lost
-/// commit.
-#[derive(Debug, PartialEq)]
-pub struct EnsureConfigOperation {
-    config: EnsureConfigParams,
-    membership: MembershipFence,
-    stage: Stage,
-    document: Option<RealmConfigDocument>,
-    deletes: Vec<(KeySpace, Key)>,
-    now_ms: u64,
-    ids: IdMint,
-}
-
-struct EnsureResources {
-    seed_pool: Option<BandPool>,
-    assigned_range: HandleRange,
-    range_is_noop: bool,
-    job_binding: Option<PlacementBinding>,
-    transfer_pool: Option<BandPool>,
-}
-
-/// What the ensure transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-}
-
-type EnsureTurn = Result<Next<RealmConfigDocument>, EnsureConfigError>;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum EnsureConfigError {
@@ -123,6 +93,87 @@ impl From<IoError> for EnsureConfigError {
                 got,
             },
             _ => Self::NotFinished,
+        }
+    }
+}
+
+/// Ensures the target node's entry, handle range and job-control binding in the realm config in
+/// one write transaction; an unchanged config commits nothing. Callers rerun it after a lost
+/// commit.
+#[derive(Debug, PartialEq)]
+pub struct EnsureConfigOperation {
+    config: EnsureConfigParams,
+    membership: MembershipFence,
+    stage: Stage,
+    document: Option<RealmConfigDocument>,
+    deletes: Vec<(KeySpace, Key)>,
+    now_ms: u64,
+    ids: IdMint,
+}
+
+struct EnsureResources {
+    seed_pool: Option<BandPool>,
+    assigned_range: HandleRange,
+    range_is_noop: bool,
+    job_binding: Option<PlacementBinding>,
+    transfer_pool: Option<BandPool>,
+}
+
+/// What the ensure transaction waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Read,
+    Write,
+    Delete,
+}
+
+impl Operation for EnsureConfigOperation {
+    type Output = RealmConfigDocument;
+    type Error = EnsureConfigError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> EnsureTurn {
+        let document = self.document_ref();
+        let target = self.admin_target();
+        Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
+            (
+                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE,
+                MembershipFence::key(self.config.actor.realm_id),
+            ),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> EnsureTurn {
+        match self.stage {
+            Stage::Read => {
+                let [document, reducer, membership] = values::<3>(result)?;
+                self.membership = MembershipFence::from_value(membership.as_deref())?;
+                self.emit_document_write(document, reducer)
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.finish()
+            }
         }
     }
 }
@@ -456,57 +507,6 @@ impl EnsureConfigOperation {
         let output = self.document.take().ok_or(EnsureConfigError::NotFinished)?;
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for EnsureConfigOperation {
-    type Output = RealmConfigDocument;
-    type Error = EnsureConfigError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> EnsureTurn {
-        let document = self.document_ref();
-        let target = self.admin_target();
-        Ok(Next::Call(IoCall::Read(vec![
-            (document.storage_keyspace(), document.storage_key()),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-            (
-                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE,
-                MembershipFence::key(self.config.actor.realm_id),
-            ),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> EnsureTurn {
-        match self.stage {
-            Stage::Read => {
-                let [document, reducer, membership] = values::<3>(result)?;
-                self.membership = MembershipFence::from_value(membership.as_deref())?;
-                self.emit_document_write(document, reducer)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.finish()
-            }
-        }
     }
 }
 

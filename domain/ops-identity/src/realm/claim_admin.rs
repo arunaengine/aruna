@@ -27,6 +27,8 @@ use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
 
+type ClaimTurn = Result<Next<ClaimInitialResult>, ClaimInitialError>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaimInitialInput {
     pub actor: Actor,
@@ -36,15 +38,6 @@ pub struct ClaimInitialInput {
 pub enum ClaimInitialResult {
     Claimed(RealmAuthorizationDocument),
     AlreadyClaimed,
-}
-
-/// Claims the realm admin role in one write transaction while no one holds it; a claimed role
-/// answers without a write. The caller reruns it after a lost commit.
-#[derive(Debug, PartialEq)]
-pub struct ClaimInitialOperation {
-    input: ClaimInitialInput,
-    write: WriteStage,
-    claimed: Option<RealmAuthorizationDocument>,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -86,7 +79,50 @@ impl From<IoError> for ClaimInitialError {
     }
 }
 
-type ClaimTurn = Result<Next<ClaimInitialResult>, ClaimInitialError>;
+/// Claims the realm admin role in one write transaction while no one holds it; a claimed role
+/// answers without a write. The caller reruns it after a lost commit.
+#[derive(Debug, PartialEq)]
+pub struct ClaimInitialOperation {
+    input: ClaimInitialInput,
+    write: WriteStage,
+    claimed: Option<RealmAuthorizationDocument>,
+}
+
+impl Operation for ClaimInitialOperation {
+    type Output = ClaimInitialResult;
+    type Error = ClaimInitialError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.write.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.write.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> ClaimTurn {
+        let target = AdminDocumentTarget::Realm {
+            realm_id: self.input.actor.realm_id,
+        };
+        let auth_key = ByteView::from(*self.input.actor.realm_id.as_bytes());
+        Ok(Next::Call(IoCall::Read(vec![
+            (AUTH_KEYSPACE, auth_key),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ClaimTurn {
+        match self.write.step(result)? {
+            WriteStep::Read([auth_doc, reducer]) => self.emit_auth_write(auth_doc, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
+        }
+    }
+}
 
 impl ClaimInitialOperation {
     pub fn new(input: ClaimInitialInput) -> Self {
@@ -204,42 +240,6 @@ impl ClaimInitialOperation {
             output: ClaimInitialResult::Claimed(auth_doc),
             calls,
         })
-    }
-}
-
-impl Operation for ClaimInitialOperation {
-    type Output = ClaimInitialResult;
-    type Error = ClaimInitialError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.write.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.write.now_ms = now_ms;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> ClaimTurn {
-        let target = AdminDocumentTarget::Realm {
-            realm_id: self.input.actor.realm_id,
-        };
-        let auth_key = ByteView::from(*self.input.actor.realm_id.as_bytes());
-        Ok(Next::Call(IoCall::Read(vec![
-            (AUTH_KEYSPACE, auth_key),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ClaimTurn {
-        match self.write.step(result)? {
-            WriteStep::Read([auth_doc, reducer]) => self.emit_auth_write(auth_doc, reducer),
-            WriteStep::Call(call) => Ok(Next::Call(call)),
-            WriteStep::Done => self.finish(),
-        }
     }
 }
 

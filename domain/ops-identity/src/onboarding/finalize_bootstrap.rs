@@ -61,6 +61,8 @@ use aruna_core::notification_routing::{RoutingContext, route_resource_event};
 const RESERVATION_TTL_SECS: u64 = 300;
 const NODE_UPDATE_RETRIES: usize = 5;
 
+type FinalizeTurn = Result<Next<BootstrapFinalizeOutput>, BootstrapFinalizeError>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BootstrapFinalizeInput {
     pub enrollment_id: Ulid,
@@ -121,6 +123,20 @@ impl From<IoError> for BootstrapFinalizeError {
     }
 }
 
+/// Finishes a join: reserves the secret, registers the node, starts placement expansion,
+/// issues the sync ticket, admits the joiner to its topics, and consumes the secret last.
+#[derive(Debug, PartialEq)]
+pub struct FinalizeBootstrapOperation {
+    input: BootstrapFinalizeInput,
+    stage: FinalizeStage,
+    entry: Option<NodePlacementEntry>,
+    mode: Option<OnboardingMode>,
+    ticket: Option<OnboardingTicket>,
+    encoded_ticket: Option<String>,
+    now_ms: u64,
+    ids: IdMint,
+}
+
 #[derive(Debug, PartialEq)]
 enum FinalizeStage {
     Reserve,
@@ -137,145 +153,6 @@ enum FinalizeStage {
     Allow,
     Consume,
     Notify,
-}
-
-type FinalizeTurn = Result<Next<BootstrapFinalizeOutput>, BootstrapFinalizeError>;
-
-fn topic_peers_done(result: IoResult) -> Result<(), BootstrapFinalizeError> {
-    match result.event()? {
-        Event::Net(NetEvent::TopicPeers(Ok(()))) => Ok(()),
-        Event::Net(NetEvent::TopicPeers(Err(TopicPeerError::NoNetwork))) => {
-            Err(BootstrapFinalizeError::NetHandleUnavailable)
-        }
-        Event::Net(NetEvent::TopicPeers(Err(TopicPeerError::Failed(error)))) => {
-            Err(BootstrapFinalizeError::PeerAdmission(error))
-        }
-        other => Err(BootstrapFinalizeError::PeerAdmission(format!(
-            "unexpected answer {}",
-            other.label()
-        ))),
-    }
-}
-
-/// Finishes a join: reserves the secret, registers the node, starts placement expansion,
-/// issues the sync ticket, admits the joiner to its topics, and consumes the secret last.
-#[derive(Debug, PartialEq)]
-pub struct FinalizeBootstrapOperation {
-    input: BootstrapFinalizeInput,
-    stage: FinalizeStage,
-    entry: Option<NodePlacementEntry>,
-    mode: Option<OnboardingMode>,
-    ticket: Option<OnboardingTicket>,
-    encoded_ticket: Option<String>,
-    now_ms: u64,
-    ids: IdMint,
-}
-
-impl FinalizeBootstrapOperation {
-    pub fn new(input: BootstrapFinalizeInput) -> Self {
-        Self {
-            input,
-            stage: FinalizeStage::Reserve,
-            entry: None,
-            mode: None,
-            ticket: None,
-            encoded_ticket: None,
-            now_ms: 0,
-            ids: IdMint::default(),
-        }
-    }
-
-    fn mode(&self) -> Result<OnboardingMode, BootstrapFinalizeError> {
-        self.mode
-            .ok_or_else(|| BootstrapFinalizeError::Step("no reservation".into()))
-    }
-
-    fn ensure_node(&mut self, attempts: usize) -> FinalizeTurn {
-        self.stage = FinalizeStage::Node { attempts };
-        let input = &self.input;
-        Ok(Next::Call(IoCall::child(EnsureConfigOperation::new(
-            EnsureConfigParams {
-                actor: realm_actor(input),
-                target_node_id: input.node_id,
-                target_node_kind: onboarding_node_kind(self.mode()?),
-                metadata_replication_factor: METADATA_REPLICATION_FACTOR,
-                realm_description: String::new(),
-                create_if_missing: false,
-                reject_kind_mismatch: true,
-            },
-        ))))
-    }
-
-    fn set_joiner(&mut self) -> FinalizeTurn {
-        let entry = (self.entry.take())
-            .ok_or_else(|| BootstrapFinalizeError::Step("no placement entry".into()))?;
-        self.stage = FinalizeStage::Joiner;
-        let upsert = RealmPlacementMutation::UpsertNode(entry);
-        Ok(Next::Call(mutate_call(&realm_actor(&self.input), upsert)))
-    }
-
-    fn issue(&mut self) -> FinalizeTurn {
-        self.stage = FinalizeStage::Issue;
-        let input = &self.input;
-        Ok(Next::Call(IoCall::child(IssueSyncOperation::new(
-            IssueSyncInput {
-                realm_signing_key: input.realm_signing_key.clone(),
-                realm_id: input.realm_id,
-                node_id: input.node_id,
-                issuer_node_id: input.local_node_id,
-                now: input.now,
-                ttl_secs: TICKET_TTL_SECS,
-            },
-        ))))
-    }
-
-    /// A device carries no sync responsibility, so enrolling one must not add it
-    /// to any topic every realm node then dials for the rest of its life.
-    fn admit(&mut self, ticket: OnboardingTicket) -> FinalizeTurn {
-        self.encoded_ticket = Some(ticket.encode()?);
-        if !onboarding_node_kind(self.mode()?).is_sync_eligible() {
-            return self.consume();
-        }
-        self.stage = FinalizeStage::Topics;
-        let topics = SyncTopicsOperation::new(self.input.realm_id, self.input.node_id, &ticket);
-        self.ticket = Some(ticket);
-        Ok(Next::Call(IoCall::child(topics)))
-    }
-
-    /// The issuer may create shared topics. Only rank-zero holders create shard geneses,
-    /// so the joiner becomes a shard member without minting.
-    fn ensure_topics(&mut self, topics: OnboardingSyncTopics) -> FinalizeTurn {
-        let mut all_topics = topics.shared.clone();
-        all_topics.extend(topics.shard);
-        self.stage = FinalizeStage::Ensure(all_topics);
-        let effect = NetEffect::EnsureTopics {
-            topics: topics.shared,
-            peers: vec![self.input.node_id],
-        };
-        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Net(effect)))))
-    }
-
-    fn consume(&mut self) -> FinalizeTurn {
-        self.stage = FinalizeStage::Consume;
-        let input = &self.input;
-        Ok(Next::Call(IoCall::child(ConsumeSecretOperation::new(
-            ConsumeSecretInput {
-                enrollment_id: input.enrollment_id,
-                secret_hash: input.secret_hash.clone(),
-                node_id: input.node_id.to_string(),
-                now: input.now,
-            },
-        ))))
-    }
-
-    fn output(&mut self) -> FinalizeTurn {
-        let onboarding_sync_ticket = (self.encoded_ticket.take())
-            .ok_or_else(|| BootstrapFinalizeError::Step("no ticket".into()))?;
-        Ok(Next::Done(BootstrapFinalizeOutput {
-            mode: self.mode()?,
-            onboarding_sync_ticket,
-        }))
-    }
 }
 
 impl Operation for FinalizeBootstrapOperation {
@@ -411,6 +288,113 @@ impl Operation for FinalizeBootstrapOperation {
     }
 }
 
+impl FinalizeBootstrapOperation {
+    pub fn new(input: BootstrapFinalizeInput) -> Self {
+        Self {
+            input,
+            stage: FinalizeStage::Reserve,
+            entry: None,
+            mode: None,
+            ticket: None,
+            encoded_ticket: None,
+            now_ms: 0,
+            ids: IdMint::default(),
+        }
+    }
+
+    fn mode(&self) -> Result<OnboardingMode, BootstrapFinalizeError> {
+        self.mode
+            .ok_or_else(|| BootstrapFinalizeError::Step("no reservation".into()))
+    }
+
+    fn ensure_node(&mut self, attempts: usize) -> FinalizeTurn {
+        self.stage = FinalizeStage::Node { attempts };
+        let input = &self.input;
+        Ok(Next::Call(IoCall::child(EnsureConfigOperation::new(
+            EnsureConfigParams {
+                actor: realm_actor(input),
+                target_node_id: input.node_id,
+                target_node_kind: onboarding_node_kind(self.mode()?),
+                metadata_replication_factor: METADATA_REPLICATION_FACTOR,
+                realm_description: String::new(),
+                create_if_missing: false,
+                reject_kind_mismatch: true,
+            },
+        ))))
+    }
+
+    fn set_joiner(&mut self) -> FinalizeTurn {
+        let entry = (self.entry.take())
+            .ok_or_else(|| BootstrapFinalizeError::Step("no placement entry".into()))?;
+        self.stage = FinalizeStage::Joiner;
+        let upsert = RealmPlacementMutation::UpsertNode(entry);
+        Ok(Next::Call(mutate_call(&realm_actor(&self.input), upsert)))
+    }
+
+    fn issue(&mut self) -> FinalizeTurn {
+        self.stage = FinalizeStage::Issue;
+        let input = &self.input;
+        Ok(Next::Call(IoCall::child(IssueSyncOperation::new(
+            IssueSyncInput {
+                realm_signing_key: input.realm_signing_key.clone(),
+                realm_id: input.realm_id,
+                node_id: input.node_id,
+                issuer_node_id: input.local_node_id,
+                now: input.now,
+                ttl_secs: TICKET_TTL_SECS,
+            },
+        ))))
+    }
+
+    /// A device carries no sync responsibility, so enrolling one must not add it
+    /// to any topic every realm node then dials for the rest of its life.
+    fn admit(&mut self, ticket: OnboardingTicket) -> FinalizeTurn {
+        self.encoded_ticket = Some(ticket.encode()?);
+        if !onboarding_node_kind(self.mode()?).is_sync_eligible() {
+            return self.consume();
+        }
+        self.stage = FinalizeStage::Topics;
+        let topics = SyncTopicsOperation::new(self.input.realm_id, self.input.node_id, &ticket);
+        self.ticket = Some(ticket);
+        Ok(Next::Call(IoCall::child(topics)))
+    }
+
+    /// The issuer may create shared topics. Only rank-zero holders create shard geneses,
+    /// so the joiner becomes a shard member without minting.
+    fn ensure_topics(&mut self, topics: OnboardingSyncTopics) -> FinalizeTurn {
+        let mut all_topics = topics.shared.clone();
+        all_topics.extend(topics.shard);
+        self.stage = FinalizeStage::Ensure(all_topics);
+        let effect = NetEffect::EnsureTopics {
+            topics: topics.shared,
+            peers: vec![self.input.node_id],
+        };
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Net(effect)))))
+    }
+
+    fn consume(&mut self) -> FinalizeTurn {
+        self.stage = FinalizeStage::Consume;
+        let input = &self.input;
+        Ok(Next::Call(IoCall::child(ConsumeSecretOperation::new(
+            ConsumeSecretInput {
+                enrollment_id: input.enrollment_id,
+                secret_hash: input.secret_hash.clone(),
+                node_id: input.node_id.to_string(),
+                now: input.now,
+            },
+        ))))
+    }
+
+    fn output(&mut self) -> FinalizeTurn {
+        let onboarding_sync_ticket = (self.encoded_ticket.take())
+            .ok_or_else(|| BootstrapFinalizeError::Step("no ticket".into()))?;
+        Ok(Next::Done(BootstrapFinalizeOutput {
+            mode: self.mode()?,
+            onboarding_sync_ticket,
+        }))
+    }
+}
+
 /// Tells realm admins that a node joined. A failure is logged and never fails the join.
 #[derive(Debug, PartialEq)]
 struct OnboardedNoticeOperation {
@@ -419,18 +403,6 @@ struct OnboardedNoticeOperation {
     now_ms: u64,
     ids: aruna_core::id_mint::IdMint,
     emitting: bool,
-}
-
-impl OnboardedNoticeOperation {
-    fn new(realm_id: RealmId, node_id: NodeId) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            now_ms: 0,
-            ids: aruna_core::id_mint::IdMint::default(),
-            emitting: false,
-        }
-    }
 }
 
 impl Operation for OnboardedNoticeOperation {
@@ -489,47 +461,16 @@ impl Operation for OnboardedNoticeOperation {
     }
 }
 
-/// Membership kind an enrollment mode grants the joiner.
-fn onboarding_node_kind(mode: OnboardingMode) -> RealmNodeKind {
-    match mode {
-        OnboardingMode::Management => RealmNodeKind::Management,
-        OnboardingMode::Server => RealmNodeKind::Server,
-        OnboardingMode::User { owner } => RealmNodeKind::User { owner },
+impl OnboardedNoticeOperation {
+    fn new(realm_id: RealmId, node_id: NodeId) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            now_ms: 0,
+            ids: aruna_core::id_mint::IdMint::default(),
+            emitting: false,
+        }
     }
-}
-
-fn build_joiner_entry(
-    input: &BootstrapFinalizeInput,
-) -> Result<NodePlacementEntry, BootstrapFinalizeError> {
-    if let Some(label) = reserved_label(&input.node_labels) {
-        return Err(BootstrapFinalizeError::ReservedNodeLabel(label.to_string()));
-    }
-    let (location, weight) =
-        normalize_placement_input(input.node_location.as_deref(), input.node_weight)
-            .map_err(|_| BootstrapFinalizeError::LongNodeLocation)?;
-
-    Ok(NodePlacementEntry {
-        node_id: input.node_id,
-        location,
-        weight,
-        full: false,
-        draining: false,
-        labels: input.node_labels.clone(),
-    })
-}
-
-fn realm_actor(input: &BootstrapFinalizeInput) -> Actor {
-    Actor {
-        node_id: input.local_node_id,
-        user_id: UserId::nil(input.realm_id),
-        realm_id: input.realm_id,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct OnboardingSyncTopics {
-    shared: Vec<::irokle::TopicId>,
-    shard: Vec<::irokle::TopicId>,
 }
 
 /// Derives the sync topics for a ticket's documents so the issuer can add the joiner:
@@ -540,6 +481,24 @@ struct SyncTopicsOperation {
     realm_id: RealmId,
     joiner_node_id: NodeId,
     documents: Vec<DocumentTarget>,
+}
+
+impl Operation for SyncTopicsOperation {
+    type Output = OnboardingSyncTopics;
+    type Error = BootstrapFinalizeError;
+
+    fn first(&mut self) -> Result<Next<OnboardingSyncTopics>, BootstrapFinalizeError> {
+        let read = GetConfigOperation::new(self.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<OnboardingSyncTopics>, BootstrapFinalizeError> {
+        let config = result.child::<RealmConfigDocument, GetConfigError>()??;
+        Ok(Next::Done(self.topics(&config)?))
+    }
 }
 
 impl SyncTopicsOperation {
@@ -583,21 +542,62 @@ impl SyncTopicsOperation {
     }
 }
 
-impl Operation for SyncTopicsOperation {
-    type Output = OnboardingSyncTopics;
-    type Error = BootstrapFinalizeError;
+#[derive(Debug, PartialEq)]
+struct OnboardingSyncTopics {
+    shared: Vec<::irokle::TopicId>,
+    shard: Vec<::irokle::TopicId>,
+}
 
-    fn first(&mut self) -> Result<Next<OnboardingSyncTopics>, BootstrapFinalizeError> {
-        let read = GetConfigOperation::new(self.realm_id);
-        Ok(Next::Call(IoCall::child(read)))
+fn topic_peers_done(result: IoResult) -> Result<(), BootstrapFinalizeError> {
+    match result.event()? {
+        Event::Net(NetEvent::TopicPeers(Ok(()))) => Ok(()),
+        Event::Net(NetEvent::TopicPeers(Err(TopicPeerError::NoNetwork))) => {
+            Err(BootstrapFinalizeError::NetHandleUnavailable)
+        }
+        Event::Net(NetEvent::TopicPeers(Err(TopicPeerError::Failed(error)))) => {
+            Err(BootstrapFinalizeError::PeerAdmission(error))
+        }
+        other => Err(BootstrapFinalizeError::PeerAdmission(format!(
+            "unexpected answer {}",
+            other.label()
+        ))),
     }
+}
 
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<OnboardingSyncTopics>, BootstrapFinalizeError> {
-        let config = result.child::<RealmConfigDocument, GetConfigError>()??;
-        Ok(Next::Done(self.topics(&config)?))
+/// Membership kind an enrollment mode grants the joiner.
+fn onboarding_node_kind(mode: OnboardingMode) -> RealmNodeKind {
+    match mode {
+        OnboardingMode::Management => RealmNodeKind::Management,
+        OnboardingMode::Server => RealmNodeKind::Server,
+        OnboardingMode::User { owner } => RealmNodeKind::User { owner },
+    }
+}
+
+fn build_joiner_entry(
+    input: &BootstrapFinalizeInput,
+) -> Result<NodePlacementEntry, BootstrapFinalizeError> {
+    if let Some(label) = reserved_label(&input.node_labels) {
+        return Err(BootstrapFinalizeError::ReservedNodeLabel(label.to_string()));
+    }
+    let (location, weight) =
+        normalize_placement_input(input.node_location.as_deref(), input.node_weight)
+            .map_err(|_| BootstrapFinalizeError::LongNodeLocation)?;
+
+    Ok(NodePlacementEntry {
+        node_id: input.node_id,
+        location,
+        weight,
+        full: false,
+        draining: false,
+        labels: input.node_labels.clone(),
+    })
+}
+
+fn realm_actor(input: &BootstrapFinalizeInput) -> Actor {
+    Actor {
+        node_id: input.local_node_id,
+        user_id: UserId::nil(input.realm_id),
+        realm_id: input.realm_id,
     }
 }
 

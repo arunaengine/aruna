@@ -32,6 +32,8 @@ use aruna_core::metadata::protocol::MetadataTransportMessage;
 /// Wall-clock budget one policy fetch may spend across its holders.
 pub const POLICY_FETCH_DEADLINE: Duration = Duration::from_secs(10);
 
+type ReadTurn = Result<Next<(AuthenticPolicy, PolicySource)>, ReadPolicyError>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadPolicyConfig {
     pub realm_id: RealmId,
@@ -56,47 +58,6 @@ pub enum PolicySource {
 pub struct AuthenticPolicy {
     pub document: PlacementPolicyDocument,
     pub policy: VerifiedPolicy,
-}
-
-/// The replicated realm view one publication is verified against.
-#[derive(Debug, Clone, PartialEq)]
-struct RealmView {
-    config: RealmConfigDocument,
-    auth: RealmAuthorizationDocument,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct ReadPolicyOperation {
-    config: ReadPolicyConfig,
-    realm: Option<Box<RealmView>>,
-    state: ReadPolicyState,
-}
-
-type ReadTurn = Result<Next<(AuthenticPolicy, PolicySource)>, ReadPolicyError>;
-
-/// A candidate document waiting for the owning group's authorization state.
-/// `remaining` names the holders still to ask when this one is refused.
-#[derive(Debug, Clone, PartialEq)]
-struct PendingAuthority {
-    document: PlacementPolicyDocument,
-    policy: VerifiedPolicy,
-    source: PolicySource,
-    remaining: Vec<aruna_core::id::NodeId>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum ReadPolicyState {
-    ReadLocal,
-    /// Holders this fetch was sent to; a holder that answers with another
-    /// definition is dropped and the remainder is asked again.
-    Fetch {
-        asked: Vec<aruna_core::id::NodeId>,
-    },
-    /// A group-owned candidate is authenticated only once its owner's roles
-    /// are in hand; without them the read fails closed.
-    ReadGroupAuth {
-        pending: Box<PendingAuthority>,
-    },
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -153,6 +114,116 @@ impl From<IoError> for ReadPolicyError {
             },
             _ => Self::NotFinished,
         }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ReadPolicyOperation {
+    config: ReadPolicyConfig,
+    realm: Option<Box<RealmView>>,
+    state: ReadPolicyState,
+}
+
+/// The replicated realm view one publication is verified against.
+#[derive(Debug, Clone, PartialEq)]
+struct RealmView {
+    config: RealmConfigDocument,
+    auth: RealmAuthorizationDocument,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ReadPolicyState {
+    ReadLocal,
+    /// Holders this fetch was sent to; a holder that answers with another
+    /// definition is dropped and the remainder is asked again.
+    Fetch {
+        asked: Vec<aruna_core::id::NodeId>,
+    },
+    /// A group-owned candidate is authenticated only once its owner's roles
+    /// are in hand; without them the read fails closed.
+    ReadGroupAuth {
+        pending: Box<PendingAuthority>,
+    },
+}
+
+/// A candidate document waiting for the owning group's authorization state.
+/// `remaining` names the holders still to ask when this one is refused.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingAuthority {
+    document: PlacementPolicyDocument,
+    policy: VerifiedPolicy,
+    source: PolicySource,
+    remaining: Vec<aruna_core::id::NodeId>,
+}
+
+impl Operation for ReadPolicyOperation {
+    type Output = (AuthenticPolicy, PolicySource);
+    type Error = ReadPolicyError;
+
+    /// The realm view is read with the row: a local hit needs it to verify
+    /// publication authority, and a miss needs it to resolve the holders.
+    fn first(&mut self) -> ReadTurn {
+        let target = self.target();
+        let config = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
+        let auth = DocumentTarget::RealmAuthorization {
+            realm_id: self.config.realm_id,
+        };
+        Ok(Next::Call(IoCall::Read(vec![
+            (target.storage_keyspace(), target.storage_key()),
+            (config.storage_keyspace(), config.storage_key()),
+            (auth.storage_keyspace(), auth.storage_key()),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadTurn {
+        match std::mem::replace(&mut self.state, ReadPolicyState::ReadLocal) {
+            ReadPolicyState::ReadLocal => {
+                let [policy_value, config_value, auth_value] = values::<3>(result)?;
+                self.store_realm(config_value, auth_value)?;
+                match policy_value {
+                    Some(value) => {
+                        let document = PlacementPolicyDocument::from_bytes(&value)?;
+                        self.decide(document, PolicySource::Local, Vec::new())
+                    }
+                    None => self.plan_fetch(),
+                }
+            }
+            ReadPolicyState::Fetch { asked } => match result.event()? {
+                Event::Net(NetEvent::PolicyFetch(fetched)) => match fetched {
+                    PolicyFetchEvent::Fetched {
+                        publisher,
+                        document,
+                    } => self.accept_fetched(asked, publisher, *document),
+                    PolicyFetchEvent::NotFound => Err(ReadPolicyError::NotFound {
+                        policy_id: self.config.policy_ref.policy_id,
+                    }),
+                    PolicyFetchEvent::Unavailable(reason) => {
+                        Err(ReadPolicyError::Unavailable(reason))
+                    }
+                },
+                other => Err(ReadPolicyError::UnexpectedEvent {
+                    state: "fetch".to_string(),
+                    expected: "policy fetch result",
+                    got: other.label(),
+                }),
+            },
+            ReadPolicyState::ReadGroupAuth { pending } => {
+                let [value] = values::<1>(result)?;
+                self.handle_group_auth(*pending, value)
+            }
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            ReadPolicyError::NotFound { .. }
+                | ReadPolicyError::Unavailable(_)
+                | ReadPolicyError::DigestMismatch
+                | ReadPolicyError::Authority(_)
+        )
     }
 }
 
@@ -349,77 +420,6 @@ impl ReadPolicyOperation {
             .filter(|holder| *holder != publisher)
             .collect();
         self.decide(document, PolicySource::Fetched, remaining)
-    }
-}
-
-impl Operation for ReadPolicyOperation {
-    type Output = (AuthenticPolicy, PolicySource);
-    type Error = ReadPolicyError;
-
-    /// The realm view is read with the row: a local hit needs it to verify
-    /// publication authority, and a miss needs it to resolve the holders.
-    fn first(&mut self) -> ReadTurn {
-        let target = self.target();
-        let config = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        let auth = DocumentTarget::RealmAuthorization {
-            realm_id: self.config.realm_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![
-            (target.storage_keyspace(), target.storage_key()),
-            (config.storage_keyspace(), config.storage_key()),
-            (auth.storage_keyspace(), auth.storage_key()),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadTurn {
-        match std::mem::replace(&mut self.state, ReadPolicyState::ReadLocal) {
-            ReadPolicyState::ReadLocal => {
-                let [policy_value, config_value, auth_value] = values::<3>(result)?;
-                self.store_realm(config_value, auth_value)?;
-                match policy_value {
-                    Some(value) => {
-                        let document = PlacementPolicyDocument::from_bytes(&value)?;
-                        self.decide(document, PolicySource::Local, Vec::new())
-                    }
-                    None => self.plan_fetch(),
-                }
-            }
-            ReadPolicyState::Fetch { asked } => match result.event()? {
-                Event::Net(NetEvent::PolicyFetch(fetched)) => match fetched {
-                    PolicyFetchEvent::Fetched {
-                        publisher,
-                        document,
-                    } => self.accept_fetched(asked, publisher, *document),
-                    PolicyFetchEvent::NotFound => Err(ReadPolicyError::NotFound {
-                        policy_id: self.config.policy_ref.policy_id,
-                    }),
-                    PolicyFetchEvent::Unavailable(reason) => {
-                        Err(ReadPolicyError::Unavailable(reason))
-                    }
-                },
-                other => Err(ReadPolicyError::UnexpectedEvent {
-                    state: "fetch".to_string(),
-                    expected: "policy fetch result",
-                    got: other.label(),
-                }),
-            },
-            ReadPolicyState::ReadGroupAuth { pending } => {
-                let [value] = values::<1>(result)?;
-                self.handle_group_auth(*pending, value)
-            }
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            ReadPolicyError::NotFound { .. }
-                | ReadPolicyError::Unavailable(_)
-                | ReadPolicyError::DigestMismatch
-                | ReadPolicyError::Authority(_)
-        )
     }
 }
 

@@ -98,22 +98,6 @@ pub struct CreateServiceOperation {
     authorized: bool,
 }
 
-impl CreateServiceOperation {
-    pub fn new(config: CreateServiceConfig) -> Self {
-        Self {
-            config,
-            guard: None,
-            authorized: false,
-        }
-    }
-
-    /// Creates the account only while the install record is still at the guard's revision.
-    pub fn guarded(mut self, guard: aruna_core::plugin_installs::InstallGuard) -> Self {
-        self.guard = Some(guard);
-        self
-    }
-}
-
 impl Operation for CreateServiceOperation {
     type Output = User;
     type Error = CreateServiceError;
@@ -148,12 +132,20 @@ impl Operation for CreateServiceOperation {
     }
 }
 
-/// What the account write transaction waits for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Stage {
-    Config,
-    Write,
-    Fence,
+impl CreateServiceOperation {
+    pub fn new(config: CreateServiceConfig) -> Self {
+        Self {
+            config,
+            guard: None,
+            authorized: false,
+        }
+    }
+
+    /// Creates the account only while the install record is still at the guard's revision.
+    pub fn guarded(mut self, guard: aruna_core::plugin_installs::InstallGuard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
 }
 
 /// Reads the realm config, writes the account, its sync revision and admin events, and checks
@@ -167,6 +159,64 @@ struct ServiceWrite {
     user: Option<User>,
     now_ms: u64,
     ids: IdMint,
+}
+
+/// What the account write transaction waits for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    Config,
+    Write,
+    Fence,
+}
+
+impl Operation for ServiceWrite {
+    type Output = User;
+    type Error = CreateServiceError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> ServiceTurn {
+        let key = ByteView::from(*self.config.actor.realm_id.as_bytes());
+        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ServiceTurn {
+        match self.stage {
+            Stage::Config => {
+                let [value] = values::<1>(result)?;
+                self.handle_config(value)
+            }
+            Stage::Write => {
+                result.done()?;
+                if self.fence.is_empty() {
+                    return self.committed();
+                }
+                self.stage = Stage::Fence;
+                Ok(Next::Call(IoCall::Read(self.fence.reads())))
+            }
+            Stage::Fence => {
+                let IoResult::Values(values) = result else {
+                    return Err(CreateServiceError::NotFinished);
+                };
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(CreateServiceError::PlacementFenced);
+                }
+                self.committed()
+            }
+        }
+    }
 }
 
 impl ServiceWrite {
@@ -282,56 +332,6 @@ impl ServiceWrite {
         let output = self.user.take().ok_or(CreateServiceError::NotFinished)?;
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for ServiceWrite {
-    type Output = User;
-    type Error = CreateServiceError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> ServiceTurn {
-        let key = ByteView::from(*self.config.actor.realm_id.as_bytes());
-        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ServiceTurn {
-        match self.stage {
-            Stage::Config => {
-                let [value] = values::<1>(result)?;
-                self.handle_config(value)
-            }
-            Stage::Write => {
-                result.done()?;
-                if self.fence.is_empty() {
-                    return self.committed();
-                }
-                self.stage = Stage::Fence;
-                Ok(Next::Call(IoCall::Read(self.fence.reads())))
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(CreateServiceError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(CreateServiceError::PlacementFenced);
-                }
-                self.committed()
-            }
-        }
     }
 }
 

@@ -36,6 +36,8 @@ use crate::sync::outbox::record::{
 };
 use aruna_core::placement::target_placement_ref;
 
+type NameTurn = Result<Next<NodeDisplay>, NodeNameError>;
+
 /// Whose authority names the node. An owner reaches only its own devices; a
 /// realm admin reaches every realm node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,16 @@ pub struct NodeChange {
     pub display_name: Option<Option<String>>,
     pub place: Option<Option<String>>,
     pub coordinates: Option<Option<NodeCoordinates>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeNameConfig {
+    pub actor: Actor,
+    /// The caller's own token context; it is never derived from `actor`.
+    pub auth_context: AuthContext,
+    pub node_id: NodeId,
+    pub change: NodeChange,
+    pub scope: NameScope,
 }
 
 /// What a node shows people: its display name and map place.
@@ -73,24 +85,6 @@ impl NodeDisplays {
             place: self.places.get(node_id).cloned(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct NodeNameConfig {
-    pub actor: Actor,
-    /// The caller's own token context; it is never derived from `actor`.
-    pub auth_context: AuthContext,
-    pub node_id: NodeId,
-    pub change: NodeChange,
-    pub scope: NameScope,
-}
-
-/// Checks who may name the node, then writes the change in a write transaction that reruns
-/// after a lost conflict, since a background config write can win its commit.
-#[derive(Debug, PartialEq)]
-pub struct NodeNameOperation {
-    config: NodeNameConfig,
-    authorized: bool,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -142,29 +136,12 @@ impl From<IoError> for NodeNameError {
     }
 }
 
-type NameTurn = Result<Next<NodeDisplay>, NodeNameError>;
-
-impl NodeNameOperation {
-    pub fn new(config: NodeNameConfig) -> Self {
-        Self {
-            config,
-            authorized: false,
-        }
-    }
-
-    /// The write transaction of the checked change.
-    #[cfg(test)]
-    fn write(&self) -> NameWrite {
-        NameWrite::new(Arc::new(self.config.clone()))
-    }
-
-    fn change(&mut self) -> Next<NodeDisplay> {
-        self.authorized = true;
-        let config = Arc::new(self.config.clone());
-        let seed = self.config.actor.user_id.to_bytes();
-        let build = move || NameWrite::new(Arc::clone(&config));
-        Next::Call(IoCall::retry_with(build, &seed))
-    }
+/// Checks who may name the node, then writes the change in a write transaction that reruns
+/// after a lost conflict, since a background config write can win its commit.
+#[derive(Debug, PartialEq)]
+pub struct NodeNameOperation {
+    config: NodeNameConfig,
+    authorized: bool,
 }
 
 impl Operation for NodeNameOperation {
@@ -210,6 +187,29 @@ impl Operation for NodeNameOperation {
     }
 }
 
+impl NodeNameOperation {
+    pub fn new(config: NodeNameConfig) -> Self {
+        Self {
+            config,
+            authorized: false,
+        }
+    }
+
+    /// The write transaction of the checked change.
+    #[cfg(test)]
+    fn write(&self) -> NameWrite {
+        NameWrite::new(Arc::new(self.config.clone()))
+    }
+
+    fn change(&mut self) -> Next<NodeDisplay> {
+        self.authorized = true;
+        let config = Arc::new(self.config.clone());
+        let seed = self.config.actor.user_id.to_bytes();
+        let build = move || NameWrite::new(Arc::clone(&config));
+        Next::Call(IoCall::retry_with(build, &seed))
+    }
+}
+
 /// Reads the realm config and its admin state, then stores the changed names and places and
 /// their queued admin events in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -217,6 +217,48 @@ struct NameWrite {
     config: Arc<NodeNameConfig>,
     write: WriteStage,
     shown: Option<NodeDisplay>,
+}
+
+impl Operation for NameWrite {
+    type Output = NodeDisplay;
+    type Error = NodeNameError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.write.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.write.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        COMMIT_ATTEMPTS as u32 - 1
+    }
+
+    fn first(&mut self) -> NameTurn {
+        let document = DocumentTarget::RealmConfig {
+            realm_id: self.config.actor.realm_id,
+        };
+        Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
+            (
+                DOCUMENT_STATE_KEYSPACE,
+                reducer_state_key(&self.admin_target()),
+            ),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> NameTurn {
+        match self.write.step(result)? {
+            WriteStep::Read([document, reducer]) => self.emit_name_write(document, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
+        }
+    }
 }
 
 impl NameWrite {
@@ -340,75 +382,11 @@ impl NameWrite {
     }
 }
 
-impl Operation for NameWrite {
-    type Output = NodeDisplay;
-    type Error = NodeNameError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.write.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.write.now_ms = now_ms;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        COMMIT_ATTEMPTS as u32 - 1
-    }
-
-    fn first(&mut self) -> NameTurn {
-        let document = DocumentTarget::RealmConfig {
-            realm_id: self.config.actor.realm_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![
-            (document.storage_keyspace(), document.storage_key()),
-            (
-                DOCUMENT_STATE_KEYSPACE,
-                reducer_state_key(&self.admin_target()),
-            ),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> NameTurn {
-        match self.write.step(result)? {
-            WriteStep::Read([document, reducer]) => self.emit_name_write(document, reducer),
-            WriteStep::Call(call) => Ok(Next::Call(call)),
-            WriteStep::Done => self.finish(),
-        }
-    }
-}
-
-/// Trims the change's texts and checks every field; an empty change is refused.
-fn normalize_change(change: &mut NodeChange) -> Result<(), NodeNameError> {
-    if *change == NodeChange::default() {
-        return Err(NodeNameError::EmptyChange);
-    }
-    for text in [&mut change.display_name, &mut change.place] {
-        if let Some(Some(raw)) = text {
-            *raw = normalize_node_name(raw).ok_or(NodeNameError::InvalidName)?;
-        }
-    }
-    match change.coordinates {
-        Some(Some(coordinates)) if !coordinates.valid() => Err(NodeNameError::InvalidCoordinates),
-        _ => Ok(()),
-    }
-}
-
 /// Reads the display names and map places of realm nodes from this node's replicated realm
 /// config state. A realm without any reads as empty maps.
 #[derive(Debug, PartialEq)]
 pub struct ReadNamesOperation {
     realm_id: RealmId,
-}
-
-impl ReadNamesOperation {
-    pub fn new(realm_id: RealmId) -> Self {
-        Self { realm_id }
-    }
 }
 
 impl Operation for ReadNamesOperation {
@@ -435,6 +413,28 @@ impl Operation for ReadNamesOperation {
             places: state.materialized_node_places(),
         });
         Ok(Next::Done(displays.unwrap_or_default()))
+    }
+}
+
+impl ReadNamesOperation {
+    pub fn new(realm_id: RealmId) -> Self {
+        Self { realm_id }
+    }
+}
+
+/// Trims the change's texts and checks every field; an empty change is refused.
+fn normalize_change(change: &mut NodeChange) -> Result<(), NodeNameError> {
+    if *change == NodeChange::default() {
+        return Err(NodeNameError::EmptyChange);
+    }
+    for text in [&mut change.display_name, &mut change.place] {
+        if let Some(Some(raw)) = text {
+            *raw = normalize_node_name(raw).ok_or(NodeNameError::InvalidName)?;
+        }
+    }
+    match change.coordinates {
+        Some(Some(coordinates)) if !coordinates.valid() => Err(NodeNameError::InvalidCoordinates),
+        _ => Ok(()),
     }
 }
 

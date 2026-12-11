@@ -46,31 +46,6 @@ pub struct RemoveNodeConfig {
     pub scope: DeviceEvictionScope,
 }
 
-/// Removes the device from the realm config in one transaction; the outbox drain is woken after
-/// the commit, and the durable outbox row stays retryable if that wake fails.
-#[derive(Debug, PartialEq)]
-pub struct RemoveNodeOperation {
-    config: RemoveNodeConfig,
-    state: RemoveNodeState,
-    document: Option<RealmConfigDocument>,
-    now_ms: u64,
-    ids: IdMint,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum RemoveNodeState {
-    ReadCurrent,
-    /// Checks that the node publishes no distributed bucket.
-    ReadCutoffs {
-        document_value: Option<Value>,
-        reducer_state_value: Option<Value>,
-    },
-    WriteDocumentState {
-        stale_conflict_deletes: Vec<(KeySpace, Key)>,
-    },
-    DeleteAdminConflicts,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum RemoveNodeError {
     #[error("realm membership is frozen while group deletion is pending")]
@@ -98,6 +73,80 @@ pub enum RemoveNodeError {
 impl From<IoError> for RemoveNodeError {
     fn from(error: IoError) -> Self {
         Self::StorageError(error.into())
+    }
+}
+
+/// Removes the device from the realm config in one transaction; the outbox drain is woken after
+/// the commit, and the durable outbox row stays retryable if that wake fails.
+#[derive(Debug, PartialEq)]
+pub struct RemoveNodeOperation {
+    config: RemoveNodeConfig,
+    state: RemoveNodeState,
+    document: Option<RealmConfigDocument>,
+    now_ms: u64,
+    ids: IdMint,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RemoveNodeState {
+    ReadCurrent,
+    /// Checks that the node publishes no distributed bucket.
+    ReadCutoffs {
+        document_value: Option<Value>,
+        reducer_state_value: Option<Value>,
+    },
+    WriteDocumentState {
+        stale_conflict_deletes: Vec<(KeySpace, Key)>,
+    },
+    DeleteAdminConflicts,
+}
+
+impl Operation for RemoveNodeOperation {
+    type Output = RealmConfigDocument;
+    type Error = RemoveNodeError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<RealmConfigDocument>, RemoveNodeError> {
+        Ok(Next::Call(self.read_current()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RealmConfigDocument>, RemoveNodeError> {
+        match std::mem::replace(&mut self.state, RemoveNodeState::DeleteAdminConflicts) {
+            RemoveNodeState::ReadCurrent => Ok(Next::Call(self.read_cutoffs(result)?)),
+            RemoveNodeState::ReadCutoffs {
+                document_value,
+                reducer_state_value,
+            } => {
+                let (rows, _) = result.page()?;
+                // A cached head is no final cutoff, so a publisher stays until failover.
+                if !rows.is_empty() {
+                    return Err(RemoveNodeError::PublisherRemoval);
+                }
+                let writes = self.removal_writes(document_value, reducer_state_value)?;
+                Ok(Next::Call(writes))
+            }
+            RemoveNodeState::WriteDocumentState {
+                stale_conflict_deletes,
+            } => {
+                result.done()?;
+                Ok(Next::Call(IoCall::Delete(stale_conflict_deletes)))
+            }
+            RemoveNodeState::DeleteAdminConflicts => {
+                result.done()?;
+                self.finish()
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
 }
 
@@ -255,55 +304,6 @@ impl RemoveNodeOperation {
             output,
             calls: vec![IoCall::Effect(Box::new(schedule_drain_effect()))],
         })
-    }
-}
-
-impl Operation for RemoveNodeOperation {
-    type Output = RealmConfigDocument;
-    type Error = RemoveNodeError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<RealmConfigDocument>, RemoveNodeError> {
-        Ok(Next::Call(self.read_current()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<RealmConfigDocument>, RemoveNodeError> {
-        match std::mem::replace(&mut self.state, RemoveNodeState::DeleteAdminConflicts) {
-            RemoveNodeState::ReadCurrent => Ok(Next::Call(self.read_cutoffs(result)?)),
-            RemoveNodeState::ReadCutoffs {
-                document_value,
-                reducer_state_value,
-            } => {
-                let (rows, _) = result.page()?;
-                // A cached head is no final cutoff, so a publisher stays until failover.
-                if !rows.is_empty() {
-                    return Err(RemoveNodeError::PublisherRemoval);
-                }
-                let writes = self.removal_writes(document_value, reducer_state_value)?;
-                Ok(Next::Call(writes))
-            }
-            RemoveNodeState::WriteDocumentState {
-                stale_conflict_deletes,
-            } => {
-                result.done()?;
-                Ok(Next::Call(IoCall::Delete(stale_conflict_deletes)))
-            }
-            RemoveNodeState::DeleteAdminConflicts => {
-                result.done()?;
-                self.finish()
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 

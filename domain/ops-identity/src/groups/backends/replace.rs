@@ -18,15 +18,6 @@ use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use std::time::{Duration, SystemTime};
 use ulid::Ulid;
 
-/// Where a replacement stands before its write transaction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReplaceState {
-    ReadRecord,
-    ReadSecret,
-    Probe,
-    Write,
-}
-
 type ReplaceTurn = Result<Next<GroupStorage>, CreateBackendError>;
 
 /// Changes a tenant backend's credentials and name in place. The id and the
@@ -44,6 +35,42 @@ pub struct ReplaceBackendOperation {
     keep_secret: bool,
     state: ReplaceState,
     now_ms: u64,
+}
+
+/// Where a replacement stands before its write transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplaceState {
+    ReadRecord,
+    ReadSecret,
+    Probe,
+    Write,
+}
+
+impl Operation for ReplaceBackendOperation {
+    type Output = GroupStorage;
+    type Error = CreateBackendError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> ReplaceTurn {
+        Ok(Next::Call(IoCall::Read(vec![record_row(self.backend_id)])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReplaceTurn {
+        match self.state {
+            ReplaceState::ReadRecord => {
+                let [value] = values::<1>(result)?;
+                self.handle_existing(value)
+            }
+            ReplaceState::ReadSecret => self.handle_secret(event(result)?),
+            ReplaceState::Probe => self.handle_probe(event(result)?),
+            ReplaceState::Write => result
+                .child::<GroupStorage, CreateBackendError>()?
+                .map(Next::Done),
+        }
+    }
 }
 
 impl ReplaceBackendOperation {
@@ -175,55 +202,13 @@ impl ReplaceBackendOperation {
     }
 }
 
-/// The stored backend record of `group_id`; a missing one or another group's is not found.
-fn stored_record(
-    value: Option<Value>,
+/// Re-reads the record, then writes it and the new keys in one transaction.
+#[derive(Debug, PartialEq)]
+struct ReplaceWrite {
     group_id: GroupId,
-) -> Result<GroupStorage, CreateBackendError> {
-    value
-        .map(|value| GroupStorage::from_bytes(value.as_ref()))
-        .transpose()?
-        .filter(|record| record.group_id == group_id)
-        .ok_or(CreateBackendError::NotFound)
-}
-
-/// The answer to an effect call, which the runner hands back as its event.
-fn event(result: IoResult) -> Result<Event, CreateBackendError> {
-    match result {
-        IoResult::Event(event) => Ok(*event),
-        _ => Err(CreateBackendError::Failed),
-    }
-}
-
-impl Operation for ReplaceBackendOperation {
-    type Output = GroupStorage;
-    type Error = CreateBackendError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> ReplaceTurn {
-        Ok(Next::Call(IoCall::Read(vec![record_row(self.backend_id)])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReplaceTurn {
-        match self.state {
-            ReplaceState::ReadRecord => {
-                let [value] = values::<1>(result)?;
-                self.handle_existing(value)
-            }
-            ReplaceState::ReadSecret => self.handle_secret(event(result)?),
-            ReplaceState::Probe => self.handle_probe(event(result)?),
-            ReplaceState::Write => result
-                .child::<GroupStorage, CreateBackendError>()?
-                .map(Next::Done),
-        }
-    }
-}
-
-fn record_row(backend_id: Ulid) -> (KeySpace, Key) {
-    (STORAGE_BACKEND_KEYSPACE, backend_key(backend_id))
+    record: GroupStorage,
+    secret: Option<SecretBytes>,
+    stage: WriteStage,
 }
 
 /// Where the replacement's write transaction stands.
@@ -232,15 +217,6 @@ enum WriteStage {
     Verify,
     Records,
     Secret,
-}
-
-/// Re-reads the record, then writes it and the new keys in one transaction.
-#[derive(Debug, PartialEq)]
-struct ReplaceWrite {
-    group_id: GroupId,
-    record: GroupStorage,
-    secret: Option<SecretBytes>,
-    stage: WriteStage,
 }
 
 impl Operation for ReplaceWrite {
@@ -289,6 +265,30 @@ impl Operation for ReplaceWrite {
             },
         }
     }
+}
+
+/// The stored backend record of `group_id`; a missing one or another group's is not found.
+fn stored_record(
+    value: Option<Value>,
+    group_id: GroupId,
+) -> Result<GroupStorage, CreateBackendError> {
+    value
+        .map(|value| GroupStorage::from_bytes(value.as_ref()))
+        .transpose()?
+        .filter(|record| record.group_id == group_id)
+        .ok_or(CreateBackendError::NotFound)
+}
+
+/// The answer to an effect call, which the runner hands back as its event.
+fn event(result: IoResult) -> Result<Event, CreateBackendError> {
+    match result {
+        IoResult::Event(event) => Ok(*event),
+        _ => Err(CreateBackendError::Failed),
+    }
+}
+
+fn record_row(backend_id: Ulid) -> (KeySpace, Key) {
+    (STORAGE_BACKEND_KEYSPACE, backend_key(backend_id))
 }
 
 #[cfg(test)]

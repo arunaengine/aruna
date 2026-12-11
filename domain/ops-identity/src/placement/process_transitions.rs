@@ -47,88 +47,9 @@ use crate::sync::outbox::record::outbox_stream_prefixes;
 const CLOSE_ATTEMPTS: usize = 4;
 const OUTBOX_PAGE_SIZE: usize = 256;
 
-fn realm_actor(realm_id: RealmId, node_id: NodeId) -> Actor {
-    Actor {
-        node_id,
-        user_id: UserId::nil(realm_id),
-        realm_id,
-    }
-}
-
-/// One placement mutation of this node's own.
-fn submit_call(realm_id: RealmId, local: NodeId, mutation: RealmPlacementMutation) -> IoCall {
-    let config = MutatePlacementConfig {
-        actor: realm_actor(realm_id, local),
-        mutation,
-    };
-    IoCall::child(PlacementMutationOperation::new(config, None, None))
-}
-
-/// Whether a submitted mutation needs another pass.
-fn submit_failed(result: IoResult) -> Result<bool, IoError> {
-    Ok(
-        match result.child::<RealmConfigDocument, MutatePlacementError>()? {
-            Ok(_) => false,
-            Err(error) => {
-                warn!(error = %error, "Placement transition step did not apply");
-                true
-            }
-        },
-    )
-}
-
-/// An active plan none of whose incomplete buckets can ever apply: every one
-/// was derived from an activation epoch the bucket has since left.
-fn transition_stale(config: &RealmConfigDocument, transition: &PlacementTransition) -> bool {
-    if !matches!(transition.status, TransitionStatus::Active) {
-        return false;
-    }
-    let mut incomplete = 0usize;
-    let mut stale = 0usize;
-    for bucket in &transition.plan.buckets {
-        if transition.completion(bucket.bucket).is_some() {
-            continue;
-        }
-        incomplete += 1;
-        if config
-            .activation(&transition.plan.strategy_id, bucket.bucket)
-            .is_some_and(|activation| activation.activation_epoch != bucket.predecessor_epoch)
-        {
-            stale += 1;
-        }
-    }
-    incomplete > 0 && stale == incomplete
-}
-
-/// One bucket step this node owes: a mutation ready to batch, work still
-/// blocked on a precondition, a stall report worth reducing while the retry
-/// stays armed, or nothing left to do.
-#[derive(Debug, PartialEq)]
-enum StepPlan {
-    Ready(RealmPlacementMutation),
-    Stalled(RealmPlacementMutation),
-    Pending,
-    Done,
-}
-
-/// A bucket step that needs I/O, in the order the pass runs them.
-#[derive(Debug, PartialEq)]
-enum BucketWork {
-    Drain(usize, PlacementRef),
-    Barrier(usize, PlacementRef),
-    Completion(usize, PlacementRef),
-}
-
-#[derive(Debug, PartialEq)]
-enum PassStage {
-    Activations,
-    Expansions,
-    Work,
-    Submit,
-    Kick,
-}
-
 type PassTurn = Result<Next<bool>, IoError>;
+
+type CompletionTurn = Result<Next<StepPlan>, IoError>;
 
 /// Runs every transition step the local node owns. Answers whether a step is
 /// still outstanding, so the caller re-arms the placement retry.
@@ -145,6 +66,79 @@ pub struct ProcessTransitionsOperation {
     steps: Vec<RealmPlacementMutation>,
     /// Reversed, so the next step pops off the end.
     work: Vec<BucketWork>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PassStage {
+    Activations,
+    Expansions,
+    Work,
+    Submit,
+    Kick,
+}
+
+/// A bucket step that needs I/O, in the order the pass runs them.
+#[derive(Debug, PartialEq)]
+enum BucketWork {
+    Drain(usize, PlacementRef),
+    Barrier(usize, PlacementRef),
+    Completion(usize, PlacementRef),
+}
+
+impl Operation for ProcessTransitionsOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> PassTurn {
+        let run = ActivationsOperation::new(self.realm_id, self.local, self.config.clone());
+        Ok(Next::Call(IoCall::child(run)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PassTurn {
+        match self.stage {
+            PassStage::Activations => {
+                self.pending = result.child::<bool, IoError>()??;
+                self.stage = PassStage::Expansions;
+                let run = ExpansionsOperation::new(self.realm_id, self.local, self.config.clone());
+                Ok(Next::Call(IoCall::child(run)))
+            }
+            PassStage::Expansions => {
+                self.pending |= result.child::<bool, IoError>()??;
+                if self.config.placement_transitions.is_empty() {
+                    return Ok(Next::Done(self.pending));
+                }
+                self.plan_work();
+                self.next_work()
+            }
+            PassStage::Work => {
+                match result.child::<StepPlan, IoError>()?? {
+                    StepPlan::Ready(mutation) => self.steps.push(mutation),
+                    // A stall is diagnostics: reduce it once and keep the retry armed.
+                    StepPlan::Stalled(mutation) => {
+                        self.steps.push(mutation);
+                        self.pending = true;
+                    }
+                    StepPlan::Pending => self.pending = true,
+                    StepPlan::Done => {}
+                }
+                self.next_work()
+            }
+            PassStage::Submit => {
+                self.pending |= result.child::<bool, IoError>()??;
+                self.kick()
+            }
+            PassStage::Kick => {
+                if let Err(error) = result.child::<(), ApplyError>()? {
+                    warn!(%error, "Failed to scan document sync outbox");
+                }
+                Ok(Next::Done(self.pending))
+            }
+        }
+    }
 }
 
 impl ProcessTransitionsOperation {
@@ -271,67 +265,54 @@ impl ProcessTransitionsOperation {
     }
 }
 
-impl Operation for ProcessTransitionsOperation {
-    type Output = bool;
+/// Durably closes `placement` through `generation`, so no later transaction is
+/// admitted and every uncommitted one conflicts. Monotone and idempotent; an
+/// unparseable stored value is overwritten rather than bricking the bucket.
+#[derive(Debug, PartialEq)]
+pub struct CloseFenceOperation {
+    realm_id: RealmId,
+    placement: PlacementRef,
+    generation: u64,
+    attempts: usize,
+}
+
+impl Operation for CloseFenceOperation {
+    type Output = ();
     type Error = IoError;
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(self.attempt())
     }
 
-    fn first(&mut self) -> PassTurn {
-        let run = ActivationsOperation::new(self.realm_id, self.local, self.config.clone());
-        Ok(Next::Call(IoCall::child(run)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PassTurn {
-        match self.stage {
-            PassStage::Activations => {
-                self.pending = result.child::<bool, IoError>()??;
-                self.stage = PassStage::Expansions;
-                let run = ExpansionsOperation::new(self.realm_id, self.local, self.config.clone());
-                Ok(Next::Call(IoCall::child(run)))
-            }
-            PassStage::Expansions => {
-                self.pending |= result.child::<bool, IoError>()??;
-                if self.config.placement_transitions.is_empty() {
-                    return Ok(Next::Done(self.pending));
-                }
-                self.plan_work();
-                self.next_work()
-            }
-            PassStage::Work => {
-                match result.child::<StepPlan, IoError>()?? {
-                    StepPlan::Ready(mutation) => self.steps.push(mutation),
-                    // A stall is diagnostics: reduce it once and keep the retry armed.
-                    StepPlan::Stalled(mutation) => {
-                        self.steps.push(mutation);
-                        self.pending = true;
-                    }
-                    StepPlan::Pending => self.pending = true,
-                    StepPlan::Done => {}
-                }
-                self.next_work()
-            }
-            PassStage::Submit => {
-                self.pending |= result.child::<bool, IoError>()??;
-                self.kick()
-            }
-            PassStage::Kick => {
-                if let Err(error) = result.child::<(), ApplyError>()? {
-                    warn!(%error, "Failed to scan document sync outbox");
-                }
-                Ok(Next::Done(self.pending))
-            }
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        match result.child::<(), IoError>()? {
+            Err(IoError::Conflict) if self.attempts < CLOSE_ATTEMPTS => Ok(self.attempt()),
+            outcome => outcome.map(Next::Done),
         }
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum DrainStage {
-    Close,
-    Topic,
-    Blocker,
+impl CloseFenceOperation {
+    pub fn new(realm_id: RealmId, placement: PlacementRef, generation: u64) -> Self {
+        Self {
+            realm_id,
+            placement,
+            generation,
+            attempts: 0,
+        }
+    }
+
+    fn attempt(&mut self) -> Next<()> {
+        self.attempts += 1;
+        let (key_space, key) = fence_read(&self.realm_id, &self.placement);
+        Next::Call(IoCall::child(FenceAttemptOperation {
+            key_space,
+            key,
+            placement: self.placement,
+            generation: self.generation,
+            writing: false,
+        }))
+    }
 }
 
 /// Closes the bucket's write fence, then reports it drained once no journalled
@@ -347,23 +328,11 @@ struct DrainStepOperation {
     stage: DrainStage,
 }
 
-impl DrainStepOperation {
-    fn new(
-        realm_id: RealmId,
-        transition: &PlacementTransition,
-        placement: &PlacementRef,
-        local: NodeId,
-    ) -> Self {
-        let bucket = transition.plan.bucket_plan(placement.shard);
-        Self {
-            realm_id,
-            transition_id: transition.plan.transition_id,
-            placement: *placement,
-            local,
-            closed: bucket.map(|bucket| bucket.predecessor_epoch),
-            stage: DrainStage::Close,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum DrainStage {
+    Close,
+    Topic,
+    Blocker,
 }
 
 impl Operation for DrainStepOperation {
@@ -429,13 +398,23 @@ impl Operation for DrainStepOperation {
     }
 }
 
-/// Why a bucket is not drained yet. Named so the order of the checks is
-/// testable: an eviction converted between them enqueues replacement rows a
-/// finished scan has already passed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrainBlocker {
-    Eviction,
-    OutboxRow,
+impl DrainStepOperation {
+    fn new(
+        realm_id: RealmId,
+        transition: &PlacementTransition,
+        placement: &PlacementRef,
+        local: NodeId,
+    ) -> Self {
+        let bucket = transition.plan.bucket_plan(placement.shard);
+        Self {
+            realm_id,
+            transition_id: transition.plan.transition_id,
+            placement: *placement,
+            local,
+            closed: bucket.map(|bucket| bucket.predecessor_epoch),
+            stage: DrainStage::Close,
+        }
+    }
 }
 
 /// The first reason `placement` cannot be reported drained through `closed`.
@@ -450,27 +429,13 @@ struct DrainBlockerOperation {
     pages: Option<PrefixPages>,
 }
 
-impl DrainBlockerOperation {
-    fn new(placement: &PlacementRef, closed: u64) -> Self {
-        let mut prefixes = outbox_stream_prefixes().to_vec();
-        prefixes.reverse();
-        Self {
-            placement: *placement,
-            closed,
-            prefixes,
-            pages: None,
-        }
-    }
-
-    fn next_stream(&mut self) -> Result<Next<Option<DrainBlocker>>, IoError> {
-        let Some(prefix) = self.prefixes.pop() else {
-            return Ok(Next::Done(None));
-        };
-        let pages = PrefixPages::new(SYNC_OUTBOX_KEYSPACE, prefix.to_vec(), OUTBOX_PAGE_SIZE);
-        let call = pages.call();
-        self.pages = Some(pages);
-        Ok(Next::Call(call))
-    }
+/// Why a bucket is not drained yet. Named so the order of the checks is
+/// testable: an eviction converted between them enqueues replacement rows a
+/// finished scan has already passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainBlocker {
+    Eviction,
+    OutboxRow,
 }
 
 impl Operation for DrainBlockerOperation {
@@ -507,6 +472,29 @@ impl Operation for DrainBlockerOperation {
     }
 }
 
+impl DrainBlockerOperation {
+    fn new(placement: &PlacementRef, closed: u64) -> Self {
+        let mut prefixes = outbox_stream_prefixes().to_vec();
+        prefixes.reverse();
+        Self {
+            placement: *placement,
+            closed,
+            prefixes,
+            pages: None,
+        }
+    }
+
+    fn next_stream(&mut self) -> Result<Next<Option<DrainBlocker>>, IoError> {
+        let Some(prefix) = self.prefixes.pop() else {
+            return Ok(Next::Done(None));
+        };
+        let pages = PrefixPages::new(SYNC_OUTBOX_KEYSPACE, prefix.to_vec(), OUTBOX_PAGE_SIZE);
+        let call = pages.call();
+        self.pages = Some(pages);
+        Ok(Next::Call(call))
+    }
+}
+
 /// Freezes this old holder's frontier for the bucket, once.
 #[derive(Debug, PartialEq)]
 struct BarrierStepOperation {
@@ -515,27 +503,6 @@ struct BarrierStepOperation {
     transition_id: ulid::Ulid,
     placement: PlacementRef,
     reported: bool,
-}
-
-impl BarrierStepOperation {
-    fn new(
-        realm_id: RealmId,
-        local: NodeId,
-        transition: &PlacementTransition,
-        placement: &PlacementRef,
-    ) -> Self {
-        let reported = transition
-            .barriers
-            .iter()
-            .any(|barrier| barrier.bucket == placement.shard && barrier.reported_by == local);
-        Self {
-            realm_id,
-            local,
-            transition_id: transition.plan.transition_id,
-            placement: *placement,
-            reported,
-        }
-    }
 }
 
 impl Operation for BarrierStepOperation {
@@ -568,17 +535,26 @@ impl Operation for BarrierStepOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum CompletionStage {
-    Exists,
-    Pull,
-    Converge,
-    Root,
-    Activation([u8; 32]),
-    Sign,
+impl BarrierStepOperation {
+    fn new(
+        realm_id: RealmId,
+        local: NodeId,
+        transition: &PlacementTransition,
+        placement: &PlacementRef,
+    ) -> Self {
+        let reported = transition
+            .barriers
+            .iter()
+            .any(|barrier| barrier.bucket == placement.shard && barrier.reported_by == local);
+        Self {
+            realm_id,
+            local,
+            transition_id: transition.plan.transition_id,
+            placement: *placement,
+            reported,
+        }
+    }
 }
-
-type CompletionTurn = Result<Next<StepPlan>, IoError>;
 
 /// Joins, pulls, verifies, and proves the bucket from the target side.
 #[derive(Debug, PartialEq)]
@@ -590,6 +566,107 @@ struct CompletionStepOperation {
     sources: Vec<NodeId>,
     required: irokle::ActorClock,
     stage: CompletionStage,
+}
+
+#[derive(Debug, PartialEq)]
+enum CompletionStage {
+    Exists,
+    Pull,
+    Converge,
+    Root,
+    Activation([u8; 32]),
+    Sign,
+}
+
+impl Operation for CompletionStepOperation {
+    type Output = StepPlan;
+    type Error = IoError;
+
+    fn first(&mut self) -> CompletionTurn {
+        let (shard, local) = (self.placement.shard, self.local);
+        let proved = self
+            .transition
+            .proofs_for(shard)
+            .any(|proof| proof.holder == local && self.transition.proof_valid(shard, proof));
+        let Some(bucket) = self.transition.plan.bucket_plan(shard).filter(|_| !proved) else {
+            return Ok(Next::Done(StepPlan::Done));
+        };
+        // Until every old holder has fenced there is no reference frontier, so a
+        // proof would attest to a moving target.
+        if !self
+            .transition
+            .barrier_established(shard, &bucket.old_holders)
+        {
+            return Ok(Next::Done(StepPlan::Pending));
+        }
+        self.sources = (bucket.old_holders.iter().copied())
+            .filter(|holder| *holder != local)
+            .collect();
+        if self.sources.is_empty() {
+            return self.verify();
+        }
+        Ok(Next::Call(shard_call(ShardNetEffect::Existing(vec![
+            self.topic(),
+        ]))))
+    }
+
+    fn next(&mut self, result: IoResult) -> CompletionTurn {
+        match std::mem::replace(&mut self.stage, CompletionStage::Sign) {
+            CompletionStage::Exists => match shard_answer(result)? {
+                ShardNetEvent::Existing(topics) if !topics.contains(&self.topic()) => {
+                    // Join-only: this adopts an existing genesis and can never mint one.
+                    self.stage = CompletionStage::Pull;
+                    let pull = PullTopicsOperation::new(vec![self.topic()], self.sources.clone());
+                    Ok(Next::Call(IoCall::child(pull)))
+                }
+                ShardNetEvent::Existing(_) => self.verify(),
+                _ => Ok(Next::Done(StepPlan::Pending)),
+            },
+            CompletionStage::Pull => {
+                drop(result.child::<bool, IoError>()?);
+                self.verify()
+            }
+            CompletionStage::Converge => {
+                match result.child::<Option<(NodeId, [u8; 32])>, IoError>()?? {
+                    Some(_) => self.root_call(),
+                    None => Ok(Next::Done(self.stalled())),
+                }
+            }
+            CompletionStage::Root => match shard_answer(result)? {
+                ShardNetEvent::Root(Ok(root)) => {
+                    self.stage = CompletionStage::Activation(root);
+                    let read = GetConfigOperation::new(self.realm_id);
+                    Ok(Next::Call(IoCall::child(read)))
+                }
+                ShardNetEvent::Root(Err(error)) => {
+                    debug!(error = %error, "Cannot hash the transition checkpoint frontier");
+                    Ok(Next::Done(StepPlan::Pending))
+                }
+                _ => Ok(Next::Done(StepPlan::Pending)),
+            },
+            // The activation is read back, so the proof commits to the epoch the
+            // reducer will compare it against.
+            CompletionStage::Activation(root) => {
+                match result.child::<RealmConfigDocument, GetConfigError>()? {
+                    Ok(config) => self.sign(root, &config),
+                    Err(error) => {
+                        warn!(error = %error, "realm config unavailable");
+                        Ok(Next::Done(StepPlan::Pending))
+                    }
+                }
+            }
+            CompletionStage::Sign => Ok(Next::Done(match shard_answer(result)? {
+                ShardNetEvent::Proof(proof) => {
+                    StepPlan::Ready(RealmPlacementMutation::SubmitCompletion {
+                        transition_id: self.transition.plan.transition_id,
+                        strategy_id: self.transition.plan.strategy_id,
+                        proof,
+                    })
+                }
+                _ => StepPlan::Pending,
+            })),
+        }
+    }
 }
 
 impl CompletionStepOperation {
@@ -715,97 +792,6 @@ impl CompletionStepOperation {
     }
 }
 
-impl Operation for CompletionStepOperation {
-    type Output = StepPlan;
-    type Error = IoError;
-
-    fn first(&mut self) -> CompletionTurn {
-        let (shard, local) = (self.placement.shard, self.local);
-        let proved = self
-            .transition
-            .proofs_for(shard)
-            .any(|proof| proof.holder == local && self.transition.proof_valid(shard, proof));
-        let Some(bucket) = self.transition.plan.bucket_plan(shard).filter(|_| !proved) else {
-            return Ok(Next::Done(StepPlan::Done));
-        };
-        // Until every old holder has fenced there is no reference frontier, so a
-        // proof would attest to a moving target.
-        if !self
-            .transition
-            .barrier_established(shard, &bucket.old_holders)
-        {
-            return Ok(Next::Done(StepPlan::Pending));
-        }
-        self.sources = (bucket.old_holders.iter().copied())
-            .filter(|holder| *holder != local)
-            .collect();
-        if self.sources.is_empty() {
-            return self.verify();
-        }
-        Ok(Next::Call(shard_call(ShardNetEffect::Existing(vec![
-            self.topic(),
-        ]))))
-    }
-
-    fn next(&mut self, result: IoResult) -> CompletionTurn {
-        match std::mem::replace(&mut self.stage, CompletionStage::Sign) {
-            CompletionStage::Exists => match shard_answer(result)? {
-                ShardNetEvent::Existing(topics) if !topics.contains(&self.topic()) => {
-                    // Join-only: this adopts an existing genesis and can never mint one.
-                    self.stage = CompletionStage::Pull;
-                    let pull = PullTopicsOperation::new(vec![self.topic()], self.sources.clone());
-                    Ok(Next::Call(IoCall::child(pull)))
-                }
-                ShardNetEvent::Existing(_) => self.verify(),
-                _ => Ok(Next::Done(StepPlan::Pending)),
-            },
-            CompletionStage::Pull => {
-                drop(result.child::<bool, IoError>()?);
-                self.verify()
-            }
-            CompletionStage::Converge => {
-                match result.child::<Option<(NodeId, [u8; 32])>, IoError>()?? {
-                    Some(_) => self.root_call(),
-                    None => Ok(Next::Done(self.stalled())),
-                }
-            }
-            CompletionStage::Root => match shard_answer(result)? {
-                ShardNetEvent::Root(Ok(root)) => {
-                    self.stage = CompletionStage::Activation(root);
-                    let read = GetConfigOperation::new(self.realm_id);
-                    Ok(Next::Call(IoCall::child(read)))
-                }
-                ShardNetEvent::Root(Err(error)) => {
-                    debug!(error = %error, "Cannot hash the transition checkpoint frontier");
-                    Ok(Next::Done(StepPlan::Pending))
-                }
-                _ => Ok(Next::Done(StepPlan::Pending)),
-            },
-            // The activation is read back, so the proof commits to the epoch the
-            // reducer will compare it against.
-            CompletionStage::Activation(root) => {
-                match result.child::<RealmConfigDocument, GetConfigError>()? {
-                    Ok(config) => self.sign(root, &config),
-                    Err(error) => {
-                        warn!(error = %error, "realm config unavailable");
-                        Ok(Next::Done(StepPlan::Pending))
-                    }
-                }
-            }
-            CompletionStage::Sign => Ok(Next::Done(match shard_answer(result)? {
-                ShardNetEvent::Proof(proof) => {
-                    StepPlan::Ready(RealmPlacementMutation::SubmitCompletion {
-                        transition_id: self.transition.plan.transition_id,
-                        strategy_id: self.transition.plan.strategy_id,
-                        proof,
-                    })
-                }
-                _ => StepPlan::Pending,
-            })),
-        }
-    }
-}
-
 /// Commits one pass's gathered steps in a single transaction; answers whether they failed.
 #[derive(Debug, PartialEq)]
 struct SubmitStepsOperation {
@@ -813,23 +799,6 @@ struct SubmitStepsOperation {
     steps: Vec<RealmPlacementMutation>,
     attempts: usize,
     waiting: bool,
-}
-
-impl SubmitStepsOperation {
-    fn new(actor: Actor, steps: Vec<RealmPlacementMutation>) -> Self {
-        Self {
-            actor,
-            steps,
-            attempts: 0,
-            waiting: false,
-        }
-    }
-
-    fn submit(&mut self) -> Next<bool> {
-        self.waiting = false;
-        let batch = MutatePlacementOperation::batch(self.actor.clone(), self.steps.clone());
-        Next::Call(IoCall::child(batch))
-    }
 }
 
 impl Operation for SubmitStepsOperation {
@@ -862,6 +831,23 @@ impl Operation for SubmitStepsOperation {
     }
 }
 
+impl SubmitStepsOperation {
+    fn new(actor: Actor, steps: Vec<RealmPlacementMutation>) -> Self {
+        Self {
+            actor,
+            steps,
+            attempts: 0,
+            waiting: false,
+        }
+    }
+
+    fn submit(&mut self) -> Next<bool> {
+        self.waiting = false;
+        let batch = MutatePlacementOperation::batch(self.actor.clone(), self.steps.clone());
+        Next::Call(IoCall::child(batch))
+    }
+}
+
 /// Starts the successor expansion for a strategy whose activations trail the
 /// newest map once its active transition is terminal. Only a management node
 /// issues the plan; everyone else reports nothing and their timer keeps watching.
@@ -875,6 +861,29 @@ struct ExpansionsOperation {
     /// Reversed, so the next start pops off the end.
     starts: Vec<RealmPlacementMutation>,
     ids: IdMint,
+}
+
+impl Operation for ExpansionsOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        self.plan_starts();
+        Ok(self.next_start())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        self.pending |= submit_failed(result)?;
+        Ok(self.next_start())
+    }
 }
 
 impl ExpansionsOperation {
@@ -961,81 +970,6 @@ impl ExpansionsOperation {
     }
 }
 
-impl Operation for ExpansionsOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        self.plan_starts();
-        Ok(self.next_start())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        self.pending |= submit_failed(result)?;
-        Ok(self.next_start())
-    }
-}
-
-/// The activations `config` can issue, whether work stays open, and whether some
-/// strategy is missing from the newest map, which only a successor map can freeze.
-fn plan_activations(
-    config: &RealmConfigDocument,
-    local: NodeId,
-) -> (Vec<RealmPlacementMutation>, bool, bool) {
-    let mut planned = (Vec::new(), false, false);
-    let Some((epoch, map)) =
-        (config.newest_map_epoch()).and_then(|epoch| Some((epoch, config.candidate_map(epoch)?)))
-    else {
-        return planned;
-    };
-    // The activation record is an immutable value, so concurrent management
-    // issuers coalesce; a non-management issuer never lands at all.
-    if !is_management(config, local) {
-        return planned;
-    }
-    for strategy in &config.strategies {
-        let strategy_id = strategy.strategy_id;
-        if config.activation(&strategy_id, 0).is_some() {
-            continue;
-        }
-        let placement = PlacementRef {
-            strategy_id,
-            shard: 0,
-        };
-        // A map without this strategy's selector cannot activate it; the
-        // successor map is what freezes it.
-        if holders_in_map(config, strategy, &placement, map).is_none() {
-            planned.1 = true;
-            planned.2 |= map.selector(&strategy_id).is_none();
-            continue;
-        }
-        planned
-            .0
-            .push(RealmPlacementMutation::InitializeActivations {
-                strategy_id,
-                candidate_map_epoch: epoch,
-            });
-    }
-    planned.0.reverse();
-    planned
-}
-
-#[derive(Debug, PartialEq)]
-enum ActivationStage {
-    Activate,
-    Publish,
-    Reread,
-    Settle,
-}
-
 /// Activates the newest map for a strategy that has none, publishing the
 /// successor map first when that map predates the strategy. Only a management
 /// node issues either; concurrent duplicates coalesce as immutable values.
@@ -1051,45 +985,12 @@ struct ActivationsOperation {
     activations: Vec<RealmPlacementMutation>,
 }
 
-impl ActivationsOperation {
-    fn new(realm_id: RealmId, local: NodeId, config: Arc<RealmConfigDocument>) -> Self {
-        Self {
-            realm_id,
-            local,
-            config,
-            stage: ActivationStage::Activate,
-            pending: false,
-            unfrozen: false,
-            activations: Vec::new(),
-        }
-    }
-
-    fn next_activation(&mut self) -> Result<Next<bool>, IoError> {
-        if let Some(activation) = self.activations.pop() {
-            let submit = submit_call(self.realm_id, self.local, activation);
-            return Ok(Next::Call(submit));
-        }
-        if self.stage == ActivationStage::Settle || !self.unfrozen {
-            return Ok(Next::Done(self.pending));
-        }
-        self.publish()
-    }
-
-    /// Freezes a strategy the newest map predates into its successor. The epoch is
-    /// derived byte-identically, so a second issuer's copy coalesces rather than
-    /// conflicting; admission rejects an occupied epoch.
-    fn publish(&mut self) -> Result<Next<bool>, IoError> {
-        self.pending = true;
-        let publisher = self.local.to_string();
-        if map_publisher(&self.config) != Some(publisher.as_str()) {
-            return Ok(Next::Done(true));
-        }
-        let epoch = self.config.newest_map_epoch().unwrap_or_default();
-        self.stage = ActivationStage::Publish;
-        let map = self.config.freeze_map(epoch + 1);
-        let publish = RealmPlacementMutation::PublishCandidateMap(map);
-        Ok(Next::Call(submit_call(self.realm_id, self.local, publish)))
-    }
+#[derive(Debug, PartialEq)]
+enum ActivationStage {
+    Activate,
+    Publish,
+    Reread,
+    Settle,
 }
 
 impl Operation for ActivationsOperation {
@@ -1140,21 +1041,45 @@ impl Operation for ActivationsOperation {
     }
 }
 
-/// The realm's candidate-map issuer: the lowest-id Management node. Publishing
-/// from every Management node risks divergent values at one epoch, which stays
-/// permanently unusable. A removed issuer hands the role to the next node.
-fn map_publisher(config: &RealmConfigDocument) -> Option<&str> {
-    config
-        .nodes
-        .iter()
-        .filter(|node| {
-            matches!(
-                node.kind,
-                aruna_core::structs::identity::realm::RealmNodeKind::Management
-            )
-        })
-        .map(|node| node.node_id.as_str())
-        .min()
+impl ActivationsOperation {
+    fn new(realm_id: RealmId, local: NodeId, config: Arc<RealmConfigDocument>) -> Self {
+        Self {
+            realm_id,
+            local,
+            config,
+            stage: ActivationStage::Activate,
+            pending: false,
+            unfrozen: false,
+            activations: Vec::new(),
+        }
+    }
+
+    fn next_activation(&mut self) -> Result<Next<bool>, IoError> {
+        if let Some(activation) = self.activations.pop() {
+            let submit = submit_call(self.realm_id, self.local, activation);
+            return Ok(Next::Call(submit));
+        }
+        if self.stage == ActivationStage::Settle || !self.unfrozen {
+            return Ok(Next::Done(self.pending));
+        }
+        self.publish()
+    }
+
+    /// Freezes a strategy the newest map predates into its successor. The epoch is
+    /// derived byte-identically, so a second issuer's copy coalesces rather than
+    /// conflicting; admission rejects an occupied epoch.
+    fn publish(&mut self) -> Result<Next<bool>, IoError> {
+        self.pending = true;
+        let publisher = self.local.to_string();
+        if map_publisher(&self.config) != Some(publisher.as_str()) {
+            return Ok(Next::Done(true));
+        }
+        let epoch = self.config.newest_map_epoch().unwrap_or_default();
+        self.stage = ActivationStage::Publish;
+        let map = self.config.freeze_map(epoch + 1);
+        let publish = RealmPlacementMutation::PublishCandidateMap(map);
+        Ok(Next::Call(submit_call(self.realm_id, self.local, publish)))
+    }
 }
 
 /// One close attempt in its own write transaction.
@@ -1202,54 +1127,129 @@ impl Operation for FenceAttemptOperation {
     }
 }
 
-/// Durably closes `placement` through `generation`, so no later transaction is
-/// admitted and every uncommitted one conflicts. Monotone and idempotent; an
-/// unparseable stored value is overwritten rather than bricking the bucket.
+/// One bucket step this node owes: a mutation ready to batch, work still
+/// blocked on a precondition, a stall report worth reducing while the retry
+/// stays armed, or nothing left to do.
 #[derive(Debug, PartialEq)]
-pub struct CloseFenceOperation {
-    realm_id: RealmId,
-    placement: PlacementRef,
-    generation: u64,
-    attempts: usize,
+enum StepPlan {
+    Ready(RealmPlacementMutation),
+    Stalled(RealmPlacementMutation),
+    Pending,
+    Done,
 }
 
-impl CloseFenceOperation {
-    pub fn new(realm_id: RealmId, placement: PlacementRef, generation: u64) -> Self {
-        Self {
-            realm_id,
-            placement,
-            generation,
-            attempts: 0,
-        }
-    }
-
-    fn attempt(&mut self) -> Next<()> {
-        self.attempts += 1;
-        let (key_space, key) = fence_read(&self.realm_id, &self.placement);
-        Next::Call(IoCall::child(FenceAttemptOperation {
-            key_space,
-            key,
-            placement: self.placement,
-            generation: self.generation,
-            writing: false,
-        }))
+fn realm_actor(realm_id: RealmId, node_id: NodeId) -> Actor {
+    Actor {
+        node_id,
+        user_id: UserId::nil(realm_id),
+        realm_id,
     }
 }
 
-impl Operation for CloseFenceOperation {
-    type Output = ();
-    type Error = IoError;
+/// One placement mutation of this node's own.
+fn submit_call(realm_id: RealmId, local: NodeId, mutation: RealmPlacementMutation) -> IoCall {
+    let config = MutatePlacementConfig {
+        actor: realm_actor(realm_id, local),
+        mutation,
+    };
+    IoCall::child(PlacementMutationOperation::new(config, None, None))
+}
 
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(self.attempt())
+/// Whether a submitted mutation needs another pass.
+fn submit_failed(result: IoResult) -> Result<bool, IoError> {
+    Ok(
+        match result.child::<RealmConfigDocument, MutatePlacementError>()? {
+            Ok(_) => false,
+            Err(error) => {
+                warn!(error = %error, "Placement transition step did not apply");
+                true
+            }
+        },
+    )
+}
+
+/// An active plan none of whose incomplete buckets can ever apply: every one
+/// was derived from an activation epoch the bucket has since left.
+fn transition_stale(config: &RealmConfigDocument, transition: &PlacementTransition) -> bool {
+    if !matches!(transition.status, TransitionStatus::Active) {
+        return false;
     }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        match result.child::<(), IoError>()? {
-            Err(IoError::Conflict) if self.attempts < CLOSE_ATTEMPTS => Ok(self.attempt()),
-            outcome => outcome.map(Next::Done),
+    let mut incomplete = 0usize;
+    let mut stale = 0usize;
+    for bucket in &transition.plan.buckets {
+        if transition.completion(bucket.bucket).is_some() {
+            continue;
+        }
+        incomplete += 1;
+        if config
+            .activation(&transition.plan.strategy_id, bucket.bucket)
+            .is_some_and(|activation| activation.activation_epoch != bucket.predecessor_epoch)
+        {
+            stale += 1;
         }
     }
+    incomplete > 0 && stale == incomplete
+}
+
+/// The activations `config` can issue, whether work stays open, and whether some
+/// strategy is missing from the newest map, which only a successor map can freeze.
+fn plan_activations(
+    config: &RealmConfigDocument,
+    local: NodeId,
+) -> (Vec<RealmPlacementMutation>, bool, bool) {
+    let mut planned = (Vec::new(), false, false);
+    let Some((epoch, map)) =
+        (config.newest_map_epoch()).and_then(|epoch| Some((epoch, config.candidate_map(epoch)?)))
+    else {
+        return planned;
+    };
+    // The activation record is an immutable value, so concurrent management
+    // issuers coalesce; a non-management issuer never lands at all.
+    if !is_management(config, local) {
+        return planned;
+    }
+    for strategy in &config.strategies {
+        let strategy_id = strategy.strategy_id;
+        if config.activation(&strategy_id, 0).is_some() {
+            continue;
+        }
+        let placement = PlacementRef {
+            strategy_id,
+            shard: 0,
+        };
+        // A map without this strategy's selector cannot activate it; the
+        // successor map is what freezes it.
+        if holders_in_map(config, strategy, &placement, map).is_none() {
+            planned.1 = true;
+            planned.2 |= map.selector(&strategy_id).is_none();
+            continue;
+        }
+        planned
+            .0
+            .push(RealmPlacementMutation::InitializeActivations {
+                strategy_id,
+                candidate_map_epoch: epoch,
+            });
+    }
+    planned.0.reverse();
+    planned
+}
+
+/// The realm's candidate-map issuer: the lowest-id Management node. Publishing
+/// from every Management node risks divergent values at one epoch, which stays
+/// permanently unusable. A removed issuer hands the role to the next node.
+fn map_publisher(config: &RealmConfigDocument) -> Option<&str> {
+    config
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                aruna_core::structs::identity::realm::RealmNodeKind::Management
+            )
+        })
+        .map(|node| node.node_id.as_str())
+        .min()
 }
 
 #[cfg(test)]

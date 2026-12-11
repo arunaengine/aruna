@@ -45,15 +45,6 @@ pub struct SetGroupConfig {
     pub expected_hash: Option<[u8; 32]>,
 }
 
-/// Replaces a group's deny-only request policy set through the group admin document machinery,
-/// so the value replicates as one last-writer-wins register on the group authorization document.
-/// The write reruns after a lost conflict, since background writes touch the same rows.
-#[derive(Debug, PartialEq)]
-pub struct SetGroupOperation {
-    config: SetGroupConfig,
-    authorized: bool,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SetGroupError {
     #[error(transparent)]
@@ -99,27 +90,13 @@ impl From<IoError> for SetGroupError {
     }
 }
 
-impl SetGroupOperation {
-    pub fn new(config: SetGroupConfig) -> Self {
-        Self {
-            config,
-            authorized: false,
-        }
-    }
-
-    fn admin_config_path(&self) -> String {
-        format!(
-            "/{}/g/{}/admin/config",
-            self.config.actor.realm_id, self.config.group_id
-        )
-    }
-
-    fn change(&self) -> IoCall {
-        let config = self.config.clone();
-        let seed = self.config.group_id.to_bytes();
-        let build = move || GroupPoliciesWrite::new(config.clone());
-        IoCall::retry_with(build, &seed)
-    }
+/// Replaces a group's deny-only request policy set through the group admin document machinery,
+/// so the value replicates as one last-writer-wins register on the group authorization document.
+/// The write reruns after a lost conflict, since background writes touch the same rows.
+#[derive(Debug, PartialEq)]
+pub struct SetGroupOperation {
+    config: SetGroupConfig,
+    authorized: bool,
 }
 
 impl Operation for SetGroupOperation {
@@ -157,6 +134,29 @@ impl Operation for SetGroupOperation {
     }
 }
 
+impl SetGroupOperation {
+    pub fn new(config: SetGroupConfig) -> Self {
+        Self {
+            config,
+            authorized: false,
+        }
+    }
+
+    fn admin_config_path(&self) -> String {
+        format!(
+            "/{}/g/{}/admin/config",
+            self.config.actor.realm_id, self.config.group_id
+        )
+    }
+
+    fn change(&self) -> IoCall {
+        let config = self.config.clone();
+        let seed = self.config.group_id.to_bytes();
+        let build = move || GroupPoliciesWrite::new(config.clone());
+        IoCall::retry_with(build, &seed)
+    }
+}
+
 /// Reads, validates and stores the group's policy set in one write transaction, takes the bucket
 /// fence, and marks the group's key epochs due, since a new deny can narrow access.
 #[derive(Debug, PartialEq)]
@@ -166,6 +166,55 @@ struct GroupPoliciesWrite {
     document: Option<GroupAuthorizationDocument>,
     ids: IdMint,
     now_ms: u64,
+}
+
+impl Operation for GroupPoliciesWrite {
+    type Output = GroupAuthorizationDocument;
+    type Error = SetGroupError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.write.marks.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        u32::from(super::CONFLICT_RETRIES)
+    }
+
+    fn first(&mut self) -> Result<Next<GroupAuthorizationDocument>, SetGroupError> {
+        let document = self.document_ref();
+        let target = self.admin_target();
+        Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
+            (
+                REALM_CONFIG_KEYSPACE,
+                ByteView::from(*self.config.actor.realm_id.as_bytes()),
+            ),
+        ])))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<GroupAuthorizationDocument>, SetGroupError> {
+        match self.write.step(result)? {
+            FencedStep::Read([document, reducer, realm_config]) => {
+                self.emit_write_state(document, reducer, realm_config)
+            }
+            FencedStep::Call(call) => Ok(Next::Call(call)),
+            FencedStep::Fenced => Err(SetGroupError::PlacementFenced),
+            FencedStep::Done => self.finish(),
+        }
+    }
 }
 
 impl GroupPoliciesWrite {
@@ -284,55 +333,6 @@ impl GroupPoliciesWrite {
         let output = self.document.take().ok_or(SetGroupError::NotFinished)?;
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for GroupPoliciesWrite {
-    type Output = GroupAuthorizationDocument;
-    type Error = SetGroupError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.write.marks.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        u32::from(super::CONFLICT_RETRIES)
-    }
-
-    fn first(&mut self) -> Result<Next<GroupAuthorizationDocument>, SetGroupError> {
-        let document = self.document_ref();
-        let target = self.admin_target();
-        Ok(Next::Call(IoCall::Read(vec![
-            (document.storage_keyspace(), document.storage_key()),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-            (
-                REALM_CONFIG_KEYSPACE,
-                ByteView::from(*self.config.actor.realm_id.as_bytes()),
-            ),
-        ])))
-    }
-
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<GroupAuthorizationDocument>, SetGroupError> {
-        match self.write.step(result)? {
-            FencedStep::Read([document, reducer, realm_config]) => {
-                self.emit_write_state(document, reducer, realm_config)
-            }
-            FencedStep::Call(call) => Ok(Next::Call(call)),
-            FencedStep::Fenced => Err(SetGroupError::PlacementFenced),
-            FencedStep::Done => self.finish(),
-        }
     }
 }
 

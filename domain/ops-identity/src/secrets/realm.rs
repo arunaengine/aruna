@@ -69,15 +69,6 @@ impl From<aruna_core::secrets::SecretError> for RealmSecretError {
     }
 }
 
-/// The call the operation waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Read,
-    /// The write, then the deletes of the lost conflicts it settles.
-    Write(Vec<(KeySpace, Key)>),
-    Delete,
-}
-
 /// Creates, replaces, rotates or deletes one realm secret.
 #[derive(Debug, PartialEq)]
 pub struct RealmSecretOperation {
@@ -88,6 +79,64 @@ pub struct RealmSecretOperation {
     /// The run's random value; it varies the nonce of each sealed value.
     entropy: u128,
     ids: IdMint,
+}
+
+/// The call the operation waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Read,
+    /// The write, then the deletes of the lost conflicts it settles.
+    Write(Vec<(KeySpace, Key)>),
+    Delete,
+}
+
+impl Operation for RealmSecretOperation {
+    type Output = Option<SecretRecord>;
+    type Error = RealmSecretError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+        self.entropy = entropy;
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, RealmSecretError> {
+        let document = self.document();
+        Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
+            (
+                DOCUMENT_STATE_KEYSPACE,
+                reducer_state_key(&self.admin_target()),
+            ),
+            (
+                AUTH_KEYSPACE,
+                self.input.actor.realm_id.as_bytes().to_vec().into(),
+            ),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, RealmSecretError> {
+        match std::mem::replace(&mut self.stage, Stage::Delete) {
+            Stage::Read => {
+                let [document, reducer, auth] = rows::values::<3>(result)?;
+                self.write(document, reducer, auth)
+            }
+            Stage::Write(deletes) => {
+                result.done()?;
+                Ok(Next::Call(IoCall::Delete(deletes)))
+            }
+            Stage::Delete => {
+                result.done()?;
+                Ok(Next::Then {
+                    output: self.result.take().flatten(),
+                    calls: drains(self.notices),
+                })
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl RealmSecretOperation {
@@ -263,55 +312,6 @@ impl RealmSecretOperation {
         self.result = Some(applied.info);
         self.stage = Stage::Write(deletes);
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for RealmSecretOperation {
-    type Output = Option<SecretRecord>;
-    type Error = RealmSecretError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-        self.entropy = entropy;
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, RealmSecretError> {
-        let document = self.document();
-        Ok(Next::Call(IoCall::Read(vec![
-            (document.storage_keyspace(), document.storage_key()),
-            (
-                DOCUMENT_STATE_KEYSPACE,
-                reducer_state_key(&self.admin_target()),
-            ),
-            (
-                AUTH_KEYSPACE,
-                self.input.actor.realm_id.as_bytes().to_vec().into(),
-            ),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, RealmSecretError> {
-        match std::mem::replace(&mut self.stage, Stage::Delete) {
-            Stage::Read => {
-                let [document, reducer, auth] = rows::values::<3>(result)?;
-                self.write(document, reducer, auth)
-            }
-            Stage::Write(deletes) => {
-                result.done()?;
-                Ok(Next::Call(IoCall::Delete(deletes)))
-            }
-            Stage::Delete => {
-                result.done()?;
-                Ok(Next::Then {
-                    output: self.result.take().flatten(),
-                    calls: drains(self.notices),
-                })
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 

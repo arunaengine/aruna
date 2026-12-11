@@ -92,6 +92,14 @@ impl From<IoError> for DiagnosticsError {
     }
 }
 
+/// Checks the caller, reads the local subject, one page of copies, then the policy cache.
+#[derive(Debug, PartialEq)]
+pub struct PolicyDiagnosticsOperation {
+    input: DiagnosticsInput,
+    stage: Stage,
+    report: DiagnosticsReport,
+}
+
 /// The read a diagnostics run waits for after its permission check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
@@ -101,12 +109,37 @@ enum Stage {
     Cache,
 }
 
-/// Checks the caller, reads the local subject, one page of copies, then the policy cache.
-#[derive(Debug, PartialEq)]
-pub struct PolicyDiagnosticsOperation {
-    input: DiagnosticsInput,
-    stage: Stage,
-    report: DiagnosticsReport,
+impl Operation for PolicyDiagnosticsOperation {
+    type Output = DiagnosticsReport;
+    type Error = DiagnosticsError;
+
+    fn first(&mut self) -> Result<Next<DiagnosticsReport>, DiagnosticsError> {
+        let auth_config = CheckPermissionsConfig {
+            auth_context: self.input.auth_context.clone(),
+            path: policy_admin_path(self.input.auth_context.realm_id),
+            required_permission: Permission::READ,
+        };
+        let child = boxed_suboperation(CheckPermissionsOperation::new(auth_config), |result| {
+            Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed: result })
+        });
+        Ok(Next::Call(IoCall::Child(child)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<DiagnosticsReport>, DiagnosticsError> {
+        match (self.stage, result) {
+            (Stage::Authorize, result) => self.authorized(result).map(Next::Call),
+            (Stage::Subject, result) => self.subject(result).map(Next::Call),
+            (Stage::Copies, IoResult::Page { rows, next }) => {
+                self.copies(rows, next).map(Next::Call)
+            }
+            (Stage::Cache, IoResult::Page { rows, next }) => Ok(Next::Done(self.cache(rows, next))),
+            _ => Err(DiagnosticsError::InvalidEvent),
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(error, DiagnosticsError::Unauthorized)
+    }
 }
 
 impl PolicyDiagnosticsOperation {
@@ -218,39 +251,6 @@ impl PolicyDiagnosticsOperation {
         }
         self.report.cache = coverage;
         self.report.clone()
-    }
-}
-
-impl Operation for PolicyDiagnosticsOperation {
-    type Output = DiagnosticsReport;
-    type Error = DiagnosticsError;
-
-    fn first(&mut self) -> Result<Next<DiagnosticsReport>, DiagnosticsError> {
-        let auth_config = CheckPermissionsConfig {
-            auth_context: self.input.auth_context.clone(),
-            path: policy_admin_path(self.input.auth_context.realm_id),
-            required_permission: Permission::READ,
-        };
-        let child = boxed_suboperation(CheckPermissionsOperation::new(auth_config), |result| {
-            Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed: result })
-        });
-        Ok(Next::Call(IoCall::Child(child)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<DiagnosticsReport>, DiagnosticsError> {
-        match (self.stage, result) {
-            (Stage::Authorize, result) => self.authorized(result).map(Next::Call),
-            (Stage::Subject, result) => self.subject(result).map(Next::Call),
-            (Stage::Copies, IoResult::Page { rows, next }) => {
-                self.copies(rows, next).map(Next::Call)
-            }
-            (Stage::Cache, IoResult::Page { rows, next }) => Ok(Next::Done(self.cache(rows, next))),
-            _ => Err(DiagnosticsError::InvalidEvent),
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(error, DiagnosticsError::Unauthorized)
     }
 }
 

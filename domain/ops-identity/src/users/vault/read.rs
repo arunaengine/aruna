@@ -86,14 +86,6 @@ impl From<IoError> for ReadVaultError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Config,
-    Local,
-    Fetch,
-    FallbackFetch,
-}
-
 type ReadTurn = Result<Next<VaultRecords>, ReadVaultError>;
 
 /// Reads the user's records from this node when it holds the vault placement,
@@ -104,6 +96,62 @@ pub struct ReadVaultOperation {
     stage: Stage,
     keys: Vec<UserKeyRecord>,
     peer_holders: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Config,
+    Local,
+    Fetch,
+    FallbackFetch,
+}
+
+impl Operation for ReadVaultOperation {
+    type Output = VaultRecords;
+    type Error = ReadVaultError;
+
+    fn first(&mut self) -> ReadTurn {
+        let target = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
+        Ok(Next::Call(IoCall::Read(vec![(
+            target.storage_keyspace(),
+            target.storage_key(),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadTurn {
+        match self.stage {
+            Stage::Config => {
+                let [value] = values::<1>(result)?;
+                self.route(value)
+            }
+            Stage::Local => self.local(result),
+            Stage::Fetch | Stage::FallbackFetch => {
+                let state = if self.stage == Stage::FallbackFetch {
+                    "fallback_fetch"
+                } else {
+                    "fetch"
+                };
+                match result.event()? {
+                    Event::Net(NetEvent::VaultFetch(fetched)) => match self.fetched(fetched) {
+                        Ok(records) => Ok(Next::Done(records)),
+                        Err(ReadVaultError::Unavailable(_) | ReadVaultError::Denied)
+                            if self.stage == Stage::FallbackFetch =>
+                        {
+                            Ok(Next::Done(VaultRecords::Keys(Vec::new())))
+                        }
+                        Err(error) => Err(error),
+                    },
+                    other => Err(ReadVaultError::UnexpectedEvent {
+                        state: state.to_string(),
+                        expected: "Event::Net(NetEvent::VaultFetch)",
+                        got: other.label(),
+                    }),
+                }
+            }
+        }
+    }
 }
 
 impl ReadVaultOperation {
@@ -227,74 +275,12 @@ impl ReadVaultOperation {
     }
 }
 
-impl Operation for ReadVaultOperation {
-    type Output = VaultRecords;
-    type Error = ReadVaultError;
-
-    fn first(&mut self) -> ReadTurn {
-        let target = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![(
-            target.storage_keyspace(),
-            target.storage_key(),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadTurn {
-        match self.stage {
-            Stage::Config => {
-                let [value] = values::<1>(result)?;
-                self.route(value)
-            }
-            Stage::Local => self.local(result),
-            Stage::Fetch | Stage::FallbackFetch => {
-                let state = if self.stage == Stage::FallbackFetch {
-                    "fallback_fetch"
-                } else {
-                    "fetch"
-                };
-                match result.event()? {
-                    Event::Net(NetEvent::VaultFetch(fetched)) => match self.fetched(fetched) {
-                        Ok(records) => Ok(Next::Done(records)),
-                        Err(ReadVaultError::Unavailable(_) | ReadVaultError::Denied)
-                            if self.stage == Stage::FallbackFetch =>
-                        {
-                            Ok(Next::Done(VaultRecords::Keys(Vec::new())))
-                        }
-                        Err(error) => Err(error),
-                    },
-                    other => Err(ReadVaultError::UnexpectedEvent {
-                        state: state.to_string(),
-                        expected: "Event::Net(NetEvent::VaultFetch)",
-                        got: other.label(),
-                    }),
-                }
-            }
-        }
-    }
-}
-
 /// Reads one user's vault heads, or all its newest key records page by page, on this holder.
 #[derive(Debug, PartialEq)]
 pub struct LocalRecordsOperation {
     user_id: UserId,
     heads: bool,
     keys: Vec<UserKeyRecord>,
-}
-
-impl LocalRecordsOperation {
-    pub fn new(user_id: UserId, heads: bool) -> Self {
-        Self {
-            user_id,
-            heads,
-            keys: Vec::new(),
-        }
-    }
-
-    fn page(&self, after: Option<Key>) -> Next<VaultRecords> {
-        Next::Call(page_call(self.user_id, self.heads, after))
-    }
 }
 
 impl Operation for LocalRecordsOperation {
@@ -329,6 +315,39 @@ impl Operation for LocalRecordsOperation {
     }
 }
 
+impl LocalRecordsOperation {
+    pub fn new(user_id: UserId, heads: bool) -> Self {
+        Self {
+            user_id,
+            heads,
+            keys: Vec::new(),
+        }
+    }
+
+    fn page(&self, after: Option<Key>) -> Next<VaultRecords> {
+        Next::Call(page_call(self.user_id, self.heads, after))
+    }
+}
+
+impl HolderRecord for VaultRecords {
+    const LABEL: &'static str = "vault";
+
+    fn read(message: MetadataTransportMessage) -> Answer<Self> {
+        match message {
+            MetadataTransportMessage::FetchedVaultRecords {
+                result: Ok(records),
+            } if records.is_empty() => Answer::Missing,
+            MetadataTransportMessage::FetchedVaultRecords {
+                result: Ok(records),
+            } => Answer::Found(records),
+            MetadataTransportMessage::FetchedVaultRecords {
+                result: Err(MetadataReadError::Unauthorized | MetadataReadError::Forbidden),
+            } => Answer::Denied,
+            _ => Answer::Skip,
+        }
+    }
+}
+
 /// The first or a following page of one user's vault heads or key records on this node.
 fn page_call(user_id: UserId, heads: bool, after: Option<Key>) -> IoCall {
     let (space, limit) = match heads {
@@ -357,25 +376,6 @@ fn decode_page(heads: bool, rows: Vec<(Key, Value)>) -> Result<VaultRecords, Con
                 .collect::<Result<_, _>>()?,
         ),
     })
-}
-
-impl HolderRecord for VaultRecords {
-    const LABEL: &'static str = "vault";
-
-    fn read(message: MetadataTransportMessage) -> Answer<Self> {
-        match message {
-            MetadataTransportMessage::FetchedVaultRecords {
-                result: Ok(records),
-            } if records.is_empty() => Answer::Missing,
-            MetadataTransportMessage::FetchedVaultRecords {
-                result: Ok(records),
-            } => Answer::Found(records),
-            MetadataTransportMessage::FetchedVaultRecords {
-                result: Err(MetadataReadError::Unauthorized | MetadataReadError::Forbidden),
-            } => Answer::Denied,
-            _ => Answer::Skip,
-        }
-    }
 }
 
 /// Asks the holders in rank order, each with its share of the deadline; the answer arrives as a

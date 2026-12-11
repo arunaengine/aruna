@@ -30,27 +30,6 @@ use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Phase {
-    Reading,
-    Writing,
-    Scheduling,
-}
-
-/// Reads `document` and writes it to the sync outbox for `peers` with its revision change,
-/// then arms the outbox drain; a missing document has nothing to announce.
-#[derive(Debug, PartialEq)]
-pub struct AnnounceTopicOperation {
-    document: DocumentTarget,
-    local_node_id: NodeId,
-    peers: Vec<NodeId>,
-    placement: PlacementRef,
-    allow_genesis: bool,
-    /// The run's time, the revision of single-writer documents.
-    now_ms: u64,
-    phase: Phase,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum AnnounceTopicError {
     #[error(transparent)]
@@ -69,6 +48,73 @@ impl From<IoError> for AnnounceTopicError {
             IoError::Storage(error) => Self::StorageError(error),
             other => Self::Io(other),
         }
+    }
+}
+
+/// Reads `document` and writes it to the sync outbox for `peers` with its revision change,
+/// then arms the outbox drain; a missing document has nothing to announce.
+#[derive(Debug, PartialEq)]
+pub struct AnnounceTopicOperation {
+    document: DocumentTarget,
+    local_node_id: NodeId,
+    peers: Vec<NodeId>,
+    placement: PlacementRef,
+    allow_genesis: bool,
+    /// The run's time, the revision of single-writer documents.
+    now_ms: u64,
+    phase: Phase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    Reading,
+    Writing,
+    Scheduling,
+}
+
+impl Operation for AnnounceTopicOperation {
+    type Output = ();
+    type Error = AnnounceTopicError;
+
+    fn first(&mut self) -> Result<Next<()>, AnnounceTopicError> {
+        let read = read_row(
+            self.document.storage_keyspace(),
+            self.document.storage_key(),
+        );
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, AnnounceTopicError> {
+        match self.phase {
+            Phase::Reading => match values::<1>(result)? {
+                [Some(bytes)] => self.write_outbox(bytes),
+                [None] => Ok(Next::Done(())),
+            },
+            Phase::Writing => {
+                result.done()?;
+                self.phase = Phase::Scheduling;
+                let schedule = Box::new(schedule_drain_effect());
+                Ok(Next::Call(IoCall::Effect(schedule)))
+            }
+            Phase::Scheduling => {
+                let IoResult::Event(event) = result else {
+                    return Err(unexpected(result.label()));
+                };
+                match *event {
+                    Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(Next::Done(())),
+                    Event::Task(TaskEvent::Error { message, .. }) => {
+                        Err(AnnounceTopicError::DocumentSync(format!(
+                            "durable document sync scheduling failed: {message}"
+                        )))
+                    }
+                    other => Err(unexpected(other.label())),
+                }
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
 }
 
@@ -331,52 +377,6 @@ impl AnnounceTopicOperation {
                 placement: self.placement,
             }),
         }
-    }
-}
-
-impl Operation for AnnounceTopicOperation {
-    type Output = ();
-    type Error = AnnounceTopicError;
-
-    fn first(&mut self) -> Result<Next<()>, AnnounceTopicError> {
-        let read = read_row(
-            self.document.storage_keyspace(),
-            self.document.storage_key(),
-        );
-        Ok(Next::Call(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, AnnounceTopicError> {
-        match self.phase {
-            Phase::Reading => match values::<1>(result)? {
-                [Some(bytes)] => self.write_outbox(bytes),
-                [None] => Ok(Next::Done(())),
-            },
-            Phase::Writing => {
-                result.done()?;
-                self.phase = Phase::Scheduling;
-                let schedule = Box::new(schedule_drain_effect());
-                Ok(Next::Call(IoCall::Effect(schedule)))
-            }
-            Phase::Scheduling => {
-                let IoResult::Event(event) = result else {
-                    return Err(unexpected(result.label()));
-                };
-                match *event {
-                    Event::Task(TaskEvent::TimerScheduled { .. }) => Ok(Next::Done(())),
-                    Event::Task(TaskEvent::Error { message, .. }) => {
-                        Err(AnnounceTopicError::DocumentSync(format!(
-                            "durable document sync scheduling failed: {message}"
-                        )))
-                    }
-                    other => Err(unexpected(other.label())),
-                }
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
     }
 }
 

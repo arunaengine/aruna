@@ -43,14 +43,6 @@ pub struct SetComputeConfig {
     pub compute: RealmComputeConfig,
 }
 
-/// Checks the caller's config permission, then writes the change in a write transaction that
-/// reruns after a lost conflict, since a background config write can win its commit.
-#[derive(Debug, PartialEq)]
-pub struct SetComputeOperation {
-    config: Arc<SetComputeConfig>,
-    authorized: bool,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SetComputeError {
     #[error(transparent)]
@@ -94,20 +86,12 @@ impl From<IoError> for SetComputeError {
     }
 }
 
-impl SetComputeOperation {
-    pub fn new(config: SetComputeConfig) -> Self {
-        Self {
-            config: Arc::new(config),
-            authorized: false,
-        }
-    }
-
-    fn change(&self) -> IoCall {
-        let config = Arc::clone(&self.config);
-        let seed = self.config.actor.user_id.to_bytes();
-        let build = move || ComputeWrite::new(Arc::clone(&config));
-        IoCall::retry_with(build, &seed)
-    }
+/// Checks the caller's config permission, then writes the change in a write transaction that
+/// reruns after a lost conflict, since a background config write can win its commit.
+#[derive(Debug, PartialEq)]
+pub struct SetComputeOperation {
+    config: Arc<SetComputeConfig>,
+    authorized: bool,
 }
 
 impl Operation for SetComputeOperation {
@@ -142,6 +126,22 @@ impl Operation for SetComputeOperation {
     }
 }
 
+impl SetComputeOperation {
+    pub fn new(config: SetComputeConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            authorized: false,
+        }
+    }
+
+    fn change(&self) -> IoCall {
+        let config = Arc::clone(&self.config);
+        let seed = self.config.actor.user_id.to_bytes();
+        let build = move || ComputeWrite::new(Arc::clone(&config));
+        IoCall::retry_with(build, &seed)
+    }
+}
+
 /// Reads the realm config and its admin state, then stores the change and its queued admin
 /// events in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -149,6 +149,40 @@ struct ComputeWrite {
     config: Arc<SetComputeConfig>,
     write: WriteStage,
     document: Option<RealmConfigDocument>,
+}
+
+impl Operation for ComputeWrite {
+    type Output = RealmConfigDocument;
+    type Error = SetComputeError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.write.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.write.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        COMMIT_ATTEMPTS as u32 - 1
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, SetComputeError> {
+        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
+        Ok(Next::Call(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetComputeError> {
+        match self.write.step(result)? {
+            WriteStep::Read([document, reducer]) => self.emit_document_write(document, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
+        }
+    }
 }
 
 impl ComputeWrite {
@@ -254,40 +288,6 @@ impl ComputeWrite {
         let output = self.document.take().ok_or(SetComputeError::NotFinished)?;
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for ComputeWrite {
-    type Output = RealmConfigDocument;
-    type Error = SetComputeError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.write.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.write.now_ms = now_ms;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        COMMIT_ATTEMPTS as u32 - 1
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, SetComputeError> {
-        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
-        Ok(Next::Call(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetComputeError> {
-        match self.write.step(result)? {
-            WriteStep::Read([document, reducer]) => self.emit_document_write(document, reducer),
-            WriteStep::Call(call) => Ok(Next::Call(call)),
-            WriteStep::Done => self.finish(),
-        }
     }
 }
 

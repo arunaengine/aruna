@@ -36,6 +36,31 @@ pub struct ReplicateDocumentsConfig {
     pub allow_genesis: bool,
 }
 
+#[derive(Debug, Error, PartialEq)]
+pub enum ReplicateDocumentsError {
+    #[error(transparent)]
+    StorageError(#[from] StorageError),
+    #[error(transparent)]
+    ConversionError(#[from] ConversionError),
+    #[error("realm config document not found")]
+    ConfigMissing,
+    #[error("document sync failed: {0}")]
+    DocumentSync(String),
+    #[error("placement persistence failed: {0}")]
+    Placement(String),
+    #[error(transparent)]
+    Io(IoError),
+}
+
+impl From<IoError> for ReplicateDocumentsError {
+    fn from(error: IoError) -> Self {
+        match error {
+            IoError::Storage(error) => Self::StorageError(error),
+            other => Self::Io(other),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct ReplicateDocumentsOperation {
     config: ReplicateDocumentsConfig,
@@ -63,52 +88,48 @@ enum PlacementAction {
     Delete(PlacementRef),
 }
 
-#[derive(Debug, Error, PartialEq)]
-pub enum ReplicateDocumentsError {
-    #[error(transparent)]
-    StorageError(#[from] StorageError),
-    #[error(transparent)]
-    ConversionError(#[from] ConversionError),
-    #[error("realm config document not found")]
-    ConfigMissing,
-    #[error("document sync failed: {0}")]
-    DocumentSync(String),
-    #[error("placement persistence failed: {0}")]
-    Placement(String),
-    #[error(transparent)]
-    Io(IoError),
-}
+impl Operation for ReplicateDocumentsOperation {
+    type Output = ();
+    type Error = ReplicateDocumentsError;
 
-impl From<IoError> for ReplicateDocumentsError {
-    fn from(error: IoError) -> Self {
-        match error {
-            IoError::Storage(error) => Self::StorageError(error),
-            other => Self::Io(other),
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<()>, ReplicateDocumentsError> {
+        let config = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
+        let read = read_row(config.storage_keyspace(), config.storage_key());
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, ReplicateDocumentsError> {
+        match self.phase {
+            Phase::LoadRealmConfig => {
+                let [value] = values::<1>(result)?;
+                self.realm_config = value
+                    .map(|value| RealmConfigDocument::from_bytes(&value))
+                    .transpose()?;
+                self.emit_next_publish()
+            }
+            Phase::Publish => {
+                let published = result.child::<(), AnnounceTopicError>()?;
+                self.published(published)
+            }
+            Phase::StorePlacement => {
+                result.done()?;
+                if !self.retry_needed {
+                    return self.emit_next_publish();
+                }
+                self.phase = Phase::ScheduleRetry;
+                let schedule =
+                    schedule_retry_effect(self.config.realm_id, self.config.local_node_id);
+                Ok(Next::Call(IoCall::Effect(Box::new(schedule))))
+            }
+            Phase::ScheduleRetry => self.retry_scheduled(event(result)?),
         }
     }
-}
-
-pub fn replicate_documents_effect(
-    realm_id: RealmId,
-    local_node_id: NodeId,
-    documents: Vec<DocumentTarget>,
-) -> Effect {
-    Effect::SubOperation(boxed_suboperation(
-        ReplicateDocumentsOperation::new(ReplicateDocumentsConfig {
-            realm_id,
-            local_node_id,
-            excluded_peers: Vec::new(),
-            documents,
-            // The node authoring the change originates every document it replicates
-            // here, so it may mint any missing topic genesis.
-            allow_genesis: true,
-        }),
-        |result| {
-            Event::SubOperation(SubOperationEvent::DocumentSyncResult {
-                result: result.map_err(|error| error.to_string()),
-            })
-        },
-    ))
 }
 
 impl ReplicateDocumentsOperation {
@@ -309,48 +330,27 @@ impl ReplicateDocumentsOperation {
     }
 }
 
-impl Operation for ReplicateDocumentsOperation {
-    type Output = ();
-    type Error = ReplicateDocumentsError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<()>, ReplicateDocumentsError> {
-        let config = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        let read = read_row(config.storage_keyspace(), config.storage_key());
-        Ok(Next::Call(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, ReplicateDocumentsError> {
-        match self.phase {
-            Phase::LoadRealmConfig => {
-                let [value] = values::<1>(result)?;
-                self.realm_config = value
-                    .map(|value| RealmConfigDocument::from_bytes(&value))
-                    .transpose()?;
-                self.emit_next_publish()
-            }
-            Phase::Publish => {
-                let published = result.child::<(), AnnounceTopicError>()?;
-                self.published(published)
-            }
-            Phase::StorePlacement => {
-                result.done()?;
-                if !self.retry_needed {
-                    return self.emit_next_publish();
-                }
-                self.phase = Phase::ScheduleRetry;
-                let schedule =
-                    schedule_retry_effect(self.config.realm_id, self.config.local_node_id);
-                Ok(Next::Call(IoCall::Effect(Box::new(schedule))))
-            }
-            Phase::ScheduleRetry => self.retry_scheduled(event(result)?),
-        }
-    }
+pub fn replicate_documents_effect(
+    realm_id: RealmId,
+    local_node_id: NodeId,
+    documents: Vec<DocumentTarget>,
+) -> Effect {
+    Effect::SubOperation(boxed_suboperation(
+        ReplicateDocumentsOperation::new(ReplicateDocumentsConfig {
+            realm_id,
+            local_node_id,
+            excluded_peers: Vec::new(),
+            documents,
+            // The node authoring the change originates every document it replicates
+            // here, so it may mint any missing topic genesis.
+            allow_genesis: true,
+        }),
+        |result| {
+            Event::SubOperation(SubOperationEvent::DocumentSyncResult {
+                result: result.map_err(|error| error.to_string()),
+            })
+        },
+    ))
 }
 
 /// The event that answered a child or a passed-through effect.

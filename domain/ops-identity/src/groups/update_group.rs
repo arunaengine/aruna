@@ -33,6 +33,8 @@ use aruna_core::placement::target_placement_ref;
 
 pub const MAX_NAME_LEN: usize = 256;
 
+type UpdateTurn = Result<Next<Group>, UpdateGroupError>;
+
 /// The one group-name rule: trimmed, non-empty and at most
 /// `MAX_NAME_LEN` bytes. `None` means the name is refused.
 pub fn normalize_group_name(raw: &str) -> Option<String> {
@@ -55,22 +57,6 @@ pub struct UpdateGroupConfig {
 pub enum GroupChange {
     Name(String),
     Location(Option<DatasetLocation>),
-}
-
-/// Renames a group after creation. Only the label changes: the group id and
-/// every permission path, bucket and dataset stay as they are.
-#[derive(Debug, PartialEq)]
-pub struct UpdateGroupOperation {
-    config: UpdateGroupConfig,
-    state: UpdateGroupState,
-}
-
-/// Which check or write the update waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum UpdateGroupState {
-    AuthGroupAdmin,
-    AuthRealmAdmin,
-    Write,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -118,20 +104,47 @@ impl From<IoError> for UpdateGroupError {
     }
 }
 
-type UpdateTurn = Result<Next<Group>, UpdateGroupError>;
+/// Renames a group after creation. Only the label changes: the group id and
+/// every permission path, bucket and dataset stay as they are.
+#[derive(Debug, PartialEq)]
+pub struct UpdateGroupOperation {
+    config: UpdateGroupConfig,
+    state: UpdateGroupState,
+}
 
-/// The admin event the change applies; an invalid name or location is refused.
-fn admin_change(config: &UpdateGroupConfig) -> Result<AdminDocumentOperation, UpdateGroupError> {
-    match &config.change {
-        GroupChange::Name(name) => normalize_group_name(name)
-            .map(|display_name| AdminDocumentOperation::DisplayNameSet { display_name })
-            .ok_or(UpdateGroupError::InvalidDisplayName),
-        GroupChange::Location(Some(location)) if !location.valid() => {
-            Err(UpdateGroupError::InvalidLocation)
+/// Which check or write the update waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UpdateGroupState {
+    AuthGroupAdmin,
+    AuthRealmAdmin,
+    Write,
+}
+
+impl Operation for UpdateGroupOperation {
+    type Output = Group;
+    type Error = UpdateGroupError;
+
+    fn first(&mut self) -> UpdateTurn {
+        if self.config.auth_context.realm_id != self.config.actor.realm_id
+            || self.config.auth_context.user_id != self.config.actor.user_id
+        {
+            return Err(UpdateGroupError::Unauthorized);
         }
-        GroupChange::Location(location) => Ok(AdminDocumentOperation::GroupLocationSet {
-            location: location.clone(),
-        }),
+        admin_change(&self.config)?;
+        Ok(self.check_permission(format!(
+            "/{}/g/{}/admin",
+            self.config.actor.realm_id, self.config.group_id
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> UpdateTurn {
+        match self.state {
+            UpdateGroupState::AuthGroupAdmin | UpdateGroupState::AuthRealmAdmin => {
+                let allowed = result.child::<bool, AuthorizationError>()?;
+                self.handle_auth(allowed)
+            }
+            UpdateGroupState::Write => result.child::<Group, UpdateGroupError>()?.map(Next::Done),
+        }
     }
 }
 
@@ -184,43 +197,6 @@ impl UpdateGroupOperation {
     }
 }
 
-impl Operation for UpdateGroupOperation {
-    type Output = Group;
-    type Error = UpdateGroupError;
-
-    fn first(&mut self) -> UpdateTurn {
-        if self.config.auth_context.realm_id != self.config.actor.realm_id
-            || self.config.auth_context.user_id != self.config.actor.user_id
-        {
-            return Err(UpdateGroupError::Unauthorized);
-        }
-        admin_change(&self.config)?;
-        Ok(self.check_permission(format!(
-            "/{}/g/{}/admin",
-            self.config.actor.realm_id, self.config.group_id
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> UpdateTurn {
-        match self.state {
-            UpdateGroupState::AuthGroupAdmin | UpdateGroupState::AuthRealmAdmin => {
-                let allowed = result.child::<bool, AuthorizationError>()?;
-                self.handle_auth(allowed)
-            }
-            UpdateGroupState::Write => result.child::<Group, UpdateGroupError>()?.map(Next::Done),
-        }
-    }
-}
-
-/// What the rename transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-    Fence,
-}
-
 /// Reads the group, its admin state and the realm config, then stores the change and its queued
 /// admin event, and takes the bucket fence, in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -233,6 +209,82 @@ struct GroupUpdate {
     deletes: Vec<(KeySpace, Key)>,
     ids: IdMint,
     now_ms: u64,
+}
+
+/// What the rename transaction waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Read,
+    Write,
+    Delete,
+    Fence,
+}
+
+impl Operation for GroupUpdate {
+    type Output = Group;
+    type Error = UpdateGroupError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        super::CONFLICT_RETRIES as u32
+    }
+
+    fn first(&mut self) -> UpdateTurn {
+        let target = self.admin_target();
+        Ok(Next::Call(IoCall::Read(vec![
+            (
+                GROUP_KEYSPACE,
+                ByteView::from(self.config.group_id.to_bytes()),
+            ),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
+            (
+                REALM_CONFIG_KEYSPACE,
+                ByteView::from(*self.config.actor.realm_id.as_bytes()),
+            ),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> UpdateTurn {
+        match self.stage {
+            Stage::Read => {
+                let [group, reducer, config] = values::<3>(result)?;
+                self.emit_write_state(group, reducer, config)
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.fence_or_finish()
+            }
+            Stage::Fence => {
+                let IoResult::Values(values) = result else {
+                    return Err(UpdateGroupError::NotFinished);
+                };
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(UpdateGroupError::PlacementFenced);
+                }
+                self.finish()
+            }
+        }
+    }
 }
 
 impl GroupUpdate {
@@ -360,70 +412,18 @@ impl GroupUpdate {
     }
 }
 
-impl Operation for GroupUpdate {
-    type Output = Group;
-    type Error = UpdateGroupError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        super::CONFLICT_RETRIES as u32
-    }
-
-    fn first(&mut self) -> UpdateTurn {
-        let target = self.admin_target();
-        Ok(Next::Call(IoCall::Read(vec![
-            (
-                GROUP_KEYSPACE,
-                ByteView::from(self.config.group_id.to_bytes()),
-            ),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-            (
-                REALM_CONFIG_KEYSPACE,
-                ByteView::from(*self.config.actor.realm_id.as_bytes()),
-            ),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> UpdateTurn {
-        match self.stage {
-            Stage::Read => {
-                let [group, reducer, config] = values::<3>(result)?;
-                self.emit_write_state(group, reducer, config)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.fence_or_finish()
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(UpdateGroupError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(UpdateGroupError::PlacementFenced);
-                }
-                self.finish()
-            }
+/// The admin event the change applies; an invalid name or location is refused.
+fn admin_change(config: &UpdateGroupConfig) -> Result<AdminDocumentOperation, UpdateGroupError> {
+    match &config.change {
+        GroupChange::Name(name) => normalize_group_name(name)
+            .map(|display_name| AdminDocumentOperation::DisplayNameSet { display_name })
+            .ok_or(UpdateGroupError::InvalidDisplayName),
+        GroupChange::Location(Some(location)) if !location.valid() => {
+            Err(UpdateGroupError::InvalidLocation)
         }
+        GroupChange::Location(location) => Ok(AdminDocumentOperation::GroupLocationSet {
+            location: location.clone(),
+        }),
     }
 }
 

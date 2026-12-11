@@ -32,27 +32,6 @@ pub(super) struct PrepareOperation {
     write: Option<PrepareWrite>,
 }
 
-impl PrepareOperation {
-    pub fn new(
-        plan: GroupDeletePlan,
-        phase: GroupDeletePhase,
-        node_id: NodeId,
-        now: SystemTime,
-    ) -> Self {
-        let scan = EmptyCheck::new(plan.group_id, now);
-        let write = PrepareWrite {
-            plan,
-            phase,
-            node_id,
-            membership: MembershipFence::default(),
-            stage: Stage::Read,
-            scan,
-            replace: true,
-        };
-        Self { write: Some(write) }
-    }
-}
-
 impl Operation for PrepareOperation {
     type Output = ();
     type Error = GroupDeletionError;
@@ -74,14 +53,25 @@ impl Operation for PrepareOperation {
     }
 }
 
-/// What the prepare transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Read,
-    GroupAuth,
-    RealmAuth,
-    Scan,
-    Write,
+impl PrepareOperation {
+    pub fn new(
+        plan: GroupDeletePlan,
+        phase: GroupDeletePhase,
+        node_id: NodeId,
+        now: SystemTime,
+    ) -> Self {
+        let scan = EmptyCheck::new(plan.group_id, now);
+        let write = PrepareWrite {
+            plan,
+            phase,
+            node_id,
+            membership: MembershipFence::default(),
+            stage: Stage::Read,
+            scan,
+            replace: true,
+        };
+        Self { write: Some(write) }
+    }
 }
 
 /// Checks the plan, the caller and emptiness, and writes the decision, in one write transaction.
@@ -96,8 +86,61 @@ struct PrepareWrite {
     replace: bool,
 }
 
-fn unavailable(error: AuthorizationError) -> GroupDeletionError {
-    GroupDeletionError::Unavailable(error.to_string())
+/// What the prepare transaction waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Read,
+    GroupAuth,
+    RealmAuth,
+    Scan,
+    Write,
+}
+
+impl Operation for PrepareWrite {
+    type Output = ();
+    type Error = GroupDeletionError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<()>, GroupDeletionError> {
+        let plan = &self.plan;
+        let reducer = AdminDocumentTarget::Group {
+            group_id: plan.group_id,
+        };
+        Ok(Next::Call(IoCall::Read(vec![
+            (GROUP_DELETE_KEYSPACE, plan.group_id.to_bytes().into()),
+            (GROUP_DELETE_KEYSPACE, plan.cancelled_key().into()),
+            (
+                REALM_CONFIG_KEYSPACE,
+                plan.realm_id.as_bytes().to_vec().into(),
+            ),
+            (GROUP_KEYSPACE, plan.group_id.to_bytes().into()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&reducer)),
+            (GROUP_DELETE_KEYSPACE, MembershipFence::key(plan.realm_id)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, GroupDeletionError> {
+        match (&self.stage, result) {
+            (Stage::Read, IoResult::Values(values)) => self.inspect(values),
+            (Stage::GroupAuth | Stage::RealmAuth, IoResult::Values(values)) => {
+                self.authorized(values)
+            }
+            (Stage::Scan, result) => match self.scan.take(result)? {
+                Some(call) => Ok(Next::Call(call)),
+                None => self.write(),
+            },
+            (Stage::Write, result) => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+            _ => Err(GroupDeletionError::Unavailable(
+                "unexpected deletion event".into(),
+            )),
+        }
+    }
 }
 
 impl PrepareWrite {
@@ -262,49 +305,6 @@ impl PrepareWrite {
     }
 }
 
-impl Operation for PrepareWrite {
-    type Output = ();
-    type Error = GroupDeletionError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<()>, GroupDeletionError> {
-        let plan = &self.plan;
-        let reducer = AdminDocumentTarget::Group {
-            group_id: plan.group_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![
-            (GROUP_DELETE_KEYSPACE, plan.group_id.to_bytes().into()),
-            (GROUP_DELETE_KEYSPACE, plan.cancelled_key().into()),
-            (
-                REALM_CONFIG_KEYSPACE,
-                plan.realm_id.as_bytes().to_vec().into(),
-            ),
-            (GROUP_KEYSPACE, plan.group_id.to_bytes().into()),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&reducer)),
-            (GROUP_DELETE_KEYSPACE, MembershipFence::key(plan.realm_id)),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, GroupDeletionError> {
-        match (&self.stage, result) {
-            (Stage::Read, IoResult::Values(values)) => self.inspect(values),
-            (Stage::GroupAuth | Stage::RealmAuth, IoResult::Values(values)) => {
-                self.authorized(values)
-            }
-            (Stage::Scan, result) => match self.scan.take(result)? {
-                Some(call) => Ok(Next::Call(call)),
-                None => self.write(),
-            },
-            (Stage::Write, result) => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-            _ => Err(GroupDeletionError::Unavailable(
-                "unexpected deletion event".into(),
-            )),
-        }
-    }
+fn unavailable(error: AuthorizationError) -> GroupDeletionError {
+    GroupDeletionError::Unavailable(error.to_string())
 }

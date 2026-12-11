@@ -27,6 +27,9 @@ use crate::realm::AfterWrite;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
+/// The written document, and whether admin events reached the outbox.
+type AssignedRoles = (RealmAuthorizationDocument, bool);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssignRolesInput {
     pub actor: Actor,
@@ -82,8 +85,14 @@ impl From<IoError> for AssignRolesError {
     }
 }
 
-/// The written document, and whether admin events reached the outbox.
-type AssignedRoles = (RealmAuthorizationDocument, bool);
+/// Checks the caller, assigns the roles in one write transaction, then wakes the outbox drain or,
+/// when nothing reached the outbox, announces the document and waits for the announcement.
+#[derive(Debug, PartialEq)]
+pub struct AssignRolesOperation {
+    input: AssignRolesInput,
+    step: Step,
+    document: Option<RealmAuthorizationDocument>,
+}
 
 /// What the assignment waits for after the caller check.
 #[derive(Debug, PartialEq)]
@@ -93,13 +102,44 @@ enum Step {
     Announce,
 }
 
-/// Checks the caller, assigns the roles in one write transaction, then wakes the outbox drain or,
-/// when nothing reached the outbox, announces the document and waits for the announcement.
-#[derive(Debug, PartialEq)]
-pub struct AssignRolesOperation {
-    input: AssignRolesInput,
-    step: Step,
-    document: Option<RealmAuthorizationDocument>,
+impl Operation for AssignRolesOperation {
+    type Output = RealmAuthorizationDocument;
+    type Error = AssignRolesError;
+
+    fn first(&mut self) -> Result<Next<RealmAuthorizationDocument>, AssignRolesError> {
+        if self.input.user_id.is_nil() {
+            return Err(AssignRolesError::InvalidUserId);
+        }
+        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
+            CheckPermissionsConfig {
+                auth_context: AuthContext::from(&self.input.actor),
+                path: format!(
+                    "/{}/admin/roles/{}",
+                    self.input.realm_id, self.input.user_id
+                ),
+                required_permission: Permission::WRITE,
+            },
+        ))))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<RealmAuthorizationDocument>, AssignRolesError> {
+        match self.step {
+            Step::Check => {
+                if !result.child::<bool, AuthorizationError>()?? {
+                    return Err(AssignRolesError::Unauthorized);
+                }
+                self.step = Step::Write;
+                Ok(Next::Call(IoCall::child(RoleWrite::new(
+                    self.input.clone(),
+                ))))
+            }
+            Step::Write => self.written(result),
+            Step::Announce => self.announced(result),
+        }
+    }
 }
 
 impl AssignRolesOperation {
@@ -148,46 +188,6 @@ impl AssignRolesOperation {
     }
 }
 
-impl Operation for AssignRolesOperation {
-    type Output = RealmAuthorizationDocument;
-    type Error = AssignRolesError;
-
-    fn first(&mut self) -> Result<Next<RealmAuthorizationDocument>, AssignRolesError> {
-        if self.input.user_id.is_nil() {
-            return Err(AssignRolesError::InvalidUserId);
-        }
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: AuthContext::from(&self.input.actor),
-                path: format!(
-                    "/{}/admin/roles/{}",
-                    self.input.realm_id, self.input.user_id
-                ),
-                required_permission: Permission::WRITE,
-            },
-        ))))
-    }
-
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<RealmAuthorizationDocument>, AssignRolesError> {
-        match self.step {
-            Step::Check => {
-                if !result.child::<bool, AuthorizationError>()?? {
-                    return Err(AssignRolesError::Unauthorized);
-                }
-                self.step = Step::Write;
-                Ok(Next::Call(IoCall::child(RoleWrite::new(
-                    self.input.clone(),
-                ))))
-            }
-            Step::Write => self.written(result),
-            Step::Announce => self.announced(result),
-        }
-    }
-}
-
 /// Reads the realm authorization and its admin state, writes the assignment, and marks key epochs
 /// due when it narrowed access, in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -195,6 +195,37 @@ struct RoleWrite {
     input: AssignRolesInput,
     write: WriteStage,
     written: Option<AssignedRoles>,
+}
+
+impl Operation for RoleWrite {
+    type Output = AssignedRoles;
+    type Error = AssignRolesError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.write.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.write.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<AssignedRoles>, AssignRolesError> {
+        Ok(Next::Call(crate::realm::authorization_reads(
+            self.input.realm_id,
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AssignedRoles>, AssignRolesError> {
+        match self.write.step(result)? {
+            WriteStep::Read([auth_doc, reducer]) => self.emit_auth_write(auth_doc, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
+        }
+    }
 }
 
 impl RoleWrite {
@@ -306,37 +337,6 @@ impl RoleWrite {
             .take()
             .map(Next::Done)
             .ok_or(AssignRolesError::NotFinished)
-    }
-}
-
-impl Operation for RoleWrite {
-    type Output = AssignedRoles;
-    type Error = AssignRolesError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.write.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.write.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<AssignedRoles>, AssignRolesError> {
-        Ok(Next::Call(crate::realm::authorization_reads(
-            self.input.realm_id,
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AssignedRoles>, AssignRolesError> {
-        match self.write.step(result)? {
-            WriteStep::Read([auth_doc, reducer]) => self.emit_auth_write(auth_doc, reducer),
-            WriteStep::Call(call) => Ok(Next::Call(call)),
-            WriteStep::Done => self.finish(),
-        }
     }
 }
 

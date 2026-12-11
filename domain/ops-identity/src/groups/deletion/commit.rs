@@ -39,14 +39,6 @@ use crate::sync::outbox::record::{
 use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::target_placement_ref;
 
-/// What the outer commit waits for: the transaction, the sync, then the drain timer.
-#[derive(Debug, PartialEq)]
-enum Step {
-    Write,
-    Persist,
-    Schedule,
-}
-
 /// Commits the tombstone in its own transaction, syncs it to disk, then wakes the outbox drain
 /// when it wrote an outbox record. The event is answered only once it is durable.
 #[derive(Debug, PartialEq)]
@@ -57,41 +49,12 @@ pub(super) struct CommitOperation {
     step: Step,
 }
 
-impl CommitOperation {
-    pub fn new(
-        certificate: GroupDeleteCertificate,
-        actor: Actor,
-        auth: Option<AuthContext>,
-        event: Option<AdminDocumentEvent>,
-    ) -> Self {
-        let scheduled = auth.is_some();
-        let backends = PrefixPages::new(
-            BACKEND_INDEX_KEYSPACE,
-            index_prefix(certificate.plan.group_id),
-            128,
-        );
-        let write = CommitWrite {
-            certificate,
-            actor,
-            auth,
-            event,
-            config: None,
-            reducer: None,
-            deletes: Vec::new(),
-            membership: MembershipFence::default(),
-            fence: Default::default(),
-            stage: Stage::Read,
-            backends,
-            now_ms: 0,
-            ids: IdMint::default(),
-        };
-        Self {
-            write: Some(write),
-            scheduled,
-            event: None,
-            step: Step::Write,
-        }
-    }
+/// What the outer commit waits for: the transaction, the sync, then the drain timer.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Write,
+    Persist,
+    Schedule,
 }
 
 impl Operation for CommitOperation {
@@ -142,24 +105,49 @@ impl Operation for CommitOperation {
 }
 
 impl CommitOperation {
+    pub fn new(
+        certificate: GroupDeleteCertificate,
+        actor: Actor,
+        auth: Option<AuthContext>,
+        event: Option<AdminDocumentEvent>,
+    ) -> Self {
+        let scheduled = auth.is_some();
+        let backends = PrefixPages::new(
+            BACKEND_INDEX_KEYSPACE,
+            index_prefix(certificate.plan.group_id),
+            128,
+        );
+        let write = CommitWrite {
+            certificate,
+            actor,
+            auth,
+            event,
+            config: None,
+            reducer: None,
+            deletes: Vec::new(),
+            membership: MembershipFence::default(),
+            fence: Default::default(),
+            stage: Stage::Read,
+            backends,
+            now_ms: 0,
+            ids: IdMint::default(),
+        };
+        Self {
+            write: Some(write),
+            scheduled,
+            event: None,
+            step: Step::Write,
+        }
+    }
+}
+
+impl CommitOperation {
     fn finish(&mut self) -> Result<Next<AdminDocumentEvent>, GroupDeletionError> {
         self.event
             .take()
             .map(Next::Done)
             .ok_or_else(|| GroupDeletionError::Unavailable("deletion did not finish".into()))
     }
-}
-
-/// What the commit transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Read,
-    GroupAuth,
-    RealmAuth,
-    Write,
-    Backends,
-    Delete,
-    Fence,
 }
 
 /// Checks the certificate against the stored state and writes the tombstone, in one write
@@ -181,8 +169,87 @@ struct CommitWrite {
     ids: IdMint,
 }
 
-fn unavailable(error: AuthorizationError) -> GroupDeletionError {
-    GroupDeletionError::Unavailable(error.to_string())
+/// What the commit transaction waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Read,
+    GroupAuth,
+    RealmAuth,
+    Write,
+    Backends,
+    Delete,
+    Fence,
+}
+
+impl Operation for CommitWrite {
+    type Output = AdminDocumentEvent;
+    type Error = GroupDeletionError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<AdminDocumentEvent>, GroupDeletionError> {
+        let plan = &self.certificate.plan;
+        let reducer = AdminDocumentTarget::Group {
+            group_id: plan.group_id,
+        };
+        Ok(Next::Call(IoCall::Read(vec![
+            (GROUP_DELETE_KEYSPACE, plan.group_id.to_bytes().into()),
+            (GROUP_DELETE_KEYSPACE, plan.cancelled_key().into()),
+            (GROUP_KEYSPACE, plan.group_id.to_bytes().into()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&reducer)),
+            (
+                REALM_CONFIG_KEYSPACE,
+                plan.realm_id.as_bytes().to_vec().into(),
+            ),
+            (GROUP_DELETE_KEYSPACE, MembershipFence::key(plan.realm_id)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AdminDocumentEvent>, GroupDeletionError> {
+        match (&self.stage, result) {
+            (Stage::Read, IoResult::Values(values)) => self.inspect(values),
+            (Stage::GroupAuth | Stage::RealmAuth, IoResult::Values(values)) => {
+                self.authorized(values)
+            }
+            (Stage::Write, result) => {
+                result.done()?;
+                self.stage = Stage::Backends;
+                Ok(Next::Call(self.backends.call()))
+            }
+            (Stage::Backends, result) => self.drop_backends(result),
+            (Stage::Delete, result) => {
+                result.done()?;
+                if self.fence.is_empty() {
+                    return self.finish();
+                }
+                self.stage = Stage::Fence;
+                Ok(Next::Call(IoCall::Read(self.fence.reads())))
+            }
+            (Stage::Fence, IoResult::Values(values)) => {
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(GroupDeletionError::Conflict(
+                        "group placement changed".into(),
+                    ));
+                }
+                self.finish()
+            }
+            _ => Err(GroupDeletionError::Unavailable(
+                "unexpected group commit event".into(),
+            )),
+        }
+    }
 }
 
 impl CommitWrite {
@@ -406,6 +473,10 @@ impl CommitWrite {
     }
 }
 
+fn unavailable(error: AuthorizationError) -> GroupDeletionError {
+    GroupDeletionError::Unavailable(error.to_string())
+}
+
 /// The cleanup queue drops the group's delete trail, a page at a time; the audit stays.
 fn trail_drop(
     group_id: ulid::Ulid,
@@ -421,75 +492,4 @@ fn trail_drop(
         .map_err(|error| GroupDeletionError::Invalid(error.to_string()))?;
     let space = aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE;
     Ok((space, row.to_bytes().to_vec().into(), value.into()))
-}
-
-impl Operation for CommitWrite {
-    type Output = AdminDocumentEvent;
-    type Error = GroupDeletionError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<AdminDocumentEvent>, GroupDeletionError> {
-        let plan = &self.certificate.plan;
-        let reducer = AdminDocumentTarget::Group {
-            group_id: plan.group_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![
-            (GROUP_DELETE_KEYSPACE, plan.group_id.to_bytes().into()),
-            (GROUP_DELETE_KEYSPACE, plan.cancelled_key().into()),
-            (GROUP_KEYSPACE, plan.group_id.to_bytes().into()),
-            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&reducer)),
-            (
-                REALM_CONFIG_KEYSPACE,
-                plan.realm_id.as_bytes().to_vec().into(),
-            ),
-            (GROUP_DELETE_KEYSPACE, MembershipFence::key(plan.realm_id)),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AdminDocumentEvent>, GroupDeletionError> {
-        match (&self.stage, result) {
-            (Stage::Read, IoResult::Values(values)) => self.inspect(values),
-            (Stage::GroupAuth | Stage::RealmAuth, IoResult::Values(values)) => {
-                self.authorized(values)
-            }
-            (Stage::Write, result) => {
-                result.done()?;
-                self.stage = Stage::Backends;
-                Ok(Next::Call(self.backends.call()))
-            }
-            (Stage::Backends, result) => self.drop_backends(result),
-            (Stage::Delete, result) => {
-                result.done()?;
-                if self.fence.is_empty() {
-                    return self.finish();
-                }
-                self.stage = Stage::Fence;
-                Ok(Next::Call(IoCall::Read(self.fence.reads())))
-            }
-            (Stage::Fence, IoResult::Values(values)) => {
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(GroupDeletionError::Conflict(
-                        "group placement changed".into(),
-                    ));
-                }
-                self.finish()
-            }
-            _ => Err(GroupDeletionError::Unavailable(
-                "unexpected group commit event".into(),
-            )),
-        }
-    }
 }

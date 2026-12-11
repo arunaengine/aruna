@@ -24,11 +24,45 @@ use crate::realm::AfterWrite;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
+const REALM_ROLE_NAMES: &[&str] = &["realm_admin"];
+
+/// The written document, and whether admin events reached the outbox.
+type WrittenRole = (RealmAuthorizationDocument, bool);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RealmRoleConfig {
     pub actor: Actor,
     pub realm_id: RealmId,
     pub role: Role,
+}
+
+impl RealmRoleConfig {
+    fn validate(&self) -> Result<(), RealmRoleError> {
+        if reserved_role_name(&self.role.name) {
+            return Err(RealmRoleError::ReservedRoleName);
+        }
+
+        if self
+            .role
+            .assigned_users
+            .iter()
+            .any(|user| user.is_nil() && !user.is_nil_in(self.realm_id))
+        {
+            return Err(RealmRoleError::InvalidAssignedUser);
+        }
+
+        if self.role.is_public(self.realm_id)
+            && self
+                .role
+                .permissions
+                .values()
+                .any(|permission| permission != &Permission::READ)
+        {
+            return Err(RealmRoleError::InvalidPublicRole);
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -80,43 +114,14 @@ impl From<IoError> for RealmRoleError {
     }
 }
 
-const REALM_ROLE_NAMES: &[&str] = &["realm_admin"];
-
-fn reserved_role_name(name: &str) -> bool {
-    REALM_ROLE_NAMES.contains(&name.trim())
+/// Checks the caller, writes the role in one write transaction, then wakes the outbox drain or,
+/// when nothing reached the outbox, announces the document and waits for the announcement.
+#[derive(Debug, PartialEq)]
+pub struct RealmRoleOperation {
+    input: RealmRoleConfig,
+    step: Step,
+    document: Option<RealmAuthorizationDocument>,
 }
-
-impl RealmRoleConfig {
-    fn validate(&self) -> Result<(), RealmRoleError> {
-        if reserved_role_name(&self.role.name) {
-            return Err(RealmRoleError::ReservedRoleName);
-        }
-
-        if self
-            .role
-            .assigned_users
-            .iter()
-            .any(|user| user.is_nil() && !user.is_nil_in(self.realm_id))
-        {
-            return Err(RealmRoleError::InvalidAssignedUser);
-        }
-
-        if self.role.is_public(self.realm_id)
-            && self
-                .role
-                .permissions
-                .values()
-                .any(|permission| permission != &Permission::READ)
-        {
-            return Err(RealmRoleError::InvalidPublicRole);
-        }
-
-        Ok(())
-    }
-}
-
-/// The written document, and whether admin events reached the outbox.
-type WrittenRole = (RealmAuthorizationDocument, bool);
 
 /// What the role creation waits for after the caller check.
 #[derive(Debug, PartialEq)]
@@ -126,13 +131,42 @@ enum Step {
     Announce,
 }
 
-/// Checks the caller, writes the role in one write transaction, then wakes the outbox drain or,
-/// when nothing reached the outbox, announces the document and waits for the announcement.
-#[derive(Debug, PartialEq)]
-pub struct RealmRoleOperation {
-    input: RealmRoleConfig,
-    step: Step,
-    document: Option<RealmAuthorizationDocument>,
+impl Operation for RealmRoleOperation {
+    type Output = RealmAuthorizationDocument;
+    type Error = RealmRoleError;
+
+    fn first(&mut self) -> Result<Next<RealmAuthorizationDocument>, RealmRoleError> {
+        self.input.validate()?;
+        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
+            CheckPermissionsConfig {
+                auth_context: AuthContext::from(&self.input.actor),
+                path: format!(
+                    "/{}/admin/roles/{}",
+                    self.input.realm_id, self.input.role.role_id
+                ),
+                required_permission: Permission::WRITE,
+            },
+        ))))
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<RealmAuthorizationDocument>, RealmRoleError> {
+        match self.step {
+            Step::Check => {
+                if !result.child::<bool, AuthorizationError>()?? {
+                    return Err(RealmRoleError::Unauthorized);
+                }
+                self.step = Step::Write;
+                Ok(Next::Call(IoCall::child(RoleWrite::new(
+                    self.input.clone(),
+                ))))
+            }
+            Step::Write => self.written(result),
+            Step::Announce => self.announced(result),
+        }
+    }
 }
 
 impl RealmRoleOperation {
@@ -180,44 +214,6 @@ impl RealmRoleOperation {
     }
 }
 
-impl Operation for RealmRoleOperation {
-    type Output = RealmAuthorizationDocument;
-    type Error = RealmRoleError;
-
-    fn first(&mut self) -> Result<Next<RealmAuthorizationDocument>, RealmRoleError> {
-        self.input.validate()?;
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: AuthContext::from(&self.input.actor),
-                path: format!(
-                    "/{}/admin/roles/{}",
-                    self.input.realm_id, self.input.role.role_id
-                ),
-                required_permission: Permission::WRITE,
-            },
-        ))))
-    }
-
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<RealmAuthorizationDocument>, RealmRoleError> {
-        match self.step {
-            Step::Check => {
-                if !result.child::<bool, AuthorizationError>()?? {
-                    return Err(RealmRoleError::Unauthorized);
-                }
-                self.step = Step::Write;
-                Ok(Next::Call(IoCall::child(RoleWrite::new(
-                    self.input.clone(),
-                ))))
-            }
-            Step::Write => self.written(result),
-            Step::Announce => self.announced(result),
-        }
-    }
-}
-
 /// Reads the realm authorization and its admin state, writes the role, and marks key epochs due
 /// when it narrowed access, in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -225,6 +221,37 @@ struct RoleWrite {
     input: RealmRoleConfig,
     write: WriteStage,
     written: Option<WrittenRole>,
+}
+
+impl Operation for RoleWrite {
+    type Output = WrittenRole;
+    type Error = RealmRoleError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.write.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.write.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<WrittenRole>, RealmRoleError> {
+        Ok(Next::Call(crate::realm::authorization_reads(
+            self.input.realm_id,
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<WrittenRole>, RealmRoleError> {
+        match self.write.step(result)? {
+            WriteStep::Read([auth_doc, reducer]) => self.emit_auth_write(auth_doc, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
+        }
+    }
 }
 
 impl RoleWrite {
@@ -319,35 +346,8 @@ impl RoleWrite {
     }
 }
 
-impl Operation for RoleWrite {
-    type Output = WrittenRole;
-    type Error = RealmRoleError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.write.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.write.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<WrittenRole>, RealmRoleError> {
-        Ok(Next::Call(crate::realm::authorization_reads(
-            self.input.realm_id,
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<WrittenRole>, RealmRoleError> {
-        match self.write.step(result)? {
-            WriteStep::Read([auth_doc, reducer]) => self.emit_auth_write(auth_doc, reducer),
-            WriteStep::Call(call) => Ok(Next::Call(call)),
-            WriteStep::Done => self.finish(),
-        }
-    }
+fn reserved_role_name(name: &str) -> bool {
+    REALM_ROLE_NAMES.contains(&name.trim())
 }
 
 fn materialize_realm_role(
