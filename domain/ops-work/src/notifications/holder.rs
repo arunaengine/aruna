@@ -24,6 +24,8 @@ use crate::notifications::mark_read::{
 use crate::notifications::watch::check::{WatchCheckError, WatchCheckOperation};
 use crate::notifications::watch::paths::WatchAuthorization;
 
+type Turn = Result<Next<HolderAnswer>, HolderReadError>;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum HolderReadError {
     #[error("mark read id count exceeds cap")]
@@ -72,39 +74,6 @@ pub enum HolderAnswer {
     Marked(u32),
 }
 
-/// Whether a record shows without a check, or the watch check that decides it.
-fn visibility(recipient: UserId, record: &NotificationRecord) -> Result<bool, WatchCheckOperation> {
-    let watched = matches!(
-        record.kind,
-        NotificationKind::MetadataCreated { .. }
-            | NotificationKind::DataUploaded { .. }
-            | NotificationKind::SyncCompleted { .. }
-            | NotificationKind::SyncFailed { .. }
-    );
-    if !watched {
-        return Ok(record.watch_authorization.is_none());
-    }
-    let Some(binding) = record.watch_authorization.as_ref() else {
-        return Ok(false);
-    };
-    if record.class != NotificationClass::Transient || record.recipient != recipient {
-        return Ok(false);
-    }
-    Err(WatchCheckOperation::notification(
-        recipient,
-        &record.kind,
-        binding,
-    ))
-}
-
-#[derive(Debug, Default, PartialEq)]
-enum HolderState {
-    #[default]
-    Page,
-    Check,
-    Mark,
-}
-
 /// Pages the inbox and checks each watch notice before it counts. For a list, hidden records
 /// do not use up the page, so a revoked watch cannot hide older notices behind a page of stale
 /// ones; marking lists full pages and marks the visible records it names in chunks.
@@ -126,7 +95,50 @@ pub struct HolderReadOperation {
     marked: u32,
 }
 
-type Turn = Result<Next<HolderAnswer>, HolderReadError>;
+#[derive(Debug, Default, PartialEq)]
+enum HolderState {
+    #[default]
+    Page,
+    Check,
+    Mark,
+}
+
+impl Operation for HolderReadOperation {
+    type Output = HolderAnswer;
+    type Error = HolderReadError;
+
+    fn first(&mut self) -> Turn {
+        if let HolderRead::Mark { ids, up_to_ms, .. } = &mut self.read {
+            if ids.len() > MARK_MAX_IDS {
+                return Err(HolderReadError::TooManyIds);
+            }
+            if ids.is_empty() && up_to_ms.is_none() {
+                return Ok(Next::Done(HolderAnswer::Marked(0)));
+            }
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        self.page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            HolderState::Page => {
+                let output =
+                    result.child::<ListNotificationsOutput, ListNotificationsError>()??;
+                self.paged(output)
+            }
+            HolderState::Check => {
+                self.checked(result.child::<WatchAuthorization, WatchCheckError>()?)
+            }
+            HolderState::Mark => {
+                let output = result.child::<MarkReadOutput, MarkReadError>()??;
+                self.marked += output.marked as u32;
+                self.mark_next()
+            }
+        }
+    }
+}
 
 impl HolderReadOperation {
     pub fn new(recipient: UserId, read: HolderRead) -> Self {
@@ -310,41 +322,29 @@ impl HolderReadOperation {
     }
 }
 
-impl Operation for HolderReadOperation {
-    type Output = HolderAnswer;
-    type Error = HolderReadError;
-
-    fn first(&mut self) -> Turn {
-        if let HolderRead::Mark { ids, up_to_ms, .. } = &mut self.read {
-            if ids.len() > MARK_MAX_IDS {
-                return Err(HolderReadError::TooManyIds);
-            }
-            if ids.is_empty() && up_to_ms.is_none() {
-                return Ok(Next::Done(HolderAnswer::Marked(0)));
-            }
-            ids.sort_unstable();
-            ids.dedup();
-        }
-        self.page()
+/// Whether a record shows without a check, or the watch check that decides it.
+fn visibility(recipient: UserId, record: &NotificationRecord) -> Result<bool, WatchCheckOperation> {
+    let watched = matches!(
+        record.kind,
+        NotificationKind::MetadataCreated { .. }
+            | NotificationKind::DataUploaded { .. }
+            | NotificationKind::SyncCompleted { .. }
+            | NotificationKind::SyncFailed { .. }
+    );
+    if !watched {
+        return Ok(record.watch_authorization.is_none());
     }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            HolderState::Page => {
-                let output =
-                    result.child::<ListNotificationsOutput, ListNotificationsError>()??;
-                self.paged(output)
-            }
-            HolderState::Check => {
-                self.checked(result.child::<WatchAuthorization, WatchCheckError>()?)
-            }
-            HolderState::Mark => {
-                let output = result.child::<MarkReadOutput, MarkReadError>()??;
-                self.marked += output.marked as u32;
-                self.mark_next()
-            }
-        }
+    let Some(binding) = record.watch_authorization.as_ref() else {
+        return Ok(false);
+    };
+    if record.class != NotificationClass::Transient || record.recipient != recipient {
+        return Ok(false);
     }
+    Err(WatchCheckOperation::notification(
+        recipient,
+        &record.kind,
+        binding,
+    ))
 }
 
 #[cfg(test)]
