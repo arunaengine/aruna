@@ -108,18 +108,6 @@ pub(super) enum Tended {
     Busy,
 }
 
-/// What the pending call of a maintenance pass answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MaintainStep {
-    Lifecycle,
-    Accounts,
-    Record,
-    Tend,
-    Balance,
-    Imports,
-    Refresh,
-}
-
 /// See [`maintain_ranges`].
 #[derive(Debug, PartialEq)]
 pub struct MaintainRangesOperation {
@@ -142,7 +130,96 @@ pub struct MaintainRangesOperation {
     now_ms: u64,
 }
 
+/// What the pending call of a maintenance pass answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MaintainStep {
+    Lifecycle,
+    Accounts,
+    Record,
+    Tend,
+    Balance,
+    Imports,
+    Refresh,
+}
+
 type Maintaining = Result<Next<MaintainPass>, IoError>;
+
+impl Operation for MaintainRangesOperation {
+    type Output = MaintainPass;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Maintaining {
+        let Some((local, realm_id)) = self.ids else {
+            return self.finished();
+        };
+        let cursors = std::mem::take(&mut self.cursors.lifecycle);
+        let tend = TendLifecycleOperation::new(realm_id, local, cursors);
+        Ok(Next::Call(IoCall::child(tend)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Maintaining {
+        match self.step {
+            MaintainStep::Lifecycle => {
+                let pass = result.child::<LifecyclePass, IoError>()??;
+                self.lifecycle_poll = pass.poll;
+                self.cursors.lifecycle = pass.cursors;
+                self.read_accounts()
+            }
+            MaintainStep::Accounts => self.accounts_read(result),
+            MaintainStep::Record => {
+                let (set_id, ..) = self.current.as_ref().ok_or(IoError::Unfinished)?;
+                let set_id = *set_id;
+                let stored = (outside_answer(result).and_then(|read| read.value())).ok();
+                self.records.insert(set_id, usable_record(stored.flatten()));
+                match self.tend_current()? {
+                    Some(tend) => Ok(tend),
+                    None => self.next_row(),
+                }
+            }
+            MaintainStep::Tend => {
+                if result.child::<Tended, IoError>()?? == Tended::Busy {
+                    self.busy = true;
+                }
+                self.next_row()
+            }
+            MaintainStep::Balance => {
+                if result.child::<bool, IoError>()?? {
+                    self.cursors.balanced_at = Some(self.now_ms);
+                }
+                self.next_balance()
+            }
+            MaintainStep::Imports => {
+                match result.child::<Vec<KeptStart>, ImportError>()? {
+                    Ok(starts) => self.imports = starts,
+                    Err(error) => warn!(%error, "Handed over imports could not start"),
+                }
+                self.refresh()
+            }
+            MaintainStep::Refresh => {
+                let (busy, cursor) = match result.child::<RefreshPass, RefreshError>()? {
+                    Ok(pass) => (pass.busy, pass.cursor),
+                    Err(error) => {
+                        warn!(%error, "The periodic source refresh could not run");
+                        // A runner failure names no cursor; the next pass resumes where this
+                        // one began.
+                        let record = error.record.or(self.refresh_began.take());
+                        let sweep = None;
+                        (false, RefreshCursor { record, sweep })
+                    }
+                };
+                if busy {
+                    self.after = Duration::ZERO;
+                }
+                self.cursors.refresh = Some(cursor);
+                self.finished()
+            }
+        }
+    }
+}
 
 impl MaintainRangesOperation {
     fn new(ids: NodeRealm, cursors: MaintainCursors, inputs: BalanceInputs) -> Self {
@@ -292,83 +369,6 @@ impl MaintainRangesOperation {
     }
 }
 
-impl Operation for MaintainRangesOperation {
-    type Output = MaintainPass;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Maintaining {
-        let Some((local, realm_id)) = self.ids else {
-            return self.finished();
-        };
-        let cursors = std::mem::take(&mut self.cursors.lifecycle);
-        let tend = TendLifecycleOperation::new(realm_id, local, cursors);
-        Ok(Next::Call(IoCall::child(tend)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Maintaining {
-        match self.step {
-            MaintainStep::Lifecycle => {
-                let pass = result.child::<LifecyclePass, IoError>()??;
-                self.lifecycle_poll = pass.poll;
-                self.cursors.lifecycle = pass.cursors;
-                self.read_accounts()
-            }
-            MaintainStep::Accounts => self.accounts_read(result),
-            MaintainStep::Record => {
-                let (set_id, ..) = self.current.as_ref().ok_or(IoError::Unfinished)?;
-                let set_id = *set_id;
-                let stored = (outside_answer(result).and_then(|read| read.value())).ok();
-                self.records.insert(set_id, usable_record(stored.flatten()));
-                match self.tend_current()? {
-                    Some(tend) => Ok(tend),
-                    None => self.next_row(),
-                }
-            }
-            MaintainStep::Tend => {
-                if result.child::<Tended, IoError>()?? == Tended::Busy {
-                    self.busy = true;
-                }
-                self.next_row()
-            }
-            MaintainStep::Balance => {
-                if result.child::<bool, IoError>()?? {
-                    self.cursors.balanced_at = Some(self.now_ms);
-                }
-                self.next_balance()
-            }
-            MaintainStep::Imports => {
-                match result.child::<Vec<KeptStart>, ImportError>()? {
-                    Ok(starts) => self.imports = starts,
-                    Err(error) => warn!(%error, "Handed over imports could not start"),
-                }
-                self.refresh()
-            }
-            MaintainStep::Refresh => {
-                let (busy, cursor) = match result.child::<RefreshPass, RefreshError>()? {
-                    Ok(pass) => (pass.busy, pass.cursor),
-                    Err(error) => {
-                        warn!(%error, "The periodic source refresh could not run");
-                        // A runner failure names no cursor; the next pass resumes where this
-                        // one began.
-                        let record = error.record.or(self.refresh_began.take());
-                        let sweep = None;
-                        (false, RefreshCursor { record, sweep })
-                    }
-                };
-                if busy {
-                    self.after = Duration::ZERO;
-                }
-                self.cursors.refresh = Some(cursor);
-                self.finished()
-            }
-        }
-    }
-}
-
 /// The set's head from its stored record; a conflicted set takes no configuration changes,
 /// splits included.
 fn usable_record(stored: Option<Value>) -> Option<DistributionSnapshot> {
@@ -381,18 +381,6 @@ fn usable_record(stored: Option<Value>) -> Option<DistributionSnapshot> {
 /// rebuilds; until they activate, the counters report incomplete.
 pub fn begin_range_rebuilds() -> BeginRebuildsOperation {
     BeginRebuildsOperation::new(ACCOUNT_PAGE, (WALK_ROWS, WALK_BYTES))
-}
-
-/// What the pending call of tending one range answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TendStep {
-    Split,
-    Rebuild,
-    Refill,
-    Republish(Tended),
-    Counters,
-    Sample,
-    State,
 }
 
 /// Tends one range account this node holds, with the record of its set.
@@ -410,7 +398,103 @@ pub(super) struct TendRangeOperation {
     mint: IdMint,
 }
 
+/// What the pending call of tending one range answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TendStep {
+    Split,
+    Rebuild,
+    Refill,
+    Republish(Tended),
+    Counters,
+    Sample,
+    State,
+}
+
 type Tending = Result<Next<Tended>, IoError>;
+
+impl Operation for TendRangeOperation {
+    type Output = Tended;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.mint = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Tending {
+        match (&self.account.charge, self.account.rebuild.is_some()) {
+            (Charge::Retired { .. }, _) => Ok(Next::Done(Tended::Idle)),
+            (Charge::Active(_), false) => match self.snapshot.retired_range(self.range_id) {
+                // Splits this node's accounting the way the record split the range.
+                Some(retired) => {
+                    let split = SplitOperation::new(SplitConfig {
+                        set_id: self.snapshot.set_id(),
+                        range_id: self.range_id,
+                        split_key: retired.split_key.clone(),
+                        left: retired.lower_id,
+                        right: retired.upper_id,
+                    });
+                    self.step = TendStep::Split;
+                    Ok(Next::Call(IoCall::child(split)))
+                }
+                None => self.check_thresholds(),
+            },
+            (Charge::Active(_) | Charge::Child { .. }, _) => self.rebuild(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Tending {
+        let (set_id, range_id) = (self.set_id(), self.range_id);
+        match self.step {
+            TendStep::Split => match result.child::<(), SplitError>()? {
+                Ok(()) => self.republish(Tended::Busy),
+                // Concurrent writers left more sample entries than one split reads.
+                Err(SplitError::Refused(_, "the key sample needs a refill")) => self.refill(),
+                Err(error) => {
+                    warn!(%set_id, %range_id, %error, "A range split could not be applied");
+                    Ok(Next::Done(Tended::Idle))
+                }
+            },
+            TendStep::Rebuild => match result.child::<RebuildOutcome, RebuildError>()? {
+                Ok(RebuildOutcome::Paused) => Ok(Next::Done(Tended::Busy)),
+                Ok(RebuildOutcome::Done) => self.republish(Tended::Idle),
+                Ok(RebuildOutcome::Waiting) => Ok(Next::Done(Tended::Idle)),
+                Err(error) => {
+                    warn!(%set_id, %range_id, %error, "A range rebuild failed");
+                    Ok(Next::Done(Tended::Idle))
+                }
+            },
+            TendStep::Refill => match result.child::<RefillOutcome, RefillError>()? {
+                Ok(_) => Ok(Next::Done(Tended::Busy)),
+                Err(error) => {
+                    warn!(%set_id, %range_id, %error, "A key sample refill failed");
+                    Ok(Next::Done(Tended::Idle))
+                }
+            },
+            TendStep::Republish(then) => {
+                if let Err(error) = result.child::<(), MarkDirtyError>()? {
+                    warn!(%set_id, %error, "The replica share was not marked for a publish");
+                }
+                Ok(Next::Done(then))
+            }
+            TendStep::Counters => {
+                let stored = outside_answer(result).and_then(|read| read.value());
+                let counters = (stored.ok().flatten())
+                    .and_then(|value| RangeCounters::from_bytes(&value).ok())
+                    .unwrap_or_default();
+                self.counted(counters)
+            }
+            TendStep::Sample => {
+                let keys = result.child::<Option<Vec<String>>, IoError>()??;
+                self.sampled(keys)
+            }
+            TendStep::State => Ok(self.stated(result.child::<Stated, IoError>()??)),
+        }
+    }
+}
 
 impl TendRangeOperation {
     pub(super) fn new(
@@ -569,101 +653,11 @@ impl TendRangeOperation {
     }
 }
 
-impl Operation for TendRangeOperation {
-    type Output = Tended;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.mint = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Tending {
-        match (&self.account.charge, self.account.rebuild.is_some()) {
-            (Charge::Retired { .. }, _) => Ok(Next::Done(Tended::Idle)),
-            (Charge::Active(_), false) => match self.snapshot.retired_range(self.range_id) {
-                // Splits this node's accounting the way the record split the range.
-                Some(retired) => {
-                    let split = SplitOperation::new(SplitConfig {
-                        set_id: self.snapshot.set_id(),
-                        range_id: self.range_id,
-                        split_key: retired.split_key.clone(),
-                        left: retired.lower_id,
-                        right: retired.upper_id,
-                    });
-                    self.step = TendStep::Split;
-                    Ok(Next::Call(IoCall::child(split)))
-                }
-                None => self.check_thresholds(),
-            },
-            (Charge::Active(_) | Charge::Child { .. }, _) => self.rebuild(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Tending {
-        let (set_id, range_id) = (self.set_id(), self.range_id);
-        match self.step {
-            TendStep::Split => match result.child::<(), SplitError>()? {
-                Ok(()) => self.republish(Tended::Busy),
-                // Concurrent writers left more sample entries than one split reads.
-                Err(SplitError::Refused(_, "the key sample needs a refill")) => self.refill(),
-                Err(error) => {
-                    warn!(%set_id, %range_id, %error, "A range split could not be applied");
-                    Ok(Next::Done(Tended::Idle))
-                }
-            },
-            TendStep::Rebuild => match result.child::<RebuildOutcome, RebuildError>()? {
-                Ok(RebuildOutcome::Paused) => Ok(Next::Done(Tended::Busy)),
-                Ok(RebuildOutcome::Done) => self.republish(Tended::Idle),
-                Ok(RebuildOutcome::Waiting) => Ok(Next::Done(Tended::Idle)),
-                Err(error) => {
-                    warn!(%set_id, %range_id, %error, "A range rebuild failed");
-                    Ok(Next::Done(Tended::Idle))
-                }
-            },
-            TendStep::Refill => match result.child::<RefillOutcome, RefillError>()? {
-                Ok(_) => Ok(Next::Done(Tended::Busy)),
-                Err(error) => {
-                    warn!(%set_id, %range_id, %error, "A key sample refill failed");
-                    Ok(Next::Done(Tended::Idle))
-                }
-            },
-            TendStep::Republish(then) => {
-                if let Err(error) = result.child::<(), MarkDirtyError>()? {
-                    warn!(%set_id, %error, "The replica share was not marked for a publish");
-                }
-                Ok(Next::Done(then))
-            }
-            TendStep::Counters => {
-                let stored = outside_answer(result).and_then(|read| read.value());
-                let counters = (stored.ok().flatten())
-                    .and_then(|value| RangeCounters::from_bytes(&value).ok())
-                    .unwrap_or_default();
-                self.counted(counters)
-            }
-            TendStep::Sample => {
-                let keys = result.child::<Option<Vec<String>>, IoError>()??;
-                self.sampled(keys)
-            }
-            TendStep::State => Ok(self.stated(result.child::<Stated, IoError>()??)),
-        }
-    }
-}
-
 /// The keys of this node's sample of a range, in key order; `None` when it cannot be read.
 #[derive(Debug, PartialEq)]
 pub struct RangeSampleOperation {
     set_id: Ulid,
     range_id: Ulid,
-}
-
-impl RangeSampleOperation {
-    pub fn new(set_id: Ulid, range_id: Ulid) -> Self {
-        Self { set_id, range_id }
-    }
 }
 
 impl Operation for RangeSampleOperation {
@@ -689,6 +683,12 @@ impl Operation for RangeSampleOperation {
             .collect();
         keys.sort();
         Ok(Next::Done(Some(keys)))
+    }
+}
+
+impl RangeSampleOperation {
+    pub fn new(set_id: Ulid, range_id: Ulid) -> Self {
+        Self { set_id, range_id }
     }
 }
 
