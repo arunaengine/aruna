@@ -32,28 +32,6 @@ use aruna_ops_identity::realm::get_nodes::{
     GetNodesError, GetNodesOperation, REALM_DISCOVERY_TIMEOUT, RealmPresence,
 };
 
-fn child_member<O>(operation: O) -> Effect
-where
-    O: Operation + Send + 'static,
-    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
-    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
-{
-    Effect::SubOperation(boxed_suboperation(operation, |result| {
-        Event::Child(ChildOutcome::new(result))
-    }))
-}
-
-/// The child result a group member answered with, when it has these types.
-pub(super) fn member_child<T: 'static, E: 'static>(member: GroupResult) -> Option<Result<T, E>> {
-    member.child_outcome()
-}
-
-#[derive(Debug, PartialEq)]
-enum DiscoveryStage {
-    Config,
-    Presence(RealmConfigDocument),
-}
-
 /// The sync nodes of the realm that announce presence, this node always included, sorted by id.
 /// An unreadable config, a failed or late presence lookup, or invalid node ids leave this node
 /// alone and mark the discovery as failed.
@@ -64,46 +42,10 @@ pub struct DiscoveryOperation {
     stage: DiscoveryStage,
 }
 
-impl DiscoveryOperation {
-    pub fn new(realm_id: RealmId, local_node: NodeId) -> Self {
-        Self {
-            realm_id,
-            local_node,
-            stage: DiscoveryStage::Config,
-        }
-    }
-
-    fn local_only(&self) -> RealmNodeDiscovery {
-        RealmNodeDiscovery {
-            nodes: vec![self.local_node],
-            failed: true,
-        }
-    }
-
-    fn discovered(
-        &self,
-        config: &RealmConfigDocument,
-        presence: Option<RealmPresence>,
-    ) -> RealmNodeDiscovery {
-        let (nodes, failed) = match presence {
-            // Bounded-stale candidates are allowed; an unreachable one is reported through the
-            // partial-result fields.
-            Some(presence) => match authorized_realm_nodes(config, presence.into_nodes()) {
-                Ok(nodes) => (nodes, false),
-                Err(error) => {
-                    warn!(error = %error, "realm config contains invalid node ids; using local-only metadata results");
-                    return self.local_only();
-                }
-            },
-            None => (HashSet::new(), true),
-        };
-        let mut nodes = nodes.into_iter().collect::<Vec<_>>();
-        if !nodes.contains(&self.local_node) {
-            nodes.push(self.local_node);
-        }
-        nodes.sort_by_key(|node_id| node_id.to_string());
-        RealmNodeDiscovery { nodes, failed }
-    }
+#[derive(Debug, PartialEq)]
+enum DiscoveryStage {
+    Config,
+    Presence(RealmConfigDocument),
 }
 
 impl Operation for DiscoveryOperation {
@@ -161,64 +103,46 @@ impl Operation for DiscoveryOperation {
     }
 }
 
-/// The realm's discovery as one group member bounded by `wait`.
-pub(super) fn discovery_call(realm_id: RealmId, local_node: NodeId, wait: Duration) -> IoCall {
-    IoCall::Group(EffectGroup {
-        members: vec![child_member(DiscoveryOperation::new(realm_id, local_node))],
-        limit: 1,
-        form: GroupForm::All {
-            deadline: Some(wait),
-        },
-    })
-}
+impl DiscoveryOperation {
+    pub fn new(realm_id: RealmId, local_node: NodeId) -> Self {
+        Self {
+            realm_id,
+            local_node,
+            stage: DiscoveryStage::Config,
+        }
+    }
 
-/// The discovery a [`discovery_call`] answered; one that failed or ran late leaves this node
-/// alone and marks the discovery as failed.
-pub(super) fn discovery_answer(result: IoResult, local_node: NodeId) -> RealmNodeDiscovery {
-    let found = match result {
-        IoResult::Group(GroupEvent::Finished { results }) => (results.into_iter().next())
-            .and_then(member_child::<RealmNodeDiscovery, MetadataApiError>),
-        _ => None,
-    };
-    match found {
-        Some(Ok(discovery)) => discovery,
-        _ => RealmNodeDiscovery {
-            nodes: vec![local_node],
+    fn local_only(&self) -> RealmNodeDiscovery {
+        RealmNodeDiscovery {
+            nodes: vec![self.local_node],
             failed: true,
-        },
+        }
     }
-}
 
-/// The request of `message` to `node` within `timeout`. A message that cannot be encoded reaches
-/// the peer empty, which answers it as unavailable.
-pub(super) fn peer_request(
-    node: NodeId,
-    message: &MetadataTransportMessage,
-    timeout: Duration,
-) -> Effect {
-    let frame = encode_message(message).unwrap_or_default();
-    let request = metadata_request(node, frame, timeout);
-    Effect::Net(NetEffect::MetadataRequest(Box::new(request)))
-}
-
-/// The decoded answer of `node` to a [`peer_request`] member.
-pub(super) fn peer_answer(
-    node: NodeId,
-    event: Event,
-) -> Result<MetadataTransportMessage, MetadataReadError> {
-    match peer_reply(node, IoResult::Event(Box::new(event)))? {
-        Ok(message) => Ok(message),
-        Err(_) => Err(MetadataReadError::Unavailable),
+    fn discovered(
+        &self,
+        config: &RealmConfigDocument,
+        presence: Option<RealmPresence>,
+    ) -> RealmNodeDiscovery {
+        let (nodes, failed) = match presence {
+            // Bounded-stale candidates are allowed; an unreachable one is reported through the
+            // partial-result fields.
+            Some(presence) => match authorized_realm_nodes(config, presence.into_nodes()) {
+                Ok(nodes) => (nodes, false),
+                Err(error) => {
+                    warn!(error = %error, "realm config contains invalid node ids; using local-only metadata results");
+                    return self.local_only();
+                }
+            },
+            None => (HashSet::new(), true),
+        };
+        let mut nodes = nodes.into_iter().collect::<Vec<_>>();
+        if !nodes.contains(&self.local_node) {
+            nodes.push(self.local_node);
+        }
+        nodes.sort_by_key(|node_id| node_id.to_string());
+        RealmNodeDiscovery { nodes, failed }
     }
-}
-
-/// The output of a child member; any failure of the child reads as unavailable.
-pub(super) fn child_part<T: 'static, E: 'static>(event: Event) -> Result<T, MetadataReadError> {
-    let Event::Child(outcome) = event else {
-        return Err(MetadataReadError::Unavailable);
-    };
-    let part = outcome.take::<T, E>().and_then(Result::ok);
-    part.ok_or(MetadataReadError::Unavailable)
 }
 
 /// How one fanout asks a node and reads its answer.
@@ -243,13 +167,6 @@ pub(super) trait NodeCalls: Send + std::fmt::Debug + PartialEq + 'static {
 /// Every node's answer in node order, with how complete the fanout was.
 pub(super) type FanoutParts<T> = (Vec<(NodeId, T)>, MetadataFanoutStats);
 
-#[derive(Debug, PartialEq)]
-enum FanoutStage {
-    Start,
-    Discovery,
-    Nodes(Vec<NodeId>),
-}
-
 /// Asks this node alone in local mode, else at most `QUERY_MAX_NODES` realm nodes by rank,
 /// `QUERY_FANOUT_LIMIT` at a time, within the scope's deadline. A forbidden answer fails it,
 /// a document missing anywhere is unavailable, and a failed node fails a complete answer.
@@ -264,6 +181,82 @@ pub(super) struct NodeFanoutOperation<C: NodeCalls> {
     deadline_ms: Option<u64>,
     stage: FanoutStage,
     stats: MetadataFanoutStats,
+}
+
+#[derive(Debug, PartialEq)]
+enum FanoutStage {
+    Start,
+    Discovery,
+    Nodes(Vec<NodeId>),
+}
+
+impl<C: NodeCalls> Operation for NodeFanoutOperation<C> {
+    type Output = FanoutParts<C::Part>;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
+        self.deadline_ms
+            .get_or_insert(now_ms.saturating_add(budget));
+    }
+
+    fn first(&mut self) -> Result<Next<FanoutParts<C::Part>>, MetadataApiError> {
+        ensure_query_mode(&self.scope.mode);
+        if self.scope.mode == Some(ApiQueryMode::Local) {
+            return self.ask(vec![self.local_node]);
+        }
+        match self.scope.target_nodes.take() {
+            Some(nodes) => {
+                let discovery = RealmNodeDiscovery {
+                    nodes: deduplicate_fanout_nodes(nodes),
+                    failed: false,
+                };
+                self.discovered(discovery)
+            }
+            None => {
+                self.stage = FanoutStage::Discovery;
+                let discovery = DiscoveryOperation::new(self.realm_id, self.local_node);
+                Ok(Next::Call(IoCall::Group(EffectGroup {
+                    members: vec![child_member(discovery)],
+                    limit: 1,
+                    form: GroupForm::All {
+                        deadline: Some(self.remaining()),
+                    },
+                })))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<FanoutParts<C::Part>>, MetadataApiError> {
+        let IoResult::Group(GroupEvent::Finished { results }) = result else {
+            return Err(MetadataApiError::Internal(format!(
+                "expected the fanout group, got {}",
+                result.label()
+            )));
+        };
+        match std::mem::replace(&mut self.stage, FanoutStage::Start) {
+            FanoutStage::Start => Err(MetadataApiError::Internal("fanout not started".to_string())),
+            FanoutStage::Discovery => {
+                let discovery = results
+                    .into_iter()
+                    .next()
+                    .and_then(member_child::<_, MetadataApiError>);
+                let discovery = match discovery {
+                    Some(Ok(discovery)) => discovery,
+                    _ => RealmNodeDiscovery {
+                        nodes: vec![self.local_node],
+                        failed: true,
+                    },
+                };
+                self.discovered(discovery)
+            }
+            FanoutStage::Nodes(_) if self.scope.mode == Some(ApiQueryMode::Local) => {
+                Ok(Next::Done(self.local_answer(results)?))
+            }
+            FanoutStage::Nodes(nodes) => Ok(Next::Done(self.answers(nodes, results)?)),
+        }
+    }
 }
 
 impl<C: NodeCalls> NodeFanoutOperation<C> {
@@ -436,73 +429,80 @@ impl<C: NodeCalls> NodeFanoutOperation<C> {
     }
 }
 
-impl<C: NodeCalls> Operation for NodeFanoutOperation<C> {
-    type Output = FanoutParts<C::Part>;
-    type Error = MetadataApiError;
+/// The realm's discovery as one group member bounded by `wait`.
+pub(super) fn discovery_call(realm_id: RealmId, local_node: NodeId, wait: Duration) -> IoCall {
+    IoCall::Group(EffectGroup {
+        members: vec![child_member(DiscoveryOperation::new(realm_id, local_node))],
+        limit: 1,
+        form: GroupForm::All {
+            deadline: Some(wait),
+        },
+    })
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
-        self.deadline_ms
-            .get_or_insert(now_ms.saturating_add(budget));
+/// The discovery a [`discovery_call`] answered; one that failed or ran late leaves this node
+/// alone and marks the discovery as failed.
+pub(super) fn discovery_answer(result: IoResult, local_node: NodeId) -> RealmNodeDiscovery {
+    let found = match result {
+        IoResult::Group(GroupEvent::Finished { results }) => (results.into_iter().next())
+            .and_then(member_child::<RealmNodeDiscovery, MetadataApiError>),
+        _ => None,
+    };
+    match found {
+        Some(Ok(discovery)) => discovery,
+        _ => RealmNodeDiscovery {
+            nodes: vec![local_node],
+            failed: true,
+        },
     }
+}
 
-    fn first(&mut self) -> Result<Next<FanoutParts<C::Part>>, MetadataApiError> {
-        ensure_query_mode(&self.scope.mode);
-        if self.scope.mode == Some(ApiQueryMode::Local) {
-            return self.ask(vec![self.local_node]);
-        }
-        match self.scope.target_nodes.take() {
-            Some(nodes) => {
-                let discovery = RealmNodeDiscovery {
-                    nodes: deduplicate_fanout_nodes(nodes),
-                    failed: false,
-                };
-                self.discovered(discovery)
-            }
-            None => {
-                self.stage = FanoutStage::Discovery;
-                let discovery = DiscoveryOperation::new(self.realm_id, self.local_node);
-                Ok(Next::Call(IoCall::Group(EffectGroup {
-                    members: vec![child_member(discovery)],
-                    limit: 1,
-                    form: GroupForm::All {
-                        deadline: Some(self.remaining()),
-                    },
-                })))
-            }
-        }
-    }
+/// The request of `message` to `node` within `timeout`. A message that cannot be encoded reaches
+/// the peer empty, which answers it as unavailable.
+pub(super) fn peer_request(
+    node: NodeId,
+    message: &MetadataTransportMessage,
+    timeout: Duration,
+) -> Effect {
+    let frame = encode_message(message).unwrap_or_default();
+    let request = metadata_request(node, frame, timeout);
+    Effect::Net(NetEffect::MetadataRequest(Box::new(request)))
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<FanoutParts<C::Part>>, MetadataApiError> {
-        let IoResult::Group(GroupEvent::Finished { results }) = result else {
-            return Err(MetadataApiError::Internal(format!(
-                "expected the fanout group, got {}",
-                result.label()
-            )));
-        };
-        match std::mem::replace(&mut self.stage, FanoutStage::Start) {
-            FanoutStage::Start => Err(MetadataApiError::Internal("fanout not started".to_string())),
-            FanoutStage::Discovery => {
-                let discovery = results
-                    .into_iter()
-                    .next()
-                    .and_then(member_child::<_, MetadataApiError>);
-                let discovery = match discovery {
-                    Some(Ok(discovery)) => discovery,
-                    _ => RealmNodeDiscovery {
-                        nodes: vec![self.local_node],
-                        failed: true,
-                    },
-                };
-                self.discovered(discovery)
-            }
-            FanoutStage::Nodes(_) if self.scope.mode == Some(ApiQueryMode::Local) => {
-                Ok(Next::Done(self.local_answer(results)?))
-            }
-            FanoutStage::Nodes(nodes) => Ok(Next::Done(self.answers(nodes, results)?)),
-        }
+/// The decoded answer of `node` to a [`peer_request`] member.
+pub(super) fn peer_answer(
+    node: NodeId,
+    event: Event,
+) -> Result<MetadataTransportMessage, MetadataReadError> {
+    match peer_reply(node, IoResult::Event(Box::new(event)))? {
+        Ok(message) => Ok(message),
+        Err(_) => Err(MetadataReadError::Unavailable),
     }
+}
+
+/// The output of a child member; any failure of the child reads as unavailable.
+pub(super) fn child_part<T: 'static, E: 'static>(event: Event) -> Result<T, MetadataReadError> {
+    let Event::Child(outcome) = event else {
+        return Err(MetadataReadError::Unavailable);
+    };
+    let part = outcome.take::<T, E>().and_then(Result::ok);
+    part.ok_or(MetadataReadError::Unavailable)
+}
+
+/// The child result a group member answered with, when it has these types.
+pub(super) fn member_child<T: 'static, E: 'static>(member: GroupResult) -> Option<Result<T, E>> {
+    member.child_outcome()
+}
+
+fn child_member<O>(operation: O) -> Effect
+where
+    O: Operation + Send + 'static,
+    O::Output: std::fmt::Debug + Send + PartialEq + 'static,
+    O::Error: std::fmt::Debug + Send + PartialEq + 'static,
+{
+    Effect::SubOperation(boxed_suboperation(operation, |result| {
+        Event::Child(ChildOutcome::new(result))
+    }))
 }
 
 #[cfg(test)]
