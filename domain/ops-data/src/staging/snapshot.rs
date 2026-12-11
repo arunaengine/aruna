@@ -91,16 +91,6 @@ pub fn stage_snapshot_blob(
     StageSnapshotOperation::routed(input, routing)
 }
 
-/// What the pending call of staging a snapshot answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SnapshotStep {
-    Read,
-    Reuse,
-    Routing,
-    Gate,
-    Put,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct StageSnapshotOperation {
     input: MaterializeSnapshotInput,
@@ -114,7 +104,65 @@ pub struct StageSnapshotOperation {
     now_ms: u64,
 }
 
+/// What the pending call of staging a snapshot answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SnapshotStep {
+    Read,
+    Reuse,
+    Routing,
+    Gate,
+    Put,
+}
+
 type SnapshotTurn = Result<Next<MaterializeSnapshotResult>, MaterializeSnapshotError>;
+
+impl Operation for StageSnapshotOperation {
+    type Output = MaterializeSnapshotResult;
+    type Error = MaterializeSnapshotError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> SnapshotTurn {
+        let read = ReadSourceOperation::new(ReadSourceInput {
+            group_id: self.input.group_id,
+            connector_id: self.input.connector_id,
+            source_path: self.input.source_path.clone(),
+            range: None,
+            expected: None,
+        });
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> SnapshotTurn {
+        match self.step {
+            SnapshotStep::Read => {
+                self.was_read(result.child::<ReadSourceResult, ReadSourceError>()??)
+            }
+            SnapshotStep::Reuse => match result.child::<Reusable, SnapshotReuseError>()?? {
+                Some((location, version_id)) => self.finish(location, version_id),
+                None => self.route(),
+            },
+            SnapshotStep::Routing => {
+                let snapshot = result.child::<RoutingSnapshot, RoutingInputsError>()??;
+                self.snapshot = Some(snapshot);
+                self.step = SnapshotStep::Gate;
+                // The staging source is external, so it carries no refs of its own: only the
+                // destination default governs the snapshot.
+                let gate = GateOperation::new(self.input.realm_id, self.now_ms);
+                Ok(Next::Call(IoCall::child(gate)))
+            }
+            SnapshotStep::Gate => {
+                self.put(result.child::<Option<GateContext>, GateContextError>()??)
+            }
+            SnapshotStep::Put => {
+                let stored = result.child::<PutObjectResult, PutObjectError>()??;
+                self.finish(stored.location, stored.version_id)
+            }
+        }
+    }
+}
 
 impl StageSnapshotOperation {
     /// Stages with the routing of this node, which the caller has already read.
@@ -224,54 +272,6 @@ impl StageSnapshotOperation {
         self.source = Some((read.connector, read.metadata));
         self.step = SnapshotStep::Put;
         Ok(Next::Call(IoCall::child(put)))
-    }
-}
-
-impl Operation for StageSnapshotOperation {
-    type Output = MaterializeSnapshotResult;
-    type Error = MaterializeSnapshotError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> SnapshotTurn {
-        let read = ReadSourceOperation::new(ReadSourceInput {
-            group_id: self.input.group_id,
-            connector_id: self.input.connector_id,
-            source_path: self.input.source_path.clone(),
-            range: None,
-            expected: None,
-        });
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> SnapshotTurn {
-        match self.step {
-            SnapshotStep::Read => {
-                self.was_read(result.child::<ReadSourceResult, ReadSourceError>()??)
-            }
-            SnapshotStep::Reuse => match result.child::<Reusable, SnapshotReuseError>()?? {
-                Some((location, version_id)) => self.finish(location, version_id),
-                None => self.route(),
-            },
-            SnapshotStep::Routing => {
-                let snapshot = result.child::<RoutingSnapshot, RoutingInputsError>()??;
-                self.snapshot = Some(snapshot);
-                self.step = SnapshotStep::Gate;
-                // The staging source is external, so it carries no refs of its own: only the
-                // destination default governs the snapshot.
-                let gate = GateOperation::new(self.input.realm_id, self.now_ms);
-                Ok(Next::Call(IoCall::child(gate)))
-            }
-            SnapshotStep::Gate => {
-                self.put(result.child::<Option<GateContext>, GateContextError>()??)
-            }
-            SnapshotStep::Put => {
-                let stored = result.child::<PutObjectResult, PutObjectError>()??;
-                self.finish(stored.location, stored.version_id)
-            }
-        }
     }
 }
 
