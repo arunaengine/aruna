@@ -76,11 +76,51 @@ impl From<IoError> for PublishError {
     }
 }
 
-/// The entry of a checked artifact and the realm config it was checked against.
 #[derive(Debug, PartialEq)]
-struct PublishPlan {
-    config: RealmConfigDocument,
-    entry: PublishedPlugin,
+pub struct PublishEntryConfig {
+    pub actor: Actor,
+    /// The caller's own token context, so a path-restricted credential stays restricted.
+    pub auth_context: AuthContext,
+    pub plugin: PublishedPlugin,
+    /// Management nodes that confirmed a complete, synced copy, this one included.
+    pub copies: BTreeSet<aruna_core::id::NodeId>,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum EntryError {
+    #[error(transparent)]
+    StorageError(#[from] StorageError),
+    #[error(transparent)]
+    ConversionError(#[from] ConversionError),
+    #[error(transparent)]
+    AdminDocumentError(#[from] AdminDocumentError),
+    #[error("realm config document missing")]
+    ConfigMissing,
+    #[error("caller may not publish plugins")]
+    Unauthorized,
+    #[error("this node is not a realm management node")]
+    NotManagementNode,
+    #[error("version {0} of this plugin is already published with other bytes")]
+    VersionTaken(String),
+    #[error(
+        "{stored} of {needed} needed current management nodes stored the artifact; nothing was published"
+    )]
+    TooFewCopies { stored: usize, needed: usize },
+}
+
+/// A lost transaction stays a storage conflict, so callers can tell it from other failures.
+impl From<IoError> for EntryError {
+    fn from(error: IoError) -> Self {
+        Self::StorageError(error.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CopyError {
+    #[error("unexpected answer while copying an artifact: {got}")]
+    Unexpected { got: &'static str },
+    #[error(transparent)]
+    Call(#[from] IoError),
 }
 
 /// Publishes `artifact` for a realm admin: checks it, stores it here, copies it to the other
@@ -95,23 +135,18 @@ pub struct PublishPlugin {
     phase: PublishPhase,
 }
 
+/// The entry of a checked artifact and the realm config it was checked against.
+#[derive(Debug, PartialEq)]
+struct PublishPlan {
+    config: RealmConfigDocument,
+    entry: PublishedPlugin,
+}
+
 #[derive(Debug, PartialEq)]
 enum PublishPhase {
     Checking,
     Storing(Box<PublishPlan>),
     Finishing,
-}
-
-impl PublishPlugin {
-    pub fn new(actor: Actor, auth: AuthContext, artifact: Bytes) -> Self {
-        Self {
-            actor,
-            auth,
-            artifact,
-            now_ms: 0,
-            phase: PublishPhase::Checking,
-        }
-    }
 }
 
 impl Operation for PublishPlugin {
@@ -155,171 +190,15 @@ impl Operation for PublishPlugin {
     }
 }
 
-/// What a checked publish does next.
-#[derive(Debug, PartialEq)]
-enum PublishStep {
-    /// The identical version is already published.
-    Known(PublishedPlugin),
-    Store(Box<PublishPlan>),
-}
-
-/// Checks `artifact` for a realm admin on this management node and writes nothing.
-#[derive(Debug, PartialEq)]
-struct CheckPublish {
-    actor: Actor,
-    auth: AuthContext,
-    entry: PublishedPlugin,
-    allowed: bool,
-}
-
-impl CheckPublish {
-    fn new(
-        actor: &Actor,
-        auth: &AuthContext,
-        artifact: &[u8],
-        now_ms: u64,
-    ) -> Result<Self, PublishError> {
-        if artifact.len() > MAX_ARTIFACT {
-            return Err(PublishError::TooLarge);
-        }
-        let invalid = |error: String| PublishError::Invalid(error);
-        let manifest = check_artifact(artifact).map_err(|error| invalid(error.to_string()))?;
-        let stored = serde_json::to_string(&manifest);
-        let entry = PublishedPlugin {
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            digest: ArtifactDigest::of(artifact).to_string(),
-            size: artifact.len() as u64,
-            manifest: stored.map_err(|error| invalid(error.to_string()))?,
-            published_by: actor.user_id,
-            published_at_ms: now_ms,
-        };
-        Ok(Self {
-            actor: actor.clone(),
-            auth: auth.clone(),
-            entry,
-            allowed: false,
-        })
-    }
-}
-
-impl Operation for CheckPublish {
-    type Output = PublishStep;
-    type Error = PublishError;
-
-    fn first(&mut self) -> Result<Next<PublishStep>, PublishError> {
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: self.auth.clone(),
-            path: policy_admin_path(self.actor.realm_id),
-            required_permission: Permission::WRITE,
-        });
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PublishStep>, PublishError> {
-        if !self.allowed {
-            let allowed = result.child::<bool, AuthorizationError>()?;
-            if !allowed.unwrap_or(false) {
-                return Err(PublishError::Unauthorized);
-            }
-            self.allowed = true;
-            let read = GetConfigOperation::new(self.actor.realm_id);
-            return Ok(Next::Call(IoCall::child(read)));
-        }
-        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-        let config = config
-            .map_err(|error| PublishError::Unavailable(format!("realm config: {error:?}")))?;
-        if !is_management(&config, self.actor.node_id) {
-            return Err(PublishError::NotManagementNode);
-        }
-        if let Some(existing) = same_version(&config, &self.entry)? {
-            return Ok(Next::Done(PublishStep::Known(existing)));
-        }
-        let entry = self.entry.clone();
-        let plan = Box::new(PublishPlan { config, entry });
-        Ok(Next::Done(PublishStep::Store(plan)))
-    }
-}
-
-/// Copies a locally stored artifact to the other management nodes and writes the entry once a
-/// majority holds it durably; otherwise nothing is published.
-#[derive(Debug, PartialEq)]
-struct FinishPublish {
-    actor: Actor,
-    auth: AuthContext,
-    plan: PublishPlan,
-    artifact: Bytes,
-    stored: Option<usize>,
-}
-
-impl FinishPublish {
-    fn new(actor: Actor, auth: AuthContext, plan: PublishPlan, artifact: Bytes) -> Self {
+impl PublishPlugin {
+    pub fn new(actor: Actor, auth: AuthContext, artifact: Bytes) -> Self {
         Self {
             actor,
             auth,
-            plan,
             artifact,
-            stored: None,
+            now_ms: 0,
+            phase: PublishPhase::Checking,
         }
-    }
-
-    /// The entry write once enough copies exist; its transaction counts them again.
-    fn write(&mut self, result: IoResult) -> Result<Next<PublishedPlugin>, PublishError> {
-        let copies = result.child::<BTreeSet<NodeId>, CopyError>()?;
-        let mut copies = copies.unwrap_or_default();
-        copies.insert(self.actor.node_id);
-        let managers = managers(&self.plan.config).count();
-        let (stored, needed) = (copies.len(), copies_needed(managers));
-        if stored < needed {
-            return Err(PublishError::TooFewCopies { stored, needed });
-        }
-        self.stored = Some(stored);
-        let write = PublishEntryOperation::new(PublishEntryConfig {
-            actor: self.actor.clone(),
-            auth_context: self.auth.clone(),
-            plugin: self.plan.entry.clone(),
-            copies,
-        });
-        Ok(Next::Call(IoCall::child(write)))
-    }
-}
-
-impl Operation for FinishPublish {
-    type Output = PublishedPlugin;
-    type Error = PublishError;
-
-    fn first(&mut self) -> Result<Next<PublishedPlugin>, PublishError> {
-        let local = self.actor.node_id;
-        let peers = managers(&self.plan.config).filter(|node| *node != local);
-        let digest = self.plan.entry.digest.clone();
-        let artifact = std::mem::take(&mut self.artifact);
-        let copy = copy_artifact(peers.collect(), digest, artifact);
-        Ok(Next::Call(IoCall::child(copy)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PublishedPlugin>, PublishError> {
-        let Some(stored) = self.stored else {
-            return self.write(result);
-        };
-        let published = result.child::<PublishedPlugin, EntryError>()??;
-        let (name, version) = (&published.name, &published.version);
-        let digest = &published.digest;
-        info!(%name, %version, %digest, stored, "Published a plugin version");
-        Ok(Next::Done(published))
-    }
-}
-
-/// The already published identical version, or an error when the version has other bytes.
-fn same_version(
-    config: &RealmConfigDocument,
-    entry: &PublishedPlugin,
-) -> Result<Option<PublishedPlugin>, PublishError> {
-    let existing = (config.plugins.iter())
-        .find(|plugin| plugin.name == entry.name && plugin.version == entry.version);
-    match existing {
-        Some(plugin) if plugin.digest == entry.digest => Ok(Some(plugin.clone())),
-        Some(_) => Err(PublishError::VersionTaken(entry.version.clone())),
-        None => Ok(None),
     }
 }
 
@@ -346,12 +225,37 @@ pub struct CopyArtifact {
     confirmed: BTreeSet<NodeId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum CopyError {
-    #[error("unexpected answer while copying an artifact: {got}")]
-    Unexpected { got: &'static str },
-    #[error(transparent)]
-    Call(#[from] IoError),
+/// Chunks already sent when the copy stops stay as an unfinished copy, which the copy sweep
+/// removes.
+impl Operation for CopyArtifact {
+    type Output = BTreeSet<NodeId>;
+    type Error = CopyError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, CopyError> {
+        let peers = std::mem::take(&mut self.peers);
+        if peers.is_empty() || self.artifact.is_empty() {
+            return Ok(Next::Done(BTreeSet::new()));
+        }
+        let limit = peers.len();
+        let members = peers.into_iter().map(|node| self.send(node, 0)).collect();
+        let form = GroupForm::Window;
+        let group = EffectGroup {
+            members,
+            limit,
+            form,
+        };
+        Ok(Next::Call(IoCall::Group(group)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CopyError> {
+        match result {
+            IoResult::Group(GroupEvent::Member { index, result }) => self.member(index, result),
+            IoResult::Group(GroupEvent::Closed) => {
+                Ok(Next::Done(std::mem::take(&mut self.confirmed)))
+            }
+            other => Err(CopyError::Unexpected { got: other.label() }),
+        }
+    }
 }
 
 impl CopyArtifact {
@@ -398,67 +302,6 @@ impl CopyArtifact {
     }
 }
 
-/// The request that hands a management node one artifact chunk, within the open, write and
-/// answer waits of one metadata request.
-pub(crate) fn store_request(node_id: NodeId, chunk: Chunk) -> MetadataRequestEffect {
-    let frame = encode_message(&MetadataTransportMessage::StoreArtifact { chunk });
-    metadata_request(node_id, frame.unwrap_or_default(), METADATA_IO_TIMEOUT * 3)
-}
-
-// Whether the node holds the whole, checked artifact, or why the chunk did not land.
-fn stored_answer(answer: Result<Vec<u8>, PeerRequestError>) -> Result<bool, String> {
-    let bytes = answer.map_err(|error| format!("{error:?}"))?;
-    match decode_message(&bytes).map_err(|error| error.to_string())? {
-        MetadataTransportMessage::ArtifactStored { result } => {
-            result.map_err(|error| format!("{error:?}"))
-        }
-        _ => Err("unexpected artifact store answer".to_string()),
-    }
-}
-
-/// Chunks already sent when the copy stops stay as an unfinished copy, which the copy sweep
-/// removes.
-impl Operation for CopyArtifact {
-    type Output = BTreeSet<NodeId>;
-    type Error = CopyError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, CopyError> {
-        let peers = std::mem::take(&mut self.peers);
-        if peers.is_empty() || self.artifact.is_empty() {
-            return Ok(Next::Done(BTreeSet::new()));
-        }
-        let limit = peers.len();
-        let members = peers.into_iter().map(|node| self.send(node, 0)).collect();
-        let form = GroupForm::Window;
-        let group = EffectGroup {
-            members,
-            limit,
-            form,
-        };
-        Ok(Next::Call(IoCall::Group(group)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CopyError> {
-        match result {
-            IoResult::Group(GroupEvent::Member { index, result }) => self.member(index, result),
-            IoResult::Group(GroupEvent::Closed) => {
-                Ok(Next::Done(std::mem::take(&mut self.confirmed)))
-            }
-            other => Err(CopyError::Unexpected { got: other.label() }),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct PublishEntryConfig {
-    pub actor: Actor,
-    /// The caller's own token context, so a path-restricted credential stays restricted.
-    pub auth_context: AuthContext,
-    pub plugin: PublishedPlugin,
-    /// Management nodes that confirmed a complete, synced copy, this one included.
-    pub copies: BTreeSet<aruna_core::id::NodeId>,
-}
-
 /// Writes one published plugin version into the realm config in one transaction, after the
 /// caller's realm admin check, and wakes the outbox drain after the commit. An identical entry
 /// is kept; another digest for the same version is refused.
@@ -479,32 +322,56 @@ enum EntryPhase {
     DeleteConflicts,
 }
 
-#[derive(Debug, Error, PartialEq)]
-pub enum EntryError {
-    #[error(transparent)]
-    StorageError(#[from] StorageError),
-    #[error(transparent)]
-    ConversionError(#[from] ConversionError),
-    #[error(transparent)]
-    AdminDocumentError(#[from] AdminDocumentError),
-    #[error("realm config document missing")]
-    ConfigMissing,
-    #[error("caller may not publish plugins")]
-    Unauthorized,
-    #[error("this node is not a realm management node")]
-    NotManagementNode,
-    #[error("version {0} of this plugin is already published with other bytes")]
-    VersionTaken(String),
-    #[error(
-        "{stored} of {needed} needed current management nodes stored the artifact; nothing was published"
-    )]
-    TooFewCopies { stored: usize, needed: usize },
-}
+impl Operation for PublishEntryOperation {
+    type Output = PublishedPlugin;
+    type Error = EntryError;
 
-/// A lost transaction stays a storage conflict, so callers can tell it from other failures.
-impl From<IoError> for EntryError {
-    fn from(error: IoError) -> Self {
-        Self::StorageError(error.into())
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, EntryError> {
+        if self.config.auth_context.realm_id != self.config.actor.realm_id {
+            return Err(EntryError::Unauthorized);
+        }
+        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: policy_admin_path(self.config.actor.realm_id),
+            required_permission: Permission::WRITE,
+        });
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, EntryError> {
+        match std::mem::replace(&mut self.phase, EntryPhase::DeleteConflicts) {
+            EntryPhase::Auth => Ok(Next::Call(self.authorized(result)?)),
+            EntryPhase::Read => {
+                let [document, state] = values::<2>(result)?;
+                match self.write(document, state)? {
+                    Some(write) => Ok(Next::Call(write)),
+                    None => self.finish(),
+                }
+            }
+            EntryPhase::Write { stale } => {
+                result.done()?;
+                match stale.is_empty() {
+                    true => self.finish(),
+                    false => Ok(Next::Call(IoCall::Delete(stale))),
+                }
+            }
+            EntryPhase::DeleteConflicts => {
+                result.done()?;
+                self.finish()
+            }
+        }
     }
 }
 
@@ -640,56 +507,189 @@ impl PublishEntryOperation {
     }
 }
 
-impl Operation for PublishEntryOperation {
-    type Output = PublishedPlugin;
-    type Error = EntryError;
+/// What a checked publish does next.
+#[derive(Debug, PartialEq)]
+enum PublishStep {
+    /// The identical version is already published.
+    Known(PublishedPlugin),
+    Store(Box<PublishPlan>),
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+/// Checks `artifact` for a realm admin on this management node and writes nothing.
+#[derive(Debug, PartialEq)]
+struct CheckPublish {
+    actor: Actor,
+    auth: AuthContext,
+    entry: PublishedPlugin,
+    allowed: bool,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+impl Operation for CheckPublish {
+    type Output = PublishStep;
+    type Error = PublishError;
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, EntryError> {
-        if self.config.auth_context.realm_id != self.config.actor.realm_id {
-            return Err(EntryError::Unauthorized);
-        }
+    fn first(&mut self) -> Result<Next<PublishStep>, PublishError> {
         let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: self.config.auth_context.clone(),
-            path: policy_admin_path(self.config.actor.realm_id),
+            auth_context: self.auth.clone(),
+            path: policy_admin_path(self.actor.realm_id),
             required_permission: Permission::WRITE,
         });
         Ok(Next::Call(IoCall::child(check)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, EntryError> {
-        match std::mem::replace(&mut self.phase, EntryPhase::DeleteConflicts) {
-            EntryPhase::Auth => Ok(Next::Call(self.authorized(result)?)),
-            EntryPhase::Read => {
-                let [document, state] = values::<2>(result)?;
-                match self.write(document, state)? {
-                    Some(write) => Ok(Next::Call(write)),
-                    None => self.finish(),
-                }
+    fn next(&mut self, result: IoResult) -> Result<Next<PublishStep>, PublishError> {
+        if !self.allowed {
+            let allowed = result.child::<bool, AuthorizationError>()?;
+            if !allowed.unwrap_or(false) {
+                return Err(PublishError::Unauthorized);
             }
-            EntryPhase::Write { stale } => {
-                result.done()?;
-                match stale.is_empty() {
-                    true => self.finish(),
-                    false => Ok(Next::Call(IoCall::Delete(stale))),
-                }
-            }
-            EntryPhase::DeleteConflicts => {
-                result.done()?;
-                self.finish()
-            }
+            self.allowed = true;
+            let read = GetConfigOperation::new(self.actor.realm_id);
+            return Ok(Next::Call(IoCall::child(read)));
         }
+        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+        let config = config
+            .map_err(|error| PublishError::Unavailable(format!("realm config: {error:?}")))?;
+        if !is_management(&config, self.actor.node_id) {
+            return Err(PublishError::NotManagementNode);
+        }
+        if let Some(existing) = same_version(&config, &self.entry)? {
+            return Ok(Next::Done(PublishStep::Known(existing)));
+        }
+        let entry = self.entry.clone();
+        let plan = Box::new(PublishPlan { config, entry });
+        Ok(Next::Done(PublishStep::Store(plan)))
+    }
+}
+
+impl CheckPublish {
+    fn new(
+        actor: &Actor,
+        auth: &AuthContext,
+        artifact: &[u8],
+        now_ms: u64,
+    ) -> Result<Self, PublishError> {
+        if artifact.len() > MAX_ARTIFACT {
+            return Err(PublishError::TooLarge);
+        }
+        let invalid = |error: String| PublishError::Invalid(error);
+        let manifest = check_artifact(artifact).map_err(|error| invalid(error.to_string()))?;
+        let stored = serde_json::to_string(&manifest);
+        let entry = PublishedPlugin {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            digest: ArtifactDigest::of(artifact).to_string(),
+            size: artifact.len() as u64,
+            manifest: stored.map_err(|error| invalid(error.to_string()))?,
+            published_by: actor.user_id,
+            published_at_ms: now_ms,
+        };
+        Ok(Self {
+            actor: actor.clone(),
+            auth: auth.clone(),
+            entry,
+            allowed: false,
+        })
+    }
+}
+
+/// Copies a locally stored artifact to the other management nodes and writes the entry once a
+/// majority holds it durably; otherwise nothing is published.
+#[derive(Debug, PartialEq)]
+struct FinishPublish {
+    actor: Actor,
+    auth: AuthContext,
+    plan: PublishPlan,
+    artifact: Bytes,
+    stored: Option<usize>,
+}
+
+impl Operation for FinishPublish {
+    type Output = PublishedPlugin;
+    type Error = PublishError;
+
+    fn first(&mut self) -> Result<Next<PublishedPlugin>, PublishError> {
+        let local = self.actor.node_id;
+        let peers = managers(&self.plan.config).filter(|node| *node != local);
+        let digest = self.plan.entry.digest.clone();
+        let artifact = std::mem::take(&mut self.artifact);
+        let copy = copy_artifact(peers.collect(), digest, artifact);
+        Ok(Next::Call(IoCall::child(copy)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PublishedPlugin>, PublishError> {
+        let Some(stored) = self.stored else {
+            return self.write(result);
+        };
+        let published = result.child::<PublishedPlugin, EntryError>()??;
+        let (name, version) = (&published.name, &published.version);
+        let digest = &published.digest;
+        info!(%name, %version, %digest, stored, "Published a plugin version");
+        Ok(Next::Done(published))
+    }
+}
+
+impl FinishPublish {
+    fn new(actor: Actor, auth: AuthContext, plan: PublishPlan, artifact: Bytes) -> Self {
+        Self {
+            actor,
+            auth,
+            plan,
+            artifact,
+            stored: None,
+        }
+    }
+
+    /// The entry write once enough copies exist; its transaction counts them again.
+    fn write(&mut self, result: IoResult) -> Result<Next<PublishedPlugin>, PublishError> {
+        let copies = result.child::<BTreeSet<NodeId>, CopyError>()?;
+        let mut copies = copies.unwrap_or_default();
+        copies.insert(self.actor.node_id);
+        let managers = managers(&self.plan.config).count();
+        let (stored, needed) = (copies.len(), copies_needed(managers));
+        if stored < needed {
+            return Err(PublishError::TooFewCopies { stored, needed });
+        }
+        self.stored = Some(stored);
+        let write = PublishEntryOperation::new(PublishEntryConfig {
+            actor: self.actor.clone(),
+            auth_context: self.auth.clone(),
+            plugin: self.plan.entry.clone(),
+            copies,
+        });
+        Ok(Next::Call(IoCall::child(write)))
+    }
+}
+
+/// The already published identical version, or an error when the version has other bytes.
+fn same_version(
+    config: &RealmConfigDocument,
+    entry: &PublishedPlugin,
+) -> Result<Option<PublishedPlugin>, PublishError> {
+    let existing = (config.plugins.iter())
+        .find(|plugin| plugin.name == entry.name && plugin.version == entry.version);
+    match existing {
+        Some(plugin) if plugin.digest == entry.digest => Ok(Some(plugin.clone())),
+        Some(_) => Err(PublishError::VersionTaken(entry.version.clone())),
+        None => Ok(None),
+    }
+}
+
+/// The request that hands a management node one artifact chunk, within the open, write and
+/// answer waits of one metadata request.
+pub(crate) fn store_request(node_id: NodeId, chunk: Chunk) -> MetadataRequestEffect {
+    let frame = encode_message(&MetadataTransportMessage::StoreArtifact { chunk });
+    metadata_request(node_id, frame.unwrap_or_default(), METADATA_IO_TIMEOUT * 3)
+}
+
+// Whether the node holds the whole, checked artifact, or why the chunk did not land.
+fn stored_answer(answer: Result<Vec<u8>, PeerRequestError>) -> Result<bool, String> {
+    let bytes = answer.map_err(|error| format!("{error:?}"))?;
+    match decode_message(&bytes).map_err(|error| error.to_string())? {
+        MetadataTransportMessage::ArtifactStored { result } => {
+            result.map_err(|error| format!("{error:?}"))
+        }
+        _ => Err("unexpected artifact store answer".to_string()),
     }
 }
 
