@@ -37,117 +37,11 @@ pub const HIDDEN_SWEEP_RETRY: Duration = Duration::from_secs(30);
 const ORPHAN_GRACE: Duration = Duration::from_secs(60 * 60);
 const HIDDEN_CURSOR_KEY: &[u8] = b"hidden-sweep";
 
-type Turn<T> = Result<Next<T>, MigrationError>;
-
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-struct SweepCursor {
-    phase: SweepPhase,
-    start_after: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-enum SweepPhase {
-    Cleanup,
-    Uploads,
-    Hidden,
-}
-
-impl Default for SweepCursor {
-    fn default() -> Self {
-        Self {
-            phase: SweepPhase::Cleanup,
-            start_after: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HiddenSweepOutcome {
     pub cleanup_pending: bool,
     pub uploads_deleted: usize,
     pub orphans_deleted: usize,
-}
-
-fn failed(error: impl std::fmt::Display) -> MigrationError {
-    MigrationError::failed(error)
-}
-
-/// Ends a sweep that used up its time at `now_ms`; the next one goes on from the stored cursor.
-fn within_budget(started_ms: u64, now_ms: u64) -> Result<(), MigrationError> {
-    let spent = now_ms.saturating_sub(started_ms);
-    if spent >= SWEEP_BUDGET.as_millis() as u64 {
-        return Err(MigrationError::Failed(
-            "hidden sweep budget exhausted".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn page_call(space: &'static str, after: Option<Vec<u8>>) -> IoCall {
-    IoCall::Page {
-        space,
-        prefix: Key::from(Vec::new()),
-        after: after.map(Into::into),
-        limit: SWEEP_PAGE_SIZE,
-    }
-}
-
-fn delete_call(key: HiddenBlobKey) -> IoCall {
-    Effect::blob(BlobEffect::DeleteHidden { key }).into()
-}
-
-/// Takes the answer of a hidden blob delete.
-fn hidden_deleted(event: Event) -> Result<(), MigrationError> {
-    match event.into_blob() {
-        Ok(BlobEvent::HiddenDeleted) => Ok(()),
-        Ok(BlobEvent::Error(BlobError::HandleMissing)) => Err(no_blob_handle()),
-        Ok(BlobEvent::Error(error)) => Err(failed(error)),
-        Ok(other) => Err(MigrationError::Failed(format!(
-            "unexpected hidden blob delete event: {}",
-            other.label()
-        ))),
-        Err(other) => Err(MigrationError::Failed(format!(
-            "unexpected hidden blob delete event: {}",
-            other.label()
-        ))),
-    }
-}
-
-fn no_blob_handle() -> MigrationError {
-    MigrationError::Failed("blob handle unavailable".to_string())
-}
-
-/// Deletes one hidden blob.
-#[derive(Debug, PartialEq)]
-pub struct DeleteHiddenOperation {
-    key: HiddenBlobKey,
-}
-
-impl DeleteHiddenOperation {
-    fn of_key(key: HiddenBlobKey) -> Self {
-        Self { key }
-    }
-}
-
-impl Operation for DeleteHiddenOperation {
-    type Output = ();
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<()> {
-        Ok(Next::Call(delete_call(self.key.clone())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        hidden_deleted(result.event()?)?;
-        Ok(Next::Done(()))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum SweepStep {
-    Cursor,
-    Page(SweepPhase),
-    Saved(HiddenSweepOutcome),
 }
 
 /// Runs one page of the phase the stored cursor names and stores where the next run goes on.
@@ -158,6 +52,47 @@ pub struct ProcessHiddenOperation {
     now_ms: u64,
     started_ms: u64,
     step: SweepStep,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SweepStep {
+    Cursor,
+    Page(SweepPhase),
+    Saved(HiddenSweepOutcome),
+}
+
+type Turn<T> = Result<Next<T>, MigrationError>;
+
+impl Operation for ProcessHiddenOperation {
+    type Output = HiddenSweepOutcome;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<HiddenSweepOutcome> {
+        self.started_ms = self.clock_ms;
+        let read = read_row(NODE_STATE_KEYSPACE, HIDDEN_CURSOR_KEY.to_vec());
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<HiddenSweepOutcome> {
+        match std::mem::replace(&mut self.step, SweepStep::Cursor) {
+            SweepStep::Cursor => {
+                let cursor = decode_cursor(result.value()?)?;
+                self.run_phase(cursor)
+            }
+            SweepStep::Page(phase) => {
+                let pass = result.child::<PagePass, MigrationError>()??;
+                self.page_done(phase, pass)
+            }
+            SweepStep::Saved(outcome) => {
+                result.done()?;
+                Ok(Next::Done(outcome))
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.clock_ms = now_ms;
+    }
 }
 
 impl ProcessHiddenOperation {
@@ -223,78 +158,30 @@ impl ProcessHiddenOperation {
     }
 }
 
-impl Operation for ProcessHiddenOperation {
-    type Output = HiddenSweepOutcome;
+/// Deletes one hidden blob.
+#[derive(Debug, PartialEq)]
+pub struct DeleteHiddenOperation {
+    key: HiddenBlobKey,
+}
+
+impl Operation for DeleteHiddenOperation {
+    type Output = ();
     type Error = MigrationError;
 
-    fn first(&mut self) -> Turn<HiddenSweepOutcome> {
-        self.started_ms = self.clock_ms;
-        let read = read_row(NODE_STATE_KEYSPACE, HIDDEN_CURSOR_KEY.to_vec());
-        Ok(Next::Call(read))
+    fn first(&mut self) -> Turn<()> {
+        Ok(Next::Call(delete_call(self.key.clone())))
     }
 
-    fn next(&mut self, result: IoResult) -> Turn<HiddenSweepOutcome> {
-        match std::mem::replace(&mut self.step, SweepStep::Cursor) {
-            SweepStep::Cursor => {
-                let cursor = decode_cursor(result.value()?)?;
-                self.run_phase(cursor)
-            }
-            SweepStep::Page(phase) => {
-                let pass = result.child::<PagePass, MigrationError>()??;
-                self.page_done(phase, pass)
-            }
-            SweepStep::Saved(outcome) => {
-                result.done()?;
-                Ok(Next::Done(outcome))
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.clock_ms = now_ms;
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        hidden_deleted(result.event()?)?;
+        Ok(Next::Done(()))
     }
 }
 
-fn decode_cursor(value: Option<Value>) -> Result<SweepCursor, MigrationError> {
-    match value {
-        Some(value) => postcard::from_bytes(value.as_ref()).map_err(failed),
-        None => Ok(SweepCursor::default()),
+impl DeleteHiddenOperation {
+    fn of_key(key: HiddenBlobKey) -> Self {
+        Self { key }
     }
-}
-
-/// Where one sweep page starts and the clock it runs on.
-#[derive(Debug, PartialEq)]
-struct PageScope {
-    after: Option<Vec<u8>>,
-    now_ms: u64,
-    started_ms: u64,
-}
-
-/// What one sweep page did.
-#[derive(Debug, Default, PartialEq)]
-struct PagePass {
-    deleted: usize,
-    /// Rows stayed that a later run must look at again.
-    pending: bool,
-    /// Where the next page of this phase starts; `None` after the last one.
-    next: Option<Vec<u8>>,
-}
-
-fn take_page(
-    result: IoResult,
-    pass: &mut PagePass,
-) -> Result<VecDeque<(Key, Value)>, MigrationError> {
-    let (rows, next) = result.page()?;
-    pass.next = next.map(|key| key.to_vec());
-    Ok(rows.into())
-}
-
-#[derive(Debug, PartialEq)]
-enum CleanupStep {
-    Page,
-    Claim(Key, HiddenBlobKey),
-    Blob(Key),
-    Row,
 }
 
 /// Compensates the upload records of one page of cleanup rows and deletes their blobs.
@@ -305,6 +192,55 @@ struct CleanupPageOperation {
     rows: VecDeque<(Key, Value)>,
     pass: PagePass,
     step: CleanupStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum CleanupStep {
+    Page,
+    Claim(Key, HiddenBlobKey),
+    Blob(Key),
+    Row,
+}
+
+impl Operation for CleanupPageOperation {
+    type Output = PagePass;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<PagePass> {
+        let after = self.scope.after.take();
+        Ok(Next::Call(page_call(UPLOAD_CLEANUP_KEYSPACE, after)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<PagePass> {
+        match std::mem::replace(&mut self.step, CleanupStep::Row) {
+            CleanupStep::Page => {
+                self.rows = take_page(result, &mut self.pass)?;
+                self.next_row()
+            }
+            CleanupStep::Claim(key, hidden) => self.claimed(key, hidden, result.child()?),
+            CleanupStep::Blob(key) => {
+                if let Err(error) = result.child::<(), MigrationError>()? {
+                    warn!(error = %error, "Failed to delete upload cleanup blob");
+                    self.pass.pending = true;
+                    return self.next_row();
+                }
+                let delete = DeleteRowOperation { key: Some(key) };
+                self.step = CleanupStep::Row;
+                Ok(Next::Call(IoCall::child(delete)))
+            }
+            CleanupStep::Row => {
+                if let Err(error) = result.child::<(), MigrationError>()? {
+                    warn!(error = %error, "Failed to delete upload cleanup row");
+                    self.pass.pending = true;
+                }
+                self.next_row()
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.clock_ms = now_ms;
+    }
 }
 
 impl CleanupPageOperation {
@@ -362,47 +298,6 @@ impl CleanupPageOperation {
     }
 }
 
-impl Operation for CleanupPageOperation {
-    type Output = PagePass;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<PagePass> {
-        let after = self.scope.after.take();
-        Ok(Next::Call(page_call(UPLOAD_CLEANUP_KEYSPACE, after)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<PagePass> {
-        match std::mem::replace(&mut self.step, CleanupStep::Row) {
-            CleanupStep::Page => {
-                self.rows = take_page(result, &mut self.pass)?;
-                self.next_row()
-            }
-            CleanupStep::Claim(key, hidden) => self.claimed(key, hidden, result.child()?),
-            CleanupStep::Blob(key) => {
-                if let Err(error) = result.child::<(), MigrationError>()? {
-                    warn!(error = %error, "Failed to delete upload cleanup blob");
-                    self.pass.pending = true;
-                    return self.next_row();
-                }
-                let delete = DeleteRowOperation { key: Some(key) };
-                self.step = CleanupStep::Row;
-                Ok(Next::Call(IoCall::child(delete)))
-            }
-            CleanupStep::Row => {
-                if let Err(error) = result.child::<(), MigrationError>()? {
-                    warn!(error = %error, "Failed to delete upload cleanup row");
-                    self.pass.pending = true;
-                }
-                self.next_row()
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.clock_ms = now_ms;
-    }
-}
-
 /// Deletes one upload cleanup row; a failure leaves it for a later sweep.
 #[derive(Debug, PartialEq)]
 struct DeleteRowOperation {
@@ -425,13 +320,6 @@ impl Operation for DeleteRowOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum UploadsStep {
-    Page,
-    Claim(HiddenBlobKey),
-    Blob,
-}
-
 /// Claims and deletes the stale RO-Crate uploads of one page.
 #[derive(Debug, PartialEq)]
 struct UploadsPageOperation {
@@ -442,45 +330,11 @@ struct UploadsPageOperation {
     step: UploadsStep,
 }
 
-impl UploadsPageOperation {
-    fn new(scope: PageScope) -> Self {
-        Self {
-            clock_ms: 0,
-            scope,
-            rows: VecDeque::new(),
-            pass: PagePass::default(),
-            step: UploadsStep::Page,
-        }
-    }
-
-    fn next_row(&mut self) -> Turn<PagePass> {
-        while let Some((key, value)) = self.rows.pop_front() {
-            within_budget(self.scope.started_ms, self.clock_ms)?;
-            let record: RoCrateUploadRecord = match postcard::from_bytes(&value) {
-                Ok(record) => record,
-                Err(error) => {
-                    warn!(error = %error, "Failed to decode RO-Crate upload");
-                    continue;
-                }
-            };
-            if key.as_ref() != record.upload_id.to_bytes().as_slice() {
-                warn!("RO-Crate upload key does not match its upload id");
-                self.pass.pending = true;
-                continue;
-            }
-            let hidden = match HiddenBlobKey::try_from(&record.location) {
-                Ok(hidden) => hidden,
-                Err(error) => {
-                    warn!(error = %error, "Invalid RO-Crate upload location");
-                    continue;
-                }
-            };
-            let claim = DeleteUnclaimedOperation::new(record.upload_id, self.scope.now_ms);
-            self.step = UploadsStep::Claim(hidden);
-            return Ok(Next::Call(IoCall::child(claim)));
-        }
-        Ok(Next::Done(std::mem::take(&mut self.pass)))
-    }
+#[derive(Debug, PartialEq)]
+enum UploadsStep {
+    Page,
+    Claim(HiddenBlobKey),
+    Blob,
 }
 
 impl Operation for UploadsPageOperation {
@@ -529,27 +383,45 @@ impl Operation for UploadsPageOperation {
     }
 }
 
-fn upload_is_live(record: &RoCrateUploadRecord, claimed_live: bool, now_ms: u64) -> bool {
-    match record.claimed_by {
-        Some(_) => claimed_live,
-        None => record.expires_at_ms > now_ms,
+impl UploadsPageOperation {
+    fn new(scope: PageScope) -> Self {
+        Self {
+            clock_ms: 0,
+            scope,
+            rows: VecDeque::new(),
+            pass: PagePass::default(),
+            step: UploadsStep::Page,
+        }
     }
-}
 
-fn hidden_is_old(entry: &HiddenBlobEntry, cutoff_ms: u64) -> bool {
-    entry.modified_at.is_some_and(|modified| {
-        modified
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .is_some_and(|time| time.as_millis() as u64 <= cutoff_ms)
-    })
-}
-
-#[derive(Debug, PartialEq)]
-enum HiddenStep {
-    List,
-    Protected(HiddenBlobKey),
-    Blob,
+    fn next_row(&mut self) -> Turn<PagePass> {
+        while let Some((key, value)) = self.rows.pop_front() {
+            within_budget(self.scope.started_ms, self.clock_ms)?;
+            let record: RoCrateUploadRecord = match postcard::from_bytes(&value) {
+                Ok(record) => record,
+                Err(error) => {
+                    warn!(error = %error, "Failed to decode RO-Crate upload");
+                    continue;
+                }
+            };
+            if key.as_ref() != record.upload_id.to_bytes().as_slice() {
+                warn!("RO-Crate upload key does not match its upload id");
+                self.pass.pending = true;
+                continue;
+            }
+            let hidden = match HiddenBlobKey::try_from(&record.location) {
+                Ok(hidden) => hidden,
+                Err(error) => {
+                    warn!(error = %error, "Invalid RO-Crate upload location");
+                    continue;
+                }
+            };
+            let claim = DeleteUnclaimedOperation::new(record.upload_id, self.scope.now_ms);
+            self.step = UploadsStep::Claim(hidden);
+            return Ok(Next::Call(IoCall::child(claim)));
+        }
+        Ok(Next::Done(std::mem::take(&mut self.pass)))
+    }
 }
 
 /// Deletes the old hidden blobs of one listing page that nothing protects.
@@ -560,6 +432,59 @@ struct HiddenPageOperation {
     entries: VecDeque<HiddenBlobEntry>,
     pass: PagePass,
     step: HiddenStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum HiddenStep {
+    List,
+    Protected(HiddenBlobKey),
+    Blob,
+}
+
+impl Operation for HiddenPageOperation {
+    type Output = PagePass;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<PagePass> {
+        let list = BlobEffect::ListHidden {
+            namespace: None,
+            cursor: self.scope.after.take(),
+        };
+        Ok(Next::Call(Effect::blob(list).into()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<PagePass> {
+        match std::mem::replace(&mut self.step, HiddenStep::Blob) {
+            HiddenStep::List => self.listed(result.event()?),
+            HiddenStep::Protected(key) => match result.child::<bool, MigrationError>()? {
+                Ok(true) => self.next_entry(),
+                Ok(false) => {
+                    let delete = DeleteHiddenOperation::of_key(key);
+                    self.step = HiddenStep::Blob;
+                    Ok(Next::Call(IoCall::child(delete)))
+                }
+                Err(error) => {
+                    warn!(error = %error, "Failed to validate hidden blob ownership");
+                    self.pass.pending = true;
+                    self.next_entry()
+                }
+            },
+            HiddenStep::Blob => {
+                match result.child::<(), MigrationError>()? {
+                    Ok(()) => self.pass.deleted = self.pass.deleted.saturating_add(1),
+                    Err(error) => {
+                        warn!(error = %error, "Failed to delete hidden orphan");
+                        self.pass.pending = true;
+                    }
+                }
+                self.next_entry()
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.clock_ms = now_ms;
+    }
 }
 
 impl HiddenPageOperation {
@@ -612,88 +537,13 @@ impl HiddenPageOperation {
     }
 }
 
-impl Operation for HiddenPageOperation {
-    type Output = PagePass;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<PagePass> {
-        let list = BlobEffect::ListHidden {
-            namespace: None,
-            cursor: self.scope.after.take(),
-        };
-        Ok(Next::Call(Effect::blob(list).into()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<PagePass> {
-        match std::mem::replace(&mut self.step, HiddenStep::Blob) {
-            HiddenStep::List => self.listed(result.event()?),
-            HiddenStep::Protected(key) => match result.child::<bool, MigrationError>()? {
-                Ok(true) => self.next_entry(),
-                Ok(false) => {
-                    let delete = DeleteHiddenOperation::of_key(key);
-                    self.step = HiddenStep::Blob;
-                    Ok(Next::Call(IoCall::child(delete)))
-                }
-                Err(error) => {
-                    warn!(error = %error, "Failed to validate hidden blob ownership");
-                    self.pass.pending = true;
-                    self.next_entry()
-                }
-            },
-            HiddenStep::Blob => {
-                match result.child::<(), MigrationError>()? {
-                    Ok(()) => self.pass.deleted = self.pass.deleted.saturating_add(1),
-                    Err(error) => {
-                        warn!(error = %error, "Failed to delete hidden orphan");
-                        self.pass.pending = true;
-                    }
-                }
-                self.next_entry()
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.clock_ms = now_ms;
-    }
-}
-
-fn job_row(value: &[u8]) -> Result<JobRecord, MigrationError> {
-    if value.len() > MAX_JOB_BYTES {
-        return Err(MigrationError::Failed(
-            "job record exceeds limit".to_string(),
-        ));
-    }
-    JobRecord::from_bytes(value).map_err(failed)
-}
-
-/// Whether a stored job row keeps an RO-Crate job running.
-fn job_live(value: Option<Value>) -> Result<bool, MigrationError> {
-    let Some(value) = value else {
-        return Ok(false);
-    };
-    let record = job_row(&value)?;
-    Ok(!record.state.is_terminal() && record.payload.is_rocrate())
-}
-
-/// The row a kept copy's name points at: set and version id for an attachment, the hex BLAKE3
-/// for a cache entry.
-fn kept_row(key: &HiddenBlobKey, namespace: Ulid) -> Option<(&'static str, Vec<u8>)> {
-    let name = std::path::Path::new(&key.backend_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.rsplit_once('_'))
-        .map(|(name, _)| name)?;
-    if namespace == ATTACHMENT_NAMESPACE {
-        let (set, version) = name.split_once('-')?;
-        let (set, version) = (
-            Ulid::from_string(set).ok()?,
-            Ulid::from_string(version).ok()?,
-        );
-        return Some((ATTACHMENT_KEYSPACE, attachment_key(set, version)));
-    }
-    let blake3 = hex::decode(name).ok().filter(|blake3| blake3.len() == 32)?;
-    Some((CACHE_ENTRY_KEYSPACE, blake3))
+/// Whether something still needs a hidden blob: a kept copy's row, a live upload or a job.
+#[derive(Debug, PartialEq)]
+struct IsProtectedOperation {
+    key: HiddenBlobKey,
+    now_ms: u64,
+    namespace: Option<Ulid>,
+    step: ProtectStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -706,13 +556,44 @@ enum ProtectStep {
     Job,
 }
 
-/// Whether something still needs a hidden blob: a kept copy's row, a live upload or a job.
-#[derive(Debug, PartialEq)]
-struct IsProtectedOperation {
-    key: HiddenBlobKey,
-    now_ms: u64,
-    namespace: Option<Ulid>,
-    step: ProtectStep,
+impl Operation for IsProtectedOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<bool> {
+        let namespace = self.key.namespace()?;
+        self.namespace = Some(namespace);
+        if namespace == ATTACHMENT_NAMESPACE || namespace == CACHE_NAMESPACE {
+            // An evicted copy a read still holds stays until the read ends.
+            self.step = ProtectStep::Held(namespace);
+            let held = crate::distribution::held::held_call(&self.key.backend_path);
+            return Ok(Next::Call(held));
+        }
+        let key = namespace.to_bytes().to_vec();
+        Ok(Next::Call(read_row(ROCRATE_UPLOAD_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match std::mem::replace(&mut self.step, ProtectStep::Job) {
+            ProtectStep::Held(namespace) => {
+                if crate::distribution::held::held_answer(result)? {
+                    return Ok(Next::Done(true));
+                }
+                let Some((key_space, row_key)) = kept_row(&self.key, namespace) else {
+                    return Ok(Next::Done(false));
+                };
+                self.step = ProtectStep::Kept(namespace == ATTACHMENT_NAMESPACE);
+                Ok(Next::Call(read_row(key_space, row_key)))
+            }
+            ProtectStep::Kept(attachment) => self.kept_read(attachment, result.value()?),
+            ProtectStep::Upload => self.upload_read(result.value()?),
+            ProtectStep::UploadJob(record) => {
+                let claimed = job_live(result.value()?)?;
+                self.upload_checked(&record, claimed)
+            }
+            ProtectStep::Job => self.job_read(result.value()?),
+        }
+    }
 }
 
 impl IsProtectedOperation {
@@ -795,60 +676,6 @@ impl IsProtectedOperation {
     }
 }
 
-impl Operation for IsProtectedOperation {
-    type Output = bool;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<bool> {
-        let namespace = self.key.namespace()?;
-        self.namespace = Some(namespace);
-        if namespace == ATTACHMENT_NAMESPACE || namespace == CACHE_NAMESPACE {
-            // An evicted copy a read still holds stays until the read ends.
-            self.step = ProtectStep::Held(namespace);
-            let held = crate::distribution::held::held_call(&self.key.backend_path);
-            return Ok(Next::Call(held));
-        }
-        let key = namespace.to_bytes().to_vec();
-        Ok(Next::Call(read_row(ROCRATE_UPLOAD_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<bool> {
-        match std::mem::replace(&mut self.step, ProtectStep::Job) {
-            ProtectStep::Held(namespace) => {
-                if crate::distribution::held::held_answer(result)? {
-                    return Ok(Next::Done(true));
-                }
-                let Some((key_space, row_key)) = kept_row(&self.key, namespace) else {
-                    return Ok(Next::Done(false));
-                };
-                self.step = ProtectStep::Kept(namespace == ATTACHMENT_NAMESPACE);
-                Ok(Next::Call(read_row(key_space, row_key)))
-            }
-            ProtectStep::Kept(attachment) => self.kept_read(attachment, result.value()?),
-            ProtectStep::Upload => self.upload_read(result.value()?),
-            ProtectStep::UploadJob(record) => {
-                let claimed = job_live(result.value()?)?;
-                self.upload_checked(&record, claimed)
-            }
-            ProtectStep::Job => self.job_read(result.value()?),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordCleanup {
-    Missing,
-    Protected,
-    Deleted,
-}
-
-#[derive(Debug, PartialEq)]
-enum ClaimStep {
-    Record,
-    Job(Box<RoCrateUploadRecord>),
-    Deleted,
-}
-
 /// Removes an upload record nothing claims any more, in one transaction with its check.
 #[derive(Debug, PartialEq)]
 struct DeleteUnclaimedOperation {
@@ -857,27 +684,11 @@ struct DeleteUnclaimedOperation {
     step: ClaimStep,
 }
 
-impl DeleteUnclaimedOperation {
-    fn new(upload_id: Ulid, now_ms: u64) -> Self {
-        Self {
-            upload_id,
-            now_ms,
-            step: ClaimStep::Record,
-        }
-    }
-
-    fn row_key(&self) -> Key {
-        self.upload_id.to_bytes().to_vec().into()
-    }
-
-    fn decide(&mut self, record: &RoCrateUploadRecord, claimed: bool) -> Turn<RecordCleanup> {
-        if upload_is_live(record, claimed, self.now_ms) {
-            return Ok(Next::Done(RecordCleanup::Protected));
-        }
-        self.step = ClaimStep::Deleted;
-        let row = (ROCRATE_UPLOAD_KEYSPACE, self.row_key());
-        Ok(Next::Call(IoCall::Delete(vec![row])))
-    }
+#[derive(Debug, PartialEq)]
+enum ClaimStep {
+    Record,
+    Job(Box<RoCrateUploadRecord>),
+    Deleted,
 }
 
 impl Operation for DeleteUnclaimedOperation {
@@ -921,6 +732,195 @@ impl Operation for DeleteUnclaimedOperation {
             }
         }
     }
+}
+
+impl DeleteUnclaimedOperation {
+    fn new(upload_id: Ulid, now_ms: u64) -> Self {
+        Self {
+            upload_id,
+            now_ms,
+            step: ClaimStep::Record,
+        }
+    }
+
+    fn row_key(&self) -> Key {
+        self.upload_id.to_bytes().to_vec().into()
+    }
+
+    fn decide(&mut self, record: &RoCrateUploadRecord, claimed: bool) -> Turn<RecordCleanup> {
+        if upload_is_live(record, claimed, self.now_ms) {
+            return Ok(Next::Done(RecordCleanup::Protected));
+        }
+        self.step = ClaimStep::Deleted;
+        let row = (ROCRATE_UPLOAD_KEYSPACE, self.row_key());
+        Ok(Next::Call(IoCall::Delete(vec![row])))
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct SweepCursor {
+    phase: SweepPhase,
+    start_after: Option<Vec<u8>>,
+}
+
+impl Default for SweepCursor {
+    fn default() -> Self {
+        Self {
+            phase: SweepPhase::Cleanup,
+            start_after: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+enum SweepPhase {
+    Cleanup,
+    Uploads,
+    Hidden,
+}
+
+/// Where one sweep page starts and the clock it runs on.
+#[derive(Debug, PartialEq)]
+struct PageScope {
+    after: Option<Vec<u8>>,
+    now_ms: u64,
+    started_ms: u64,
+}
+
+/// What one sweep page did.
+#[derive(Debug, Default, PartialEq)]
+struct PagePass {
+    deleted: usize,
+    /// Rows stayed that a later run must look at again.
+    pending: bool,
+    /// Where the next page of this phase starts; `None` after the last one.
+    next: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecordCleanup {
+    Missing,
+    Protected,
+    Deleted,
+}
+
+fn decode_cursor(value: Option<Value>) -> Result<SweepCursor, MigrationError> {
+    match value {
+        Some(value) => postcard::from_bytes(value.as_ref()).map_err(failed),
+        None => Ok(SweepCursor::default()),
+    }
+}
+
+/// Ends a sweep that used up its time at `now_ms`; the next one goes on from the stored cursor.
+fn within_budget(started_ms: u64, now_ms: u64) -> Result<(), MigrationError> {
+    let spent = now_ms.saturating_sub(started_ms);
+    if spent >= SWEEP_BUDGET.as_millis() as u64 {
+        return Err(MigrationError::Failed(
+            "hidden sweep budget exhausted".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn page_call(space: &'static str, after: Option<Vec<u8>>) -> IoCall {
+    IoCall::Page {
+        space,
+        prefix: Key::from(Vec::new()),
+        after: after.map(Into::into),
+        limit: SWEEP_PAGE_SIZE,
+    }
+}
+
+fn delete_call(key: HiddenBlobKey) -> IoCall {
+    Effect::blob(BlobEffect::DeleteHidden { key }).into()
+}
+
+/// Takes the answer of a hidden blob delete.
+fn hidden_deleted(event: Event) -> Result<(), MigrationError> {
+    match event.into_blob() {
+        Ok(BlobEvent::HiddenDeleted) => Ok(()),
+        Ok(BlobEvent::Error(BlobError::HandleMissing)) => Err(no_blob_handle()),
+        Ok(BlobEvent::Error(error)) => Err(failed(error)),
+        Ok(other) => Err(MigrationError::Failed(format!(
+            "unexpected hidden blob delete event: {}",
+            other.label()
+        ))),
+        Err(other) => Err(MigrationError::Failed(format!(
+            "unexpected hidden blob delete event: {}",
+            other.label()
+        ))),
+    }
+}
+
+fn no_blob_handle() -> MigrationError {
+    MigrationError::Failed("blob handle unavailable".to_string())
+}
+
+fn take_page(
+    result: IoResult,
+    pass: &mut PagePass,
+) -> Result<VecDeque<(Key, Value)>, MigrationError> {
+    let (rows, next) = result.page()?;
+    pass.next = next.map(|key| key.to_vec());
+    Ok(rows.into())
+}
+
+fn upload_is_live(record: &RoCrateUploadRecord, claimed_live: bool, now_ms: u64) -> bool {
+    match record.claimed_by {
+        Some(_) => claimed_live,
+        None => record.expires_at_ms > now_ms,
+    }
+}
+
+fn hidden_is_old(entry: &HiddenBlobEntry, cutoff_ms: u64) -> bool {
+    entry.modified_at.is_some_and(|modified| {
+        modified
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .is_some_and(|time| time.as_millis() as u64 <= cutoff_ms)
+    })
+}
+
+/// Whether a stored job row keeps an RO-Crate job running.
+fn job_live(value: Option<Value>) -> Result<bool, MigrationError> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    let record = job_row(&value)?;
+    Ok(!record.state.is_terminal() && record.payload.is_rocrate())
+}
+
+fn job_row(value: &[u8]) -> Result<JobRecord, MigrationError> {
+    if value.len() > MAX_JOB_BYTES {
+        return Err(MigrationError::Failed(
+            "job record exceeds limit".to_string(),
+        ));
+    }
+    JobRecord::from_bytes(value).map_err(failed)
+}
+
+/// The row a kept copy's name points at: set and version id for an attachment, the hex BLAKE3
+/// for a cache entry.
+fn kept_row(key: &HiddenBlobKey, namespace: Ulid) -> Option<(&'static str, Vec<u8>)> {
+    let name = std::path::Path::new(&key.backend_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('_'))
+        .map(|(name, _)| name)?;
+    if namespace == ATTACHMENT_NAMESPACE {
+        let (set, version) = name.split_once('-')?;
+        let (set, version) = (
+            Ulid::from_string(set).ok()?,
+            Ulid::from_string(version).ok()?,
+        );
+        return Some((ATTACHMENT_KEYSPACE, attachment_key(set, version)));
+    }
+    let blake3 = hex::decode(name).ok().filter(|blake3| blake3.len() == 32)?;
+    Some((CACHE_ENTRY_KEYSPACE, blake3))
+}
+
+fn failed(error: impl std::fmt::Display) -> MigrationError {
+    MigrationError::failed(error)
 }
 
 #[cfg(test)]
