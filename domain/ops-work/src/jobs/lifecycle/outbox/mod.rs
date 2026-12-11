@@ -91,6 +91,48 @@ enum Answers {
     Unavailable,
 }
 
+impl Operation for PublishRecordOperation {
+    type Output = PublishOutcome;
+    type Error = LifecycleError;
+
+    fn first(&mut self) -> Result<Next<PublishOutcome>, LifecycleError> {
+        Ok(Next::Call(IoCall::Read(vec![(
+            FAMILY_OUTBOX_KEYSPACE,
+            self.row_key(),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PublishOutcome>, LifecycleError> {
+        match result {
+            IoResult::Values(values) => {
+                let Some(Some(value)) = values.into_iter().next() else {
+                    return Ok(Next::Done(PublishOutcome::Cleared));
+                };
+                let mut entry = from_bytes::<OutboxEntry>(&value)?;
+                entry
+                    .delivered
+                    .retain(|holder| self.config.holders.contains(holder));
+                self.entry = entry;
+                self.offer()
+            }
+            IoResult::Group(GroupEvent::Finished { results }) => match self.answers(results) {
+                Answers::Published(holders) => self.delivered_to(holders),
+                Answers::Rejected(holder, reason) => self.rejected(holder, reason),
+                Answers::Unavailable => {
+                    debug!("No family holder accepted the record yet");
+                    self.store()
+                }
+            },
+            IoResult::Done => Ok(Next::Done(self.outcome())),
+            _ => Err(LifecycleError::UnexpectedEvent {
+                state: "publish".to_string(),
+                expected: "outbox row, holder answers or a write",
+                got: "another result",
+            }),
+        }
+    }
+}
+
 impl PublishRecordOperation {
     pub fn new(config: PublishRecordConfig) -> Self {
         Self {
@@ -302,48 +344,6 @@ impl PublishRecordOperation {
             return Ok(self.clear());
         }
         self.store()
-    }
-}
-
-impl Operation for PublishRecordOperation {
-    type Output = PublishOutcome;
-    type Error = LifecycleError;
-
-    fn first(&mut self) -> Result<Next<PublishOutcome>, LifecycleError> {
-        Ok(Next::Call(IoCall::Read(vec![(
-            FAMILY_OUTBOX_KEYSPACE,
-            self.row_key(),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PublishOutcome>, LifecycleError> {
-        match result {
-            IoResult::Values(values) => {
-                let Some(Some(value)) = values.into_iter().next() else {
-                    return Ok(Next::Done(PublishOutcome::Cleared));
-                };
-                let mut entry = from_bytes::<OutboxEntry>(&value)?;
-                entry
-                    .delivered
-                    .retain(|holder| self.config.holders.contains(holder));
-                self.entry = entry;
-                self.offer()
-            }
-            IoResult::Group(GroupEvent::Finished { results }) => match self.answers(results) {
-                Answers::Published(holders) => self.delivered_to(holders),
-                Answers::Rejected(holder, reason) => self.rejected(holder, reason),
-                Answers::Unavailable => {
-                    debug!("No family holder accepted the record yet");
-                    self.store()
-                }
-            },
-            IoResult::Done => Ok(Next::Done(self.outcome())),
-            _ => Err(LifecycleError::UnexpectedEvent {
-                state: "publish".to_string(),
-                expected: "outbox row, holder answers or a write",
-                got: "another result",
-            }),
-        }
     }
 }
 
