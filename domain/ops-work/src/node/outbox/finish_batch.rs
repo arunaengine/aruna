@@ -37,18 +37,6 @@ pub struct FinishedBatch {
     pub lost: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum FinishStep {
-    Usage,
-    Interest,
-    Mail,
-    Settle,
-    Lineage,
-    Delete,
-}
-
-type FinishTurn = Result<Next<FinishedBatch>, IoError>;
-
 /// Finishes one sub-batch from the answer its sync got. A failed sync, unsettled follow-ups or a
 /// failed delete leave the records for a retry; a failed refresh is only logged.
 #[derive(Debug, PartialEq)]
@@ -71,8 +59,112 @@ pub struct FinishBatchOperation {
     now_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FinishStep {
+    Usage,
+    Interest,
+    Mail,
+    Settle,
+    Lineage,
+    Delete,
+}
+
+type FinishTurn = Result<Next<FinishedBatch>, IoError>;
+
 /// A record key with the digest of the row as read, or none when its lineage moved.
 type HeldRow = (Vec<u8>, Option<[u8; 32]>);
+
+impl Operation for FinishBatchOperation {
+    type Output = FinishedBatch;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> FinishTurn {
+        let task_id = TaskKey::DrainSyncOutbox;
+        let targets = match self.synced.take() {
+            Some(Event::Net(NetEvent::DocumentSync(DocumentNetEvent::DocumentsReconciled {
+                targets,
+                ..
+            }))) => targets,
+            Some(Event::Net(NetEvent::DocumentSync(DocumentNetEvent::Error { error, .. }))) => {
+                warn!(task_id = ?task_id, error = %error, "Failed to sync document batch");
+                return self.retry_lineages();
+            }
+            Some(Event::Net(NetEvent::Error(error))) => {
+                warn!(task_id = ?task_id, error = ?error, "Failed to sync document batch");
+                return self.retry_lineages();
+            }
+            other => {
+                warn!(task_id = ?task_id, event = ?other, "Unexpected document sync batch result");
+                return self.retry_lineages();
+            }
+        };
+        self.refresh = targets.clone();
+        self.refresh.append(&mut self.requested);
+        self.applied = targets;
+        match self.serving {
+            Some((node_id, realm_id)) => {
+                let (refresh, generation) = (&self.refresh, self.generation);
+                let usage =
+                    RefreshUsageOperation::new(node_id, Some(realm_id), refresh, generation);
+                self.ask(FinishStep::Usage, usage)
+            }
+            None => self.mail(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> FinishTurn {
+        match self.step {
+            FinishStep::Usage => {
+                if let Err(error) = result.child::<(), RefreshUsageError>()? {
+                    warn!(%error, "Realm usage refresh stopped after an outbox drain");
+                }
+                self.interest()
+            }
+            FinishStep::Interest => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(%error, "Watch interest refresh stopped after an outbox drain");
+                }
+                self.mail()
+            }
+            FinishStep::Mail => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(%error, "Mail settings refresh stopped after an outbox drain");
+                }
+                // Each apply stored its metadata follow-up with it, and the applied drain owns it;
+                // the records stay for a rerun while its leftover work has no armed timer.
+                self.ask(FinishStep::Settle, SettleAppliedOperation::new())
+            }
+            FinishStep::Settle => {
+                self.finished.outcome.project_elapsed = self.elapsed();
+                let settled = result.child::<bool, IoError>()?.unwrap_or_else(|error| {
+                    warn!(%error, "Queued follow-ups of a document sync were not settled");
+                    false
+                });
+                if !settled {
+                    let task_id = TaskKey::DrainSyncOutbox;
+                    warn!(task_id = ?task_id, "Metadata follow-ups of an outbox drain wait");
+                    return self.retry_lineages();
+                }
+                self.check_lineages()
+            }
+            FinishStep::Lineage => {
+                let rows = self.held_rows(result)?;
+                match self.retrying {
+                    true => self.done(),
+                    false => self.delete(rows),
+                }
+            }
+            FinishStep::Delete => {
+                let deleted = result.child::<Vec<Vec<u8>>, ApplyError>()?;
+                self.deleted(deleted)
+            }
+        }
+    }
+}
 
 impl FinishBatchOperation {
     /// Finishes the sub-batch of `record_keys` that asked for `requested` targets, from the event
@@ -240,98 +332,6 @@ impl FinishBatchOperation {
             output: std::mem::take(&mut self.finished),
             calls: vec![changed],
         })
-    }
-}
-
-impl Operation for FinishBatchOperation {
-    type Output = FinishedBatch;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> FinishTurn {
-        let task_id = TaskKey::DrainSyncOutbox;
-        let targets = match self.synced.take() {
-            Some(Event::Net(NetEvent::DocumentSync(DocumentNetEvent::DocumentsReconciled {
-                targets,
-                ..
-            }))) => targets,
-            Some(Event::Net(NetEvent::DocumentSync(DocumentNetEvent::Error { error, .. }))) => {
-                warn!(task_id = ?task_id, error = %error, "Failed to sync document batch");
-                return self.retry_lineages();
-            }
-            Some(Event::Net(NetEvent::Error(error))) => {
-                warn!(task_id = ?task_id, error = ?error, "Failed to sync document batch");
-                return self.retry_lineages();
-            }
-            other => {
-                warn!(task_id = ?task_id, event = ?other, "Unexpected document sync batch result");
-                return self.retry_lineages();
-            }
-        };
-        self.refresh = targets.clone();
-        self.refresh.append(&mut self.requested);
-        self.applied = targets;
-        match self.serving {
-            Some((node_id, realm_id)) => {
-                let (refresh, generation) = (&self.refresh, self.generation);
-                let usage =
-                    RefreshUsageOperation::new(node_id, Some(realm_id), refresh, generation);
-                self.ask(FinishStep::Usage, usage)
-            }
-            None => self.mail(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> FinishTurn {
-        match self.step {
-            FinishStep::Usage => {
-                if let Err(error) = result.child::<(), RefreshUsageError>()? {
-                    warn!(%error, "Realm usage refresh stopped after an outbox drain");
-                }
-                self.interest()
-            }
-            FinishStep::Interest => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(%error, "Watch interest refresh stopped after an outbox drain");
-                }
-                self.mail()
-            }
-            FinishStep::Mail => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(%error, "Mail settings refresh stopped after an outbox drain");
-                }
-                // Each apply stored its metadata follow-up with it, and the applied drain owns it;
-                // the records stay for a rerun while its leftover work has no armed timer.
-                self.ask(FinishStep::Settle, SettleAppliedOperation::new())
-            }
-            FinishStep::Settle => {
-                self.finished.outcome.project_elapsed = self.elapsed();
-                let settled = result.child::<bool, IoError>()?.unwrap_or_else(|error| {
-                    warn!(%error, "Queued follow-ups of a document sync were not settled");
-                    false
-                });
-                if !settled {
-                    let task_id = TaskKey::DrainSyncOutbox;
-                    warn!(task_id = ?task_id, "Metadata follow-ups of an outbox drain wait");
-                    return self.retry_lineages();
-                }
-                self.check_lineages()
-            }
-            FinishStep::Lineage => {
-                let rows = self.held_rows(result)?;
-                match self.retrying {
-                    true => self.done(),
-                    false => self.delete(rows),
-                }
-            }
-            FinishStep::Delete => {
-                let deleted = result.child::<Vec<Vec<u8>>, ApplyError>()?;
-                self.deleted(deleted)
-            }
-        }
     }
 }
 
