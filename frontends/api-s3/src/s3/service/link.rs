@@ -238,33 +238,6 @@ impl ArunaS3Service {
     }
 }
 
-/// Where a version listing stands among hidden versions: its markers, and a common prefix whose
-/// shown version is still sought, with that search's own markers.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct VersionCursor {
-    pub(super) key_marker: Option<String>,
-    pub(super) version_marker: Option<ulid::Ulid>,
-    pub(super) pending: Option<(String, Option<String>, Option<ulid::Ulid>)>,
-}
-
-/// The key an item sorts by and the markers that resume after it.
-fn item_marker(item: &ListVersionsItem) -> (String, Option<ulid::Ulid>) {
-    match item {
-        ListVersionsItem::Version {
-            key, version_id, ..
-        }
-        | ListVersionsItem::DeleteMarker {
-            key, version_id, ..
-        } => (key.clone(), Some(*version_id)),
-    }
-}
-
-enum VersionProbe {
-    Shown,
-    Empty,
-    Stopped(VersionCursor),
-}
-
 impl ArunaS3Service {
     /// Whether a listed version may show: every one but a link the reader may not follow.
     async fn version_shows(&self, caller: &LinkCaller, item: &ListVersionsItem) -> S3Result<bool> {
@@ -483,5 +456,32 @@ impl ArunaS3Service {
                 }
             }
         }
+    }
+}
+
+/// Where a version listing stands among hidden versions: its markers, and a common prefix whose
+/// shown version is still sought, with that search's own markers.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct VersionCursor {
+    pub(super) key_marker: Option<String>,
+    pub(super) version_marker: Option<ulid::Ulid>,
+    pub(super) pending: Option<(String, Option<String>, Option<ulid::Ulid>)>,
+}
+
+enum VersionProbe {
+    Shown,
+    Empty,
+    Stopped(VersionCursor),
+}
+
+/// The key an item sorts by and the markers that resume after it.
+fn item_marker(item: &ListVersionsItem) -> (String, Option<ulid::Ulid>) {
+    match item {
+        ListVersionsItem::Version {
+            key, version_id, ..
+        }
+        | ListVersionsItem::DeleteMarker {
+            key, version_id, ..
+        } => (key.clone(), Some(*version_id)),
     }
 }
