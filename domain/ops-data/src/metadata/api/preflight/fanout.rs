@@ -44,84 +44,16 @@ use aruna_core::metadata::api::{
 };
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 
-/// How the preflight fanout asks each node, deeper for nodes a cursor resumes.
+/// One page of a reference preflight across the realm, or on this node in local mode.
 #[derive(Debug, PartialEq)]
-struct PreflightCalls {
+pub struct ReferencesPreflightOperation {
     realm_id: RealmId,
-    auth: AuthContext,
-    auth_token: Option<AuthToken>,
-    targets: Vec<MetadataResolvedTarget>,
-    s3_endpoint: Option<String>,
-    resume: HashMap<NodeId, u32>,
-    page_size: usize,
-}
-
-impl PreflightCalls {
-    fn request(&self, node: NodeId) -> ReferenceNodeRequest {
-        let limit = resume_fetch_limit(&self.resume, node, self.page_size, MAX_PAGINATION_DEPTH);
-        ReferenceNodeRequest {
-            targets: self.targets.clone(),
-            limit,
-        }
-    }
-}
-
-impl NodeCalls for PreflightCalls {
-    type Part = ReferenceNodeExecution;
-
-    fn local(&self, node: NodeId) -> Effect {
-        let local = references_preflight_local(
-            (self.realm_id, node),
-            Some(self.auth.clone()),
-            self.request(node),
-            self.s3_endpoint.clone(),
-        );
-        Effect::SubOperation(boxed_suboperation(local, |result| {
-            Event::Child(ChildOutcome::new(result))
-        }))
-    }
-
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
-        let message = MetadataTransportMessage::ReferencePreflight {
-            auth_token: self.auth_token.clone(),
-            request: Box::new(self.request(node)),
-        };
-        peer_request(node, &message, timeout)
-    }
-
-    fn read(
-        &self,
-        node: NodeId,
-        local: bool,
-        event: Event,
-    ) -> Result<ReferenceNodeExecution, MetadataReadError> {
-        if local {
-            let Event::Child(outcome) = event else {
-                return Err(MetadataReadError::Unavailable);
-            };
-            let part = outcome.take::<ReferenceNodeExecution, MetadataApiError>();
-            return part
-                .ok_or(MetadataReadError::Unavailable)?
-                .map_err(read_error);
-        }
-        match peer_answer(node, event)? {
-            MetadataTransportMessage::ReferencePreflightResults { result } => {
-                result.map(|part| *part)
-            }
-            _ => Err(MetadataReadError::Unavailable),
-        }
-    }
-
-    fn record(&self, span: &Span, result: &Result<ReferenceNodeExecution, MetadataReadError>) {
-        record_preflight_node(span, result);
-    }
-}
-
-/// A page waiting for its cursor signature.
-#[derive(Debug, PartialEq)]
-struct Unsigned {
-    execution: ReferenceExecution,
-    cursor: SearchCursor,
+    local_node: NodeId,
+    request: Option<ReferenceRequest>,
+    plan: Option<PreflightPlan>,
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+    stage: PreflightStage,
 }
 
 #[derive(Debug, PartialEq)]
@@ -133,16 +65,11 @@ enum PreflightStage {
     Sign(Box<Unsigned>),
 }
 
-/// One page of a reference preflight across the realm, or on this node in local mode.
+/// A page waiting for its cursor signature.
 #[derive(Debug, PartialEq)]
-pub struct ReferencesPreflightOperation {
-    realm_id: RealmId,
-    local_node: NodeId,
-    request: Option<ReferenceRequest>,
-    plan: Option<PreflightPlan>,
-    deadline_ms: Option<u64>,
-    now_ms: u64,
-    stage: PreflightStage,
+struct Unsigned {
+    execution: ReferenceExecution,
+    cursor: SearchCursor,
 }
 
 /// The preflight a caller asked for.
@@ -163,6 +90,85 @@ pub fn references_preflight(
 }
 
 type PreflightTurn = Result<Next<ReferenceExecution>, MetadataApiError>;
+
+impl Operation for ReferencesPreflightOperation {
+    type Output = ReferenceExecution;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
+        self.deadline_ms
+            .get_or_insert(now_ms.saturating_add(budget));
+    }
+
+    fn first(&mut self) -> PreflightTurn {
+        let request = (self.request.take())
+            .ok_or_else(|| MetadataApiError::Internal("preflight already started".to_string()))?;
+        let (plan, target) = plan_preflight_request(self.realm_id, request)?;
+        let node = (self.realm_id, self.local_node);
+        let endpoint = plan.s3_endpoint.clone();
+        let resolve = ResolveTargetsOperation::new(node, plan.auth.clone(), target, endpoint);
+        self.plan = Some(plan);
+        self.stage = PreflightStage::Targets;
+        Ok(Next::Call(IoCall::child(resolve)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PreflightTurn {
+        match std::mem::replace(&mut self.stage, PreflightStage::Start) {
+            PreflightStage::Start => Err(MetadataApiError::Internal(
+                "preflight not started".to_string(),
+            )),
+            PreflightStage::Targets => {
+                let resolved = result.child::<ResolvedPreflightTargets, MetadataApiError>()??;
+                self.resolved(resolved)
+            }
+            PreflightStage::Discovery(resolved) => {
+                let discovery = discovery_answer(result, self.local_node);
+                let fingerprint = preflight_fingerprint(&resolved.targets, self.plan()?.mode);
+                let (signers, discovery) = cursor_signers(discovery, self.local_node, &fingerprint);
+                self.resumed(resolved, signers, Some(discovery))
+            }
+            PreflightStage::Fanout(resolved, cursor) => {
+                let (parts, stats) =
+                    result.child::<FanoutParts<ReferenceNodeExecution>, MetadataApiError>()??;
+                let plan = self.plan()?;
+                let (execution, next) = assemble_preflight_execution(
+                    self.local_node,
+                    resolved,
+                    plan,
+                    cursor,
+                    parts,
+                    stats,
+                )?;
+                let Some(cursor) = next else {
+                    return Ok(Next::Done(execution));
+                };
+                let bytes = (cursor.signing_bytes(SEARCH_CURSOR_CONTEXT))
+                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
+                self.stage = PreflightStage::Sign(Box::new(Unsigned { execution, cursor }));
+                let sign = Effect::Net(NetEffect::CursorSign(bytes));
+                Ok(Next::Call(IoCall::Effect(Box::new(sign))))
+            }
+            PreflightStage::Sign(unsigned) => {
+                let Ok(Event::Net(NetEvent::CursorSigned(Some(signature)))) = result.event() else {
+                    return Err(MetadataApiError::Internal(
+                        "net handle unavailable for preflight cursor signing".to_string(),
+                    ));
+                };
+                let Unsigned {
+                    mut execution,
+                    mut cursor,
+                } = *unsigned;
+                cursor.signature = signature;
+                let encoded = (cursor.encode())
+                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
+                execution.next_cursor = Some(encoded);
+                Ok(Next::Done(execution))
+            }
+        }
+    }
+}
 
 impl ReferencesPreflightOperation {
     fn plan(&self) -> Result<&PreflightPlan, MetadataApiError> {
@@ -266,82 +272,76 @@ impl ReferencesPreflightOperation {
     }
 }
 
-impl Operation for ReferencesPreflightOperation {
-    type Output = ReferenceExecution;
-    type Error = MetadataApiError;
+/// How the preflight fanout asks each node, deeper for nodes a cursor resumes.
+#[derive(Debug, PartialEq)]
+struct PreflightCalls {
+    realm_id: RealmId,
+    auth: AuthContext,
+    auth_token: Option<AuthToken>,
+    targets: Vec<MetadataResolvedTarget>,
+    s3_endpoint: Option<String>,
+    resume: HashMap<NodeId, u32>,
+    page_size: usize,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
-        self.deadline_ms
-            .get_or_insert(now_ms.saturating_add(budget));
-    }
-
-    fn first(&mut self) -> PreflightTurn {
-        let request = (self.request.take())
-            .ok_or_else(|| MetadataApiError::Internal("preflight already started".to_string()))?;
-        let (plan, target) = plan_preflight_request(self.realm_id, request)?;
-        let node = (self.realm_id, self.local_node);
-        let endpoint = plan.s3_endpoint.clone();
-        let resolve = ResolveTargetsOperation::new(node, plan.auth.clone(), target, endpoint);
-        self.plan = Some(plan);
-        self.stage = PreflightStage::Targets;
-        Ok(Next::Call(IoCall::child(resolve)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PreflightTurn {
-        match std::mem::replace(&mut self.stage, PreflightStage::Start) {
-            PreflightStage::Start => Err(MetadataApiError::Internal(
-                "preflight not started".to_string(),
-            )),
-            PreflightStage::Targets => {
-                let resolved = result.child::<ResolvedPreflightTargets, MetadataApiError>()??;
-                self.resolved(resolved)
-            }
-            PreflightStage::Discovery(resolved) => {
-                let discovery = discovery_answer(result, self.local_node);
-                let fingerprint = preflight_fingerprint(&resolved.targets, self.plan()?.mode);
-                let (signers, discovery) = cursor_signers(discovery, self.local_node, &fingerprint);
-                self.resumed(resolved, signers, Some(discovery))
-            }
-            PreflightStage::Fanout(resolved, cursor) => {
-                let (parts, stats) =
-                    result.child::<FanoutParts<ReferenceNodeExecution>, MetadataApiError>()??;
-                let plan = self.plan()?;
-                let (execution, next) = assemble_preflight_execution(
-                    self.local_node,
-                    resolved,
-                    plan,
-                    cursor,
-                    parts,
-                    stats,
-                )?;
-                let Some(cursor) = next else {
-                    return Ok(Next::Done(execution));
-                };
-                let bytes = (cursor.signing_bytes(SEARCH_CURSOR_CONTEXT))
-                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
-                self.stage = PreflightStage::Sign(Box::new(Unsigned { execution, cursor }));
-                let sign = Effect::Net(NetEffect::CursorSign(bytes));
-                Ok(Next::Call(IoCall::Effect(Box::new(sign))))
-            }
-            PreflightStage::Sign(unsigned) => {
-                let Ok(Event::Net(NetEvent::CursorSigned(Some(signature)))) = result.event() else {
-                    return Err(MetadataApiError::Internal(
-                        "net handle unavailable for preflight cursor signing".to_string(),
-                    ));
-                };
-                let Unsigned {
-                    mut execution,
-                    mut cursor,
-                } = *unsigned;
-                cursor.signature = signature;
-                let encoded = (cursor.encode())
-                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
-                execution.next_cursor = Some(encoded);
-                Ok(Next::Done(execution))
-            }
+impl PreflightCalls {
+    fn request(&self, node: NodeId) -> ReferenceNodeRequest {
+        let limit = resume_fetch_limit(&self.resume, node, self.page_size, MAX_PAGINATION_DEPTH);
+        ReferenceNodeRequest {
+            targets: self.targets.clone(),
+            limit,
         }
+    }
+}
+
+impl NodeCalls for PreflightCalls {
+    type Part = ReferenceNodeExecution;
+
+    fn local(&self, node: NodeId) -> Effect {
+        let local = references_preflight_local(
+            (self.realm_id, node),
+            Some(self.auth.clone()),
+            self.request(node),
+            self.s3_endpoint.clone(),
+        );
+        Effect::SubOperation(boxed_suboperation(local, |result| {
+            Event::Child(ChildOutcome::new(result))
+        }))
+    }
+
+    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+        let message = MetadataTransportMessage::ReferencePreflight {
+            auth_token: self.auth_token.clone(),
+            request: Box::new(self.request(node)),
+        };
+        peer_request(node, &message, timeout)
+    }
+
+    fn read(
+        &self,
+        node: NodeId,
+        local: bool,
+        event: Event,
+    ) -> Result<ReferenceNodeExecution, MetadataReadError> {
+        if local {
+            let Event::Child(outcome) = event else {
+                return Err(MetadataReadError::Unavailable);
+            };
+            let part = outcome.take::<ReferenceNodeExecution, MetadataApiError>();
+            return part
+                .ok_or(MetadataReadError::Unavailable)?
+                .map_err(read_error);
+        }
+        match peer_answer(node, event)? {
+            MetadataTransportMessage::ReferencePreflightResults { result } => {
+                result.map(|part| *part)
+            }
+            _ => Err(MetadataReadError::Unavailable),
+        }
+    }
+
+    fn record(&self, span: &Span, result: &Result<ReferenceNodeExecution, MetadataReadError>) {
+        record_preflight_node(span, result);
     }
 }
 
