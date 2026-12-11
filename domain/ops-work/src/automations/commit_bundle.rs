@@ -103,66 +103,11 @@ pub(crate) struct CommitBundleInput {
     pub now_ms: u64,
 }
 
-pub(crate) fn map_catalog(error: CatalogError) -> AutomationError {
-    match error {
-        CatalogError::NotFound => AutomationError::NotFound,
-        CatalogError::Forbidden => AutomationError::Forbidden,
-        CatalogError::FeatureOff(feature, resolved) => {
-            AutomationError::FeatureOff(feature, resolved)
-        }
-        CatalogError::Invalid(message) | CatalogError::Unsupported(message) => {
-            AutomationError::Invalid(message)
-        }
-        CatalogError::Conflict(message) => AutomationError::Conflict(message),
-        CatalogError::Capacity(message) => AutomationError::Capacity(message),
-        CatalogError::Unavailable(message) => AutomationError::Unavailable(message),
-        CatalogError::Coordinator(WorkflowError::Refused(reason)) => {
-            AutomationError::Invalid(reason.to_string())
-        }
-        CatalogError::Coordinator(error) => AutomationError::Unavailable(error.to_string()),
-        CatalogError::Storage(message) => AutomationError::Storage(message),
-        CatalogError::Io(error) => AutomationError::Io(error),
-    }
-}
-
-fn pin_spec(spec: &mut Spec, target_workflow: Ulid, version: u32, pin_existing: bool) {
-    let mut pinned_any = false;
-    for stage in &mut spec.stages {
-        if let StageKind::Run {
-            workflow_id,
-            version: stage_version,
-            ..
-        } = &mut stage.kind
-            && (*workflow_id == Ulid::nil()
-                || (pin_existing && *workflow_id == target_workflow)
-                || (*workflow_id == target_workflow && *stage_version == 0))
-        {
-            *workflow_id = target_workflow;
-            *stage_version = version;
-            pinned_any = true;
-        }
-    }
-    spec.scope.workflows.retain(|(id, _)| *id != Ulid::nil());
-    if pin_existing {
-        let kept: Vec<(Ulid, u32)> = spec
-            .stages
-            .iter()
-            .filter_map(|stage| match stage.kind {
-                StageKind::Run {
-                    workflow_id,
-                    version,
-                    ..
-                } => Some((workflow_id, version)),
-                _ => None,
-            })
-            .collect();
-        spec.scope
-            .workflows
-            .retain(|pair| pair.0 != target_workflow || kept.contains(pair));
-    }
-    if pinned_any && !spec.scope.workflows.contains(&(target_workflow, version)) {
-        spec.scope.workflows.push((target_workflow, version));
-    }
+/// Atomically writes workflow, version, source, schedule cursor and automation rows in one tx.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommitBundleOperation {
+    input: CommitBundleInput,
+    step: CommitStep,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,170 +123,6 @@ enum CommitStep {
         deletes: Vec<(KeySpace, Key)>,
     },
     DropRows(Box<SavedBundle>),
-}
-
-/// Atomically writes workflow, version, source, schedule cursor and automation rows in one tx.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CommitBundleOperation {
-    input: CommitBundleInput,
-    step: CommitStep,
-}
-
-impl CommitBundleOperation {
-    pub(crate) fn new(input: CommitBundleInput) -> Self {
-        Self {
-            input,
-            step: CommitStep::Read,
-        }
-    }
-
-    fn write_all(
-        &mut self,
-        mut workflow: WorkflowRecord,
-        existing_automation: Option<Automation>,
-        cursor: Option<ScheduleCursor>,
-    ) -> Result<Next<SavedBundle>, AutomationError> {
-        let has_prepared = self.input.prepared.is_some();
-        let target_version = if has_prepared {
-            workflow.version_count + 1
-        } else {
-            workflow.version_count
-        };
-        if let Some(name) = &self.input.workflow.name {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                return Err(AutomationError::Invalid("a workflow needs a name".into()));
-            }
-            workflow.name = trimmed.to_string();
-        }
-        if let Some(description) = &self.input.workflow.description {
-            workflow.description = description.clone();
-        }
-        if let Some(visibility) = self.input.workflow.visibility {
-            workflow.visibility = visibility;
-        }
-        let workflow_id = self.input.workflow_target.id();
-        let automation_id = self.input.automation_target.id();
-        workflow.automation_id = Some(automation_id);
-
-        let mut spec = self.input.automation.spec.clone();
-        if target_version > 0 {
-            pin_spec(
-                &mut spec,
-                workflow_id,
-                target_version,
-                self.input.automation.pin_version && has_prepared,
-            );
-        }
-        validate_spec(&spec).map_err(AutomationError::Invalid)?;
-        validate_scope(
-            &spec,
-            self.input.realm_id,
-            self.input.group_id,
-            self.input.local,
-        )
-        .map_err(AutomationError::Invalid)?;
-
-        let mode = if existing_automation
-            .as_ref()
-            .is_some_and(|item| item.lifecycle == Lifecycle::Active)
-        {
-            CursorMode::Preserve
-        } else {
-            CursorMode::Reset
-        };
-        let automation = match existing_automation {
-            Some(mut automation) => {
-                if self
-                    .input
-                    .automation
-                    .expected_revision
-                    .is_some_and(|expected| expected != automation.revision)
-                {
-                    return Err(AutomationError::Conflict(
-                        "automation changed meanwhile; read again".into(),
-                    ));
-                }
-                apply_change(
-                    &mut automation,
-                    AutomationChange::Update {
-                        name: self.input.automation.name.clone(),
-                        description: self.input.automation.description.clone(),
-                        spec: Some(spec),
-                        workflow_id: Some(Some(workflow_id)),
-                    },
-                    self.input.actor,
-                    self.input.realm_id,
-                    self.input.now_ms,
-                )?;
-                automation
-            }
-            None => {
-                let raw_name = self
-                    .input
-                    .automation
-                    .name
-                    .as_deref()
-                    .unwrap_or(&workflow.name);
-                let name = validate_name(raw_name)?;
-                draft_automation(DraftAutoInput {
-                    automation_id,
-                    group_id: self.input.group_id,
-                    name,
-                    description: self
-                        .input
-                        .automation
-                        .description
-                        .as_deref()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                    host_node: self.input.local,
-                    spec,
-                    created_by: self.input.actor,
-                    now_ms: self.input.now_ms,
-                    workflow_id: Some(workflow_id),
-                })
-            }
-        };
-
-        let (created, mut writes) = if let Some(prepared) = self.input.prepared.clone() {
-            let (created, rows) = version_write_rows(
-                workflow_id,
-                &mut workflow,
-                prepared,
-                self.input.actor,
-                self.input.workflow.message.clone(),
-                self.input.now_ms,
-            )
-            .map_err(map_catalog)?;
-            (Some(created), rows)
-        } else {
-            workflow.updated_at_ms = self.input.now_ms;
-            let row = (
-                WORKFLOW_KEYSPACE,
-                workflow_key(workflow_id),
-                workflow.to_bytes()?.into(),
-            );
-            (None, vec![row])
-        };
-        writes.extend(auto_rows(&automation)?);
-        let schedule_sync =
-            plan_schedule_sync(&automation, cursor.as_ref(), mode, self.input.now_ms)?;
-        writes.extend(schedule_sync.writes);
-        let identity_synced = !automation.needs_identity_sync();
-        let saved = SavedBundle {
-            workflow,
-            created,
-            automation,
-            identity_synced,
-        };
-        self.step = CommitStep::Write {
-            saved: Box::new(saved),
-            deletes: schedule_sync.deletes,
-        };
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
 }
 
 impl Operation for CommitBundleOperation {
@@ -518,6 +299,225 @@ impl Operation for CommitBundleOperation {
 
     fn expected_error(error: &AutomationError) -> bool {
         error.is_expected()
+    }
+}
+
+impl CommitBundleOperation {
+    pub(crate) fn new(input: CommitBundleInput) -> Self {
+        Self {
+            input,
+            step: CommitStep::Read,
+        }
+    }
+
+    fn write_all(
+        &mut self,
+        mut workflow: WorkflowRecord,
+        existing_automation: Option<Automation>,
+        cursor: Option<ScheduleCursor>,
+    ) -> Result<Next<SavedBundle>, AutomationError> {
+        let has_prepared = self.input.prepared.is_some();
+        let target_version = if has_prepared {
+            workflow.version_count + 1
+        } else {
+            workflow.version_count
+        };
+        if let Some(name) = &self.input.workflow.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(AutomationError::Invalid("a workflow needs a name".into()));
+            }
+            workflow.name = trimmed.to_string();
+        }
+        if let Some(description) = &self.input.workflow.description {
+            workflow.description = description.clone();
+        }
+        if let Some(visibility) = self.input.workflow.visibility {
+            workflow.visibility = visibility;
+        }
+        let workflow_id = self.input.workflow_target.id();
+        let automation_id = self.input.automation_target.id();
+        workflow.automation_id = Some(automation_id);
+
+        let mut spec = self.input.automation.spec.clone();
+        if target_version > 0 {
+            pin_spec(
+                &mut spec,
+                workflow_id,
+                target_version,
+                self.input.automation.pin_version && has_prepared,
+            );
+        }
+        validate_spec(&spec).map_err(AutomationError::Invalid)?;
+        validate_scope(
+            &spec,
+            self.input.realm_id,
+            self.input.group_id,
+            self.input.local,
+        )
+        .map_err(AutomationError::Invalid)?;
+
+        let mode = if existing_automation
+            .as_ref()
+            .is_some_and(|item| item.lifecycle == Lifecycle::Active)
+        {
+            CursorMode::Preserve
+        } else {
+            CursorMode::Reset
+        };
+        let automation = match existing_automation {
+            Some(mut automation) => {
+                if self
+                    .input
+                    .automation
+                    .expected_revision
+                    .is_some_and(|expected| expected != automation.revision)
+                {
+                    return Err(AutomationError::Conflict(
+                        "automation changed meanwhile; read again".into(),
+                    ));
+                }
+                apply_change(
+                    &mut automation,
+                    AutomationChange::Update {
+                        name: self.input.automation.name.clone(),
+                        description: self.input.automation.description.clone(),
+                        spec: Some(spec),
+                        workflow_id: Some(Some(workflow_id)),
+                    },
+                    self.input.actor,
+                    self.input.realm_id,
+                    self.input.now_ms,
+                )?;
+                automation
+            }
+            None => {
+                let raw_name = self
+                    .input
+                    .automation
+                    .name
+                    .as_deref()
+                    .unwrap_or(&workflow.name);
+                let name = validate_name(raw_name)?;
+                draft_automation(DraftAutoInput {
+                    automation_id,
+                    group_id: self.input.group_id,
+                    name,
+                    description: self
+                        .input
+                        .automation
+                        .description
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                    host_node: self.input.local,
+                    spec,
+                    created_by: self.input.actor,
+                    now_ms: self.input.now_ms,
+                    workflow_id: Some(workflow_id),
+                })
+            }
+        };
+
+        let (created, mut writes) = if let Some(prepared) = self.input.prepared.clone() {
+            let (created, rows) = version_write_rows(
+                workflow_id,
+                &mut workflow,
+                prepared,
+                self.input.actor,
+                self.input.workflow.message.clone(),
+                self.input.now_ms,
+            )
+            .map_err(map_catalog)?;
+            (Some(created), rows)
+        } else {
+            workflow.updated_at_ms = self.input.now_ms;
+            let row = (
+                WORKFLOW_KEYSPACE,
+                workflow_key(workflow_id),
+                workflow.to_bytes()?.into(),
+            );
+            (None, vec![row])
+        };
+        writes.extend(auto_rows(&automation)?);
+        let schedule_sync =
+            plan_schedule_sync(&automation, cursor.as_ref(), mode, self.input.now_ms)?;
+        writes.extend(schedule_sync.writes);
+        let identity_synced = !automation.needs_identity_sync();
+        let saved = SavedBundle {
+            workflow,
+            created,
+            automation,
+            identity_synced,
+        };
+        self.step = CommitStep::Write {
+            saved: Box::new(saved),
+            deletes: schedule_sync.deletes,
+        };
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+}
+
+pub(crate) fn map_catalog(error: CatalogError) -> AutomationError {
+    match error {
+        CatalogError::NotFound => AutomationError::NotFound,
+        CatalogError::Forbidden => AutomationError::Forbidden,
+        CatalogError::FeatureOff(feature, resolved) => {
+            AutomationError::FeatureOff(feature, resolved)
+        }
+        CatalogError::Invalid(message) | CatalogError::Unsupported(message) => {
+            AutomationError::Invalid(message)
+        }
+        CatalogError::Conflict(message) => AutomationError::Conflict(message),
+        CatalogError::Capacity(message) => AutomationError::Capacity(message),
+        CatalogError::Unavailable(message) => AutomationError::Unavailable(message),
+        CatalogError::Coordinator(WorkflowError::Refused(reason)) => {
+            AutomationError::Invalid(reason.to_string())
+        }
+        CatalogError::Coordinator(error) => AutomationError::Unavailable(error.to_string()),
+        CatalogError::Storage(message) => AutomationError::Storage(message),
+        CatalogError::Io(error) => AutomationError::Io(error),
+    }
+}
+
+fn pin_spec(spec: &mut Spec, target_workflow: Ulid, version: u32, pin_existing: bool) {
+    let mut pinned_any = false;
+    for stage in &mut spec.stages {
+        if let StageKind::Run {
+            workflow_id,
+            version: stage_version,
+            ..
+        } = &mut stage.kind
+            && (*workflow_id == Ulid::nil()
+                || (pin_existing && *workflow_id == target_workflow)
+                || (*workflow_id == target_workflow && *stage_version == 0))
+        {
+            *workflow_id = target_workflow;
+            *stage_version = version;
+            pinned_any = true;
+        }
+    }
+    spec.scope.workflows.retain(|(id, _)| *id != Ulid::nil());
+    if pin_existing {
+        let kept: Vec<(Ulid, u32)> = spec
+            .stages
+            .iter()
+            .filter_map(|stage| match stage.kind {
+                StageKind::Run {
+                    workflow_id,
+                    version,
+                    ..
+                } => Some((workflow_id, version)),
+                _ => None,
+            })
+            .collect();
+        spec.scope
+            .workflows
+            .retain(|pair| pair.0 != target_workflow || kept.contains(pair));
+    }
+    if pinned_any && !spec.scope.workflows.contains(&(target_workflow, version)) {
+        spec.scope.workflows.push((target_workflow, version));
     }
 }
 
