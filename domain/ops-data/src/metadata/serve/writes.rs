@@ -35,6 +35,20 @@ use aruna_ops_identity::forward::authorize::{
 };
 use aruna_ops_identity::forward::transport::{forwarded_unavailable, reject};
 
+type WriteTurn = Result<Next<Message>, IoError>;
+
+/// Applies a forwarded create, update or delete on this holder and answers its outcome.
+#[derive(Debug, PartialEq)]
+pub struct WriteServeOperation {
+    peer: NodeId,
+    node: ServeNode,
+    digest: [u8; 32],
+    request: Option<Message>,
+    auth: Option<AuthContext>,
+    create: Option<(CreateDocumentConfig, Option<String>)>,
+    stage: WriteStage,
+}
+
 #[derive(Debug, PartialEq)]
 enum WriteStage {
     Config,
@@ -51,35 +65,147 @@ enum WriteStage {
     Delete(ulid::Ulid),
 }
 
-/// Applies a forwarded create, update or delete on this holder and answers its outcome.
-#[derive(Debug, PartialEq)]
-pub struct WriteServeOperation {
-    peer: NodeId,
-    node: ServeNode,
-    digest: [u8; 32],
-    request: Option<Message>,
-    auth: Option<AuthContext>,
-    create: Option<(CreateDocumentConfig, Option<String>)>,
-    stage: WriteStage,
-}
+impl Operation for WriteServeOperation {
+    type Output = Message;
+    type Error = IoError;
 
-type WriteTurn = Result<Next<Message>, IoError>;
+    fn first(&mut self) -> WriteTurn {
+        match self.node.local {
+            Some((_, realm_id)) => self.call(WriteStage::Config, config_call(realm_id)),
+            None => self.unavailable(),
+        }
+    }
 
-fn done(reply: Message) -> WriteTurn {
-    Ok(Next::Done(reply))
-}
-
-// The answer of a create already applied here, or `None` when it was not.
-fn replayed(result: IoResult, config: &CreateDocumentConfig) -> Result<Option<Message>, IoError> {
-    Ok(match result.child::<Option<CreateRows>, IoError>()? {
-        Ok(rows) => match rows.map(|rows| replay_answer(config, rows)).transpose() {
-            Ok(reply) => reply,
-            Err(error) => Some(reject(error)),
-        },
-        Err(error) => Some(reject(format!(
-            "metadata create replay read failed: {error}"
-        ))),
-    })
+    fn next(&mut self, result: IoResult) -> WriteTurn {
+        let local = self.node.local.ok_or(IoError::Unexpected {
+            expected: "this node's realm",
+            got: "none",
+        })?;
+        let (node, realm_id) = local;
+        match std::mem::replace(&mut self.stage, WriteStage::Config) {
+            WriteStage::Config => {
+                let config = match read_config(result)? {
+                    Some(config) if digest_matches(Some(&config), &self.digest) => config,
+                    _ => return self.unavailable(),
+                };
+                let Some(request) = self.request.as_ref() else {
+                    return self.unavailable();
+                };
+                let caller = ForwardedCallerOperation::new(self.peer, realm_id, request);
+                self.call(WriteStage::Caller(Box::new(config)), IoCall::child(caller))
+            }
+            WriteStage::Caller(config) => match result.child::<AuthContext, ForwardAuthError>()? {
+                Ok(auth) => {
+                    self.auth = Some(auth);
+                    self.accepted(local, *config)
+                }
+                Err(error) => done(forward_auth_error(error)),
+            },
+            WriteStage::CreateCheck => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => self.replay_read(WriteStage::Replay),
+                Err(error) => done(forward_auth_error(ForwardAuthError::from(error))),
+            },
+            WriteStage::Replay => {
+                let Some((config, _)) = self.create.as_ref() else {
+                    return self.unavailable();
+                };
+                match replayed(result, config)? {
+                    Some(reply) => done(reply),
+                    None => self.run_create(node),
+                }
+            }
+            WriteStage::Create => {
+                match result.child::<CreateDocumentResult, CreateDocumentError>()? {
+                    Ok(created) => done(Message::ForwardedRecord {
+                        record: Box::new(created.record),
+                    }),
+                    // Lost the race against a concurrent delivery of the same forward: the
+                    // winner's record is the answer, not an error.
+                    Err(CreateDocumentError::DocumentAlreadyExists) => {
+                        self.replay_read(WriteStage::Raced)
+                    }
+                    Err(CreateDocumentError::MetadataError(MetadataError::ProfileValidation(
+                        findings,
+                    ))) => done(Message::ForwardedProfileValidation { findings }),
+                    Err(error) => {
+                        done(reject(format!("forwarded metadata create failed: {error}")))
+                    }
+                }
+            }
+            WriteStage::Raced => {
+                let Some((config, _)) = self.create.as_ref() else {
+                    return self.unavailable();
+                };
+                let document_id = config.document_id;
+                match replayed(result, config)? {
+                    Some(reply) => done(reply),
+                    None => done(reject(format!(
+                        "forwarded metadata create for `{document_id}` raced a delete"
+                    ))),
+                }
+            }
+            WriteStage::Held(config) => {
+                let document_id = match self.request.as_ref() {
+                    Some(
+                        Message::ForwardUpdateDocument { document_id, .. }
+                        | Message::ForwardDeleteDocument { document_id, .. },
+                    ) => *document_id,
+                    _ => return self.unavailable(),
+                };
+                let delete = matches!(self.request, Some(Message::ForwardDeleteDocument { .. }));
+                let record = match result.child::<MetadataRegistryRecord, HeldRecordError>()? {
+                    Ok(record) => record,
+                    Err(HeldRecordError::NotFound) => return done(Message::WriteNotFound),
+                    Err(HeldRecordError::Unavailable(error)) => {
+                        let write = if delete { "delete" } else { "update" };
+                        warn!(%document_id, %error, "Forwarded metadata {write} is unavailable");
+                        return done(Message::ForwardedWriteUnavailable);
+                    }
+                };
+                if delete && pid_authority_node(&config, realm_id, document_id) != Some(node) {
+                    return done(Message::ForwardedWriteUnavailable);
+                }
+                let path = record.permission_path.clone();
+                self.write_check(WriteStage::Check(Box::new(record)), &path)
+            }
+            WriteStage::Check(record) => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => self.checked(local, *record),
+                Err(error) => done(forward_auth_error(ForwardAuthError::from(error))),
+            },
+            WriteStage::Update => done(
+                match result.child::<MetadataRegistryRecord, UpdateDocumentError>()? {
+                    Ok(record) => Message::ForwardedRecord {
+                        record: Box::new(record),
+                    },
+                    Err(UpdateDocumentError::RawLimit) => Message::MetadataHistoryCapacity,
+                    Err(UpdateDocumentError::RevisionConflict { expected, current }) => {
+                        Message::ForwardedRevisionConflict { expected, current }
+                    }
+                    Err(UpdateDocumentError::GraphPending { expected }) => {
+                        Message::ForwardedGraphPending { expected }
+                    }
+                    Err(UpdateDocumentError::MetadataError(MetadataError::InvalidInput(
+                        message,
+                    ))) => Message::UpdateInvalidInput { message },
+                    Err(UpdateDocumentError::MetadataError(MetadataError::ProfileValidation(
+                        findings,
+                    ))) => Message::ForwardedProfileValidation { findings },
+                    Err(error) => reject(format!("forwarded metadata update failed: {error}")),
+                },
+            ),
+            WriteStage::Delete(document_id) => match result.child::<(), DeleteDocumentError>()? {
+                // The registry cache drops the row only after the delete committed.
+                Ok(()) => {
+                    let uncache = MetadataEffect::UncacheRecord { document_id };
+                    Ok(Next::Then {
+                        output: Message::ForwardedDelete,
+                        calls: vec![metadata_call(uncache)],
+                    })
+                }
+                Err(error) => done(reject(format!("forwarded metadata delete failed: {error}"))),
+            },
+        }
+    }
 }
 
 impl WriteServeOperation {
@@ -229,145 +355,19 @@ impl WriteServeOperation {
     }
 }
 
-impl Operation for WriteServeOperation {
-    type Output = Message;
-    type Error = IoError;
+fn done(reply: Message) -> WriteTurn {
+    Ok(Next::Done(reply))
+}
 
-    fn first(&mut self) -> WriteTurn {
-        match self.node.local {
-            Some((_, realm_id)) => self.call(WriteStage::Config, config_call(realm_id)),
-            None => self.unavailable(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> WriteTurn {
-        let local = self.node.local.ok_or(IoError::Unexpected {
-            expected: "this node's realm",
-            got: "none",
-        })?;
-        let (node, realm_id) = local;
-        match std::mem::replace(&mut self.stage, WriteStage::Config) {
-            WriteStage::Config => {
-                let config = match read_config(result)? {
-                    Some(config) if digest_matches(Some(&config), &self.digest) => config,
-                    _ => return self.unavailable(),
-                };
-                let Some(request) = self.request.as_ref() else {
-                    return self.unavailable();
-                };
-                let caller = ForwardedCallerOperation::new(self.peer, realm_id, request);
-                self.call(WriteStage::Caller(Box::new(config)), IoCall::child(caller))
-            }
-            WriteStage::Caller(config) => match result.child::<AuthContext, ForwardAuthError>()? {
-                Ok(auth) => {
-                    self.auth = Some(auth);
-                    self.accepted(local, *config)
-                }
-                Err(error) => done(forward_auth_error(error)),
-            },
-            WriteStage::CreateCheck => match result.child::<(), AuthorizeError>()? {
-                Ok(()) => self.replay_read(WriteStage::Replay),
-                Err(error) => done(forward_auth_error(ForwardAuthError::from(error))),
-            },
-            WriteStage::Replay => {
-                let Some((config, _)) = self.create.as_ref() else {
-                    return self.unavailable();
-                };
-                match replayed(result, config)? {
-                    Some(reply) => done(reply),
-                    None => self.run_create(node),
-                }
-            }
-            WriteStage::Create => {
-                match result.child::<CreateDocumentResult, CreateDocumentError>()? {
-                    Ok(created) => done(Message::ForwardedRecord {
-                        record: Box::new(created.record),
-                    }),
-                    // Lost the race against a concurrent delivery of the same forward: the
-                    // winner's record is the answer, not an error.
-                    Err(CreateDocumentError::DocumentAlreadyExists) => {
-                        self.replay_read(WriteStage::Raced)
-                    }
-                    Err(CreateDocumentError::MetadataError(MetadataError::ProfileValidation(
-                        findings,
-                    ))) => done(Message::ForwardedProfileValidation { findings }),
-                    Err(error) => {
-                        done(reject(format!("forwarded metadata create failed: {error}")))
-                    }
-                }
-            }
-            WriteStage::Raced => {
-                let Some((config, _)) = self.create.as_ref() else {
-                    return self.unavailable();
-                };
-                let document_id = config.document_id;
-                match replayed(result, config)? {
-                    Some(reply) => done(reply),
-                    None => done(reject(format!(
-                        "forwarded metadata create for `{document_id}` raced a delete"
-                    ))),
-                }
-            }
-            WriteStage::Held(config) => {
-                let document_id = match self.request.as_ref() {
-                    Some(
-                        Message::ForwardUpdateDocument { document_id, .. }
-                        | Message::ForwardDeleteDocument { document_id, .. },
-                    ) => *document_id,
-                    _ => return self.unavailable(),
-                };
-                let delete = matches!(self.request, Some(Message::ForwardDeleteDocument { .. }));
-                let record = match result.child::<MetadataRegistryRecord, HeldRecordError>()? {
-                    Ok(record) => record,
-                    Err(HeldRecordError::NotFound) => return done(Message::WriteNotFound),
-                    Err(HeldRecordError::Unavailable(error)) => {
-                        let write = if delete { "delete" } else { "update" };
-                        warn!(%document_id, %error, "Forwarded metadata {write} is unavailable");
-                        return done(Message::ForwardedWriteUnavailable);
-                    }
-                };
-                if delete && pid_authority_node(&config, realm_id, document_id) != Some(node) {
-                    return done(Message::ForwardedWriteUnavailable);
-                }
-                let path = record.permission_path.clone();
-                self.write_check(WriteStage::Check(Box::new(record)), &path)
-            }
-            WriteStage::Check(record) => match result.child::<(), AuthorizeError>()? {
-                Ok(()) => self.checked(local, *record),
-                Err(error) => done(forward_auth_error(ForwardAuthError::from(error))),
-            },
-            WriteStage::Update => done(
-                match result.child::<MetadataRegistryRecord, UpdateDocumentError>()? {
-                    Ok(record) => Message::ForwardedRecord {
-                        record: Box::new(record),
-                    },
-                    Err(UpdateDocumentError::RawLimit) => Message::MetadataHistoryCapacity,
-                    Err(UpdateDocumentError::RevisionConflict { expected, current }) => {
-                        Message::ForwardedRevisionConflict { expected, current }
-                    }
-                    Err(UpdateDocumentError::GraphPending { expected }) => {
-                        Message::ForwardedGraphPending { expected }
-                    }
-                    Err(UpdateDocumentError::MetadataError(MetadataError::InvalidInput(
-                        message,
-                    ))) => Message::UpdateInvalidInput { message },
-                    Err(UpdateDocumentError::MetadataError(MetadataError::ProfileValidation(
-                        findings,
-                    ))) => Message::ForwardedProfileValidation { findings },
-                    Err(error) => reject(format!("forwarded metadata update failed: {error}")),
-                },
-            ),
-            WriteStage::Delete(document_id) => match result.child::<(), DeleteDocumentError>()? {
-                // The registry cache drops the row only after the delete committed.
-                Ok(()) => {
-                    let uncache = MetadataEffect::UncacheRecord { document_id };
-                    Ok(Next::Then {
-                        output: Message::ForwardedDelete,
-                        calls: vec![metadata_call(uncache)],
-                    })
-                }
-                Err(error) => done(reject(format!("forwarded metadata delete failed: {error}"))),
-            },
-        }
-    }
+// The answer of a create already applied here, or `None` when it was not.
+fn replayed(result: IoResult, config: &CreateDocumentConfig) -> Result<Option<Message>, IoError> {
+    Ok(match result.child::<Option<CreateRows>, IoError>()? {
+        Ok(rows) => match rows.map(|rows| replay_answer(config, rows)).transpose() {
+            Ok(reply) => reply,
+            Err(error) => Some(reject(error)),
+        },
+        Err(error) => Some(reject(format!(
+            "metadata create replay read failed: {error}"
+        ))),
+    })
 }
