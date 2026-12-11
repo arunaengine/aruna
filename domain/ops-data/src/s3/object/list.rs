@@ -31,33 +31,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ListBucketState {
-    Heads,
-    Versions,
-    BlobLocations,
-}
-
-#[derive(Debug, Error, PartialEq)]
-pub enum ListBucketError {
-    #[error(transparent)]
-    StorageError(#[from] StorageError),
-    #[error(transparent)]
-    ConversionError(#[from] ConversionError),
-    #[error("ListObjectsV2 failed: unexpected {0}")]
-    UnexpectedEvent(&'static str),
-    #[error("ListObjectsV2 failed")]
-    ListObjectsFailed,
-}
-
-impl From<IoError> for ListBucketError {
-    fn from(error: IoError) -> Self {
-        Self::StorageError(error.into())
-    }
-}
-
-type ListTurn = Result<Next<ListBucketResult>, ListBucketError>;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListBucketInput {
     pub bucket: String,
@@ -73,17 +46,6 @@ pub struct ListBucketInput {
 pub struct ListContinuationToken {
     pub last_key: Vec<u8>,
     pub last_common_prefix: Option<String>,
-}
-
-/// The S3 continuation token of a listing position.
-pub fn encode_list_token(token: &ListContinuationToken) -> Result<String, ConversionError> {
-    Ok(STANDARD.encode(token.to_bytes()?))
-}
-
-/// The listing position an S3 continuation token names; `None` for any other text.
-pub fn decode_list_token(token: &str) -> Option<ListContinuationToken> {
-    let decoded = STANDARD.decode(token).ok()?;
-    ListContinuationToken::from_bytes(&decoded).ok()
 }
 
 impl ListContinuationToken {
@@ -121,17 +83,22 @@ pub struct ListBucketResult {
     pub continuation_token: Option<ListContinuationToken>,
 }
 
-#[derive(Debug, PartialEq)]
-enum ResolvedEntry {
-    Object(ListedObject),
-    AwaitingLocation {
-        head: BlobHeadKey,
-        version_id: Ulid,
-        version_created_at: std::time::SystemTime,
-        /// Registration this node must hold before the governed location may be
-        /// described. `None` leaves an ungoverned head unchanged.
-        governed: Option<(ManagedCopyKey, Vec<PlacementPolicyRef>)>,
-    },
+#[derive(Debug, Error, PartialEq)]
+pub enum ListBucketError {
+    #[error(transparent)]
+    StorageError(#[from] StorageError),
+    #[error(transparent)]
+    ConversionError(#[from] ConversionError),
+    #[error("ListObjectsV2 failed: unexpected {0}")]
+    UnexpectedEvent(&'static str),
+    #[error("ListObjectsV2 failed")]
+    ListObjectsFailed,
+}
+
+impl From<IoError> for ListBucketError {
+    fn from(error: IoError) -> Self {
+        Self::StorageError(error.into())
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -156,6 +123,49 @@ pub struct ListBucketOperation {
     /// The inclusive first head key of the first round, at the lower bound.
     first_key: Option<Vec<u8>>,
     upper_key: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ListBucketState {
+    Heads,
+    Versions,
+    BlobLocations,
+}
+
+#[derive(Debug, PartialEq)]
+enum ResolvedEntry {
+    Object(ListedObject),
+    AwaitingLocation {
+        head: BlobHeadKey,
+        version_id: Ulid,
+        version_created_at: std::time::SystemTime,
+        /// Registration this node must hold before the governed location may be
+        /// described. `None` leaves an ungoverned head unchanged.
+        governed: Option<(ManagedCopyKey, Vec<PlacementPolicyRef>)>,
+    },
+}
+
+type ListTurn = Result<Next<ListBucketResult>, ListBucketError>;
+
+impl Operation for ListBucketOperation {
+    type Output = ListBucketResult;
+    type Error = ListBucketError;
+
+    fn first(&mut self) -> ListTurn {
+        self.start_scan()
+    }
+
+    fn next(&mut self, result: IoResult) -> ListTurn {
+        match self.state {
+            ListBucketState::Heads => self.handle_heads_read(result.event()?),
+            ListBucketState::Versions => self.round_versions_read(result.values()?),
+            ListBucketState::BlobLocations => self.finish_hydration(result.values()?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
 }
 
 impl ListBucketOperation {
@@ -658,25 +668,15 @@ impl ListBucketOperation {
     }
 }
 
-impl Operation for ListBucketOperation {
-    type Output = ListBucketResult;
-    type Error = ListBucketError;
+/// The S3 continuation token of a listing position.
+pub fn encode_list_token(token: &ListContinuationToken) -> Result<String, ConversionError> {
+    Ok(STANDARD.encode(token.to_bytes()?))
+}
 
-    fn first(&mut self) -> ListTurn {
-        self.start_scan()
-    }
-
-    fn next(&mut self, result: IoResult) -> ListTurn {
-        match self.state {
-            ListBucketState::Heads => self.handle_heads_read(result.event()?),
-            ListBucketState::Versions => self.round_versions_read(result.values()?),
-            ListBucketState::BlobLocations => self.finish_hydration(result.values()?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
+/// The listing position an S3 continuation token names; `None` for any other text.
+pub fn decode_list_token(token: &str) -> Option<ListContinuationToken> {
+    let decoded = STANDARD.decode(token).ok()?;
+    ListContinuationToken::from_bytes(&decoded).ok()
 }
 
 #[cfg(test)]
