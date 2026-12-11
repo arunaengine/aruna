@@ -29,37 +29,18 @@ use crate::s3::listing::{PrefixTracker, split_after_marker};
 use aruna_core::managed_copy::{CopyRequest, validate_registration};
 use aruna_core::structs::storage::blob::common_prefix_of;
 
-/// Whether this node still holds a serveable registration for one governed
-/// copy. A listing never fails on the answer; it only stops describing bytes.
-pub fn served_copy(
-    registration: Option<&[u8]>,
-    key: &ManagedCopyKey,
-    refs: &[PlacementPolicyRef],
-    subject: Option<&NodeSubjectRecord>,
-) -> bool {
-    subject.is_some_and(|record| !record.serving_blocked)
-        && validate_registration(
-            registration,
-            &CopyRequest {
-                key,
-                node_id: None,
-                blake3: None,
-                refs,
-                subject_generation: subject.map(|record| record.subject.generation),
-            },
-        )
-        .is_ok()
-}
-
 // One key can hold more versions than a scan page; storage iterates only
 // forward, so the version prefix is scanned fully before ordering.
 const VERSION_SCAN_LIMIT: usize = 10_000;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ListVersionsState {
-    Heads,
-    VersionsKey,
-    BlobLocations,
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListVersionsInput {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub key_marker: Option<String>,
+    pub version_id_marker: Option<Ulid>,
+    pub max_keys: Option<usize>,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -83,30 +64,6 @@ impl From<IoError> for ListVersionsError {
 }
 
 type VersionsTurn = Result<Next<ListVersionsResult>, ListVersionsError>;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListVersionsInput {
-    pub bucket: String,
-    pub prefix: Option<String>,
-    pub delimiter: Option<String>,
-    pub key_marker: Option<String>,
-    pub version_id_marker: Option<Ulid>,
-    pub max_keys: Option<usize>,
-}
-
-#[derive(Debug, PartialEq)]
-enum PendingItem {
-    Ready(ListVersionsItem),
-    AwaitingLocation {
-        key: String,
-        version_id: Ulid,
-        is_latest: bool,
-        created_at: SystemTime,
-        /// Registration this node must hold before the governed location may be
-        /// described. `None` leaves an ungoverned version unchanged.
-        governed: Option<(ManagedCopyKey, Vec<PlacementPolicyRef>)>,
-    },
-}
 
 #[derive(Debug, PartialEq)]
 pub struct ListVersionsOperation {
@@ -135,6 +92,48 @@ pub struct ListVersionsOperation {
     last_marker: Option<(String, Option<Ulid>)>,
     next_key_marker: Option<String>,
     next_version_marker: Option<Ulid>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ListVersionsState {
+    Heads,
+    VersionsKey,
+    BlobLocations,
+}
+
+#[derive(Debug, PartialEq)]
+enum PendingItem {
+    Ready(ListVersionsItem),
+    AwaitingLocation {
+        key: String,
+        version_id: Ulid,
+        is_latest: bool,
+        created_at: SystemTime,
+        /// Registration this node must hold before the governed location may be
+        /// described. `None` leaves an ungoverned version unchanged.
+        governed: Option<(ManagedCopyKey, Vec<PlacementPolicyRef>)>,
+    },
+}
+
+impl Operation for ListVersionsOperation {
+    type Output = ListVersionsResult;
+    type Error = ListVersionsError;
+
+    fn first(&mut self) -> VersionsTurn {
+        self.start_scan()
+    }
+
+    fn next(&mut self, result: IoResult) -> VersionsTurn {
+        match self.state {
+            ListVersionsState::Heads => self.handle_heads_read(result.event()?),
+            ListVersionsState::VersionsKey => self.handle_versions_read(result.page()?),
+            ListVersionsState::BlobLocations => self.finish_current_key(result.values()?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
 }
 
 impl ListVersionsOperation {
@@ -626,25 +625,26 @@ impl ListVersionsOperation {
     }
 }
 
-impl Operation for ListVersionsOperation {
-    type Output = ListVersionsResult;
-    type Error = ListVersionsError;
-
-    fn first(&mut self) -> VersionsTurn {
-        self.start_scan()
-    }
-
-    fn next(&mut self, result: IoResult) -> VersionsTurn {
-        match self.state {
-            ListVersionsState::Heads => self.handle_heads_read(result.event()?),
-            ListVersionsState::VersionsKey => self.handle_versions_read(result.page()?),
-            ListVersionsState::BlobLocations => self.finish_current_key(result.values()?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
+/// Whether this node still holds a serveable registration for one governed
+/// copy. A listing never fails on the answer; it only stops describing bytes.
+pub fn served_copy(
+    registration: Option<&[u8]>,
+    key: &ManagedCopyKey,
+    refs: &[PlacementPolicyRef],
+    subject: Option<&NodeSubjectRecord>,
+) -> bool {
+    subject.is_some_and(|record| !record.serving_blocked)
+        && validate_registration(
+            registration,
+            &CopyRequest {
+                key,
+                node_id: None,
+                blake3: None,
+                refs,
+                subject_generation: subject.map(|record| record.subject.generation),
+            },
+        )
+        .is_ok()
 }
 
 #[cfg(test)]
