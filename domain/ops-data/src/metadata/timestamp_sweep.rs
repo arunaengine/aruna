@@ -22,26 +22,7 @@ pub const SWEEP_SCAN_LIMIT: usize = 4_096;
 /// Stale keys per delete batch.
 const SWEEP_DELETE_BATCH: usize = 128;
 
-/// One page of the timestamp index from `start`. The scan may start at a key, which a
-/// page call cannot express, so it goes out as an effect.
-pub fn scan_call(start: IterStart) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Storage(StorageEffect::Iter {
-        key_space: UPDATED_INDEX_KEYSPACE,
-        prefix: None,
-        start: Some(start),
-        limit: INDEX_SCAN_BATCH,
-        txn_id: None,
-    })))
-}
-
-/// The registry record reads of `documents`, in order.
-pub fn records_call(documents: impl IntoIterator<Item = Ulid>) -> IoCall {
-    let reads = documents
-        .into_iter()
-        .map(|document_id| (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)))
-        .collect();
-    IoCall::Read(reads)
-}
+type SweepTurn = Result<Next<SweepPass>, SweepError>;
 
 /// One bounded sweep pass: how many stale keys it deleted and where to resume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,18 +51,6 @@ impl From<IoError> for SweepError {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum SweepState {
-    /// Reading one index page.
-    Scan,
-    /// Reading the records of the scanned keys, in scan order.
-    Records,
-    /// Deleting one batch of stale keys.
-    Delete,
-}
-
-type SweepTurn = Result<Next<SweepPass>, SweepError>;
-
 /// Deletes index keys whose record moved to a newer datestamp or was deleted, at most
 /// `scan_limit` keys per pass. Racing a concurrent write is benign: the writer re-adds the
 /// current key, and readers validate every key against the record regardless.
@@ -102,6 +71,40 @@ pub struct TimestampSweepOperation {
     finishing: bool,
     deleted: usize,
     state: SweepState,
+}
+
+#[derive(Debug, PartialEq)]
+enum SweepState {
+    /// Reading one index page.
+    Scan,
+    /// Reading the records of the scanned keys, in scan order.
+    Records,
+    /// Deleting one batch of stale keys.
+    Delete,
+}
+
+impl Operation for TimestampSweepOperation {
+    type Output = SweepPass;
+    type Error = SweepError;
+
+    fn first(&mut self) -> SweepTurn {
+        let start = self.start.clone();
+        self.scan(start)
+    }
+
+    fn next(&mut self, result: IoResult) -> SweepTurn {
+        match self.state {
+            SweepState::Scan => {
+                let (rows, next) = result.page()?;
+                self.scanned_page(rows, next)
+            }
+            SweepState::Records => self.read_records(result.values()?),
+            SweepState::Delete => {
+                result.done()?;
+                self.deleted_batch()
+            }
+        }
+    }
 }
 
 impl TimestampSweepOperation {
@@ -247,28 +250,25 @@ impl TimestampSweepOperation {
     }
 }
 
-impl Operation for TimestampSweepOperation {
-    type Output = SweepPass;
-    type Error = SweepError;
+/// One page of the timestamp index from `start`. The scan may start at a key, which a
+/// page call cannot express, so it goes out as an effect.
+pub fn scan_call(start: IterStart) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Storage(StorageEffect::Iter {
+        key_space: UPDATED_INDEX_KEYSPACE,
+        prefix: None,
+        start: Some(start),
+        limit: INDEX_SCAN_BATCH,
+        txn_id: None,
+    })))
+}
 
-    fn first(&mut self) -> SweepTurn {
-        let start = self.start.clone();
-        self.scan(start)
-    }
-
-    fn next(&mut self, result: IoResult) -> SweepTurn {
-        match self.state {
-            SweepState::Scan => {
-                let (rows, next) = result.page()?;
-                self.scanned_page(rows, next)
-            }
-            SweepState::Records => self.read_records(result.values()?),
-            SweepState::Delete => {
-                result.done()?;
-                self.deleted_batch()
-            }
-        }
-    }
+/// The registry record reads of `documents`, in order.
+pub fn records_call(documents: impl IntoIterator<Item = Ulid>) -> IoCall {
+    let reads = documents
+        .into_iter()
+        .map(|document_id| (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)))
+        .collect();
+    IoCall::Read(reads)
 }
 
 #[cfg(test)]
