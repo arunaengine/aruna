@@ -31,31 +31,7 @@ pub enum RefreshUsageError {
     Io(#[from] IoError),
 }
 
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Idle,
-    ClearScan(Vec<(&'static str, Key)>),
-    ClearDelete,
-    BucketScan(BTreeSet<GroupId>),
-    MarkWrite,
-    Wake,
-    Summary,
-}
-
 type Turn = Result<Next<()>, RefreshUsageError>;
-
-/// A storage step whose failure the refresh logs and skips, so it sees the error event itself.
-fn best_effort(effect: StorageEffect) -> Turn {
-    Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
-        effect,
-    )))))
-}
-
-/// The realm summary sum's outcome as the event its parent receives.
-fn summed(result: Result<Vec<RealmUsage>, RealmUsageError>) -> Event {
-    let result = result.map(drop).map_err(|error| error.to_string());
-    Event::SubOperation(SubOperationEvent::DocumentSyncResult { result })
-}
 
 /// Refreshes the realm summary for the `NodeUsage` scopes a reconcile touched. A config change
 /// first clears the summary and marks local distributed bucket groups for a publish, since a
@@ -70,6 +46,75 @@ pub struct RefreshUsageOperation {
     /// The generation of the dirty markers this refresh writes.
     generation: Ulid,
     stage: Stage,
+}
+
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Idle,
+    ClearScan(Vec<(&'static str, Key)>),
+    ClearDelete,
+    BucketScan(BTreeSet<GroupId>),
+    MarkWrite,
+    Wake,
+    Summary,
+}
+
+impl Operation for RefreshUsageOperation {
+    type Output = ();
+    type Error = RefreshUsageError;
+
+    fn first(&mut self) -> Turn {
+        if !self.config_changed {
+            return self.begin_summary();
+        }
+        let global = Key::from(SUMMARY_GLOBAL_KEY.to_vec());
+        self.stage = Stage::ClearScan(vec![(NODE_STATS_KEYSPACE, global)]);
+        Self::summary_page(None)
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        let IoResult::Event(event) = result else {
+            return Err(IoError::Unexpected {
+                expected: "the answer to the usage refresh step",
+                got: "another result",
+            }
+            .into());
+        };
+        match (std::mem::replace(&mut self.stage, Stage::Idle), *event) {
+            (Stage::ClearScan(deletes), Event::Storage(event)) => self.scan_summary(deletes, event),
+            (Stage::ClearDelete, Event::Storage(StorageEvent::BatchDeleteResult { .. })) => {
+                self.begin_buckets()
+            }
+            (Stage::ClearDelete, Event::Storage(StorageEvent::Error { error })) => {
+                self.clear_failed(&error)
+            }
+            (Stage::BucketScan(groups), Event::Storage(event)) => self.scan_buckets(groups, event),
+            (Stage::MarkWrite, Event::Storage(StorageEvent::BatchWriteResult { .. })) => {
+                self.stage = Stage::Wake;
+                Ok(Next::Call(IoCall::Effect(Box::new(
+                    schedule_snapshot_publish(),
+                ))))
+            }
+            (Stage::MarkWrite, Event::Storage(StorageEvent::Error { error })) => {
+                self.mark_failed(&error)
+            }
+            // The publish timer is best effort: a later marker write schedules it again.
+            (Stage::Wake, Event::Task(_)) => self.begin_summary(),
+            (
+                Stage::Summary,
+                Event::SubOperation(SubOperationEvent::DocumentSyncResult { result }),
+            ) => {
+                if let Err(error) = result {
+                    warn!(
+                        %error,
+                        "Failed to refresh realm usage summary after document sync reconciliation"
+                    );
+                }
+                Ok(Next::Done(()))
+            }
+            (_, event) => Err(unexpected(event)),
+        }
+    }
 }
 
 impl RefreshUsageOperation {
@@ -210,6 +255,19 @@ impl RefreshUsageOperation {
     }
 }
 
+/// A storage step whose failure the refresh logs and skips, so it sees the error event itself.
+fn best_effort(effect: StorageEffect) -> Turn {
+    Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
+        effect,
+    )))))
+}
+
+/// The realm summary sum's outcome as the event its parent receives.
+fn summed(result: Result<Vec<RealmUsage>, RealmUsageError>) -> Event {
+    let result = result.map(drop).map_err(|error| error.to_string());
+    Event::SubOperation(SubOperationEvent::DocumentSyncResult { result })
+}
+
 fn unexpected(event: Event) -> RefreshUsageError {
     let expected = "the answer to the usage refresh step";
     IoError::Unexpected {
@@ -217,64 +275,6 @@ fn unexpected(event: Event) -> RefreshUsageError {
         got: event.label(),
     }
     .into()
-}
-
-impl Operation for RefreshUsageOperation {
-    type Output = ();
-    type Error = RefreshUsageError;
-
-    fn first(&mut self) -> Turn {
-        if !self.config_changed {
-            return self.begin_summary();
-        }
-        let global = Key::from(SUMMARY_GLOBAL_KEY.to_vec());
-        self.stage = Stage::ClearScan(vec![(NODE_STATS_KEYSPACE, global)]);
-        Self::summary_page(None)
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        let IoResult::Event(event) = result else {
-            return Err(IoError::Unexpected {
-                expected: "the answer to the usage refresh step",
-                got: "another result",
-            }
-            .into());
-        };
-        match (std::mem::replace(&mut self.stage, Stage::Idle), *event) {
-            (Stage::ClearScan(deletes), Event::Storage(event)) => self.scan_summary(deletes, event),
-            (Stage::ClearDelete, Event::Storage(StorageEvent::BatchDeleteResult { .. })) => {
-                self.begin_buckets()
-            }
-            (Stage::ClearDelete, Event::Storage(StorageEvent::Error { error })) => {
-                self.clear_failed(&error)
-            }
-            (Stage::BucketScan(groups), Event::Storage(event)) => self.scan_buckets(groups, event),
-            (Stage::MarkWrite, Event::Storage(StorageEvent::BatchWriteResult { .. })) => {
-                self.stage = Stage::Wake;
-                Ok(Next::Call(IoCall::Effect(Box::new(
-                    schedule_snapshot_publish(),
-                ))))
-            }
-            (Stage::MarkWrite, Event::Storage(StorageEvent::Error { error })) => {
-                self.mark_failed(&error)
-            }
-            // The publish timer is best effort: a later marker write schedules it again.
-            (Stage::Wake, Event::Task(_)) => self.begin_summary(),
-            (
-                Stage::Summary,
-                Event::SubOperation(SubOperationEvent::DocumentSyncResult { result }),
-            ) => {
-                if let Err(error) = result {
-                    warn!(
-                        %error,
-                        "Failed to refresh realm usage summary after document sync reconciliation"
-                    );
-                }
-                Ok(Next::Done(()))
-            }
-            (_, event) => Err(unexpected(event)),
-        }
-    }
 }
 
 #[cfg(test)]
