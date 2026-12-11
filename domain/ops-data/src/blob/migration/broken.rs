@@ -33,21 +33,21 @@ use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
 
-fn empty_prefix() -> Key {
-    Key::from(Vec::new())
-}
+/// One page of a bucket's broken versions and the key the next page starts after.
+pub type BrokenPage = (Vec<(VersionKey, BrokenVersion)>, Option<Key>);
 
-fn decode_check(value: Option<Value>) -> Result<Option<StorageCheck>, MigrationError> {
-    Ok(value
-        .map(|value| StorageCheck::from_bytes(value.as_ref()))
-        .transpose()?)
-}
-
-#[derive(Debug, PartialEq)]
-enum ChecksStep {
-    Queue,
-    Record(String),
-    Page,
+/// What one cleanup request did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Cleaned {
+    pub deleted: u64,
+    /// Recorded versions that changed since the check, or whose delete failed; their rows stay.
+    pub kept: u64,
+    /// Recorded versions the caller may not delete; their rows stay.
+    pub denied: u64,
+    /// The key the next request starts after; `None` after the last page.
+    pub next: Option<Key>,
+    /// The scan budget ran out before one row the caller may delete was found.
+    pub exhausted: bool,
 }
 
 /// Advances the unfinished checks at the head of the queue by one page each. Outputs when the
@@ -59,30 +59,11 @@ pub struct ProcessChecksOperation {
     next: Option<Duration>,
 }
 
-impl ProcessChecksOperation {
-    pub fn new() -> Self {
-        Self {
-            step: ChecksStep::Queue,
-            buckets: VecDeque::new(),
-            next: None,
-        }
-    }
-
-    fn next_bucket(&mut self) -> Turn<Option<Duration>> {
-        let Some(key) = self.buckets.pop_front() else {
-            return Ok(Next::Done(self.next));
-        };
-        let bucket = String::from_utf8(key.to_vec()).map_err(MigrationError::failed)?;
-        let read = read_row(STORAGE_CHECK_KEYSPACE, bucket.as_bytes().to_vec());
-        self.step = ChecksStep::Record(bucket);
-        Ok(Next::Call(read))
-    }
-}
-
-impl Default for ProcessChecksOperation {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug, PartialEq)]
+enum ChecksStep {
+    Queue,
+    Record(String),
+    Page,
 }
 
 impl Operation for ProcessChecksOperation {
@@ -123,18 +104,36 @@ impl Operation for ProcessChecksOperation {
     }
 }
 
+impl ProcessChecksOperation {
+    pub fn new() -> Self {
+        Self {
+            step: ChecksStep::Queue,
+            buckets: VecDeque::new(),
+            next: None,
+        }
+    }
+
+    fn next_bucket(&mut self) -> Turn<Option<Duration>> {
+        let Some(key) = self.buckets.pop_front() else {
+            return Ok(Next::Done(self.next));
+        };
+        let bucket = String::from_utf8(key.to_vec()).map_err(MigrationError::failed)?;
+        let read = read_row(STORAGE_CHECK_KEYSPACE, bucket.as_bytes().to_vec());
+        self.step = ChecksStep::Record(bucket);
+        Ok(Next::Call(read))
+    }
+}
+
+impl Default for ProcessChecksOperation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Reads the progress of the check of `bucket`.
 #[derive(Debug, PartialEq)]
 pub struct ReadCheckOperation {
     bucket: String,
-}
-
-impl ReadCheckOperation {
-    pub fn new(bucket: &str) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-        }
-    }
 }
 
 impl Operation for ReadCheckOperation {
@@ -151,195 +150,13 @@ impl Operation for ReadCheckOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PageStep {
-    Heads,
-    Version,
-    Store,
-}
-
-/// Checks one page of current versions and stores the progress. Outputs whether more remain.
-#[derive(Debug, PartialEq)]
-struct CheckPageOperation {
-    bucket: String,
-    record: StorageCheck,
-    now_ms: u64,
-    step: PageStep,
-    heads: VecDeque<(Key, Value)>,
-    more: bool,
-}
-
-impl CheckPageOperation {
-    fn new(bucket: String, record: StorageCheck) -> Self {
+impl ReadCheckOperation {
+    pub fn new(bucket: &str) -> Self {
         Self {
-            bucket,
-            record,
-            now_ms: 0,
-            step: PageStep::Heads,
-            heads: VecDeque::new(),
-            more: false,
-        }
-    }
-
-    fn next_head(&mut self) -> Turn<bool> {
-        let Some((key, value)) = self.heads.pop_front() else {
-            if !self.more {
-                self.record.finished_at_ms = Some(self.now_ms);
-            }
-            let store = StoreCheckOperation::new(&self.bucket, self.record.clone());
-            self.step = PageStep::Store;
-            return Ok(Next::Call(IoCall::child(store)));
-        };
-        self.record.cursor = Some(key.to_vec());
-        let head = BlobHeadKey::from_bytes(key.as_ref())?;
-        let pointer = CurrentVersionPointer::from_bytes(value.as_ref())?;
-        let version = VersionKey::new(head.bucket, head.key, pointer.version_id);
-        self.step = PageStep::Version;
-        let check = CheckVersionOperation::new(version, self.now_ms);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-}
-
-impl Operation for CheckPageOperation {
-    type Output = bool;
-    type Error = MigrationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn<bool> {
-        let prefix = BlobHeadKey::bucket_prefix(&self.bucket)?.into();
-        Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE,
-            prefix,
-            after: self.record.cursor.clone().map(Into::into),
-            limit: MIGRATION_PAGE,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<bool> {
-        match self.step {
-            PageStep::Heads => {
-                let (heads, next) = result.page()?;
-                self.heads = heads.into();
-                self.more = next.is_some();
-                self.next_head()
-            }
-            PageStep::Version => {
-                match result.child::<CheckOutcome, CheckVersionError>()? {
-                    Ok(CheckOutcome::Broken(_)) => self.record.broken += 1,
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.record.failed += 1;
-                        tracing::warn!(bucket = %self.bucket, %error, "Failed to check a version");
-                    }
-                }
-                self.record.checked += 1;
-                self.next_head()
-            }
-            PageStep::Store => {
-                result.child::<(), MigrationError>()??;
-                Ok(Next::Done(self.more))
-            }
+            bucket: bucket.to_string(),
         }
     }
 }
-
-#[derive(Debug, PartialEq)]
-enum StoreStep {
-    Current,
-    Written,
-    Left,
-}
-
-/// Stores the progress unless a newer check replaced it; a finished check leaves the queue.
-#[derive(Debug, PartialEq)]
-struct StoreCheckOperation {
-    key: Key,
-    record: StorageCheck,
-    step: StoreStep,
-}
-
-impl StoreCheckOperation {
-    fn new(bucket: &str, record: StorageCheck) -> Self {
-        Self {
-            key: bucket.as_bytes().to_vec().into(),
-            record,
-            step: StoreStep::Current,
-        }
-    }
-}
-
-impl Operation for StoreCheckOperation {
-    type Output = ();
-    type Error = MigrationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Turn<()> {
-        Ok(Next::Call(read_row(
-            STORAGE_CHECK_KEYSPACE,
-            self.key.clone(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        match self.step {
-            StoreStep::Current => {
-                let stored = decode_check(result.value()?)?;
-                let started = self.record.started_at_ms;
-                if stored.is_none_or(|stored| stored.started_at_ms != started) {
-                    return Ok(Next::Done(()));
-                }
-                self.step = StoreStep::Written;
-                let row = (
-                    STORAGE_CHECK_KEYSPACE,
-                    self.key.clone(),
-                    self.record.to_bytes()?.into(),
-                );
-                Ok(Next::Call(IoCall::Write(vec![row])))
-            }
-            StoreStep::Written => {
-                result.done()?;
-                if self.record.finished_at_ms.is_none() {
-                    return Ok(Next::Done(()));
-                }
-                self.step = StoreStep::Left;
-                let row = (CHECK_QUEUE_KEYSPACE, self.key.clone());
-                Ok(Next::Call(IoCall::Delete(vec![row])))
-            }
-            StoreStep::Left => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
-}
-
-fn broken_rows(
-    rows: Vec<(Key, Value)>,
-) -> Result<VecDeque<(VersionKey, BrokenVersion)>, MigrationError> {
-    let decode = |(key, value): (Key, Value)| -> Result<_, MigrationError> {
-        let key = VersionKey::from_bytes(key.as_ref())?;
-        Ok((key, BrokenVersion::from_bytes(value.as_ref())?))
-    };
-    rows.into_iter().map(decode).collect()
-}
-
-fn broken_page(bucket: &str, after: Option<Key>, limit: usize) -> Result<IoCall, MigrationError> {
-    Ok(IoCall::Page {
-        space: BROKEN_VERSION_KEYSPACE,
-        prefix: VersionKey::bucket_prefix(bucket)?.into(),
-        after,
-        limit,
-    })
-}
-
-/// One page of a bucket's broken versions and the key the next page starts after.
-pub type BrokenPage = (Vec<(VersionKey, BrokenVersion)>, Option<Key>);
 
 /// Lists one page of a bucket's broken versions after `after`.
 #[derive(Debug, PartialEq)]
@@ -347,16 +164,6 @@ pub struct ListBrokenOperation {
     bucket: String,
     after: Option<Key>,
     limit: usize,
-}
-
-impl ListBrokenOperation {
-    pub fn new(bucket: &str, after: Option<Key>, limit: usize) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            after,
-            limit,
-        }
-    }
 }
 
 impl Operation for ListBrokenOperation {
@@ -374,18 +181,33 @@ impl Operation for ListBrokenOperation {
     }
 }
 
-/// What one cleanup request did.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Cleaned {
-    pub deleted: u64,
-    /// Recorded versions that changed since the check, or whose delete failed; their rows stay.
-    pub kept: u64,
-    /// Recorded versions the caller may not delete; their rows stay.
-    pub denied: u64,
-    /// The key the next request starts after; `None` after the last page.
-    pub next: Option<Key>,
-    /// The scan budget ran out before one row the caller may delete was found.
-    pub exhausted: bool,
+impl ListBrokenOperation {
+    pub fn new(bucket: &str, after: Option<Key>, limit: usize) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            after,
+            limit,
+        }
+    }
+}
+
+/// Deletes up to `limit` recorded broken versions after `after`, authorized for `auth` per path,
+/// each only while its record is still the recorded one. At most `scan` rows are read;
+/// denied rows do not count toward `limit` and never name `next`.
+#[derive(Debug, PartialEq)]
+pub struct CleanBrokenOperation {
+    scope: CleanScope,
+    auth: AuthContext,
+    after: Option<Key>,
+    limit: usize,
+    scan: usize,
+    step: CleanStep,
+    rows: VecDeque<(VersionKey, BrokenVersion)>,
+    more: Option<Key>,
+    handled: usize,
+    examined: usize,
+    last: Option<Key>,
+    cleaned: Cleaned,
 }
 
 #[derive(Debug, PartialEq)]
@@ -407,23 +229,38 @@ struct CleanScope {
     restrictions: Option<Vec<PathRestriction>>,
 }
 
-/// Deletes up to `limit` recorded broken versions after `after`, authorized for `auth` per path,
-/// each only while its record is still the recorded one. At most `scan` rows are read;
-/// denied rows do not count toward `limit` and never name `next`.
-#[derive(Debug, PartialEq)]
-pub struct CleanBrokenOperation {
-    scope: CleanScope,
-    auth: AuthContext,
-    after: Option<Key>,
-    limit: usize,
-    scan: usize,
-    step: CleanStep,
-    rows: VecDeque<(VersionKey, BrokenVersion)>,
-    more: Option<Key>,
-    handled: usize,
-    examined: usize,
-    last: Option<Key>,
-    cleaned: Cleaned,
+impl Operation for CleanBrokenOperation {
+    type Output = Cleaned;
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<Cleaned> {
+        self.read_page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Cleaned> {
+        match std::mem::replace(&mut self.step, CleanStep::Page) {
+            CleanStep::Page => {
+                let (rows, more) = result.page()?;
+                self.rows = broken_rows(rows)?;
+                self.more = more;
+                self.next_row()
+            }
+            CleanStep::Authorize(key, row) => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => self.delete(key, row),
+                Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => {
+                    self.cleaned.denied += 1;
+                    self.next_row()
+                }
+                Err(error) => Err(MigrationError::failed(error)),
+            },
+            CleanStep::Delete(key) => self.deleted(key, result.child()?),
+            CleanStep::Cleared(key, deleted) => {
+                result.done()?;
+                self.cleaned.deleted += u64::from(deleted);
+                self.handled_row(&key)
+            }
+        }
+    }
 }
 
 impl CleanBrokenOperation {
@@ -553,50 +390,10 @@ impl CleanBrokenOperation {
     }
 }
 
-impl Operation for CleanBrokenOperation {
-    type Output = Cleaned;
-    type Error = MigrationError;
-
-    fn first(&mut self) -> Turn<Cleaned> {
-        self.read_page()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<Cleaned> {
-        match std::mem::replace(&mut self.step, CleanStep::Page) {
-            CleanStep::Page => {
-                let (rows, more) = result.page()?;
-                self.rows = broken_rows(rows)?;
-                self.more = more;
-                self.next_row()
-            }
-            CleanStep::Authorize(key, row) => match result.child::<(), AuthorizeError>()? {
-                Ok(()) => self.delete(key, row),
-                Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => {
-                    self.cleaned.denied += 1;
-                    self.next_row()
-                }
-                Err(error) => Err(MigrationError::failed(error)),
-            },
-            CleanStep::Delete(key) => self.deleted(key, result.child()?),
-            CleanStep::Cleared(key, deleted) => {
-                result.done()?;
-                self.cleaned.deleted += u64::from(deleted);
-                self.handled_row(&key)
-            }
-        }
-    }
-}
-
 /// Whether `key` names the current version of its object.
 #[derive(Debug, PartialEq)]
 pub struct IsCurrentOperation {
     key: VersionKey,
-}
-
-impl IsCurrentOperation {
-    pub fn new(key: &VersionKey) -> Self {
-        Self { key: key.clone() }
-    }
 }
 
 impl Operation for IsCurrentOperation {
@@ -617,6 +414,209 @@ impl Operation for IsCurrentOperation {
         };
         Ok(Next::Done(current))
     }
+}
+
+impl IsCurrentOperation {
+    pub fn new(key: &VersionKey) -> Self {
+        Self { key: key.clone() }
+    }
+}
+
+/// Checks one page of current versions and stores the progress. Outputs whether more remain.
+#[derive(Debug, PartialEq)]
+struct CheckPageOperation {
+    bucket: String,
+    record: StorageCheck,
+    now_ms: u64,
+    step: PageStep,
+    heads: VecDeque<(Key, Value)>,
+    more: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum PageStep {
+    Heads,
+    Version,
+    Store,
+}
+
+impl Operation for CheckPageOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn<bool> {
+        let prefix = BlobHeadKey::bucket_prefix(&self.bucket)?.into();
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_HEAD_KEYSPACE,
+            prefix,
+            after: self.record.cursor.clone().map(Into::into),
+            limit: MIGRATION_PAGE,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        match self.step {
+            PageStep::Heads => {
+                let (heads, next) = result.page()?;
+                self.heads = heads.into();
+                self.more = next.is_some();
+                self.next_head()
+            }
+            PageStep::Version => {
+                match result.child::<CheckOutcome, CheckVersionError>()? {
+                    Ok(CheckOutcome::Broken(_)) => self.record.broken += 1,
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.record.failed += 1;
+                        tracing::warn!(bucket = %self.bucket, %error, "Failed to check a version");
+                    }
+                }
+                self.record.checked += 1;
+                self.next_head()
+            }
+            PageStep::Store => {
+                result.child::<(), MigrationError>()??;
+                Ok(Next::Done(self.more))
+            }
+        }
+    }
+}
+
+impl CheckPageOperation {
+    fn new(bucket: String, record: StorageCheck) -> Self {
+        Self {
+            bucket,
+            record,
+            now_ms: 0,
+            step: PageStep::Heads,
+            heads: VecDeque::new(),
+            more: false,
+        }
+    }
+
+    fn next_head(&mut self) -> Turn<bool> {
+        let Some((key, value)) = self.heads.pop_front() else {
+            if !self.more {
+                self.record.finished_at_ms = Some(self.now_ms);
+            }
+            let store = StoreCheckOperation::new(&self.bucket, self.record.clone());
+            self.step = PageStep::Store;
+            return Ok(Next::Call(IoCall::child(store)));
+        };
+        self.record.cursor = Some(key.to_vec());
+        let head = BlobHeadKey::from_bytes(key.as_ref())?;
+        let pointer = CurrentVersionPointer::from_bytes(value.as_ref())?;
+        let version = VersionKey::new(head.bucket, head.key, pointer.version_id);
+        self.step = PageStep::Version;
+        let check = CheckVersionOperation::new(version, self.now_ms);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+}
+
+/// Stores the progress unless a newer check replaced it; a finished check leaves the queue.
+#[derive(Debug, PartialEq)]
+struct StoreCheckOperation {
+    key: Key,
+    record: StorageCheck,
+    step: StoreStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum StoreStep {
+    Current,
+    Written,
+    Left,
+}
+
+impl Operation for StoreCheckOperation {
+    type Output = ();
+    type Error = MigrationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Turn<()> {
+        Ok(Next::Call(read_row(
+            STORAGE_CHECK_KEYSPACE,
+            self.key.clone(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        match self.step {
+            StoreStep::Current => {
+                let stored = decode_check(result.value()?)?;
+                let started = self.record.started_at_ms;
+                if stored.is_none_or(|stored| stored.started_at_ms != started) {
+                    return Ok(Next::Done(()));
+                }
+                self.step = StoreStep::Written;
+                let row = (
+                    STORAGE_CHECK_KEYSPACE,
+                    self.key.clone(),
+                    self.record.to_bytes()?.into(),
+                );
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+            StoreStep::Written => {
+                result.done()?;
+                if self.record.finished_at_ms.is_none() {
+                    return Ok(Next::Done(()));
+                }
+                self.step = StoreStep::Left;
+                let row = (CHECK_QUEUE_KEYSPACE, self.key.clone());
+                Ok(Next::Call(IoCall::Delete(vec![row])))
+            }
+            StoreStep::Left => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
+
+impl StoreCheckOperation {
+    fn new(bucket: &str, record: StorageCheck) -> Self {
+        Self {
+            key: bucket.as_bytes().to_vec().into(),
+            record,
+            step: StoreStep::Current,
+        }
+    }
+}
+
+fn empty_prefix() -> Key {
+    Key::from(Vec::new())
+}
+
+fn decode_check(value: Option<Value>) -> Result<Option<StorageCheck>, MigrationError> {
+    Ok(value
+        .map(|value| StorageCheck::from_bytes(value.as_ref()))
+        .transpose()?)
+}
+
+fn broken_rows(
+    rows: Vec<(Key, Value)>,
+) -> Result<VecDeque<(VersionKey, BrokenVersion)>, MigrationError> {
+    let decode = |(key, value): (Key, Value)| -> Result<_, MigrationError> {
+        let key = VersionKey::from_bytes(key.as_ref())?;
+        Ok((key, BrokenVersion::from_bytes(value.as_ref())?))
+    };
+    rows.into_iter().map(decode).collect()
+}
+
+fn broken_page(bucket: &str, after: Option<Key>, limit: usize) -> Result<IoCall, MigrationError> {
+    Ok(IoCall::Page {
+        space: BROKEN_VERSION_KEYSPACE,
+        prefix: VersionKey::bucket_prefix(bucket)?.into(),
+        after,
+        limit,
+    })
 }
 
 #[cfg(test)]
