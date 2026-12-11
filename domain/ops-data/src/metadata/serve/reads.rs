@@ -40,6 +40,8 @@ use aruna_core::metadata::protocol::{
 };
 use aruna_core::search::{BucketPage, SearchNodePage};
 
+type ReadTurn = Result<Next<Message>, IoError>;
+
 /// The reply a forwarded read answers with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ReadReply {
@@ -154,36 +156,6 @@ impl ReadReply {
     }
 }
 
-fn unavailable<E>(_: E) -> MetadataReadError {
-    MetadataReadError::Unavailable
-}
-
-// Takes the caller's token out of a forwarded read.
-fn take_token(request: &mut Message) -> Option<AuthToken> {
-    match request {
-        Message::LookupIdentifier { auth_token, .. }
-        | Message::DataLinks { auth_token, .. }
-        | Message::BucketOwner { auth_token, .. }
-        | Message::SetPreview { auth_token, .. }
-        | Message::QueryGraphs { auth_token, .. }
-        | Message::SearchGraphs { auth_token, .. }
-        | Message::FilteredSearchGraphs { auth_token, .. }
-        | Message::ReferencePreflight { auth_token, .. }
-        | Message::SearchBuckets { auth_token, .. }
-        | Message::SearchObjects { auth_token, .. }
-        | Message::ReleaseHolder { auth_token, .. } => auth_token.take(),
-        _ => None,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ReadStage {
-    Check,
-    /// A preflight reads this node's S3 endpoint before it runs.
-    Endpoint(Option<AuthContext>, Box<ReferenceNodeRequest>),
-    Read,
-}
-
 /// Checks the caller `peer` forwarded, then answers its read; a node without a realm, or a
 /// graph read without the graph store, answers unavailable.
 #[derive(Debug, PartialEq)]
@@ -195,7 +167,65 @@ pub struct CallerReadOperation {
     stage: ReadStage,
 }
 
-type ReadTurn = Result<Next<Message>, IoError>;
+#[derive(Debug, PartialEq)]
+enum ReadStage {
+    Check,
+    /// A preflight reads this node's S3 endpoint before it runs.
+    Endpoint(Option<AuthContext>, Box<ReferenceNodeRequest>),
+    Read,
+}
+
+impl Operation for CallerReadOperation {
+    type Output = Message;
+    type Error = IoError;
+
+    fn first(&mut self) -> ReadTurn {
+        let graph_read = matches!(self.reply, ReadReply::Query | ReadReply::Search);
+        let Some((_, realm_id)) = self.node.local else {
+            return self.refused(MetadataReadError::Unavailable);
+        };
+        if graph_read && !self.node.graph {
+            return self.refused(MetadataReadError::Unavailable);
+        }
+        let caller = (self.peer, realm_id);
+        let token = self.request.as_mut().and_then(take_token);
+        let check = match self.reply.reader() {
+            Some(reader) => IoCall::child(SearchPeerOperation::new(caller, token, reader)),
+            None => IoCall::child(ReadPeerOperation::new(caller, token, false)),
+        };
+        Ok(Next::Call(check))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadTurn {
+        let local = self.node.local.ok_or(IoError::Unexpected {
+            expected: "this node's realm",
+            got: "none",
+        })?;
+        match std::mem::replace(&mut self.stage, ReadStage::Read) {
+            ReadStage::Check => {
+                let caller = match self.reply.reader() {
+                    Some(_) => (result.child::<AuthContext, MetadataReadError>()?).map(Some),
+                    None => result.child::<Option<AuthContext>, MetadataReadError>()?,
+                };
+                match caller {
+                    Ok(auth) => self.run(local, auth),
+                    Err(error) => self.refused(error),
+                }
+            }
+            ReadStage::Endpoint(auth, request) => {
+                let (node, realm_id) = local;
+                let infos = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
+                let endpoint = (infos.ok())
+                    .and_then(|mut infos| infos.remove(&node))
+                    .and_then(|info| info.urls.s3);
+                let preflight =
+                    references_preflight_local((realm_id, node), auth, *request, endpoint);
+                self.call(IoCall::child(preflight))
+            }
+            ReadStage::Read => self.reply.answer(result).map(Next::Done),
+        }
+    }
+}
 
 impl CallerReadOperation {
     pub fn new(peer: NodeId, node: ServeNode, request: Message, reply: ReadReply) -> Self {
@@ -363,54 +393,24 @@ impl CallerReadOperation {
     }
 }
 
-impl Operation for CallerReadOperation {
-    type Output = Message;
-    type Error = IoError;
+fn unavailable<E>(_: E) -> MetadataReadError {
+    MetadataReadError::Unavailable
+}
 
-    fn first(&mut self) -> ReadTurn {
-        let graph_read = matches!(self.reply, ReadReply::Query | ReadReply::Search);
-        let Some((_, realm_id)) = self.node.local else {
-            return self.refused(MetadataReadError::Unavailable);
-        };
-        if graph_read && !self.node.graph {
-            return self.refused(MetadataReadError::Unavailable);
-        }
-        let caller = (self.peer, realm_id);
-        let token = self.request.as_mut().and_then(take_token);
-        let check = match self.reply.reader() {
-            Some(reader) => IoCall::child(SearchPeerOperation::new(caller, token, reader)),
-            None => IoCall::child(ReadPeerOperation::new(caller, token, false)),
-        };
-        Ok(Next::Call(check))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadTurn {
-        let local = self.node.local.ok_or(IoError::Unexpected {
-            expected: "this node's realm",
-            got: "none",
-        })?;
-        match std::mem::replace(&mut self.stage, ReadStage::Read) {
-            ReadStage::Check => {
-                let caller = match self.reply.reader() {
-                    Some(_) => (result.child::<AuthContext, MetadataReadError>()?).map(Some),
-                    None => result.child::<Option<AuthContext>, MetadataReadError>()?,
-                };
-                match caller {
-                    Ok(auth) => self.run(local, auth),
-                    Err(error) => self.refused(error),
-                }
-            }
-            ReadStage::Endpoint(auth, request) => {
-                let (node, realm_id) = local;
-                let infos = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
-                let endpoint = (infos.ok())
-                    .and_then(|mut infos| infos.remove(&node))
-                    .and_then(|info| info.urls.s3);
-                let preflight =
-                    references_preflight_local((realm_id, node), auth, *request, endpoint);
-                self.call(IoCall::child(preflight))
-            }
-            ReadStage::Read => self.reply.answer(result).map(Next::Done),
-        }
+// Takes the caller's token out of a forwarded read.
+fn take_token(request: &mut Message) -> Option<AuthToken> {
+    match request {
+        Message::LookupIdentifier { auth_token, .. }
+        | Message::DataLinks { auth_token, .. }
+        | Message::BucketOwner { auth_token, .. }
+        | Message::SetPreview { auth_token, .. }
+        | Message::QueryGraphs { auth_token, .. }
+        | Message::SearchGraphs { auth_token, .. }
+        | Message::FilteredSearchGraphs { auth_token, .. }
+        | Message::ReferencePreflight { auth_token, .. }
+        | Message::SearchBuckets { auth_token, .. }
+        | Message::SearchObjects { auth_token, .. }
+        | Message::ReleaseHolder { auth_token, .. } => auth_token.take(),
+        _ => None,
     }
 }
