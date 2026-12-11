@@ -76,79 +76,20 @@ pub enum Absence {
     Waiting,
 }
 
-/// Decides absence from the closure answers of `targets` and the receiver's own claim; a
-/// target in `departed` left the realm and counts as absent.
-pub fn absence(
-    targets: &[NodeId],
-    answers: &[(NodeId, ClosureAnswer)],
-    local: Option<(JobFamilyId, JobId)>,
-    departed: &BTreeSet<NodeId>,
-) -> Absence {
-    if let Some((family, job_id)) = local {
-        return Absence::Claimed { family, job_id };
-    }
-    let mut proven = 0;
-    for target in targets {
-        let answer =
-            (answers.iter()).find_map(|(node, answer)| (node == target).then_some(*answer));
-        match answer {
-            Some(ClosureAnswer::Claimed { family, job_id }) => {
-                return Absence::Claimed { family, job_id };
-            }
-            Some(ClosureAnswer::Absent) => proven += 1,
-            // A node that left the realm never answers; the ending transaction's own check
-            // and the receiver fence decide in its place.
-            _ if departed.contains(target) => proven += 1,
-            _ => {}
-        }
-    }
-    match proven == targets.len() && !targets.is_empty() {
-        true => Absence::Proven,
-        false => Absence::Waiting,
-    }
-}
-
-/// The summary a finished family settles its work with; `None` while it may still change.
-/// An indeterminate family waits for terminal evidence or a cancel.
-pub fn final_of(projection: &JobProjection) -> Option<Summary> {
-    let state = match projection.state {
-        LogicalJobState::Succeeded => FinalState::Succeeded,
-        LogicalJobState::Failed => FinalState::Failed,
-        LogicalJobState::Cancelled => FinalState::Cancelled,
-        // Every open execution belongs to a node that left, so the outcome is unknown.
-        LogicalJobState::NotRun => FinalState::Unknown,
-        LogicalJobState::Queued | LogicalJobState::Running | LogicalJobState::Indeterminate => {
-            return None;
-        }
-    };
-    let canonical = (projection.canonical_execution_id).and_then(|id| {
-        (projection.executions.iter()).find(|execution| execution.execution_id == id)
-    });
-    let result = canonical.and_then(|execution| execution.result.as_ref());
-    let mut summary = Summary::of(state);
-    summary.message = result
-        .and_then(|result| result.message.as_ref())
-        .map(|message| message.as_str().to_string());
-    summary.exit_code = result.and_then(|result| result.exit_code);
-    summary.outputs = projection.outputs.as_slice().to_vec();
-    Some(summary)
-}
-
-/// The submission a task's family runs under.
-pub fn task_submission(row: &WorkRow) -> SubmissionId {
-    let scope = SubmissionScope::Keyed(format!("plugin-work/{}", row.work_id));
-    submission_of(row.account, &scope)
-}
-
-/// The first claim among stored family records, with its family.
-fn first_claim(rows: &[(Key, Value)]) -> Option<(JobFamilyId, JobId)> {
-    rows.iter().find_map(|(_, value)| {
-        let envelope = from_bytes::<JobRecordEnvelope>(value).ok()?;
-        match &envelope.record {
-            JobFamilyRecord::Claim(claim) => Some((envelope.family(), claim.job_id)),
-            _ => None,
-        }
-    })
+/// Decides and applies the settlement of one task row of `install_id`.
+#[derive(Debug, PartialEq)]
+pub struct SettleTask {
+    config: Arc<RealmConfigDocument>,
+    local: NodeId,
+    install_id: Ulid,
+    row: WorkRow,
+    task: Option<TaskRow>,
+    submission: SubmissionId,
+    /// Closure answers of the targets, once the deadline passed.
+    answers: Vec<(NodeId, ClosureAnswer)>,
+    late: bool,
+    now_ms: u64,
+    phase: SettlePhase,
 }
 
 /// Where a pull continues once the fetched records are appended.
@@ -169,23 +110,79 @@ enum SettlePhase {
     Change,
 }
 
-/// Decides and applies the settlement of one task row of `install_id`.
-#[derive(Debug, PartialEq)]
-pub struct SettleTask {
-    config: Arc<RealmConfigDocument>,
-    local: NodeId,
-    install_id: Ulid,
-    row: WorkRow,
-    task: Option<TaskRow>,
-    submission: SubmissionId,
-    /// Closure answers of the targets, once the deadline passed.
-    answers: Vec<(NodeId, ClosureAnswer)>,
-    late: bool,
-    now_ms: u64,
-    phase: SettlePhase,
-}
-
 type SettleNext = Result<Next<Settled>, StoreError>;
+
+impl Operation for SettleTask {
+    type Output = Settled;
+    type Error = StoreError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> SettleNext {
+        let read = read_call(vec![task_place(self.install_id, self.row.work_id)]);
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> SettleNext {
+        match std::mem::replace(&mut self.phase, SettlePhase::Change) {
+            SettlePhase::Task => {
+                let [task] = values::<1>(result)?;
+                self.task = task.map(|bytes| decode::<TaskRow>(&bytes)).transpose()?;
+                self.decide()
+            }
+            SettlePhase::Fetch(after) => {
+                let fetched = result.child::<FetchedFamily, LifecycleError>()?;
+                let (source, frames) = fetched.unwrap_or_default();
+                let origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
+                self.append_next(frames.into(), origin, after)
+            }
+            SettlePhase::Append(frames, origin, after) => {
+                if let Err(error) = result.child::<AppendOutcome, RecordStoreError>()? {
+                    warn!(%error, "A pulled plugin task record was not appended");
+                }
+                self.append_next(frames, origin, after)
+            }
+            SettlePhase::Project => {
+                // A partial projection or a family not finished yet waits for the next pass.
+                let projected = result.child::<Option<FamilyView>, JobRouteError>()?;
+                let summary = match projected {
+                    Ok(Some((
+                        ProjectedFamily {
+                            truncated: false,
+                            projection: Some(projection),
+                            ..
+                        },
+                        _,
+                    ))) => final_of(&projection),
+                    _ => None,
+                };
+                match summary {
+                    Some(summary) => self.change(TaskChange::Settle(Box::new(summary))),
+                    None => self.done(false, Followup::Nothing),
+                }
+            }
+            SettlePhase::Close(node, asked) => {
+                if let Ok(answer) = result.child::<ClosureAnswer, IoError>()? {
+                    self.answers.push((node, answer));
+                }
+                self.ask_next(asked)
+            }
+            SettlePhase::Claims => match result {
+                IoResult::Page { rows, next } => match (first_claim(&rows), next) {
+                    (None, Some(after)) => self.claims(Some(after)),
+                    (found, _) => self.claimed(found),
+                },
+                other => Err(unexpected(other)),
+            },
+            SettlePhase::Change => {
+                let changed: Changed = result.child::<Changed, StoreError>()??;
+                self.done(changed.settled, Followup::Nothing)
+            }
+        }
+    }
+}
 
 impl SettleTask {
     pub fn new(
@@ -386,76 +383,79 @@ impl SettleTask {
     }
 }
 
-impl Operation for SettleTask {
-    type Output = Settled;
-    type Error = StoreError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+/// Decides absence from the closure answers of `targets` and the receiver's own claim; a
+/// target in `departed` left the realm and counts as absent.
+pub fn absence(
+    targets: &[NodeId],
+    answers: &[(NodeId, ClosureAnswer)],
+    local: Option<(JobFamilyId, JobId)>,
+    departed: &BTreeSet<NodeId>,
+) -> Absence {
+    if let Some((family, job_id)) = local {
+        return Absence::Claimed { family, job_id };
     }
-
-    fn first(&mut self) -> SettleNext {
-        let read = read_call(vec![task_place(self.install_id, self.row.work_id)]);
-        Ok(Next::Call(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> SettleNext {
-        match std::mem::replace(&mut self.phase, SettlePhase::Change) {
-            SettlePhase::Task => {
-                let [task] = values::<1>(result)?;
-                self.task = task.map(|bytes| decode::<TaskRow>(&bytes)).transpose()?;
-                self.decide()
+    let mut proven = 0;
+    for target in targets {
+        let answer =
+            (answers.iter()).find_map(|(node, answer)| (node == target).then_some(*answer));
+        match answer {
+            Some(ClosureAnswer::Claimed { family, job_id }) => {
+                return Absence::Claimed { family, job_id };
             }
-            SettlePhase::Fetch(after) => {
-                let fetched = result.child::<FetchedFamily, LifecycleError>()?;
-                let (source, frames) = fetched.unwrap_or_default();
-                let origin = source.map_or(RecordOrigin::Local, RecordOrigin::Peer);
-                self.append_next(frames.into(), origin, after)
-            }
-            SettlePhase::Append(frames, origin, after) => {
-                if let Err(error) = result.child::<AppendOutcome, RecordStoreError>()? {
-                    warn!(%error, "A pulled plugin task record was not appended");
-                }
-                self.append_next(frames, origin, after)
-            }
-            SettlePhase::Project => {
-                // A partial projection or a family not finished yet waits for the next pass.
-                let projected = result.child::<Option<FamilyView>, JobRouteError>()?;
-                let summary = match projected {
-                    Ok(Some((
-                        ProjectedFamily {
-                            truncated: false,
-                            projection: Some(projection),
-                            ..
-                        },
-                        _,
-                    ))) => final_of(&projection),
-                    _ => None,
-                };
-                match summary {
-                    Some(summary) => self.change(TaskChange::Settle(Box::new(summary))),
-                    None => self.done(false, Followup::Nothing),
-                }
-            }
-            SettlePhase::Close(node, asked) => {
-                if let Ok(answer) = result.child::<ClosureAnswer, IoError>()? {
-                    self.answers.push((node, answer));
-                }
-                self.ask_next(asked)
-            }
-            SettlePhase::Claims => match result {
-                IoResult::Page { rows, next } => match (first_claim(&rows), next) {
-                    (None, Some(after)) => self.claims(Some(after)),
-                    (found, _) => self.claimed(found),
-                },
-                other => Err(unexpected(other)),
-            },
-            SettlePhase::Change => {
-                let changed: Changed = result.child::<Changed, StoreError>()??;
-                self.done(changed.settled, Followup::Nothing)
-            }
+            Some(ClosureAnswer::Absent) => proven += 1,
+            // A node that left the realm never answers; the ending transaction's own check
+            // and the receiver fence decide in its place.
+            _ if departed.contains(target) => proven += 1,
+            _ => {}
         }
     }
+    match proven == targets.len() && !targets.is_empty() {
+        true => Absence::Proven,
+        false => Absence::Waiting,
+    }
+}
+
+/// The summary a finished family settles its work with; `None` while it may still change.
+/// An indeterminate family waits for terminal evidence or a cancel.
+pub fn final_of(projection: &JobProjection) -> Option<Summary> {
+    let state = match projection.state {
+        LogicalJobState::Succeeded => FinalState::Succeeded,
+        LogicalJobState::Failed => FinalState::Failed,
+        LogicalJobState::Cancelled => FinalState::Cancelled,
+        // Every open execution belongs to a node that left, so the outcome is unknown.
+        LogicalJobState::NotRun => FinalState::Unknown,
+        LogicalJobState::Queued | LogicalJobState::Running | LogicalJobState::Indeterminate => {
+            return None;
+        }
+    };
+    let canonical = (projection.canonical_execution_id).and_then(|id| {
+        (projection.executions.iter()).find(|execution| execution.execution_id == id)
+    });
+    let result = canonical.and_then(|execution| execution.result.as_ref());
+    let mut summary = Summary::of(state);
+    summary.message = result
+        .and_then(|result| result.message.as_ref())
+        .map(|message| message.as_str().to_string());
+    summary.exit_code = result.and_then(|result| result.exit_code);
+    summary.outputs = projection.outputs.as_slice().to_vec();
+    Some(summary)
+}
+
+/// The submission a task's family runs under.
+pub fn task_submission(row: &WorkRow) -> SubmissionId {
+    let scope = SubmissionScope::Keyed(format!("plugin-work/{}", row.work_id));
+    submission_of(row.account, &scope)
+}
+
+/// The first claim among stored family records, with its family.
+fn first_claim(rows: &[(Key, Value)]) -> Option<(JobFamilyId, JobId)> {
+    rows.iter().find_map(|(_, value)| {
+        let envelope = from_bytes::<JobRecordEnvelope>(value).ok()?;
+        match &envelope.record {
+            JobFamilyRecord::Claim(claim) => Some((envelope.family(), claim.job_id)),
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]
