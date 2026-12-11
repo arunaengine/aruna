@@ -176,6 +176,107 @@ pub struct ChangeEncryptionOperation {
     rolled_back: bool,
 }
 
+impl Operation for ChangeEncryptionOperation {
+    type Output = ChangeResult;
+    type Error = ChangeError;
+
+    fn first(&mut self) -> ChangeTurn {
+        // The fence is taken before the transaction, which never waits on the file servers.
+        if self.locks_vault() {
+            let bucket = self.input.bucket.as_bytes().to_vec();
+            let read = outside_call(read_row(BUCKET_CREATION_KEYSPACE, bucket));
+            return self.call(ChangeState::ReadCreation, read);
+        }
+        self.read_authority()
+    }
+
+    fn next(&mut self, result: IoResult) -> ChangeTurn {
+        match self.state {
+            ChangeState::ReadCreation => self.creation_read(result),
+            ChangeState::FenceVault => self.vault_fenced(result),
+            ChangeState::ReadBucket => self.read_bucket(result.values()?),
+            ChangeState::ReadIncarnation => self.read_stages(result.value()?),
+            ChangeState::CheckStages => self.stages_read(&result.page()?.0),
+            ChangeState::CheckUploads => self.check_uploads(&result.page()?.0),
+            ChangeState::ReadKey => self.read_key(row_values::<2>(result)?),
+            ChangeState::CheckUnlocked => match (result.event()?).into_blob() {
+                Ok(BlobEvent::KeyStatus { generations }) => self.check_unlocked(&generations),
+                Ok(other) => {
+                    let other = Event::blob(other);
+                    self.refused(other)
+                }
+                Err(other) => self.refused(other),
+            },
+            ChangeState::ReadGrants => self.grants_read(result.page()?.0),
+            ChangeState::GenerateKey => match (result.event()?).into_blob() {
+                Ok(BlobEvent::BucketKeyGenerated {
+                    public_key,
+                    private_key,
+                }) => self.seal(public_key, private_key),
+                Ok(other) => {
+                    let other = Event::blob(other);
+                    self.refused(other)
+                }
+                Err(other) => self.refused(other),
+            },
+            ChangeState::PrepareAbe => self.prepare_abe(result),
+            ChangeState::SealCopies => match (result.event()?).into_blob() {
+                Ok(BlobEvent::CopiesSealed { copies }) => self.copies_sealed(copies),
+                Ok(other) => {
+                    let other = Event::blob(other);
+                    self.refused(other)
+                }
+                Err(other) => self.refused(other),
+            },
+            ChangeState::ReadUnlocked => match (result.event()?).into_blob() {
+                Ok(BlobEvent::UnlockedKeyRead { key, private_key })
+                    if self.settings.active_key() == Some(key) =>
+                {
+                    self.write_rows(Some(private_key), Vec::new())
+                }
+                Ok(other) => {
+                    let other = Event::blob(other);
+                    self.refused(other)
+                }
+                Err(other) => self.refused(other),
+            },
+            ChangeState::WriteRows => {
+                result.done()?;
+                self.delete_index()
+            }
+            ChangeState::DeleteIndex => {
+                result.done()?;
+                self.write_vault()
+            }
+            ChangeState::WriteVault => match result.event()? {
+                Event::Storage(StorageEvent::WriteResult { .. }) => self.finish(),
+                other => self.refused(other),
+            },
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// A failed change keeps no key. Its fence opens again unless the commit outcome is unknown.
+    fn abort(&mut self) -> Vec<IoCall> {
+        self.new_key = None;
+        self.vault = None;
+        let keep_closed = self.committing && !self.rolled_back;
+        let fence = self.fence.take();
+        fence.map_or_else(Vec::new, |id| vec![release_call(id, keep_closed)])
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+}
+
 impl ChangeEncryptionOperation {
     pub fn new(input: ChangeInput) -> Self {
         Self {
@@ -517,107 +618,6 @@ impl ChangeEncryptionOperation {
             return Err(ChangeError::NotFinished);
         }
         self.write_rows(None, copies)
-    }
-}
-
-impl Operation for ChangeEncryptionOperation {
-    type Output = ChangeResult;
-    type Error = ChangeError;
-
-    fn first(&mut self) -> ChangeTurn {
-        // The fence is taken before the transaction, which never waits on the file servers.
-        if self.locks_vault() {
-            let bucket = self.input.bucket.as_bytes().to_vec();
-            let read = outside_call(read_row(BUCKET_CREATION_KEYSPACE, bucket));
-            return self.call(ChangeState::ReadCreation, read);
-        }
-        self.read_authority()
-    }
-
-    fn next(&mut self, result: IoResult) -> ChangeTurn {
-        match self.state {
-            ChangeState::ReadCreation => self.creation_read(result),
-            ChangeState::FenceVault => self.vault_fenced(result),
-            ChangeState::ReadBucket => self.read_bucket(result.values()?),
-            ChangeState::ReadIncarnation => self.read_stages(result.value()?),
-            ChangeState::CheckStages => self.stages_read(&result.page()?.0),
-            ChangeState::CheckUploads => self.check_uploads(&result.page()?.0),
-            ChangeState::ReadKey => self.read_key(row_values::<2>(result)?),
-            ChangeState::CheckUnlocked => match (result.event()?).into_blob() {
-                Ok(BlobEvent::KeyStatus { generations }) => self.check_unlocked(&generations),
-                Ok(other) => {
-                    let other = Event::blob(other);
-                    self.refused(other)
-                }
-                Err(other) => self.refused(other),
-            },
-            ChangeState::ReadGrants => self.grants_read(result.page()?.0),
-            ChangeState::GenerateKey => match (result.event()?).into_blob() {
-                Ok(BlobEvent::BucketKeyGenerated {
-                    public_key,
-                    private_key,
-                }) => self.seal(public_key, private_key),
-                Ok(other) => {
-                    let other = Event::blob(other);
-                    self.refused(other)
-                }
-                Err(other) => self.refused(other),
-            },
-            ChangeState::PrepareAbe => self.prepare_abe(result),
-            ChangeState::SealCopies => match (result.event()?).into_blob() {
-                Ok(BlobEvent::CopiesSealed { copies }) => self.copies_sealed(copies),
-                Ok(other) => {
-                    let other = Event::blob(other);
-                    self.refused(other)
-                }
-                Err(other) => self.refused(other),
-            },
-            ChangeState::ReadUnlocked => match (result.event()?).into_blob() {
-                Ok(BlobEvent::UnlockedKeyRead { key, private_key })
-                    if self.settings.active_key() == Some(key) =>
-                {
-                    self.write_rows(Some(private_key), Vec::new())
-                }
-                Ok(other) => {
-                    let other = Event::blob(other);
-                    self.refused(other)
-                }
-                Err(other) => self.refused(other),
-            },
-            ChangeState::WriteRows => {
-                result.done()?;
-                self.delete_index()
-            }
-            ChangeState::DeleteIndex => {
-                result.done()?;
-                self.write_vault()
-            }
-            ChangeState::WriteVault => match result.event()? {
-                Event::Storage(StorageEvent::WriteResult { .. }) => self.finish(),
-                other => self.refused(other),
-            },
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// A failed change keeps no key. Its fence opens again unless the commit outcome is unknown.
-    fn abort(&mut self) -> Vec<IoCall> {
-        self.new_key = None;
-        self.vault = None;
-        let keep_closed = self.committing && !self.rolled_back;
-        let fence = self.fence.take();
-        fence.map_or_else(Vec::new, |id| vec![release_call(id, keep_closed)])
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 
