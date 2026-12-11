@@ -26,16 +26,6 @@ pub const CAPTURE_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Capture marks loaded per scan page to avoid one scan per mark while preserving every revision.
 const CAPTURE_PAGE_LIMIT: usize = 64;
 
-type Turn = Result<Next<Option<Duration>>, IoError>;
-
-#[derive(Clone, Debug, PartialEq)]
-enum CaptureStep {
-    Page,
-    Record,
-    Capture,
-    Delete,
-}
-
 /// One drain run over the queued capture marks in sequence order, prefetching pages of marks and
 /// snapshotting each distinct revision in order before deleting its mark; a failed snapshot stops
 /// its document. Answers when to run again after a failed snapshot.
@@ -54,22 +44,52 @@ pub struct CaptureDrainOperation {
     step: CaptureStep,
 }
 
-/// The document of a queued capture mark, keyed by the document and its sequence.
-fn mark_document(key: &[u8]) -> Option<Ulid> {
-    let document = <[u8; 16]>::try_from(key.get(..16)?).ok()?;
-    (key.len() == 24).then(|| Ulid::from_bytes(document))
+#[derive(Clone, Debug, PartialEq)]
+enum CaptureStep {
+    Page,
+    Record,
+    Capture,
+    Delete,
 }
 
-/// Whether a row is a job's hold, keyed by its document and event, which waits for its finish.
-fn is_hold(key: &[u8]) -> bool {
-    key.len() == 32
-}
+type Turn = Result<Next<Option<Duration>>, IoError>;
 
-/// A key after every row of `document`, so the drain leaves the rest of it for the next run.
-fn past_document(document: Ulid) -> Key {
-    let mut key = document.to_bytes().to_vec();
-    key.extend_from_slice(&[0xff; 16]);
-    ByteView::from(key)
+impl Operation for CaptureDrainOperation {
+    type Output = Option<Duration>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Turn {
+        self.page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, CaptureStep::Page) {
+            CaptureStep::Page => self.take(result),
+            CaptureStep::Record => {
+                match result.child::<Option<MetadataRegistryRecord>, StorageReadError>()? {
+                    Ok(record) => {
+                        let document_id = (self.current.as_ref())
+                            .and_then(|(key, _)| mark_document(key))
+                            .ok_or(IoError::Unfinished)?;
+                        self.known = Some((document_id, record));
+                        self.snapshot()
+                    }
+                    Err(error) => self.kept(format!("{error:?}")),
+                }
+            }
+            CaptureStep::Capture => match result.child::<(), GitError>()? {
+                Ok(()) => {
+                    let (key, _) = self.current.take().ok_or(IoError::Unfinished)?;
+                    self.delete(key)
+                }
+                Err(error) => self.kept(error),
+            },
+            CaptureStep::Delete => {
+                result.done()?;
+                self.page()
+            }
+        }
+    }
 }
 
 impl CaptureDrainOperation {
@@ -169,42 +189,22 @@ impl CaptureDrainOperation {
     }
 }
 
-impl Operation for CaptureDrainOperation {
-    type Output = Option<Duration>;
-    type Error = IoError;
+/// The document of a queued capture mark, keyed by the document and its sequence.
+fn mark_document(key: &[u8]) -> Option<Ulid> {
+    let document = <[u8; 16]>::try_from(key.get(..16)?).ok()?;
+    (key.len() == 24).then(|| Ulid::from_bytes(document))
+}
 
-    fn first(&mut self) -> Turn {
-        self.page()
-    }
+/// Whether a row is a job's hold, keyed by its document and event, which waits for its finish.
+fn is_hold(key: &[u8]) -> bool {
+    key.len() == 32
+}
 
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, CaptureStep::Page) {
-            CaptureStep::Page => self.take(result),
-            CaptureStep::Record => {
-                match result.child::<Option<MetadataRegistryRecord>, StorageReadError>()? {
-                    Ok(record) => {
-                        let document_id = (self.current.as_ref())
-                            .and_then(|(key, _)| mark_document(key))
-                            .ok_or(IoError::Unfinished)?;
-                        self.known = Some((document_id, record));
-                        self.snapshot()
-                    }
-                    Err(error) => self.kept(format!("{error:?}")),
-                }
-            }
-            CaptureStep::Capture => match result.child::<(), GitError>()? {
-                Ok(()) => {
-                    let (key, _) = self.current.take().ok_or(IoError::Unfinished)?;
-                    self.delete(key)
-                }
-                Err(error) => self.kept(error),
-            },
-            CaptureStep::Delete => {
-                result.done()?;
-                self.page()
-            }
-        }
-    }
+/// A key after every row of `document`, so the drain leaves the rest of it for the next run.
+fn past_document(document: Ulid) -> Key {
+    let mut key = document.to_bytes().to_vec();
+    key.extend_from_slice(&[0xff; 16]);
+    ByteView::from(key)
 }
 
 #[cfg(test)]
