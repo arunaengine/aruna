@@ -119,24 +119,6 @@ impl OwnedScope {
     }
 }
 
-fn exact_id(
-    realm_id: RealmId,
-    node_id: NodeId,
-    (bucket, info): (&str, &BucketInfo),
-    key: &str,
-    version_id: Ulid,
-) -> Option<OriginVersion> {
-    match info.distribution {
-        Some(_) => Some(OriginVersion::Global(GlobalId::Version {
-            realm_id,
-            version_id,
-        })),
-        None => VersionedObjectArn::new(realm_id, node_id, bucket, key, version_id)
-            .ok()
-            .map(OriginVersion::Node),
-    }
-}
-
 /// The caller's loaded rules and policies; compared by identity, since they are read once.
 #[derive(Clone)]
 pub struct Access(pub Arc<BucketAccess>);
@@ -183,14 +165,6 @@ pub struct MembersOutput {
     pub refused: Vec<Ulid>,
 }
 
-#[derive(Debug, PartialEq)]
-enum MembersState {
-    ReadSet,
-    Rows,
-    Crate,
-    Holder,
-}
-
 /// Decides which releases pin the queried versions. Only a range's coordinator answers, since a
 /// copy may lack a release: this node for its ranges, others asked with the caller's bearer. A
 /// crate counts only when the caller may read it and its exact version carries the release tag.
@@ -206,6 +180,59 @@ pub struct ReleaseMembersOperation {
     candidates: Vec<(Ulid, ReleasePointer)>,
     asked: Vec<(NodeId, Vec<Ulid>)>,
     output: MembersOutput,
+}
+
+#[derive(Debug, PartialEq)]
+enum MembersState {
+    ReadSet,
+    Rows,
+    Crate,
+    Holder,
+}
+
+impl Operation for ReleaseMembersOperation {
+    type Output = MembersOutput;
+    type Error = ReleaseError;
+
+    fn first(&mut self) -> Step {
+        let Some(binding) = &self.config.info.distribution else {
+            // An ordinary bucket has no ranges a holder could answer for.
+            if let Some(ids) = self.config.ranges.clone() {
+                self.refused = ids;
+                return Ok(self.finish());
+            }
+            return Ok(self.read_rows(None));
+        };
+        self.state = MembersState::ReadSet;
+        Ok(Next::Call(IoCall::Read(vec![
+            (
+                DISTRIBUTION_KEYSPACE,
+                binding.set_id.to_bytes().to_vec().into(),
+            ),
+            (
+                DISTRIBUTION_FENCE_KEYSPACE,
+                LocalFence::key(binding.set_id).into(),
+            ),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match self.state {
+            MembersState::ReadSet => self.on_set(result.values()?),
+            MembersState::Rows => {
+                let (values, next) = result.page()?;
+                self.on_rows(values, next)
+            }
+            MembersState::Crate => {
+                let read = result.child::<(CrateBytes, u64), CrateReadError>()?;
+                self.on_crate(read.map(|(found, _)| found))
+            }
+            MembersState::Holder => {
+                let answer = result.child::<HolderAnswer, AskHolderError>()?;
+                Ok(self.on_holder(answer))
+            }
+        }
+    }
 }
 
 impl ReleaseMembersOperation {
@@ -491,51 +518,6 @@ impl ReleaseMembersOperation {
     }
 }
 
-impl Operation for ReleaseMembersOperation {
-    type Output = MembersOutput;
-    type Error = ReleaseError;
-
-    fn first(&mut self) -> Step {
-        let Some(binding) = &self.config.info.distribution else {
-            // An ordinary bucket has no ranges a holder could answer for.
-            if let Some(ids) = self.config.ranges.clone() {
-                self.refused = ids;
-                return Ok(self.finish());
-            }
-            return Ok(self.read_rows(None));
-        };
-        self.state = MembersState::ReadSet;
-        Ok(Next::Call(IoCall::Read(vec![
-            (
-                DISTRIBUTION_KEYSPACE,
-                binding.set_id.to_bytes().to_vec().into(),
-            ),
-            (
-                DISTRIBUTION_FENCE_KEYSPACE,
-                LocalFence::key(binding.set_id).into(),
-            ),
-        ])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match self.state {
-            MembersState::ReadSet => self.on_set(result.values()?),
-            MembersState::Rows => {
-                let (values, next) = result.page()?;
-                self.on_rows(values, next)
-            }
-            MembersState::Crate => {
-                let read = result.child::<(CrateBytes, u64), CrateReadError>()?;
-                self.on_crate(read.map(|(found, _)| found))
-            }
-            MembersState::Holder => {
-                let answer = result.child::<HolderAnswer, AskHolderError>()?;
-                Ok(self.on_holder(answer))
-            }
-        }
-    }
-}
-
 /// Who asks: the context this node validated, and the bearer it was validated from.
 #[derive(Clone, Copy, Debug)]
 pub struct MembershipCaller<'a> {
@@ -594,6 +576,24 @@ pub fn upstream_of(crate_json: &Value) -> Vec<Identifier> {
             })
         })
         .collect()
+}
+
+fn exact_id(
+    realm_id: RealmId,
+    node_id: NodeId,
+    (bucket, info): (&str, &BucketInfo),
+    key: &str,
+    version_id: Ulid,
+) -> Option<OriginVersion> {
+    match info.distribution {
+        Some(_) => Some(OriginVersion::Global(GlobalId::Version {
+            realm_id,
+            version_id,
+        })),
+        None => VersionedObjectArn::new(realm_id, node_id, bucket, key, version_id)
+            .ok()
+            .map(OriginVersion::Node),
+    }
 }
 
 #[cfg(test)]
