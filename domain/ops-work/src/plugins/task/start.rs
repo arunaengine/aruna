@@ -48,27 +48,15 @@ pub struct TaskRequest {
     pub ordinal: u32,
 }
 
-fn invalid(reason: String) -> CallError {
-    CallError(HostError::new(ErrorKind::Invalid, reason))
-}
-
-fn screen_error(error: ScreenError) -> CallError {
-    CallError(match error {
-        ScreenError::Unavailable(reason) => unavailable(reason),
-        ScreenError::Refused(reason) => HostError::new(ErrorKind::NotGranted, reason),
-        other => HostError::new(ErrorKind::Denied, other.to_string()),
-    })
-}
-
-fn reserve_error(error: WorkError) -> CallError {
-    CallError(match error {
-        WorkError::Conflict => {
-            let message = "this call started a task with other arguments";
-            HostError::new(ErrorKind::Conflict, message)
-        }
-        WorkError::Limit(_) => HostError::new(ErrorKind::Limit, error.to_string()),
-        WorkError::Store(error) => unavailable(error.detail()),
-    })
+/// Starts or finds the task of `request` and answers its work id.
+#[derive(Debug, PartialEq)]
+pub struct StartTask {
+    scope: RunScope,
+    request: TaskRequest,
+    node: IngressNode,
+    ids: IdMint,
+    config: Option<Arc<RealmConfigDocument>>,
+    phase: StartPhase,
 }
 
 #[derive(Debug, PartialEq)]
@@ -90,18 +78,78 @@ struct Checked {
     io: TaskIo,
 }
 
-/// Starts or finds the task of `request` and answers its work id.
-#[derive(Debug, PartialEq)]
-pub struct StartTask {
-    scope: RunScope,
-    request: TaskRequest,
-    node: IngressNode,
-    ids: IdMint,
-    config: Option<Arc<RealmConfigDocument>>,
-    phase: StartPhase,
-}
-
 type StartNext = Result<Next<Ulid>, CallError>;
+
+impl Operation for StartTask {
+    type Output = Ulid;
+    type Error = CallError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> StartNext {
+        Ok(Next::Call(IoCall::child(CheckCall::new(&self.scope, None))))
+    }
+
+    fn next(&mut self, result: IoResult) -> StartNext {
+        match std::mem::replace(&mut self.phase, StartPhase::Check) {
+            StartPhase::Check => {
+                let install = result.child::<PluginInstall, CallError>()??;
+                if install.paused {
+                    let paused = HostError::new(ErrorKind::Denied, "the install is paused");
+                    return Err(CallError(paused));
+                }
+                self.phase = StartPhase::Config(Box::new(install));
+                Ok(Next::Call(config_call(self.scope.realm_id)))
+            }
+            StartPhase::Config(install) => {
+                let config = config_answer(result);
+                let config = config.map_err(|error| CallError(unavailable(error.to_string())))?;
+                self.configured(*install, config)
+            }
+            StartPhase::Objects(mut checked, mut objects) => {
+                let (bucket, key) = result.child::<(String, String), CallError>()??;
+                let (path, _, version, input) = objects.pop_front().ok_or(IoError::Unfinished)?;
+                match input {
+                    true => checked.io.objects.push((path, bucket, key, version)),
+                    false => checked.io.outputs.push((path, bucket, key)),
+                }
+                self.next_object(checked, objects)
+            }
+            StartPhase::Screen(checked) => {
+                let screened = result.child::<PluginInstall, ScreenError>()?;
+                screened.map_err(screen_error)?;
+                self.reserve_row(checked)
+            }
+            StartPhase::Reserve(checked) => {
+                let (row, _) = result
+                    .child::<(WorkRow, Reserve), WorkError>()?
+                    .map_err(reserve_error)?;
+                self.send(checked, row)
+            }
+            StartPhase::Send(work_id) => match result.child::<(), CallError>()? {
+                Ok(()) => Ok(Next::Done(work_id)),
+                Err(error) => {
+                    // Nothing was sent when preparation refused, so the task holds no slot.
+                    let ids = (self.scope.run.install_id, work_id);
+                    let drop = change_call(ids, TaskChange::DropUnsent, self.node.now_ms);
+                    self.phase = StartPhase::Drop(error);
+                    Ok(Next::Call(drop))
+                }
+            },
+            StartPhase::Drop(error) => {
+                if let Err(dropped) = result.child::<Changed, StoreError>()? {
+                    tracing::warn!(
+                        error = %dropped.detail(),
+                        "A task that was never sent kept its row"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+}
 
 impl StartTask {
     pub fn new(scope: &RunScope, request: TaskRequest, node: IngressNode) -> Self {
@@ -206,75 +254,27 @@ impl StartTask {
     }
 }
 
-impl Operation for StartTask {
-    type Output = Ulid;
-    type Error = CallError;
+fn invalid(reason: String) -> CallError {
+    CallError(HostError::new(ErrorKind::Invalid, reason))
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+fn screen_error(error: ScreenError) -> CallError {
+    CallError(match error {
+        ScreenError::Unavailable(reason) => unavailable(reason),
+        ScreenError::Refused(reason) => HostError::new(ErrorKind::NotGranted, reason),
+        other => HostError::new(ErrorKind::Denied, other.to_string()),
+    })
+}
 
-    fn first(&mut self) -> StartNext {
-        Ok(Next::Call(IoCall::child(CheckCall::new(&self.scope, None))))
-    }
-
-    fn next(&mut self, result: IoResult) -> StartNext {
-        match std::mem::replace(&mut self.phase, StartPhase::Check) {
-            StartPhase::Check => {
-                let install = result.child::<PluginInstall, CallError>()??;
-                if install.paused {
-                    let paused = HostError::new(ErrorKind::Denied, "the install is paused");
-                    return Err(CallError(paused));
-                }
-                self.phase = StartPhase::Config(Box::new(install));
-                Ok(Next::Call(config_call(self.scope.realm_id)))
-            }
-            StartPhase::Config(install) => {
-                let config = config_answer(result);
-                let config = config.map_err(|error| CallError(unavailable(error.to_string())))?;
-                self.configured(*install, config)
-            }
-            StartPhase::Objects(mut checked, mut objects) => {
-                let (bucket, key) = result.child::<(String, String), CallError>()??;
-                let (path, _, version, input) = objects.pop_front().ok_or(IoError::Unfinished)?;
-                match input {
-                    true => checked.io.objects.push((path, bucket, key, version)),
-                    false => checked.io.outputs.push((path, bucket, key)),
-                }
-                self.next_object(checked, objects)
-            }
-            StartPhase::Screen(checked) => {
-                let screened = result.child::<PluginInstall, ScreenError>()?;
-                screened.map_err(screen_error)?;
-                self.reserve_row(checked)
-            }
-            StartPhase::Reserve(checked) => {
-                let (row, _) = result
-                    .child::<(WorkRow, Reserve), WorkError>()?
-                    .map_err(reserve_error)?;
-                self.send(checked, row)
-            }
-            StartPhase::Send(work_id) => match result.child::<(), CallError>()? {
-                Ok(()) => Ok(Next::Done(work_id)),
-                Err(error) => {
-                    // Nothing was sent when preparation refused, so the task holds no slot.
-                    let ids = (self.scope.run.install_id, work_id);
-                    let drop = change_call(ids, TaskChange::DropUnsent, self.node.now_ms);
-                    self.phase = StartPhase::Drop(error);
-                    Ok(Next::Call(drop))
-                }
-            },
-            StartPhase::Drop(error) => {
-                if let Err(dropped) = result.child::<Changed, StoreError>()? {
-                    tracing::warn!(
-                        error = %dropped.detail(),
-                        "A task that was never sent kept its row"
-                    );
-                }
-                Err(error)
-            }
+fn reserve_error(error: WorkError) -> CallError {
+    CallError(match error {
+        WorkError::Conflict => {
+            let message = "this call started a task with other arguments";
+            HostError::new(ErrorKind::Conflict, message)
         }
-    }
+        WorkError::Limit(_) => HostError::new(ErrorKind::Limit, error.to_string()),
+        WorkError::Store(error) => unavailable(error.detail()),
+    })
 }
 
 #[cfg(test)]
