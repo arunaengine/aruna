@@ -27,22 +27,6 @@ pub(crate) const APPLIED_DRAIN_PAGE: usize = 16;
 /// When the drain runs again after a follow-up failed; its row waits at that follow-up.
 pub const APPLIED_RETRY_AFTER: Duration = Duration::from_secs(30);
 
-type Turn = Result<Next<Option<Duration>>, IoError>;
-
-#[derive(Clone, Debug, PartialEq)]
-enum DrainStep {
-    Page,
-    /// The first queued entry of the document the order check is at.
-    Order,
-    /// Whether the batch that entry names is still queued.
-    Owner(Key),
-    /// The entry of a batch that is gone, deleted.
-    Stale,
-    Run(AppliedStep),
-    Progress,
-    Delete,
-}
-
 /// One drain run over every queued reconcile, page by page. A follow-up that succeeded is stored
 /// in its row and the last deletes it; a failed one keeps it, an unreadable row is deleted, and a
 /// metadata follow-up waits while an earlier queued batch of one of its documents is unsettled.
@@ -64,9 +48,83 @@ pub struct AppliedDrainOperation {
     settled: bool,
 }
 
-impl Default for AppliedDrainOperation {
-    fn default() -> Self {
-        Self::new()
+type Turn = Result<Next<Option<Duration>>, IoError>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum DrainStep {
+    Page,
+    /// The first queued entry of the document the order check is at.
+    Order,
+    /// Whether the batch that entry names is still queued.
+    Owner(Key),
+    /// The entry of a batch that is gone, deleted.
+    Stale,
+    Run(AppliedStep),
+    Progress,
+    Delete,
+}
+
+impl Operation for AppliedDrainOperation {
+    type Output = Option<Duration>;
+    type Error = IoError;
+
+    /// Every entry point runs this operation, so one hold keeps two runs off the same rows.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::AppliedDrain)
+    }
+
+    fn first(&mut self) -> Turn {
+        self.read_page()
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, DrainStep::Page) {
+            DrainStep::Page => {
+                let (rows, next) = result.page()?;
+                // Rows kept after a failed follow-up are passed: the next page starts after them.
+                self.after = next;
+                for (key, value) in rows {
+                    let applied = AppliedSync::from_bytes(value.as_ref())
+                        .inspect_err(|error| warn!(%error, "Deleting an unreadable applied sync"))
+                        .ok();
+                    self.pending.push_back((key, applied));
+                }
+                self.next_row()
+            }
+            DrainStep::Order => self.ordered(result),
+            DrainStep::Owner(entry) => self.owned(entry, result),
+            DrainStep::Stale => {
+                result.done()?;
+                self.check_order()
+            }
+            DrainStep::Run(step) => {
+                let failure = match step {
+                    AppliedStep::Usage => error_text(result.child::<(), RefreshUsageError>()?),
+                    AppliedStep::Interest => error_text(result.child::<(), IoError>()?),
+                    AppliedStep::Mail => error_text(result.child::<(), IoError>()?),
+                    AppliedStep::Metadata => {
+                        error_text(result.child::<MetadataTimings, AfterSyncError>()?)
+                    }
+                };
+                if let Some(error) = failure {
+                    warn!(%error, ?step, "A follow-up stopped after the shard restore; it reruns");
+                    self.failed = true;
+                    self.applied = None;
+                    self.current = None;
+                    return self.next_row();
+                }
+                self.finished(step)
+            }
+            DrainStep::Progress => {
+                result.done()?;
+                let next = self.applied()?.next;
+                self.run(next)
+            }
+            DrainStep::Delete => {
+                result.done()?;
+                self.next_row()
+            }
+        }
     }
 }
 
@@ -239,71 +297,9 @@ impl AppliedDrainOperation {
     }
 }
 
-fn error_text<T, E: std::fmt::Display>(outcome: Result<T, E>) -> Option<String> {
-    outcome.err().map(|error| error.to_string())
-}
-
-impl Operation for AppliedDrainOperation {
-    type Output = Option<Duration>;
-    type Error = IoError;
-
-    /// Every entry point runs this operation, so one hold keeps two runs off the same rows.
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::AppliedDrain)
-    }
-
-    fn first(&mut self) -> Turn {
-        self.read_page()
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, DrainStep::Page) {
-            DrainStep::Page => {
-                let (rows, next) = result.page()?;
-                // Rows kept after a failed follow-up are passed: the next page starts after them.
-                self.after = next;
-                for (key, value) in rows {
-                    let applied = AppliedSync::from_bytes(value.as_ref())
-                        .inspect_err(|error| warn!(%error, "Deleting an unreadable applied sync"))
-                        .ok();
-                    self.pending.push_back((key, applied));
-                }
-                self.next_row()
-            }
-            DrainStep::Order => self.ordered(result),
-            DrainStep::Owner(entry) => self.owned(entry, result),
-            DrainStep::Stale => {
-                result.done()?;
-                self.check_order()
-            }
-            DrainStep::Run(step) => {
-                let failure = match step {
-                    AppliedStep::Usage => error_text(result.child::<(), RefreshUsageError>()?),
-                    AppliedStep::Interest => error_text(result.child::<(), IoError>()?),
-                    AppliedStep::Mail => error_text(result.child::<(), IoError>()?),
-                    AppliedStep::Metadata => {
-                        error_text(result.child::<MetadataTimings, AfterSyncError>()?)
-                    }
-                };
-                if let Some(error) = failure {
-                    warn!(%error, ?step, "A follow-up stopped after the shard restore; it reruns");
-                    self.failed = true;
-                    self.applied = None;
-                    self.current = None;
-                    return self.next_row();
-                }
-                self.finished(step)
-            }
-            DrainStep::Progress => {
-                result.done()?;
-                let next = self.applied()?.next;
-                self.run(next)
-            }
-            DrainStep::Delete => {
-                result.done()?;
-                self.next_row()
-            }
-        }
+impl Default for AppliedDrainOperation {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -313,18 +309,6 @@ impl Operation for AppliedDrainOperation {
 #[derive(Debug, PartialEq)]
 pub struct SettleAppliedOperation {
     arming: bool,
-}
-
-impl Default for SettleAppliedOperation {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SettleAppliedOperation {
-    pub fn new() -> Self {
-        Self { arming: false }
-    }
 }
 
 impl Operation for SettleAppliedOperation {
@@ -358,6 +342,22 @@ impl Operation for SettleAppliedOperation {
         let arm = Effect::Task(TaskEffect::ShortenTimer { key, after });
         Ok(Next::Call(IoCall::from(arm)))
     }
+}
+
+impl SettleAppliedOperation {
+    pub fn new() -> Self {
+        Self { arming: false }
+    }
+}
+
+impl Default for SettleAppliedOperation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn error_text<T, E: std::fmt::Display>(outcome: Result<T, E>) -> Option<String> {
+    outcome.err().map(|error| error.to_string())
 }
 
 #[cfg(test)]
