@@ -123,6 +123,109 @@ impl RowPlan for DeleteOutboxPlan {
     }
 }
 
+/// The last key of every outbox stream that holds a record, with the stream's prefix.
+#[derive(Debug, Default, PartialEq)]
+pub struct OutboxTailsOperation {
+    position: usize,
+    tails: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Operation for OutboxTailsOperation {
+    type Output = Vec<(Vec<u8>, Vec<u8>)>;
+    type Error = ApplyError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ApplyError> {
+        Ok(self.advance())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ApplyError> {
+        let values = match result.event()? {
+            Event::Storage(StorageEvent::IterResult { values, .. }) => values,
+            Event::Storage(StorageEvent::Error { error }) => {
+                return Err(ApplyError::Storage(error));
+            }
+            other => {
+                return Err(IoError::Unexpected {
+                    expected: "StorageEvent::IterResult",
+                    got: other.label(),
+                }
+                .into());
+            }
+        };
+        if let (Some(prefix), Some((key, _))) = (
+            outbox_stream_prefixes().get(self.position),
+            values.into_iter().next(),
+        ) {
+            self.tails.push((prefix.to_vec(), key.to_vec()));
+        }
+        self.position += 1;
+        Ok(self.advance())
+    }
+}
+
+impl OutboxTailsOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn advance(&mut self) -> Next<Vec<(Vec<u8>, Vec<u8>)>> {
+        let Some(prefix) = outbox_stream_prefixes().get(self.position).copied() else {
+            return Next::Done(std::mem::take(&mut self.tails));
+        };
+        let last = StorageEffect::Last {
+            key_space: SYNC_OUTBOX_KEYSPACE,
+            prefix: Some(prefix.to_vec().into()),
+            txn_id: None,
+        };
+        Next::Call(IoCall::Effect(Box::new(Effect::Storage(last))))
+    }
+}
+
+/// Arms the outbox drain when any record waits, unless it is armed or running already.
+#[derive(Debug, Default, PartialEq)]
+pub struct OutboxTimerOperation {
+    arming: bool,
+}
+
+impl Operation for OutboxTimerOperation {
+    type Output = ();
+    type Error = ApplyError;
+
+    fn first(&mut self) -> Result<Next<()>, ApplyError> {
+        Ok(Next::Call(IoCall::Page {
+            space: SYNC_OUTBOX_KEYSPACE,
+            prefix: ByteView::from(Vec::new()),
+            after: None,
+            limit: 1,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, ApplyError> {
+        if self.arming {
+            return match result.event()? {
+                Event::Task(TaskEvent::Error { message, .. }) => Err(ApplyError::Failed(message)),
+                _ => Ok(Next::Done(())),
+            };
+        }
+        let (rows, _) = result.page()?;
+        if rows.is_empty() {
+            return Ok(Next::Done(()));
+        }
+        self.arming = true;
+        let arm = Effect::Task(TaskEffect::ScheduleIdleTimer {
+            key: TaskKey::DrainSyncOutbox,
+            after: Duration::ZERO,
+        });
+        Ok(Next::Call(IoCall::Effect(Box::new(arm))))
+    }
+}
+
+impl OutboxTimerOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 fn outbox_deletes(rows: &mut PlanRows, keys: &[Vec<u8>]) -> Step<Vec<(KeySpace, Key)>> {
     let mut deletes = Vec::with_capacity(keys.len());
     let mut waiting = false;
@@ -160,109 +263,6 @@ fn index_row(rows: &mut PlanRows, key: &[u8]) -> Step<Option<Key>> {
     Ok(rows
         .read(OUTBOX_INDEX_KEYSPACE, index_key.clone())?
         .map(|_| index_key))
-}
-
-/// The last key of every outbox stream that holds a record, with the stream's prefix.
-#[derive(Debug, Default, PartialEq)]
-pub struct OutboxTailsOperation {
-    position: usize,
-    tails: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-impl OutboxTailsOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn advance(&mut self) -> Next<Vec<(Vec<u8>, Vec<u8>)>> {
-        let Some(prefix) = outbox_stream_prefixes().get(self.position).copied() else {
-            return Next::Done(std::mem::take(&mut self.tails));
-        };
-        let last = StorageEffect::Last {
-            key_space: SYNC_OUTBOX_KEYSPACE,
-            prefix: Some(prefix.to_vec().into()),
-            txn_id: None,
-        };
-        Next::Call(IoCall::Effect(Box::new(Effect::Storage(last))))
-    }
-}
-
-impl Operation for OutboxTailsOperation {
-    type Output = Vec<(Vec<u8>, Vec<u8>)>;
-    type Error = ApplyError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, ApplyError> {
-        Ok(self.advance())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ApplyError> {
-        let values = match result.event()? {
-            Event::Storage(StorageEvent::IterResult { values, .. }) => values,
-            Event::Storage(StorageEvent::Error { error }) => {
-                return Err(ApplyError::Storage(error));
-            }
-            other => {
-                return Err(IoError::Unexpected {
-                    expected: "StorageEvent::IterResult",
-                    got: other.label(),
-                }
-                .into());
-            }
-        };
-        if let (Some(prefix), Some((key, _))) = (
-            outbox_stream_prefixes().get(self.position),
-            values.into_iter().next(),
-        ) {
-            self.tails.push((prefix.to_vec(), key.to_vec()));
-        }
-        self.position += 1;
-        Ok(self.advance())
-    }
-}
-
-/// Arms the outbox drain when any record waits, unless it is armed or running already.
-#[derive(Debug, Default, PartialEq)]
-pub struct OutboxTimerOperation {
-    arming: bool,
-}
-
-impl OutboxTimerOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl Operation for OutboxTimerOperation {
-    type Output = ();
-    type Error = ApplyError;
-
-    fn first(&mut self) -> Result<Next<()>, ApplyError> {
-        Ok(Next::Call(IoCall::Page {
-            space: SYNC_OUTBOX_KEYSPACE,
-            prefix: ByteView::from(Vec::new()),
-            after: None,
-            limit: 1,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, ApplyError> {
-        if self.arming {
-            return match result.event()? {
-                Event::Task(TaskEvent::Error { message, .. }) => Err(ApplyError::Failed(message)),
-                _ => Ok(Next::Done(())),
-            };
-        }
-        let (rows, _) = result.page()?;
-        if rows.is_empty() {
-            return Ok(Next::Done(()));
-        }
-        self.arming = true;
-        let arm = Effect::Task(TaskEffect::ScheduleIdleTimer {
-            key: TaskKey::DrainSyncOutbox,
-            after: Duration::ZERO,
-        });
-        Ok(Next::Call(IoCall::Effect(Box::new(arm))))
-    }
 }
 
 #[cfg(test)]
