@@ -30,16 +30,6 @@ use aruna_ops_identity::sync::shard_placement::schedule_retry_after;
 /// more, which only costs log space.
 const MAX_PUBLISHED_RECORDS: usize = 65_536;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum RunStep {
-    Config,
-    Tails,
-    Page,
-    Placements,
-}
-
-type RunTurn = Result<Next<TimerPlan>, IoError>;
-
 /// One drain invocation. The rotation and the records this process published live in the
 /// timer's memory, so the next invocation goes on where this one stopped.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +44,111 @@ pub struct RotationRunOperation {
     step: RunStep,
     started_ms: u64,
     now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RunStep {
+    Config,
+    Tails,
+    Page,
+    Placements,
+}
+
+type RunTurn = Result<Next<TimerPlan>, IoError>;
+
+impl Operation for RotationRunOperation {
+    type Output = TimerPlan;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> RunTurn {
+        self.started_ms = self.now_ms;
+        let Some((_, realm_id)) = self.serving else {
+            let task_id = TaskKey::DrainSyncOutbox;
+            warn!(task_id = ?task_id, "Cannot drain document sync outbox without net handle");
+            return self.retry();
+        };
+        let target = DocumentTarget::RealmConfig { realm_id };
+        let row = (target.storage_keyspace(), target.storage_key());
+        self.step = RunStep::Config;
+        Ok(Next::Call(IoCall::Read(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> RunTurn {
+        let task_id = TaskKey::DrainSyncOutbox;
+        match self.step {
+            RunStep::Config => {
+                let value = result
+                    .values()
+                    .map(|values| values.into_iter().flatten().next());
+                let config = match value {
+                    Ok(None) => Ok(None),
+                    Ok(Some(bytes)) => RealmConfigDocument::from_bytes(&bytes)
+                        .map(Some)
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(format!("the realm configuration read answered {error}")),
+                };
+                match config {
+                    Ok(config) => {
+                        self.config = config.map(Arc::new);
+                        self.open()
+                    }
+                    Err(error) => {
+                        // No row is decided while membership is unknown, so all keep their order.
+                        warn!(
+                            task_id = ?task_id,
+                            %error,
+                            "Outbox drain waits for the realm config"
+                        );
+                        self.retry()
+                    }
+                }
+            }
+            RunStep::Tails => match result.child::<Vec<(Vec<u8>, Vec<u8>)>, ApplyError>()? {
+                // An empty outbox drops the rotation, and with it the retry ladder.
+                Ok(boundaries) if boundaries.is_empty() => {
+                    self.rotation = OutboxRotation::default();
+                    self.plan(None)
+                }
+                Ok(boundaries) => {
+                    self.rotation.boundary = boundaries.iter().map(|(_, key)| key).max().cloned();
+                    self.rotation.stream_boundaries = boundaries;
+                    self.open()
+                }
+                Err(error) => {
+                    warn!(
+                        task_id = ?task_id,
+                        %error,
+                        "Failed to open document sync outbox rotation"
+                    );
+                    self.retry()
+                }
+            },
+            RunStep::Page => match result.child::<DrainedPage, IoError>()? {
+                Ok(page) => self.paged(page),
+                Err(error) => {
+                    warn!(task_id = ?task_id, %error, "Draining an outbox page broke off");
+                    let mut invocation = self.before.take().ok_or(IoError::Unfinished)?;
+                    invocation.read_failed = true;
+                    invocation.outcome.retry_needed = true;
+                    self.finish(invocation)
+                }
+            },
+            RunStep::Placements => {
+                if let Ok(Event::Task(TaskEvent::Error { key, message })) = result.event() {
+                    warn!(
+                        task_id = ?key,
+                        message = %message,
+                        "Failed to schedule shard placement sync after local realm config change"
+                    );
+                }
+                self.decide()
+            }
+        }
+    }
 }
 
 impl RotationRunOperation {
@@ -185,101 +280,6 @@ impl RotationRunOperation {
         let at = (self.now_ms, elapsed);
         let after = invocation.finish(&mut self.rotation, &self.limits, at);
         self.plan(after)
-    }
-}
-
-impl Operation for RotationRunOperation {
-    type Output = TimerPlan;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> RunTurn {
-        self.started_ms = self.now_ms;
-        let Some((_, realm_id)) = self.serving else {
-            let task_id = TaskKey::DrainSyncOutbox;
-            warn!(task_id = ?task_id, "Cannot drain document sync outbox without net handle");
-            return self.retry();
-        };
-        let target = DocumentTarget::RealmConfig { realm_id };
-        let row = (target.storage_keyspace(), target.storage_key());
-        self.step = RunStep::Config;
-        Ok(Next::Call(IoCall::Read(vec![row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> RunTurn {
-        let task_id = TaskKey::DrainSyncOutbox;
-        match self.step {
-            RunStep::Config => {
-                let value = result
-                    .values()
-                    .map(|values| values.into_iter().flatten().next());
-                let config = match value {
-                    Ok(None) => Ok(None),
-                    Ok(Some(bytes)) => RealmConfigDocument::from_bytes(&bytes)
-                        .map(Some)
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(format!("the realm configuration read answered {error}")),
-                };
-                match config {
-                    Ok(config) => {
-                        self.config = config.map(Arc::new);
-                        self.open()
-                    }
-                    Err(error) => {
-                        // No row is decided while membership is unknown, so all keep their order.
-                        warn!(
-                            task_id = ?task_id,
-                            %error,
-                            "Outbox drain waits for the realm config"
-                        );
-                        self.retry()
-                    }
-                }
-            }
-            RunStep::Tails => match result.child::<Vec<(Vec<u8>, Vec<u8>)>, ApplyError>()? {
-                // An empty outbox drops the rotation, and with it the retry ladder.
-                Ok(boundaries) if boundaries.is_empty() => {
-                    self.rotation = OutboxRotation::default();
-                    self.plan(None)
-                }
-                Ok(boundaries) => {
-                    self.rotation.boundary = boundaries.iter().map(|(_, key)| key).max().cloned();
-                    self.rotation.stream_boundaries = boundaries;
-                    self.open()
-                }
-                Err(error) => {
-                    warn!(
-                        task_id = ?task_id,
-                        %error,
-                        "Failed to open document sync outbox rotation"
-                    );
-                    self.retry()
-                }
-            },
-            RunStep::Page => match result.child::<DrainedPage, IoError>()? {
-                Ok(page) => self.paged(page),
-                Err(error) => {
-                    warn!(task_id = ?task_id, %error, "Draining an outbox page broke off");
-                    let mut invocation = self.before.take().ok_or(IoError::Unfinished)?;
-                    invocation.read_failed = true;
-                    invocation.outcome.retry_needed = true;
-                    self.finish(invocation)
-                }
-            },
-            RunStep::Placements => {
-                if let Ok(Event::Task(TaskEvent::Error { key, message })) = result.event() {
-                    warn!(
-                        task_id = ?key,
-                        message = %message,
-                        "Failed to schedule shard placement sync after local realm config change"
-                    );
-                }
-                self.decide()
-            }
-        }
     }
 }
 
