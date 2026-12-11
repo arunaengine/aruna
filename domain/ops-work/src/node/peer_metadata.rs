@@ -78,6 +78,19 @@ pub fn metadata_needs(message: &MetadataTransportMessage) -> MetadataNeeds {
     }
 }
 
+/// One metadata peer request. An audit page past the inbound audit slots is answered
+/// unavailable without a run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataPeerOperation {
+    local: (NodeId, RealmId),
+    peer: NodeId,
+    now_ms: u64,
+    message: Option<MetadataTransportMessage>,
+    refused: bool,
+    node: MetadataNode,
+    asked: Option<Asked>,
+}
+
 /// The child that answers the request, which names how its outcome becomes the reply.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Asked {
@@ -101,17 +114,80 @@ enum Asked {
 
 type Turn = Result<Next<ServedReply>, IoError>;
 
-/// One metadata peer request. An audit page past the inbound audit slots is answered
-/// unavailable without a run.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MetadataPeerOperation {
-    local: (NodeId, RealmId),
-    peer: NodeId,
-    now_ms: u64,
-    message: Option<MetadataTransportMessage>,
-    refused: bool,
-    node: MetadataNode,
-    asked: Option<Asked>,
+impl Operation for MetadataPeerOperation {
+    type Output = ServedReply;
+    type Error = IoError;
+
+    fn first(&mut self) -> Turn {
+        let Some(message) = self.message.take() else {
+            return Err(IoError::Unfinished);
+        };
+        if self.refused {
+            let result = Err(MetadataReadError::Unavailable);
+            let reply = MetadataTransportMessage::ForwardedAuditPage { result };
+            return Ok(Next::Done((reply, None)));
+        }
+        let (local, realm_id) = self.local;
+        let node = Some((realm_id, local));
+        match AnswerPeer::new(node, self.peer, message, self.now_ms) {
+            Ok(answer) => self.ask(Asked::Plugin(answer.answer()), answer),
+            Err(message) => self.ask_domain(message),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        use MetadataTransportMessage as Message;
+        let Some(asked) = self.asked.take() else {
+            return Err(IoError::Unfinished);
+        };
+        let reply = match asked {
+            Asked::Plugin(kind) => {
+                let served = result.child::<Message, IoError>()?;
+                served.unwrap_or_else(|_| kind.unavailable())
+            }
+            Asked::Record => {
+                let served = result.child::<Message, IoError>()?;
+                served.unwrap_or(Message::ForwardedWriteUnavailable)
+            }
+            Asked::Submission => Message::ForwardedJobSubmission {
+                result: result.child::<SubmissionAck, SubmissionRefusal>()?,
+            },
+            Asked::Closure => match result.child::<LaunchClosureAnswer, ClosureError>()? {
+                Ok(answer) => Message::LaunchClosureAnswered { answer },
+                Err(ClosureError::Outsider) => Message::Reject(ClosureError::Outsider.to_string()),
+                Err(ClosureError::Undecided(_)) => Message::ForwardedWriteUnavailable,
+            },
+            Asked::Claim => Message::SubmissionClaimAnswered {
+                answer: (result.child::<ClosureAnswer, IoError>()?)
+                    .unwrap_or(ClosureAnswer::Undecided),
+            },
+            Asked::Inputs => Message::ResolvedJobInputs {
+                result: result
+                    .child::<Vec<(InputSelection, CapturedInput)>, SubmissionRefusal>()?,
+            },
+            Asked::Page => {
+                let page = result.child::<Option<Box<InputPage>>, PageReadError>()?;
+                Message::InputPageResult {
+                    page: page.ok().flatten(),
+                }
+            }
+            Asked::RunLog => Message::RunLogStored {
+                result: result.child::<u32, MetadataReadError>()?,
+            },
+            Asked::RunRead => Message::WorkflowRunRead {
+                result: result.child::<Option<WorkflowRunAuth>, MetadataReadError>()?,
+            },
+            Asked::Applet => Message::AppletStored {
+                result: result.child::<u64, MetadataReadError>()?,
+            },
+            Asked::Serve => {
+                let served = result.child::<ServedReply, IoError>()?;
+                let reject = |error: IoError| (Message::Reject(error.to_string()), None);
+                return Ok(Next::Done(served.unwrap_or_else(reject)));
+            }
+        };
+        Ok(Next::Done((reply, None)))
+    }
 }
 
 impl MetadataPeerOperation {
@@ -235,82 +311,6 @@ impl MetadataPeerOperation {
                 self.ask(Asked::Serve, serve)
             }
         }
-    }
-}
-
-impl Operation for MetadataPeerOperation {
-    type Output = ServedReply;
-    type Error = IoError;
-
-    fn first(&mut self) -> Turn {
-        let Some(message) = self.message.take() else {
-            return Err(IoError::Unfinished);
-        };
-        if self.refused {
-            let result = Err(MetadataReadError::Unavailable);
-            let reply = MetadataTransportMessage::ForwardedAuditPage { result };
-            return Ok(Next::Done((reply, None)));
-        }
-        let (local, realm_id) = self.local;
-        let node = Some((realm_id, local));
-        match AnswerPeer::new(node, self.peer, message, self.now_ms) {
-            Ok(answer) => self.ask(Asked::Plugin(answer.answer()), answer),
-            Err(message) => self.ask_domain(message),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        use MetadataTransportMessage as Message;
-        let Some(asked) = self.asked.take() else {
-            return Err(IoError::Unfinished);
-        };
-        let reply = match asked {
-            Asked::Plugin(kind) => {
-                let served = result.child::<Message, IoError>()?;
-                served.unwrap_or_else(|_| kind.unavailable())
-            }
-            Asked::Record => {
-                let served = result.child::<Message, IoError>()?;
-                served.unwrap_or(Message::ForwardedWriteUnavailable)
-            }
-            Asked::Submission => Message::ForwardedJobSubmission {
-                result: result.child::<SubmissionAck, SubmissionRefusal>()?,
-            },
-            Asked::Closure => match result.child::<LaunchClosureAnswer, ClosureError>()? {
-                Ok(answer) => Message::LaunchClosureAnswered { answer },
-                Err(ClosureError::Outsider) => Message::Reject(ClosureError::Outsider.to_string()),
-                Err(ClosureError::Undecided(_)) => Message::ForwardedWriteUnavailable,
-            },
-            Asked::Claim => Message::SubmissionClaimAnswered {
-                answer: (result.child::<ClosureAnswer, IoError>()?)
-                    .unwrap_or(ClosureAnswer::Undecided),
-            },
-            Asked::Inputs => Message::ResolvedJobInputs {
-                result: result
-                    .child::<Vec<(InputSelection, CapturedInput)>, SubmissionRefusal>()?,
-            },
-            Asked::Page => {
-                let page = result.child::<Option<Box<InputPage>>, PageReadError>()?;
-                Message::InputPageResult {
-                    page: page.ok().flatten(),
-                }
-            }
-            Asked::RunLog => Message::RunLogStored {
-                result: result.child::<u32, MetadataReadError>()?,
-            },
-            Asked::RunRead => Message::WorkflowRunRead {
-                result: result.child::<Option<WorkflowRunAuth>, MetadataReadError>()?,
-            },
-            Asked::Applet => Message::AppletStored {
-                result: result.child::<u64, MetadataReadError>()?,
-            },
-            Asked::Serve => {
-                let served = result.child::<ServedReply, IoError>()?;
-                let reject = |error: IoError| (Message::Reject(error.to_string()), None);
-                return Ok(Next::Done(served.unwrap_or_else(reject)));
-            }
-        };
-        Ok(Next::Done((reply, None)))
     }
 }
 

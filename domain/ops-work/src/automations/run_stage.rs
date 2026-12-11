@@ -30,401 +30,6 @@ use crate::workflows::runs::admit::{
 };
 use crate::workflows::runs::run::merge_run_inputs;
 
-/// Builds `trigger.*` template variables for a trigger payload using execution binding rules.
-pub(crate) fn trigger_vars(trigger: &TriggerPayload) -> BTreeMap<String, Value> {
-    let mut map = BTreeMap::new();
-    match trigger {
-        TriggerPayload::Manual { values_json, .. } => {
-            let parsed = serde_json::from_str::<Value>(values_json)
-                .unwrap_or_else(|_| Value::String(values_json.clone()));
-            if let Value::Object(obj) = &parsed {
-                for (key, value) in obj {
-                    map.insert(format!("trigger.{key}"), value.clone());
-                }
-            }
-            map.insert("trigger.values".to_string(), parsed);
-        }
-        TriggerPayload::DataUploaded {
-            bucket,
-            key,
-            version_id,
-            path,
-            size_bytes,
-        } => {
-            let file = key.rsplit('/').next().unwrap_or(key).to_string();
-            map.insert("trigger.bucket".into(), Value::String(bucket.clone()));
-            map.insert("trigger.key".into(), Value::String(key.clone()));
-            map.insert(
-                "trigger.version_id".into(),
-                Value::String(version_id.to_string()),
-            );
-            map.insert("trigger.path".into(), Value::String(path.clone()));
-            map.insert("trigger.filename".into(), Value::String(file));
-            map.insert(
-                "trigger.size_bytes".into(),
-                size_bytes.map_or(Value::Null, |bytes| Value::Number(bytes.into())),
-            );
-        }
-        TriggerPayload::RunFinished {
-            workflow_id,
-            run_id,
-            status,
-            ..
-        } => {
-            map.insert(
-                "trigger.workflow_id".into(),
-                Value::String(workflow_id.to_string()),
-            );
-            map.insert("trigger.run_id".into(), Value::String(run_id.to_string()));
-            map.insert(
-                "trigger.status".into(),
-                Value::String(status.as_str().into()),
-            );
-        }
-        TriggerPayload::AppletSubmission {
-            applet_id,
-            version_id,
-            pseudonym,
-            bucket,
-            key,
-            ..
-        } => {
-            map.insert(
-                "trigger.applet_id".into(),
-                Value::String(applet_id.to_string()),
-            );
-            map.insert(
-                "trigger.version_id".into(),
-                Value::String(version_id.to_string()),
-            );
-            map.insert("trigger.pseudonym".into(), Value::String(pseudonym.clone()));
-            map.insert("trigger.bucket".into(), Value::String(bucket.clone()));
-            map.insert("trigger.key".into(), Value::String(key.clone()));
-        }
-        TriggerPayload::Schedule { at_ms } => {
-            map.insert("trigger.at".into(), Value::String(crate::rfc3339(*at_ms)));
-            map.insert("trigger.at_ms".into(), Value::Number((*at_ms).into()));
-        }
-    }
-    map
-}
-
-fn template_values(firing: &Firing) -> BTreeMap<String, Value> {
-    let mut map = trigger_vars(&firing.trigger);
-    for stage in &firing.stages {
-        if let Some(run_id) = stage.receipt.workflow_run_id {
-            map.insert(
-                format!("stages.{}.run_id", stage.name),
-                Value::String(run_id.to_string()),
-            );
-        }
-        if let Some(doc_id) = stage.receipt.dataset_id {
-            map.insert(
-                format!("stages.{}.dataset_id", stage.name),
-                Value::String(doc_id.to_string()),
-            );
-        }
-        for (idx, file) in stage.receipt.outputs.iter().enumerate() {
-            if let (Some(bucket), Some(key)) = (&file.bucket, &file.key) {
-                let addr = match &file.version_id {
-                    Some(ver) => format!("aruna://{bucket}/{key}?version={ver}"),
-                    None => format!("aruna://{bucket}/{key}"),
-                };
-                map.insert(
-                    format!("stages.{}.output.{}", stage.name, file.name),
-                    Value::String(addr.clone()),
-                );
-                if idx == 0 {
-                    map.insert(
-                        format!("stages.{}.first_output", stage.name),
-                        Value::String(addr),
-                    );
-                }
-            }
-        }
-    }
-    map
-}
-
-fn render_str(raw: &str, vars: &BTreeMap<String, Value>) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(open) = rest.find("{{") {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 2..];
-        let Some(close) = after.find("}}") else {
-            out.push_str(&rest[open..]);
-            return out;
-        };
-        let name = &after[..close];
-        if let Some(val) = vars.get(name) {
-            match val.as_str() {
-                Some(text) => out.push_str(text),
-                None => out.push_str(&val.to_string()),
-            }
-        } else {
-            out.push_str(&rest[open..open + 2 + close + 2]);
-        }
-        rest = &after[close + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn render_json_template(
-    raw: &str,
-    vars: &BTreeMap<String, Value>,
-) -> Result<String, AutomationError> {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            let mut escaped = false;
-            while i < bytes.len() {
-                if escaped {
-                    escaped = false;
-                } else if bytes[i] == b'\\' {
-                    escaped = true;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let decoded: String = serde_json::from_str(&raw[start..i]).map_err(|err| {
-                AutomationError::Invalid(format!("invalid template JSON string: {err}"))
-            })?;
-            let is_key = raw[i..].trim_start().starts_with(':');
-            if !is_key
-                && let Some(inner) = decoded
-                    .strip_prefix("{{")
-                    .and_then(|s| s.strip_suffix("}}"))
-                && !inner.contains("{{")
-                && !inner.contains("}}")
-                && let Some(typed) = vars.get(inner)
-            {
-                let encoded = serde_json::to_string(typed)
-                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
-                out.push_str(&encoded);
-            } else {
-                let substituted = render_str(&decoded, vars);
-                let encoded = serde_json::to_string(&substituted)
-                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
-                out.push_str(&encoded);
-            }
-            continue;
-        }
-        if raw[i..].starts_with("{{")
-            && let Some(rel_end) = raw[i + 2..].find("}}")
-        {
-            let name = &raw[i + 2..i + 2 + rel_end];
-            if !name.contains('{')
-                && !name.contains('}')
-                && !name.contains('"')
-                && let Some(typed) = vars.get(name)
-            {
-                let encoded = serde_json::to_string(typed)
-                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
-                out.push_str(&encoded);
-                i += 2 + rel_end + 2;
-                continue;
-            }
-        }
-        let ch = raw[i..]
-            .chars()
-            .next()
-            .ok_or_else(|| AutomationError::Invalid("invalid UTF-8 in template JSON".into()))?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok(out)
-}
-
-/// Resolves `{{trigger.*}}` and `{{stages.<name>.*}}` references inside plain text templates.
-pub(crate) fn render_text(raw: &str, firing: &Firing) -> String {
-    let vars = template_values(firing);
-    render_str(raw, &vars)
-}
-
-/// Substitutes `{{...}}` placeholders in JSON value positions and string literals, then parses.
-pub(crate) fn render_json_with(
-    raw: &str,
-    vars: &BTreeMap<String, Value>,
-) -> Result<Value, AutomationError> {
-    let rendered = render_json_template(raw, vars)?;
-    serde_json::from_str(&rendered)
-        .map_err(|err| AutomationError::Invalid(format!("invalid template JSON: {err}")))
-}
-
-/// Substitutes `{{...}}` placeholders from `firing` in JSON templates, then parses.
-pub(crate) fn render_json(raw: &str, firing: &Firing) -> Result<Value, AutomationError> {
-    let vars = template_values(firing);
-    render_json_with(raw, &vars)
-}
-
-/// Deterministic idempotency key for a run stage attempt so restarts recover already-admitted runs.
-pub(crate) fn run_idempotency_key(firing_id: Ulid, stage_name: &str, attempt: u32) -> String {
-    format!("auto:{firing_id}:{stage_name}:{attempt}")
-}
-
-fn pin_to_json(pin: &PinnedInput) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("bucket".into(), Value::String(pin.bucket.clone()));
-    obj.insert("key".into(), Value::String(pin.key.clone()));
-    obj.insert(
-        "version_id".into(),
-        Value::String(pin.version_id.to_string()),
-    );
-    if let Some(node) = pin.source_node_id {
-        obj.insert("source_node_id".into(), Value::String(node.to_string()));
-    }
-    Value::Object(obj)
-}
-
-pub(crate) fn parse_inputs(
-    raw: Option<&str>,
-    firing: &Firing,
-    local: NodeId,
-) -> Result<(Vec<PinnedInput>, Option<String>), AutomationError> {
-    let vars = template_values(firing);
-    let files = match &firing.trigger {
-        TriggerPayload::AppletSubmission { files, .. } => files.as_slice(),
-        _ => &[],
-    };
-    parse_inputs_with(raw, &vars, files, local)
-}
-
-pub(crate) fn parse_inputs_with(
-    raw: Option<&str>,
-    vars: &BTreeMap<String, Value>,
-    files: &[SubmissionFile],
-    local: NodeId,
-) -> Result<(Vec<PinnedInput>, Option<String>), AutomationError> {
-    let mut pins = Vec::new();
-    let mut grouped: BTreeMap<String, (bool, Vec<Value>)> = BTreeMap::new();
-    for file in files {
-        let pin = PinnedInput {
-            name: file.name.clone(),
-            bucket: file.bucket.clone(),
-            key: file.key.clone(),
-            version_id: file.version_id,
-            source_node_id: Some(local),
-        };
-        grouped
-            .entry(pin.name.clone())
-            .or_insert_with(|| (false, Vec::new()))
-            .1
-            .push(pin_to_json(&pin));
-        pins.push(pin);
-    }
-    if let Some(text) = raw {
-        let rendered = render_json_with(text, vars)?;
-        let Value::Object(map) = &rendered else {
-            return Err(AutomationError::Invalid(
-                "run inputs_json must be a JSON object".into(),
-            ));
-        };
-        for (name, val) in map {
-            let (is_array, items): (bool, Vec<&Value>) = match val {
-                Value::Array(list) => (true, list.iter().collect()),
-                Value::Object(_) => (false, vec![val]),
-                _ => {
-                    return Err(AutomationError::Invalid(format!(
-                        "input `{name}` must be an object or array of objects"
-                    )));
-                }
-            };
-            let entry = grouped
-                .entry(name.clone())
-                .or_insert_with(|| (is_array, Vec::new()));
-            entry.0 |= is_array;
-            for item in items {
-                let Some(obj) = item.as_object() else {
-                    return Err(AutomationError::Invalid(format!(
-                        "input `{name}` entry must be an object"
-                    )));
-                };
-                let bucket = obj
-                    .get("bucket")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        AutomationError::Invalid(format!("input `{name}` missing bucket"))
-                    })?;
-                let key = obj
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        AutomationError::Invalid(format!("input `{name}` missing key"))
-                    })?;
-                let ver = obj
-                    .get("version_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Ulid::from_string(s).ok())
-                    .ok_or_else(|| {
-                        AutomationError::Invalid(format!(
-                            "input `{name}` missing valid ULID version_id"
-                        ))
-                    })?;
-                let source_node_id = match obj.get("source_node_id") {
-                    None | Some(Value::Null) => Some(local),
-                    Some(Value::String(node)) => {
-                        let parsed = node.parse::<NodeId>().map_err(|_| {
-                            AutomationError::Invalid(format!(
-                                "input `{name}` has invalid source_node_id"
-                            ))
-                        })?;
-                        Some(parsed)
-                    }
-                    Some(_) => {
-                        return Err(AutomationError::Invalid(format!(
-                            "input `{name}` source_node_id must be a string"
-                        )));
-                    }
-                };
-                let pin = PinnedInput {
-                    name: name.clone(),
-                    bucket: bucket.to_string(),
-                    key: key.to_string(),
-                    version_id: ver,
-                    source_node_id,
-                };
-                entry.1.push(pin_to_json(&pin));
-                pins.push(pin);
-            }
-        }
-    }
-    if grouped.is_empty() {
-        return Ok((pins, None));
-    }
-    let map: serde_json::Map<String, Value> = grouped
-        .into_iter()
-        .map(|(name, (is_array, mut items))| {
-            let value = if !is_array && items.len() == 1 {
-                items.pop().unwrap_or(Value::Null)
-            } else {
-                Value::Array(items)
-            };
-            (name, value)
-        })
-        .collect();
-    let encoded = serde_json::to_string(&Value::Object(map))
-        .map_err(|err| AutomationError::Invalid(err.to_string()))?;
-    Ok((pins, Some(encoded)))
-}
-
-#[derive(Debug, PartialEq)]
-enum RunStep {
-    Applet,
-    Sandbox,
-    Validate,
-    Start,
-}
-
 /// Starts one `run` stage as the automation's service account, validating values and enforcing
 /// sandboxed backends plus `CacheScope::Run` when inputs originate from an outside applet.
 #[derive(Debug, PartialEq)]
@@ -446,6 +51,99 @@ pub struct StartStageRun {
     secrets: BTreeMap<String, WorkflowSecretBinding>,
     provenance_crate: bool,
     step: RunStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum RunStep {
+    Applet,
+    Sandbox,
+    Validate,
+    Start,
+}
+
+impl Operation for StartStageRun {
+    type Output = Ulid;
+    type Error = AutomationError;
+
+    fn first(&mut self) -> Result<Next<Ulid>, AutomationError> {
+        let auth =
+            automation_auth_for(&self.auto, &self.firing.spec, self.local.1).ok_or_else(|| {
+                AutomationError::Conflict("automation has no active service account".into())
+            })?;
+        self.auth = Some(auth);
+        if let Some(applet_id) = self.applet_id() {
+            self.step = RunStep::Applet;
+            return Ok(Next::Call(IoCall::child(LoadAppletOperation::new(
+                applet_id,
+            ))));
+        }
+        if self.outside_input {
+            self.step = RunStep::Sandbox;
+            return Ok(Next::Call(IoCall::child(SandboxOperation)));
+        }
+        self.validate_call()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Ulid>, AutomationError> {
+        match self.step {
+            RunStep::Applet => {
+                match result.child::<Option<Applet>, AppletError>()? {
+                    Ok(Some(applet)) => {
+                        self.outside_input |=
+                            applet.access == Access::Public || applet.guests.is_some();
+                        self.applet = Some(applet);
+                    }
+                    Ok(None) => {
+                        self.outside_input = true;
+                    }
+                    Err(err) => return Err(AutomationError::Storage(err.to_string())),
+                }
+                if self.outside_input {
+                    self.step = RunStep::Sandbox;
+                    return Ok(Next::Call(IoCall::child(SandboxOperation)));
+                }
+                self.validate_call()
+            }
+            RunStep::Sandbox => {
+                let backends = result
+                    .child::<Vec<Sandboxing>, AppletError>()?
+                    .unwrap_or_default();
+                if !public_ready(&backends) {
+                    return Err(AutomationError::Forbidden);
+                }
+                self.validate_call()
+            }
+            RunStep::Validate => {
+                match result.child::<ValuesReport, CatalogError>()? {
+                    Ok(report) if !report.ok => {
+                        let msg = report
+                            .diagnostics
+                            .first()
+                            .and_then(|d| d["message"].as_str())
+                            .unwrap_or("workflow values failed validation");
+                        return Err(AutomationError::Invalid(msg.to_string()));
+                    }
+                    Err(CatalogError::Coordinator(WorkflowError::Unavailable)) => {}
+                    Err(CatalogError::NotFound) => return Err(AutomationError::NotFound),
+                    Err(CatalogError::Forbidden) => return Err(AutomationError::Forbidden),
+                    Err(err) => return Err(AutomationError::Invalid(err.to_string())),
+                    Ok(_) => {}
+                }
+                self.start_call()
+            }
+            RunStep::Start => match result.child::<AdmittedRun, CatalogError>()? {
+                Ok(admitted) => Ok(Next::Done(admitted.record.run_id)),
+                Err(CatalogError::Forbidden) => Err(AutomationError::Forbidden),
+                Err(CatalogError::Capacity(msg)) => Err(AutomationError::Capacity(msg)),
+                Err(CatalogError::Conflict(msg)) => Err(AutomationError::Conflict(msg)),
+                Err(err) => Err(AutomationError::Invalid(err.to_string())),
+            },
+        }
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
 }
 
 impl StartStageRun {
@@ -625,87 +323,389 @@ impl StartStageRun {
     }
 }
 
-impl Operation for StartStageRun {
-    type Output = Ulid;
-    type Error = AutomationError;
+/// Builds `trigger.*` template variables for a trigger payload using execution binding rules.
+pub(crate) fn trigger_vars(trigger: &TriggerPayload) -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
+    match trigger {
+        TriggerPayload::Manual { values_json, .. } => {
+            let parsed = serde_json::from_str::<Value>(values_json)
+                .unwrap_or_else(|_| Value::String(values_json.clone()));
+            if let Value::Object(obj) = &parsed {
+                for (key, value) in obj {
+                    map.insert(format!("trigger.{key}"), value.clone());
+                }
+            }
+            map.insert("trigger.values".to_string(), parsed);
+        }
+        TriggerPayload::DataUploaded {
+            bucket,
+            key,
+            version_id,
+            path,
+            size_bytes,
+        } => {
+            let file = key.rsplit('/').next().unwrap_or(key).to_string();
+            map.insert("trigger.bucket".into(), Value::String(bucket.clone()));
+            map.insert("trigger.key".into(), Value::String(key.clone()));
+            map.insert(
+                "trigger.version_id".into(),
+                Value::String(version_id.to_string()),
+            );
+            map.insert("trigger.path".into(), Value::String(path.clone()));
+            map.insert("trigger.filename".into(), Value::String(file));
+            map.insert(
+                "trigger.size_bytes".into(),
+                size_bytes.map_or(Value::Null, |bytes| Value::Number(bytes.into())),
+            );
+        }
+        TriggerPayload::RunFinished {
+            workflow_id,
+            run_id,
+            status,
+            ..
+        } => {
+            map.insert(
+                "trigger.workflow_id".into(),
+                Value::String(workflow_id.to_string()),
+            );
+            map.insert("trigger.run_id".into(), Value::String(run_id.to_string()));
+            map.insert(
+                "trigger.status".into(),
+                Value::String(status.as_str().into()),
+            );
+        }
+        TriggerPayload::AppletSubmission {
+            applet_id,
+            version_id,
+            pseudonym,
+            bucket,
+            key,
+            ..
+        } => {
+            map.insert(
+                "trigger.applet_id".into(),
+                Value::String(applet_id.to_string()),
+            );
+            map.insert(
+                "trigger.version_id".into(),
+                Value::String(version_id.to_string()),
+            );
+            map.insert("trigger.pseudonym".into(), Value::String(pseudonym.clone()));
+            map.insert("trigger.bucket".into(), Value::String(bucket.clone()));
+            map.insert("trigger.key".into(), Value::String(key.clone()));
+        }
+        TriggerPayload::Schedule { at_ms } => {
+            map.insert("trigger.at".into(), Value::String(crate::rfc3339(*at_ms)));
+            map.insert("trigger.at_ms".into(), Value::Number((*at_ms).into()));
+        }
+    }
+    map
+}
 
-    fn first(&mut self) -> Result<Next<Ulid>, AutomationError> {
-        let auth =
-            automation_auth_for(&self.auto, &self.firing.spec, self.local.1).ok_or_else(|| {
-                AutomationError::Conflict("automation has no active service account".into())
+/// Resolves `{{trigger.*}}` and `{{stages.<name>.*}}` references inside plain text templates.
+pub(crate) fn render_text(raw: &str, firing: &Firing) -> String {
+    let vars = template_values(firing);
+    render_str(raw, &vars)
+}
+
+/// Substitutes `{{...}}` placeholders from `firing` in JSON templates, then parses.
+pub(crate) fn render_json(raw: &str, firing: &Firing) -> Result<Value, AutomationError> {
+    let vars = template_values(firing);
+    render_json_with(raw, &vars)
+}
+
+/// Substitutes `{{...}}` placeholders in JSON value positions and string literals, then parses.
+pub(crate) fn render_json_with(
+    raw: &str,
+    vars: &BTreeMap<String, Value>,
+) -> Result<Value, AutomationError> {
+    let rendered = render_json_template(raw, vars)?;
+    serde_json::from_str(&rendered)
+        .map_err(|err| AutomationError::Invalid(format!("invalid template JSON: {err}")))
+}
+
+/// Deterministic idempotency key for a run stage attempt so restarts recover already-admitted runs.
+pub(crate) fn run_idempotency_key(firing_id: Ulid, stage_name: &str, attempt: u32) -> String {
+    format!("auto:{firing_id}:{stage_name}:{attempt}")
+}
+
+pub(crate) fn parse_inputs(
+    raw: Option<&str>,
+    firing: &Firing,
+    local: NodeId,
+) -> Result<(Vec<PinnedInput>, Option<String>), AutomationError> {
+    let vars = template_values(firing);
+    let files = match &firing.trigger {
+        TriggerPayload::AppletSubmission { files, .. } => files.as_slice(),
+        _ => &[],
+    };
+    parse_inputs_with(raw, &vars, files, local)
+}
+
+pub(crate) fn parse_inputs_with(
+    raw: Option<&str>,
+    vars: &BTreeMap<String, Value>,
+    files: &[SubmissionFile],
+    local: NodeId,
+) -> Result<(Vec<PinnedInput>, Option<String>), AutomationError> {
+    let mut pins = Vec::new();
+    let mut grouped: BTreeMap<String, (bool, Vec<Value>)> = BTreeMap::new();
+    for file in files {
+        let pin = PinnedInput {
+            name: file.name.clone(),
+            bucket: file.bucket.clone(),
+            key: file.key.clone(),
+            version_id: file.version_id,
+            source_node_id: Some(local),
+        };
+        grouped
+            .entry(pin.name.clone())
+            .or_insert_with(|| (false, Vec::new()))
+            .1
+            .push(pin_to_json(&pin));
+        pins.push(pin);
+    }
+    if let Some(text) = raw {
+        let rendered = render_json_with(text, vars)?;
+        let Value::Object(map) = &rendered else {
+            return Err(AutomationError::Invalid(
+                "run inputs_json must be a JSON object".into(),
+            ));
+        };
+        for (name, val) in map {
+            let (is_array, items): (bool, Vec<&Value>) = match val {
+                Value::Array(list) => (true, list.iter().collect()),
+                Value::Object(_) => (false, vec![val]),
+                _ => {
+                    return Err(AutomationError::Invalid(format!(
+                        "input `{name}` must be an object or array of objects"
+                    )));
+                }
+            };
+            let entry = grouped
+                .entry(name.clone())
+                .or_insert_with(|| (is_array, Vec::new()));
+            entry.0 |= is_array;
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    return Err(AutomationError::Invalid(format!(
+                        "input `{name}` entry must be an object"
+                    )));
+                };
+                let bucket = obj
+                    .get("bucket")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AutomationError::Invalid(format!("input `{name}` missing bucket"))
+                    })?;
+                let key = obj
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AutomationError::Invalid(format!("input `{name}` missing key"))
+                    })?;
+                let ver = obj
+                    .get("version_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Ulid::from_string(s).ok())
+                    .ok_or_else(|| {
+                        AutomationError::Invalid(format!(
+                            "input `{name}` missing valid ULID version_id"
+                        ))
+                    })?;
+                let source_node_id = match obj.get("source_node_id") {
+                    None | Some(Value::Null) => Some(local),
+                    Some(Value::String(node)) => {
+                        let parsed = node.parse::<NodeId>().map_err(|_| {
+                            AutomationError::Invalid(format!(
+                                "input `{name}` has invalid source_node_id"
+                            ))
+                        })?;
+                        Some(parsed)
+                    }
+                    Some(_) => {
+                        return Err(AutomationError::Invalid(format!(
+                            "input `{name}` source_node_id must be a string"
+                        )));
+                    }
+                };
+                let pin = PinnedInput {
+                    name: name.clone(),
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    version_id: ver,
+                    source_node_id,
+                };
+                entry.1.push(pin_to_json(&pin));
+                pins.push(pin);
+            }
+        }
+    }
+    if grouped.is_empty() {
+        return Ok((pins, None));
+    }
+    let map: serde_json::Map<String, Value> = grouped
+        .into_iter()
+        .map(|(name, (is_array, mut items))| {
+            let value = if !is_array && items.len() == 1 {
+                items.pop().unwrap_or(Value::Null)
+            } else {
+                Value::Array(items)
+            };
+            (name, value)
+        })
+        .collect();
+    let encoded = serde_json::to_string(&Value::Object(map))
+        .map_err(|err| AutomationError::Invalid(err.to_string()))?;
+    Ok((pins, Some(encoded)))
+}
+
+fn template_values(firing: &Firing) -> BTreeMap<String, Value> {
+    let mut map = trigger_vars(&firing.trigger);
+    for stage in &firing.stages {
+        if let Some(run_id) = stage.receipt.workflow_run_id {
+            map.insert(
+                format!("stages.{}.run_id", stage.name),
+                Value::String(run_id.to_string()),
+            );
+        }
+        if let Some(doc_id) = stage.receipt.dataset_id {
+            map.insert(
+                format!("stages.{}.dataset_id", stage.name),
+                Value::String(doc_id.to_string()),
+            );
+        }
+        for (idx, file) in stage.receipt.outputs.iter().enumerate() {
+            if let (Some(bucket), Some(key)) = (&file.bucket, &file.key) {
+                let addr = match &file.version_id {
+                    Some(ver) => format!("aruna://{bucket}/{key}?version={ver}"),
+                    None => format!("aruna://{bucket}/{key}"),
+                };
+                map.insert(
+                    format!("stages.{}.output.{}", stage.name, file.name),
+                    Value::String(addr.clone()),
+                );
+                if idx == 0 {
+                    map.insert(
+                        format!("stages.{}.first_output", stage.name),
+                        Value::String(addr),
+                    );
+                }
+            }
+        }
+    }
+    map
+}
+
+fn render_json_template(
+    raw: &str,
+    vars: &BTreeMap<String, Value>,
+) -> Result<String, AutomationError> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let decoded: String = serde_json::from_str(&raw[start..i]).map_err(|err| {
+                AutomationError::Invalid(format!("invalid template JSON string: {err}"))
             })?;
-        self.auth = Some(auth);
-        if let Some(applet_id) = self.applet_id() {
-            self.step = RunStep::Applet;
-            return Ok(Next::Call(IoCall::child(LoadAppletOperation::new(
-                applet_id,
-            ))));
+            let is_key = raw[i..].trim_start().starts_with(':');
+            if !is_key
+                && let Some(inner) = decoded
+                    .strip_prefix("{{")
+                    .and_then(|s| s.strip_suffix("}}"))
+                && !inner.contains("{{")
+                && !inner.contains("}}")
+                && let Some(typed) = vars.get(inner)
+            {
+                let encoded = serde_json::to_string(typed)
+                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
+                out.push_str(&encoded);
+            } else {
+                let substituted = render_str(&decoded, vars);
+                let encoded = serde_json::to_string(&substituted)
+                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
+                out.push_str(&encoded);
+            }
+            continue;
         }
-        if self.outside_input {
-            self.step = RunStep::Sandbox;
-            return Ok(Next::Call(IoCall::child(SandboxOperation)));
+        if raw[i..].starts_with("{{")
+            && let Some(rel_end) = raw[i + 2..].find("}}")
+        {
+            let name = &raw[i + 2..i + 2 + rel_end];
+            if !name.contains('{')
+                && !name.contains('}')
+                && !name.contains('"')
+                && let Some(typed) = vars.get(name)
+            {
+                let encoded = serde_json::to_string(typed)
+                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
+                out.push_str(&encoded);
+                i += 2 + rel_end + 2;
+                continue;
+            }
         }
-        self.validate_call()
+        let ch = raw[i..]
+            .chars()
+            .next()
+            .ok_or_else(|| AutomationError::Invalid("invalid UTF-8 in template JSON".into()))?;
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    Ok(out)
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Ulid>, AutomationError> {
-        match self.step {
-            RunStep::Applet => {
-                match result.child::<Option<Applet>, AppletError>()? {
-                    Ok(Some(applet)) => {
-                        self.outside_input |=
-                            applet.access == Access::Public || applet.guests.is_some();
-                        self.applet = Some(applet);
-                    }
-                    Ok(None) => {
-                        self.outside_input = true;
-                    }
-                    Err(err) => return Err(AutomationError::Storage(err.to_string())),
-                }
-                if self.outside_input {
-                    self.step = RunStep::Sandbox;
-                    return Ok(Next::Call(IoCall::child(SandboxOperation)));
-                }
-                self.validate_call()
+fn render_str(raw: &str, vars: &BTreeMap<String, Value>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        if let Some(val) = vars.get(name) {
+            match val.as_str() {
+                Some(text) => out.push_str(text),
+                None => out.push_str(&val.to_string()),
             }
-            RunStep::Sandbox => {
-                let backends = result
-                    .child::<Vec<Sandboxing>, AppletError>()?
-                    .unwrap_or_default();
-                if !public_ready(&backends) {
-                    return Err(AutomationError::Forbidden);
-                }
-                self.validate_call()
-            }
-            RunStep::Validate => {
-                match result.child::<ValuesReport, CatalogError>()? {
-                    Ok(report) if !report.ok => {
-                        let msg = report
-                            .diagnostics
-                            .first()
-                            .and_then(|d| d["message"].as_str())
-                            .unwrap_or("workflow values failed validation");
-                        return Err(AutomationError::Invalid(msg.to_string()));
-                    }
-                    Err(CatalogError::Coordinator(WorkflowError::Unavailable)) => {}
-                    Err(CatalogError::NotFound) => return Err(AutomationError::NotFound),
-                    Err(CatalogError::Forbidden) => return Err(AutomationError::Forbidden),
-                    Err(err) => return Err(AutomationError::Invalid(err.to_string())),
-                    Ok(_) => {}
-                }
-                self.start_call()
-            }
-            RunStep::Start => match result.child::<AdmittedRun, CatalogError>()? {
-                Ok(admitted) => Ok(Next::Done(admitted.record.run_id)),
-                Err(CatalogError::Forbidden) => Err(AutomationError::Forbidden),
-                Err(CatalogError::Capacity(msg)) => Err(AutomationError::Capacity(msg)),
-                Err(CatalogError::Conflict(msg)) => Err(AutomationError::Conflict(msg)),
-                Err(err) => Err(AutomationError::Invalid(err.to_string())),
-            },
+        } else {
+            out.push_str(&rest[open..open + 2 + close + 2]);
         }
+        rest = &after[close + 2..];
     }
+    out.push_str(rest);
+    out
+}
 
-    fn expected_error(error: &AutomationError) -> bool {
-        error.is_expected()
+fn pin_to_json(pin: &PinnedInput) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("bucket".into(), Value::String(pin.bucket.clone()));
+    obj.insert("key".into(), Value::String(pin.key.clone()));
+    obj.insert(
+        "version_id".into(),
+        Value::String(pin.version_id.to_string()),
+    );
+    if let Some(node) = pin.source_node_id {
+        obj.insert("source_node_id".into(), Value::String(node.to_string()));
     }
+    Value::Object(obj)
 }

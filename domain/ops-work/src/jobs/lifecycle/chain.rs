@@ -57,9 +57,47 @@ enum Phase {
 
 type Step = Result<Next<Option<ExecutionChain>>, LifecycleError>;
 
-/// A read this chain steps itself never ends with calls after a commit.
-fn after_commit() -> LifecycleError {
-    LifecycleError::unexpected(&"Chain", "a call or an outcome", "Next::Then")
+impl Operation for ExecutionChainOperation {
+    type Output = Option<ExecutionChain>;
+    type Error = LifecycleError;
+
+    fn first(&mut self) -> Step {
+        match (self.physical, self.logical) {
+            (Some(job_id), _) => {
+                let mut held = HeldReservations::of_job(job_id);
+                let step = held.first();
+                self.phase = Phase::Reservation(held);
+                self.after_reservation(step)
+            }
+            (None, Some(logical)) => self.read_alias(logical),
+            (None, None) => Ok(Next::Done(None)),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Reservation(mut held) => {
+                let step = held.next(result);
+                self.phase = Phase::Reservation(held);
+                self.after_reservation(step)
+            }
+            Phase::Alias(mut alias) => {
+                let step = alias.next(result);
+                self.phase = Phase::Alias(alias);
+                self.after_alias(step)
+            }
+            Phase::Receipt(mut receipts) => {
+                let step = receipts.next(result);
+                self.phase = Phase::Receipt(receipts);
+                self.after_receipts(step)
+            }
+            Phase::Idle => Err(IoError::Unexpected {
+                expected: "no result",
+                got: "a result",
+            }
+            .into()),
+        }
+    }
 }
 
 impl ExecutionChainOperation {
@@ -244,47 +282,9 @@ pub(crate) fn receipt_in(
     })
 }
 
-impl Operation for ExecutionChainOperation {
-    type Output = Option<ExecutionChain>;
-    type Error = LifecycleError;
-
-    fn first(&mut self) -> Step {
-        match (self.physical, self.logical) {
-            (Some(job_id), _) => {
-                let mut held = HeldReservations::of_job(job_id);
-                let step = held.first();
-                self.phase = Phase::Reservation(held);
-                self.after_reservation(step)
-            }
-            (None, Some(logical)) => self.read_alias(logical),
-            (None, None) => Ok(Next::Done(None)),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Reservation(mut held) => {
-                let step = held.next(result);
-                self.phase = Phase::Reservation(held);
-                self.after_reservation(step)
-            }
-            Phase::Alias(mut alias) => {
-                let step = alias.next(result);
-                self.phase = Phase::Alias(alias);
-                self.after_alias(step)
-            }
-            Phase::Receipt(mut receipts) => {
-                let step = receipts.next(result);
-                self.phase = Phase::Receipt(receipts);
-                self.after_receipts(step)
-            }
-            Phase::Idle => Err(IoError::Unexpected {
-                expected: "no result",
-                got: "a result",
-            }
-            .into()),
-        }
-    }
+/// A read this chain steps itself never ends with calls after a commit.
+fn after_commit() -> LifecycleError {
+    LifecycleError::unexpected(&"Chain", "a call or an outcome", "Next::Then")
 }
 
 #[cfg(test)]

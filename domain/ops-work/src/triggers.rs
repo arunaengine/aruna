@@ -112,6 +112,78 @@ use aruna_ops_data::vfs::recovery::{TOMBSTONE_SWEEP_AFTER, TOMBSTONE_SWEEP_RETRY
 use aruna_ops_data::vfs::retry::SweepVfsOperation;
 use aruna_ops_identity::shard::incoming::{ManifestAnswer, ServeManifestOperation};
 
+/// Runs `$body` with the operation of each `TimerOperation` variant bound to `$operation`.
+macro_rules! each_timer {
+    ($self:expr, $operation:ident => $body:expr) => {
+        match $self {
+            TimerOperation::DrainNotificationOutbox($operation) => $body,
+            TimerOperation::PruneNotifications($operation) => $body,
+            TimerOperation::PublishWatchInterest($operation) => $body,
+            TimerOperation::DrainWatchEvents($operation) => $body,
+            TimerOperation::DrainAppliedSync($operation) => $body,
+            TimerOperation::SyncPlacements($operation) => $body,
+            TimerOperation::RealmPresence($operation) => $body,
+            TimerOperation::MigrateCompression($operation) => $body,
+            TimerOperation::SweepHiddenBlobs($operation) => $body,
+            TimerOperation::SweepNfsTombstones($operation) => $body,
+            TimerOperation::DrainVfsCloses($operation) => $body,
+            TimerOperation::RunAppletUpkeep($operation) => $body,
+            TimerOperation::PruneWorkflowRuns($operation) => $body,
+            TimerOperation::TickAutomations($operation) => $body,
+            TimerOperation::PruneConnectorReferences($operation) => $body,
+            TimerOperation::DeliverKeyWakes($operation) => $body,
+            TimerOperation::DrainCleanupQueue($operation) => $body,
+            TimerOperation::DrainRefreshQueue($operation) => $body,
+            TimerOperation::DrainCaptures($operation) => $body,
+            TimerOperation::SettleJobTerminals($operation) => $body,
+            TimerOperation::PruneJobs($operation) => $body,
+            TimerOperation::PruneFamilies($operation) => $body,
+            TimerOperation::ConfigCatchUp($operation) => $body,
+            TimerOperation::DrainMirrorRepair($operation) => $body,
+            TimerOperation::PublishUsageSnapshots($operation) => $body,
+            TimerOperation::PublishNodeInfo($operation) => $body,
+            TimerOperation::DrainProjectionQueue($operation) => $body,
+            TimerOperation::DrainReplicationQueue($operation) => $body,
+            TimerOperation::DrainMaterializationQueue($operation) => $body,
+            TimerOperation::DrainPruneQueue($operation) => $body,
+            TimerOperation::DrainFamilyOutbox($operation) => $body,
+            TimerOperation::DrainWitnessQueue($operation) => $body,
+            TimerOperation::RunBackendImports($operation) => $body,
+            TimerOperation::MaintainRanges($operation) => $body,
+            TimerOperation::PublishRegistration($operation) => $body,
+            TimerOperation::DrainLinkQueue($operation) => $body,
+            TimerOperation::RecordAudit($operation) => $body,
+            TimerOperation::DrainSyncOutbox($operation) => $body,
+            TimerOperation::RefreshBlobHolders($operation) => $body,
+            TimerOperation::DrainUploadOutbox($operation) => $body,
+            TimerOperation::DrainDeviceIntake($operation) => $body,
+            TimerOperation::ReconcileSyncedFolders($operation) => $body,
+            TimerOperation::DrainReclaimQueue($operation) => $body,
+            TimerOperation::DrainJobQueue($operation) => $body,
+            TimerOperation::QueryResultExpiry($operation) => $body,
+            TimerOperation::CollectTables($operation) => $body,
+            TimerOperation::Wait($operation) => $body,
+        }
+    };
+}
+
+/// Runs `$body` with the operation of each `PeerOperation` variant bound to `$operation`.
+macro_rules! each_peer {
+    ($self:expr, $operation:ident => $body:expr) => {
+        match $self {
+            PeerOperation::DeliverNotifications($operation) => $body,
+            PeerOperation::RemoveWatch($operation) => $body,
+            PeerOperation::ServeInbox($operation) => $body,
+            PeerOperation::WatchEvents($operation) => $body,
+            PeerOperation::Heartbeat($operation) => $body,
+            PeerOperation::Manifest($operation) => $body,
+            PeerOperation::Job($operation) => $body,
+            PeerOperation::Native($operation) => $body,
+            PeerOperation::Metadata($operation) => $body,
+        }
+    };
+}
+
 /// A timer operation decides when its timer runs again and what it keeps until then.
 pub trait TimerRun: Operation + Sized {
     /// The plan of the next run; a failure runs the timer again after its delay, keeping its
@@ -200,6 +272,62 @@ pub enum TimerOperation {
     CollectTables(SweepTablesOperation),
     /// A timer this node cannot run yet, which only plans its next run.
     Wait(WaitOperation),
+}
+
+impl Operation for TimerOperation {
+    type Output = TimerPlan;
+    type Error = TimerFailure;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
+        each_timer!(self, operation => timer_first(operation))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
+        each_timer!(self, operation => timer_next(operation, result))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        each_timer!(self, operation => operation.transaction())
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        each_timer!(self, operation => operation.abort())
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        each_timer!(self, operation => operation.stamp(now_ms))
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        each_timer!(self, operation => operation.seed(entropy))
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        each_timer!(self, operation => operation.hold_scope())
+    }
+
+    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<Self::Output> {
+        each_timer!(self, operation => timer_conflict(operation, attempt))
+    }
+
+    fn rolled_back(&mut self) {
+        each_timer!(self, operation => operation.rolled_back());
+    }
+}
+
+impl TimerOperation {
+    /// Whether the run uses the bulk storage lane, so background batches never delay requests.
+    pub fn bulk_lane(&self) -> bool {
+        matches!(
+            self,
+            TimerOperation::DrainMaterializationQueue(_) | TimerOperation::DrainPruneQueue(_)
+        )
+    }
+
+    /// Whether the run claims jobs, which the shell may only do while no stop drains its jobs.
+    pub fn claims_jobs(&self) -> bool {
+        matches!(self, TimerOperation::DrainJobQueue(_))
+    }
 }
 
 /// The operation that runs when `key` fires, or `None` while the key is not converted.
@@ -454,74 +582,15 @@ pub fn timer_operation(key: &TaskKey, input: &TimerInput) -> Option<TimerOperati
     }
 }
 
-impl TimerOperation {
-    /// Whether the run uses the bulk storage lane, so background batches never delay requests.
-    pub fn bulk_lane(&self) -> bool {
-        matches!(
-            self,
-            TimerOperation::DrainMaterializationQueue(_) | TimerOperation::DrainPruneQueue(_)
-        )
-    }
-
-    /// Whether the run claims jobs, which the shell may only do while no stop drains its jobs.
-    pub fn claims_jobs(&self) -> bool {
-        matches!(self, TimerOperation::DrainJobQueue(_))
-    }
+fn timer_first<O: TimerRun>(operation: &mut O) -> Result<Next<TimerPlan>, TimerFailure> {
+    timer_turn::<O>(operation.first())
 }
 
-/// Runs `$body` with the operation of each `TimerOperation` variant bound to `$operation`.
-macro_rules! each_timer {
-    ($self:expr, $operation:ident => $body:expr) => {
-        match $self {
-            TimerOperation::DrainNotificationOutbox($operation) => $body,
-            TimerOperation::PruneNotifications($operation) => $body,
-            TimerOperation::PublishWatchInterest($operation) => $body,
-            TimerOperation::DrainWatchEvents($operation) => $body,
-            TimerOperation::DrainAppliedSync($operation) => $body,
-            TimerOperation::SyncPlacements($operation) => $body,
-            TimerOperation::RealmPresence($operation) => $body,
-            TimerOperation::MigrateCompression($operation) => $body,
-            TimerOperation::SweepHiddenBlobs($operation) => $body,
-            TimerOperation::SweepNfsTombstones($operation) => $body,
-            TimerOperation::DrainVfsCloses($operation) => $body,
-            TimerOperation::RunAppletUpkeep($operation) => $body,
-            TimerOperation::PruneWorkflowRuns($operation) => $body,
-            TimerOperation::TickAutomations($operation) => $body,
-            TimerOperation::PruneConnectorReferences($operation) => $body,
-            TimerOperation::DeliverKeyWakes($operation) => $body,
-            TimerOperation::DrainCleanupQueue($operation) => $body,
-            TimerOperation::DrainRefreshQueue($operation) => $body,
-            TimerOperation::DrainCaptures($operation) => $body,
-            TimerOperation::SettleJobTerminals($operation) => $body,
-            TimerOperation::PruneJobs($operation) => $body,
-            TimerOperation::PruneFamilies($operation) => $body,
-            TimerOperation::ConfigCatchUp($operation) => $body,
-            TimerOperation::DrainMirrorRepair($operation) => $body,
-            TimerOperation::PublishUsageSnapshots($operation) => $body,
-            TimerOperation::PublishNodeInfo($operation) => $body,
-            TimerOperation::DrainProjectionQueue($operation) => $body,
-            TimerOperation::DrainReplicationQueue($operation) => $body,
-            TimerOperation::DrainMaterializationQueue($operation) => $body,
-            TimerOperation::DrainPruneQueue($operation) => $body,
-            TimerOperation::DrainFamilyOutbox($operation) => $body,
-            TimerOperation::DrainWitnessQueue($operation) => $body,
-            TimerOperation::RunBackendImports($operation) => $body,
-            TimerOperation::MaintainRanges($operation) => $body,
-            TimerOperation::PublishRegistration($operation) => $body,
-            TimerOperation::DrainLinkQueue($operation) => $body,
-            TimerOperation::RecordAudit($operation) => $body,
-            TimerOperation::DrainSyncOutbox($operation) => $body,
-            TimerOperation::RefreshBlobHolders($operation) => $body,
-            TimerOperation::DrainUploadOutbox($operation) => $body,
-            TimerOperation::DrainDeviceIntake($operation) => $body,
-            TimerOperation::ReconcileSyncedFolders($operation) => $body,
-            TimerOperation::DrainReclaimQueue($operation) => $body,
-            TimerOperation::DrainJobQueue($operation) => $body,
-            TimerOperation::QueryResultExpiry($operation) => $body,
-            TimerOperation::CollectTables($operation) => $body,
-            TimerOperation::Wait($operation) => $body,
-        }
-    };
+fn timer_next<O: TimerRun>(
+    operation: &mut O,
+    result: IoResult,
+) -> Result<Next<TimerPlan>, TimerFailure> {
+    timer_turn::<O>(operation.next(result))
 }
 
 /// The next call of a timer operation, or when its timer runs again.
@@ -550,58 +619,6 @@ fn timer_conflict<O: TimerRun>(operation: &mut O, attempt: u32) -> AfterConflict
             Err(_) => AfterConflict::Fail,
         },
     }
-}
-
-impl Operation for TimerOperation {
-    type Output = TimerPlan;
-    type Error = TimerFailure;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
-        each_timer!(self, operation => timer_first(operation))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
-        each_timer!(self, operation => timer_next(operation, result))
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        each_timer!(self, operation => operation.transaction())
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        each_timer!(self, operation => operation.abort())
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        each_timer!(self, operation => operation.stamp(now_ms))
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        each_timer!(self, operation => operation.seed(entropy))
-    }
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        each_timer!(self, operation => operation.hold_scope())
-    }
-
-    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<Self::Output> {
-        each_timer!(self, operation => timer_conflict(operation, attempt))
-    }
-
-    fn rolled_back(&mut self) {
-        each_timer!(self, operation => operation.rolled_back());
-    }
-}
-
-fn timer_first<O: TimerRun>(operation: &mut O) -> Result<Next<TimerPlan>, TimerFailure> {
-    timer_turn::<O>(operation.first())
-}
-
-fn timer_next<O: TimerRun>(
-    operation: &mut O,
-    result: IoResult,
-) -> Result<Next<TimerPlan>, TimerFailure> {
-    timer_turn::<O>(operation.next(result))
 }
 
 impl TimerRun for DrainOutboxOperation {
@@ -1269,6 +1286,47 @@ pub enum PeerOperation {
     Metadata(MetadataPeerOperation),
 }
 
+impl Operation for PeerOperation {
+    type Output = PeerAnswer;
+    type Error = PeerFailure;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
+        each_peer!(self, operation => peer_first(operation))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
+        each_peer!(self, operation => peer_next(operation, result))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        each_peer!(self, operation => operation.transaction())
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        each_peer!(self, operation => operation.abort())
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        each_peer!(self, operation => operation.stamp(now_ms))
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        each_peer!(self, operation => operation.seed(entropy))
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        each_peer!(self, operation => operation.hold_scope())
+    }
+
+    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<Self::Output> {
+        each_peer!(self, operation => peer_conflict(operation, attempt))
+    }
+
+    fn rolled_back(&mut self) {
+        each_peer!(self, operation => operation.rolled_back());
+    }
+}
+
 /// How long a notification request may run with its retries, so a slow store cannot hold the
 /// stream.
 pub const NOTIFICATION_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1481,21 +1539,15 @@ fn inbox_request(
     Some(request)
 }
 
-/// Runs `$body` with the operation of each `PeerOperation` variant bound to `$operation`.
-macro_rules! each_peer {
-    ($self:expr, $operation:ident => $body:expr) => {
-        match $self {
-            PeerOperation::DeliverNotifications($operation) => $body,
-            PeerOperation::RemoveWatch($operation) => $body,
-            PeerOperation::ServeInbox($operation) => $body,
-            PeerOperation::WatchEvents($operation) => $body,
-            PeerOperation::Heartbeat($operation) => $body,
-            PeerOperation::Manifest($operation) => $body,
-            PeerOperation::Job($operation) => $body,
-            PeerOperation::Native($operation) => $body,
-            PeerOperation::Metadata($operation) => $body,
-        }
-    };
+fn peer_first<O: PeerRun>(operation: &mut O) -> Result<Next<PeerAnswer>, PeerFailure> {
+    peer_turn::<O>(operation.first())
+}
+
+fn peer_next<O: PeerRun>(
+    operation: &mut O,
+    result: IoResult,
+) -> Result<Next<PeerAnswer>, PeerFailure> {
+    peer_turn::<O>(operation.next(result))
 }
 
 /// The next call of a peer operation, or its answer.
@@ -1523,58 +1575,6 @@ fn peer_conflict<O: PeerRun>(operation: &mut O, attempt: u32) -> AfterConflict<P
             Ok(answer) => AfterConflict::Finish(answer),
             Err(_) => AfterConflict::Fail,
         },
-    }
-}
-
-fn peer_first<O: PeerRun>(operation: &mut O) -> Result<Next<PeerAnswer>, PeerFailure> {
-    peer_turn::<O>(operation.first())
-}
-
-fn peer_next<O: PeerRun>(
-    operation: &mut O,
-    result: IoResult,
-) -> Result<Next<PeerAnswer>, PeerFailure> {
-    peer_turn::<O>(operation.next(result))
-}
-
-impl Operation for PeerOperation {
-    type Output = PeerAnswer;
-    type Error = PeerFailure;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
-        each_peer!(self, operation => peer_first(operation))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
-        each_peer!(self, operation => peer_next(operation, result))
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        each_peer!(self, operation => operation.transaction())
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        each_peer!(self, operation => operation.abort())
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        each_peer!(self, operation => operation.stamp(now_ms))
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        each_peer!(self, operation => operation.seed(entropy))
-    }
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        each_peer!(self, operation => operation.hold_scope())
-    }
-
-    fn on_conflict(&mut self, attempt: u32) -> AfterConflict<Self::Output> {
-        each_peer!(self, operation => peer_conflict(operation, attempt))
-    }
-
-    fn rolled_back(&mut self) {
-        each_peer!(self, operation => operation.rolled_back());
     }
 }
 

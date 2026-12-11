@@ -34,21 +34,6 @@ use aruna_ops_data::staging::snapshot::{
 use aruna_ops_identity::auth::permission_rules::PermissionRules;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
-/// The answer of a child that fails with anything printable, as a system failure.
-fn system<T: 'static, E: ToString + 'static>(result: IoResult) -> Result<T, ItemFailure> {
-    (result.child::<T, E>()?).map_err(|error| ItemFailure::System(error.to_string()))
-}
-
-#[derive(Debug, PartialEq)]
-enum StageStep {
-    Bucket,
-    Rules,
-    Mirrors,
-    Quota,
-    Write,
-    Replicate(u64),
-}
-
 /// One item as a reference or a snapshot of its source, its replication queued. Without the
 /// replication seed peers never learn about the staged version, so the item is no success then.
 #[derive(Debug, PartialEq)]
@@ -62,6 +47,85 @@ pub(super) struct StageItemOperation {
     bucket: Option<BucketInfo>,
     mirrors: Vec<(SourceConnector, String)>,
     step: StageStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum StageStep {
+    Bucket,
+    Rules,
+    Mirrors,
+    Quota,
+    Write,
+    Replicate(u64),
+}
+
+impl Operation for StageItemOperation {
+    type Output = u64;
+    type Error = ItemFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<u64>, ItemFailure> {
+        Ok(Next::Call(self.run.bucket_call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<u64>, ItemFailure> {
+        let spec = self.run.spec.clone();
+        match self.step {
+            StageStep::Bucket => {
+                self.bucket = Some(pinned(&spec, result)?);
+                self.step = StageStep::Rules;
+                Ok(Next::Call(rules_call(&spec)))
+            }
+            StageStep::Rules => {
+                let rules = system::<PermissionRules, AuthorizationError>(result)?;
+                file_access(&rules, &spec, &self.source_path, &self.target_key)?;
+                self.mirrors_or_write()
+            }
+            StageStep::Mirrors => {
+                self.mirrors = result.child::<_, ItemFailure>()??;
+                self.write()
+            }
+            StageStep::Quota => {
+                let config = system::<RealmConfigDocument, GetConfigError>(result)?;
+                let ceiling = config.quota.effective_group_ceiling(&spec.group_id);
+                self.snapshot(ceiling)
+            }
+            StageStep::Write => {
+                let (size, version_id) = match spec.strategy {
+                    StagingStrategy::Reference => {
+                        let written = result
+                            .child::<MaterializeReferenceResult, MaterializeReferenceError>()?
+                            .map_err(|error| ItemFailure::Stage(error.to_string()))?;
+                        (written.source_metadata.content_length, written.version_id)
+                    }
+                    _ => {
+                        let written = result
+                            .child::<MaterializeSnapshotResult, MaterializeSnapshotError>()?
+                            .map_err(|error| ItemFailure::Stage(error.to_string()))?;
+                        (written.location.blob_size, written.version_id)
+                    }
+                };
+                Ok(self.replicate(size, version_id))
+            }
+            StageStep::Replicate(size) => {
+                if let Err(error) = result.child::<bool, IoError>()? {
+                    warn!(
+                        bucket = %spec.bucket,
+                        key = %self.target_key,
+                        error = %error,
+                        "Staging replication queue write failed"
+                    );
+                    return Err(ItemFailure::Stage(format!(
+                        "replication queue failed: {error}"
+                    )));
+                }
+                Ok(Next::Done(size))
+            }
+        }
+    }
 }
 
 impl StageItemOperation {
@@ -176,81 +240,6 @@ impl StageItemOperation {
     }
 }
 
-impl Operation for StageItemOperation {
-    type Output = u64;
-    type Error = ItemFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<u64>, ItemFailure> {
-        Ok(Next::Call(self.run.bucket_call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<u64>, ItemFailure> {
-        let spec = self.run.spec.clone();
-        match self.step {
-            StageStep::Bucket => {
-                self.bucket = Some(pinned(&spec, result)?);
-                self.step = StageStep::Rules;
-                Ok(Next::Call(rules_call(&spec)))
-            }
-            StageStep::Rules => {
-                let rules = system::<PermissionRules, AuthorizationError>(result)?;
-                file_access(&rules, &spec, &self.source_path, &self.target_key)?;
-                self.mirrors_or_write()
-            }
-            StageStep::Mirrors => {
-                self.mirrors = result.child::<_, ItemFailure>()??;
-                self.write()
-            }
-            StageStep::Quota => {
-                let config = system::<RealmConfigDocument, GetConfigError>(result)?;
-                let ceiling = config.quota.effective_group_ceiling(&spec.group_id);
-                self.snapshot(ceiling)
-            }
-            StageStep::Write => {
-                let (size, version_id) = match spec.strategy {
-                    StagingStrategy::Reference => {
-                        let written = result
-                            .child::<MaterializeReferenceResult, MaterializeReferenceError>()?
-                            .map_err(|error| ItemFailure::Stage(error.to_string()))?;
-                        (written.source_metadata.content_length, written.version_id)
-                    }
-                    _ => {
-                        let written = result
-                            .child::<MaterializeSnapshotResult, MaterializeSnapshotError>()?
-                            .map_err(|error| ItemFailure::Stage(error.to_string()))?;
-                        (written.location.blob_size, written.version_id)
-                    }
-                };
-                Ok(self.replicate(size, version_id))
-            }
-            StageStep::Replicate(size) => {
-                if let Err(error) = result.child::<bool, IoError>()? {
-                    warn!(
-                        bucket = %spec.bucket,
-                        key = %self.target_key,
-                        error = %error,
-                        "Staging replication queue write failed"
-                    );
-                    return Err(ItemFailure::Stage(format!(
-                        "replication queue failed: {error}"
-                    )));
-                }
-                Ok(Next::Done(size))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ElsewhereStep {
-    Bucket,
-    Authority(Box<BucketInfo>),
-}
-
 /// Whether another coordinator of the distributed destination imports `key`.
 #[derive(Debug, PartialEq)]
 pub(super) struct ElsewhereOperation {
@@ -259,14 +248,10 @@ pub(super) struct ElsewhereOperation {
     step: ElsewhereStep,
 }
 
-impl ElsewhereOperation {
-    pub(super) fn new(run: StagingRun, key: String) -> Self {
-        Self {
-            run,
-            key,
-            step: ElsewhereStep::Bucket,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum ElsewhereStep {
+    Bucket,
+    Authority(Box<BucketInfo>),
 }
 
 impl Operation for ElsewhereOperation {
@@ -302,11 +287,14 @@ impl Operation for ElsewhereOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum RunStep {
-    Elsewhere,
-    Stage,
-    Moved(String),
+impl ElsewhereOperation {
+    pub(super) fn new(run: StagingRun, key: String) -> Self {
+        Self {
+            run,
+            key,
+            step: ElsewhereStep::Bucket,
+        }
+    }
 }
 
 /// One item of the spec's list, with the checkpoint it leaves. A key another coordinator
@@ -319,35 +307,11 @@ pub(super) struct RunItemOperation {
     step: RunStep,
 }
 
-impl RunItemOperation {
-    pub(super) fn new(
-        run: StagingRun,
-        item: StagingJobItem,
-        mut checkpoint: StagingJobCheckpoint,
-    ) -> Self {
-        checkpoint.current_path = Some(item.source_path.clone());
-        checkpoint.phase = item_phase(&run.spec);
-        Self {
-            run,
-            item,
-            checkpoint,
-            step: RunStep::Elsewhere,
-        }
-    }
-
-    fn finish(&mut self) -> Next<StagingJobCheckpoint> {
-        let mut checkpoint = self.checkpoint.clone();
-        checkpoint.items_done += 1;
-        Next::Done(checkpoint)
-    }
-
-    fn stage(&mut self) -> Next<StagingJobCheckpoint> {
-        self.step = RunStep::Stage;
-        let paths = (self.item.source_path.clone(), self.item.target_key.clone());
-        let index = self.checkpoint.items_done;
-        let stage = StageItemOperation::new(self.run.clone(), paths, Vec::new(), index);
-        Next::Call(IoCall::child(stage))
-    }
+#[derive(Debug, PartialEq)]
+enum RunStep {
+    Elsewhere,
+    Stage,
+    Moved(String),
 }
 
 impl Operation for RunItemOperation {
@@ -398,6 +362,42 @@ impl Operation for RunItemOperation {
             }
         }
     }
+}
+
+impl RunItemOperation {
+    pub(super) fn new(
+        run: StagingRun,
+        item: StagingJobItem,
+        mut checkpoint: StagingJobCheckpoint,
+    ) -> Self {
+        checkpoint.current_path = Some(item.source_path.clone());
+        checkpoint.phase = item_phase(&run.spec);
+        Self {
+            run,
+            item,
+            checkpoint,
+            step: RunStep::Elsewhere,
+        }
+    }
+
+    fn finish(&mut self) -> Next<StagingJobCheckpoint> {
+        let mut checkpoint = self.checkpoint.clone();
+        checkpoint.items_done += 1;
+        Next::Done(checkpoint)
+    }
+
+    fn stage(&mut self) -> Next<StagingJobCheckpoint> {
+        self.step = RunStep::Stage;
+        let paths = (self.item.source_path.clone(), self.item.target_key.clone());
+        let index = self.checkpoint.items_done;
+        let stage = StageItemOperation::new(self.run.clone(), paths, Vec::new(), index);
+        Next::Call(IoCall::child(stage))
+    }
+}
+
+/// The answer of a child that fails with anything printable, as a system failure.
+fn system<T: 'static, E: ToString + 'static>(result: IoResult) -> Result<T, ItemFailure> {
+    (result.child::<T, E>()?).map_err(|error| ItemFailure::System(error.to_string()))
 }
 
 #[cfg(test)]

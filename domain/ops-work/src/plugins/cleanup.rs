@@ -18,44 +18,6 @@ use ulid::Ulid;
 
 use super::rows::{Rows, Scan, StoreError, decode, delete_call, done};
 
-/// How a row's install stands in the realm config.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Standing {
-    Kept,
-    Removing,
-    Absent,
-}
-
-fn install_at(key: &[u8], at: usize) -> Ulid {
-    Ulid::from_bytes(
-        key.get(at..at + 16)
-            .and_then(|id| id.try_into().ok())
-            .unwrap_or_default(),
-    )
-}
-
-/// Deletes the rows this node no longer needs; returns how many. Replay and create key rows go
-/// once their install is absent or removing, as only this node wrote them; waiting and reported
-/// rows go only while it is removing, as a receiver may not have the install record yet.
-pub fn sweep_events(config: &RealmConfigDocument, now_ms: u64) -> SweepEvents {
-    let installs = (config.installs.iter())
-        .map(|install| {
-            let standing = match install.state == InstallState::Removing {
-                true => Standing::Removing,
-                false => Standing::Kept,
-            };
-            (install.install_id, standing)
-        })
-        .collect();
-    SweepEvents {
-        installs,
-        now_ms,
-        phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),
-        deletes: Vec::new(),
-        dropped: 0,
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub struct SweepEvents {
     installs: BTreeMap<Ulid, Standing>,
@@ -64,6 +26,14 @@ pub struct SweepEvents {
     /// Deletes still to send before the next table, last first.
     deletes: Vec<Vec<(&'static str, Vec<u8>)>>,
     dropped: usize,
+}
+
+/// How a row's install stands in the realm config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    Kept,
+    Removing,
+    Absent,
 }
 
 #[derive(Debug, PartialEq)]
@@ -82,32 +52,39 @@ enum SweepNext {
     Table(Option<Table>),
 }
 
-/// The tables a sweep reads, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Table {
-    Replays,
-    Waiting,
-    Gaps,
-    Creates,
-}
+impl Operation for SweepEvents {
+    type Output = usize;
+    type Error = StoreError;
 
-impl Table {
-    fn scan(self) -> Scan {
-        let space = match self {
-            Table::Replays => PLUGIN_REPLAYS_KEYSPACE,
-            Table::Waiting => PLUGIN_WAITING_KEYSPACE,
-            Table::Gaps => PLUGIN_GAPS_KEYSPACE,
-            Table::Creates => PLUGIN_CREATES_KEYSPACE,
-        };
-        Scan::new(space, Vec::new())
+    fn first(&mut self) -> Result<Next<usize>, StoreError> {
+        match &self.phase {
+            SweepPhase::Scanning(_, scan) => Ok(Next::Call(scan.ask())),
+            SweepPhase::Deleting(_) | SweepPhase::Finished => {
+                Err(StoreError::Message("swept twice".into()))
+            }
+        }
     }
 
-    fn after(self) -> Option<Table> {
-        match self {
-            Table::Replays => Some(Table::Waiting),
-            Table::Waiting => Some(Table::Gaps),
-            Table::Gaps => Some(Table::Creates),
-            Table::Creates => None,
+    fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
+        match std::mem::replace(&mut self.phase, SweepPhase::Finished) {
+            SweepPhase::Finished => Err(StoreError::Message("swept twice".into())),
+            SweepPhase::Deleting(next) => {
+                done(answer)?;
+                Ok(self.advance(next))
+            }
+            SweepPhase::Scanning(table, mut scan) => {
+                // Each page is reduced and deleted before the next one is read.
+                let (rows, more) = scan.page(answer)?;
+                let mut deletes = self.dropped(table, rows);
+                self.dropped += deletes.last().map_or(0, Vec::len);
+                deletes.reverse();
+                self.deletes = deletes;
+                let next = match more {
+                    true => SweepNext::Page(table, scan),
+                    false => SweepNext::Table(table.after()),
+                };
+                Ok(self.advance(next))
+            }
         }
     }
 }
@@ -178,41 +155,64 @@ impl SweepEvents {
     }
 }
 
-impl Operation for SweepEvents {
-    type Output = usize;
-    type Error = StoreError;
+/// Deletes the rows this node no longer needs; returns how many. Replay and create key rows go
+/// once their install is absent or removing, as only this node wrote them; waiting and reported
+/// rows go only while it is removing, as a receiver may not have the install record yet.
+pub fn sweep_events(config: &RealmConfigDocument, now_ms: u64) -> SweepEvents {
+    let installs = (config.installs.iter())
+        .map(|install| {
+            let standing = match install.state == InstallState::Removing {
+                true => Standing::Removing,
+                false => Standing::Kept,
+            };
+            (install.install_id, standing)
+        })
+        .collect();
+    SweepEvents {
+        installs,
+        now_ms,
+        phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),
+        deletes: Vec::new(),
+        dropped: 0,
+    }
+}
 
-    fn first(&mut self) -> Result<Next<usize>, StoreError> {
-        match &self.phase {
-            SweepPhase::Scanning(_, scan) => Ok(Next::Call(scan.ask())),
-            SweepPhase::Deleting(_) | SweepPhase::Finished => {
-                Err(StoreError::Message("swept twice".into()))
-            }
-        }
+/// The tables a sweep reads, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Table {
+    Replays,
+    Waiting,
+    Gaps,
+    Creates,
+}
+
+impl Table {
+    fn scan(self) -> Scan {
+        let space = match self {
+            Table::Replays => PLUGIN_REPLAYS_KEYSPACE,
+            Table::Waiting => PLUGIN_WAITING_KEYSPACE,
+            Table::Gaps => PLUGIN_GAPS_KEYSPACE,
+            Table::Creates => PLUGIN_CREATES_KEYSPACE,
+        };
+        Scan::new(space, Vec::new())
     }
 
-    fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
-        match std::mem::replace(&mut self.phase, SweepPhase::Finished) {
-            SweepPhase::Finished => Err(StoreError::Message("swept twice".into())),
-            SweepPhase::Deleting(next) => {
-                done(answer)?;
-                Ok(self.advance(next))
-            }
-            SweepPhase::Scanning(table, mut scan) => {
-                // Each page is reduced and deleted before the next one is read.
-                let (rows, more) = scan.page(answer)?;
-                let mut deletes = self.dropped(table, rows);
-                self.dropped += deletes.last().map_or(0, Vec::len);
-                deletes.reverse();
-                self.deletes = deletes;
-                let next = match more {
-                    true => SweepNext::Page(table, scan),
-                    false => SweepNext::Table(table.after()),
-                };
-                Ok(self.advance(next))
-            }
+    fn after(self) -> Option<Table> {
+        match self {
+            Table::Replays => Some(Table::Waiting),
+            Table::Waiting => Some(Table::Gaps),
+            Table::Gaps => Some(Table::Creates),
+            Table::Creates => None,
         }
     }
+}
+
+fn install_at(key: &[u8], at: usize) -> Ulid {
+    Ulid::from_bytes(
+        key.get(at..at + 16)
+            .and_then(|id| id.try_into().ok())
+            .unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

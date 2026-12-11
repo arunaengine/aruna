@@ -25,21 +25,6 @@ use super::AppletError;
 use super::change::{AppletChange, WriteChangeOperation};
 use crate::plugins::account::{approver_actor, step};
 
-/// The account and role of an applet, named by its id so every retry names the same ones.
-pub fn identity_ids(applet: &Applet, realm_id: RealmId) -> (UserId, RoleId) {
-    (UserId::new(applet.applet_id, realm_id), applet.applet_id)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Task {
-    Create,
-    Activate,
-    Deactivate,
-    SetRole,
-    RemoveRole,
-    Record,
-}
-
 /// Makes the account and role match [`Applet::wants_account`], acting as the approver who
 /// granted them, and records their ids. A step its approver may no longer take fails it.
 #[derive(Debug, PartialEq)]
@@ -52,6 +37,48 @@ pub struct SyncIdentityOperation {
     /// The account and role ids the record should show afterwards.
     target: (Option<UserId>, Option<RoleId>),
     now_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    Create,
+    Activate,
+    Deactivate,
+    SetRole,
+    RemoveRole,
+    Record,
+}
+
+impl Operation for SyncIdentityOperation {
+    type Output = Applet;
+    type Error = AppletError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_secs = now_ms / 1000;
+    }
+
+    fn first(&mut self) -> Result<Next<Applet>, AppletError> {
+        Ok(Next::Call(read_user_call(self.account)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
+        let Some(done) = self.tasks.pop_front() else {
+            let user = read_user_result(result)?;
+            self.tasks = self.plan(user.map(|user| !user.is_deactivated()));
+            return self.next_task();
+        };
+        match done {
+            Task::Record => self.applet = result.child::<Applet, AppletError>()??,
+            _ => result.child::<(), String>()?.map_err(|reason| {
+                AppletError::Storage(format!("the applet's account was not changed: {reason}"))
+            })?,
+        }
+        self.next_task()
+    }
+
+    fn expected_error(error: &AppletError) -> bool {
+        !matches!(error, AppletError::Storage(_))
+    }
 }
 
 impl SyncIdentityOperation {
@@ -165,36 +192,9 @@ impl SyncIdentityOperation {
     }
 }
 
-impl Operation for SyncIdentityOperation {
-    type Output = Applet;
-    type Error = AppletError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_secs = now_ms / 1000;
-    }
-
-    fn first(&mut self) -> Result<Next<Applet>, AppletError> {
-        Ok(Next::Call(read_user_call(self.account)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
-        let Some(done) = self.tasks.pop_front() else {
-            let user = read_user_result(result)?;
-            self.tasks = self.plan(user.map(|user| !user.is_deactivated()));
-            return self.next_task();
-        };
-        match done {
-            Task::Record => self.applet = result.child::<Applet, AppletError>()??,
-            _ => result.child::<(), String>()?.map_err(|reason| {
-                AppletError::Storage(format!("the applet's account was not changed: {reason}"))
-            })?,
-        }
-        self.next_task()
-    }
-
-    fn expected_error(error: &AppletError) -> bool {
-        !matches!(error, AppletError::Storage(_))
-    }
+/// The account and role of an applet, named by its id so every retry names the same ones.
+pub fn identity_ids(applet: &Applet, realm_id: RealmId) -> (UserId, RoleId) {
+    (UserId::new(applet.applet_id, realm_id), applet.applet_id)
 }
 
 #[cfg(test)]

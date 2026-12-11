@@ -798,6 +798,82 @@ pub struct AnswerCallOperation {
     step: CallStep,
 }
 
+impl Operation for AnswerCallOperation {
+    type Output = HostRpcResult;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> CallNext {
+        if let Some((target, bytes, seq)) = self.upload.take() {
+            let write = WriteObjectOperation::new(
+                (self.run.clone(), self.node.node_id),
+                self.node.routing.clone(),
+                target,
+                WriteBody::Bytes(bytes),
+            );
+            self.step = CallStep::Uploaded(seq);
+            return Ok(Next::Call(IoCall::child(write)));
+        }
+        let request = self.request.take().ok_or(IoError::Unfinished)?;
+        self.start(request)
+    }
+
+    fn next(&mut self, result: IoResult) -> CallNext {
+        match std::mem::replace(&mut self.step, CallStep::Child) {
+            CallStep::Child => {
+                let answer = result.child::<HostRpcResult, CatalogError>()?;
+                self.answer(
+                    answer.unwrap_or_else(|error| HostRpcResult::Failed(call_failure(error))),
+                )
+            }
+            CallStep::Uploaded(seq) => {
+                let answer = match result.child::<HostRpcResult, CatalogError>()? {
+                    Ok(HostRpcResult::UploadAck { receipt, .. }) => {
+                        HostRpcResult::UploadAck { seq, receipt }
+                    }
+                    Ok(other) => other,
+                    Err(error) => HostRpcResult::Failed(call_failure(error)),
+                };
+                self.answer(answer)
+            }
+            CallStep::Logged(seq) => {
+                let answer = match result.child::<(), CatalogError>()? {
+                    Ok(()) => HostRpcResult::RunLogAck { seq },
+                    Err(error) => HostRpcResult::Failed(call_failure(error)),
+                };
+                self.answer(answer)
+            }
+            CallStep::Select(image) => match compute_answer(result)? {
+                ComputeAnswer::Selected(Some(facts)) => {
+                    self.step = CallStep::Pin;
+                    let resolve = ComputeEffect::ResolveImage {
+                        backend: facts.name,
+                        image,
+                    };
+                    Ok(Next::Call(IoCall::Effect(Box::new(Effect::Compute(
+                        Box::new(resolve),
+                    )))))
+                }
+                _ => self.answer(HostRpcResult::PinImage { pinned: None }),
+            },
+            CallStep::Pin => {
+                let pinned = match compute_answer(result)? {
+                    ComputeAnswer::Image(Ok(pinned)) => Some(pinned),
+                    _ => None,
+                };
+                self.answer(HostRpcResult::PinImage { pinned })
+            }
+            CallStep::Send(answer) => match workflow_answer(result)? {
+                WorkflowAnswer::Sent(Ok(())) => Ok(Next::Then {
+                    output: *answer,
+                    calls: vec![wake_call(self.run.run_id)],
+                }),
+                WorkflowAnswer::Sent(Err(error)) => Err(CatalogError::Coordinator(error)),
+                _ => Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
+            },
+        }
+    }
+}
+
 type CallNext = Result<Next<HostRpcResult>, CatalogError>;
 
 impl AnswerCallOperation {
@@ -979,82 +1055,6 @@ fn compute_answer(result: IoResult) -> Result<ComputeAnswer, CatalogError> {
     match result.event()? {
         Event::Compute(answer) => Ok(*answer),
         _ => Err(crate::workflows::unexpected("Event::Compute")),
-    }
-}
-
-impl Operation for AnswerCallOperation {
-    type Output = HostRpcResult;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> CallNext {
-        if let Some((target, bytes, seq)) = self.upload.take() {
-            let write = WriteObjectOperation::new(
-                (self.run.clone(), self.node.node_id),
-                self.node.routing.clone(),
-                target,
-                WriteBody::Bytes(bytes),
-            );
-            self.step = CallStep::Uploaded(seq);
-            return Ok(Next::Call(IoCall::child(write)));
-        }
-        let request = self.request.take().ok_or(IoError::Unfinished)?;
-        self.start(request)
-    }
-
-    fn next(&mut self, result: IoResult) -> CallNext {
-        match std::mem::replace(&mut self.step, CallStep::Child) {
-            CallStep::Child => {
-                let answer = result.child::<HostRpcResult, CatalogError>()?;
-                self.answer(
-                    answer.unwrap_or_else(|error| HostRpcResult::Failed(call_failure(error))),
-                )
-            }
-            CallStep::Uploaded(seq) => {
-                let answer = match result.child::<HostRpcResult, CatalogError>()? {
-                    Ok(HostRpcResult::UploadAck { receipt, .. }) => {
-                        HostRpcResult::UploadAck { seq, receipt }
-                    }
-                    Ok(other) => other,
-                    Err(error) => HostRpcResult::Failed(call_failure(error)),
-                };
-                self.answer(answer)
-            }
-            CallStep::Logged(seq) => {
-                let answer = match result.child::<(), CatalogError>()? {
-                    Ok(()) => HostRpcResult::RunLogAck { seq },
-                    Err(error) => HostRpcResult::Failed(call_failure(error)),
-                };
-                self.answer(answer)
-            }
-            CallStep::Select(image) => match compute_answer(result)? {
-                ComputeAnswer::Selected(Some(facts)) => {
-                    self.step = CallStep::Pin;
-                    let resolve = ComputeEffect::ResolveImage {
-                        backend: facts.name,
-                        image,
-                    };
-                    Ok(Next::Call(IoCall::Effect(Box::new(Effect::Compute(
-                        Box::new(resolve),
-                    )))))
-                }
-                _ => self.answer(HostRpcResult::PinImage { pinned: None }),
-            },
-            CallStep::Pin => {
-                let pinned = match compute_answer(result)? {
-                    ComputeAnswer::Image(Ok(pinned)) => Some(pinned),
-                    _ => None,
-                };
-                self.answer(HostRpcResult::PinImage { pinned })
-            }
-            CallStep::Send(answer) => match workflow_answer(result)? {
-                WorkflowAnswer::Sent(Ok(())) => Ok(Next::Then {
-                    output: *answer,
-                    calls: vec![wake_call(self.run.run_id)],
-                }),
-                WorkflowAnswer::Sent(Err(error)) => Err(CatalogError::Coordinator(error)),
-                _ => Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
-            },
-        }
     }
 }
 

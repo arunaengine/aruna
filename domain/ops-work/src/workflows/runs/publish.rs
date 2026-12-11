@@ -49,37 +49,6 @@ pub struct DevicePublishInput {
     pub target: RemoteBinding,
 }
 
-fn workflow_publish_key(run_id: Ulid) -> Key {
-    let mut bytes = Vec::with_capacity(3 + 16);
-    bytes.extend_from_slice(b"wf/");
-    bytes.extend_from_slice(&run_id.to_bytes());
-    Key::from(bytes)
-}
-
-/// Frozen target, copies and minted crate id for one local workflow run publish.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FrozenWorkflow {
-    target: RemoteBinding,
-    copies: Option<Vec<OutputObject>>,
-    document_id: Option<Ulid>,
-}
-
-#[derive(Debug, PartialEq)]
-enum PublishStep {
-    Job(JobId),
-    Delegate,
-    Workflow(Ulid),
-    Config,
-    Frozen,
-    Bucket,
-    Freeze,
-    Pull,
-    StoreCopies,
-    Mint,
-    FreezeDoc(Ulid),
-    WriteCrate,
-}
-
 /// Publishes one finished local execution or workflow run to a realm bucket, then writes its
 /// RO-Crate in the realm. Accepts an execution job id, a workflow parent job id, or a run id.
 pub fn publish_device_run(ids: NodeRealm, input: DevicePublishInput) -> PublishDeviceOperation {
@@ -107,7 +76,107 @@ pub struct PublishDeviceOperation {
     copies: Vec<OutputObject>,
 }
 
+/// Frozen target, copies and minted crate id for one local workflow run publish.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FrozenWorkflow {
+    target: RemoteBinding,
+    copies: Option<Vec<OutputObject>>,
+    document_id: Option<Ulid>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PublishStep {
+    Job(JobId),
+    Delegate,
+    Workflow(Ulid),
+    Config,
+    Frozen,
+    Bucket,
+    Freeze,
+    Pull,
+    StoreCopies,
+    Mint,
+    FreezeDoc(Ulid),
+    WriteCrate,
+}
+
 type PublishTurn = Result<Next<PublishedRun>, PublishRunError>;
+
+impl Operation for PublishDeviceOperation {
+    type Output = PublishedRun;
+    type Error = PublishRunError;
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::RunPublish)
+    }
+
+    fn first(&mut self) -> PublishTurn {
+        match JobId::try_from_bytes(self.input.id.to_bytes()) {
+            Ok(job_id) => {
+                self.step = PublishStep::Job(job_id);
+                Ok(Next::Call(IoCall::child(row_calls::read_job_record(
+                    job_id,
+                ))))
+            }
+            Err(_) => {
+                self.step = PublishStep::Workflow(self.input.id);
+                Ok(Next::Call(read_run(self.input.id)))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishTurn {
+        match std::mem::replace(&mut self.step, PublishStep::Delegate) {
+            PublishStep::Job(job_id) => {
+                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
+                self.after_job(job_id, record.map_err(unavailable)?)
+            }
+            PublishStep::Delegate => Ok(Next::Done(
+                result.child::<PublishedRun, PublishRunError>()??,
+            )),
+            PublishStep::Workflow(_) => {
+                let record = run_answer(result).map_err(unavailable)?;
+                self.checked(record)
+            }
+            PublishStep::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                self.configured(config.map_err(unavailable)?)
+            }
+            PublishStep::Frozen => {
+                let frozen = result
+                    .value()?
+                    .map(|bytes| postcard::from_bytes(&bytes))
+                    .transpose()
+                    .map_err(unavailable)?;
+                self.with_frozen(frozen)
+            }
+            PublishStep::Bucket => self.bucket_checked(result),
+            PublishStep::Freeze => {
+                result.done()?;
+                self.next_pull()
+            }
+            PublishStep::Pull => self.pulled(result.child::<(NodeId, SyncPullAck), SyncRefusal>()?),
+            PublishStep::StoreCopies => {
+                result.done()?;
+                self.write_crate()
+            }
+            PublishStep::Mint => {
+                let doc_id = minted_doc_id(result)?;
+                let mut frozen = self.frozen.take().ok_or(IoError::Unfinished)?;
+                frozen.document_id = Some(doc_id);
+                self.store_frozen(frozen, PublishStep::FreezeDoc(doc_id))
+            }
+            PublishStep::FreezeDoc(doc_id) => {
+                result.done()?;
+                self.start_write(doc_id)
+            }
+            PublishStep::WriteCrate => {
+                let outcome = result.child::<RunCrateStatus, PublishRunError>()??;
+                self.finish(outcome)
+            }
+        }
+    }
+}
 
 impl PublishDeviceOperation {
     fn realm_id(&self) -> RealmId {
@@ -320,80 +389,11 @@ impl PublishDeviceOperation {
     }
 }
 
-impl Operation for PublishDeviceOperation {
-    type Output = PublishedRun;
-    type Error = PublishRunError;
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::RunPublish)
-    }
-
-    fn first(&mut self) -> PublishTurn {
-        match JobId::try_from_bytes(self.input.id.to_bytes()) {
-            Ok(job_id) => {
-                self.step = PublishStep::Job(job_id);
-                Ok(Next::Call(IoCall::child(row_calls::read_job_record(
-                    job_id,
-                ))))
-            }
-            Err(_) => {
-                self.step = PublishStep::Workflow(self.input.id);
-                Ok(Next::Call(read_run(self.input.id)))
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishTurn {
-        match std::mem::replace(&mut self.step, PublishStep::Delegate) {
-            PublishStep::Job(job_id) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                self.after_job(job_id, record.map_err(unavailable)?)
-            }
-            PublishStep::Delegate => Ok(Next::Done(
-                result.child::<PublishedRun, PublishRunError>()??,
-            )),
-            PublishStep::Workflow(_) => {
-                let record = run_answer(result).map_err(unavailable)?;
-                self.checked(record)
-            }
-            PublishStep::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                self.configured(config.map_err(unavailable)?)
-            }
-            PublishStep::Frozen => {
-                let frozen = result
-                    .value()?
-                    .map(|bytes| postcard::from_bytes(&bytes))
-                    .transpose()
-                    .map_err(unavailable)?;
-                self.with_frozen(frozen)
-            }
-            PublishStep::Bucket => self.bucket_checked(result),
-            PublishStep::Freeze => {
-                result.done()?;
-                self.next_pull()
-            }
-            PublishStep::Pull => self.pulled(result.child::<(NodeId, SyncPullAck), SyncRefusal>()?),
-            PublishStep::StoreCopies => {
-                result.done()?;
-                self.write_crate()
-            }
-            PublishStep::Mint => {
-                let doc_id = minted_doc_id(result)?;
-                let mut frozen = self.frozen.take().ok_or(IoError::Unfinished)?;
-                frozen.document_id = Some(doc_id);
-                self.store_frozen(frozen, PublishStep::FreezeDoc(doc_id))
-            }
-            PublishStep::FreezeDoc(doc_id) => {
-                result.done()?;
-                self.start_write(doc_id)
-            }
-            PublishStep::WriteCrate => {
-                let outcome = result.child::<RunCrateStatus, PublishRunError>()??;
-                self.finish(outcome)
-            }
-        }
-    }
+fn workflow_publish_key(run_id: Ulid) -> Key {
+    let mut bytes = Vec::with_capacity(3 + 16);
+    bytes.extend_from_slice(b"wf/");
+    bytes.extend_from_slice(&run_id.to_bytes());
+    Key::from(bytes)
 }
 
 #[cfg(test)]

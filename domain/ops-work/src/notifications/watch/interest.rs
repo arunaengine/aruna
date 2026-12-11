@@ -36,6 +36,8 @@ use aruna_ops_identity::sync::replicate_documents::{
     ReplicateDocumentsConfig, ReplicateDocumentsError, ReplicateDocumentsOperation,
 };
 
+type PublishTurn = Result<Next<bool>, PublishError>;
+
 /// Why a publish run stopped; the timer runs it again after the debounce.
 #[derive(Debug, Error, PartialEq)]
 #[error("{0}")]
@@ -47,10 +49,6 @@ impl From<IoError> for PublishError {
     }
 }
 
-fn failed(error: impl ToString) -> PublishError {
-    PublishError(error.to_string())
-}
-
 /// Deletes each observed dirty marker only if its stored generation still matches the one the
 /// publish run read. A marker dirtied again meanwhile makes the commit conflict, which keeps
 /// every marker for the next run.
@@ -58,15 +56,6 @@ fn failed(error: impl ToString) -> PublishError {
 pub struct ClearMarkersOperation {
     observed: Vec<(Key, Value)>,
     deleting: bool,
-}
-
-impl ClearMarkersOperation {
-    pub fn new(observed: Vec<(Key, Value)>) -> Self {
-        Self {
-            observed,
-            deleting: false,
-        }
-    }
 }
 
 impl Operation for ClearMarkersOperation {
@@ -100,31 +89,13 @@ impl Operation for ClearMarkersOperation {
     }
 }
 
-/// The digest of one realm and whether an authorization check failed while building it.
-#[derive(Clone, Debug, PartialEq)]
-struct RealmDigest {
-    realm_id: RealmId,
-    config: Option<RealmConfigDocument>,
-    digest: Option<WatchInterestDigest>,
-    check_failed: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-enum PublishState {
-    #[default]
-    Markers,
-    Config,
-    Drain,
-    List,
-    Filter,
-    Current,
-    Write,
-    Replicate,
-    Pending,
-    Retry,
-    Clear,
-    Again,
-    Table,
+impl ClearMarkersOperation {
+    pub fn new(observed: Vec<(Key, Value)>) -> Self {
+        Self {
+            observed,
+            deleting: false,
+        }
+    }
 }
 
 /// One publish run over up to `DIRTY_REALM_CAP` dirty realms: drains each realm's retry queue,
@@ -145,7 +116,126 @@ pub struct PublishInterestOperation {
     published: bool,
 }
 
-type PublishTurn = Result<Next<bool>, PublishError>;
+#[derive(Clone, Debug, Default, PartialEq)]
+enum PublishState {
+    #[default]
+    Markers,
+    Config,
+    Drain,
+    List,
+    Filter,
+    Current,
+    Write,
+    Replicate,
+    Pending,
+    Retry,
+    Clear,
+    Again,
+    Table,
+}
+
+/// The digest of one realm and whether an authorization check failed while building it.
+#[derive(Clone, Debug, PartialEq)]
+struct RealmDigest {
+    realm_id: RealmId,
+    config: Option<RealmConfigDocument>,
+    digest: Option<WatchInterestDigest>,
+    check_failed: bool,
+}
+
+impl Operation for PublishInterestOperation {
+    type Output = bool;
+    type Error = PublishError;
+
+    fn first(&mut self) -> PublishTurn {
+        if self.node.is_none() {
+            warn!("Cannot publish watch interest without net handle");
+            return Ok(Next::Done(false));
+        }
+        Ok(Next::Call(IoCall::Page {
+            space: WATCH_INTEREST_KEYSPACE,
+            prefix: Key::from(WATCH_DIRTY_PREFIX.to_vec()),
+            after: None,
+            limit: DIRTY_REALM_CAP.saturating_add(1),
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishTurn {
+        match std::mem::take(&mut self.state) {
+            PublishState::Markers => {
+                let (rows, next) = result.page()?;
+                self.markers_read(rows, next)
+            }
+            PublishState::Config => {
+                self.configured(result.child::<RealmConfigDocument, GetConfigError>()?)
+            }
+            PublishState::Drain => {
+                if let Err(error) = result.child::<(), RetryDrainError>()? {
+                    let realm_id = self.realm()?.realm_id;
+                    warn!(%realm_id, %error, "Watch event retry remains pending");
+                }
+                self.list()
+            }
+            PublishState::List => self.listed(result.child::<WatchPage, WatchSubscriptionError>()?),
+            PublishState::Filter => {
+                let filtered = result.child::<AuthorizedWatchSubscriptions, WatchCheckError>()?;
+                self.filtered(filtered.map_err(failed)?)
+            }
+            PublishState::Current => self.compared(result.values()?),
+            PublishState::Write => {
+                result.done()?;
+                self.replicate()
+            }
+            PublishState::Replicate => {
+                let replicated = result.child::<(), ReplicateDocumentsError>()?;
+                replicated.map_err(|error| {
+                    failed(format!("watch interest replication failed: {error}"))
+                })?;
+                let realm_id = self
+                    .replicated
+                    .take()
+                    .ok_or_else(|| failed(IoError::Unfinished))?;
+                self.state = PublishState::Pending;
+                let pending = (WATCH_INTEREST_KEYSPACE, interest_pending_key(realm_id));
+                Ok(Next::Call(IoCall::Delete(vec![(
+                    pending.0,
+                    Key::from(pending.1),
+                )])))
+            }
+            PublishState::Pending => {
+                result.done()?;
+                self.replicate()
+            }
+            PublishState::Retry => {
+                result.child::<bool, InterestError>()?.map_err(failed)?;
+                self.retry()
+            }
+            PublishState::Clear => {
+                // A conflict means a marker was dirtied again; it stays for the next run.
+                match result.child::<(), IoError>()? {
+                    Ok(()) | Err(IoError::Conflict) => self.again(),
+                    Err(error) => Err(failed(error)),
+                }
+            }
+            PublishState::Again => {
+                let _ = result.child::<bool, InterestError>()?;
+                self.again()
+            }
+            PublishState::Table => {
+                let table = result.child::<WatchInterestTable, InterestError>()?;
+                let table = table.unwrap_or_else(|error| {
+                    warn!(%error, "Failed to scan watch interest digests");
+                    WatchInterestTable::default()
+                });
+                let replace = NetEffect::ReplaceInterest(Box::new(table));
+                Ok(Next::Then {
+                    output: true,
+                    calls: vec![IoCall::from(Effect::Net(replace))],
+                })
+            }
+        }
+    }
+}
 
 impl PublishInterestOperation {
     /// `node` is this node, `None` without a net transport.
@@ -363,108 +453,6 @@ impl PublishInterestOperation {
     }
 }
 
-impl Operation for PublishInterestOperation {
-    type Output = bool;
-    type Error = PublishError;
-
-    fn first(&mut self) -> PublishTurn {
-        if self.node.is_none() {
-            warn!("Cannot publish watch interest without net handle");
-            return Ok(Next::Done(false));
-        }
-        Ok(Next::Call(IoCall::Page {
-            space: WATCH_INTEREST_KEYSPACE,
-            prefix: Key::from(WATCH_DIRTY_PREFIX.to_vec()),
-            after: None,
-            limit: DIRTY_REALM_CAP.saturating_add(1),
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishTurn {
-        match std::mem::take(&mut self.state) {
-            PublishState::Markers => {
-                let (rows, next) = result.page()?;
-                self.markers_read(rows, next)
-            }
-            PublishState::Config => {
-                self.configured(result.child::<RealmConfigDocument, GetConfigError>()?)
-            }
-            PublishState::Drain => {
-                if let Err(error) = result.child::<(), RetryDrainError>()? {
-                    let realm_id = self.realm()?.realm_id;
-                    warn!(%realm_id, %error, "Watch event retry remains pending");
-                }
-                self.list()
-            }
-            PublishState::List => self.listed(result.child::<WatchPage, WatchSubscriptionError>()?),
-            PublishState::Filter => {
-                let filtered = result.child::<AuthorizedWatchSubscriptions, WatchCheckError>()?;
-                self.filtered(filtered.map_err(failed)?)
-            }
-            PublishState::Current => self.compared(result.values()?),
-            PublishState::Write => {
-                result.done()?;
-                self.replicate()
-            }
-            PublishState::Replicate => {
-                let replicated = result.child::<(), ReplicateDocumentsError>()?;
-                replicated.map_err(|error| {
-                    failed(format!("watch interest replication failed: {error}"))
-                })?;
-                let realm_id = self
-                    .replicated
-                    .take()
-                    .ok_or_else(|| failed(IoError::Unfinished))?;
-                self.state = PublishState::Pending;
-                let pending = (WATCH_INTEREST_KEYSPACE, interest_pending_key(realm_id));
-                Ok(Next::Call(IoCall::Delete(vec![(
-                    pending.0,
-                    Key::from(pending.1),
-                )])))
-            }
-            PublishState::Pending => {
-                result.done()?;
-                self.replicate()
-            }
-            PublishState::Retry => {
-                result.child::<bool, InterestError>()?.map_err(failed)?;
-                self.retry()
-            }
-            PublishState::Clear => {
-                // A conflict means a marker was dirtied again; it stays for the next run.
-                match result.child::<(), IoError>()? {
-                    Ok(()) | Err(IoError::Conflict) => self.again(),
-                    Err(error) => Err(failed(error)),
-                }
-            }
-            PublishState::Again => {
-                let _ = result.child::<bool, InterestError>()?;
-                self.again()
-            }
-            PublishState::Table => {
-                let table = result.child::<WatchInterestTable, InterestError>()?;
-                let table = table.unwrap_or_else(|error| {
-                    warn!(%error, "Failed to scan watch interest digests");
-                    WatchInterestTable::default()
-                });
-                let replace = NetEffect::ReplaceInterest(Box::new(table));
-                Ok(Next::Then {
-                    output: true,
-                    calls: vec![IoCall::from(Effect::Net(replace))],
-                })
-            }
-        }
-    }
-}
-
-/// What refreshing the interest cache waits for.
-#[derive(Debug, Default, PartialEq)]
-enum RefreshState {
-    #[default]
-    Mark,
-    Table,
-}
-
 /// After document reconciliation: marks realms whose watches, authorization or config changed,
 /// and rebuilds the cached interest of realms whose digests or membership changed. A failed
 /// rebuild clears that realm's interest, since membership is a security boundary.
@@ -475,6 +463,46 @@ pub struct RefreshInterestOperation {
     realms: VecDeque<RealmId>,
     current: Option<RealmId>,
     updates: Vec<IoCall>,
+}
+
+/// What refreshing the interest cache waits for.
+#[derive(Debug, Default, PartialEq)]
+enum RefreshState {
+    #[default]
+    Mark,
+    Table,
+}
+
+impl Operation for RefreshInterestOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        self.next_step()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        let realm_id = self.current.take().ok_or(IoError::Unfinished)?;
+        match self.state {
+            RefreshState::Mark => {
+                if let Err(error) = result.child::<bool, InterestError>()? {
+                    warn!(%realm_id, %error, "Failed to schedule watch interest rebuild after document reconciliation");
+                }
+            }
+            RefreshState::Table => {
+                let nodes = match result.child::<WatchInterestTable, InterestError>()? {
+                    Ok(mut table) => table.take_realm(realm_id),
+                    Err(error) => {
+                        warn!(%realm_id, %error, "Cleared watch interest after failed realm refresh");
+                        Default::default()
+                    }
+                };
+                let update = NetEffect::UpdateRealmInterest { realm_id, nodes };
+                self.updates.push(IoCall::from(Effect::Net(update)));
+            }
+        }
+        self.next_step()
+    }
 }
 
 impl RefreshInterestOperation {
@@ -533,36 +561,8 @@ impl RefreshInterestOperation {
     }
 }
 
-impl Operation for RefreshInterestOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        self.next_step()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        let realm_id = self.current.take().ok_or(IoError::Unfinished)?;
-        match self.state {
-            RefreshState::Mark => {
-                if let Err(error) = result.child::<bool, InterestError>()? {
-                    warn!(%realm_id, %error, "Failed to schedule watch interest rebuild after document reconciliation");
-                }
-            }
-            RefreshState::Table => {
-                let nodes = match result.child::<WatchInterestTable, InterestError>()? {
-                    Ok(mut table) => table.take_realm(realm_id),
-                    Err(error) => {
-                        warn!(%realm_id, %error, "Cleared watch interest after failed realm refresh");
-                        Default::default()
-                    }
-                };
-                let update = NetEffect::UpdateRealmInterest { realm_id, nodes };
-                self.updates.push(IoCall::from(Effect::Net(update)));
-            }
-        }
-        self.next_step()
-    }
+fn failed(error: impl ToString) -> PublishError {
+    PublishError(error.to_string())
 }
 
 #[cfg(test)]

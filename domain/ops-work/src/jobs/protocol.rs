@@ -65,12 +65,190 @@ impl JobAnswer {
 
 type AnswerNext = Result<Next<JobAnswer>, IoError>;
 
-fn answer(response: JobResponse) -> AnswerNext {
-    Ok(Next::Done(JobAnswer::new(response)))
+/// Authenticates one job-control request and answers it. Owner-directed requests are answered
+/// by the immutable owner or a node that knows the job's family; key waits address the node
+/// that holds the content or the job instead. Every refusal is an answer to the peer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobRequestOperation {
+    peer: NodeId,
+    request: Option<JobRequest>,
+    serving: ServingNode,
+    now_ms: u64,
+    auth: Option<AuthContext>,
+    step: RequestStep,
 }
 
-fn refuse(reason: impl std::fmt::Display) -> AnswerNext {
-    Ok(Next::Done(JobAnswer::unavailable(reason)))
+#[derive(Clone, Debug, PartialEq)]
+enum RequestStep {
+    Auth,
+    Alias,
+    Owner,
+    Status,
+    Report,
+    Served,
+    Record,
+    Waits,
+    Wake,
+}
+
+impl Operation for JobRequestOperation {
+    type Output = JobAnswer;
+    type Error = IoError;
+
+    fn first(&mut self) -> AnswerNext {
+        let Some(request) = self.request.as_ref() else {
+            return Err(IoError::Unfinished);
+        };
+        let check = WritePeerOperation::new(self.peer, request.auth_token());
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AnswerNext {
+        match self.step {
+            RequestStep::Auth => match result.child::<AuthContext, PeerAuthRefusal>()? {
+                Ok(auth) => self.authenticated(auth),
+                Err(PeerAuthRefusal::Unauthorized) => answer(JobResponse::Unauthorized),
+                Err(PeerAuthRefusal::Unavailable(reason)) => {
+                    answer(JobResponse::Unavailable(reason))
+                }
+            },
+            RequestStep::Alias => match result.child::<Option<JobFamilyId>, JobRouteError>()? {
+                Ok(Some(_)) => self.serve(),
+                Ok(None) => {
+                    let Some(job_id) = self.job_id() else {
+                        return Err(IoError::Unfinished);
+                    };
+                    self.step = RequestStep::Owner;
+                    let owner = JobOwnerOperation::new(job_id, self.serving);
+                    Ok(Next::Call(IoCall::child(owner)))
+                }
+                Err(error) => refuse(error),
+            },
+            RequestStep::Owner => {
+                let owner = result.child::<NodeId, JobRouteError>()?;
+                self.owner_known(owner)
+            }
+            RequestStep::Status => answer(status_answer(result.child()?)),
+            RequestStep::Report => answer(report_answer(result.child()?)),
+            RequestStep::Record => answer(record_answer(result.child()?)),
+            RequestStep::Waits => answer(waits_answer(result.child()?)),
+            RequestStep::Wake => answer(wake_answer(result.child()?)),
+            RequestStep::Served => match result.child::<JobAnswer, IoError>()? {
+                Ok(served) => Ok(Next::Done(served)),
+                Err(error) => refuse(error),
+            },
+        }
+    }
+}
+
+impl JobRequestOperation {
+    pub fn new(peer: NodeId, request: JobRequest, serving: ServingNode, now_ms: u64) -> Self {
+        Self {
+            peer,
+            request: Some(request),
+            serving,
+            now_ms,
+            auth: None,
+            step: RequestStep::Auth,
+        }
+    }
+
+    fn job_id(&self) -> Option<JobId> {
+        match self.request.as_ref()? {
+            JobRequest::Status { job_id, .. }
+            | JobRequest::Report { job_id, .. }
+            | JobRequest::Artifact { job_id, .. }
+            | JobRequest::Cancel { job_id, .. }
+            | JobRequest::Record { job_id, .. } => Some(*job_id),
+            JobRequest::AwaitKeys { .. } | JobRequest::KeyWake { .. } => None,
+        }
+    }
+
+    fn authenticated(&mut self, auth: AuthContext) -> AnswerNext {
+        let Some((_, realm_id)) = self.serving else {
+            return refuse("job-control network handle unavailable");
+        };
+        if !auth_realm_matches(&auth, realm_id) {
+            return answer(JobResponse::Forbidden);
+        }
+        self.auth = Some(auth);
+        match self.job_id() {
+            Some(job_id) => {
+                self.step = RequestStep::Alias;
+                let alias = AliasFamilyOperation::new(job_id);
+                Ok(Next::Call(IoCall::child(alias)))
+            }
+            None => self.serve(),
+        }
+    }
+
+    fn serve(&mut self) -> AnswerNext {
+        let (Some(request), Some(auth), Some((local, _))) =
+            (self.request.take(), self.auth.as_ref(), self.serving)
+        else {
+            return refuse("job-control network handle unavailable");
+        };
+        let serving = self.serving;
+        let now_ms = self.now_ms;
+        let (step, call) = match request {
+            JobRequest::Status { job_id, .. } => (
+                RequestStep::Status,
+                IoCall::child(LocalStatusOperation::new(auth, job_id, serving)),
+            ),
+            JobRequest::Report {
+                job_id,
+                expected_digest,
+                last_key,
+                limit,
+                ..
+            } => {
+                let query = ReportQuery {
+                    expected_digest,
+                    last_key,
+                    limit: usize::from(limit),
+                };
+                let read = JobReportOperation::visible(auth, job_id, query, serving, now_ms);
+                (RequestStep::Report, IoCall::child(read))
+            }
+            JobRequest::Artifact { job_id, range, .. } => {
+                let serve = ServeArtifactOperation::new(auth.user_id, job_id, now_ms, range);
+                (RequestStep::Served, IoCall::child(serve))
+            }
+            JobRequest::Cancel {
+                job_id, auth_token, ..
+            } => {
+                let serve = ServeCancelOperation::new(auth, auth_token, job_id, serving, now_ms)
+                    .from_peer(self.peer);
+                (RequestStep::Served, IoCall::child(serve))
+            }
+            JobRequest::Record { job_id, .. } => (
+                RequestStep::Record,
+                IoCall::child(RecordDataOperation::new(auth.user_id, job_id)),
+            ),
+            JobRequest::AwaitKeys {
+                job_id, targets, ..
+            } => {
+                let nodes = (local, self.peer);
+                let register = RegisterWaitsOperation::new(nodes, auth, job_id, &targets);
+                (RequestStep::Waits, IoCall::child(register))
+            }
+            JobRequest::KeyWake { job_id, key, .. } => {
+                let accept = AcceptWakeOperation::new(self.peer, auth.user_id, job_id, key, now_ms);
+                (RequestStep::Wake, IoCall::child(accept))
+            }
+        };
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    fn owner_known(&mut self, owner: Result<NodeId, JobRouteError>) -> AnswerNext {
+        match owner {
+            Ok(owner) if self.serving.map(|(local, _)| local) == Some(owner) => self.serve(),
+            Ok(_) => refuse("receiving node does not own this job"),
+            Err(JobRouteError::NotFound) => answer(JobResponse::NotFound),
+            Err(error) => refuse(error),
+        }
+    }
 }
 
 /// Opens the requested artifact range, which a plain lookup leaves closed.
@@ -81,6 +259,32 @@ pub struct ServeArtifactOperation {
     now_ms: u64,
     range: Option<WireRange>,
     ready: Option<WireArtifact>,
+}
+
+impl Operation for ServeArtifactOperation {
+    type Output = JobAnswer;
+    type Error = IoError;
+
+    fn first(&mut self) -> AnswerNext {
+        let read = OwnedArtifactOperation::new(self.user_id, self.job_id, self.now_ms);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AnswerNext {
+        if let Some(wire) = self.ready.take() {
+            return match result.child::<ArtifactRead, JobReadError>()? {
+                Ok(read) => self.opened(wire, read),
+                Err(error) => refuse(error),
+            };
+        }
+        match result.child::<ArtifactLookup, JobReadError>()? {
+            Ok(ArtifactLookup::NotFound) => answer(JobResponse::NotFound),
+            Ok(ArtifactLookup::Pending(state)) => answer(JobResponse::ArtifactPending(state)),
+            Ok(ArtifactLookup::Gone) => answer(JobResponse::ArtifactGone),
+            Ok(ArtifactLookup::Ready(owned)) => self.found(owned),
+            Err(error) => refuse(error),
+        }
+    }
 }
 
 impl ServeArtifactOperation {
@@ -129,43 +333,6 @@ impl ServeArtifactOperation {
     }
 }
 
-impl Operation for ServeArtifactOperation {
-    type Output = JobAnswer;
-    type Error = IoError;
-
-    fn first(&mut self) -> AnswerNext {
-        let read = OwnedArtifactOperation::new(self.user_id, self.job_id, self.now_ms);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AnswerNext {
-        if let Some(wire) = self.ready.take() {
-            return match result.child::<ArtifactRead, JobReadError>()? {
-                Ok(read) => self.opened(wire, read),
-                Err(error) => refuse(error),
-            };
-        }
-        match result.child::<ArtifactLookup, JobReadError>()? {
-            Ok(ArtifactLookup::NotFound) => answer(JobResponse::NotFound),
-            Ok(ArtifactLookup::Pending(state)) => answer(JobResponse::ArtifactPending(state)),
-            Ok(ArtifactLookup::Gone) => answer(JobResponse::ArtifactGone),
-            Ok(ArtifactLookup::Ready(owned)) => self.found(owned),
-            Err(error) => refuse(error),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CancelStep {
-    Alias,
-    Config,
-    Publish,
-    Runs,
-    Stop,
-    Status,
-    Local,
-}
-
 /// Serves a cancel that reached this node. A family holder publishes the record and stops its
 /// own executions. Any other node answers only for its executions and never forwards again,
 /// since divergent holder views would bounce the cancel.
@@ -187,12 +354,75 @@ pub struct ServeCancelOperation {
     running: Vec<JobId>,
 }
 
-fn route_refusal(error: JobRouteError) -> JobResponse {
-    match error {
-        JobRouteError::Forbidden => JobResponse::Forbidden,
-        JobRouteError::Unauthorized => JobResponse::Unauthorized,
-        JobRouteError::NotFound => JobResponse::NotFound,
-        error => JobResponse::Unavailable(error.to_string()),
+#[derive(Debug, PartialEq)]
+enum CancelStep {
+    Alias,
+    Config,
+    Publish,
+    Runs,
+    Stop,
+    Status,
+    Local,
+}
+
+impl Operation for ServeCancelOperation {
+    type Output = JobAnswer;
+    type Error = IoError;
+
+    fn first(&mut self) -> AnswerNext {
+        let alias = AliasFamilyOperation::new(self.job_id);
+        Ok(Next::Call(IoCall::child(alias)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AnswerNext {
+        match self.step {
+            CancelStep::Alias => match result.child::<Option<JobFamilyId>, JobRouteError>()? {
+                Ok(None) => self.matching_runs(),
+                Ok(Some(family)) => {
+                    let Some((_, realm_id)) = self.serving else {
+                        let error = JobRouteError::Unavailable("network handle unavailable".into());
+                        return self.done(JobResponse::Unavailable(error.to_string()));
+                    };
+                    self.family = Some(family);
+                    self.step = CancelStep::Config;
+                    Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
+                }
+                Err(error) => self.done(JobResponse::Unavailable(error.to_string())),
+            },
+            CancelStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
+                Ok(config) => self.configured(&config),
+                Err(error) => {
+                    config_unavailable(&error);
+                    let error = JobRouteError::Unavailable("realm config unavailable".into());
+                    self.done(JobResponse::Unavailable(error.to_string()))
+                }
+            },
+            CancelStep::Publish => match result.child::<Option<()>, JobRouteError>()? {
+                Ok(Some(())) => self.matching_runs(),
+                Ok(None) => self.cancel_local(self.job_id, CancelStep::Local),
+                Err(error) => self.done(route_refusal(error)),
+            },
+            CancelStep::Runs => match result.child::<Vec<JobId>, JobRouteError>()? {
+                Ok(mut runs) => {
+                    runs.reverse();
+                    self.pending = runs;
+                    self.stop_next()
+                }
+                Err(error) => self.done(JobResponse::Unavailable(error.to_string())),
+            },
+            CancelStep::Stop => self.stopped_run(result),
+            CancelStep::Status => {
+                match result.child::<Option<RoutedJobStatus>, JobRouteError>()? {
+                    Ok(Some(status)) => self.done(JobResponse::Cancelled {
+                        terminal: status.job.state.is_terminal(),
+                        job: status.job,
+                    }),
+                    Ok(None) => self.done(JobResponse::NotFound),
+                    Err(error) => self.done(route_refusal(error)),
+                }
+            }
+            CancelStep::Local => self.local_answer(result),
+        }
     }
 }
 
@@ -334,70 +564,12 @@ impl ServeCancelOperation {
     }
 }
 
-impl Operation for ServeCancelOperation {
-    type Output = JobAnswer;
-    type Error = IoError;
-
-    fn first(&mut self) -> AnswerNext {
-        let alias = AliasFamilyOperation::new(self.job_id);
-        Ok(Next::Call(IoCall::child(alias)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AnswerNext {
-        match self.step {
-            CancelStep::Alias => match result.child::<Option<JobFamilyId>, JobRouteError>()? {
-                Ok(None) => self.matching_runs(),
-                Ok(Some(family)) => {
-                    let Some((_, realm_id)) = self.serving else {
-                        let error = JobRouteError::Unavailable("network handle unavailable".into());
-                        return self.done(JobResponse::Unavailable(error.to_string()));
-                    };
-                    self.family = Some(family);
-                    self.step = CancelStep::Config;
-                    Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
-                }
-                Err(error) => self.done(JobResponse::Unavailable(error.to_string())),
-            },
-            CancelStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
-                Ok(config) => self.configured(&config),
-                Err(error) => {
-                    config_unavailable(&error);
-                    let error = JobRouteError::Unavailable("realm config unavailable".into());
-                    self.done(JobResponse::Unavailable(error.to_string()))
-                }
-            },
-            CancelStep::Publish => match result.child::<Option<()>, JobRouteError>()? {
-                Ok(Some(())) => self.matching_runs(),
-                Ok(None) => self.cancel_local(self.job_id, CancelStep::Local),
-                Err(error) => self.done(route_refusal(error)),
-            },
-            CancelStep::Runs => match result.child::<Vec<JobId>, JobRouteError>()? {
-                Ok(mut runs) => {
-                    runs.reverse();
-                    self.pending = runs;
-                    self.stop_next()
-                }
-                Err(error) => self.done(JobResponse::Unavailable(error.to_string())),
-            },
-            CancelStep::Stop => self.stopped_run(result),
-            CancelStep::Status => {
-                match result.child::<Option<RoutedJobStatus>, JobRouteError>()? {
-                    Ok(Some(status)) => self.done(JobResponse::Cancelled {
-                        terminal: status.job.state.is_terminal(),
-                        job: status.job,
-                    }),
-                    Ok(None) => self.done(JobResponse::NotFound),
-                    Err(error) => self.done(route_refusal(error)),
-                }
-            }
-            CancelStep::Local => self.local_answer(result),
-        }
-    }
+fn answer(response: JobResponse) -> AnswerNext {
+    Ok(Next::Done(JobAnswer::new(response)))
 }
 
-/// A user of another realm signed in here matches; an anonymous identity only in its own realm.
-fn auth_realm_matches(auth: &AuthContext, realm_id: RealmId) -> bool {
-    auth.realm_id == realm_id && (auth.user_id.realm_id == realm_id || !auth.user_id.is_nil())
+fn refuse(reason: impl std::fmt::Display) -> AnswerNext {
+    Ok(Next::Done(JobAnswer::unavailable(reason)))
 }
 
 fn status_answer(result: Result<RoutedJobStatus, JobRouteError>) -> JobResponse {
@@ -458,189 +630,17 @@ fn wake_answer(result: Result<bool, KeyCheckError>) -> JobResponse {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum RequestStep {
-    Auth,
-    Alias,
-    Owner,
-    Status,
-    Report,
-    Served,
-    Record,
-    Waits,
-    Wake,
+/// A user of another realm signed in here matches; an anonymous identity only in its own realm.
+fn auth_realm_matches(auth: &AuthContext, realm_id: RealmId) -> bool {
+    auth.realm_id == realm_id && (auth.user_id.realm_id == realm_id || !auth.user_id.is_nil())
 }
 
-/// Authenticates one job-control request and answers it. Owner-directed requests are answered
-/// by the immutable owner or a node that knows the job's family; key waits address the node
-/// that holds the content or the job instead. Every refusal is an answer to the peer.
-#[derive(Clone, Debug, PartialEq)]
-pub struct JobRequestOperation {
-    peer: NodeId,
-    request: Option<JobRequest>,
-    serving: ServingNode,
-    now_ms: u64,
-    auth: Option<AuthContext>,
-    step: RequestStep,
-}
-
-impl JobRequestOperation {
-    pub fn new(peer: NodeId, request: JobRequest, serving: ServingNode, now_ms: u64) -> Self {
-        Self {
-            peer,
-            request: Some(request),
-            serving,
-            now_ms,
-            auth: None,
-            step: RequestStep::Auth,
-        }
-    }
-
-    fn job_id(&self) -> Option<JobId> {
-        match self.request.as_ref()? {
-            JobRequest::Status { job_id, .. }
-            | JobRequest::Report { job_id, .. }
-            | JobRequest::Artifact { job_id, .. }
-            | JobRequest::Cancel { job_id, .. }
-            | JobRequest::Record { job_id, .. } => Some(*job_id),
-            JobRequest::AwaitKeys { .. } | JobRequest::KeyWake { .. } => None,
-        }
-    }
-
-    fn authenticated(&mut self, auth: AuthContext) -> AnswerNext {
-        let Some((_, realm_id)) = self.serving else {
-            return refuse("job-control network handle unavailable");
-        };
-        if !auth_realm_matches(&auth, realm_id) {
-            return answer(JobResponse::Forbidden);
-        }
-        self.auth = Some(auth);
-        match self.job_id() {
-            Some(job_id) => {
-                self.step = RequestStep::Alias;
-                let alias = AliasFamilyOperation::new(job_id);
-                Ok(Next::Call(IoCall::child(alias)))
-            }
-            None => self.serve(),
-        }
-    }
-
-    fn serve(&mut self) -> AnswerNext {
-        let (Some(request), Some(auth), Some((local, _))) =
-            (self.request.take(), self.auth.as_ref(), self.serving)
-        else {
-            return refuse("job-control network handle unavailable");
-        };
-        let serving = self.serving;
-        let now_ms = self.now_ms;
-        let (step, call) = match request {
-            JobRequest::Status { job_id, .. } => (
-                RequestStep::Status,
-                IoCall::child(LocalStatusOperation::new(auth, job_id, serving)),
-            ),
-            JobRequest::Report {
-                job_id,
-                expected_digest,
-                last_key,
-                limit,
-                ..
-            } => {
-                let query = ReportQuery {
-                    expected_digest,
-                    last_key,
-                    limit: usize::from(limit),
-                };
-                let read = JobReportOperation::visible(auth, job_id, query, serving, now_ms);
-                (RequestStep::Report, IoCall::child(read))
-            }
-            JobRequest::Artifact { job_id, range, .. } => {
-                let serve = ServeArtifactOperation::new(auth.user_id, job_id, now_ms, range);
-                (RequestStep::Served, IoCall::child(serve))
-            }
-            JobRequest::Cancel {
-                job_id, auth_token, ..
-            } => {
-                let serve = ServeCancelOperation::new(auth, auth_token, job_id, serving, now_ms)
-                    .from_peer(self.peer);
-                (RequestStep::Served, IoCall::child(serve))
-            }
-            JobRequest::Record { job_id, .. } => (
-                RequestStep::Record,
-                IoCall::child(RecordDataOperation::new(auth.user_id, job_id)),
-            ),
-            JobRequest::AwaitKeys {
-                job_id, targets, ..
-            } => {
-                let nodes = (local, self.peer);
-                let register = RegisterWaitsOperation::new(nodes, auth, job_id, &targets);
-                (RequestStep::Waits, IoCall::child(register))
-            }
-            JobRequest::KeyWake { job_id, key, .. } => {
-                let accept = AcceptWakeOperation::new(self.peer, auth.user_id, job_id, key, now_ms);
-                (RequestStep::Wake, IoCall::child(accept))
-            }
-        };
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    fn owner_known(&mut self, owner: Result<NodeId, JobRouteError>) -> AnswerNext {
-        match owner {
-            Ok(owner) if self.serving.map(|(local, _)| local) == Some(owner) => self.serve(),
-            Ok(_) => refuse("receiving node does not own this job"),
-            Err(JobRouteError::NotFound) => answer(JobResponse::NotFound),
-            Err(error) => refuse(error),
-        }
-    }
-}
-
-impl Operation for JobRequestOperation {
-    type Output = JobAnswer;
-    type Error = IoError;
-
-    fn first(&mut self) -> AnswerNext {
-        let Some(request) = self.request.as_ref() else {
-            return Err(IoError::Unfinished);
-        };
-        let check = WritePeerOperation::new(self.peer, request.auth_token());
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AnswerNext {
-        match self.step {
-            RequestStep::Auth => match result.child::<AuthContext, PeerAuthRefusal>()? {
-                Ok(auth) => self.authenticated(auth),
-                Err(PeerAuthRefusal::Unauthorized) => answer(JobResponse::Unauthorized),
-                Err(PeerAuthRefusal::Unavailable(reason)) => {
-                    answer(JobResponse::Unavailable(reason))
-                }
-            },
-            RequestStep::Alias => match result.child::<Option<JobFamilyId>, JobRouteError>()? {
-                Ok(Some(_)) => self.serve(),
-                Ok(None) => {
-                    let Some(job_id) = self.job_id() else {
-                        return Err(IoError::Unfinished);
-                    };
-                    self.step = RequestStep::Owner;
-                    let owner = JobOwnerOperation::new(job_id, self.serving);
-                    Ok(Next::Call(IoCall::child(owner)))
-                }
-                Err(error) => refuse(error),
-            },
-            RequestStep::Owner => {
-                let owner = result.child::<NodeId, JobRouteError>()?;
-                self.owner_known(owner)
-            }
-            RequestStep::Status => answer(status_answer(result.child()?)),
-            RequestStep::Report => answer(report_answer(result.child()?)),
-            RequestStep::Record => answer(record_answer(result.child()?)),
-            RequestStep::Waits => answer(waits_answer(result.child()?)),
-            RequestStep::Wake => answer(wake_answer(result.child()?)),
-            RequestStep::Served => match result.child::<JobAnswer, IoError>()? {
-                Ok(served) => Ok(Next::Done(served)),
-                Err(error) => refuse(error),
-            },
-        }
+fn route_refusal(error: JobRouteError) -> JobResponse {
+    match error {
+        JobRouteError::Forbidden => JobResponse::Forbidden,
+        JobRouteError::Unauthorized => JobResponse::Unauthorized,
+        JobRouteError::NotFound => JobResponse::NotFound,
+        error => JobResponse::Unavailable(error.to_string()),
     }
 }
 

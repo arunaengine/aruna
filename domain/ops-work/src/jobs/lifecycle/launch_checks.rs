@@ -45,169 +45,6 @@ use aruna_ops_identity::placement::policy::resolve_set::{
 /// What a check answers: the capability that runs the launch, or why this target refuses it.
 pub(crate) type Verdict = Result<ExecutorCapability, LaunchDecline>;
 
-/// Whether one pinned input still describes the captured input it names, resolved at
-/// `source`. Any node may be the pinned holder, because a registered copy serves the read;
-/// version, content and size bind the bytes, and the local target is not a remote read.
-pub(crate) fn pin_matches(
-    captured: &CapturedInput,
-    pin: &PlannedInput,
-    source: NodeId,
-    local: NodeId,
-) -> bool {
-    captured.source_node_id == source
-        && captured.version_id == pin.version_id
-        && captured.content == pin.content
-        && captured.bytes == pin.bytes
-        && pin.source_node_id != Some(local)
-}
-
-#[derive(Debug, PartialEq)]
-enum CapabilityStep {
-    Advertisement,
-    Drain,
-}
-
-/// The executor capability of this node for `intent`: a sync-eligible member, not leaving or
-/// draining, whose executor fits the spec. The durable operator flag is read directly, so a stale
-/// heartbeat never re-enables offers this node was drained out of.
-#[derive(Debug, PartialEq)]
-pub(crate) struct LocalCapabilityOperation {
-    config: RealmConfigDocument,
-    local: NodeId,
-    intent: LaunchIntent,
-    spec: LogicalJobSpec,
-    document: Option<NodeInfoDocument>,
-    step: CapabilityStep,
-}
-
-type CapabilityNext = Result<Next<Verdict>, IoError>;
-
-impl LocalCapabilityOperation {
-    pub(crate) fn new(
-        config: RealmConfigDocument,
-        local: NodeId,
-        intent: LaunchIntent,
-        spec: LogicalJobSpec,
-    ) -> Self {
-        Self {
-            config,
-            local,
-            intent,
-            spec,
-            document: None,
-            step: CapabilityStep::Advertisement,
-        }
-    }
-
-    fn member(&mut self, document: NodeInfoDocument) -> CapabilityNext {
-        let (config, local) = (&self.config, self.local);
-        if !config
-            .sync_eligible_nodes()
-            .is_ok_and(|members| members.contains(&local))
-        {
-            return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
-        }
-        let kind = config
-            .nodes
-            .iter()
-            .find(|node| node.node_id == local.to_string())
-            .map(|node| &node.kind);
-        if !kind.is_some_and(|kind| kind.is_sync_eligible()) {
-            return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
-        }
-        self.document = Some(document);
-        self.step = CapabilityStep::Drain;
-        Ok(Next::Call(IoCall::child(DrainStateOperation::new())))
-    }
-
-    fn capability(&self, operator_draining: bool) -> Verdict {
-        let (spec, local) = (&self.spec, self.local);
-        let document = self.document.as_ref().ok_or(LaunchDecline::Draining)?;
-        if document.leaving
-            || document.compute_draining
-            || operator_draining
-            || self
-                .config
-                .placement_entry(local)
-                .is_some_and(|entry| entry.draining)
-        {
-            return Err(LaunchDecline::Draining);
-        }
-        let capability = document
-            .executors
-            .iter()
-            .find(|capability| {
-                let target = &self.intent.target;
-                capability.backend == target.backend && capability.kind == target.executor_kind
-            })
-            .cloned()
-            .ok_or(LaunchDecline::Unauthorized)?;
-        if capability.policy_draining {
-            return Err(LaunchDecline::Draining);
-        }
-        if capability.validate(local).is_err()
-            || spec
-                .payload
-                .executor_constraint
-                .as_deref()
-                .is_some_and(|kind| kind.trim() != capability.kind.trim())
-            || (spec.payload.backend.as_deref())
-                .is_some_and(|name| name.trim() != capability.backend)
-            || !capability.supports(REALM_STAGING)
-            || !capability.limits.fits(&spec.resources)
-        {
-            return Err(LaunchDecline::Unauthorized);
-        }
-        let labels =
-            job_request::required_labels(&spec.payload).map_err(|_| LaunchDecline::Unauthorized)?;
-        let carried = |key: &str| capability.subject.labels.get(key).map(|value| value.trim());
-        if !labels
-            .iter()
-            .all(|label| carried(label.key.trim()) == Some(label.value.trim()))
-        {
-            return Err(LaunchDecline::Unauthorized);
-        }
-        let intent = &self.intent;
-        let protected = !intent.output_policies.is_empty()
-            || intent.inputs.iter().any(|input| !input.policies.is_empty());
-        if protected && network_access(spec) == NetworkAccess::Open && !capability.network_policy {
-            return Err(LaunchDecline::Unauthorized);
-        }
-        Ok(capability)
-    }
-}
-
-impl Operation for LocalCapabilityOperation {
-    type Output = Verdict;
-    type Error = IoError;
-
-    fn first(&mut self) -> CapabilityNext {
-        Ok(Next::Call(IoCall::child(ReadInfoOperation::new(vec![
-            self.local,
-        ]))))
-    }
-
-    fn next(&mut self, result: IoResult) -> CapabilityNext {
-        match self.step {
-            CapabilityStep::Advertisement => {
-                let read = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
-                let document = read
-                    .ok()
-                    .and_then(|mut documents| documents.remove(&self.local));
-                match document {
-                    Some(document) => self.member(document),
-                    None => Ok(Next::Done(Err(LaunchDecline::Draining))),
-                }
-            }
-            CapabilityStep::Drain => {
-                let drain = result.child::<DrainState, DrainStateError>()?;
-                let draining = drain.map_or(true, |drain| drain.operator_draining);
-                Ok(Next::Done(self.capability(draining)))
-            }
-        }
-    }
-}
-
 /// One offered launch with everything this target checks it against.
 #[derive(Debug, PartialEq)]
 pub(crate) struct LaunchCheck {
@@ -232,16 +69,6 @@ pub(crate) enum CheckError {
     Task(String),
 }
 
-#[derive(Debug, PartialEq)]
-enum CheckStep {
-    Capability,
-    Gate,
-    Grant,
-    Task,
-    RequestPolicies,
-    Policies,
-}
-
 /// Checks one launch offer in order: capability, the governed-data gate, the stored submitter's
 /// WRITE grant here (from replicated permissions, as no token replicates) and the placement
 /// policies this target resolves for its subject. An error leaves the offer undecided.
@@ -254,7 +81,89 @@ pub(crate) struct LaunchChecksOperation {
     step: CheckStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum CheckStep {
+    Capability,
+    Gate,
+    Grant,
+    Task,
+    RequestPolicies,
+    Policies,
+}
+
 type CheckNext = Result<Next<Verdict>, CheckError>;
+
+impl Operation for LaunchChecksOperation {
+    type Output = Verdict;
+    type Error = CheckError;
+
+    fn first(&mut self) -> CheckNext {
+        let check = &self.check;
+        let capability = LocalCapabilityOperation::new(
+            check.config.clone(),
+            check.local,
+            check.planned.clone(),
+            check.spec.clone(),
+        );
+        Ok(Next::Call(IoCall::child(capability)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CheckNext {
+        match self.step {
+            CheckStep::Capability => match result.child::<Verdict, IoError>()?? {
+                Ok(capability) => {
+                    self.capability = Some(capability);
+                    self.step = CheckStep::Gate;
+                    let gate = GateOperation::new(self.check.spec.realm_id, self.check.now_ms);
+                    Ok(Next::Call(IoCall::child(gate)))
+                }
+                Err(decline) => Ok(Next::Done(Err(decline))),
+            },
+            CheckStep::Gate => {
+                let gate = result.child::<Option<GateContext>, GateContextError>()?;
+                match gate {
+                    Ok(Some(gate)) if !gate.admitting => {
+                        Ok(Next::Done(Err(LaunchDecline::Draining)))
+                    }
+                    Err(error) => Err(CheckError::Gate(error.to_string())),
+                    Ok(_) if tagged(&self.check.spec.payload).is_some() => self.task(),
+                    Ok(_) => self.grant(),
+                }
+            }
+            CheckStep::Grant => {
+                let IoResult::Values(rows) = result else {
+                    let got = result.label();
+                    let expected = "IoResult::Values";
+                    return Err(IoError::Unexpected { expected, got }.into());
+                };
+                let Some(sets) = self.granted(rows) else {
+                    return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
+                };
+                self.step = CheckStep::RequestPolicies;
+                Ok(Next::Call(sets.compile()))
+            }
+            CheckStep::RequestPolicies => {
+                if !self.policies_allow(result) {
+                    return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
+                }
+                self.policies()
+            }
+            CheckStep::Task => match result.child::<PluginInstall, ScreenError>()? {
+                Ok(_) => self.policies(),
+                // A launch before its work is adopted is asked again, never declined for good.
+                Err(error @ (ScreenError::Pending | ScreenError::Unavailable(_))) => {
+                    Err(CheckError::Task(error.to_string()))
+                }
+                Err(_) => Ok(Next::Done(Err(LaunchDecline::Unauthorized))),
+            },
+            CheckStep::Policies => {
+                let policies = result.child::<Resolutions, PolicySetError>()?;
+                let policies = policies.unwrap_or_default();
+                Ok(Next::Done(self.placement(policies)))
+            }
+        }
+    }
+}
 
 impl LaunchChecksOperation {
     pub(crate) fn new(check: LaunchCheck) -> Self {
@@ -369,75 +278,150 @@ impl LaunchChecksOperation {
     }
 }
 
-impl Operation for LaunchChecksOperation {
-    type Output = Verdict;
-    type Error = CheckError;
+/// The executor capability of this node for `intent`: a sync-eligible member, not leaving or
+/// draining, whose executor fits the spec. The durable operator flag is read directly, so a stale
+/// heartbeat never re-enables offers this node was drained out of.
+#[derive(Debug, PartialEq)]
+pub(crate) struct LocalCapabilityOperation {
+    config: RealmConfigDocument,
+    local: NodeId,
+    intent: LaunchIntent,
+    spec: LogicalJobSpec,
+    document: Option<NodeInfoDocument>,
+    step: CapabilityStep,
+}
 
-    fn first(&mut self) -> CheckNext {
-        let check = &self.check;
-        let capability = LocalCapabilityOperation::new(
-            check.config.clone(),
-            check.local,
-            check.planned.clone(),
-            check.spec.clone(),
-        );
-        Ok(Next::Call(IoCall::child(capability)))
+#[derive(Debug, PartialEq)]
+enum CapabilityStep {
+    Advertisement,
+    Drain,
+}
+
+type CapabilityNext = Result<Next<Verdict>, IoError>;
+
+impl Operation for LocalCapabilityOperation {
+    type Output = Verdict;
+    type Error = IoError;
+
+    fn first(&mut self) -> CapabilityNext {
+        Ok(Next::Call(IoCall::child(ReadInfoOperation::new(vec![
+            self.local,
+        ]))))
     }
 
-    fn next(&mut self, result: IoResult) -> CheckNext {
+    fn next(&mut self, result: IoResult) -> CapabilityNext {
         match self.step {
-            CheckStep::Capability => match result.child::<Verdict, IoError>()?? {
-                Ok(capability) => {
-                    self.capability = Some(capability);
-                    self.step = CheckStep::Gate;
-                    let gate = GateOperation::new(self.check.spec.realm_id, self.check.now_ms);
-                    Ok(Next::Call(IoCall::child(gate)))
-                }
-                Err(decline) => Ok(Next::Done(Err(decline))),
-            },
-            CheckStep::Gate => {
-                let gate = result.child::<Option<GateContext>, GateContextError>()?;
-                match gate {
-                    Ok(Some(gate)) if !gate.admitting => {
-                        Ok(Next::Done(Err(LaunchDecline::Draining)))
-                    }
-                    Err(error) => Err(CheckError::Gate(error.to_string())),
-                    Ok(_) if tagged(&self.check.spec.payload).is_some() => self.task(),
-                    Ok(_) => self.grant(),
+            CapabilityStep::Advertisement => {
+                let read = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
+                let document = read
+                    .ok()
+                    .and_then(|mut documents| documents.remove(&self.local));
+                match document {
+                    Some(document) => self.member(document),
+                    None => Ok(Next::Done(Err(LaunchDecline::Draining))),
                 }
             }
-            CheckStep::Grant => {
-                let IoResult::Values(rows) = result else {
-                    let got = result.label();
-                    let expected = "IoResult::Values";
-                    return Err(IoError::Unexpected { expected, got }.into());
-                };
-                let Some(sets) = self.granted(rows) else {
-                    return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
-                };
-                self.step = CheckStep::RequestPolicies;
-                Ok(Next::Call(sets.compile()))
-            }
-            CheckStep::RequestPolicies => {
-                if !self.policies_allow(result) {
-                    return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
-                }
-                self.policies()
-            }
-            CheckStep::Task => match result.child::<PluginInstall, ScreenError>()? {
-                Ok(_) => self.policies(),
-                // A launch before its work is adopted is asked again, never declined for good.
-                Err(error @ (ScreenError::Pending | ScreenError::Unavailable(_))) => {
-                    Err(CheckError::Task(error.to_string()))
-                }
-                Err(_) => Ok(Next::Done(Err(LaunchDecline::Unauthorized))),
-            },
-            CheckStep::Policies => {
-                let policies = result.child::<Resolutions, PolicySetError>()?;
-                let policies = policies.unwrap_or_default();
-                Ok(Next::Done(self.placement(policies)))
+            CapabilityStep::Drain => {
+                let drain = result.child::<DrainState, DrainStateError>()?;
+                let draining = drain.map_or(true, |drain| drain.operator_draining);
+                Ok(Next::Done(self.capability(draining)))
             }
         }
+    }
+}
+
+impl LocalCapabilityOperation {
+    pub(crate) fn new(
+        config: RealmConfigDocument,
+        local: NodeId,
+        intent: LaunchIntent,
+        spec: LogicalJobSpec,
+    ) -> Self {
+        Self {
+            config,
+            local,
+            intent,
+            spec,
+            document: None,
+            step: CapabilityStep::Advertisement,
+        }
+    }
+
+    fn member(&mut self, document: NodeInfoDocument) -> CapabilityNext {
+        let (config, local) = (&self.config, self.local);
+        if !config
+            .sync_eligible_nodes()
+            .is_ok_and(|members| members.contains(&local))
+        {
+            return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
+        }
+        let kind = config
+            .nodes
+            .iter()
+            .find(|node| node.node_id == local.to_string())
+            .map(|node| &node.kind);
+        if !kind.is_some_and(|kind| kind.is_sync_eligible()) {
+            return Ok(Next::Done(Err(LaunchDecline::Unauthorized)));
+        }
+        self.document = Some(document);
+        self.step = CapabilityStep::Drain;
+        Ok(Next::Call(IoCall::child(DrainStateOperation::new())))
+    }
+
+    fn capability(&self, operator_draining: bool) -> Verdict {
+        let (spec, local) = (&self.spec, self.local);
+        let document = self.document.as_ref().ok_or(LaunchDecline::Draining)?;
+        if document.leaving
+            || document.compute_draining
+            || operator_draining
+            || self
+                .config
+                .placement_entry(local)
+                .is_some_and(|entry| entry.draining)
+        {
+            return Err(LaunchDecline::Draining);
+        }
+        let capability = document
+            .executors
+            .iter()
+            .find(|capability| {
+                let target = &self.intent.target;
+                capability.backend == target.backend && capability.kind == target.executor_kind
+            })
+            .cloned()
+            .ok_or(LaunchDecline::Unauthorized)?;
+        if capability.policy_draining {
+            return Err(LaunchDecline::Draining);
+        }
+        if capability.validate(local).is_err()
+            || spec
+                .payload
+                .executor_constraint
+                .as_deref()
+                .is_some_and(|kind| kind.trim() != capability.kind.trim())
+            || (spec.payload.backend.as_deref())
+                .is_some_and(|name| name.trim() != capability.backend)
+            || !capability.supports(REALM_STAGING)
+            || !capability.limits.fits(&spec.resources)
+        {
+            return Err(LaunchDecline::Unauthorized);
+        }
+        let labels =
+            job_request::required_labels(&spec.payload).map_err(|_| LaunchDecline::Unauthorized)?;
+        let carried = |key: &str| capability.subject.labels.get(key).map(|value| value.trim());
+        if !labels
+            .iter()
+            .all(|label| carried(label.key.trim()) == Some(label.value.trim()))
+        {
+            return Err(LaunchDecline::Unauthorized);
+        }
+        let intent = &self.intent;
+        let protected = !intent.output_policies.is_empty()
+            || intent.inputs.iter().any(|input| !input.policies.is_empty());
+        if protected && network_access(spec) == NetworkAccess::Open && !capability.network_policy {
+            return Err(LaunchDecline::Unauthorized);
+        }
+        Ok(capability)
     }
 }
 
@@ -498,6 +482,22 @@ fn pinned_policies(
         return Err(LaunchDecline::Unauthorized);
     }
     Ok((inputs, outputs))
+}
+
+/// Whether one pinned input still describes the captured input it names, resolved at
+/// `source`. Any node may be the pinned holder, because a registered copy serves the read;
+/// version, content and size bind the bytes, and the local target is not a remote read.
+pub(crate) fn pin_matches(
+    captured: &CapturedInput,
+    pin: &PlannedInput,
+    source: NodeId,
+    local: NodeId,
+) -> bool {
+    captured.source_node_id == source
+        && captured.version_id == pin.version_id
+        && captured.content == pin.content
+        && captured.bytes == pin.bytes
+        && pin.source_node_id != Some(local)
 }
 
 #[cfg(test)]

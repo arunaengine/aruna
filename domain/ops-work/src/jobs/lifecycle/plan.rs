@@ -101,16 +101,6 @@ pub struct PlanRound {
     pub fresh: BTreeMap<NodeId, HeldHeartbeat>,
 }
 
-#[derive(Debug, PartialEq)]
-enum PlanStep {
-    Advertisements,
-    Holders,
-    Policies,
-    PolicyRows,
-    PolicyCompile,
-    Screen,
-}
-
 /// Runs one planning round over member advertisements, pinned inputs and holders, policies and
 /// per-node grants; declined targets, and deferred ones not reconsidered yet, are excluded. An
 /// unread advertisement may hold the only legal target, so the round then continues instead.
@@ -131,7 +121,54 @@ pub struct BuildPlanOperation {
     step: PlanStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum PlanStep {
+    Advertisements,
+    Holders,
+    Policies,
+    PolicyRows,
+    PolicyCompile,
+    Screen,
+}
+
 type PlanNext = Result<Next<ExecutionPlan>, PlanBuildError>;
+
+impl Operation for BuildPlanOperation {
+    type Output = ExecutionPlan;
+    type Error = PlanBuildError;
+
+    fn first(&mut self) -> PlanNext {
+        let read = AdvertisementsOperation::new(&self.round.config);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PlanNext {
+        match self.step {
+            PlanStep::Advertisements => {
+                let read = result.child::<Advertised, IoError>()??;
+                self.advertised(read)
+            }
+            PlanStep::Holders => self.registered(result),
+            PlanStep::Policies => {
+                let resolved = result.child::<Resolutions, PolicySetError>()?;
+                self.policies = resolved.unwrap_or_else(|error| {
+                    debug!(error = %error, "Placement policies stayed unresolved for planning");
+                    BTreeMap::new()
+                });
+                self.targets()
+            }
+            PlanStep::PolicyRows => self.compile_policies(row_values(result)?),
+            PlanStep::PolicyCompile => self.judge(compiled_policies(result).ok()),
+            PlanStep::Screen => {
+                // Only the install's receiver may run the task, and only while it passes.
+                if let Ok(install) = result.child::<PluginInstall, ScreenError>()? {
+                    self.allowed.insert(install.receiver, true);
+                }
+                self.finish()
+            }
+        }
+    }
+}
 
 impl BuildPlanOperation {
     pub fn new(round: PlanRound) -> Self {
@@ -327,45 +364,74 @@ impl BuildPlanOperation {
     }
 }
 
-impl Operation for BuildPlanOperation {
-    type Output = ExecutionPlan;
-    type Error = PlanBuildError;
+/// Whether a deferred target is a candidate again in this round. Its launch goes out again
+/// without a plan, so the target passes the planner's membership, leaving and drain screening.
+#[derive(Debug, PartialEq)]
+pub struct DeferredReadyOperation {
+    round: PlanRound,
+    entry: DeferredTarget,
+}
 
-    fn first(&mut self) -> PlanNext {
-        let read = AdvertisementsOperation::new(&self.round.config);
+impl Operation for DeferredReadyOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    /// Reads only the target's advertisement; a node that is no sync-eligible member has none.
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        let node_id = self.entry.target.node_id;
+        let members = self.round.config.sync_eligible_nodes();
+        if !members.is_ok_and(|members| members.contains(&node_id)) {
+            return Ok(Next::Done(false));
+        }
+        let read = ReadInfoOperation::new(vec![node_id]);
         Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn next(&mut self, result: IoResult) -> PlanNext {
-        match self.step {
-            PlanStep::Advertisements => {
-                let read = result.child::<Advertised, IoError>()??;
-                self.advertised(read)
-            }
-            PlanStep::Holders => self.registered(result),
-            PlanStep::Policies => {
-                let resolved = result.child::<Resolutions, PolicySetError>()?;
-                self.policies = resolved.unwrap_or_else(|error| {
-                    debug!(error = %error, "Placement policies stayed unresolved for planning");
-                    BTreeMap::new()
-                });
-                self.targets()
-            }
-            PlanStep::PolicyRows => self.compile_policies(row_values(result)?),
-            PlanStep::PolicyCompile => self.judge(compiled_policies(result).ok()),
-            PlanStep::Screen => {
-                // Only the install's receiver may run the task, and only while it passes.
-                if let Ok(install) = result.child::<PluginInstall, ScreenError>()? {
-                    self.allowed.insert(install.receiver, true);
-                }
-                self.finish()
-            }
-        }
+    /// An unreadable advertisement leaves the target waiting.
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        let read = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
+        Ok(Next::Done(self.ready(read.unwrap_or_default())))
     }
+}
+
+impl DeferredReadyOperation {
+    pub fn new(round: PlanRound, entry: DeferredTarget) -> Self {
+        Self { round, entry }
+    }
+
+    fn ready(&self, mut documents: BTreeMap<NodeId, NodeInfoDocument>) -> bool {
+        let (config, node_id) = (&self.round.config, self.entry.target.node_id);
+        let drained = (config.placement_entry(node_id)).is_some_and(|entry| entry.draining);
+        let offers = documents.get(&node_id).is_some_and(|document| {
+            node_kind(config, node_id).is_some() && !document.leaving && !document.compute_draining
+        });
+        if !offers || drained {
+            return false;
+        }
+        live_telemetry(&self.round.fresh, &mut documents, self.round.now_ms);
+        let signal = deferral_signal(&documents, &self.round, &self.entry);
+        let floor_ms = config.compute.catch_up_ms;
+        reconsidered(&self.entry, &signal, self.round.now_ms, floor_ms)
+    }
+}
+
+/// What one paged advertisement walk handed to the planner.
+struct Scan {
+    pages: u32,
+    scanned: u64,
 }
 
 fn row_values(result: IoResult) -> Result<Vec<Option<Value>>, PlanBuildError> {
     result.values().map_err(Into::into)
+}
+
+/// The submitter's write check on the group path of `node`.
+fn write_check(spec: &LogicalJobSpec, node: NodeId) -> CheckPermissionsConfig {
+    CheckPermissionsConfig {
+        auth_context: submitter(spec),
+        path: group_permission_path(spec.realm_id, spec.group_id, node),
+        required_permission: Permission::WRITE,
+    }
 }
 
 /// The submitter's unrestricted context, the same on every node.
@@ -375,15 +441,6 @@ fn submitter(spec: &LogicalJobSpec) -> AuthContext {
         realm_id: spec.realm_id,
         path_restrictions: None,
         session: None,
-    }
-}
-
-/// The submitter's write check on the group path of `node`.
-fn write_check(spec: &LogicalJobSpec, node: NodeId) -> CheckPermissionsConfig {
-    CheckPermissionsConfig {
-        auth_context: submitter(spec),
-        path: group_permission_path(spec.realm_id, spec.group_id, node),
-        required_permission: Permission::WRITE,
     }
 }
 
@@ -430,12 +487,6 @@ pub(super) fn missing_label<'a>(
     })
 }
 
-/// What one paged advertisement walk handed to the planner.
-struct Scan {
-    pages: u32,
-    scanned: u64,
-}
-
 /// For a plugin task, the only node it may run on: its install's receiver, or `None` when the
 /// install is gone. `None` for an ordinary job.
 fn plugin_target(config: &RealmConfigDocument, spec: &LogicalJobSpec) -> Option<Option<NodeId>> {
@@ -471,57 +522,6 @@ fn deferral_signal(
         heartbeat_ms: fresh.map(|held| now_ms.saturating_sub(held.age_ms)),
         fits_ms,
         draining: document.map(|document| document.compute_draining),
-    }
-}
-
-/// Whether a deferred target is a candidate again in this round. Its launch goes out again
-/// without a plan, so the target passes the planner's membership, leaving and drain screening.
-#[derive(Debug, PartialEq)]
-pub struct DeferredReadyOperation {
-    round: PlanRound,
-    entry: DeferredTarget,
-}
-
-impl DeferredReadyOperation {
-    pub fn new(round: PlanRound, entry: DeferredTarget) -> Self {
-        Self { round, entry }
-    }
-
-    fn ready(&self, mut documents: BTreeMap<NodeId, NodeInfoDocument>) -> bool {
-        let (config, node_id) = (&self.round.config, self.entry.target.node_id);
-        let drained = (config.placement_entry(node_id)).is_some_and(|entry| entry.draining);
-        let offers = documents.get(&node_id).is_some_and(|document| {
-            node_kind(config, node_id).is_some() && !document.leaving && !document.compute_draining
-        });
-        if !offers || drained {
-            return false;
-        }
-        live_telemetry(&self.round.fresh, &mut documents, self.round.now_ms);
-        let signal = deferral_signal(&documents, &self.round, &self.entry);
-        let floor_ms = config.compute.catch_up_ms;
-        reconsidered(&self.entry, &signal, self.round.now_ms, floor_ms)
-    }
-}
-
-impl Operation for DeferredReadyOperation {
-    type Output = bool;
-    type Error = IoError;
-
-    /// Reads only the target's advertisement; a node that is no sync-eligible member has none.
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
-        let node_id = self.entry.target.node_id;
-        let members = self.round.config.sync_eligible_nodes();
-        if !members.is_ok_and(|members| members.contains(&node_id)) {
-            return Ok(Next::Done(false));
-        }
-        let read = ReadInfoOperation::new(vec![node_id]);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    /// An unreadable advertisement leaves the target waiting.
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        let read = result.child::<BTreeMap<NodeId, NodeInfoDocument>, NodeInfoError>()?;
-        Ok(Next::Done(self.ready(read.unwrap_or_default())))
     }
 }
 

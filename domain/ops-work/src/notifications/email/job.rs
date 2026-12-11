@@ -20,18 +20,7 @@ use crate::notifications::settings::{
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm_vault::{ReadSecretOperation, RealmSecretError};
 
-#[derive(Clone, Debug, Default, PartialEq)]
-enum EmailState {
-    #[default]
-    Config,
-    Delivery,
-    /// Sends with the cached sender of the profile revision.
-    Cached,
-    /// Opens the SMTP password for a sender built from the profile.
-    Password,
-    /// Sends with a sender built from the profile.
-    Built,
-}
+type Turn = Result<Next<DeliveryOutcome>, IoError>;
 
 /// Sends one notification email when this node's current setting has email on for its category.
 /// A permanent SMTP refusal ends the job; while no management node opens the address, the job
@@ -46,15 +35,59 @@ pub struct EmailJobOperation {
     mail: Option<OutgoingMail>,
 }
 
-type Turn = Result<Next<DeliveryOutcome>, IoError>;
-
-fn unsent() -> Turn {
-    let payload = JobResultPayload::Email { sent: false };
-    Ok(Next::Done(DeliveryOutcome::Succeeded(payload)))
+#[derive(Clone, Debug, Default, PartialEq)]
+enum EmailState {
+    #[default]
+    Config,
+    Delivery,
+    /// Sends with the cached sender of the profile revision.
+    Cached,
+    /// Opens the SMTP password for a sender built from the profile.
+    Password,
+    /// Sends with a sender built from the profile.
+    Built,
 }
 
-fn failed(error: JobError) -> Turn {
-    Ok(Next::Done(DeliveryOutcome::Failed(error)))
+impl Operation for EmailJobOperation {
+    type Output = DeliveryOutcome;
+    type Error = IoError;
+
+    fn first(&mut self) -> Turn {
+        if self.now_ms >= self.spec.notification.expires_at_ms() {
+            return unsent();
+        }
+        let realm_id = self.spec.notification.recipient.realm_id;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match self.state {
+            EmailState::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                self.configured(config)
+            }
+            EmailState::Delivery => {
+                let delivery = result.child::<Delivery, IoError>()??;
+                self.decided(delivery)
+            }
+            EmailState::Cached => match result.child::<Option<u16>, SendError>()? {
+                Err(SendError::NoSender) => self.build_sender(),
+                result => sent(result),
+            },
+            EmailState::Password => {
+                let secret = result.child::<SecretBytes, RealmSecretError>()?;
+                let secret = match secret {
+                    Ok(secret) => secret,
+                    Err(error) => return failed(JobError::retryable(error.to_string())),
+                };
+                match String::from_utf8(secret.expose().to_vec()) {
+                    Ok(password) => self.send_built(Some(password)),
+                    Err(_) => failed(JobError::permanent("the SMTP password is not UTF-8 text")),
+                }
+            }
+            EmailState::Built => sent(result.child::<Option<u16>, SendError>()?),
+        }
+    }
 }
 
 impl EmailJobOperation {
@@ -184,46 +217,13 @@ fn sent(result: Result<Option<u16>, SendError>) -> Turn {
     }
 }
 
-impl Operation for EmailJobOperation {
-    type Output = DeliveryOutcome;
-    type Error = IoError;
+fn unsent() -> Turn {
+    let payload = JobResultPayload::Email { sent: false };
+    Ok(Next::Done(DeliveryOutcome::Succeeded(payload)))
+}
 
-    fn first(&mut self) -> Turn {
-        if self.now_ms >= self.spec.notification.expires_at_ms() {
-            return unsent();
-        }
-        let realm_id = self.spec.notification.recipient.realm_id;
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match self.state {
-            EmailState::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                self.configured(config)
-            }
-            EmailState::Delivery => {
-                let delivery = result.child::<Delivery, IoError>()??;
-                self.decided(delivery)
-            }
-            EmailState::Cached => match result.child::<Option<u16>, SendError>()? {
-                Err(SendError::NoSender) => self.build_sender(),
-                result => sent(result),
-            },
-            EmailState::Password => {
-                let secret = result.child::<SecretBytes, RealmSecretError>()?;
-                let secret = match secret {
-                    Ok(secret) => secret,
-                    Err(error) => return failed(JobError::retryable(error.to_string())),
-                };
-                match String::from_utf8(secret.expose().to_vec()) {
-                    Ok(password) => self.send_built(Some(password)),
-                    Err(_) => failed(JobError::permanent("the SMTP password is not UTF-8 text")),
-                }
-            }
-            EmailState::Built => sent(result.child::<Option<u16>, SendError>()?),
-        }
-    }
+fn failed(error: JobError) -> Turn {
+    Ok(Next::Done(DeliveryOutcome::Failed(error)))
 }
 
 #[cfg(test)]

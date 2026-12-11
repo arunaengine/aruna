@@ -30,16 +30,6 @@ const MANIFEST_CHUNK: u64 = 256 * 1024;
 
 pub(super) type ManifestDigest = (ChecksumAlgorithm, Vec<u8>);
 
-#[derive(Debug, PartialEq)]
-enum ChunkStep {
-    Allowed,
-    Head,
-    Read,
-    Collect,
-    Clear,
-    Commit,
-}
-
 /// Reads the next chunk of the manifest being ingested and stores its digests with the
 /// checkpoint. Later chunks are read bound to the manifest's first observation.
 #[derive(Debug, PartialEq)]
@@ -51,6 +41,105 @@ pub(super) struct ManifestChunkOperation {
     end: u64,
     writes: Vec<(KeySpace, Key, Value)>,
     step: ChunkStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ChunkStep {
+    Allowed,
+    Head,
+    Read,
+    Collect,
+    Clear,
+    Commit,
+}
+
+impl Operation for ManifestChunkOperation {
+    type Output = StagingJobCheckpoint;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        // Every chunk, a resumed one too, reads only what the submitter may read at this path.
+        let path = source_permission_path(&self.run.spec, &self.manifest()?.source_path);
+        Ok(Next::Call(read_check_call(&self.run.spec, path)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        match self.step {
+            ChunkStep::Allowed => {
+                let allowed = (result.child::<bool, AuthorizationError>()?)
+                    .map_err(|error| PageFailure::Retry(error.to_string()))?;
+                if !allowed {
+                    return self.fail("checksum manifest read denied".to_string());
+                }
+                let manifest = self.manifest()?.clone();
+                match manifest.observation {
+                    Some(observation) => self.read(observation),
+                    None => {
+                        self.step = ChunkStep::Head;
+                        let spec = &self.run.spec;
+                        let head = HeadSourceOperation::new(HeadSourceInput {
+                            group_id: spec.group_id,
+                            connector_id: spec.connector_id,
+                            source_path: manifest.source_path,
+                        });
+                        Ok(Next::Call(IoCall::child(head)))
+                    }
+                }
+            }
+            ChunkStep::Head => match result.child::<HeadSourceResult, HeadSourceError>()? {
+                Ok(head) => self.read(head.metadata),
+                Err(error) if lasting_head(&error) => {
+                    let source = self.manifest()?.source_path.clone();
+                    let message = format!("checksum manifest unavailable: {error}");
+                    record_failure(&mut self.next, &source, "", message);
+                    self.commit()
+                }
+                // A transient failure keeps the manifest and its offset for the job's retry.
+                Err(error) => Err(PageFailure::Retry(error.to_string())),
+            },
+            ChunkStep::Read => {
+                let unchanged = |read: &ReadSourceResult, seen: &SourceMetadata| {
+                    read.metadata.compare(seen) != ObservationMatch::Changed
+                };
+                let seen = (self.observation.as_ref())
+                    .ok_or_else(|| PageFailure::Retry("no observation".to_string()))?;
+                match result.child::<ReadSourceResult, ReadSourceError>()? {
+                    Ok(read) if unchanged(&read, seen) => {
+                        self.step = ChunkStep::Collect;
+                        let collect = Effect::Job(JobEffect::Collect(read.stream));
+                        Ok(Next::Call(IoCall::Effect(Box::new(collect))))
+                    }
+                    Ok(_) | Err(ReadSourceError::Staging(StagingSourceError::ConditionFailed)) => {
+                        self.fail("the checksum manifest changed while it was read".to_string())
+                    }
+                    Err(error) if lasting_read(&error) => {
+                        self.fail(format!("checksum manifest read failed: {error}"))
+                    }
+                    Err(error) => Err(PageFailure::Retry(error.to_string())),
+                }
+            }
+            ChunkStep::Collect => {
+                let event = result.event()?;
+                let Event::Job(JobEvent::Collected(bytes)) = event else {
+                    return Err(IoError::Unexpected {
+                        expected: "the collected manifest bytes",
+                        got: event.label(),
+                    }
+                    .into());
+                };
+                self.collected(bytes.map_err(PageFailure::Retry)?)
+            }
+            ChunkStep::Clear => {
+                (result.child::<(), IoError>()?)
+                    .map_err(|error| PageFailure::Retry(error.to_string()))?;
+                self.commit()
+            }
+            ChunkStep::Commit => {
+                committed(result).map_err(PageFailure::Retry)?;
+                Ok(Next::Done(self.next.clone()))
+            }
+        }
+    }
 }
 
 impl ManifestChunkOperation {
@@ -166,95 +255,6 @@ impl ManifestChunkOperation {
             });
         }
         self.commit()
-    }
-}
-
-impl Operation for ManifestChunkOperation {
-    type Output = StagingJobCheckpoint;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        // Every chunk, a resumed one too, reads only what the submitter may read at this path.
-        let path = source_permission_path(&self.run.spec, &self.manifest()?.source_path);
-        Ok(Next::Call(read_check_call(&self.run.spec, path)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        match self.step {
-            ChunkStep::Allowed => {
-                let allowed = (result.child::<bool, AuthorizationError>()?)
-                    .map_err(|error| PageFailure::Retry(error.to_string()))?;
-                if !allowed {
-                    return self.fail("checksum manifest read denied".to_string());
-                }
-                let manifest = self.manifest()?.clone();
-                match manifest.observation {
-                    Some(observation) => self.read(observation),
-                    None => {
-                        self.step = ChunkStep::Head;
-                        let spec = &self.run.spec;
-                        let head = HeadSourceOperation::new(HeadSourceInput {
-                            group_id: spec.group_id,
-                            connector_id: spec.connector_id,
-                            source_path: manifest.source_path,
-                        });
-                        Ok(Next::Call(IoCall::child(head)))
-                    }
-                }
-            }
-            ChunkStep::Head => match result.child::<HeadSourceResult, HeadSourceError>()? {
-                Ok(head) => self.read(head.metadata),
-                Err(error) if lasting_head(&error) => {
-                    let source = self.manifest()?.source_path.clone();
-                    let message = format!("checksum manifest unavailable: {error}");
-                    record_failure(&mut self.next, &source, "", message);
-                    self.commit()
-                }
-                // A transient failure keeps the manifest and its offset for the job's retry.
-                Err(error) => Err(PageFailure::Retry(error.to_string())),
-            },
-            ChunkStep::Read => {
-                let unchanged = |read: &ReadSourceResult, seen: &SourceMetadata| {
-                    read.metadata.compare(seen) != ObservationMatch::Changed
-                };
-                let seen = (self.observation.as_ref())
-                    .ok_or_else(|| PageFailure::Retry("no observation".to_string()))?;
-                match result.child::<ReadSourceResult, ReadSourceError>()? {
-                    Ok(read) if unchanged(&read, seen) => {
-                        self.step = ChunkStep::Collect;
-                        let collect = Effect::Job(JobEffect::Collect(read.stream));
-                        Ok(Next::Call(IoCall::Effect(Box::new(collect))))
-                    }
-                    Ok(_) | Err(ReadSourceError::Staging(StagingSourceError::ConditionFailed)) => {
-                        self.fail("the checksum manifest changed while it was read".to_string())
-                    }
-                    Err(error) if lasting_read(&error) => {
-                        self.fail(format!("checksum manifest read failed: {error}"))
-                    }
-                    Err(error) => Err(PageFailure::Retry(error.to_string())),
-                }
-            }
-            ChunkStep::Collect => {
-                let event = result.event()?;
-                let Event::Job(JobEvent::Collected(bytes)) = event else {
-                    return Err(IoError::Unexpected {
-                        expected: "the collected manifest bytes",
-                        got: event.label(),
-                    }
-                    .into());
-                };
-                self.collected(bytes.map_err(PageFailure::Retry)?)
-            }
-            ChunkStep::Clear => {
-                (result.child::<(), IoError>()?)
-                    .map_err(|error| PageFailure::Retry(error.to_string()))?;
-                self.commit()
-            }
-            ChunkStep::Commit => {
-                committed(result).map_err(PageFailure::Retry)?;
-                Ok(Next::Done(self.next.clone()))
-            }
-        }
     }
 }
 

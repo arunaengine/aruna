@@ -81,6 +81,30 @@ pub struct PruneDueOperation {
 
 type DueNext = Result<Next<DueJobs>, PruneError>;
 
+impl Operation for PruneDueOperation {
+    type Output = DueJobs;
+    type Error = PruneError;
+
+    fn first(&mut self) -> DueNext {
+        Ok(Next::Call(self.page(self.last.clone())))
+    }
+
+    fn next(&mut self, result: IoResult) -> DueNext {
+        if let Some(job_id) = self.reading.take() {
+            let record = result.child::<Option<JobRecord>, JobMutationError>()??;
+            if let Some(record) = record {
+                self.due.push((job_id, record.payload));
+            }
+            return self.next_row();
+        }
+        let (mut rows, next) = result.child::<SchedulePage, JobMutationError>()??;
+        rows.reverse();
+        self.rows = rows;
+        self.next_page = next;
+        self.next_row()
+    }
+}
+
 impl PruneDueOperation {
     /// Starts after the index row `after`, or at the first row.
     pub fn new(now_ms: u64, page_size: usize, after: Option<Key>) -> Self {
@@ -131,44 +155,6 @@ impl PruneDueOperation {
     }
 }
 
-impl Operation for PruneDueOperation {
-    type Output = DueJobs;
-    type Error = PruneError;
-
-    fn first(&mut self) -> DueNext {
-        Ok(Next::Call(self.page(self.last.clone())))
-    }
-
-    fn next(&mut self, result: IoResult) -> DueNext {
-        if let Some(job_id) = self.reading.take() {
-            let record = result.child::<Option<JobRecord>, JobMutationError>()??;
-            if let Some(record) = record {
-                self.due.push((job_id, record.payload));
-            }
-            return self.next_row();
-        }
-        let (mut rows, next) = result.child::<SchedulePage, JobMutationError>()??;
-        rows.reverse();
-        self.rows = rows;
-        self.next_page = next;
-        self.next_row()
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum PruneStep {
-    /// A job whose reservation is not released yet stays, so its terminal settlement can finish.
-    Held,
-    Page,
-    Record(Key),
-    Cleanup(Box<JobRecord>),
-    Entries(Box<JobRecord>),
-    Staging(Box<JobRecord>),
-    Tombstone(Box<JobRecord>),
-    Artifact(Box<JobRecord>),
-    Deletes,
-}
-
 /// Deletes one bounded batch of expired jobs and their rows. Jobs in `kept` stay for now, as
 /// does the fence state a queued cleanup still needs after the retention ended.
 #[derive(Debug, PartialEq)]
@@ -186,19 +172,87 @@ pub struct PruneJobsOperation {
     step: PruneStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum PruneStep {
+    /// A job whose reservation is not released yet stays, so its terminal settlement can finish.
+    Held,
+    Page,
+    Record(Key),
+    Cleanup(Box<JobRecord>),
+    Entries(Box<JobRecord>),
+    Staging(Box<JobRecord>),
+    Tombstone(Box<JobRecord>),
+    Artifact(Box<JobRecord>),
+    Deletes,
+}
+
 type PruneNext = Result<Next<JobPruneOutcome>, PruneError>;
 
-/// The hidden blob of an export job's artifact, if it has one.
-fn artifact_key(record: &JobRecord) -> Result<Option<HiddenBlobKey>, PruneError> {
-    let Some(JobResultPayload::ExportRoCrate(result)) = &record.result else {
-        return Ok(None);
-    };
-    let Some(artifact) = &result.artifact else {
-        return Ok(None);
-    };
-    HiddenBlobKey::try_from(&artifact.location)
-        .map(Some)
-        .map_err(|error| PruneError(error.to_string()))
+impl Operation for PruneJobsOperation {
+    type Output = JobPruneOutcome;
+    type Error = PruneError;
+
+    fn first(&mut self) -> PruneNext {
+        self.call(PruneStep::Held, IoCall::child(HeldReservations::all()))
+    }
+
+    fn next(&mut self, result: IoResult) -> PruneNext {
+        match std::mem::replace(&mut self.step, PruneStep::Page) {
+            PruneStep::Held => {
+                let held = result.child::<Vec<JobReservationRecord>, LifecycleError>()?;
+                let held = held.map_err(|error| PruneError(error.to_string()))?;
+                self.kept
+                    .extend(held.iter().map(|reservation| reservation.job_id));
+                let after = self.next_page.take();
+                self.page(after)
+            }
+            PruneStep::Page => {
+                let (mut rows, next) = result.child::<SchedulePage, JobMutationError>()??;
+                if rows.is_empty() {
+                    return self.finish();
+                }
+                rows.reverse();
+                self.rows = rows;
+                self.next_page = next;
+                self.next_row()
+            }
+            PruneStep::Record(key) => {
+                let record = result.child::<Option<JobRecord>, JobMutationError>()??;
+                self.record_read(key, record)
+            }
+            PruneStep::Cleanup(record) => {
+                let cleanup = result.child::<Option<JobRecord>, JobMutationError>()??;
+                if cleanup.is_some_and(|cleanup| !cleanup.state.is_terminal()) {
+                    return self.next_row();
+                }
+                self.cleanup_clear(record)
+            }
+            PruneStep::Entries(record) => {
+                let deletes = result.child::<(JobDeletes, bool), JobMutationError>()??;
+                self.deletes_read(deletes, record, Self::entries_gone)
+            }
+            PruneStep::Staging(record) => {
+                let deletes = result.child::<(JobDeletes, bool), JobMutationError>()??;
+                self.deletes_read(deletes, record, Self::staging_gone)
+            }
+            PruneStep::Tombstone(record) => {
+                result.child::<(), JobMutationError>()??;
+                self.delete_artifact(record)
+            }
+            PruneStep::Artifact(record) => match result.blob()? {
+                BlobEvent::HiddenDeleted => self.record_gone(record),
+                BlobEvent::Error(error) => Err(PruneError(error.to_string())),
+                other => Err(PruneError(format!(
+                    "unexpected hidden artifact delete event: {}",
+                    other.label()
+                ))),
+            },
+            PruneStep::Deletes => {
+                result.child::<(), JobMutationError>()??;
+                Ok(Next::Done(std::mem::take(&mut self.outcome)))
+            }
+        }
+    }
 }
 
 impl PruneJobsOperation {
@@ -366,84 +420,11 @@ impl PruneJobsOperation {
     }
 }
 
-impl Operation for PruneJobsOperation {
-    type Output = JobPruneOutcome;
-    type Error = PruneError;
-
-    fn first(&mut self) -> PruneNext {
-        self.call(PruneStep::Held, IoCall::child(HeldReservations::all()))
-    }
-
-    fn next(&mut self, result: IoResult) -> PruneNext {
-        match std::mem::replace(&mut self.step, PruneStep::Page) {
-            PruneStep::Held => {
-                let held = result.child::<Vec<JobReservationRecord>, LifecycleError>()?;
-                let held = held.map_err(|error| PruneError(error.to_string()))?;
-                self.kept
-                    .extend(held.iter().map(|reservation| reservation.job_id));
-                let after = self.next_page.take();
-                self.page(after)
-            }
-            PruneStep::Page => {
-                let (mut rows, next) = result.child::<SchedulePage, JobMutationError>()??;
-                if rows.is_empty() {
-                    return self.finish();
-                }
-                rows.reverse();
-                self.rows = rows;
-                self.next_page = next;
-                self.next_row()
-            }
-            PruneStep::Record(key) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()??;
-                self.record_read(key, record)
-            }
-            PruneStep::Cleanup(record) => {
-                let cleanup = result.child::<Option<JobRecord>, JobMutationError>()??;
-                if cleanup.is_some_and(|cleanup| !cleanup.state.is_terminal()) {
-                    return self.next_row();
-                }
-                self.cleanup_clear(record)
-            }
-            PruneStep::Entries(record) => {
-                let deletes = result.child::<(JobDeletes, bool), JobMutationError>()??;
-                self.deletes_read(deletes, record, Self::entries_gone)
-            }
-            PruneStep::Staging(record) => {
-                let deletes = result.child::<(JobDeletes, bool), JobMutationError>()??;
-                self.deletes_read(deletes, record, Self::staging_gone)
-            }
-            PruneStep::Tombstone(record) => {
-                result.child::<(), JobMutationError>()??;
-                self.delete_artifact(record)
-            }
-            PruneStep::Artifact(record) => match result.blob()? {
-                BlobEvent::HiddenDeleted => self.record_gone(record),
-                BlobEvent::Error(error) => Err(PruneError(error.to_string())),
-                other => Err(PruneError(format!(
-                    "unexpected hidden artifact delete event: {}",
-                    other.label()
-                ))),
-            },
-            PruneStep::Deletes => {
-                result.child::<(), JobMutationError>()??;
-                Ok(Next::Done(std::mem::take(&mut self.outcome)))
-            }
-        }
-    }
-}
-
 /// Moves the prune timer up to the earliest `prune/` entry. An unreadable index leaves the timer
 /// as it is, and the timer call itself is best effort.
 #[derive(Debug, PartialEq)]
 pub struct PruneTimerOperation {
     now_ms: u64,
-}
-
-impl PruneTimerOperation {
-    pub fn new(now_ms: u64) -> Self {
-        Self { now_ms }
-    }
 }
 
 impl Operation for PruneTimerOperation {
@@ -473,6 +454,25 @@ impl Operation for PruneTimerOperation {
             calls: vec![IoCall::Effect(Box::new(timer))],
         })
     }
+}
+
+impl PruneTimerOperation {
+    pub fn new(now_ms: u64) -> Self {
+        Self { now_ms }
+    }
+}
+
+/// The hidden blob of an export job's artifact, if it has one.
+fn artifact_key(record: &JobRecord) -> Result<Option<HiddenBlobKey>, PruneError> {
+    let Some(JobResultPayload::ExportRoCrate(result)) = &record.result else {
+        return Ok(None);
+    };
+    let Some(artifact) = &result.artifact else {
+        return Ok(None);
+    };
+    HiddenBlobKey::try_from(&artifact.location)
+        .map(Some)
+        .map_err(|error| PruneError(error.to_string()))
 }
 
 #[cfg(test)]

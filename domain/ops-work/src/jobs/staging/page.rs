@@ -56,19 +56,6 @@ pub(super) type PageFiles = (
     Vec<(KeySpace, Key)>,
 );
 
-#[derive(Debug, PartialEq)]
-enum ImportStep {
-    Bucket,
-    Authority,
-    Rules,
-    Head,
-    Mirrors,
-    Resolve,
-    Prepare,
-    Turns,
-    Commit,
-}
-
 /// Registers a page's files as references with listing metadata, in one transaction with the
 /// checkpoint. Files a listing gives no size for are read with one HEAD each.
 #[derive(Debug, PartialEq)]
@@ -90,6 +77,114 @@ pub(super) struct ImportPageOperation {
     input: Option<PageImportInput>,
     now_ms: u64,
     step: ImportStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum ImportStep {
+    Bucket,
+    Authority,
+    Rules,
+    Head,
+    Mirrors,
+    Resolve,
+    Prepare,
+    Turns,
+    Commit,
+}
+
+impl Operation for ImportPageOperation {
+    type Output = StagingJobCheckpoint;
+    type Error = PageFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        Ok(Next::Call(self.run.bucket_call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        match self.step {
+            ImportStep::Bucket => {
+                let bucket = pinned(&self.run.spec, result)?;
+                let authority = bucket.distribution.as_ref().map(authority_call);
+                self.bucket = Some(bucket);
+                match authority {
+                    Some(call) => {
+                        self.step = ImportStep::Authority;
+                        Ok(Next::Call(call))
+                    }
+                    None => Ok(self.rules_step()),
+                }
+            }
+            ImportStep::Authority => {
+                let [record, fence] = values::<2>(result)?;
+                let bucket = self.bucket.as_ref().ok_or(lost("bucket"))?;
+                let binding = bucket.distribution.as_ref().ok_or(lost("binding"))?;
+                let files = std::mem::take(&mut self.files).into();
+                let (files, ranges) =
+                    own_files(binding, files, record.as_deref(), fence.as_deref())?;
+                self.files = files.into();
+                self.ranges = ranges;
+                Ok(self.rules_step())
+            }
+            ImportStep::Rules => {
+                // The submitter's rules are collected once and decide every file in memory.
+                self.rules = Some(rules_result(result).map_err(PageFailure::Retry)?);
+                self.next_file()
+            }
+            ImportStep::Head => self.headed(result),
+            ImportStep::Mirrors => {
+                let page = result.child::<MirroredPage, PageFailure>()??;
+                self.next = page.next;
+                self.kept = page.entries;
+                self.mirror_connectors = page.connectors;
+                self.resolve()
+            }
+            ImportStep::Resolve => {
+                let resolved = result.child::<ResolvedSourceConnector, SourceResolutionError>()?;
+                match resolved {
+                    Ok(resolved) => {
+                        self.source = Some((resolved.connector, resolved.secret_fingerprint));
+                        self.prepare()
+                    }
+                    Err(error) if lasting_resolution(&error) => {
+                        Err(PageFailure::Permanent(error.to_string()))
+                    }
+                    Err(error) => Err(PageFailure::Retry(error.to_string())),
+                }
+            }
+            ImportStep::Prepare => {
+                // A failed preparation only costs time.
+                let prepared = result.child::<PreparedRows, PageImportError>()?.ok();
+                let input = self.input.take().ok_or(lost("input"))?;
+                self.step = ImportStep::Turns;
+                let lane = self.place.lane.then(|| lane_turn(self.run.job_id));
+                let turns = std::mem::take(&mut self.ranges);
+                let page = PageTurnsOperation::new(input, turns, lane, prepared);
+                Ok(Next::Call(IoCall::child(page)))
+            }
+            ImportStep::Turns => {
+                let page = result.child::<Result<PageImportResult, PageImportError>, IoError>()?;
+                match page.map_err(|error| PageFailure::Retry(error.to_string()))? {
+                    Ok(imported) => Ok(Next::Done(imported.checkpoint)),
+                    Err(
+                        error @ (PageImportError::BucketChanged | PageImportError::TooManyBytes(_)),
+                    ) => Err(PageFailure::Permanent(error.to_string())),
+                    Err(error @ PageImportError::Storage(StorageError::TransactionConflict)) => {
+                        Err(PageFailure::Conflict(error.to_string()))
+                    }
+                    // A changed connector or a lost claim replays the page from its cursor.
+                    Err(error) => Err(PageFailure::Retry(error.to_string())),
+                }
+            }
+            ImportStep::Commit => {
+                committed(result).map_err(PageFailure::Retry)?;
+                Ok(Next::Done(self.next.clone()))
+            }
+        }
+    }
 }
 
 impl ImportPageOperation {
@@ -274,106 +369,6 @@ impl ImportPageOperation {
     }
 }
 
-/// A state a step needs was not left by the step before it.
-fn lost(what: &'static str) -> PageFailure {
-    PageFailure::Retry(format!("the page lost its {what}"))
-}
-
-impl Operation for ImportPageOperation {
-    type Output = StagingJobCheckpoint;
-    type Error = PageFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        Ok(Next::Call(self.run.bucket_call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        match self.step {
-            ImportStep::Bucket => {
-                let bucket = pinned(&self.run.spec, result)?;
-                let authority = bucket.distribution.as_ref().map(authority_call);
-                self.bucket = Some(bucket);
-                match authority {
-                    Some(call) => {
-                        self.step = ImportStep::Authority;
-                        Ok(Next::Call(call))
-                    }
-                    None => Ok(self.rules_step()),
-                }
-            }
-            ImportStep::Authority => {
-                let [record, fence] = values::<2>(result)?;
-                let bucket = self.bucket.as_ref().ok_or(lost("bucket"))?;
-                let binding = bucket.distribution.as_ref().ok_or(lost("binding"))?;
-                let files = std::mem::take(&mut self.files).into();
-                let (files, ranges) =
-                    own_files(binding, files, record.as_deref(), fence.as_deref())?;
-                self.files = files.into();
-                self.ranges = ranges;
-                Ok(self.rules_step())
-            }
-            ImportStep::Rules => {
-                // The submitter's rules are collected once and decide every file in memory.
-                self.rules = Some(rules_result(result).map_err(PageFailure::Retry)?);
-                self.next_file()
-            }
-            ImportStep::Head => self.headed(result),
-            ImportStep::Mirrors => {
-                let page = result.child::<MirroredPage, PageFailure>()??;
-                self.next = page.next;
-                self.kept = page.entries;
-                self.mirror_connectors = page.connectors;
-                self.resolve()
-            }
-            ImportStep::Resolve => {
-                let resolved = result.child::<ResolvedSourceConnector, SourceResolutionError>()?;
-                match resolved {
-                    Ok(resolved) => {
-                        self.source = Some((resolved.connector, resolved.secret_fingerprint));
-                        self.prepare()
-                    }
-                    Err(error) if lasting_resolution(&error) => {
-                        Err(PageFailure::Permanent(error.to_string()))
-                    }
-                    Err(error) => Err(PageFailure::Retry(error.to_string())),
-                }
-            }
-            ImportStep::Prepare => {
-                // A failed preparation only costs time.
-                let prepared = result.child::<PreparedRows, PageImportError>()?.ok();
-                let input = self.input.take().ok_or(lost("input"))?;
-                self.step = ImportStep::Turns;
-                let lane = self.place.lane.then(|| lane_turn(self.run.job_id));
-                let turns = std::mem::take(&mut self.ranges);
-                let page = PageTurnsOperation::new(input, turns, lane, prepared);
-                Ok(Next::Call(IoCall::child(page)))
-            }
-            ImportStep::Turns => {
-                let page = result.child::<Result<PageImportResult, PageImportError>, IoError>()?;
-                match page.map_err(|error| PageFailure::Retry(error.to_string()))? {
-                    Ok(imported) => Ok(Next::Done(imported.checkpoint)),
-                    Err(
-                        error @ (PageImportError::BucketChanged | PageImportError::TooManyBytes(_)),
-                    ) => Err(PageFailure::Permanent(error.to_string())),
-                    Err(error @ PageImportError::Storage(StorageError::TransactionConflict)) => {
-                        Err(PageFailure::Conflict(error.to_string()))
-                    }
-                    // A changed connector or a lost claim replays the page from its cursor.
-                    Err(error) => Err(PageFailure::Retry(error.to_string())),
-                }
-            }
-            ImportStep::Commit => {
-                committed(result).map_err(PageFailure::Retry)?;
-                Ok(Next::Done(self.next.clone()))
-            }
-        }
-    }
-}
-
 /// How the attempts inside one set of range turns ended.
 #[derive(Debug, PartialEq)]
 pub(super) struct AttemptsEnd {
@@ -391,6 +386,32 @@ pub(super) struct PageTurnsOperation {
     lane: Option<(Ulid, Ulid)>,
     prepared: Option<PreparedRows>,
     attempts: u32,
+}
+
+impl Operation for PageTurnsOperation {
+    type Output = Result<PageImportResult, PageImportError>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
+        Ok(Next::Call(self.attempts_call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, IoError> {
+        let end = turns_result::<AttemptsEnd, IoError>(result)??;
+        self.attempts = end.attempts;
+        match (end.result, self.set_id) {
+            // A range split or merged meanwhile: the page runs again in the turns of the new ones.
+            (Err(PageImportError::RangesMoved(moved)), Some(set_id))
+                if self.attempts < PAGE_ATTEMPTS =>
+            {
+                self.ranges = moved.iter().map(|range| (set_id, *range)).collect();
+                self.input.ranges = Some(moved);
+                self.attempts += 1;
+                Ok(Next::Call(self.attempts_call()))
+            }
+            (result, _) => Ok(Next::Done(result)),
+        }
+    }
 }
 
 impl PageTurnsOperation {
@@ -426,32 +447,6 @@ impl PageTurnsOperation {
     }
 }
 
-impl Operation for PageTurnsOperation {
-    type Output = Result<PageImportResult, PageImportError>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
-        Ok(Next::Call(self.attempts_call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, IoError> {
-        let end = turns_result::<AttemptsEnd, IoError>(result)??;
-        self.attempts = end.attempts;
-        match (end.result, self.set_id) {
-            // A range split or merged meanwhile: the page runs again in the turns of the new ones.
-            (Err(PageImportError::RangesMoved(moved)), Some(set_id))
-                if self.attempts < PAGE_ATTEMPTS =>
-            {
-                self.ranges = moved.iter().map(|range| (set_id, *range)).collect();
-                self.input.ranges = Some(moved);
-                self.attempts += 1;
-                Ok(Next::Call(self.attempts_call()))
-            }
-            (result, _) => Ok(Next::Done(result)),
-        }
-    }
-}
-
 /// Runs page transactions while their commits conflict, each a new transaction that checks every
 /// guard again, at most [`PAGE_ATTEMPTS`] counted across the page's turns.
 #[derive(Debug, PartialEq)]
@@ -461,20 +456,6 @@ struct PageAttemptsOperation {
     attempts: u32,
     pausing: bool,
     last: Option<PageImportError>,
-}
-
-impl PageAttemptsOperation {
-    fn attempt(&mut self) -> Next<AttemptsEnd> {
-        let page = PageImportOperation::new(self.input.clone()).with_prepared(self.prepared.take());
-        Next::Call(IoCall::child(page))
-    }
-
-    fn end(&self, result: Result<PageImportResult, PageImportError>) -> Next<AttemptsEnd> {
-        Next::Done(AttemptsEnd {
-            attempts: self.attempts,
-            result,
-        })
-    }
 }
 
 impl Operation for PageAttemptsOperation {
@@ -516,19 +497,18 @@ impl Operation for PageAttemptsOperation {
     }
 }
 
-fn conflict() -> PageImportError {
-    PageImportError::Storage(StorageError::TransactionConflict)
-}
+impl PageAttemptsOperation {
+    fn attempt(&mut self) -> Next<AttemptsEnd> {
+        let page = PageImportOperation::new(self.input.clone()).with_prepared(self.prepared.take());
+        Next::Call(IoCall::child(page))
+    }
 
-#[derive(Debug, PartialEq)]
-enum SnapshotStep {
-    Bucket,
-    Authority,
-    Stops,
-    Stage,
-    Moved(String),
-    Reported,
-    Commit,
+    fn end(&self, result: Result<PageImportResult, PageImportError>) -> Next<AttemptsEnd> {
+        Next::Done(AttemptsEnd {
+            attempts: self.attempts,
+            result,
+        })
+    }
 }
 
 /// Copies a page's files one by one; the page's checkpoint follows its last file, and a replayed
@@ -546,68 +526,15 @@ pub(super) struct SnapshotPageOperation {
     step: SnapshotStep,
 }
 
-impl SnapshotPageOperation {
-    pub(super) fn new(
-        run: StagingRun,
-        checkpoint: StagingJobCheckpoint,
-        next: StagingJobCheckpoint,
-        (files, writes, deletes): PageFiles,
-    ) -> Self {
-        Self {
-            run,
-            checkpoint,
-            next,
-            files: files.into(),
-            current: None,
-            writes,
-            deletes,
-            bucket: None,
-            step: SnapshotStep::Bucket,
-        }
-    }
-
-    fn next_file(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        if self.files.is_empty() {
-            self.step = SnapshotStep::Commit;
-            let (writes, deletes) = (
-                std::mem::take(&mut self.writes),
-                std::mem::take(&mut self.deletes),
-            );
-            let call = (self.run)
-                .commit_call(None, &self.next, writes, deletes)
-                .map_err(PageFailure::Retry)?;
-            return Ok(Next::Call(call));
-        }
-        self.step = SnapshotStep::Stops;
-        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(
-            JobEffect::Stops,
-        )))))
-    }
-
-    fn stage(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        let mut file = self.files.pop_front().ok_or(lost("file"))?;
-        self.next.current_path = Some(file.source_path.clone());
-        let expected = (std::mem::take(&mut file.manifest).into_iter())
-            .map(|(algorithm, digest)| ExpectedChecksum { algorithm, digest })
-            .collect();
-        let paths = (file.source_path.clone(), file.target_key.clone());
-        let index = self.next.items_current;
-        self.current = Some(file);
-        self.step = SnapshotStep::Stage;
-        let stage = StageItemOperation::new(self.run.clone(), paths, expected, index);
-        Ok(Next::Call(IoCall::child(stage)))
-    }
-
-    /// The file is settled: shows the progress, then goes on with the next one.
-    fn report(&mut self) -> Next<StagingJobCheckpoint> {
-        self.step = SnapshotStep::Reported;
-        let report = JobReport {
-            current: Some(self.next.items_current),
-            ..JobReport::default()
-        };
-        let report = Effect::Job(JobEffect::Report(report));
-        Next::Call(IoCall::Effect(Box::new(report)))
-    }
+#[derive(Debug, PartialEq)]
+enum SnapshotStep {
+    Bucket,
+    Authority,
+    Stops,
+    Stage,
+    Moved(String),
+    Reported,
+    Commit,
 }
 
 impl Operation for SnapshotPageOperation {
@@ -698,6 +625,79 @@ impl Operation for SnapshotPageOperation {
             }
         }
     }
+}
+
+impl SnapshotPageOperation {
+    pub(super) fn new(
+        run: StagingRun,
+        checkpoint: StagingJobCheckpoint,
+        next: StagingJobCheckpoint,
+        (files, writes, deletes): PageFiles,
+    ) -> Self {
+        Self {
+            run,
+            checkpoint,
+            next,
+            files: files.into(),
+            current: None,
+            writes,
+            deletes,
+            bucket: None,
+            step: SnapshotStep::Bucket,
+        }
+    }
+
+    fn next_file(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        if self.files.is_empty() {
+            self.step = SnapshotStep::Commit;
+            let (writes, deletes) = (
+                std::mem::take(&mut self.writes),
+                std::mem::take(&mut self.deletes),
+            );
+            let call = (self.run)
+                .commit_call(None, &self.next, writes, deletes)
+                .map_err(PageFailure::Retry)?;
+            return Ok(Next::Call(call));
+        }
+        self.step = SnapshotStep::Stops;
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(
+            JobEffect::Stops,
+        )))))
+    }
+
+    fn stage(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        let mut file = self.files.pop_front().ok_or(lost("file"))?;
+        self.next.current_path = Some(file.source_path.clone());
+        let expected = (std::mem::take(&mut file.manifest).into_iter())
+            .map(|(algorithm, digest)| ExpectedChecksum { algorithm, digest })
+            .collect();
+        let paths = (file.source_path.clone(), file.target_key.clone());
+        let index = self.next.items_current;
+        self.current = Some(file);
+        self.step = SnapshotStep::Stage;
+        let stage = StageItemOperation::new(self.run.clone(), paths, expected, index);
+        Ok(Next::Call(IoCall::child(stage)))
+    }
+
+    /// The file is settled: shows the progress, then goes on with the next one.
+    fn report(&mut self) -> Next<StagingJobCheckpoint> {
+        self.step = SnapshotStep::Reported;
+        let report = JobReport {
+            current: Some(self.next.items_current),
+            ..JobReport::default()
+        };
+        let report = Effect::Job(JobEffect::Report(report));
+        Next::Call(IoCall::Effect(Box::new(report)))
+    }
+}
+
+/// A state a step needs was not left by the step before it.
+fn lost(what: &'static str) -> PageFailure {
+    PageFailure::Retry(format!("the page lost its {what}"))
+}
+
+fn conflict() -> PageImportError {
+    PageImportError::Storage(StorageError::TransactionConflict)
 }
 
 #[cfg(test)]

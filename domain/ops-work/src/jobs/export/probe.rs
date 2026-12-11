@@ -29,35 +29,6 @@ pub struct Probed {
     pub aliases: AliasState,
 }
 
-/// What the candidates of the running entity showed so far.
-#[derive(Debug, Default, PartialEq)]
-struct Findings {
-    denied: bool,
-    missing: bool,
-    offline: bool,
-    corrupt: bool,
-    unheld: Option<String>,
-}
-
-impl Findings {
-    fn note(&mut self, status: OpenStatus, candidate: Option<&ExportCandidate>) {
-        match status {
-            OpenStatus::Denied => self.denied = true,
-            OpenStatus::NotHolder => self.unheld = local_bucket(candidate),
-            OpenStatus::Missing => self.missing = true,
-            OpenStatus::Offline => self.offline = true,
-            OpenStatus::Corrupt => self.corrupt = true,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ProbeStep {
-    Stops,
-    Open,
-    Extend(ProbedEntry),
-}
-
 /// Finds the first candidate of each open entity that can be read. An entity without one is left
 /// out, unless a corrupt copy or a missing bucket key must fail the export.
 #[derive(Debug, PartialEq)]
@@ -74,7 +45,59 @@ pub struct ProbeSourcesOperation {
     step: ProbeStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum ProbeStep {
+    Stops,
+    Open,
+    Extend(ProbedEntry),
+}
+
 type ProbeTurn = Result<Next<Probed>, ExportFailure>;
+
+impl Operation for ProbeSourcesOperation {
+    type Output = Probed;
+    type Error = ExportFailure;
+
+    fn first(&mut self) -> ProbeTurn {
+        self.next_entity()
+    }
+
+    fn next(&mut self, result: IoResult) -> ProbeTurn {
+        match std::mem::replace(&mut self.step, ProbeStep::Open) {
+            ProbeStep::Stops => {
+                if let Some(stopped) = stop_failure(stops_of(result)?) {
+                    return Err(stopped);
+                }
+                let candidate = self.candidates[self.position].clone();
+                let open = OpenCandidateOperation::new(self.scope.clone(), candidate, true);
+                self.step = ProbeStep::Open;
+                Ok(Next::Call(IoCall::child(open)))
+            }
+            ProbeStep::Open => match result.child::<CandidateOpen, ExportFailure>()?? {
+                CandidateOpen::Opened(BaoReadOutput::Metadata { size, blake3, .. }) => {
+                    self.opened(size, blake3)
+                }
+                CandidateOpen::Opened(BaoReadOutput::Stream { .. } | BaoReadOutput::Authorized) => {
+                    Err(ExportFailure::Retryable(
+                        "source probe unexpectedly returned no metadata".to_string(),
+                    ))
+                }
+                CandidateOpen::Status(status) => {
+                    let candidate = self.candidates.get(self.position);
+                    self.findings.note(status, candidate);
+                    self.position += 1;
+                    self.next_candidate()
+                }
+            },
+            ProbeStep::Extend(entry) => {
+                let found = result.child::<HashFound, ExportFailure>()??;
+                self.entities[self.index].candidates = found.candidates;
+                self.aliases = found.aliases;
+                self.select(entry)
+            }
+        }
+    }
+}
 
 impl ProbeSourcesOperation {
     pub fn new(
@@ -194,47 +217,24 @@ impl ProbeSourcesOperation {
     }
 }
 
-impl Operation for ProbeSourcesOperation {
-    type Output = Probed;
-    type Error = ExportFailure;
+/// What the candidates of the running entity showed so far.
+#[derive(Debug, Default, PartialEq)]
+struct Findings {
+    denied: bool,
+    missing: bool,
+    offline: bool,
+    corrupt: bool,
+    unheld: Option<String>,
+}
 
-    fn first(&mut self) -> ProbeTurn {
-        self.next_entity()
-    }
-
-    fn next(&mut self, result: IoResult) -> ProbeTurn {
-        match std::mem::replace(&mut self.step, ProbeStep::Open) {
-            ProbeStep::Stops => {
-                if let Some(stopped) = stop_failure(stops_of(result)?) {
-                    return Err(stopped);
-                }
-                let candidate = self.candidates[self.position].clone();
-                let open = OpenCandidateOperation::new(self.scope.clone(), candidate, true);
-                self.step = ProbeStep::Open;
-                Ok(Next::Call(IoCall::child(open)))
-            }
-            ProbeStep::Open => match result.child::<CandidateOpen, ExportFailure>()?? {
-                CandidateOpen::Opened(BaoReadOutput::Metadata { size, blake3, .. }) => {
-                    self.opened(size, blake3)
-                }
-                CandidateOpen::Opened(BaoReadOutput::Stream { .. } | BaoReadOutput::Authorized) => {
-                    Err(ExportFailure::Retryable(
-                        "source probe unexpectedly returned no metadata".to_string(),
-                    ))
-                }
-                CandidateOpen::Status(status) => {
-                    let candidate = self.candidates.get(self.position);
-                    self.findings.note(status, candidate);
-                    self.position += 1;
-                    self.next_candidate()
-                }
-            },
-            ProbeStep::Extend(entry) => {
-                let found = result.child::<HashFound, ExportFailure>()??;
-                self.entities[self.index].candidates = found.candidates;
-                self.aliases = found.aliases;
-                self.select(entry)
-            }
+impl Findings {
+    fn note(&mut self, status: OpenStatus, candidate: Option<&ExportCandidate>) {
+        match status {
+            OpenStatus::Denied => self.denied = true,
+            OpenStatus::NotHolder => self.unheld = local_bucket(candidate),
+            OpenStatus::Missing => self.missing = true,
+            OpenStatus::Offline => self.offline = true,
+            OpenStatus::Corrupt => self.corrupt = true,
         }
     }
 }

@@ -35,6 +35,8 @@ const BACKOFF_CAP_MS: u64 = 30 * 60_000;
 /// How long one management node may take to open a setting secret.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
+type Turn = Result<Next<Delivery>, IoError>;
+
 /// The current setting with its secret opened when it is on.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SettingWinner {
@@ -57,14 +59,6 @@ pub fn managers(config: &RealmConfigDocument) -> Vec<NodeId> {
         .filter(|node| node.kind == RealmNodeKind::Management)
         .filter_map(|node| node.node_id.parse::<NodeId>().ok())
         .collect()
-}
-
-/// The next delay while no management node opens a secret: it starts at `BACKOFF_START_MS` and
-/// doubles up to `BACKOFF_CAP_MS`.
-fn next_delay(previous_ms: Option<u64>) -> u64 {
-    previous_ms.map_or(BACKOFF_START_MS, |delay| {
-        delay.saturating_mul(2).min(BACKOFF_CAP_MS)
-    })
 }
 
 /// What a delivery attempt does.
@@ -108,24 +102,6 @@ pub fn delivery_outcome(result: Result<DeliveryOutcome, IoError>) -> JobRunOutco
     }
 }
 
-/// Where the delivery decision waits.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum DeliveryState {
-    #[default]
-    Setting,
-    /// Reads the stored delay; `failed` names a failure that sets the next one.
-    Backoff { failed: Option<&'static str> },
-    /// Stores the next delay, then waits with `reason`.
-    Fail { until_ms: u64, reason: &'static str },
-    /// Asks `managers[asked]` to open the secret of `target`.
-    Open {
-        target: DocumentTarget,
-        asked: usize,
-    },
-    /// Clears the delay, then sends with `secret`.
-    Clear { secret: SecretBytes },
-}
-
 /// Decides one delivery from this node's current setting: when it is on, the managers are asked
 /// in config order to open its secret. `managers` is `None` when the realm config could not be
 /// read, which counts as no answer; while none answers, the stored delay grows.
@@ -144,7 +120,86 @@ pub struct DeliveryOperation {
     stored: Option<StoredBackoff>,
 }
 
-type Turn = Result<Next<Delivery>, IoError>;
+/// Where the delivery decision waits.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum DeliveryState {
+    #[default]
+    Setting,
+    /// Reads the stored delay; `failed` names a failure that sets the next one.
+    Backoff { failed: Option<&'static str> },
+    /// Stores the next delay, then waits with `reason`.
+    Fail { until_ms: u64, reason: &'static str },
+    /// Asks `managers[asked]` to open the secret of `target`.
+    Open {
+        target: DocumentTarget,
+        asked: usize,
+    },
+    /// Clears the delay, then sends with `secret`.
+    Clear { secret: SecretBytes },
+}
+
+impl Operation for DeliveryOperation {
+    type Output = Delivery;
+    type Error = IoError;
+
+    fn first(&mut self) -> Turn {
+        if self.now_ms >= self.record.expires_at_ms() {
+            return Ok(Next::Done(Delivery::Skip));
+        }
+        let read = ReadSettingOperation::new(self.channel, self.record.recipient);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::take(&mut self.state) {
+            DeliveryState::Setting => {
+                let failed = match result.child::<Option<Vec<u8>>, SettingError>()? {
+                    Ok(None) => return Ok(Next::Done(Delivery::Skip)),
+                    Ok(Some(bytes)) => {
+                        self.current = bytes;
+                        None
+                    }
+                    Err(error) => {
+                        warn!(%error, "Reading the notification setting failed");
+                        Some("the setting read failed")
+                    }
+                };
+                self.state = DeliveryState::Backoff { failed };
+                Ok(Next::Call(self.backoff(BackoffChange::Read)))
+            }
+            DeliveryState::Backoff { failed } => {
+                self.stored = stored_backoff(result)?;
+                self.backed_off(failed)
+            }
+            DeliveryState::Fail { until_ms, reason } => {
+                stored_backoff(result)?;
+                self.wait(until_ms, reason)
+            }
+            open @ DeliveryState::Open { .. } => {
+                self.state = open;
+                let node = self.asked_node().ok_or(IoError::Unfinished)?;
+                let answer = match result {
+                    IoResult::Child(_) => {
+                        let served = result.child::<SecretAnswer, MetadataReadError>()?;
+                        served.and_then(|answer| answer)
+                    }
+                    result => match result.event()? {
+                        Event::Net(NetEvent::MetadataAnswer(answer)) => remote_secret(*answer),
+                        other => return Err(unexpected_event("a metadata answer", &other)),
+                    },
+                };
+                self.opened(node, answer)
+            }
+            DeliveryState::Clear { secret } => {
+                stored_backoff(result)?;
+                Ok(Next::Done(Delivery::Send(SettingWinner {
+                    bytes: std::mem::take(&mut self.current),
+                    secret: Some(secret),
+                })))
+            }
+        }
+    }
+}
 
 impl DeliveryOperation {
     pub fn new(
@@ -280,67 +335,12 @@ fn stored_backoff(result: IoResult) -> Result<Option<StoredBackoff>, IoError> {
     }
 }
 
-impl Operation for DeliveryOperation {
-    type Output = Delivery;
-    type Error = IoError;
-
-    fn first(&mut self) -> Turn {
-        if self.now_ms >= self.record.expires_at_ms() {
-            return Ok(Next::Done(Delivery::Skip));
-        }
-        let read = ReadSettingOperation::new(self.channel, self.record.recipient);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::take(&mut self.state) {
-            DeliveryState::Setting => {
-                let failed = match result.child::<Option<Vec<u8>>, SettingError>()? {
-                    Ok(None) => return Ok(Next::Done(Delivery::Skip)),
-                    Ok(Some(bytes)) => {
-                        self.current = bytes;
-                        None
-                    }
-                    Err(error) => {
-                        warn!(%error, "Reading the notification setting failed");
-                        Some("the setting read failed")
-                    }
-                };
-                self.state = DeliveryState::Backoff { failed };
-                Ok(Next::Call(self.backoff(BackoffChange::Read)))
-            }
-            DeliveryState::Backoff { failed } => {
-                self.stored = stored_backoff(result)?;
-                self.backed_off(failed)
-            }
-            DeliveryState::Fail { until_ms, reason } => {
-                stored_backoff(result)?;
-                self.wait(until_ms, reason)
-            }
-            open @ DeliveryState::Open { .. } => {
-                self.state = open;
-                let node = self.asked_node().ok_or(IoError::Unfinished)?;
-                let answer = match result {
-                    IoResult::Child(_) => {
-                        let served = result.child::<SecretAnswer, MetadataReadError>()?;
-                        served.and_then(|answer| answer)
-                    }
-                    result => match result.event()? {
-                        Event::Net(NetEvent::MetadataAnswer(answer)) => remote_secret(*answer),
-                        other => return Err(unexpected_event("a metadata answer", &other)),
-                    },
-                };
-                self.opened(node, answer)
-            }
-            DeliveryState::Clear { secret } => {
-                stored_backoff(result)?;
-                Ok(Next::Done(Delivery::Send(SettingWinner {
-                    bytes: std::mem::take(&mut self.current),
-                    secret: Some(secret),
-                })))
-            }
-        }
-    }
+/// The next delay while no management node opens a secret: it starts at `BACKOFF_START_MS` and
+/// doubles up to `BACKOFF_CAP_MS`.
+fn next_delay(previous_ms: Option<u64>) -> u64 {
+    previous_ms.map_or(BACKOFF_START_MS, |delay| {
+        delay.saturating_mul(2).min(BACKOFF_CAP_MS)
+    })
 }
 
 #[cfg(test)]

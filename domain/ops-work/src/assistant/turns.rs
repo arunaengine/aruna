@@ -27,17 +27,6 @@ pub struct ReadChatOperation {
     turns: bool,
 }
 
-impl ReadChatOperation {
-    pub fn new(user_id: UserId, chat_id: String, after: Option<u32>) -> Self {
-        Self {
-            user_id,
-            chat_id,
-            after,
-            turns: false,
-        }
-    }
-}
-
 impl Operation for ReadChatOperation {
     type Output = Vec<AssistantChatTurn>;
     type Error = ChatStoreError;
@@ -69,14 +58,15 @@ impl Operation for ReadChatOperation {
     }
 }
 
-/// What a turn write waits for.
-#[derive(Debug, PartialEq)]
-enum WriteTurnStage {
-    Head,
-    Turns(AssistantChatHead),
-    Totals(AssistantChatHead, TotalsRead),
-    Trimmed(AssistantChatHead),
-    Written(AssistantChatHead),
+impl ReadChatOperation {
+    pub fn new(user_id: UserId, chat_id: String, after: Option<u32>) -> Self {
+        Self {
+            user_id,
+            chat_id,
+            after,
+            turns: false,
+        }
+    }
 }
 
 /// Appends one turn to a chat or rewrites its tail turn. The chat keeps its
@@ -97,6 +87,57 @@ pub struct WriteTurnOperation {
     /// The user's totals once this write is in.
     totals: AssistantChatTotals,
     stage: WriteTurnStage,
+}
+
+/// What a turn write waits for.
+#[derive(Debug, PartialEq)]
+enum WriteTurnStage {
+    Head,
+    Turns(AssistantChatHead),
+    Totals(AssistantChatHead, TotalsRead),
+    Trimmed(AssistantChatHead),
+    Written(AssistantChatHead),
+}
+
+impl Operation for WriteTurnOperation {
+    type Output = AssistantChatHead;
+    type Error = ChatStoreError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ChatStoreError> {
+        if self.payload.len() > MAX_TURN_BYTES {
+            return Err(ChatStoreError::TooLarge(TURN_CAP));
+        }
+        Ok(Next::Call(read_head(self.user_id, &self.chat_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ChatStoreError> {
+        match std::mem::replace(&mut self.stage, WriteTurnStage::Head) {
+            WriteTurnStage::Head => {
+                let head = live_head(result.value()?)?;
+                self.head(head)
+            }
+            WriteTurnStage::Turns(head) => self.turns(head, result.page()?.0),
+            WriteTurnStage::Totals(head, mut totals) => match totals.next(result)? {
+                TotalsStep::Call(call) => {
+                    self.stage = WriteTurnStage::Totals(head, totals);
+                    Ok(Next::Call(call))
+                }
+                TotalsStep::Done(counted) => self.sum(head, counted),
+            },
+            WriteTurnStage::Trimmed(head) => {
+                result.done()?;
+                self.write_all(head)
+            }
+            WriteTurnStage::Written(head) => {
+                result.done()?;
+                Ok(Next::Done(head))
+            }
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl WriteTurnOperation {
@@ -239,46 +280,5 @@ impl WriteTurnOperation {
         ];
         self.stage = WriteTurnStage::Written(head);
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for WriteTurnOperation {
-    type Output = AssistantChatHead;
-    type Error = ChatStoreError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, ChatStoreError> {
-        if self.payload.len() > MAX_TURN_BYTES {
-            return Err(ChatStoreError::TooLarge(TURN_CAP));
-        }
-        Ok(Next::Call(read_head(self.user_id, &self.chat_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ChatStoreError> {
-        match std::mem::replace(&mut self.stage, WriteTurnStage::Head) {
-            WriteTurnStage::Head => {
-                let head = live_head(result.value()?)?;
-                self.head(head)
-            }
-            WriteTurnStage::Turns(head) => self.turns(head, result.page()?.0),
-            WriteTurnStage::Totals(head, mut totals) => match totals.next(result)? {
-                TotalsStep::Call(call) => {
-                    self.stage = WriteTurnStage::Totals(head, totals);
-                    Ok(Next::Call(call))
-                }
-                TotalsStep::Done(counted) => self.sum(head, counted),
-            },
-            WriteTurnStage::Trimmed(head) => {
-                result.done()?;
-                self.write_all(head)
-            }
-            WriteTurnStage::Written(head) => {
-                result.done()?;
-                Ok(Next::Done(head))
-            }
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }

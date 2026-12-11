@@ -25,11 +25,6 @@ use crate::jobs::repository::connector::{ConnectOperation, ConnectRequest};
 use crate::jobs::repository::pull::{PullProgress, PullRunningOperation};
 use crate::jobs::repository::{JobScope, TransferError, not_supported, remote_call};
 
-/// Record files sit under `versions/{id}/files/`; in reference mode they are descriptors.
-pub(crate) fn is_reference(path: &str) -> bool {
-    path.starts_with("versions/") && path.contains("/files/")
-}
-
 /// What a repository import acquires.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AcquireRequest {
@@ -50,6 +45,13 @@ pub(crate) type Acquired = (ArtifactRef, Vec<SecondaryIdentifier>, Option<PullPr
 
 type VersionRecords = Vec<(Value, Value)>;
 
+/// Downloads a repository record into an import artifact with the identifiers it found.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AcquireOperation {
+    request: AcquireRequest,
+    step: AcquireStep,
+}
+
 #[derive(Debug, PartialEq)]
 enum AcquireStep {
     Running,
@@ -58,11 +60,56 @@ enum AcquireStep {
     Spool(Vec<SecondaryIdentifier>, Option<PullProgress>),
 }
 
-/// Downloads a repository record into an import artifact with the identifiers it found.
-#[derive(Debug, PartialEq)]
-pub(crate) struct AcquireOperation {
-    request: AcquireRequest,
-    step: AcquireStep,
+impl Operation for AcquireOperation {
+    type Output = Acquired;
+    type Error = TransferError;
+
+    fn first(&mut self) -> Result<Next<Acquired>, TransferError> {
+        let request = &self.request;
+        if request.kind != RepositoryConnectorKind::Invenio {
+            return Err(not_supported("import"));
+        }
+        validate_id(&request.record_id)?;
+        if let Some(RepositoryPull::Update { link_id }) = request.pull {
+            return Ok(Next::Call(IoCall::child(PullRunningOperation::new(
+                request.job.job_id,
+                request.spec.document_id,
+                link_id,
+            ))));
+        }
+        self.connect()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Acquired>, TransferError> {
+        match std::mem::replace(&mut self.step, AcquireStep::Connect) {
+            AcquireStep::Running => {
+                result.child::<(), TransferError>()??;
+                self.connect()
+            }
+            AcquireStep::Connect => {
+                let session = result.child::<Session, TransferError>()??;
+                let history = HistoryOperation::new(
+                    session.clone(),
+                    self.request.record_id.clone(),
+                    self.request.spec.limits.clone(),
+                    self.request.options.clone(),
+                );
+                self.step = AcquireStep::History(session);
+                Ok(Next::Call(IoCall::child(history)))
+            }
+            AcquireStep::History(session) => {
+                let (selected, records) =
+                    result.child::<(String, VersionRecords), TransferError>()??;
+                self.spool(&session, selected, records)
+            }
+            AcquireStep::Spool(identifiers, progress) => match reply(result)?? {
+                RemoteAnswer::Artifact(artifact) => {
+                    Ok(Next::Done((artifact, identifiers, progress)))
+                }
+                _ => Err(invalid("unexpected archive spool answer")),
+            },
+        }
+    }
 }
 
 impl AcquireOperation {
@@ -163,58 +210,6 @@ impl AcquireOperation {
     }
 }
 
-impl Operation for AcquireOperation {
-    type Output = Acquired;
-    type Error = TransferError;
-
-    fn first(&mut self) -> Result<Next<Acquired>, TransferError> {
-        let request = &self.request;
-        if request.kind != RepositoryConnectorKind::Invenio {
-            return Err(not_supported("import"));
-        }
-        validate_id(&request.record_id)?;
-        if let Some(RepositoryPull::Update { link_id }) = request.pull {
-            return Ok(Next::Call(IoCall::child(PullRunningOperation::new(
-                request.job.job_id,
-                request.spec.document_id,
-                link_id,
-            ))));
-        }
-        self.connect()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Acquired>, TransferError> {
-        match std::mem::replace(&mut self.step, AcquireStep::Connect) {
-            AcquireStep::Running => {
-                result.child::<(), TransferError>()??;
-                self.connect()
-            }
-            AcquireStep::Connect => {
-                let session = result.child::<Session, TransferError>()??;
-                let history = HistoryOperation::new(
-                    session.clone(),
-                    self.request.record_id.clone(),
-                    self.request.spec.limits.clone(),
-                    self.request.options.clone(),
-                );
-                self.step = AcquireStep::History(session);
-                Ok(Next::Call(IoCall::child(history)))
-            }
-            AcquireStep::History(session) => {
-                let (selected, records) =
-                    result.child::<(String, VersionRecords), TransferError>()??;
-                self.spool(&session, selected, records)
-            }
-            AcquireStep::Spool(identifiers, progress) => match reply(result)?? {
-                RemoteAnswer::Artifact(artifact) => {
-                    Ok(Next::Done((artifact, identifiers, progress)))
-                }
-                _ => Err(invalid("unexpected archive spool answer")),
-            },
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum HistoryStep {
     Seed,
@@ -241,6 +236,63 @@ struct HistoryOperation {
     bytes: u64,
     entries: u64,
     step: HistoryStep,
+}
+
+impl Operation for HistoryOperation {
+    type Output = (String, VersionRecords);
+    type Error = TransferError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, TransferError> {
+        let url = self.session.url(&["records", &self.requested])?;
+        Ok(Next::Call(self.session.get(url)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, TransferError> {
+        let body = json_body(result)?;
+        match std::mem::replace(&mut self.step, HistoryStep::Page) {
+            HistoryStep::Seed => {
+                self.selected = record_id(&body)?.to_string();
+                if body["is_published"] != true {
+                    return Err(invalid("record is not published"));
+                }
+                self.parent = body["parent"]["id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("missing parent identity"))?
+                    .to_string();
+                if !self.options.all_versions {
+                    let single = json!({"hits": {"total": 1, "hits": [{"id": self.selected}]}});
+                    self.take_page(&single)?;
+                    return self.next_hit();
+                }
+                let mut url = self.session.url(&["records", &self.selected, "versions"])?;
+                url.query_pairs_mut()
+                    .append_pair("allversions", "true")
+                    .append_pair("size", "25");
+                self.next_page = Some(url);
+                self.read_page()
+            }
+            HistoryStep::Page => {
+                self.take_page(&body)?;
+                self.next_hit()
+            }
+            HistoryStep::Record(id) => {
+                if record_id(&body)? != id
+                    || body["parent"]["id"] != self.parent
+                    || body["is_published"] != true
+                {
+                    return Err(invalid("version identity or publication state changed"));
+                }
+                if self.options.mode == ImportMode::Metadata {
+                    let files = json!({"entries": [], "listing_requested": false});
+                    return self.keep_version(body, files);
+                }
+                let url = self.session.url(&["records", &id, "files"])?;
+                self.step = HistoryStep::Files(id, body);
+                Ok(Next::Call(self.session.get(url)))
+            }
+            HistoryStep::Files(_, record) => self.keep_version(record, body),
+        }
+    }
 }
 
 impl HistoryOperation {
@@ -364,61 +416,9 @@ impl HistoryOperation {
     }
 }
 
-impl Operation for HistoryOperation {
-    type Output = (String, VersionRecords);
-    type Error = TransferError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, TransferError> {
-        let url = self.session.url(&["records", &self.requested])?;
-        Ok(Next::Call(self.session.get(url)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, TransferError> {
-        let body = json_body(result)?;
-        match std::mem::replace(&mut self.step, HistoryStep::Page) {
-            HistoryStep::Seed => {
-                self.selected = record_id(&body)?.to_string();
-                if body["is_published"] != true {
-                    return Err(invalid("record is not published"));
-                }
-                self.parent = body["parent"]["id"]
-                    .as_str()
-                    .ok_or_else(|| invalid("missing parent identity"))?
-                    .to_string();
-                if !self.options.all_versions {
-                    let single = json!({"hits": {"total": 1, "hits": [{"id": self.selected}]}});
-                    self.take_page(&single)?;
-                    return self.next_hit();
-                }
-                let mut url = self.session.url(&["records", &self.selected, "versions"])?;
-                url.query_pairs_mut()
-                    .append_pair("allversions", "true")
-                    .append_pair("size", "25");
-                self.next_page = Some(url);
-                self.read_page()
-            }
-            HistoryStep::Page => {
-                self.take_page(&body)?;
-                self.next_hit()
-            }
-            HistoryStep::Record(id) => {
-                if record_id(&body)? != id
-                    || body["parent"]["id"] != self.parent
-                    || body["is_published"] != true
-                {
-                    return Err(invalid("version identity or publication state changed"));
-                }
-                if self.options.mode == ImportMode::Metadata {
-                    let files = json!({"entries": [], "listing_requested": false});
-                    return self.keep_version(body, files);
-                }
-                let url = self.session.url(&["records", &id, "files"])?;
-                self.step = HistoryStep::Files(id, body);
-                Ok(Next::Call(self.session.get(url)))
-            }
-            HistoryStep::Files(_, record) => self.keep_version(record, body),
-        }
-    }
+/// Record files sit under `versions/{id}/files/`; in reference mode they are descriptors.
+pub(crate) fn is_reference(path: &str) -> bool {
+    path.starts_with("versions/") && path.contains("/files/")
 }
 
 #[cfg(test)]

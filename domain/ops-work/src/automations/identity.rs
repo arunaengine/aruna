@@ -24,12 +24,16 @@ use super::AutomationError;
 use super::change::{AutomationChange, WriteAutoOperation};
 use crate::plugins::account::{approver_actor, step};
 
-/// Deterministic service account and role ids derived from `auto.automation_id`.
-pub fn identity_ids(auto: &Automation, realm_id: RealmId) -> (UserId, RoleId) {
-    (
-        UserId::new(auto.automation_id, realm_id),
-        auto.automation_id,
-    )
+/// Synchronizes an automation's service account and role using its human approver's authority.
+#[derive(Debug, PartialEq)]
+pub struct SyncIdentityOperation {
+    auto: Automation,
+    actor: Option<Actor>,
+    account: UserId,
+    role_id: RoleId,
+    tasks: VecDeque<Task>,
+    target: (Option<UserId>, Option<RoleId>),
+    now_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,16 +46,36 @@ enum Task {
     Record,
 }
 
-/// Synchronizes an automation's service account and role using its human approver's authority.
-#[derive(Debug, PartialEq)]
-pub struct SyncIdentityOperation {
-    auto: Automation,
-    actor: Option<Actor>,
-    account: UserId,
-    role_id: RoleId,
-    tasks: VecDeque<Task>,
-    target: (Option<UserId>, Option<RoleId>),
-    now_secs: u64,
+impl Operation for SyncIdentityOperation {
+    type Output = Automation;
+    type Error = AutomationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_secs = now_ms / 1000;
+    }
+
+    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
+        Ok(Next::Call(read_user_call(self.account)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
+        let Some(done) = self.tasks.pop_front() else {
+            let user = read_user_result(result)?;
+            self.tasks = self.plan(user.map(|user| !user.is_deactivated()));
+            return self.next_task();
+        };
+        match done {
+            Task::Record => self.auto = result.child::<Automation, AutomationError>()??,
+            _ => result.child::<(), String>()?.map_err(|reason| {
+                AutomationError::Storage(format!("automation account sync failed: {reason}"))
+            })?,
+        }
+        self.next_task()
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
 }
 
 impl SyncIdentityOperation {
@@ -173,34 +197,10 @@ impl SyncIdentityOperation {
     }
 }
 
-impl Operation for SyncIdentityOperation {
-    type Output = Automation;
-    type Error = AutomationError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_secs = now_ms / 1000;
-    }
-
-    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
-        Ok(Next::Call(read_user_call(self.account)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
-        let Some(done) = self.tasks.pop_front() else {
-            let user = read_user_result(result)?;
-            self.tasks = self.plan(user.map(|user| !user.is_deactivated()));
-            return self.next_task();
-        };
-        match done {
-            Task::Record => self.auto = result.child::<Automation, AutomationError>()??,
-            _ => result.child::<(), String>()?.map_err(|reason| {
-                AutomationError::Storage(format!("automation account sync failed: {reason}"))
-            })?,
-        }
-        self.next_task()
-    }
-
-    fn expected_error(error: &AutomationError) -> bool {
-        error.is_expected()
-    }
+/// Deterministic service account and role ids derived from `auto.automation_id`.
+pub fn identity_ids(auto: &Automation, realm_id: RealmId) -> (UserId, RoleId) {
+    (
+        UserId::new(auto.automation_id, realm_id),
+        auto.automation_id,
+    )
 }

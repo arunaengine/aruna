@@ -95,6 +95,26 @@ impl InfoChange {
     }
 }
 
+/// The stored row after a write, and whether this write changed it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InfoWritten {
+    pub(crate) written: bool,
+    pub(crate) document: Option<NodeInfoDocument>,
+}
+
+/// Writes the info row and its owed revision marker in one transaction. A revision reads the
+/// membership generation, the row and the operator drain in one read inside it, so no publisher
+/// carries a stale drain forward; its lost conflict is retried by the runner.
+#[derive(Debug, PartialEq)]
+pub(crate) struct InfoWriteOperation {
+    realm_id: RealmId,
+    write: Write,
+    now_ms: u64,
+    generation: u64,
+    written: Option<InfoWritten>,
+    phase: Phase,
+}
+
 #[derive(Debug, PartialEq)]
 enum Write {
     /// Writes a whole document over whatever is stored.
@@ -109,26 +129,64 @@ enum Phase {
     Write,
 }
 
-/// The stored row after a write, and whether this write changed it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct InfoWritten {
-    pub(crate) written: bool,
-    pub(crate) document: Option<NodeInfoDocument>,
-}
-
 type Turn = Result<Next<InfoWritten>, InfoWriteError>;
 
-/// Writes the info row and its owed revision marker in one transaction. A revision reads the
-/// membership generation, the row and the operator drain in one read inside it, so no publisher
-/// carries a stale drain forward; its lost conflict is retried by the runner.
-#[derive(Debug, PartialEq)]
-pub(crate) struct InfoWriteOperation {
-    realm_id: RealmId,
-    write: Write,
-    now_ms: u64,
-    generation: u64,
-    written: Option<InfoWritten>,
-    phase: Phase,
+impl Operation for InfoWriteOperation {
+    type Output = InfoWritten;
+    type Error = InfoWriteError;
+
+    fn first(&mut self) -> Turn {
+        if let Write::Seed(document) = &self.write {
+            let row = (
+                NODE_INFO_KEYSPACE,
+                Key::from(node_info_key(document.node_id)),
+            );
+            return Ok(Next::Call(IoCall::Read(vec![row])));
+        }
+        Ok(Next::Call(IoCall::Read(self.reads())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match (self.phase, result) {
+            (Phase::Read, IoResult::Values(values)) => {
+                let written = match &self.write {
+                    Write::Seed(_) => self.seeded(values.into_iter().next().flatten())?,
+                    Write::Revise { .. } => {
+                        let mut values = values.into_iter();
+                        self.generation = revision_generation(values.next().flatten());
+                        let (row, drain) = (values.next().flatten(), values.next().flatten());
+                        self.revised(row, drain)?
+                    }
+                };
+                if !written.written {
+                    return Ok(Next::Done(written));
+                }
+                let document = written.document.as_ref().ok_or(IoError::Unfinished)?;
+                let writes = Self::writes(document)?;
+                self.written = Some(written);
+                self.phase = Phase::Write;
+                Ok(Next::Call(IoCall::Write(writes)))
+            }
+            (Phase::Write, IoResult::Done) => {
+                let written = self.written.take().ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(written))
+            }
+            _ => Err(IoError::Unexpected {
+                expected: "the answer to the node info call",
+                got: "another result",
+            }
+            .into()),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// Three attempts in all, as the publishers' own retry had.
+    fn conflict_retries() -> u32 {
+        2
+    }
 }
 
 impl InfoWriteOperation {
@@ -286,64 +344,6 @@ fn durable_view(document: &NodeInfoDocument) -> NodeInfoDocument {
     view.epoch.publisher_generation = 0;
     view.epoch.observed_at_ms = 0;
     view
-}
-
-impl Operation for InfoWriteOperation {
-    type Output = InfoWritten;
-    type Error = InfoWriteError;
-
-    fn first(&mut self) -> Turn {
-        if let Write::Seed(document) = &self.write {
-            let row = (
-                NODE_INFO_KEYSPACE,
-                Key::from(node_info_key(document.node_id)),
-            );
-            return Ok(Next::Call(IoCall::Read(vec![row])));
-        }
-        Ok(Next::Call(IoCall::Read(self.reads())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match (self.phase, result) {
-            (Phase::Read, IoResult::Values(values)) => {
-                let written = match &self.write {
-                    Write::Seed(_) => self.seeded(values.into_iter().next().flatten())?,
-                    Write::Revise { .. } => {
-                        let mut values = values.into_iter();
-                        self.generation = revision_generation(values.next().flatten());
-                        let (row, drain) = (values.next().flatten(), values.next().flatten());
-                        self.revised(row, drain)?
-                    }
-                };
-                if !written.written {
-                    return Ok(Next::Done(written));
-                }
-                let document = written.document.as_ref().ok_or(IoError::Unfinished)?;
-                let writes = Self::writes(document)?;
-                self.written = Some(written);
-                self.phase = Phase::Write;
-                Ok(Next::Call(IoCall::Write(writes)))
-            }
-            (Phase::Write, IoResult::Done) => {
-                let written = self.written.take().ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(written))
-            }
-            _ => Err(IoError::Unexpected {
-                expected: "the answer to the node info call",
-                got: "another result",
-            }
-            .into()),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// Three attempts in all, as the publishers' own retry had.
-    fn conflict_retries() -> u32 {
-        2
-    }
 }
 
 #[cfg(test)]

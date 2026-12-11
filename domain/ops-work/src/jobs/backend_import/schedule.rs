@@ -50,16 +50,6 @@ pub struct StartRunOperation {
     input: Option<ImportRunInput>,
 }
 
-impl StartRunOperation {
-    pub fn new(rule: &BackendImport, input: ImportRunInput) -> Self {
-        Self {
-            group_id: rule.group_id,
-            import_id: rule.import_id,
-            input: Some(input),
-        }
-    }
-}
-
 impl Operation for StartRunOperation {
     type Output = Option<JobId>;
     type Error = ImportRuleError;
@@ -93,39 +83,15 @@ impl Operation for StartRunOperation {
     }
 }
 
-/// One page of interrupted removals, and whether more follow.
-#[derive(Debug, PartialEq)]
-struct RemovalMarks;
-
-impl Operation for RemovalMarks {
-    type Output = (Vec<Key>, bool);
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<(Vec<Key>, bool)>, IoError> {
-        Ok(Next::Call(IoCall::Page {
-            space: IMPORT_REMOVAL_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: None,
-            limit: REMOVAL_PAGE,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<(Vec<Key>, bool)>, IoError> {
-        let (rows, next) = result.page()?;
-        let marks = rows.into_iter().map(|(key, _)| key).collect();
-        Ok(Next::Done((marks, next.is_none())))
+impl StartRunOperation {
+    pub fn new(rule: &BackendImport, input: ImportRunInput) -> Self {
+        Self {
+            group_id: rule.group_id,
+            import_id: rule.import_id,
+            input: Some(input),
+        }
     }
 }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum DueStep {
-    Marks,
-    Removal(Ulid),
-    Rules,
-    Start,
-}
-
-type DueTurn = Result<Next<Option<Duration>>, IoError>;
 
 /// Starts every scheduled rule that is due, as its creator without a session, after finishing
 /// interrupted removals. Outputs when to look again, or `None` while no rule has a schedule and
@@ -143,6 +109,38 @@ pub struct RunDueOperation {
     /// The schedule of the rule being started.
     schedule: String,
     next: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DueStep {
+    Marks,
+    Removal(Ulid),
+    Rules,
+    Start,
+}
+
+type DueTurn = Result<Next<Option<Duration>>, IoError>;
+
+impl Operation for RunDueOperation {
+    type Output = Option<Duration>;
+    type Error = IoError;
+
+    fn first(&mut self) -> DueTurn {
+        self.call(DueStep::Marks, IoCall::child(RemovalMarks))
+    }
+
+    fn next(&mut self, result: IoResult) -> DueTurn {
+        match self.step {
+            DueStep::Marks => self.marks_read(result.child::<(Vec<Key>, bool), IoError>()?),
+            DueStep::Removal(import_id) => {
+                self.removal_ended(import_id, result.child::<(), ImportRuleError>()?)
+            }
+            DueStep::Rules => {
+                self.rules_read(result.child::<Vec<BackendImport>, ImportRuleError>()?)
+            }
+            DueStep::Start => self.run_started(result.child::<Option<JobId>, ImportRuleError>()?),
+        }
+    }
 }
 
 impl RunDueOperation {
@@ -281,28 +279,6 @@ impl RunDueOperation {
     }
 }
 
-impl Operation for RunDueOperation {
-    type Output = Option<Duration>;
-    type Error = IoError;
-
-    fn first(&mut self) -> DueTurn {
-        self.call(DueStep::Marks, IoCall::child(RemovalMarks))
-    }
-
-    fn next(&mut self, result: IoResult) -> DueTurn {
-        match self.step {
-            DueStep::Marks => self.marks_read(result.child::<(Vec<Key>, bool), IoError>()?),
-            DueStep::Removal(import_id) => {
-                self.removal_ended(import_id, result.child::<(), ImportRuleError>()?)
-            }
-            DueStep::Rules => {
-                self.rules_read(result.child::<Vec<BackendImport>, ImportRuleError>()?)
-            }
-            DueStep::Start => self.run_started(result.child::<Option<JobId>, ImportRuleError>()?),
-        }
-    }
-}
-
 /// Makes the schedule look again now, since a changed rule may be due sooner. The task adapter
 /// persists the timer first; a failure only warns.
 #[derive(Debug, PartialEq)]
@@ -329,6 +305,30 @@ impl Operation for WakeScheduleOperation {
             ),
         }
         Ok(Next::Done(()))
+    }
+}
+
+/// One page of interrupted removals, and whether more follow.
+#[derive(Debug, PartialEq)]
+struct RemovalMarks;
+
+impl Operation for RemovalMarks {
+    type Output = (Vec<Key>, bool);
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<(Vec<Key>, bool)>, IoError> {
+        Ok(Next::Call(IoCall::Page {
+            space: IMPORT_REMOVAL_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: None,
+            limit: REMOVAL_PAGE,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<(Vec<Key>, bool)>, IoError> {
+        let (rows, next) = result.page()?;
+        let marks = rows.into_iter().map(|(key, _)| key).collect();
+        Ok(Next::Done((marks, next.is_none())))
     }
 }
 

@@ -55,31 +55,6 @@ pub struct InstallEntryConfig {
     pub proven: BTreeSet<GroupId>,
 }
 
-/// Whether a write may go to an install's path as the realm config holds it: a removed path
-/// takes no new record, and a conflict with a deletion resolves only to that deletion, by a
-/// caller who proved admin rights for every candidate's group.
-fn entry_admits(
-    entry: &InstallEntry,
-    writes_record: bool,
-    proven: &BTreeSet<GroupId>,
-) -> Result<(), RecordError> {
-    match entry {
-        InstallEntry::Settled(None) if writes_record => Err(RecordError::Retired),
-        InstallEntry::Conflict { deletion: true, .. } if writes_record => Err(RecordError::Retired),
-        InstallEntry::Conflict {
-            deletion: true,
-            installs,
-        } => match installs
-            .iter()
-            .all(|install| proven.contains(&install.group_id))
-        {
-            true => Ok(()),
-            false => Err(RecordError::Unproven),
-        },
-        _ => Ok(()),
-    }
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum RecordError {
     #[error(transparent)]
@@ -113,14 +88,6 @@ impl From<IoError> for RecordError {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum Phase {
-    Auth,
-    Read,
-    Write { stale: Vec<(KeySpace, Key)> },
-    DeleteConflicts,
-}
-
 /// Checks the caller's group admin right, then reads, checks and writes the record in one
 /// transaction, and wakes the outbox drain after the commit.
 #[derive(Debug, PartialEq)]
@@ -129,6 +96,65 @@ pub struct InstallEntryOperation {
     phase: Phase,
     ids: IdMint,
     now_ms: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Auth,
+    Read,
+    Write { stale: Vec<(KeySpace, Key)> },
+    DeleteConflicts,
+}
+
+impl Operation for InstallEntryOperation {
+    type Output = Option<PluginInstall>;
+    type Error = RecordError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, RecordError> {
+        if self.config.auth_context.realm_id != self.config.actor.realm_id || !self.matches() {
+            return Err(RecordError::Mismatch);
+        }
+        let realm_id = self.config.actor.realm_id;
+        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+            auth_context: self.config.auth_context.clone(),
+            path: group_admin_path(realm_id, self.config.group_id),
+            required_permission: Permission::WRITE,
+        });
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, RecordError> {
+        match std::mem::replace(&mut self.phase, Phase::DeleteConflicts) {
+            Phase::Auth => Ok(Next::Call(self.authorized(result)?)),
+            Phase::Read => {
+                let [document, state] = values::<2>(result)?;
+                Ok(Next::Call(self.write(document, state)?))
+            }
+            Phase::Write { stale } => {
+                result.done()?;
+                match stale.is_empty() {
+                    true => Ok(self.finish()),
+                    false => Ok(Next::Call(IoCall::Delete(stale))),
+                }
+            }
+            Phase::DeleteConflicts => {
+                result.done()?;
+                Ok(self.finish())
+            }
+        }
+    }
 }
 
 impl InstallEntryOperation {
@@ -278,71 +304,11 @@ impl InstallEntryOperation {
     }
 }
 
-impl Operation for InstallEntryOperation {
-    type Output = Option<PluginInstall>;
-    type Error = RecordError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, RecordError> {
-        if self.config.auth_context.realm_id != self.config.actor.realm_id || !self.matches() {
-            return Err(RecordError::Mismatch);
-        }
-        let realm_id = self.config.actor.realm_id;
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: self.config.auth_context.clone(),
-            path: group_admin_path(realm_id, self.config.group_id),
-            required_permission: Permission::WRITE,
-        });
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, RecordError> {
-        match std::mem::replace(&mut self.phase, Phase::DeleteConflicts) {
-            Phase::Auth => Ok(Next::Call(self.authorized(result)?)),
-            Phase::Read => {
-                let [document, state] = values::<2>(result)?;
-                Ok(Next::Call(self.write(document, state)?))
-            }
-            Phase::Write { stale } => {
-                result.done()?;
-                match stale.is_empty() {
-                    true => Ok(self.finish()),
-                    false => Ok(Next::Call(IoCall::Delete(stale))),
-                }
-            }
-            Phase::DeleteConflicts => {
-                result.done()?;
-                Ok(self.finish())
-            }
-        }
-    }
-}
-
 /// Reads the realm config's entry at an install's path, deletions and conflicts included.
 #[derive(Debug, PartialEq)]
 pub struct ReadEntry {
     realm_id: RealmId,
     install_id: Ulid,
-}
-
-impl ReadEntry {
-    pub fn new(realm_id: RealmId, install_id: Ulid) -> Self {
-        Self {
-            realm_id,
-            install_id,
-        }
-    }
 }
 
 impl Operation for ReadEntry {
@@ -367,6 +333,40 @@ impl Operation for ReadEntry {
         };
         let state = decode_reducer_state(state.as_ref()).map_err(ConversionError::from)?;
         Ok(Next::Done(state.install_entry(&self.install_id)))
+    }
+}
+
+impl ReadEntry {
+    pub fn new(realm_id: RealmId, install_id: Ulid) -> Self {
+        Self {
+            realm_id,
+            install_id,
+        }
+    }
+}
+
+/// Whether a write may go to an install's path as the realm config holds it: a removed path
+/// takes no new record, and a conflict with a deletion resolves only to that deletion, by a
+/// caller who proved admin rights for every candidate's group.
+fn entry_admits(
+    entry: &InstallEntry,
+    writes_record: bool,
+    proven: &BTreeSet<GroupId>,
+) -> Result<(), RecordError> {
+    match entry {
+        InstallEntry::Settled(None) if writes_record => Err(RecordError::Retired),
+        InstallEntry::Conflict { deletion: true, .. } if writes_record => Err(RecordError::Retired),
+        InstallEntry::Conflict {
+            deletion: true,
+            installs,
+        } => match installs
+            .iter()
+            .all(|install| proven.contains(&install.group_id))
+        {
+            true => Ok(()),
+            false => Err(RecordError::Unproven),
+        },
+        _ => Ok(()),
     }
 }
 

@@ -56,13 +56,6 @@ impl RecordChange {
     }
 }
 
-/// Runs `change` as a child that a lost transaction conflict reruns.
-pub(crate) fn change_call(change: RecordChange) -> IoCall {
-    let seed = change.key().to_vec();
-    let build = move || RecordOperation::new(change.clone());
-    IoCall::retry_with(build, &seed)
-}
-
 /// A bound upload the caller found stale, checked again inside the binding transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StaleUpload {
@@ -70,6 +63,15 @@ pub(crate) struct StaleUpload {
     /// The job dedup index key of the import key; its job keeps a gone upload bound.
     pub dedup_key: Vec<u8>,
     pub now_ms: u64,
+}
+
+/// Binds an upload of another realm's artifact to the intent and grant it arrived with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRecord {
+    pub intent: Signed<ImportIntent>,
+    pub grant: Signed<ExportGrant>,
+    /// The source confirmed the grant since the import job last started; a start consumes it.
+    pub confirmed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,15 +94,6 @@ pub enum RecordError {
     Invalid(String),
 }
 
-#[derive(Debug, PartialEq)]
-enum Phase {
-    Read,
-    Job,
-    Write,
-}
-
-type Turn = Result<Next<RecordOutcome>, RecordError>;
-
 /// Changes one transfer record in the runner's write transaction; a lost conflict reruns it.
 #[derive(Debug, PartialEq)]
 pub(crate) struct RecordOperation {
@@ -111,8 +104,63 @@ pub(crate) struct RecordOperation {
     pending: Option<RecordOutcome>,
 }
 
-fn entry(key: &[u8], value: Value) -> (&'static str, Key, Value) {
-    (FEDERATION_KEYSPACE, key.to_vec().into(), value)
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Read,
+    Job,
+    Write,
+}
+
+type Turn = Result<Next<RecordOutcome>, RecordError>;
+
+impl Operation for RecordOperation {
+    type Output = RecordOutcome;
+    type Error = RecordError;
+
+    fn first(&mut self) -> Turn {
+        let key = (FEDERATION_KEYSPACE, self.change.key().to_vec().into());
+        // A stale upload is read in this transaction, so a racing claim conflicts.
+        let reads = match self.stale() {
+            Some(stale) => vec![
+                key,
+                (ROCRATE_UPLOAD_KEYSPACE, upload_key(stale.upload_id)),
+                (DEDUP_INDEX_KEYSPACE, stale.dedup_key.into()),
+            ],
+            None => vec![key],
+        };
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match (&self.phase, self.stale()) {
+            (Phase::Read, Some(stale)) => self.check_stale(&stale, result),
+            (Phase::Read, None) => {
+                let [stored] = values::<1>(result)?;
+                self.apply(stored.as_deref())
+            }
+            // The stale upload is gone; it stays bound while an import job holds the key.
+            (Phase::Job, Some(stale)) => {
+                let [job] = values::<1>(result)?;
+                let held = job.is_some_and(|value| JobRecord::from_bytes(value.as_ref()).is_ok());
+                self.confirm(&stale, None, held)
+            }
+            (Phase::Write, _) => {
+                result.done()?;
+                let unfinished = RecordError::Io(IoError::Unfinished);
+                self.pending.take().map(Next::Done).ok_or(unfinished)
+            }
+            (Phase::Job, None) => Err(IoError::Unfinished.into()),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// Six attempts in all, as the change's own retry had.
+    fn conflict_retries() -> u32 {
+        5
+    }
 }
 
 impl RecordOperation {
@@ -248,63 +296,15 @@ impl RecordOperation {
     }
 }
 
-impl Operation for RecordOperation {
-    type Output = RecordOutcome;
-    type Error = RecordError;
-
-    fn first(&mut self) -> Turn {
-        let key = (FEDERATION_KEYSPACE, self.change.key().to_vec().into());
-        // A stale upload is read in this transaction, so a racing claim conflicts.
-        let reads = match self.stale() {
-            Some(stale) => vec![
-                key,
-                (ROCRATE_UPLOAD_KEYSPACE, upload_key(stale.upload_id)),
-                (DEDUP_INDEX_KEYSPACE, stale.dedup_key.into()),
-            ],
-            None => vec![key],
-        };
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match (&self.phase, self.stale()) {
-            (Phase::Read, Some(stale)) => self.check_stale(&stale, result),
-            (Phase::Read, None) => {
-                let [stored] = values::<1>(result)?;
-                self.apply(stored.as_deref())
-            }
-            // The stale upload is gone; it stays bound while an import job holds the key.
-            (Phase::Job, Some(stale)) => {
-                let [job] = values::<1>(result)?;
-                let held = job.is_some_and(|value| JobRecord::from_bytes(value.as_ref()).is_ok());
-                self.confirm(&stale, None, held)
-            }
-            (Phase::Write, _) => {
-                result.done()?;
-                let unfinished = RecordError::Io(IoError::Unfinished);
-                self.pending.take().map(Next::Done).ok_or(unfinished)
-            }
-            (Phase::Job, None) => Err(IoError::Unfinished.into()),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    /// Six attempts in all, as the change's own retry had.
-    fn conflict_retries() -> u32 {
-        5
-    }
+/// Runs `change` as a child that a lost transaction conflict reruns.
+pub(crate) fn change_call(change: RecordChange) -> IoCall {
+    let seed = change.key().to_vec();
+    let build = move || RecordOperation::new(change.clone());
+    IoCall::retry_with(build, &seed)
 }
 
-/// Binds an upload of another realm's artifact to the intent and grant it arrived with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportRecord {
-    pub intent: Signed<ImportIntent>,
-    pub grant: Signed<ExportGrant>,
-    /// The source confirmed the grant since the import job last started; a start consumes it.
-    pub confirmed: bool,
+fn entry(key: &[u8], value: Value) -> (&'static str, Key, Value) {
+    (FEDERATION_KEYSPACE, key.to_vec().into(), value)
 }
 
 #[cfg(test)]

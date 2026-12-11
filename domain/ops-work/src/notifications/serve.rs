@@ -50,6 +50,17 @@ pub enum InboxRequest {
     },
 }
 
+/// Answers one inbox or watch request of a sync-eligible peer for a user whose inbox this node
+/// holds. A refusal or a failure is a rejection; the output is the answer frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServeInboxOperation {
+    input: DeliverInput,
+    user: UserId,
+    request: InboxRequest,
+    state: ServeState,
+    ids: IdMint,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 enum ServeState {
     #[default]
@@ -62,15 +73,70 @@ enum ServeState {
     Answer(NotificationTransportMessage),
 }
 
-/// Answers one inbox or watch request of a sync-eligible peer for a user whose inbox this node
-/// holds. A refusal or a failure is a rejection; the output is the answer frame.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ServeInboxOperation {
-    input: DeliverInput,
-    user: UserId,
-    request: InboxRequest,
-    state: ServeState,
-    ids: IdMint,
+impl Operation for ServeInboxOperation {
+    type Output = NotificationTransportMessage;
+    type Error = DeliverError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> AnswerTurn {
+        let realm_id = self.user.realm_id;
+        if realm_id != self.input.local_realm {
+            let peer = self.input.peer;
+            return reject(format!(
+                "notification peer `{peer}` addressed foreign realm `{realm_id}`"
+            ));
+        }
+        if let InboxRequest::Read(HolderRead::Mark { ids, .. }) = &self.request
+            && ids.len() > MARK_MAX_IDS
+        {
+            let count = ids.len();
+            return reject(format!(
+                "mark read id count {count} exceeds cap {MARK_MAX_IDS}"
+            ));
+        }
+        Ok(Next::Call(read_row(
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> AnswerTurn {
+        match std::mem::take(&mut self.state) {
+            ServeState::Config => {
+                let [value] = values::<1>(result)?;
+                self.checked(value.as_deref())
+            }
+            ServeState::Read => self.read(result.child::<HolderAnswer, HolderReadError>()?),
+            ServeState::Watches => {
+                match result.child::<AuthorizedWatchSubscriptions, WatchCheckError>()? {
+                    Ok(listed) => Ok(Next::Done(NotificationTransportMessage::WatchList {
+                        subscriptions: listed.subscriptions,
+                    })),
+                    Err(error) => reject(error.to_string()),
+                }
+            }
+            ServeState::Forwarded => {
+                self.forwarded(result.child::<WatchAuthorization, WatchCheckError>()?)
+            }
+            ServeState::Create => {
+                self.created(result.child::<WatchSubscription, WatchSubscriptionError>()?)
+            }
+            // The watch is created and the inbox marked whatever the publish or wake answers.
+            ServeState::Answer(answer) => match result {
+                IoResult::Child(_) => {
+                    let _ = result.child::<bool, InterestError>()?;
+                    Ok(Next::Done(answer))
+                }
+                result => match result.event()? {
+                    Event::Net(NetEvent::InboxWoken) => Ok(Next::Done(answer)),
+                    other => Err(unexpected_event("NetEvent::InboxWoken", &other).into()),
+                },
+            },
+        }
+    }
 }
 
 impl ServeInboxOperation {
@@ -201,70 +267,13 @@ impl ServeInboxOperation {
     }
 }
 
-impl Operation for ServeInboxOperation {
-    type Output = NotificationTransportMessage;
-    type Error = DeliverError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> AnswerTurn {
-        let realm_id = self.user.realm_id;
-        if realm_id != self.input.local_realm {
-            let peer = self.input.peer;
-            return reject(format!(
-                "notification peer `{peer}` addressed foreign realm `{realm_id}`"
-            ));
-        }
-        if let InboxRequest::Read(HolderRead::Mark { ids, .. }) = &self.request
-            && ids.len() > MARK_MAX_IDS
-        {
-            let count = ids.len();
-            return reject(format!(
-                "mark read id count {count} exceeds cap {MARK_MAX_IDS}"
-            ));
-        }
-        Ok(Next::Call(read_row(
-            REALM_CONFIG_KEYSPACE,
-            realm_id.as_bytes().to_vec(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> AnswerTurn {
-        match std::mem::take(&mut self.state) {
-            ServeState::Config => {
-                let [value] = values::<1>(result)?;
-                self.checked(value.as_deref())
-            }
-            ServeState::Read => self.read(result.child::<HolderAnswer, HolderReadError>()?),
-            ServeState::Watches => {
-                match result.child::<AuthorizedWatchSubscriptions, WatchCheckError>()? {
-                    Ok(listed) => Ok(Next::Done(NotificationTransportMessage::WatchList {
-                        subscriptions: listed.subscriptions,
-                    })),
-                    Err(error) => reject(error.to_string()),
-                }
-            }
-            ServeState::Forwarded => {
-                self.forwarded(result.child::<WatchAuthorization, WatchCheckError>()?)
-            }
-            ServeState::Create => {
-                self.created(result.child::<WatchSubscription, WatchSubscriptionError>()?)
-            }
-            // The watch is created and the inbox marked whatever the publish or wake answers.
-            ServeState::Answer(answer) => match result {
-                IoResult::Child(_) => {
-                    let _ = result.child::<bool, InterestError>()?;
-                    Ok(Next::Done(answer))
-                }
-                result => match result.event()? {
-                    Event::Net(NetEvent::InboxWoken) => Ok(Next::Done(answer)),
-                    other => Err(unexpected_event("NetEvent::InboxWoken", &other).into()),
-                },
-            },
-        }
-    }
+/// Expands a peer's watch events into the inboxes this node holds, once more after a conflict.
+/// Dropped watches ask for a new interest publish; recipients of new records are woken.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchEventsOperation {
+    input: DeliverInput,
+    events: Vec<WatchEvent>,
+    state: EventsState,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -282,13 +291,53 @@ enum EventsState {
     },
 }
 
-/// Expands a peer's watch events into the inboxes this node holds, once more after a conflict.
-/// Dropped watches ask for a new interest publish; recipients of new records are woken.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WatchEventsOperation {
-    input: DeliverInput,
-    events: Vec<WatchEvent>,
-    state: EventsState,
+impl Operation for WatchEventsOperation {
+    type Output = NotificationTransportMessage;
+    type Error = DeliverError;
+
+    fn first(&mut self) -> AnswerTurn {
+        let realm_id = match events_realm(&self.events) {
+            Ok(realm_id) => realm_id,
+            Err(reason) => return reject(reason),
+        };
+        if realm_id != self.input.local_realm {
+            let peer = self.input.peer;
+            return reject(format!(
+                "notification peer `{peer}` addressed foreign realm `{realm_id}`"
+            ));
+        }
+        Ok(Next::Call(read_row(
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> AnswerTurn {
+        match std::mem::take(&mut self.state) {
+            EventsState::Config => {
+                let [value] = values::<1>(result)?;
+                self.checked(value.as_deref())
+            }
+            EventsState::Expand => self.expanded(result.child::<ExpandOutcome, ExpandError>()?),
+            EventsState::Mark {
+                recipients,
+                written,
+            } => {
+                if let Err(error) = result.child::<bool, InterestError>()? {
+                    warn!(%error, "Failed to retract dropped watch interest after delivery");
+                }
+                self.wake(recipients, written)
+            }
+            EventsState::Wake { written } => match result.event()? {
+                Event::Net(NetEvent::InboxWoken) => {
+                    Ok(Next::Done(NotificationTransportMessage::WatchEventsAck {
+                        written,
+                    }))
+                }
+                other => Err(unexpected_event("NetEvent::InboxWoken", &other).into()),
+            },
+        }
+    }
 }
 
 impl WatchEventsOperation {
@@ -360,55 +409,6 @@ impl WatchEventsOperation {
         self.state = EventsState::Wake { written };
         let wake = Effect::Net(NetEffect::WakeInbox(recipients));
         Ok(Next::Call(IoCall::from(wake)))
-    }
-}
-
-impl Operation for WatchEventsOperation {
-    type Output = NotificationTransportMessage;
-    type Error = DeliverError;
-
-    fn first(&mut self) -> AnswerTurn {
-        let realm_id = match events_realm(&self.events) {
-            Ok(realm_id) => realm_id,
-            Err(reason) => return reject(reason),
-        };
-        if realm_id != self.input.local_realm {
-            let peer = self.input.peer;
-            return reject(format!(
-                "notification peer `{peer}` addressed foreign realm `{realm_id}`"
-            ));
-        }
-        Ok(Next::Call(read_row(
-            REALM_CONFIG_KEYSPACE,
-            realm_id.as_bytes().to_vec(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> AnswerTurn {
-        match std::mem::take(&mut self.state) {
-            EventsState::Config => {
-                let [value] = values::<1>(result)?;
-                self.checked(value.as_deref())
-            }
-            EventsState::Expand => self.expanded(result.child::<ExpandOutcome, ExpandError>()?),
-            EventsState::Mark {
-                recipients,
-                written,
-            } => {
-                if let Err(error) = result.child::<bool, InterestError>()? {
-                    warn!(%error, "Failed to retract dropped watch interest after delivery");
-                }
-                self.wake(recipients, written)
-            }
-            EventsState::Wake { written } => match result.event()? {
-                Event::Net(NetEvent::InboxWoken) => {
-                    Ok(Next::Done(NotificationTransportMessage::WatchEventsAck {
-                        written,
-                    }))
-                }
-                other => Err(unexpected_event("NetEvent::InboxWoken", &other).into()),
-            },
-        }
     }
 }
 

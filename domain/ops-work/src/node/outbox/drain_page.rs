@@ -75,24 +75,6 @@ pub struct DrainedPage {
     pub deleted: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum PageStep {
-    Read,
-    Decision,
-    Existing,
-    Missing,
-    MissingFinish,
-    Available,
-    Relay,
-    Lineage,
-    Publish,
-}
-
-type PageTurn = Result<Next<DrainedPage>, IoError>;
-
-/// Missing shard topics keyed by their sorted genesis peers, with the peers in record order.
-type MissingTopics = BTreeMap<Vec<NodeId>, (Vec<NodeId>, BTreeSet<TopicId>)>;
-
 /// Drains one page of the rotation into the invocation it is given.
 #[derive(Debug, PartialEq)]
 pub struct DrainPageOperation {
@@ -115,6 +97,174 @@ pub struct DrainPageOperation {
     ids: IdMint,
     started_ms: u64,
     now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PageStep {
+    Read,
+    Decision,
+    Existing,
+    Missing,
+    MissingFinish,
+    Available,
+    Relay,
+    Lineage,
+    Publish,
+}
+
+type PageTurn = Result<Next<DrainedPage>, IoError>;
+
+/// Missing shard topics keyed by their sorted genesis peers, with the peers in record order.
+type MissingTopics = BTreeMap<Vec<NodeId>, (Vec<NodeId>, BTreeSet<TopicId>)>;
+
+impl Operation for DrainPageOperation {
+    type Output = DrainedPage;
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> PageTurn {
+        self.started_ms = self.now_ms;
+        let read = OutboxPagePlan {
+            prefix: Vec::new(),
+            start_after: self.invocation()?.cursor.clone(),
+            limit: self.limit,
+        };
+        self.ask(PageStep::Read, PlanOperation::new(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn {
+        let task_id = TaskKey::DrainSyncOutbox;
+        match self.step {
+            PageStep::Read => match result.child::<OutboxReadBatch, ApplyError>()? {
+                Ok(batch) if deletes_group(&batch) => {
+                    self.batch = Some(batch);
+                    self.ask(PageStep::Decision, SyncDecisionOperation)
+                }
+                Ok(batch) => self.scanned(batch),
+                Err(error) => {
+                    warn!(
+                        task_id = ?task_id,
+                        error = %error,
+                        "Failed to read document sync outbox record"
+                    );
+                    self.invocation()?.read_failed = true;
+                    self.done(PageEnd::Stop)
+                }
+            },
+            PageStep::Decision => {
+                if let Err(error) = result.child::<(), GroupDeletionError>()? {
+                    warn!(
+                        error = %error,
+                        "Group deletion decision is not durable; retaining outbox"
+                    );
+                    let invocation = self.invocation()?;
+                    invocation.read_failed = true;
+                    invocation.outcome.retry_needed = true;
+                    return self.done(PageEnd::Stop);
+                }
+                let batch = self.batch.take().ok_or(IoError::Unfinished)?;
+                self.scanned(batch)
+            }
+            PageStep::Existing => {
+                let existing = existing_topics(result)?;
+                self.missing(&existing)
+            }
+            PageStep::Missing => {
+                let synced = result.child::<DocumentReconcileResult, ApplyError>()?;
+                let synced = DocumentNetEvent::reconciled(synced);
+                let event = Event::Net(NetEvent::DocumentSync(synced));
+                let generation = self.ids.mint(self.now_ms);
+                let batch = (Vec::new(), Vec::new());
+                let outcome = DrainSyncOutcome::default();
+                let serving = Some(self.serving);
+                let finish = FinishBatchOperation::new(serving, generation, batch, event, outcome);
+                self.ask(PageStep::MissingFinish, finish)
+            }
+            PageStep::MissingFinish => {
+                let outcome = match result.child::<FinishedBatch, IoError>()? {
+                    Ok(finished) => finished.outcome,
+                    Err(error) => {
+                        warn!(
+                            task_id = ?task_id,
+                            %error,
+                            "Finishing a document sync batch broke off"
+                        );
+                        DrainSyncOutcome {
+                            retry_needed: true,
+                            ..DrainSyncOutcome::default()
+                        }
+                    }
+                };
+                self.invocation()?.outcome.merge(outcome);
+                self.next_missing()
+            }
+            PageStep::Available => {
+                let existing = existing_topics(result)?;
+                self.partition(existing)
+            }
+            PageStep::Relay => {
+                let invocation = self.invocation()?;
+                let relaying = std::mem::take(&mut invocation.defer.relay_origins);
+                match result.child::<RelayedRecords, IoError>()? {
+                    Ok(relayed) => {
+                        invocation.undeliverable += relayed.left;
+                        invocation.deferred += relayed.held;
+                        invocation.outcome.retry_needed |= relayed.retry;
+                        // The domains of a relay that did not go out hold on the next pages, as
+                        // does the origin of an accepted one; a refused one holds nothing.
+                        let defer = &mut invocation.defer;
+                        defer.deferred_topics.extend(relayed.held_topics);
+                        defer.blocked_origins.extend(relayed.held_origins);
+                        defer.blocked_origins.extend(relayed.kept_origins);
+                    }
+                    Err(error) => {
+                        warn!(%error, "Relaying undeliverable outbox records broke off");
+                        invocation.outcome.retry_needed = true;
+                        invocation.defer.blocked_origins.extend(relaying);
+                    }
+                }
+                match self.records.is_empty() {
+                    true => self.publish(),
+                    false => self.split(),
+                }
+            }
+            PageStep::Lineage => {
+                let lineages = lineages(&self.topics, result)?;
+                self.publish_with(lineages)
+            }
+            PageStep::Publish => {
+                let elapsed = Duration::from_millis(self.now_ms.saturating_sub(self.started_ms));
+                let blocked = std::mem::take(&mut self.blocked);
+                let published = result.child::<PublishedBatches, IoError>()?;
+                let page = self.page.as_mut().ok_or(IoError::Unfinished)?;
+                match published {
+                    Ok(done) => {
+                        page.invocation.publish_elapsed += done.publish_elapsed;
+                        page.invocation.merge_outcome(done.outcome);
+                        page.published.extend(done.published);
+                        page.deleted.extend(done.deleted);
+                    }
+                    Err(error) => {
+                        warn!(
+                            task_id = ?task_id,
+                            %error,
+                            "Publishing document sync batches broke off"
+                        );
+                        page.invocation.publish_elapsed += elapsed;
+                        page.invocation.merge_outcome(blocked);
+                    }
+                }
+                self.finished()
+            }
+        }
+    }
 }
 
 impl DrainPageOperation {
@@ -480,156 +630,6 @@ fn deletes_group(batch: &OutboxReadBatch) -> bool {
         }
         _ => false,
     })
-}
-
-impl Operation for DrainPageOperation {
-    type Output = DrainedPage;
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> PageTurn {
-        self.started_ms = self.now_ms;
-        let read = OutboxPagePlan {
-            prefix: Vec::new(),
-            start_after: self.invocation()?.cursor.clone(),
-            limit: self.limit,
-        };
-        self.ask(PageStep::Read, PlanOperation::new(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> PageTurn {
-        let task_id = TaskKey::DrainSyncOutbox;
-        match self.step {
-            PageStep::Read => match result.child::<OutboxReadBatch, ApplyError>()? {
-                Ok(batch) if deletes_group(&batch) => {
-                    self.batch = Some(batch);
-                    self.ask(PageStep::Decision, SyncDecisionOperation)
-                }
-                Ok(batch) => self.scanned(batch),
-                Err(error) => {
-                    warn!(
-                        task_id = ?task_id,
-                        error = %error,
-                        "Failed to read document sync outbox record"
-                    );
-                    self.invocation()?.read_failed = true;
-                    self.done(PageEnd::Stop)
-                }
-            },
-            PageStep::Decision => {
-                if let Err(error) = result.child::<(), GroupDeletionError>()? {
-                    warn!(
-                        error = %error,
-                        "Group deletion decision is not durable; retaining outbox"
-                    );
-                    let invocation = self.invocation()?;
-                    invocation.read_failed = true;
-                    invocation.outcome.retry_needed = true;
-                    return self.done(PageEnd::Stop);
-                }
-                let batch = self.batch.take().ok_or(IoError::Unfinished)?;
-                self.scanned(batch)
-            }
-            PageStep::Existing => {
-                let existing = existing_topics(result)?;
-                self.missing(&existing)
-            }
-            PageStep::Missing => {
-                let synced = result.child::<DocumentReconcileResult, ApplyError>()?;
-                let synced = DocumentNetEvent::reconciled(synced);
-                let event = Event::Net(NetEvent::DocumentSync(synced));
-                let generation = self.ids.mint(self.now_ms);
-                let batch = (Vec::new(), Vec::new());
-                let outcome = DrainSyncOutcome::default();
-                let serving = Some(self.serving);
-                let finish = FinishBatchOperation::new(serving, generation, batch, event, outcome);
-                self.ask(PageStep::MissingFinish, finish)
-            }
-            PageStep::MissingFinish => {
-                let outcome = match result.child::<FinishedBatch, IoError>()? {
-                    Ok(finished) => finished.outcome,
-                    Err(error) => {
-                        warn!(
-                            task_id = ?task_id,
-                            %error,
-                            "Finishing a document sync batch broke off"
-                        );
-                        DrainSyncOutcome {
-                            retry_needed: true,
-                            ..DrainSyncOutcome::default()
-                        }
-                    }
-                };
-                self.invocation()?.outcome.merge(outcome);
-                self.next_missing()
-            }
-            PageStep::Available => {
-                let existing = existing_topics(result)?;
-                self.partition(existing)
-            }
-            PageStep::Relay => {
-                let invocation = self.invocation()?;
-                let relaying = std::mem::take(&mut invocation.defer.relay_origins);
-                match result.child::<RelayedRecords, IoError>()? {
-                    Ok(relayed) => {
-                        invocation.undeliverable += relayed.left;
-                        invocation.deferred += relayed.held;
-                        invocation.outcome.retry_needed |= relayed.retry;
-                        // The domains of a relay that did not go out hold on the next pages, as
-                        // does the origin of an accepted one; a refused one holds nothing.
-                        let defer = &mut invocation.defer;
-                        defer.deferred_topics.extend(relayed.held_topics);
-                        defer.blocked_origins.extend(relayed.held_origins);
-                        defer.blocked_origins.extend(relayed.kept_origins);
-                    }
-                    Err(error) => {
-                        warn!(%error, "Relaying undeliverable outbox records broke off");
-                        invocation.outcome.retry_needed = true;
-                        invocation.defer.blocked_origins.extend(relaying);
-                    }
-                }
-                match self.records.is_empty() {
-                    true => self.publish(),
-                    false => self.split(),
-                }
-            }
-            PageStep::Lineage => {
-                let lineages = lineages(&self.topics, result)?;
-                self.publish_with(lineages)
-            }
-            PageStep::Publish => {
-                let elapsed = Duration::from_millis(self.now_ms.saturating_sub(self.started_ms));
-                let blocked = std::mem::take(&mut self.blocked);
-                let published = result.child::<PublishedBatches, IoError>()?;
-                let page = self.page.as_mut().ok_or(IoError::Unfinished)?;
-                match published {
-                    Ok(done) => {
-                        page.invocation.publish_elapsed += done.publish_elapsed;
-                        page.invocation.merge_outcome(done.outcome);
-                        page.published.extend(done.published);
-                        page.deleted.extend(done.deleted);
-                    }
-                    Err(error) => {
-                        warn!(
-                            task_id = ?task_id,
-                            %error,
-                            "Publishing document sync batches broke off"
-                        );
-                        page.invocation.publish_elapsed += elapsed;
-                        page.invocation.merge_outcome(blocked);
-                    }
-                }
-                self.finished()
-            }
-        }
-    }
 }
 
 #[cfg(test)]

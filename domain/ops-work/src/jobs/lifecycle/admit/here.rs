@@ -87,87 +87,6 @@ pub fn placement_failure(error: SubmitJobError) -> SubmitJobError {
     }
 }
 
-fn unavailable(error: impl std::fmt::Display) -> SubmitJobError {
-    SubmitJobError::PlacementUnavailable(error.to_string())
-}
-
-/// The state this holder currently reduces for `family`. The cached projection answers when
-/// current; otherwise the family is reduced once from its records. A family this node cannot
-/// fully reduce is reported as indeterminate.
-#[derive(Debug, PartialEq)]
-pub(in crate::jobs::lifecycle) struct ObservedStateOperation {
-    family: JobFamilyId,
-    now_ms: u64,
-    reducing: bool,
-}
-
-impl ObservedStateOperation {
-    pub(in crate::jobs::lifecycle) fn new(family: JobFamilyId, now_ms: u64) -> Self {
-        Self {
-            family,
-            now_ms,
-            reducing: false,
-        }
-    }
-}
-
-fn state_of(
-    cache: Option<aruna_core::structs::execution::job::family::JobProjection>,
-) -> LogicalJobState {
-    cache.map_or(LogicalJobState::Indeterminate, |projection| {
-        projection.state
-    })
-}
-
-impl Operation for ObservedStateOperation {
-    type Output = LogicalJobState;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<LogicalJobState>, IoError> {
-        Ok(Next::Call(IoCall::Page {
-            space: FAMILY_PROJECTION_KEYSPACE,
-            prefix: family_prefix(&self.family),
-            after: None,
-            limit: 1,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<LogicalJobState>, IoError> {
-        if self.reducing {
-            let projection = match result.child::<ProjectedFamily, RecordStoreError>()? {
-                Ok(projected) if projected.truncated => {
-                    warn!("Replayed submission reduced only part of its family");
-                    None
-                }
-                Ok(projected) => projected.projection,
-                Err(error) => {
-                    warn!(error = %error, "Replayed submission could not reduce its family");
-                    None
-                }
-            };
-            return Ok(Next::Done(state_of(projection)));
-        }
-        let (rows, _) = result.page()?;
-        let cached = rows
-            .first()
-            .and_then(|(_, value)| ProjectionCache::decode(value));
-        if let Some(cache) = cached.filter(|cache| !cache.stale) {
-            return Ok(Next::Done(state_of(cache.projection)));
-        }
-        self.reducing = true;
-        // A conflict lost to a concurrent projection of the family reruns the reduction.
-        let (family, now_ms) = (self.family, self.now_ms);
-        let build = move || {
-            ProjectFamilyOperation::new(ProjectFamilyConfig {
-                family: FamilyRef::Family(family),
-                now_ms,
-                rebuild: false,
-            })
-        };
-        Ok(Next::Call(IoCall::retry_with(build, &family.to_bytes())))
-    }
-}
-
 /// One submission this node admits as the holder of its family.
 #[derive(Debug, PartialEq)]
 pub(in crate::jobs::lifecycle) struct LocalAdmission {
@@ -180,17 +99,6 @@ pub(in crate::jobs::lifecycle) struct LocalAdmission {
     pub(in crate::jobs::lifecycle) now_ms: u64,
     /// The fresh heartbeats the quota's group view merges.
     pub(in crate::jobs::lifecycle) fresh: BTreeMap<NodeId, HeldHeartbeat>,
-}
-
-#[derive(Debug, PartialEq)]
-enum AdmitStep {
-    SignSpec,
-    SignClaim,
-    Claims,
-    Quota,
-    Admit,
-    Backoff,
-    Observed,
 }
 
 /// Signs and commits the spec and claim of the minted alias, canonical at this accept; a replay
@@ -207,7 +115,113 @@ pub(in crate::jobs::lifecycle) struct AdmitHereOperation {
     step: AdmitStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum AdmitStep {
+    SignSpec,
+    SignClaim,
+    Claims,
+    Quota,
+    Admit,
+    Backoff,
+    Observed,
+}
+
 type AdmitNext = Result<Next<AcceptedSubmission>, SubmitJobError>;
+
+impl Operation for AdmitHereOperation {
+    type Output = AcceptedSubmission;
+    type Error = SubmitJobError;
+
+    fn first(&mut self) -> AdmitNext {
+        let spec = self.spec()?;
+        let admission = &self.admission;
+        self.claim = Some(SubmissionClaim {
+            submission_id: admission.identity.submission_id,
+            job_id: admission.job_id,
+            request_digest: admission.identity.request_digest,
+            spec_digest: spec.spec_digest,
+            committing_node_id: admission.local,
+            accepted_at_ms: admission.now_ms,
+        });
+        self.sign(JobFamilyRecord::Spec(Box::new(spec)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AdmitNext {
+        match self.step {
+            AdmitStep::SignSpec => {
+                self.spec_frame = Some(signed_frame(result)?);
+                let claim = self
+                    .claim
+                    .take()
+                    .ok_or_else(|| unavailable("the claim was lost"))?;
+                self.step = AdmitStep::SignClaim;
+                self.sign(JobFamilyRecord::Claim(claim))
+            }
+            AdmitStep::SignClaim => {
+                let claim = signed_frame(result)?;
+                let spec = self
+                    .spec_frame
+                    .take()
+                    .ok_or_else(|| unavailable("the signed spec was lost"))?;
+                self.candidate = Some(AdmissionCandidate {
+                    job_id: self.admission.job_id,
+                    spec,
+                    claim,
+                });
+                self.claims()
+            }
+            AdmitStep::Claims => {
+                let (rows, _) = result.page()?;
+                match rows.is_empty() {
+                    true => self.quota(),
+                    false => self.admit((None, None)),
+                }
+            }
+            AdmitStep::Quota => {
+                let verdict = result
+                    .child::<QuotaVerdict, QuotaError>()?
+                    .map_err(unavailable)?;
+                self.admit(verdict)
+            }
+            AdmitStep::Admit => match result.child::<AdmittedSubmission, LifecycleError>()? {
+                Ok(admitted) => self.admitted(admitted),
+                Err(LifecycleError::Storage(StorageError::TransactionConflict))
+                    if self.attempt + 1 < ADMISSION_ATTEMPTS =>
+                {
+                    self.attempt += 1;
+                    let group_id = self.admission.request.spec.group_id;
+                    debug!(group_id = %group_id, "Retrying an admission a concurrent one won");
+                    // An immediate rerun spends every attempt in one contention window.
+                    self.step = AdmitStep::Backoff;
+                    let seed = self.admission.job_id.to_bytes();
+                    let wait = conflict_backoff(self.attempt - 1, &seed[8..]);
+                    Ok(Next::Call(IoCall::Delay(wait)))
+                }
+                Err(error) => Err(admission_error(error)),
+            },
+            AdmitStep::Backoff => match result {
+                IoResult::Woke => self.claims(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            AdmitStep::Observed => {
+                let state = result.child::<LogicalJobState, IoError>()?;
+                let state = state.unwrap_or_else(|error| {
+                    warn!(error = %error, "Replayed submission could not read its state");
+                    LogicalJobState::Indeterminate
+                });
+                let admitted = self
+                    .admitted
+                    .take()
+                    .ok_or_else(|| unavailable("the admission was lost"))?;
+                self.accept(admitted, state)
+            }
+        }
+    }
+}
 
 impl AdmitHereOperation {
     pub(in crate::jobs::lifecycle) fn new(admission: LocalAdmission) -> Self {
@@ -363,6 +377,75 @@ impl AdmitHereOperation {
     }
 }
 
+/// The state this holder currently reduces for `family`. The cached projection answers when
+/// current; otherwise the family is reduced once from its records. A family this node cannot
+/// fully reduce is reported as indeterminate.
+#[derive(Debug, PartialEq)]
+pub(in crate::jobs::lifecycle) struct ObservedStateOperation {
+    family: JobFamilyId,
+    now_ms: u64,
+    reducing: bool,
+}
+
+impl Operation for ObservedStateOperation {
+    type Output = LogicalJobState;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<LogicalJobState>, IoError> {
+        Ok(Next::Call(IoCall::Page {
+            space: FAMILY_PROJECTION_KEYSPACE,
+            prefix: family_prefix(&self.family),
+            after: None,
+            limit: 1,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LogicalJobState>, IoError> {
+        if self.reducing {
+            let projection = match result.child::<ProjectedFamily, RecordStoreError>()? {
+                Ok(projected) if projected.truncated => {
+                    warn!("Replayed submission reduced only part of its family");
+                    None
+                }
+                Ok(projected) => projected.projection,
+                Err(error) => {
+                    warn!(error = %error, "Replayed submission could not reduce its family");
+                    None
+                }
+            };
+            return Ok(Next::Done(state_of(projection)));
+        }
+        let (rows, _) = result.page()?;
+        let cached = rows
+            .first()
+            .and_then(|(_, value)| ProjectionCache::decode(value));
+        if let Some(cache) = cached.filter(|cache| !cache.stale) {
+            return Ok(Next::Done(state_of(cache.projection)));
+        }
+        self.reducing = true;
+        // A conflict lost to a concurrent projection of the family reruns the reduction.
+        let (family, now_ms) = (self.family, self.now_ms);
+        let build = move || {
+            ProjectFamilyOperation::new(ProjectFamilyConfig {
+                family: FamilyRef::Family(family),
+                now_ms,
+                rebuild: false,
+            })
+        };
+        Ok(Next::Call(IoCall::retry_with(build, &family.to_bytes())))
+    }
+}
+
+impl ObservedStateOperation {
+    pub(in crate::jobs::lifecycle) fn new(family: JobFamilyId, now_ms: u64) -> Self {
+        Self {
+            family,
+            now_ms,
+            reducing: false,
+        }
+    }
+}
+
 /// The record frame a sign effect answered.
 fn signed_frame(result: IoResult) -> Result<JobRecordFrame, SubmitJobError> {
     let IoResult::Event(event) = result else {
@@ -385,99 +468,16 @@ fn signed_frame(result: IoResult) -> Result<JobRecordFrame, SubmitJobError> {
     }
 }
 
-impl Operation for AdmitHereOperation {
-    type Output = AcceptedSubmission;
-    type Error = SubmitJobError;
+fn state_of(
+    cache: Option<aruna_core::structs::execution::job::family::JobProjection>,
+) -> LogicalJobState {
+    cache.map_or(LogicalJobState::Indeterminate, |projection| {
+        projection.state
+    })
+}
 
-    fn first(&mut self) -> AdmitNext {
-        let spec = self.spec()?;
-        let admission = &self.admission;
-        self.claim = Some(SubmissionClaim {
-            submission_id: admission.identity.submission_id,
-            job_id: admission.job_id,
-            request_digest: admission.identity.request_digest,
-            spec_digest: spec.spec_digest,
-            committing_node_id: admission.local,
-            accepted_at_ms: admission.now_ms,
-        });
-        self.sign(JobFamilyRecord::Spec(Box::new(spec)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AdmitNext {
-        match self.step {
-            AdmitStep::SignSpec => {
-                self.spec_frame = Some(signed_frame(result)?);
-                let claim = self
-                    .claim
-                    .take()
-                    .ok_or_else(|| unavailable("the claim was lost"))?;
-                self.step = AdmitStep::SignClaim;
-                self.sign(JobFamilyRecord::Claim(claim))
-            }
-            AdmitStep::SignClaim => {
-                let claim = signed_frame(result)?;
-                let spec = self
-                    .spec_frame
-                    .take()
-                    .ok_or_else(|| unavailable("the signed spec was lost"))?;
-                self.candidate = Some(AdmissionCandidate {
-                    job_id: self.admission.job_id,
-                    spec,
-                    claim,
-                });
-                self.claims()
-            }
-            AdmitStep::Claims => {
-                let (rows, _) = result.page()?;
-                match rows.is_empty() {
-                    true => self.quota(),
-                    false => self.admit((None, None)),
-                }
-            }
-            AdmitStep::Quota => {
-                let verdict = result
-                    .child::<QuotaVerdict, QuotaError>()?
-                    .map_err(unavailable)?;
-                self.admit(verdict)
-            }
-            AdmitStep::Admit => match result.child::<AdmittedSubmission, LifecycleError>()? {
-                Ok(admitted) => self.admitted(admitted),
-                Err(LifecycleError::Storage(StorageError::TransactionConflict))
-                    if self.attempt + 1 < ADMISSION_ATTEMPTS =>
-                {
-                    self.attempt += 1;
-                    let group_id = self.admission.request.spec.group_id;
-                    debug!(group_id = %group_id, "Retrying an admission a concurrent one won");
-                    // An immediate rerun spends every attempt in one contention window.
-                    self.step = AdmitStep::Backoff;
-                    let seed = self.admission.job_id.to_bytes();
-                    let wait = conflict_backoff(self.attempt - 1, &seed[8..]);
-                    Ok(Next::Call(IoCall::Delay(wait)))
-                }
-                Err(error) => Err(admission_error(error)),
-            },
-            AdmitStep::Backoff => match result {
-                IoResult::Woke => self.claims(),
-                other => Err(IoError::Unexpected {
-                    expected: "IoResult::Woke",
-                    got: other.label(),
-                }
-                .into()),
-            },
-            AdmitStep::Observed => {
-                let state = result.child::<LogicalJobState, IoError>()?;
-                let state = state.unwrap_or_else(|error| {
-                    warn!(error = %error, "Replayed submission could not read its state");
-                    LogicalJobState::Indeterminate
-                });
-                let admitted = self
-                    .admitted
-                    .take()
-                    .ok_or_else(|| unavailable("the admission was lost"))?;
-                self.accept(admitted, state)
-            }
-        }
-    }
+fn unavailable(error: impl std::fmt::Display) -> SubmitJobError {
+    SubmitJobError::PlacementUnavailable(error.to_string())
 }
 
 #[cfg(test)]

@@ -43,6 +43,9 @@ use crate::jobs::records::family::{FamilyReadError, LoadFamilyOperation};
 /// Spacing between retries of a terminal publication that stayed pending.
 pub const SETTLE_RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// This node and the realm it serves, or `None` without a net transport.
+type Serving = Option<(NodeId, RealmId)>;
+
 /// Asks the settle task to retry the terminal obligations still held here.
 pub fn schedule_terminal_settle(after: Duration) -> Effect {
     Effect::Task(TaskEffect::ResetTimer {
@@ -60,23 +63,6 @@ pub struct PublishProgressOperation {
     serving: Serving,
     now_ms: u64,
     publishing: bool,
-}
-
-impl PublishProgressOperation {
-    pub fn new(
-        job_id: JobId,
-        state: PhysicalExecutionState,
-        serving: Serving,
-        now_ms: u64,
-    ) -> Self {
-        Self {
-            job_id,
-            state,
-            serving,
-            now_ms,
-            publishing: false,
-        }
-    }
 }
 
 impl Operation for PublishProgressOperation {
@@ -105,37 +91,22 @@ impl Operation for PublishProgressOperation {
     }
 }
 
-/// The next sequence and predecessor digest of a chain proven contiguous from
-/// `root`. `None` is a gap, a duplicate sequence, or a broken predecessor: the
-/// chain cannot be extended without forging one of them.
-fn chain_tip(updates: &[&ExecutionUpdate], root: [u8; 32]) -> Option<(u64, [u8; 32])> {
-    let mut ordered: Vec<&ExecutionUpdate> = updates.to_vec();
-    ordered.sort_by_key(|update| update.sequence);
-    let mut previous = root;
-    for (index, update) in ordered.iter().enumerate() {
-        if update.sequence != index as u64 || update.previous_digest != previous {
-            return None;
+impl PublishProgressOperation {
+    pub fn new(
+        job_id: JobId,
+        state: PhysicalExecutionState,
+        serving: Serving,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            job_id,
+            state,
+            serving,
+            now_ms,
+            publishing: false,
         }
-        previous = update.digest().ok()?;
     }
-    let next = ordered
-        .last()
-        .map_or(0, |update| update.sequence.saturating_add(1));
-    Some((next, previous))
 }
-
-/// This node and the realm it serves, or `None` without a net transport.
-type Serving = Option<(NodeId, RealmId)>;
-
-#[derive(Debug, PartialEq)]
-enum PublishState {
-    Receipts,
-    Updates,
-    Sign,
-    Append,
-}
-
-type PublishStep = Result<Next<bool>, LifecycleError>;
 
 /// Publishes one local execution state; sequence and previous digest come from stored records, so
 /// a replay is idempotent and a lost publication never breaks the chain. Only the receipted
@@ -150,6 +121,44 @@ pub struct PublishStateOperation {
     now_ms: u64,
     root: [u8; 32],
     stage: PublishState,
+}
+
+#[derive(Debug, PartialEq)]
+enum PublishState {
+    Receipts,
+    Updates,
+    Sign,
+    Append,
+}
+
+type PublishStep = Result<Next<bool>, LifecycleError>;
+
+impl Operation for PublishStateOperation {
+    type Output = bool;
+    type Error = LifecycleError;
+
+    fn first(&mut self) -> PublishStep {
+        let Some((local, _)) = self.serving else {
+            return self.pending("Execution update needs a net handle; publication abandoned");
+        };
+        if self.chain.executor_node_id != local {
+            return self.pending("Only the receipted executor may publish this execution");
+        }
+        let receipts = LoadFamilyOperation::kind(self.chain.family, JobRecordKind::Receipt);
+        Ok(Next::Call(IoCall::child(receipts)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishStep {
+        let Some(serving) = self.serving else {
+            return Ok(Next::Done(false));
+        };
+        match self.stage {
+            PublishState::Receipts => self.receipts(result),
+            PublishState::Updates => self.sign(result, serving),
+            PublishState::Sign => self.append(result, serving),
+            PublishState::Append => self.appended(result, serving),
+        }
+    }
 }
 
 impl PublishStateOperation {
@@ -337,32 +346,15 @@ impl PublishStateOperation {
     }
 }
 
-impl Operation for PublishStateOperation {
-    type Output = bool;
-    type Error = LifecycleError;
-
-    fn first(&mut self) -> PublishStep {
-        let Some((local, _)) = self.serving else {
-            return self.pending("Execution update needs a net handle; publication abandoned");
-        };
-        if self.chain.executor_node_id != local {
-            return self.pending("Only the receipted executor may publish this execution");
-        }
-        let receipts = LoadFamilyOperation::kind(self.chain.family, JobRecordKind::Receipt);
-        Ok(Next::Call(IoCall::child(receipts)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishStep {
-        let Some(serving) = self.serving else {
-            return Ok(Next::Done(false));
-        };
-        match self.stage {
-            PublishState::Receipts => self.receipts(result),
-            PublishState::Updates => self.sign(result, serving),
-            PublishState::Sign => self.append(result, serving),
-            PublishState::Append => self.appended(result, serving),
-        }
-    }
+/// Publishes the terminal state of a receipted execution and releases its
+/// reservation. Success names the digest of the output record stored before it,
+/// so a success can never be projected without its exact outputs.
+#[derive(Debug, PartialEq)]
+pub struct PublishTerminalOperation {
+    record: JobRecord,
+    serving: Serving,
+    now_ms: u64,
+    stage: TerminalState,
 }
 
 #[derive(Debug, PartialEq)]
@@ -373,15 +365,46 @@ enum TerminalState {
     Release,
 }
 
-/// Publishes the terminal state of a receipted execution and releases its
-/// reservation. Success names the digest of the output record stored before it,
-/// so a success can never be projected without its exact outputs.
-#[derive(Debug, PartialEq)]
-pub struct PublishTerminalOperation {
-    record: JobRecord,
-    serving: Serving,
-    now_ms: u64,
-    stage: TerminalState,
+impl Operation for PublishTerminalOperation {
+    type Output = bool;
+    type Error = LifecycleError;
+
+    fn first(&mut self) -> PublishStep {
+        if terminal_state(&self.record).is_none() {
+            return Ok(Next::Done(true));
+        }
+        Ok(Next::Call(IoCall::child(HeldReservations::of_job(
+            self.record.job_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishStep {
+        let Some(state) = terminal_state(&self.record) else {
+            return Ok(Next::Done(true));
+        };
+        match self.stage {
+            TerminalState::Held => self.chain(result),
+            TerminalState::Chain => self.publish(result, state),
+            TerminalState::Publish(execution_id) => {
+                if !result.child::<bool, LifecycleError>()?.unwrap_or(false) {
+                    return Ok(Next::Done(false));
+                }
+                self.stage = TerminalState::Release;
+                let build = move || ReleaseExecutionOperation::new(execution_id);
+                Ok(Next::Call(IoCall::retry_with(
+                    build,
+                    &execution_id.to_bytes(),
+                )))
+            }
+            TerminalState::Release => {
+                if let Err(error) = result.child::<bool, LifecycleError>()? {
+                    warn!(error = %error, "Execution reservation release failed");
+                    return Ok(Next::Done(false));
+                }
+                Ok(Next::Done(true))
+            }
+        }
+    }
 }
 
 impl PublishTerminalOperation {
@@ -454,48 +477,6 @@ impl PublishTerminalOperation {
     }
 }
 
-impl Operation for PublishTerminalOperation {
-    type Output = bool;
-    type Error = LifecycleError;
-
-    fn first(&mut self) -> PublishStep {
-        if terminal_state(&self.record).is_none() {
-            return Ok(Next::Done(true));
-        }
-        Ok(Next::Call(IoCall::child(HeldReservations::of_job(
-            self.record.job_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishStep {
-        let Some(state) = terminal_state(&self.record) else {
-            return Ok(Next::Done(true));
-        };
-        match self.stage {
-            TerminalState::Held => self.chain(result),
-            TerminalState::Chain => self.publish(result, state),
-            TerminalState::Publish(execution_id) => {
-                if !result.child::<bool, LifecycleError>()?.unwrap_or(false) {
-                    return Ok(Next::Done(false));
-                }
-                self.stage = TerminalState::Release;
-                let build = move || ReleaseExecutionOperation::new(execution_id);
-                Ok(Next::Call(IoCall::retry_with(
-                    build,
-                    &execution_id.to_bytes(),
-                )))
-            }
-            TerminalState::Release => {
-                if let Err(error) = result.child::<bool, LifecycleError>()? {
-                    warn!(error = %error, "Execution reservation release failed");
-                    return Ok(Next::Done(false));
-                }
-                Ok(Next::Done(true))
-            }
-        }
-    }
-}
-
 /// Retries terminal publication and capacity release for every durable local
 /// terminal execution that still has a reservation. `true` means at least one obligation
 /// stayed pending, so the caller must run it again.
@@ -508,6 +489,28 @@ pub struct SettleTerminalsOperation {
     /// Whether an obligation stayed pending, so the settle must run again.
     pending: bool,
     publishing: bool,
+}
+
+impl Operation for SettleTerminalsOperation {
+    type Output = bool;
+    type Error = LifecycleError;
+
+    fn first(&mut self) -> PublishStep {
+        Ok(Next::Call(IoCall::child(HeldReservations::all())))
+    }
+
+    fn next(&mut self, result: IoResult) -> PublishStep {
+        if self.publishing {
+            return self.published(result);
+        }
+        if self.current.is_some() {
+            return self.settle(result);
+        }
+        self.held = result
+            .child::<Vec<JobReservationRecord>, LifecycleError>()??
+            .into();
+        self.read_next()
+    }
 }
 
 impl SettleTerminalsOperation {
@@ -565,26 +568,23 @@ impl SettleTerminalsOperation {
     }
 }
 
-impl Operation for SettleTerminalsOperation {
-    type Output = bool;
-    type Error = LifecycleError;
-
-    fn first(&mut self) -> PublishStep {
-        Ok(Next::Call(IoCall::child(HeldReservations::all())))
-    }
-
-    fn next(&mut self, result: IoResult) -> PublishStep {
-        if self.publishing {
-            return self.published(result);
+/// The next sequence and predecessor digest of a chain proven contiguous from
+/// `root`. `None` is a gap, a duplicate sequence, or a broken predecessor: the
+/// chain cannot be extended without forging one of them.
+fn chain_tip(updates: &[&ExecutionUpdate], root: [u8; 32]) -> Option<(u64, [u8; 32])> {
+    let mut ordered: Vec<&ExecutionUpdate> = updates.to_vec();
+    ordered.sort_by_key(|update| update.sequence);
+    let mut previous = root;
+    for (index, update) in ordered.iter().enumerate() {
+        if update.sequence != index as u64 || update.previous_digest != previous {
+            return None;
         }
-        if self.current.is_some() {
-            return self.settle(result);
-        }
-        self.held = result
-            .child::<Vec<JobReservationRecord>, LifecycleError>()??
-            .into();
-        self.read_next()
+        previous = update.digest().ok()?;
     }
+    let next = ordered
+        .last()
+        .map_or(0, |update| update.sequence.saturating_add(1));
+    Some((next, previous))
 }
 
 fn terminal_state(record: &JobRecord) -> Option<PhysicalExecutionState> {

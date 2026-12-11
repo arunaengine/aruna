@@ -27,11 +27,8 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 use aruna_ops_identity::secrets::node::record_key;
 
-/// The vault kind a manifest slot kind names.
-pub fn vault_kind(kind: aruna_plugin_contract::manifest::SecretKind) -> Option<SecretKind> {
-    let name = serde_json::to_value(kind).ok()?;
-    SecretKind::parse(name.as_str()?).ok()
-}
+/// The slots bound and what the admin should know about them.
+pub(crate) type BoundSlots = (BTreeMap<String, SecretBinding>, Vec<String>);
 
 /// Who installs into which group, on which management node, for which receiver.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,19 +36,6 @@ pub struct BindPlace {
     pub group_id: aruna_core::types::GroupId,
     pub local: Option<NodeId>,
     pub receiver: Option<NodeId>,
-}
-
-/// Whether the webhook that `slot` verifies reads its delivery id from the header the secret
-/// checks, so the id would carry the credential. Install and receiver both refuse it.
-pub(crate) fn delivery_clash(
-    manifest: &aruna_plugin_contract::manifest::Manifest,
-    slot: &str,
-    settings: &SecretSettings,
-) -> bool {
-    let hook = manifest.triggers.get(&TriggerKind::Webhook);
-    let hook = hook.filter(|hook| hook.verify.as_deref() == Some(slot));
-    let id = hook.and_then(|hook| hook.delivery_id.as_deref());
-    (id.zip(settings.get("header"))).is_some_and(|(id, header)| id.eq_ignore_ascii_case(header))
 }
 
 /// Why slots could not be bound.
@@ -80,14 +64,6 @@ impl From<IoError> for NodeCheckFailure {
     }
 }
 
-/// The slot a binding check is waiting for.
-#[derive(Debug, PartialEq)]
-struct PendingSlot {
-    slot: String,
-    binding: SecretBinding,
-    kind: SecretKind,
-}
-
 /// The bindings of every slot the manifest declares, from `requested` (slot to `scope:name`) or
 /// the same name in the group, each checked where it lives; and the warnings for slots whose use
 /// rule a realm admin must add.
@@ -103,8 +79,58 @@ pub(crate) struct BindSlots {
     warnings: Vec<String>,
 }
 
-/// The slots bound and what the admin should know about them.
-pub(crate) type BoundSlots = (BTreeMap<String, SecretBinding>, Vec<String>);
+/// The slot a binding check is waiting for.
+#[derive(Debug, PartialEq)]
+struct PendingSlot {
+    slot: String,
+    binding: SecretBinding,
+    kind: SecretKind,
+}
+
+impl Operation for BindSlots {
+    type Output = BoundSlots;
+    type Error = BindError;
+
+    fn first(&mut self) -> Result<Next<BoundSlots>, BindError> {
+        let unknown =
+            (self.requested.keys()).find(|slot| !self.manifest.secrets.contains_key(*slot));
+        if let Some(slot) = unknown {
+            return Err(BindError::Invalid(format!(
+                "the manifest has no secret slot `{slot}`"
+            )));
+        }
+        self.advance()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<BoundSlots>, BindError> {
+        let pending = self.pending.take().ok_or(IoError::Unfinished)?;
+        let settings = match pending.binding.scope {
+            BoundScope::Node => {
+                match result.child::<Option<String>, NodeCheckFailure>()? {
+                    Ok(_) => {}
+                    Err(NodeCheckFailure(NodeCheckError::Unavailable)) => {
+                        let silent = "the receiver did not answer".to_string();
+                        return Err(BindError::Unavailable(silent));
+                    }
+                    Err(_) => return Err(Self::missing(&pending)),
+                }
+                self.warn_rule(&pending);
+                None
+            }
+            _ => {
+                let entry = result.child::<Option<SecretEntry>, EntryError>()?;
+                let entry = entry.map_err(|error| BindError::Unavailable(error.to_string()))?;
+                let entry = entry.filter(|entry| entry.kind() == Some(&pending.kind));
+                if entry.as_ref().is_none_or(|entry| entry.info.is_none()) {
+                    return Err(Self::missing(&pending));
+                }
+                entry.as_ref().and_then(entry_settings)
+            }
+        };
+        self.bound(pending, settings)?;
+        self.advance()
+    }
+}
 
 impl BindSlots {
     pub(crate) fn new(
@@ -204,73 +230,12 @@ impl BindSlots {
     }
 }
 
-fn entry_settings(entry: &SecretEntry) -> Option<SecretSettings> {
-    match &entry.info.as_ref()?.body {
-        SecretBody::Info(info) => Some(info.settings.clone()),
-        _ => None,
-    }
-}
-
-impl Operation for BindSlots {
-    type Output = BoundSlots;
-    type Error = BindError;
-
-    fn first(&mut self) -> Result<Next<BoundSlots>, BindError> {
-        let unknown =
-            (self.requested.keys()).find(|slot| !self.manifest.secrets.contains_key(*slot));
-        if let Some(slot) = unknown {
-            return Err(BindError::Invalid(format!(
-                "the manifest has no secret slot `{slot}`"
-            )));
-        }
-        self.advance()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<BoundSlots>, BindError> {
-        let pending = self.pending.take().ok_or(IoError::Unfinished)?;
-        let settings = match pending.binding.scope {
-            BoundScope::Node => {
-                match result.child::<Option<String>, NodeCheckFailure>()? {
-                    Ok(_) => {}
-                    Err(NodeCheckFailure(NodeCheckError::Unavailable)) => {
-                        let silent = "the receiver did not answer".to_string();
-                        return Err(BindError::Unavailable(silent));
-                    }
-                    Err(_) => return Err(Self::missing(&pending)),
-                }
-                self.warn_rule(&pending);
-                None
-            }
-            _ => {
-                let entry = result.child::<Option<SecretEntry>, EntryError>()?;
-                let entry = entry.map_err(|error| BindError::Unavailable(error.to_string()))?;
-                let entry = entry.filter(|entry| entry.kind() == Some(&pending.kind));
-                if entry.as_ref().is_none_or(|entry| entry.info.is_none()) {
-                    return Err(Self::missing(&pending));
-                }
-                entry.as_ref().and_then(entry_settings)
-            }
-        };
-        self.bound(pending, settings)?;
-        self.advance()
-    }
-}
-
 /// Whether this node holds the node secret `name` with `kind`; answers the header its `header`
 /// setting names, in lowercase. Never the value.
 #[derive(Debug, PartialEq)]
 pub(crate) struct NodeSecretFits {
     name: SecretName,
     kind: SecretKind,
-}
-
-impl NodeSecretFits {
-    pub(crate) fn new(name: &SecretName, kind: &SecretKind) -> Self {
-        Self {
-            name: name.clone(),
-            kind: kind.clone(),
-        }
-    }
 }
 
 impl Operation for NodeSecretFits {
@@ -301,6 +266,15 @@ impl Operation for NodeSecretFits {
     }
 }
 
+impl NodeSecretFits {
+    pub(crate) fn new(name: &SecretName, kind: &SecretKind) -> Self {
+        Self {
+            name: name.clone(),
+            kind: kind.clone(),
+        }
+    }
+}
+
 /// Checks a node binding where it lives: on `receiver`, here or over the metadata transport;
 /// answers the secret's checked header as [`NodeSecretFits`] does.
 #[derive(Debug, PartialEq)]
@@ -309,21 +283,6 @@ pub(crate) struct CheckNodeBinding {
     receiver: NodeId,
     name: SecretName,
     kind: SecretKind,
-}
-
-impl CheckNodeBinding {
-    pub(crate) fn new(
-        (local, receiver): (NodeId, NodeId),
-        name: &SecretName,
-        kind: &SecretKind,
-    ) -> Self {
-        Self {
-            local,
-            receiver,
-            name: name.clone(),
-            kind: kind.clone(),
-        }
-    }
 }
 
 impl Operation for CheckNodeBinding {
@@ -360,6 +319,21 @@ impl Operation for CheckNodeBinding {
     }
 }
 
+impl CheckNodeBinding {
+    pub(crate) fn new(
+        (local, receiver): (NodeId, NodeId),
+        name: &SecretName,
+        kind: &SecretKind,
+    ) -> Self {
+        Self {
+            local,
+            receiver,
+            name: name.clone(),
+            kind: kind.clone(),
+        }
+    }
+}
+
 /// The receiver side of a node binding check, for a management node that installs or a server
 /// node that relays a webhook.
 #[derive(Debug, PartialEq)]
@@ -369,18 +343,6 @@ pub(crate) struct ServeNodeCheck {
     name: SecretName,
     kind: SecretKind,
     checked: bool,
-}
-
-impl ServeNodeCheck {
-    pub(crate) fn new(node: ServingNode, peer: NodeId, name: SecretName, kind: SecretKind) -> Self {
-        Self {
-            node,
-            peer,
-            name,
-            kind,
-            checked: false,
-        }
-    }
 }
 
 impl Operation for ServeNodeCheck {
@@ -408,6 +370,44 @@ impl Operation for ServeNodeCheck {
         self.checked = true;
         let fits = NodeSecretFits::new(&self.name, &self.kind);
         Ok(Next::Call(IoCall::child(fits)))
+    }
+}
+
+impl ServeNodeCheck {
+    pub(crate) fn new(node: ServingNode, peer: NodeId, name: SecretName, kind: SecretKind) -> Self {
+        Self {
+            node,
+            peer,
+            name,
+            kind,
+            checked: false,
+        }
+    }
+}
+
+/// The vault kind a manifest slot kind names.
+pub fn vault_kind(kind: aruna_plugin_contract::manifest::SecretKind) -> Option<SecretKind> {
+    let name = serde_json::to_value(kind).ok()?;
+    SecretKind::parse(name.as_str()?).ok()
+}
+
+/// Whether the webhook that `slot` verifies reads its delivery id from the header the secret
+/// checks, so the id would carry the credential. Install and receiver both refuse it.
+pub(crate) fn delivery_clash(
+    manifest: &aruna_plugin_contract::manifest::Manifest,
+    slot: &str,
+    settings: &SecretSettings,
+) -> bool {
+    let hook = manifest.triggers.get(&TriggerKind::Webhook);
+    let hook = hook.filter(|hook| hook.verify.as_deref() == Some(slot));
+    let id = hook.and_then(|hook| hook.delivery_id.as_deref());
+    (id.zip(settings.get("header"))).is_some_and(|(id, header)| id.eq_ignore_ascii_case(header))
+}
+
+fn entry_settings(entry: &SecretEntry) -> Option<SecretSettings> {
+    match &entry.info.as_ref()?.body {
+        SecretBody::Info(info) => Some(info.settings.clone()),
+        _ => None,
     }
 }
 

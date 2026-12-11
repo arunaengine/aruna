@@ -29,15 +29,6 @@ use super::store::job_calls::persist_output_record;
 use super::store::mutation_error::JobMutationError;
 use super::store::row_calls::read_output_record;
 
-#[derive(Debug, PartialEq)]
-enum OutputStep {
-    Chain,
-    Stored,
-    Signed,
-    Persisted(Box<JobRecordFrame>),
-    Appended,
-}
-
 /// Builds, signs and makes durable this execution's exact output record, then answers the
 /// digest terminal success must name. Success is refused when this fails, so an unpublishable
 /// or unsigned output set never becomes a result.
@@ -55,7 +46,67 @@ pub struct StoreOutputsOperation {
     step: OutputStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum OutputStep {
+    Chain,
+    Stored,
+    Signed,
+    Persisted(Box<JobRecordFrame>),
+    Appended,
+}
+
 type OutputNext = Result<Next<[u8; 32]>, JobError>;
+
+impl Operation for StoreOutputsOperation {
+    type Output = [u8; 32];
+    type Error = JobError;
+
+    fn first(&mut self) -> OutputNext {
+        self.node()?;
+        if self.record.plan_digest.is_none() {
+            return Err(JobError::permanent("execution job carries no plan digest"));
+        }
+        let set = OutputSet::canonical(std::mem::take(&mut self.outputs)).map_err(|error| {
+            JobError::permanent(format!("output set is not canonical: {error}"))
+        })?;
+        self.set = Some(set);
+        let chain =
+            ExecutionChainOperation::of_attempt(self.record.job_id, self.control.execution_id);
+        Ok(Next::Call(IoCall::child(chain)))
+    }
+
+    fn next(&mut self, result: IoResult) -> OutputNext {
+        match std::mem::replace(&mut self.step, OutputStep::Appended) {
+            OutputStep::Chain => {
+                let chain = result.child::<Option<ExecutionChain>, LifecycleError>()?;
+                self.chained(chain.ok().flatten())
+            }
+            OutputStep::Stored => {
+                let read = result.child::<Option<JobRecordEnvelope>, JobMutationError>()?;
+                self.stored(read.map_err(|error| {
+                    JobError::retryable(format!("output record read failed: {error}"))
+                })?)
+            }
+            OutputStep::Signed => self.signed(result),
+            OutputStep::Persisted(frame) => {
+                result
+                    .child::<(), JobMutationError>()?
+                    .map_err(|error| match error {
+                        JobMutationError::OutputRecordConflict => {
+                            JobError::permanent("execution output record digest is already stored")
+                        }
+                        error => {
+                            JobError::retryable(format!("output record write failed: {error}"))
+                        }
+                    })?;
+                self.append(*frame)
+            }
+            OutputStep::Appended => {
+                self.appended(result.child::<AppendOutcome, RecordStoreError>()?)
+            }
+        }
+    }
+}
 
 impl StoreOutputsOperation {
     pub fn new(
@@ -283,57 +334,6 @@ fn frame_digest(frame: &JobRecordFrame) -> Result<[u8; 32], JobError> {
         .envelope()
         .digest()
         .map_err(|error| JobError::permanent(format!("output record digest failed: {error}")))
-}
-
-impl Operation for StoreOutputsOperation {
-    type Output = [u8; 32];
-    type Error = JobError;
-
-    fn first(&mut self) -> OutputNext {
-        self.node()?;
-        if self.record.plan_digest.is_none() {
-            return Err(JobError::permanent("execution job carries no plan digest"));
-        }
-        let set = OutputSet::canonical(std::mem::take(&mut self.outputs)).map_err(|error| {
-            JobError::permanent(format!("output set is not canonical: {error}"))
-        })?;
-        self.set = Some(set);
-        let chain =
-            ExecutionChainOperation::of_attempt(self.record.job_id, self.control.execution_id);
-        Ok(Next::Call(IoCall::child(chain)))
-    }
-
-    fn next(&mut self, result: IoResult) -> OutputNext {
-        match std::mem::replace(&mut self.step, OutputStep::Appended) {
-            OutputStep::Chain => {
-                let chain = result.child::<Option<ExecutionChain>, LifecycleError>()?;
-                self.chained(chain.ok().flatten())
-            }
-            OutputStep::Stored => {
-                let read = result.child::<Option<JobRecordEnvelope>, JobMutationError>()?;
-                self.stored(read.map_err(|error| {
-                    JobError::retryable(format!("output record read failed: {error}"))
-                })?)
-            }
-            OutputStep::Signed => self.signed(result),
-            OutputStep::Persisted(frame) => {
-                result
-                    .child::<(), JobMutationError>()?
-                    .map_err(|error| match error {
-                        JobMutationError::OutputRecordConflict => {
-                            JobError::permanent("execution output record digest is already stored")
-                        }
-                        error => {
-                            JobError::retryable(format!("output record write failed: {error}"))
-                        }
-                    })?;
-                self.append(*frame)
-            }
-            OutputStep::Appended => {
-                self.appended(result.child::<AppendOutcome, RecordStoreError>()?)
-            }
-        }
-    }
 }
 
 #[cfg(test)]

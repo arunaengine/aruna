@@ -37,6 +37,8 @@ use crate::notifications::watch::records::{
 use crate::notifications::watch::store::{CreateWatchOperation, StoreWatchOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
+type Turn = Result<Next<UserAnswer>, WatchDispatchError>;
+
 /// Watch CRUD dispatch outcome. Distinguishes the per-user cap so the REST layer
 /// can answer 409, and an unauthorized watched path so it can answer 403, instead
 /// of a generic proxy failure.
@@ -85,16 +87,6 @@ pub enum UserAnswer {
     Watches(Vec<WatchSubscription>),
 }
 
-#[derive(Debug, Default, PartialEq)]
-enum CallState {
-    #[default]
-    Config,
-    Local,
-    Remote(NodeId),
-}
-
-type Turn = Result<Next<UserAnswer>, WatchDispatchError>;
-
 /// Resolves the holder of the user's inbox from the realm config, then runs the call there.
 /// A new watch is noted in this node's interest at once, so events reach the holder before its
 /// interest digest arrives; a deleted one is removed from it.
@@ -109,30 +101,35 @@ pub struct UserCallOperation {
     ids: IdMint,
 }
 
-fn watch_error(error: WatchSubscriptionError) -> WatchDispatchError {
-    match error {
-        WatchSubscriptionError::CapExceeded => WatchDispatchError::CapExceeded,
-        WatchSubscriptionError::Unauthorized(reason) => WatchDispatchError::Unauthorized(reason),
-        WatchSubscriptionError::AuthorizationUnavailable(_) => WatchDispatchError::Unavailable,
-        other => WatchDispatchError::Internal(other.to_string()),
-    }
+#[derive(Debug, Default, PartialEq)]
+enum CallState {
+    #[default]
+    Config,
+    Local,
+    Remote(NodeId),
 }
 
-/// A holder's refusal of a new watch, as the REST layer tells it apart.
-fn remote_create_error(reason: String) -> WatchDispatchError {
-    if reason == WATCH_CAP_REACHED {
-        return WatchDispatchError::CapExceeded;
+impl Operation for UserCallOperation {
+    type Output = UserAnswer;
+    type Error = WatchDispatchError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
     }
-    let unauthorized = reason
-        .strip_prefix(WATCH_SUBSCRIPTION_UNAUTHORIZED)
-        .and_then(|value| value.strip_prefix(": "))
-        .and_then(WatchMetricReason::parse);
-    match unauthorized {
-        Some(reason) => WatchDispatchError::Unauthorized(reason),
-        None if reason.starts_with(WATCH_SUBSCRIPTION_UNAVAILABLE) => {
-            WatchDispatchError::Unavailable
+
+    fn first(&mut self) -> Turn {
+        let config = GetConfigOperation::new(self.user.realm_id);
+        Ok(Next::Call(IoCall::child(config)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::take(&mut self.state) {
+            CallState::Config => {
+                self.resolved(result.child::<RealmConfigDocument, GetConfigError>()?)
+            }
+            CallState::Local => self.local_answer(result),
+            CallState::Remote(holder) => self.remote_answer(holder, result),
         }
-        None => WatchDispatchError::Remote(reason),
     }
 }
 
@@ -356,27 +353,30 @@ impl UserCallOperation {
     }
 }
 
-impl Operation for UserCallOperation {
-    type Output = UserAnswer;
-    type Error = WatchDispatchError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+fn watch_error(error: WatchSubscriptionError) -> WatchDispatchError {
+    match error {
+        WatchSubscriptionError::CapExceeded => WatchDispatchError::CapExceeded,
+        WatchSubscriptionError::Unauthorized(reason) => WatchDispatchError::Unauthorized(reason),
+        WatchSubscriptionError::AuthorizationUnavailable(_) => WatchDispatchError::Unavailable,
+        other => WatchDispatchError::Internal(other.to_string()),
     }
+}
 
-    fn first(&mut self) -> Turn {
-        let config = GetConfigOperation::new(self.user.realm_id);
-        Ok(Next::Call(IoCall::child(config)))
+/// A holder's refusal of a new watch, as the REST layer tells it apart.
+fn remote_create_error(reason: String) -> WatchDispatchError {
+    if reason == WATCH_CAP_REACHED {
+        return WatchDispatchError::CapExceeded;
     }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::take(&mut self.state) {
-            CallState::Config => {
-                self.resolved(result.child::<RealmConfigDocument, GetConfigError>()?)
-            }
-            CallState::Local => self.local_answer(result),
-            CallState::Remote(holder) => self.remote_answer(holder, result),
+    let unauthorized = reason
+        .strip_prefix(WATCH_SUBSCRIPTION_UNAUTHORIZED)
+        .and_then(|value| value.strip_prefix(": "))
+        .and_then(WatchMetricReason::parse);
+    match unauthorized {
+        Some(reason) => WatchDispatchError::Unauthorized(reason),
+        None if reason.starts_with(WATCH_SUBSCRIPTION_UNAVAILABLE) => {
+            WatchDispatchError::Unavailable
         }
+        None => WatchDispatchError::Remote(reason),
     }
 }
 

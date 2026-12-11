@@ -33,16 +33,6 @@ use super::{
 };
 use crate::workflows::{CatalogError, ScanOperation, scan_answer};
 
-#[derive(Debug, PartialEq)]
-enum SendStep {
-    Run,
-    Config,
-    Workflow(Vec<NodeId>, bool),
-    Tools(Vec<NodeId>, ReplicatedWorkflow, Option<String>, bool),
-    Log(Vec<NodeId>),
-    Send(NodeId),
-}
-
 /// Sends the run and its log pages from `from_page` on to every holder of the run group's
 /// records. A replacement holder that lacks earlier pages or workflow metadata receives a full
 /// backfill from page 0. Answers the page the next pass starts from.
@@ -64,7 +54,155 @@ pub struct ReplicateLogOperation {
     step: SendStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum SendStep {
+    Run,
+    Config,
+    Workflow(Vec<NodeId>, bool),
+    Tools(Vec<NodeId>, ReplicatedWorkflow, Option<String>, bool),
+    Log(Vec<NodeId>),
+    Send(NodeId),
+}
+
 type SendNext = Result<Next<u32>, CatalogError>;
+
+impl Operation for ReplicateLogOperation {
+    type Output = u32;
+    type Error = CatalogError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.transfer = entropy as u64;
+    }
+
+    fn first(&mut self) -> SendNext {
+        Ok(Next::Call(read_run(self.run_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> SendNext {
+        match std::mem::replace(&mut self.step, SendStep::Run) {
+            SendStep::Run => {
+                let run = run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                // Only the run's own realm node hands out copies; copies and local runs stay.
+                if run.node_id != self.local.0 || run.local_only {
+                    return Ok(Next::Done(self.from_page));
+                }
+                self.run = Some(run);
+                self.step = SendStep::Config;
+                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+                    self.local.1,
+                ))))
+            }
+            SendStep::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
+                let Some(run) = &self.run else {
+                    return Err(CatalogError::NotFound);
+                };
+                let holders = record_holders(&config, run.group_id, self.local.0);
+                if holders.is_empty() {
+                    return Ok(Next::Done(self.from_page));
+                }
+                if self.from_page == 0 {
+                    return self.read_workflow(holders, true);
+                }
+                self.step = SendStep::Log(holders);
+                Ok(Next::Call(IoCall::child(LoadLogOperation::new(
+                    self.run_id,
+                ))))
+            }
+            SendStep::Workflow(holders, load_log) => {
+                let mut values = result.values()?.into_iter();
+                let workflow = match (values.next().flatten(), values.next().flatten()) {
+                    (Some(wf), Some(ver)) => Some(ReplicatedWorkflow {
+                        workflow: wf.to_vec(),
+                        version: ver.to_vec(),
+                        source: values.next().flatten().map(|s| s.to_vec()),
+                        tools: Vec::new(),
+                        chunks: Vec::new(),
+                        more: false,
+                        stub_run: false,
+                        transfer_id: 0,
+                    }),
+                    _ => None,
+                };
+                let parsed_ver = workflow
+                    .as_ref()
+                    .and_then(|bundle| WorkflowVersionRecord::from_bytes(&bundle.version).ok());
+                let is_uwe = parsed_ver
+                    .as_ref()
+                    .is_some_and(|ver| ver.language == StoredWorkflowLanguage::Uwe);
+                let graph_json = parsed_ver.and_then(|ver| ver.inspection.graph);
+                if is_uwe
+                    && let Some(run) = &self.run
+                    && let Some(bundle) = workflow
+                {
+                    let groups = Some([run.group_id].into());
+                    self.step = SendStep::Tools(holders, bundle, graph_json, load_log);
+                    return Ok(Next::Call(IoCall::child(
+                        ScanOperation::<ToolRecord>::of_groups(groups),
+                    )));
+                }
+                self.workflow = workflow;
+                if load_log {
+                    self.step = SendStep::Log(holders);
+                    return Ok(Next::Call(IoCall::child(LoadLogOperation::new(
+                        self.run_id,
+                    ))));
+                }
+                self.enqueue(0, holders, true)
+            }
+            SendStep::Tools(holders, mut bundle, graph_json, load_log) => {
+                let tools: Vec<ToolRecord> = scan_answer(result)?
+                    .into_iter()
+                    .map(|(_, tool)| tool)
+                    .collect();
+                let run_tools = self
+                    .run
+                    .as_ref()
+                    .map(|run| run.used_tools.as_slice())
+                    .unwrap_or(&[]);
+                for tool in used_tools(run_tools, graph_json.as_deref(), tools) {
+                    bundle.tools.push(tool.to_bytes()?);
+                }
+                self.workflow = Some(bundle);
+                if load_log {
+                    self.step = SendStep::Log(holders);
+                    return Ok(Next::Call(IoCall::child(LoadLogOperation::new(
+                        self.run_id,
+                    ))));
+                }
+                self.enqueue(0, holders, true)
+            }
+            SendStep::Log(holders) => {
+                let pages = pages_answer(result)?;
+                self.pages = pages.len() as u32;
+                self.from_page = self.from_page.min(self.pages.saturating_sub(1));
+                self.log_pages = pages;
+                self.enqueue(self.from_page, holders, self.from_page == 0)
+            }
+            SendStep::Send(peer) => {
+                match peer_reply(peer, result)? {
+                    Ok(MetadataTransportMessage::RunLogStored { result: Ok(_) }) => {}
+                    Ok(MetadataTransportMessage::RunLogStored {
+                        result: Err(MetadataReadError::NotFound),
+                    }) if self.from_page > 0 && self.backfilled.insert(peer) => {
+                        // A replacement holder lacks earlier pages or workflow catalog records;
+                        // drop its tail frames and send a complete copy from page 0.
+                        self.sends.retain(|(node, _)| *node != peer);
+                        self.backfill.push(peer);
+                    }
+                    other => {
+                        warn!(run = %self.run_id, %peer, ?other, "a run log copy was not stored");
+                        // The other frames for this holder would land after a gap; skip them.
+                        self.sends.retain(|(node, _)| *node != peer);
+                        self.missed = true;
+                    }
+                }
+                self.send_next()
+            }
+        }
+    }
+}
 
 impl ReplicateLogOperation {
     pub fn new(run_id: Ulid, local: (NodeId, RealmId), from_page: u32) -> Self {
@@ -541,143 +679,5 @@ impl ReplicateLogOperation {
             false => self.pages.saturating_sub(1),
         };
         Ok(Next::Done(next))
-    }
-}
-
-impl Operation for ReplicateLogOperation {
-    type Output = u32;
-    type Error = CatalogError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.transfer = entropy as u64;
-    }
-
-    fn first(&mut self) -> SendNext {
-        Ok(Next::Call(read_run(self.run_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> SendNext {
-        match std::mem::replace(&mut self.step, SendStep::Run) {
-            SendStep::Run => {
-                let run = run_answer(result)?.ok_or(CatalogError::NotFound)?;
-                // Only the run's own realm node hands out copies; copies and local runs stay.
-                if run.node_id != self.local.0 || run.local_only {
-                    return Ok(Next::Done(self.from_page));
-                }
-                self.run = Some(run);
-                self.step = SendStep::Config;
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.local.1,
-                ))))
-            }
-            SendStep::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
-                let Some(run) = &self.run else {
-                    return Err(CatalogError::NotFound);
-                };
-                let holders = record_holders(&config, run.group_id, self.local.0);
-                if holders.is_empty() {
-                    return Ok(Next::Done(self.from_page));
-                }
-                if self.from_page == 0 {
-                    return self.read_workflow(holders, true);
-                }
-                self.step = SendStep::Log(holders);
-                Ok(Next::Call(IoCall::child(LoadLogOperation::new(
-                    self.run_id,
-                ))))
-            }
-            SendStep::Workflow(holders, load_log) => {
-                let mut values = result.values()?.into_iter();
-                let workflow = match (values.next().flatten(), values.next().flatten()) {
-                    (Some(wf), Some(ver)) => Some(ReplicatedWorkflow {
-                        workflow: wf.to_vec(),
-                        version: ver.to_vec(),
-                        source: values.next().flatten().map(|s| s.to_vec()),
-                        tools: Vec::new(),
-                        chunks: Vec::new(),
-                        more: false,
-                        stub_run: false,
-                        transfer_id: 0,
-                    }),
-                    _ => None,
-                };
-                let parsed_ver = workflow
-                    .as_ref()
-                    .and_then(|bundle| WorkflowVersionRecord::from_bytes(&bundle.version).ok());
-                let is_uwe = parsed_ver
-                    .as_ref()
-                    .is_some_and(|ver| ver.language == StoredWorkflowLanguage::Uwe);
-                let graph_json = parsed_ver.and_then(|ver| ver.inspection.graph);
-                if is_uwe
-                    && let Some(run) = &self.run
-                    && let Some(bundle) = workflow
-                {
-                    let groups = Some([run.group_id].into());
-                    self.step = SendStep::Tools(holders, bundle, graph_json, load_log);
-                    return Ok(Next::Call(IoCall::child(
-                        ScanOperation::<ToolRecord>::of_groups(groups),
-                    )));
-                }
-                self.workflow = workflow;
-                if load_log {
-                    self.step = SendStep::Log(holders);
-                    return Ok(Next::Call(IoCall::child(LoadLogOperation::new(
-                        self.run_id,
-                    ))));
-                }
-                self.enqueue(0, holders, true)
-            }
-            SendStep::Tools(holders, mut bundle, graph_json, load_log) => {
-                let tools: Vec<ToolRecord> = scan_answer(result)?
-                    .into_iter()
-                    .map(|(_, tool)| tool)
-                    .collect();
-                let run_tools = self
-                    .run
-                    .as_ref()
-                    .map(|run| run.used_tools.as_slice())
-                    .unwrap_or(&[]);
-                for tool in used_tools(run_tools, graph_json.as_deref(), tools) {
-                    bundle.tools.push(tool.to_bytes()?);
-                }
-                self.workflow = Some(bundle);
-                if load_log {
-                    self.step = SendStep::Log(holders);
-                    return Ok(Next::Call(IoCall::child(LoadLogOperation::new(
-                        self.run_id,
-                    ))));
-                }
-                self.enqueue(0, holders, true)
-            }
-            SendStep::Log(holders) => {
-                let pages = pages_answer(result)?;
-                self.pages = pages.len() as u32;
-                self.from_page = self.from_page.min(self.pages.saturating_sub(1));
-                self.log_pages = pages;
-                self.enqueue(self.from_page, holders, self.from_page == 0)
-            }
-            SendStep::Send(peer) => {
-                match peer_reply(peer, result)? {
-                    Ok(MetadataTransportMessage::RunLogStored { result: Ok(_) }) => {}
-                    Ok(MetadataTransportMessage::RunLogStored {
-                        result: Err(MetadataReadError::NotFound),
-                    }) if self.from_page > 0 && self.backfilled.insert(peer) => {
-                        // A replacement holder lacks earlier pages or workflow catalog records;
-                        // drop its tail frames and send a complete copy from page 0.
-                        self.sends.retain(|(node, _)| *node != peer);
-                        self.backfill.push(peer);
-                    }
-                    other => {
-                        warn!(run = %self.run_id, %peer, ?other, "a run log copy was not stored");
-                        // The other frames for this holder would land after a gap; skip them.
-                        self.sends.retain(|(node, _)| *node != peer);
-                        self.missed = true;
-                    }
-                }
-                self.send_next()
-            }
-        }
     }
 }

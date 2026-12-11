@@ -27,6 +27,8 @@ pub(crate) const PRUNE_PAGE_SIZE: usize = 512;
 pub(crate) const NOTIFICATION_POLL_AFTER: Duration = Duration::from_secs(60 * 60);
 pub(crate) const NOTIFICATION_RETRY_AFTER: Duration = Duration::from_secs(30);
 
+type Turn = Result<Next<NotificationPruneOutcome>, PruneError>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NotificationPruneOutcome {
     pub expired: usize,
@@ -65,19 +67,19 @@ impl From<IoError> for PruneError {
     }
 }
 
-/// One due row of the prune index and the two inbox rows it may name; only one class matches.
+/// One prune run: the due rows of the prune index (at most four pages of them), then a sweep of
+/// the inbox for expired and over-cap transient rows, then a sweep of outlived deletion times.
 #[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    index: Key,
-    direct: Key,
-    transient: Key,
-}
-
-/// Where a phase continues after its current page.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Scan {
-    next: Option<Key>,
-    stopped: bool,
+pub struct PruneNotificationsOperation {
+    now_ms: u64,
+    page_size: usize,
+    state: PruneState,
+    outcome: NotificationPruneOutcome,
+    /// Index rows processed so far; at four pages the run stops and asks to run again.
+    processed: usize,
+    deletes: Vec<(KeySpace, Key)>,
+    recipient: Option<Vec<u8>>,
+    transient_seen: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -100,21 +102,52 @@ enum PruneState {
     },
 }
 
-type Turn = Result<Next<NotificationPruneOutcome>, PruneError>;
-
-/// One prune run: the due rows of the prune index (at most four pages of them), then a sweep of
-/// the inbox for expired and over-cap transient rows, then a sweep of outlived deletion times.
+/// One due row of the prune index and the two inbox rows it may name; only one class matches.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PruneNotificationsOperation {
-    now_ms: u64,
-    page_size: usize,
-    state: PruneState,
-    outcome: NotificationPruneOutcome,
-    /// Index rows processed so far; at four pages the run stops and asks to run again.
-    processed: usize,
-    deletes: Vec<(KeySpace, Key)>,
-    recipient: Option<Vec<u8>>,
-    transient_seen: usize,
+struct Candidate {
+    index: Key,
+    direct: Key,
+    transient: Key,
+}
+
+/// Where a phase continues after its current page.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Scan {
+    next: Option<Key>,
+    stopped: bool,
+}
+
+impl Operation for PruneNotificationsOperation {
+    type Output = NotificationPruneOutcome;
+    type Error = PruneError;
+
+    fn first(&mut self) -> Turn {
+        self.page(PruneState::IndexPage, PRUNE_INDEX_KEYSPACE, None)
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match (std::mem::take(&mut self.state), result) {
+            (PruneState::IndexPage, IoResult::Page { rows, next }) => self.index_page(rows, next),
+            (PruneState::IndexRows { candidates, scan }, IoResult::Values(values)) => {
+                self.index_rows(candidates, scan, values)
+            }
+            (PruneState::IndexDelete, IoResult::Done) => {
+                self.page(PruneState::InboxPage, NOTIFICATION_INBOX_KEYSPACE, None)
+            }
+            (PruneState::InboxPage, IoResult::Page { rows, next }) => self.inbox_page(rows, next),
+            (PruneState::InboxDelete { next }, IoResult::Done) => self.inbox_after(next),
+            (PruneState::CutoffPage, IoResult::Page { rows, next }) => self.cutoff_page(rows, next),
+            // A conflict leaves the outlived times to the next sweep.
+            (PruneState::Cutoff { next }, result) => {
+                match result.child::<(), IoError>()? {
+                    Ok(()) | Err(IoError::Conflict) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                self.cutoff_after(next)
+            }
+            (_, other) => Err(unexpected("a prune page, read, delete or cutoff", &other).into()),
+        }
+    }
 }
 
 impl PruneNotificationsOperation {
@@ -329,35 +362,80 @@ impl PruneNotificationsOperation {
     }
 }
 
-impl Operation for PruneNotificationsOperation {
-    type Output = NotificationPruneOutcome;
-    type Error = PruneError;
+/// Arms the prune timer at the first due row of the prune index, at the latest after the poll
+/// interval. It only shortens a pending deadline, so the startup and re-arm passes never push it
+/// later; a malformed first row is deleted and the timer fires at once.
+#[derive(Debug, Default, PartialEq)]
+pub struct RestorePruneOperation {
+    now_ms: u64,
+    state: RestoreState,
+}
 
-    fn first(&mut self) -> Turn {
-        self.page(PruneState::IndexPage, PRUNE_INDEX_KEYSPACE, None)
+#[derive(Debug, Default, PartialEq)]
+enum RestoreState {
+    #[default]
+    Scan,
+    Delete,
+    Arm,
+}
+
+impl Operation for RestorePruneOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(Next::Call(IoCall::Page {
+            space: PRUNE_INDEX_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after: None,
+            limit: 1,
+        }))
     }
 
-    fn next(&mut self, result: IoResult) -> Turn {
-        match (std::mem::take(&mut self.state), result) {
-            (PruneState::IndexPage, IoResult::Page { rows, next }) => self.index_page(rows, next),
-            (PruneState::IndexRows { candidates, scan }, IoResult::Values(values)) => {
-                self.index_rows(candidates, scan, values)
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        match (&self.state, result) {
+            (RestoreState::Scan, IoResult::Page { rows, .. }) => self.scanned(rows),
+            (RestoreState::Delete, IoResult::Done) => self.arm(Duration::ZERO),
+            (RestoreState::Arm, IoResult::Event(event))
+                if matches!(*event, Event::Task(TaskEvent::TimerScheduled { .. })) =>
+            {
+                Ok(Next::Done(()))
             }
-            (PruneState::IndexDelete, IoResult::Done) => {
-                self.page(PruneState::InboxPage, NOTIFICATION_INBOX_KEYSPACE, None)
+            (_, other) => Err(unexpected("a prune index page, delete or timer", &other)),
+        }
+    }
+}
+
+impl RestorePruneOperation {
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            now_ms,
+            state: RestoreState::Scan,
+        }
+    }
+
+    fn arm(&mut self, after: Duration) -> Result<Next<()>, IoError> {
+        self.state = RestoreState::Arm;
+        let key = TaskKey::PruneNotifications;
+        let arm = TaskEffect::ShortenTimer { key, after };
+        Ok(Next::Call(IoCall::from(Effect::Task(arm))))
+    }
+
+    fn scanned(&mut self, rows: Vec<(Key, Value)>) -> Result<Next<()>, IoError> {
+        let Some((key, _)) = rows.into_iter().next() else {
+            return self.arm(NOTIFICATION_POLL_AFTER);
+        };
+        match parse_prune_key(key.as_ref()) {
+            Ok((expires_at_ms, _, _)) => {
+                let due = Duration::from_millis(expires_at_ms.saturating_sub(self.now_ms));
+                self.arm(due.min(NOTIFICATION_POLL_AFTER))
             }
-            (PruneState::InboxPage, IoResult::Page { rows, next }) => self.inbox_page(rows, next),
-            (PruneState::InboxDelete { next }, IoResult::Done) => self.inbox_after(next),
-            (PruneState::CutoffPage, IoResult::Page { rows, next }) => self.cutoff_page(rows, next),
-            // A conflict leaves the outlived times to the next sweep.
-            (PruneState::Cutoff { next }, result) => {
-                match result.child::<(), IoError>()? {
-                    Ok(()) | Err(IoError::Conflict) => {}
-                    Err(error) => return Err(error.into()),
-                }
-                self.cutoff_after(next)
+            Err(error) => {
+                warn!(%error, key = ?key.as_ref(), "Deleting malformed notification prune index row during restore");
+                self.state = RestoreState::Delete;
+                let deletes = vec![(PRUNE_INDEX_KEYSPACE, key)];
+                Ok(Next::Call(IoCall::Delete(deletes)))
             }
-            (_, other) => Err(unexpected("a prune page, read, delete or cutoff", &other).into()),
         }
     }
 }
@@ -411,84 +489,6 @@ fn cutoff_expired(value: Option<&Value>, now_ms: u64) -> bool {
             .map(u64::from_be_bytes)
             .is_none_or(|cutoff| cutoff.saturating_add(longest) <= now_ms)
     })
-}
-
-/// Arms the prune timer at the first due row of the prune index, at the latest after the poll
-/// interval. It only shortens a pending deadline, so the startup and re-arm passes never push it
-/// later; a malformed first row is deleted and the timer fires at once.
-#[derive(Debug, Default, PartialEq)]
-pub struct RestorePruneOperation {
-    now_ms: u64,
-    state: RestoreState,
-}
-
-#[derive(Debug, Default, PartialEq)]
-enum RestoreState {
-    #[default]
-    Scan,
-    Delete,
-    Arm,
-}
-
-impl RestorePruneOperation {
-    pub fn new(now_ms: u64) -> Self {
-        Self {
-            now_ms,
-            state: RestoreState::Scan,
-        }
-    }
-
-    fn arm(&mut self, after: Duration) -> Result<Next<()>, IoError> {
-        self.state = RestoreState::Arm;
-        let key = TaskKey::PruneNotifications;
-        let arm = TaskEffect::ShortenTimer { key, after };
-        Ok(Next::Call(IoCall::from(Effect::Task(arm))))
-    }
-
-    fn scanned(&mut self, rows: Vec<(Key, Value)>) -> Result<Next<()>, IoError> {
-        let Some((key, _)) = rows.into_iter().next() else {
-            return self.arm(NOTIFICATION_POLL_AFTER);
-        };
-        match parse_prune_key(key.as_ref()) {
-            Ok((expires_at_ms, _, _)) => {
-                let due = Duration::from_millis(expires_at_ms.saturating_sub(self.now_ms));
-                self.arm(due.min(NOTIFICATION_POLL_AFTER))
-            }
-            Err(error) => {
-                warn!(%error, key = ?key.as_ref(), "Deleting malformed notification prune index row during restore");
-                self.state = RestoreState::Delete;
-                let deletes = vec![(PRUNE_INDEX_KEYSPACE, key)];
-                Ok(Next::Call(IoCall::Delete(deletes)))
-            }
-        }
-    }
-}
-
-impl Operation for RestorePruneOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(Next::Call(IoCall::Page {
-            space: PRUNE_INDEX_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after: None,
-            limit: 1,
-        }))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        match (&self.state, result) {
-            (RestoreState::Scan, IoResult::Page { rows, .. }) => self.scanned(rows),
-            (RestoreState::Delete, IoResult::Done) => self.arm(Duration::ZERO),
-            (RestoreState::Arm, IoResult::Event(event))
-                if matches!(*event, Event::Task(TaskEvent::TimerScheduled { .. })) =>
-            {
-                Ok(Next::Done(()))
-            }
-            (_, other) => Err(unexpected("a prune index page, delete or timer", &other)),
-        }
-    }
 }
 
 #[cfg(test)]

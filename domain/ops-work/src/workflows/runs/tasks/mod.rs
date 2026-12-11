@@ -70,151 +70,23 @@ const INLINE_DIR_BYTES: usize = 2 * 1024 * 1024;
 /// Encoded JSON budget of one paged remote directory manifest reply.
 const DIR_PAGE_BYTES: usize = 1024 * 1024;
 
-/// Normalizes a relative manifest path like container output capture; returns `""` for `.`.
-fn normalize_rel(path: &str) -> Option<String> {
-    if path.contains('\0') || path.starts_with('/') {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => continue,
-            ".." => return None,
-            normal => parts.push(normal),
-        }
-    }
-    Some(parts.join("/"))
-}
-
-/// Normalizes an absolute manifest path (stripping repeated leading slashes) to segments under `/`.
-fn normalize_abs(path: &str) -> Option<String> {
-    let rest = path
-        .starts_with('/')
-        .then(|| path.trim_start_matches('/'))?;
-    normalize_rel(rest).filter(|norm| !norm.is_empty())
-}
-
-/// Normalizes one manifest path for both storage lookup and coordinator local output joining.
-fn manifest_path(path: &str, directory: bool) -> Option<String> {
-    if path.starts_with('/') {
-        return normalize_abs(path).map(|abs| format!("/{abs}"));
-    }
-    let rel = normalize_rel(path)?;
-    match (rel.is_empty(), directory) {
-        (true, true) => Some(".".to_owned()),
-        (true, false) => None,
-        (false, _) => Some(rel),
-    }
-}
-
-/// Where a child ran and how its inputs reached it: on the node that held them all, or with
-/// some of them staged from another node.
-#[derive(Clone, Debug, PartialEq)]
-struct Placed {
-    node_id: NodeId,
-    mode: &'static str,
-    staged_bytes: u64,
-}
-
-impl Placed {
-    /// The placement of the child's canonical execution; its captured inputs name the nodes
-    /// that held them when the job was admitted.
-    fn of(projection: &JobProjection, spec: &LogicalJobSpec) -> Option<Self> {
-        let execution = match projection.canonical_execution_id {
-            Some(id) => (projection.executions.iter()).find(|run| run.execution_id == id),
-            None => projection.executions.last(),
-        }?;
-        let node_id = execution.executor_node_id;
-        let staged = (spec.captured_inputs.iter()).filter(|input| input.source_node_id != node_id);
-        let (count, staged_bytes) = staged.fold((0, 0u64), |(count, sum), input| {
-            (count + 1, sum + input.bytes)
-        });
-        Some(Self {
-            node_id,
-            mode: match count {
-                0 => "compute_to_data",
-                _ => "data_to_compute",
-            },
-            staged_bytes,
-        })
-    }
-}
-
-/// A foreign cache hit whose outputs are copied into the run's area one by one.
+/// Runs one attempt of a task as a keyed child job and answers the coordinator's `StartTask`
+/// when the child ended. A child that already exists for the attempt is adopted, never doubled.
 #[derive(Debug, PartialEq)]
-struct Copying {
-    hit: CacheHit,
-    pending: Vec<RunFile>,
-    copied: Vec<RunFile>,
-}
-
-/// The terminal facts of a finished child job, whether it ran through the realm or locally.
-#[derive(Debug, PartialEq)]
-struct ChildSummary {
-    job_id: JobId,
-    exit_code: Option<i32>,
-    stdout: Option<String>,
-    stderr: Option<String>,
-    outputs: Vec<OutputObject>,
-    /// The child job ended as a failure, whatever its exit code says.
-    failed: bool,
-    /// Why the child job failed, as its result or record states it.
-    error: Option<String>,
-}
-
-impl ChildSummary {
-    fn from_projection(projection: &JobProjection) -> Self {
-        let result = (projection.canonical_execution_id)
-            .and_then(|id| {
-                projection
-                    .executions
-                    .iter()
-                    .find(|run| run.execution_id == id)
-            })
-            .and_then(|run| run.result.as_ref());
-        Self {
-            job_id: projection.canonical_job_id,
-            exit_code: result.and_then(|result| result.exit_code),
-            stdout: result
-                .and_then(|result| result.stdout.as_ref())
-                .map(|tail| tail.as_str().to_owned()),
-            stderr: result
-                .and_then(|result| result.stderr.as_ref())
-                .map(|tail| tail.as_str().to_owned()),
-            outputs: projection.outputs.as_slice().to_vec(),
-            failed: projection.state == LogicalJobState::Failed,
-            error: result
-                .and_then(|result| result.message.as_ref())
-                .map(|message| message.as_str().to_owned()),
-        }
-    }
-
-    fn from_local(record: &JobRecord) -> Self {
-        let (exit_code, stdout, stderr, outputs) = match &record.result {
-            Some(JobResultPayload::Execution {
-                exit_code,
-                outputs,
-                stdout,
-                stderr,
-                ..
-            }) => (
-                *exit_code,
-                (!stdout.is_empty()).then(|| stdout.clone()),
-                (!stderr.is_empty()).then(|| stderr.clone()),
-                outputs.clone(),
-            ),
-            _ => (None, None, None, Vec::new()),
-        };
-        Self {
-            job_id: record.job_id,
-            exit_code,
-            stdout,
-            stderr,
-            outputs,
-            failed: record.state == JobState::Failed,
-            error: (record.last_error.as_ref()).map(|error| error.message.clone()),
-        }
-    }
+pub struct RunTaskOperation {
+    run: WorkflowRunRecord,
+    node: IngressNode,
+    routing: NodeRouting,
+    /// The features this node's operator turned off.
+    disabled: BTreeSet<Feature>,
+    request: Box<StartTask>,
+    task_key: String,
+    scope: CacheScope,
+    placed: Option<Placed>,
+    waits: u32,
+    started: bool,
+    now_ms: u64,
+    step: TaskStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -236,27 +108,115 @@ enum TaskStep {
     Finished(Box<TaskFinished>),
 }
 
-/// Runs one attempt of a task as a keyed child job and answers the coordinator's `StartTask`
-/// when the child ended. A child that already exists for the attempt is adopted, never doubled.
-#[derive(Debug, PartialEq)]
-pub struct RunTaskOperation {
-    run: WorkflowRunRecord,
-    node: IngressNode,
-    routing: NodeRouting,
-    /// The features this node's operator turned off.
-    disabled: BTreeSet<Feature>,
-    request: Box<StartTask>,
-    task_key: String,
-    scope: CacheScope,
-    placed: Option<Placed>,
-    waits: u32,
-    started: bool,
-    now_ms: u64,
-    step: TaskStep,
-}
-
 type TaskNext = Result<Next<HostRpcResult>, CatalogError>;
 type ManifestWrites = Vec<(&'static str, Key, ByteView)>;
+
+impl Operation for RunTaskOperation {
+    type Output = HostRpcResult;
+    type Error = CatalogError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> TaskNext {
+        let key = task_key(self.run.run_id, task_number(&self.request));
+        self.step = TaskStep::Stored;
+        Ok(Next::Call(IoCall::Read(vec![(
+            WORKFLOW_TASK_KEYSPACE,
+            key,
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> TaskNext {
+        match std::mem::replace(&mut self.step, TaskStep::Queued) {
+            TaskStep::Stored => {
+                let stored = (result
+                    .value()?
+                    .map(|value| WorkflowTaskRecord::from_bytes(&value)))
+                .transpose()?;
+                // An earlier attempt of this node submitted the child: adopt it.
+                let adopted = stored
+                    .filter(|task| task.attempt == self.request.attempt)
+                    .and_then(|task| task.child_job_id);
+                match adopted {
+                    Some(job_id) => self.poll(job_id),
+                    None => {
+                        let lookup =
+                            LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
+                        self.step = TaskStep::Lookup;
+                        Ok(Next::Call(IoCall::child(lookup)))
+                    }
+                }
+            }
+            TaskStep::Lookup => match result.child::<Option<CacheHit>, CatalogError>()? {
+                Ok(hit) => self.found(hit),
+                Err(error) => {
+                    warn!(%error, run = %self.run.run_id, "the task cache was not read");
+                    self.queue()
+                }
+            },
+            TaskStep::Copy(copying, file) => self.copied(*copying, file, result),
+            TaskStep::Pin(parts) => self.pinned(*parts, result),
+            TaskStep::Queued => {
+                if !matches!(result, IoResult::Woke) {
+                    changed(result)?;
+                }
+                self.submit()
+            }
+            TaskStep::CheckAccess(spec, pending) => match bucket_answer(result) {
+                Ok(_) => self.check_access(spec, pending),
+                Err(CatalogError::Forbidden | CatalogError::NotFound) => {
+                    self.refuse("the run's creator may not read a task input".into(), false)
+                }
+                Err(error) => Err(error),
+            },
+            TaskStep::CheckEncryption(spec) => {
+                for row in result.values()? {
+                    let settings = BucketEncryption::from_row(row.as_deref())
+                        .map_err(|error| CatalogError::Storage(error.to_string()))?;
+                    if settings.is_encrypted() {
+                        return self.refuse(
+                            "encrypted inputs require a protected workflow run".into(),
+                            false,
+                        );
+                    }
+                }
+                self.submit_spec(*spec)
+            }
+            TaskStep::Submit => self.submitted(result),
+            TaskStep::Adopted(job_id) | TaskStep::Started(job_id) => {
+                changed(result)?;
+                self.poll(job_id)
+            }
+            TaskStep::Wait(job_id) => match result {
+                IoResult::Woke => self.poll(job_id),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
+            },
+            TaskStep::Poll(job_id) => self.polled(job_id, result),
+            TaskStep::Control(projection) => {
+                let files = result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()??;
+                self.collected(*projection, files)
+            }
+            TaskStep::Manifest(parts) => {
+                result.done()?;
+                let (task, finished) = *parts;
+                if finished.exit_code == Some(0) {
+                    return self.keep(task, finished);
+                }
+                self.change(task, TaskStep::Finished(Box::new(finished)))
+            }
+            TaskStep::Finished(finished) => {
+                changed(result)?;
+                Ok(Next::Done(HostRpcResult::TaskFinished(finished)))
+            }
+        }
+    }
+}
 
 impl RunTaskOperation {
     pub fn new(run: WorkflowRunRecord, node: IngressNode, request: Box<StartTask>) -> Self {
@@ -1063,111 +1023,151 @@ impl RunTaskOperation {
     }
 }
 
-impl Operation for RunTaskOperation {
-    type Output = HostRpcResult;
-    type Error = CatalogError;
+/// Where a child ran and how its inputs reached it: on the node that held them all, or with
+/// some of them staged from another node.
+#[derive(Clone, Debug, PartialEq)]
+struct Placed {
+    node_id: NodeId,
+    mode: &'static str,
+    staged_bytes: u64,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+impl Placed {
+    /// The placement of the child's canonical execution; its captured inputs name the nodes
+    /// that held them when the job was admitted.
+    fn of(projection: &JobProjection, spec: &LogicalJobSpec) -> Option<Self> {
+        let execution = match projection.canonical_execution_id {
+            Some(id) => (projection.executions.iter()).find(|run| run.execution_id == id),
+            None => projection.executions.last(),
+        }?;
+        let node_id = execution.executor_node_id;
+        let staged = (spec.captured_inputs.iter()).filter(|input| input.source_node_id != node_id);
+        let (count, staged_bytes) = staged.fold((0, 0u64), |(count, sum), input| {
+            (count + 1, sum + input.bytes)
+        });
+        Some(Self {
+            node_id,
+            mode: match count {
+                0 => "compute_to_data",
+                _ => "data_to_compute",
+            },
+            staged_bytes,
+        })
     }
+}
 
-    fn first(&mut self) -> TaskNext {
-        let key = task_key(self.run.run_id, task_number(&self.request));
-        self.step = TaskStep::Stored;
-        Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_TASK_KEYSPACE,
-            key,
-        )])))
-    }
+/// A foreign cache hit whose outputs are copied into the run's area one by one.
+#[derive(Debug, PartialEq)]
+struct Copying {
+    hit: CacheHit,
+    pending: Vec<RunFile>,
+    copied: Vec<RunFile>,
+}
 
-    fn next(&mut self, result: IoResult) -> TaskNext {
-        match std::mem::replace(&mut self.step, TaskStep::Queued) {
-            TaskStep::Stored => {
-                let stored = (result
-                    .value()?
-                    .map(|value| WorkflowTaskRecord::from_bytes(&value)))
-                .transpose()?;
-                // An earlier attempt of this node submitted the child: adopt it.
-                let adopted = stored
-                    .filter(|task| task.attempt == self.request.attempt)
-                    .and_then(|task| task.child_job_id);
-                match adopted {
-                    Some(job_id) => self.poll(job_id),
-                    None => {
-                        let lookup =
-                            LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
-                        self.step = TaskStep::Lookup;
-                        Ok(Next::Call(IoCall::child(lookup)))
-                    }
-                }
-            }
-            TaskStep::Lookup => match result.child::<Option<CacheHit>, CatalogError>()? {
-                Ok(hit) => self.found(hit),
-                Err(error) => {
-                    warn!(%error, run = %self.run.run_id, "the task cache was not read");
-                    self.queue()
-                }
-            },
-            TaskStep::Copy(copying, file) => self.copied(*copying, file, result),
-            TaskStep::Pin(parts) => self.pinned(*parts, result),
-            TaskStep::Queued => {
-                if !matches!(result, IoResult::Woke) {
-                    changed(result)?;
-                }
-                self.submit()
-            }
-            TaskStep::CheckAccess(spec, pending) => match bucket_answer(result) {
-                Ok(_) => self.check_access(spec, pending),
-                Err(CatalogError::Forbidden | CatalogError::NotFound) => {
-                    self.refuse("the run's creator may not read a task input".into(), false)
-                }
-                Err(error) => Err(error),
-            },
-            TaskStep::CheckEncryption(spec) => {
-                for row in result.values()? {
-                    let settings = BucketEncryption::from_row(row.as_deref())
-                        .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                    if settings.is_encrypted() {
-                        return self.refuse(
-                            "encrypted inputs require a protected workflow run".into(),
-                            false,
-                        );
-                    }
-                }
-                self.submit_spec(*spec)
-            }
-            TaskStep::Submit => self.submitted(result),
-            TaskStep::Adopted(job_id) | TaskStep::Started(job_id) => {
-                changed(result)?;
-                self.poll(job_id)
-            }
-            TaskStep::Wait(job_id) => match result {
-                IoResult::Woke => self.poll(job_id),
-                other => Err(IoError::Unexpected {
-                    expected: "IoResult::Woke",
-                    got: other.label(),
-                }
-                .into()),
-            },
-            TaskStep::Poll(job_id) => self.polled(job_id, result),
-            TaskStep::Control(projection) => {
-                let files = result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()??;
-                self.collected(*projection, files)
-            }
-            TaskStep::Manifest(parts) => {
-                result.done()?;
-                let (task, finished) = *parts;
-                if finished.exit_code == Some(0) {
-                    return self.keep(task, finished);
-                }
-                self.change(task, TaskStep::Finished(Box::new(finished)))
-            }
-            TaskStep::Finished(finished) => {
-                changed(result)?;
-                Ok(Next::Done(HostRpcResult::TaskFinished(finished)))
-            }
+/// The terminal facts of a finished child job, whether it ran through the realm or locally.
+#[derive(Debug, PartialEq)]
+struct ChildSummary {
+    job_id: JobId,
+    exit_code: Option<i32>,
+    stdout: Option<String>,
+    stderr: Option<String>,
+    outputs: Vec<OutputObject>,
+    /// The child job ended as a failure, whatever its exit code says.
+    failed: bool,
+    /// Why the child job failed, as its result or record states it.
+    error: Option<String>,
+}
+
+impl ChildSummary {
+    fn from_projection(projection: &JobProjection) -> Self {
+        let result = (projection.canonical_execution_id)
+            .and_then(|id| {
+                projection
+                    .executions
+                    .iter()
+                    .find(|run| run.execution_id == id)
+            })
+            .and_then(|run| run.result.as_ref());
+        Self {
+            job_id: projection.canonical_job_id,
+            exit_code: result.and_then(|result| result.exit_code),
+            stdout: result
+                .and_then(|result| result.stdout.as_ref())
+                .map(|tail| tail.as_str().to_owned()),
+            stderr: result
+                .and_then(|result| result.stderr.as_ref())
+                .map(|tail| tail.as_str().to_owned()),
+            outputs: projection.outputs.as_slice().to_vec(),
+            failed: projection.state == LogicalJobState::Failed,
+            error: result
+                .and_then(|result| result.message.as_ref())
+                .map(|message| message.as_str().to_owned()),
         }
     }
+
+    fn from_local(record: &JobRecord) -> Self {
+        let (exit_code, stdout, stderr, outputs) = match &record.result {
+            Some(JobResultPayload::Execution {
+                exit_code,
+                outputs,
+                stdout,
+                stderr,
+                ..
+            }) => (
+                *exit_code,
+                (!stdout.is_empty()).then(|| stdout.clone()),
+                (!stderr.is_empty()).then(|| stderr.clone()),
+                outputs.clone(),
+            ),
+            _ => (None, None, None, Vec::new()),
+        };
+        Self {
+            job_id: record.job_id,
+            exit_code,
+            stdout,
+            stderr,
+            outputs,
+            failed: record.state == JobState::Failed,
+            error: (record.last_error.as_ref()).map(|error| error.message.clone()),
+        }
+    }
+}
+
+/// Normalizes one manifest path for both storage lookup and coordinator local output joining.
+fn manifest_path(path: &str, directory: bool) -> Option<String> {
+    if path.starts_with('/') {
+        return normalize_abs(path).map(|abs| format!("/{abs}"));
+    }
+    let rel = normalize_rel(path)?;
+    match (rel.is_empty(), directory) {
+        (true, true) => Some(".".to_owned()),
+        (true, false) => None,
+        (false, _) => Some(rel),
+    }
+}
+
+/// Normalizes an absolute manifest path (stripping repeated leading slashes) to segments under `/`.
+fn normalize_abs(path: &str) -> Option<String> {
+    let rest = path
+        .starts_with('/')
+        .then(|| path.trim_start_matches('/'))?;
+    normalize_rel(rest).filter(|norm| !norm.is_empty())
+}
+
+/// Normalizes a relative manifest path like container output capture; returns `""` for `.`.
+fn normalize_rel(path: &str) -> Option<String> {
+    if path.contains('\0') || path.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return None,
+            normal => parts.push(normal),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 #[cfg(test)]

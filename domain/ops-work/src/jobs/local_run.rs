@@ -91,8 +91,20 @@ impl From<IoError> for LocalExecutionError {
     }
 }
 
-fn unavailable(error: impl std::fmt::Display) -> LocalExecutionError {
-    LocalExecutionError::Unavailable(error.to_string())
+/// Accepts one local run. Refusals are decided before the job exists; the admitting transaction
+/// bounds concurrent submissions. The run goes to the first backend that takes it by the rules
+/// planning applies, and the job stores that backend with the values it was admitted under.
+#[derive(Debug, PartialEq)]
+pub struct LocalRunOperation {
+    config: LocalExecutionConfig,
+    serving: Option<(NodeId, RealmId)>,
+    /// The chosen backend's concurrency ceiling, which bounds this owner's active runs.
+    active_cap: Option<u32>,
+    admission: Option<LocalAdmission>,
+    /// The features this device's operator turned off.
+    disabled: BTreeSet<Feature>,
+    now_ms: u64,
+    step: RunStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -113,20 +125,63 @@ enum RunStep {
 
 type RunTurn = Result<Next<SubmitJobResult>, LocalExecutionError>;
 
-/// Accepts one local run. Refusals are decided before the job exists; the admitting transaction
-/// bounds concurrent submissions. The run goes to the first backend that takes it by the rules
-/// planning applies, and the job stores that backend with the values it was admitted under.
-#[derive(Debug, PartialEq)]
-pub struct LocalRunOperation {
-    config: LocalExecutionConfig,
-    serving: Option<(NodeId, RealmId)>,
-    /// The chosen backend's concurrency ceiling, which bounds this owner's active runs.
-    active_cap: Option<u32>,
-    admission: Option<LocalAdmission>,
-    /// The features this device's operator turned off.
-    disabled: BTreeSet<Feature>,
-    now_ms: u64,
-    step: RunStep,
+impl Operation for LocalRunOperation {
+    type Output = SubmitJobResult;
+    type Error = LocalExecutionError;
+
+    fn first(&mut self) -> RunTurn {
+        let realm_id = self.config.owner.realm_id;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
+    }
+
+    fn next(&mut self, result: IoResult) -> RunTurn {
+        match self.step {
+            RunStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
+                Ok(realm) => self.check_owner(&realm),
+                Err(error) => {
+                    warn!(%error, "realm config unavailable for a local run");
+                    Err(unavailable("realm configuration"))
+                }
+            },
+            RunStep::Drain => {
+                let drain = result.child::<DrainState, DrainStateError>()?;
+                if drain.map_err(unavailable)?.operator_draining {
+                    return Err(LocalExecutionError::Paused);
+                }
+                local_staging(&self.config.spec, self.config.workspace_mode)?;
+                self.guard(written_buckets(&self.config.spec, None, None))
+            }
+            RunStep::Guard(_) => {
+                let RunStep::Guard(buckets) = std::mem::replace(&mut self.step, RunStep::Offers)
+                else {
+                    return Err(unavailable("the run lost its bucket checks"));
+                };
+                match result.child::<(), BucketGuardError>()? {
+                    // Offered directories keep the write rules of their own paths.
+                    Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(buckets),
+                    Err(BucketGuardError::TableBucket(bucket)) => {
+                        Err(SubmitJobError::TableBucket(bucket).into())
+                    }
+                    Err(error) => Err(unavailable(error)),
+                }
+            }
+            RunStep::Offers => self.select(compute_answer(result)?),
+            RunStep::Admission => {
+                let admission = result.child::<LocalAdmission, LocalExecutionError>()??;
+                self.admission = Some(admission);
+                self.next_input(0)
+            }
+            RunStep::Input { index, version } => self.pin_input(index, version, result),
+            RunStep::Submit => {
+                let submitted = result.child::<SubmitJobResult, SubmitJobError>()??;
+                Ok(Next::Done(submitted))
+            }
+        }
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 }
 
 impl LocalRunOperation {
@@ -282,75 +337,6 @@ impl LocalRunOperation {
     }
 }
 
-impl Operation for LocalRunOperation {
-    type Output = SubmitJobResult;
-    type Error = LocalExecutionError;
-
-    fn first(&mut self) -> RunTurn {
-        let realm_id = self.config.owner.realm_id;
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(realm_id))))
-    }
-
-    fn next(&mut self, result: IoResult) -> RunTurn {
-        match self.step {
-            RunStep::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
-                Ok(realm) => self.check_owner(&realm),
-                Err(error) => {
-                    warn!(%error, "realm config unavailable for a local run");
-                    Err(unavailable("realm configuration"))
-                }
-            },
-            RunStep::Drain => {
-                let drain = result.child::<DrainState, DrainStateError>()?;
-                if drain.map_err(unavailable)?.operator_draining {
-                    return Err(LocalExecutionError::Paused);
-                }
-                local_staging(&self.config.spec, self.config.workspace_mode)?;
-                self.guard(written_buckets(&self.config.spec, None, None))
-            }
-            RunStep::Guard(_) => {
-                let RunStep::Guard(buckets) = std::mem::replace(&mut self.step, RunStep::Offers)
-                else {
-                    return Err(unavailable("the run lost its bucket checks"));
-                };
-                match result.child::<(), BucketGuardError>()? {
-                    // Offered directories keep the write rules of their own paths.
-                    Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(buckets),
-                    Err(BucketGuardError::TableBucket(bucket)) => {
-                        Err(SubmitJobError::TableBucket(bucket).into())
-                    }
-                    Err(error) => Err(unavailable(error)),
-                }
-            }
-            RunStep::Offers => self.select(compute_answer(result)?),
-            RunStep::Admission => {
-                let admission = result.child::<LocalAdmission, LocalExecutionError>()??;
-                self.admission = Some(admission);
-                self.next_input(0)
-            }
-            RunStep::Input { index, version } => self.pin_input(index, version, result),
-            RunStep::Submit => {
-                let submitted = result.child::<SubmitJobResult, SubmitJobError>()??;
-                Ok(Next::Done(submitted))
-            }
-        }
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-}
-
-/// Pins every declared output to this device, the only node that will ever
-/// write them.
-fn pin_outputs(spec: &mut ExecutionSpec, node_id: NodeId) {
-    for output in &mut spec.file_outputs {
-        if let OutputDestination::S3 { .. } = output.destination {
-            output.destination_node_id = Some(node_id);
-        }
-    }
-}
-
 /// This device's compute plane as the owner's tools see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputeStatus {
@@ -399,25 +385,12 @@ pub struct LocalRuns {
     paused: bool,
 }
 
-fn unfinished_run(record: &JobRecord) -> bool {
-    matches!(record.payload, JobPayload::Execution(_)) && !record.state.is_terminal()
-}
-
 /// Counts the owner's unfinished runs from durable job records, stopping at [`MAX_RUN_SCAN`],
 /// then reads the operator drain.
 #[derive(Debug, PartialEq)]
 pub struct LocalRunsOperation {
     owner: UserId,
     counted: Option<(u32, u32)>,
-}
-
-impl LocalRunsOperation {
-    pub fn new(owner: UserId) -> Self {
-        Self {
-            owner,
-            counted: None,
-        }
-    }
 }
 
 impl Operation for LocalRunsOperation {
@@ -447,6 +420,33 @@ impl Operation for LocalRunsOperation {
             paused: drain.map_err(unavailable)?.operator_draining,
         }))
     }
+}
+
+impl LocalRunsOperation {
+    pub fn new(owner: UserId) -> Self {
+        Self {
+            owner,
+            counted: None,
+        }
+    }
+}
+
+fn unavailable(error: impl std::fmt::Display) -> LocalExecutionError {
+    LocalExecutionError::Unavailable(error.to_string())
+}
+
+/// Pins every declared output to this device, the only node that will ever
+/// write them.
+fn pin_outputs(spec: &mut ExecutionSpec, node_id: NodeId) {
+    for output in &mut spec.file_outputs {
+        if let OutputDestination::S3 { .. } = output.destination {
+            output.destination_node_id = Some(node_id);
+        }
+    }
+}
+
+fn unfinished_run(record: &JobRecord) -> bool {
+    matches!(record.payload, JobPayload::Execution(_)) && !record.state.is_terminal()
 }
 
 /// A device stages every input as a file and forwards no bucket name: a mount

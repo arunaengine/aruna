@@ -134,6 +134,81 @@ enum ReserveState {
 
 type Step<T> = Result<Next<T>, LifecycleError>;
 
+impl Operation for ReserveExecutionOperation {
+    type Output = Ulid;
+    type Error = LifecycleError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            LifecycleError::Capacity
+                | LifecycleError::NotHolder
+                | LifecycleError::RealmConfigMissing
+        )
+    }
+
+    fn first(&mut self) -> Step<Ulid> {
+        let target = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
+            StorageEffect::Read {
+                key_space: target.storage_keyspace(),
+                key: target.storage_key(),
+                txn_id: None,
+            },
+        )))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step<Ulid> {
+        match (self.state, result) {
+            (ReserveState::ReadConfig, IoResult::Event(event)) => match *event {
+                Event::Storage(StorageEvent::ReadResult { value, .. }) => {
+                    self.view = stored_view(value, self.config.realm_id, self.family())?;
+                    self.scan(None)
+                }
+                Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
+                other => Err(self.unexpected("realm config read", other.label())),
+            },
+            (ReserveState::Scan, IoResult::Page { rows, next }) => {
+                for (_, value) in rows {
+                    self.held.push(from_bytes::<JobReservationRecord>(&value)?);
+                }
+                match next {
+                    Some(after) => self.scan(Some(after)),
+                    None => self.decide(),
+                }
+            }
+            (ReserveState::ReadWork, result) => self.read_work(result),
+            (ReserveState::ReadTask, result) => self.read_task(result),
+            (ReserveState::ReadCache, result) => {
+                let [value] = values::<1>(result)?;
+                self.cache = value
+                    .as_ref()
+                    .and_then(|value| ProjectionCache::decode(value));
+                if value.is_some() && self.cache.is_none() {
+                    warn!("Job projection cache is unreadable");
+                }
+                self.state = ReserveState::Write;
+                Ok(Next::Call(IoCall::Write(self.batch_writes()?)))
+            }
+            (ReserveState::Write, IoResult::Done) => {
+                debug!(execution_id = %self.config.execution_id, "Execution capacity reserved");
+                Ok(Next::Done(self.config.execution_id))
+            }
+            (state, other) => Err(LifecycleError::unexpected(
+                &state,
+                "a result of this step",
+                other.label(),
+            )),
+        }
+    }
+}
+
 impl ReserveExecutionOperation {
     pub fn new(config: ReserveExecutionConfig) -> Self {
         Self {
@@ -316,100 +391,12 @@ impl ReserveExecutionOperation {
     }
 }
 
-impl Operation for ReserveExecutionOperation {
-    type Output = Ulid;
-    type Error = LifecycleError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            LifecycleError::Capacity
-                | LifecycleError::NotHolder
-                | LifecycleError::RealmConfigMissing
-        )
-    }
-
-    fn first(&mut self) -> Step<Ulid> {
-        let target = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
-            StorageEffect::Read {
-                key_space: target.storage_keyspace(),
-                key: target.storage_key(),
-                txn_id: None,
-            },
-        )))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step<Ulid> {
-        match (self.state, result) {
-            (ReserveState::ReadConfig, IoResult::Event(event)) => match *event {
-                Event::Storage(StorageEvent::ReadResult { value, .. }) => {
-                    self.view = stored_view(value, self.config.realm_id, self.family())?;
-                    self.scan(None)
-                }
-                Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
-                other => Err(self.unexpected("realm config read", other.label())),
-            },
-            (ReserveState::Scan, IoResult::Page { rows, next }) => {
-                for (_, value) in rows {
-                    self.held.push(from_bytes::<JobReservationRecord>(&value)?);
-                }
-                match next {
-                    Some(after) => self.scan(Some(after)),
-                    None => self.decide(),
-                }
-            }
-            (ReserveState::ReadWork, result) => self.read_work(result),
-            (ReserveState::ReadTask, result) => self.read_task(result),
-            (ReserveState::ReadCache, result) => {
-                let [value] = values::<1>(result)?;
-                self.cache = value
-                    .as_ref()
-                    .and_then(|value| ProjectionCache::decode(value));
-                if value.is_some() && self.cache.is_none() {
-                    warn!("Job projection cache is unreadable");
-                }
-                self.state = ReserveState::Write;
-                Ok(Next::Call(IoCall::Write(self.batch_writes()?)))
-            }
-            (ReserveState::Write, IoResult::Done) => {
-                debug!(execution_id = %self.config.execution_id, "Execution capacity reserved");
-                Ok(Next::Done(self.config.execution_id))
-            }
-            (state, other) => Err(LifecycleError::unexpected(
-                &state,
-                "a result of this step",
-                other.label(),
-            )),
-        }
-    }
-}
-
 /// Releases one execution's capacity once it is terminal. The read and the
 /// delete share a transaction, so a still-running execution keeps its hold.
 #[derive(Debug, PartialEq)]
 pub struct ReleaseExecutionOperation {
     execution_id: Ulid,
     deleting: bool,
-}
-
-impl ReleaseExecutionOperation {
-    pub fn new(execution_id: Ulid) -> Self {
-        Self {
-            execution_id,
-            deleting: false,
-        }
-    }
-
-    fn row(&self) -> (&'static str, Key) {
-        (JOB_RESERVATION_KEYSPACE, reservation_key(self.execution_id))
-    }
 }
 
 impl Operation for ReleaseExecutionOperation {
@@ -441,6 +428,19 @@ impl Operation for ReleaseExecutionOperation {
         }
         self.deleting = true;
         Ok(Next::Call(IoCall::Delete(vec![self.row()])))
+    }
+}
+
+impl ReleaseExecutionOperation {
+    pub fn new(execution_id: Ulid) -> Self {
+        Self {
+            execution_id,
+            deleting: false,
+        }
+    }
+
+    fn row(&self) -> (&'static str, Key) {
+        (JOB_RESERVATION_KEYSPACE, reservation_key(self.execution_id))
     }
 }
 

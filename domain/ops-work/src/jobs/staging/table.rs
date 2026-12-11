@@ -78,22 +78,6 @@ const STEP_ROWS: usize = 1000;
 /// Table bytes one step of record rows reads; they need no HEAD, so their pages are larger.
 const RECORD_WINDOW: usize = 4 << 20;
 
-/// The rows one step maps and the table bytes it reads for them.
-fn step_size(import: &TableImport) -> (usize, usize) {
-    match import.rows.kind {
-        RowKind::Record => (MAX_PAGE_ENTRIES, RECORD_WINDOW),
-        RowKind::File | RowKind::Folder => (STEP_ROWS, TABLE_CHUNK),
-    }
-}
-
-/// Whether the job reads its table next: the table is open, no directory is being listed
-/// and the queue has room.
-pub(super) fn reads_table(checkpoint: &StagingJobCheckpoint) -> bool {
-    checkpoint.table.as_ref().is_some_and(|table| !table.done)
-        && checkpoint.walk.is_none()
-        && checkpoint.queue_tail.saturating_sub(checkpoint.queue_head) < QUEUE_PAUSE
-}
-
 /// One window of the table and what the read learned about it.
 #[derive(Debug, PartialEq)]
 pub(super) struct Chunk {
@@ -133,6 +117,21 @@ pub(super) struct ChunkRead {
     kept: Option<GzipStream>,
 }
 
+/// Reads the next window of a table: below the read connector, every chunk bound to its first
+/// observation, or an uploaded object, read as the submitter and pinned to its first version.
+#[derive(Debug, PartialEq)]
+pub(super) struct ChunkReadOperation {
+    run: StagingRun,
+    origin: Origin,
+    read: TableRead,
+    kept: Option<GzipStream>,
+    observation: Option<SourceMetadata>,
+    gzip: bool,
+    window: usize,
+    opened: Option<Ulid>,
+    step: ChunkStep,
+}
+
 /// Where the table's bytes come from.
 #[derive(Debug, PartialEq)]
 enum Origin {
@@ -157,19 +156,154 @@ enum ChunkStep {
     Collect { end: u64, size: Option<u64> },
 }
 
-/// Reads the next window of a table: below the read connector, every chunk bound to its first
-/// observation, or an uploaded object, read as the submitter and pinned to its first version.
-#[derive(Debug, PartialEq)]
-pub(super) struct ChunkReadOperation {
-    run: StagingRun,
-    origin: Origin,
-    read: TableRead,
-    kept: Option<GzipStream>,
-    observation: Option<SourceMetadata>,
-    gzip: bool,
-    window: usize,
-    opened: Option<Ulid>,
-    step: ChunkStep,
+/// What opening a table stream gave.
+enum OpenedTable {
+    Stream(ByteStream, Option<Ulid>, Option<u64>),
+    /// The range starts at or after the table's end.
+    Past,
+}
+
+impl Operation for ChunkReadOperation {
+    type Output = ChunkRead;
+    type Error = ChunkFailure;
+
+    fn first(&mut self) -> Result<Next<ChunkRead>, ChunkFailure> {
+        match &self.origin {
+            Origin::Connector { path } => {
+                let spec = &self.run.spec;
+                let allowed = source_permission_path(spec, path);
+                Ok(Next::Call(read_check_call(spec, allowed)))
+            }
+            Origin::Object { bucket, .. } => {
+                self.step = ChunkStep::Bucket;
+                let bucket = GetBucketOperation::new(bucket.clone());
+                Ok(Next::Call(IoCall::child(bucket)))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ChunkRead>, ChunkFailure> {
+        match std::mem::replace(&mut self.step, ChunkStep::Allowed) {
+            ChunkStep::Bucket => {
+                let info = match result.child::<BucketInfo, GetBucketError>()? {
+                    Ok(info) => info,
+                    Err(GetBucketError::NotFound) => {
+                        return Err(ChunkFailure::Lasting(
+                            "the table's bucket does not exist".to_string(),
+                        ));
+                    }
+                    Err(error) => return Err(ChunkFailure::Retry(error.to_string())),
+                };
+                let spec = self.run.spec.clone();
+                let Origin::Object {
+                    bucket,
+                    key,
+                    group_id,
+                } = &mut self.origin
+                else {
+                    return Err(ChunkFailure::Retry("the table is no object".to_string()));
+                };
+                *group_id = Some(info.group_id);
+                let auth = &spec.auth_context;
+                let path =
+                    object_permission_path(auth.realm_id, info.group_id, spec.node_id, bucket, key);
+                Ok(Next::Call(read_check_call(&spec, path)))
+            }
+            ChunkStep::Allowed => {
+                let allowed = (result.child::<bool, AuthorizationError>()?)
+                    .map_err(|error| ChunkFailure::Retry(error.to_string()))?;
+                if !allowed {
+                    return Err(ChunkFailure::Lasting("table read denied".to_string()));
+                }
+                if matches!(self.origin, Origin::Object { .. }) {
+                    return self.start();
+                }
+                match self.read.observation.clone() {
+                    Some(observation) => {
+                        self.observation = Some(observation);
+                        self.start()
+                    }
+                    None => {
+                        self.step = ChunkStep::Head;
+                        let spec = &self.run.spec;
+                        let input = HeadSourceInput {
+                            group_id: spec.group_id,
+                            connector_id: spec.connector_id,
+                            source_path: self.name().to_string(),
+                        };
+                        let transient: fn(&HeadSourceError) -> bool = |error| !lasting_head(error);
+                        let head =
+                            retried_call(&self.run, input, HeadSourceOperation::new, transient);
+                        Ok(Next::Call(head))
+                    }
+                }
+            }
+            ChunkStep::Head => match retried_result::<HeadSourceResult, HeadSourceError>(result)? {
+                Ok(head) => {
+                    self.read.observation = Some(head.metadata.clone());
+                    self.observation = Some(head.metadata);
+                    self.start()
+                }
+                Err(error) if lasting_head(&error) => {
+                    Err(ChunkFailure::Lasting(format!("table unavailable: {error}")))
+                }
+                Err(error) => Err(ChunkFailure::Retry(error.to_string())),
+            },
+            ChunkStep::OpenRange => {
+                let start = self.read.offset;
+                match self.opened(result)? {
+                    OpenedTable::Past => Ok(self.done(Vec::new(), true)),
+                    OpenedTable::Stream(stream, version, size) => {
+                        self.read.version_id = self.read.version_id.or(version);
+                        let end = match &self.origin {
+                            Origin::Connector { .. } => {
+                                let length = self.observation()?.content_length;
+                                (start + self.window as u64).min(length)
+                            }
+                            Origin::Object { .. } => 0,
+                        };
+                        self.step = ChunkStep::Collect { end, size };
+                        Ok(Next::Call(job_call(JobEffect::Collect(stream))))
+                    }
+                }
+            }
+            ChunkStep::OpenGzip { .. } => match self.opened(result)? {
+                OpenedTable::Past => Ok(self.done(Vec::new(), true)),
+                OpenedTable::Stream(stream, version, _) => Ok(self.fill(stream, version)),
+            },
+            ChunkStep::Fill { reused } => {
+                let event = result.event()?;
+                let Event::Job(JobEvent::GzipFilled {
+                    work,
+                    result: filled,
+                }) = event
+                else {
+                    return Err(IoError::Unexpected {
+                        expected: "the filled gzip chunk",
+                        got: event.label(),
+                    }
+                    .into());
+                };
+                match filled {
+                    Ok(()) => {
+                        let (bytes, complete) = work.cursor.chunk();
+                        if let Some(kept) = self.kept.as_mut() {
+                            kept.work = *work;
+                        }
+                        self.read.version_id = self.read.version_id.or(self.opened.take());
+                        self.read.gzip = Some(true);
+                        Ok(self.done(bytes, complete))
+                    }
+                    // A stream kept between steps may have been closed or its source rewritten
+                    // meanwhile; opening it again checks the source like the first read did.
+                    Err(_) if reused => self.open_gzip(),
+                    Err(GzipBroken::Stream(error)) => Err(ChunkFailure::Retry(error)),
+                    Err(GzipBroken::Gzip(error)) => Err(ChunkFailure::Lasting(error)),
+                }
+            }
+            ChunkStep::Collect { end, size } => self.collected(result, end, size),
+        }
+    }
 }
 
 impl ChunkReadOperation {
@@ -419,181 +553,11 @@ impl ChunkReadOperation {
     }
 }
 
-/// Holds a kept stream's place while its work is out at the adapter.
-fn empty_work() -> GzipWork {
-    GzipWork {
-        stream: BackendStream::empty(),
-        cursor: GzipCursor::new(0, 0),
-    }
-}
-
-/// What opening a table stream gave.
-enum OpenedTable {
-    Stream(ByteStream, Option<Ulid>, Option<u64>),
-    /// The range starts at or after the table's end.
-    Past,
-}
-
-fn job_call(effect: JobEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Job(effect)))
-}
-
-impl Operation for ChunkReadOperation {
-    type Output = ChunkRead;
-    type Error = ChunkFailure;
-
-    fn first(&mut self) -> Result<Next<ChunkRead>, ChunkFailure> {
-        match &self.origin {
-            Origin::Connector { path } => {
-                let spec = &self.run.spec;
-                let allowed = source_permission_path(spec, path);
-                Ok(Next::Call(read_check_call(spec, allowed)))
-            }
-            Origin::Object { bucket, .. } => {
-                self.step = ChunkStep::Bucket;
-                let bucket = GetBucketOperation::new(bucket.clone());
-                Ok(Next::Call(IoCall::child(bucket)))
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ChunkRead>, ChunkFailure> {
-        match std::mem::replace(&mut self.step, ChunkStep::Allowed) {
-            ChunkStep::Bucket => {
-                let info = match result.child::<BucketInfo, GetBucketError>()? {
-                    Ok(info) => info,
-                    Err(GetBucketError::NotFound) => {
-                        return Err(ChunkFailure::Lasting(
-                            "the table's bucket does not exist".to_string(),
-                        ));
-                    }
-                    Err(error) => return Err(ChunkFailure::Retry(error.to_string())),
-                };
-                let spec = self.run.spec.clone();
-                let Origin::Object {
-                    bucket,
-                    key,
-                    group_id,
-                } = &mut self.origin
-                else {
-                    return Err(ChunkFailure::Retry("the table is no object".to_string()));
-                };
-                *group_id = Some(info.group_id);
-                let auth = &spec.auth_context;
-                let path =
-                    object_permission_path(auth.realm_id, info.group_id, spec.node_id, bucket, key);
-                Ok(Next::Call(read_check_call(&spec, path)))
-            }
-            ChunkStep::Allowed => {
-                let allowed = (result.child::<bool, AuthorizationError>()?)
-                    .map_err(|error| ChunkFailure::Retry(error.to_string()))?;
-                if !allowed {
-                    return Err(ChunkFailure::Lasting("table read denied".to_string()));
-                }
-                if matches!(self.origin, Origin::Object { .. }) {
-                    return self.start();
-                }
-                match self.read.observation.clone() {
-                    Some(observation) => {
-                        self.observation = Some(observation);
-                        self.start()
-                    }
-                    None => {
-                        self.step = ChunkStep::Head;
-                        let spec = &self.run.spec;
-                        let input = HeadSourceInput {
-                            group_id: spec.group_id,
-                            connector_id: spec.connector_id,
-                            source_path: self.name().to_string(),
-                        };
-                        let transient: fn(&HeadSourceError) -> bool = |error| !lasting_head(error);
-                        let head =
-                            retried_call(&self.run, input, HeadSourceOperation::new, transient);
-                        Ok(Next::Call(head))
-                    }
-                }
-            }
-            ChunkStep::Head => match retried_result::<HeadSourceResult, HeadSourceError>(result)? {
-                Ok(head) => {
-                    self.read.observation = Some(head.metadata.clone());
-                    self.observation = Some(head.metadata);
-                    self.start()
-                }
-                Err(error) if lasting_head(&error) => {
-                    Err(ChunkFailure::Lasting(format!("table unavailable: {error}")))
-                }
-                Err(error) => Err(ChunkFailure::Retry(error.to_string())),
-            },
-            ChunkStep::OpenRange => {
-                let start = self.read.offset;
-                match self.opened(result)? {
-                    OpenedTable::Past => Ok(self.done(Vec::new(), true)),
-                    OpenedTable::Stream(stream, version, size) => {
-                        self.read.version_id = self.read.version_id.or(version);
-                        let end = match &self.origin {
-                            Origin::Connector { .. } => {
-                                let length = self.observation()?.content_length;
-                                (start + self.window as u64).min(length)
-                            }
-                            Origin::Object { .. } => 0,
-                        };
-                        self.step = ChunkStep::Collect { end, size };
-                        Ok(Next::Call(job_call(JobEffect::Collect(stream))))
-                    }
-                }
-            }
-            ChunkStep::OpenGzip { .. } => match self.opened(result)? {
-                OpenedTable::Past => Ok(self.done(Vec::new(), true)),
-                OpenedTable::Stream(stream, version, _) => Ok(self.fill(stream, version)),
-            },
-            ChunkStep::Fill { reused } => {
-                let event = result.event()?;
-                let Event::Job(JobEvent::GzipFilled {
-                    work,
-                    result: filled,
-                }) = event
-                else {
-                    return Err(IoError::Unexpected {
-                        expected: "the filled gzip chunk",
-                        got: event.label(),
-                    }
-                    .into());
-                };
-                match filled {
-                    Ok(()) => {
-                        let (bytes, complete) = work.cursor.chunk();
-                        if let Some(kept) = self.kept.as_mut() {
-                            kept.work = *work;
-                        }
-                        self.read.version_id = self.read.version_id.or(self.opened.take());
-                        self.read.gzip = Some(true);
-                        Ok(self.done(bytes, complete))
-                    }
-                    // A stream kept between steps may have been closed or its source rewritten
-                    // meanwhile; opening it again checks the source like the first read did.
-                    Err(_) if reused => self.open_gzip(),
-                    Err(GzipBroken::Stream(error)) => Err(ChunkFailure::Retry(error)),
-                    Err(GzipBroken::Gzip(error)) => Err(ChunkFailure::Lasting(error)),
-                }
-            }
-            ChunkStep::Collect { end, size } => self.collected(result, end, size),
-        }
-    }
-}
-
 /// The checkpoint a table step left, and the stream kept for the next one.
 #[derive(Debug, PartialEq)]
 pub(super) struct TableStepEnd {
     pub(super) checkpoint: StagingJobCheckpoint,
     pub(super) kept: Option<GzipStream>,
-}
-
-#[derive(Debug, PartialEq)]
-enum TableStep {
-    Connector,
-    Chunk,
-    Commit,
-    Rows,
 }
 
 /// Reads the next chunk of the table: its header first, then rows, and commits their rows
@@ -605,6 +569,67 @@ pub(super) struct TableChunkOperation {
     base: Option<String>,
     kept: Option<GzipStream>,
     step: TableStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum TableStep {
+    Connector,
+    Chunk,
+    Commit,
+    Rows,
+}
+
+impl Operation for TableChunkOperation {
+    type Output = TableStepEnd;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<TableStepEnd>, PageFailure> {
+        let spec = &self.run.spec;
+        Ok(Next::Call(IoCall::child(GetSourceOperation::new(
+            GetSourceInput {
+                group_id: spec.group_id,
+                connector_id: spec.connector_id,
+            },
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<TableStepEnd>, PageFailure> {
+        match self.step {
+            TableStep::Connector => {
+                let source = (result.child::<GetSourceResult, GetSourceError>()?)
+                    .map_err(|error| PageFailure::Retry(error.to_string()))?;
+                self.base = source.connector.base_url();
+                self.read_chunk()
+            }
+            TableStep::Chunk => {
+                let name = table_name(&self.import()?);
+                match result.child::<ChunkRead, ChunkFailure>()? {
+                    Ok(read) => {
+                        self.kept = read.kept;
+                        self.rows(read.chunk)
+                    }
+                    Err(ChunkFailure::Changed) => {
+                        self.next.table = Some(Box::default());
+                        self.commit()
+                    }
+                    Err(ChunkFailure::Lasting(message)) => {
+                        record_failure(&mut self.next, &name, "", message);
+                        self.next.table = None;
+                        self.commit()
+                    }
+                    Err(ChunkFailure::Retry(message)) => Err(PageFailure::Retry(message)),
+                }
+            }
+            TableStep::Commit => {
+                committed(result).map_err(PageFailure::Retry)?;
+                Ok(self.done(self.next.clone()))
+            }
+            TableStep::Rows => {
+                let checkpoint = result.child::<StagingJobCheckpoint, PageFailure>()??;
+                Ok(self.done(checkpoint))
+            }
+        }
+    }
 }
 
 impl TableChunkOperation {
@@ -734,91 +759,6 @@ impl TableChunkOperation {
     }
 }
 
-impl Operation for TableChunkOperation {
-    type Output = TableStepEnd;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<TableStepEnd>, PageFailure> {
-        let spec = &self.run.spec;
-        Ok(Next::Call(IoCall::child(GetSourceOperation::new(
-            GetSourceInput {
-                group_id: spec.group_id,
-                connector_id: spec.connector_id,
-            },
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<TableStepEnd>, PageFailure> {
-        match self.step {
-            TableStep::Connector => {
-                let source = (result.child::<GetSourceResult, GetSourceError>()?)
-                    .map_err(|error| PageFailure::Retry(error.to_string()))?;
-                self.base = source.connector.base_url();
-                self.read_chunk()
-            }
-            TableStep::Chunk => {
-                let name = table_name(&self.import()?);
-                match result.child::<ChunkRead, ChunkFailure>()? {
-                    Ok(read) => {
-                        self.kept = read.kept;
-                        self.rows(read.chunk)
-                    }
-                    Err(ChunkFailure::Changed) => {
-                        self.next.table = Some(Box::default());
-                        self.commit()
-                    }
-                    Err(ChunkFailure::Lasting(message)) => {
-                        record_failure(&mut self.next, &name, "", message);
-                        self.next.table = None;
-                        self.commit()
-                    }
-                    Err(ChunkFailure::Retry(message)) => Err(PageFailure::Retry(message)),
-                }
-            }
-            TableStep::Commit => {
-                committed(result).map_err(PageFailure::Retry)?;
-                Ok(self.done(self.next.clone()))
-            }
-            TableStep::Rows => {
-                let checkpoint = result.child::<StagingJobCheckpoint, PageFailure>()??;
-                Ok(self.done(checkpoint))
-            }
-        }
-    }
-}
-
-/// Keeps the first row of each target; a later row mapping it alike is dropped, one mapping it
-/// differently is returned as a conflict, so a page never registers one key twice.
-fn distinct_targets(entries: Vec<TableEntry>) -> (Vec<TableEntry>, Vec<TableEntry>) {
-    let mut kept: Vec<TableEntry> = Vec::with_capacity(entries.len());
-    let mut seen = HashMap::new();
-    let mut conflicts = Vec::new();
-    for entry in entries {
-        match seen.get(&entry.target) {
-            Some(&index) if kept[index] == entry => {}
-            Some(_) => conflicts.push(entry),
-            None => {
-                seen.insert(entry.target.clone(), kept.len());
-                kept.push(entry);
-            }
-        }
-    }
-    (kept, conflicts)
-}
-
-fn table_name(import: &TableImport) -> String {
-    match &import.source {
-        TableSource::Connector(path) => path.clone(),
-        TableSource::Object { bucket, key } => format!("{bucket}/{key}"),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum FileRowsStep {
-    Empty,
-    Import,
-}
-
 /// Registers the files of file and record rows as references carrying their row metadata, and
 /// writes the empty objects of record rows without a source.
 #[derive(Debug, PartialEq)]
@@ -828,6 +768,39 @@ struct FileRowsOperation {
     empty: Vec<TableEntry>,
     entries: Vec<TableEntry>,
     step: FileRowsStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum FileRowsStep {
+    Empty,
+    Import,
+}
+
+impl Operation for FileRowsOperation {
+    type Output = StagingJobCheckpoint;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        if self.empty.is_empty() {
+            return Ok(self.import());
+        }
+        let entries = std::mem::take(&mut self.empty);
+        let empty = EmptyObjectsOperation::new(self.run.clone(), self.next.clone(), entries);
+        Ok(Next::Call(IoCall::child(empty)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        match self.step {
+            FileRowsStep::Empty => {
+                self.next = result.child::<StagingJobCheckpoint, PageFailure>()??;
+                Ok(self.import())
+            }
+            FileRowsStep::Import => {
+                let checkpoint = result.child::<StagingJobCheckpoint, PageFailure>()??;
+                Ok(Next::Done(checkpoint))
+            }
+        }
+    }
 }
 
 impl FileRowsOperation {
@@ -876,55 +849,6 @@ impl FileRowsOperation {
     }
 }
 
-impl Operation for FileRowsOperation {
-    type Output = StagingJobCheckpoint;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        if self.empty.is_empty() {
-            return Ok(self.import());
-        }
-        let entries = std::mem::take(&mut self.empty);
-        let empty = EmptyObjectsOperation::new(self.run.clone(), self.next.clone(), entries);
-        Ok(Next::Call(IoCall::child(empty)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        match self.step {
-            FileRowsStep::Empty => {
-                self.next = result.child::<StagingJobCheckpoint, PageFailure>()??;
-                Ok(self.import())
-            }
-            FileRowsStep::Import => {
-                let checkpoint = result.child::<StagingJobCheckpoint, PageFailure>()??;
-                Ok(Next::Done(checkpoint))
-            }
-        }
-    }
-}
-
-/// The turns one key is written in, read from the set's authority rows when it has any.
-fn turn_of(
-    bucket: &BucketInfo,
-    key: &str,
-    record: Option<&[u8]>,
-    fence: Option<&[u8]>,
-) -> Result<Option<Turns>, PageFailure> {
-    let Some(binding) = bucket.distribution.as_ref() else {
-        return Ok(Some(Turns::new()));
-    };
-    let mut turns = key_turns(binding, &[key], record, fence).map_err(PageFailure::Retry)?;
-    Ok(turns.pop().flatten())
-}
-
-#[derive(Debug, PartialEq)]
-enum EmptyStep {
-    Bucket,
-    Rules,
-    Authority,
-    Put,
-}
-
 /// Writes each empty object this node coordinates, with its row metadata, before the chunk
 /// commits; a transient failure retries the chunk, which writes equal objects only once.
 #[derive(Debug, PartialEq)]
@@ -937,6 +861,64 @@ struct EmptyObjectsOperation {
     authority: (Option<Value>, Option<Value>),
     current: Option<TableEntry>,
     step: EmptyStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum EmptyStep {
+    Bucket,
+    Rules,
+    Authority,
+    Put,
+}
+
+impl Operation for EmptyObjectsOperation {
+    type Output = StagingJobCheckpoint;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        Ok(Next::Call(self.run.bucket_call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        match self.step {
+            EmptyStep::Bucket => {
+                self.bucket = Some(pinned(&self.run.spec, result).map_err(page_failure)?);
+                self.step = EmptyStep::Rules;
+                Ok(Next::Call(rules_call(&self.run.spec)))
+            }
+            EmptyStep::Rules => {
+                self.rules = Some(rules_result(result).map_err(PageFailure::Retry)?);
+                let bucket = self.bucket.as_ref().ok_or(lost_rows())?;
+                match bucket.distribution.as_ref() {
+                    Some(binding) => {
+                        self.step = EmptyStep::Authority;
+                        Ok(Next::Call(authority_call(binding)))
+                    }
+                    None => self.advance(),
+                }
+            }
+            EmptyStep::Authority => {
+                let [record, fence] = values::<2>(result)?;
+                self.authority = (record, fence);
+                self.advance()
+            }
+            EmptyStep::Put => {
+                let entry = self.current.take().ok_or(lost_rows())?;
+                match turns_result::<(), ItemFailure>(result)? {
+                    Ok(()) => {
+                        let next = &mut self.next;
+                        next.items_current = next.items_current.saturating_add(1);
+                        next.items_succeeded = next.items_succeeded.saturating_add(1);
+                    }
+                    Err(ItemFailure::Denied(message) | ItemFailure::Stage(message)) => {
+                        record_failure(&mut self.next, "", &entry.target, message)
+                    }
+                    Err(failure) => return Err(page_failure(failure)),
+                }
+                self.advance()
+            }
+        }
+    }
 }
 
 impl EmptyObjectsOperation {
@@ -994,70 +976,6 @@ impl EmptyObjectsOperation {
     }
 }
 
-fn lost_rows() -> PageFailure {
-    PageFailure::Retry("the table rows lost their state".to_string())
-}
-
-impl Operation for EmptyObjectsOperation {
-    type Output = StagingJobCheckpoint;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        Ok(Next::Call(self.run.bucket_call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        match self.step {
-            EmptyStep::Bucket => {
-                self.bucket = Some(pinned(&self.run.spec, result).map_err(page_failure)?);
-                self.step = EmptyStep::Rules;
-                Ok(Next::Call(rules_call(&self.run.spec)))
-            }
-            EmptyStep::Rules => {
-                self.rules = Some(rules_result(result).map_err(PageFailure::Retry)?);
-                let bucket = self.bucket.as_ref().ok_or(lost_rows())?;
-                match bucket.distribution.as_ref() {
-                    Some(binding) => {
-                        self.step = EmptyStep::Authority;
-                        Ok(Next::Call(authority_call(binding)))
-                    }
-                    None => self.advance(),
-                }
-            }
-            EmptyStep::Authority => {
-                let [record, fence] = values::<2>(result)?;
-                self.authority = (record, fence);
-                self.advance()
-            }
-            EmptyStep::Put => {
-                let entry = self.current.take().ok_or(lost_rows())?;
-                match turns_result::<(), ItemFailure>(result)? {
-                    Ok(()) => {
-                        let next = &mut self.next;
-                        next.items_current = next.items_current.saturating_add(1);
-                        next.items_succeeded = next.items_succeeded.saturating_add(1);
-                    }
-                    Err(ItemFailure::Denied(message) | ItemFailure::Stage(message)) => {
-                        record_failure(&mut self.next, "", &entry.target, message)
-                    }
-                    Err(failure) => return Err(page_failure(failure)),
-                }
-                self.advance()
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum FolderStep {
-    Bucket,
-    Ranges,
-    Rules,
-    Turn,
-    Put,
-    Commit,
-}
-
 /// Queues the folders of folder rows whose keys overlap a range this node coordinates, after
 /// writing each folder object on the coordinator of its key.
 #[derive(Debug, PartialEq)]
@@ -1071,6 +989,78 @@ struct FolderRowsOperation {
     current: Option<TableEntry>,
     writes: Vec<(KeySpace, Key, Value)>,
     step: FolderStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum FolderStep {
+    Bucket,
+    Ranges,
+    Rules,
+    Turn,
+    Put,
+    Commit,
+}
+
+impl Operation for FolderRowsOperation {
+    type Output = StagingJobCheckpoint;
+    type Error = PageFailure;
+
+    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        Ok(Next::Call(self.run.bucket_call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
+        match self.step {
+            FolderStep::Bucket => {
+                let bucket = pinned(&self.run.spec, result).map_err(page_failure)?;
+                let authority = bucket.distribution.as_ref().map(authority_call);
+                self.bucket = Some(bucket);
+                match authority {
+                    Some(call) => {
+                        self.step = FolderStep::Ranges;
+                        Ok(Next::Call(call))
+                    }
+                    None => Ok(self.rules_call()),
+                }
+            }
+            FolderStep::Ranges => {
+                let [record, fence] = values::<2>(result)?;
+                let bucket = self.bucket.as_ref().ok_or(lost_rows())?;
+                let binding = bucket.distribution.as_ref().ok_or(lost_rows())?;
+                let ranges = own_ranges(binding, record.as_deref(), fence.as_deref())?;
+                self.ranges = Some(ranges);
+                Ok(self.rules_call())
+            }
+            FolderStep::Rules => {
+                self.rules = Some(rules_result(result).map_err(PageFailure::Retry)?);
+                self.advance()
+            }
+            FolderStep::Turn => {
+                let [record, fence] = values::<2>(result)?;
+                let entry = self.current.as_ref().ok_or(lost_rows())?;
+                let bucket = self.bucket.as_ref().ok_or(lost_rows())?;
+                let prefix = format!("{}/", entry.target);
+                let turn = turn_of(bucket, &prefix, record.as_deref(), fence.as_deref())?;
+                self.put(turn)
+            }
+            FolderStep::Put => {
+                match turns_result::<(), ItemFailure>(result)? {
+                    Ok(()) => {}
+                    Err(ItemFailure::Denied(message) | ItemFailure::Stage(message)) => {
+                        let entry = self.current.as_ref().ok_or(lost_rows())?;
+                        let prefix = format!("{}/", entry.target);
+                        record_failure(&mut self.next, &entry.source_path, &prefix, message)
+                    }
+                    Err(failure) => return Err(page_failure(failure)),
+                }
+                self.queue()
+            }
+            FolderStep::Commit => {
+                committed(result).map_err(PageFailure::Retry)?;
+                Ok(Next::Done(self.next.clone()))
+            }
+        }
+    }
 }
 
 impl FolderRowsOperation {
@@ -1164,99 +1154,6 @@ impl FolderRowsOperation {
     }
 }
 
-impl Operation for FolderRowsOperation {
-    type Output = StagingJobCheckpoint;
-    type Error = PageFailure;
-
-    fn first(&mut self) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        Ok(Next::Call(self.run.bucket_call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<StagingJobCheckpoint>, PageFailure> {
-        match self.step {
-            FolderStep::Bucket => {
-                let bucket = pinned(&self.run.spec, result).map_err(page_failure)?;
-                let authority = bucket.distribution.as_ref().map(authority_call);
-                self.bucket = Some(bucket);
-                match authority {
-                    Some(call) => {
-                        self.step = FolderStep::Ranges;
-                        Ok(Next::Call(call))
-                    }
-                    None => Ok(self.rules_call()),
-                }
-            }
-            FolderStep::Ranges => {
-                let [record, fence] = values::<2>(result)?;
-                let bucket = self.bucket.as_ref().ok_or(lost_rows())?;
-                let binding = bucket.distribution.as_ref().ok_or(lost_rows())?;
-                let ranges = own_ranges(binding, record.as_deref(), fence.as_deref())?;
-                self.ranges = Some(ranges);
-                Ok(self.rules_call())
-            }
-            FolderStep::Rules => {
-                self.rules = Some(rules_result(result).map_err(PageFailure::Retry)?);
-                self.advance()
-            }
-            FolderStep::Turn => {
-                let [record, fence] = values::<2>(result)?;
-                let entry = self.current.as_ref().ok_or(lost_rows())?;
-                let bucket = self.bucket.as_ref().ok_or(lost_rows())?;
-                let prefix = format!("{}/", entry.target);
-                let turn = turn_of(bucket, &prefix, record.as_deref(), fence.as_deref())?;
-                self.put(turn)
-            }
-            FolderStep::Put => {
-                match turns_result::<(), ItemFailure>(result)? {
-                    Ok(()) => {}
-                    Err(ItemFailure::Denied(message) | ItemFailure::Stage(message)) => {
-                        let entry = self.current.as_ref().ok_or(lost_rows())?;
-                        let prefix = format!("{}/", entry.target);
-                        record_failure(&mut self.next, &entry.source_path, &prefix, message)
-                    }
-                    Err(failure) => return Err(page_failure(failure)),
-                }
-                self.queue()
-            }
-            FolderStep::Commit => {
-                committed(result).map_err(PageFailure::Retry)?;
-                Ok(Next::Done(self.next.clone()))
-            }
-        }
-    }
-}
-
-fn page_failure(failure: ItemFailure) -> PageFailure {
-    match failure {
-        ItemFailure::System(message) => PageFailure::Retry(message),
-        ItemFailure::Denied(message)
-        | ItemFailure::Stage(message)
-        | ItemFailure::Lasting(message) => PageFailure::Permanent(message),
-    }
-}
-
-/// Whether keys below `prefix` lie in one of `ranges`; every key does without ranges.
-fn overlaps(ranges: Option<&[(String, Option<String>)]>, prefix: &str) -> bool {
-    let Some(ranges) = ranges else {
-        return true;
-    };
-    // `0` follows `/`, so keys below the prefix sort before this one.
-    let end = format!("{}0", prefix.trim_end_matches('/'));
-    (ranges.iter()).any(|(lower, upper)| {
-        lower.as_str() < end.as_str() && upper.as_deref().is_none_or(|upper| upper > prefix)
-    })
-}
-
-#[derive(Debug, PartialEq)]
-enum PutStep {
-    Head,
-    Routing,
-    Gate(Box<RoutingSnapshot>),
-    Quota(Box<RoutingSnapshot>, Option<Box<GateContext>>),
-    Put,
-    Replicate,
-}
-
 /// Writes the zero-byte folder object at `key` with the row metadata, through the ordinary put
 /// as the submitter, and queues its replication; an equal head stays. The version's origin is
 /// the job's import, like the references of its other rows.
@@ -1270,67 +1167,14 @@ pub(super) struct PutFolderOperation {
     step: PutStep,
 }
 
-impl PutFolderOperation {
-    pub(super) fn new(
-        run: StagingRun,
-        bucket: BucketInfo,
-        key: String,
-        metadata: BTreeMap<String, String>,
-    ) -> Self {
-        Self {
-            run,
-            bucket,
-            key,
-            metadata,
-            now_ms: 0,
-            step: PutStep::Head,
-        }
-    }
-
-    fn put(
-        &mut self,
-        routing: RoutingSnapshot,
-        gate: Option<GateContext>,
-        quota_ceiling: Option<u64>,
-    ) -> Next<()> {
-        let spec = &self.run.spec;
-        let auth = &spec.auth_context;
-        let body = BackendStream::once(Bytes::new());
-        let mut operation = PutObjectOperation::new(PutObjectConfig {
-            user_id: auth.user_id,
-            group_id: self.bucket.group_id,
-            realm_id: auth.realm_id,
-            node_id: spec.node_id,
-            request: PutObjectInput {
-                bucket: spec.bucket.clone(),
-                key: self.key.clone(),
-                content_length: Some(0),
-                body: Some(body),
-            },
-            expected_checksums: Vec::new(),
-            checksum_type: None,
-            exists: false,
-            version_source: None,
-            preassigned_version_id: None,
-            quota_ceiling,
-            routing,
-        })
-        .with_bucket_guard(self.bucket.clone())
-        .with_version_origin(Some(VersionOrigin::Source {
-            job_id: Some(self.run.job_id.as_ulid()),
-        }))
-        .with_restrictions(auth.path_restrictions.clone())
-        .with_metadata(self.metadata.clone().into_iter().collect::<HashMap<_, _>>());
-        if let Some(gate) = gate {
-            operation = operation.with_gate(gate);
-        }
-        self.step = PutStep::Put;
-        Next::Call(IoCall::child(operation))
-    }
-}
-
-fn system<T: 'static, E: ToString + 'static>(result: IoResult) -> Result<T, ItemFailure> {
-    (result.child::<T, E>()?).map_err(|error| ItemFailure::System(error.to_string()))
+#[derive(Debug, PartialEq)]
+enum PutStep {
+    Head,
+    Routing,
+    Gate(Box<RoutingSnapshot>),
+    Quota(Box<RoutingSnapshot>, Option<Box<GateContext>>),
+    Put,
+    Replicate,
 }
 
 impl Operation for PutFolderOperation {
@@ -1414,6 +1258,162 @@ impl Operation for PutFolderOperation {
             }
         }
     }
+}
+
+impl PutFolderOperation {
+    pub(super) fn new(
+        run: StagingRun,
+        bucket: BucketInfo,
+        key: String,
+        metadata: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            run,
+            bucket,
+            key,
+            metadata,
+            now_ms: 0,
+            step: PutStep::Head,
+        }
+    }
+
+    fn put(
+        &mut self,
+        routing: RoutingSnapshot,
+        gate: Option<GateContext>,
+        quota_ceiling: Option<u64>,
+    ) -> Next<()> {
+        let spec = &self.run.spec;
+        let auth = &spec.auth_context;
+        let body = BackendStream::once(Bytes::new());
+        let mut operation = PutObjectOperation::new(PutObjectConfig {
+            user_id: auth.user_id,
+            group_id: self.bucket.group_id,
+            realm_id: auth.realm_id,
+            node_id: spec.node_id,
+            request: PutObjectInput {
+                bucket: spec.bucket.clone(),
+                key: self.key.clone(),
+                content_length: Some(0),
+                body: Some(body),
+            },
+            expected_checksums: Vec::new(),
+            checksum_type: None,
+            exists: false,
+            version_source: None,
+            preassigned_version_id: None,
+            quota_ceiling,
+            routing,
+        })
+        .with_bucket_guard(self.bucket.clone())
+        .with_version_origin(Some(VersionOrigin::Source {
+            job_id: Some(self.run.job_id.as_ulid()),
+        }))
+        .with_restrictions(auth.path_restrictions.clone())
+        .with_metadata(self.metadata.clone().into_iter().collect::<HashMap<_, _>>());
+        if let Some(gate) = gate {
+            operation = operation.with_gate(gate);
+        }
+        self.step = PutStep::Put;
+        Next::Call(IoCall::child(operation))
+    }
+}
+
+/// The rows one step maps and the table bytes it reads for them.
+fn step_size(import: &TableImport) -> (usize, usize) {
+    match import.rows.kind {
+        RowKind::Record => (MAX_PAGE_ENTRIES, RECORD_WINDOW),
+        RowKind::File | RowKind::Folder => (STEP_ROWS, TABLE_CHUNK),
+    }
+}
+
+/// Whether the job reads its table next: the table is open, no directory is being listed
+/// and the queue has room.
+pub(super) fn reads_table(checkpoint: &StagingJobCheckpoint) -> bool {
+    checkpoint.table.as_ref().is_some_and(|table| !table.done)
+        && checkpoint.walk.is_none()
+        && checkpoint.queue_tail.saturating_sub(checkpoint.queue_head) < QUEUE_PAUSE
+}
+
+/// Holds a kept stream's place while its work is out at the adapter.
+fn empty_work() -> GzipWork {
+    GzipWork {
+        stream: BackendStream::empty(),
+        cursor: GzipCursor::new(0, 0),
+    }
+}
+
+fn job_call(effect: JobEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Job(effect)))
+}
+
+/// Keeps the first row of each target; a later row mapping it alike is dropped, one mapping it
+/// differently is returned as a conflict, so a page never registers one key twice.
+fn distinct_targets(entries: Vec<TableEntry>) -> (Vec<TableEntry>, Vec<TableEntry>) {
+    let mut kept: Vec<TableEntry> = Vec::with_capacity(entries.len());
+    let mut seen = HashMap::new();
+    let mut conflicts = Vec::new();
+    for entry in entries {
+        match seen.get(&entry.target) {
+            Some(&index) if kept[index] == entry => {}
+            Some(_) => conflicts.push(entry),
+            None => {
+                seen.insert(entry.target.clone(), kept.len());
+                kept.push(entry);
+            }
+        }
+    }
+    (kept, conflicts)
+}
+
+fn table_name(import: &TableImport) -> String {
+    match &import.source {
+        TableSource::Connector(path) => path.clone(),
+        TableSource::Object { bucket, key } => format!("{bucket}/{key}"),
+    }
+}
+
+/// The turns one key is written in, read from the set's authority rows when it has any.
+fn turn_of(
+    bucket: &BucketInfo,
+    key: &str,
+    record: Option<&[u8]>,
+    fence: Option<&[u8]>,
+) -> Result<Option<Turns>, PageFailure> {
+    let Some(binding) = bucket.distribution.as_ref() else {
+        return Ok(Some(Turns::new()));
+    };
+    let mut turns = key_turns(binding, &[key], record, fence).map_err(PageFailure::Retry)?;
+    Ok(turns.pop().flatten())
+}
+
+fn lost_rows() -> PageFailure {
+    PageFailure::Retry("the table rows lost their state".to_string())
+}
+
+fn page_failure(failure: ItemFailure) -> PageFailure {
+    match failure {
+        ItemFailure::System(message) => PageFailure::Retry(message),
+        ItemFailure::Denied(message)
+        | ItemFailure::Stage(message)
+        | ItemFailure::Lasting(message) => PageFailure::Permanent(message),
+    }
+}
+
+/// Whether keys below `prefix` lie in one of `ranges`; every key does without ranges.
+fn overlaps(ranges: Option<&[(String, Option<String>)]>, prefix: &str) -> bool {
+    let Some(ranges) = ranges else {
+        return true;
+    };
+    // `0` follows `/`, so keys below the prefix sort before this one.
+    let end = format!("{}0", prefix.trim_end_matches('/'));
+    (ranges.iter()).any(|(lower, upper)| {
+        lower.as_str() < end.as_str() && upper.as_deref().is_none_or(|upper| upper > prefix)
+    })
+}
+
+fn system<T: 'static, E: ToString + 'static>(result: IoResult) -> Result<T, ItemFailure> {
+    (result.child::<T, E>()?).map_err(|error| ItemFailure::System(error.to_string()))
 }
 
 /// A put that fails the same way again fails its row; any other retries the chunk, which keeps

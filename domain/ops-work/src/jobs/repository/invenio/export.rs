@@ -97,12 +97,20 @@ impl ExportRun {
     }
 }
 
-fn session_of(result: IoResult) -> Result<Session, TransferError> {
-    result.child::<Session, TransferError>()?
-}
+/// The checkpoint after an export run and how the run ended; the checkpoint keeps what the run
+/// stored even when it failed.
+pub(crate) type ExportResult = (ExportCheckpoint, Result<(), TransferError>);
 
-fn guarded(result: IoResult) -> Result<(), TransferError> {
-    result.child::<(), TransferError>()?
+/// Runs one export to its repository: draft, reserved DOI, metadata, files and publication, each
+/// stored in the checkpoint and on the link. Creating the draft is never cut short by a stop, so
+/// a created draft always reaches the checkpoint; later steps stop with the job.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RepositoryExportOperation {
+    kind: RepositoryConnectorKind,
+    run: ExportRun,
+    checkpoint: ExportCheckpoint,
+    inspection: Option<Result<ArchiveInspection, TransferError>>,
+    step: ExportStep,
 }
 
 #[derive(Debug, PartialEq)]
@@ -125,20 +133,19 @@ enum ExportStep {
     Complete,
 }
 
-/// The checkpoint after an export run and how the run ended; the checkpoint keeps what the run
-/// stored even when it failed.
-pub(crate) type ExportResult = (ExportCheckpoint, Result<(), TransferError>);
+impl Operation for RepositoryExportOperation {
+    type Output = ExportResult;
+    type Error = TransferError;
 
-/// Runs one export to its repository: draft, reserved DOI, metadata, files and publication, each
-/// stored in the checkpoint and on the link. Creating the draft is never cut short by a stop, so
-/// a created draft always reaches the checkpoint; later steps stop with the job.
-#[derive(Debug, PartialEq)]
-pub(crate) struct RepositoryExportOperation {
-    kind: RepositoryConnectorKind,
-    run: ExportRun,
-    checkpoint: ExportCheckpoint,
-    inspection: Option<Result<ArchiveInspection, TransferError>>,
-    step: ExportStep,
+    fn first(&mut self) -> Turn<ExportResult> {
+        let turn = self.start();
+        self.settled(turn)
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<ExportResult> {
+        let turn = self.advance(result);
+        self.settled(turn)
+    }
 }
 
 impl RepositoryExportOperation {
@@ -381,21 +388,6 @@ impl RepositoryExportOperation {
     }
 }
 
-impl Operation for RepositoryExportOperation {
-    type Output = ExportResult;
-    type Error = TransferError;
-
-    fn first(&mut self) -> Turn<ExportResult> {
-        let turn = self.start();
-        self.settled(turn)
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<ExportResult> {
-        let turn = self.advance(result);
-        self.settled(turn)
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum ObserveStep {
     Connect,
@@ -412,6 +404,23 @@ struct ObserveRevisionOperation {
     record: RepositoryRecord,
     metadata: [u8; 32],
     step: ObserveStep,
+}
+
+impl Operation for ObserveRevisionOperation {
+    type Output = ();
+    type Error = TransferError;
+
+    fn first(&mut self) -> Turn<()> {
+        let credential = self.run.destination.credential.clone();
+        Ok(Next::Call(self.run.connect_with(credential, false)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        self.advance(result).or_else(|error| {
+            tracing::warn!(%error, "Reading the draft revision after a failed push failed");
+            Ok(Next::Done(()))
+        })
+    }
 }
 
 impl ObserveRevisionOperation {
@@ -463,23 +472,6 @@ impl ObserveRevisionOperation {
     }
 }
 
-impl Operation for ObserveRevisionOperation {
-    type Output = ();
-    type Error = TransferError;
-
-    fn first(&mut self) -> Turn<()> {
-        let credential = self.run.destination.credential.clone();
-        Ok(Next::Call(self.run.connect_with(credential, false)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<()> {
-        self.advance(result).or_else(|error| {
-            tracing::warn!(%error, "Reading the draft revision after a failed push failed");
-            Ok(Next::Done(()))
-        })
-    }
-}
-
 /// Whether the draft creation stored its fence, and the draft it answers.
 type CreatedDraft = (bool, Result<RepositoryRecord, TransferError>);
 
@@ -502,6 +494,26 @@ struct CreateDraftOperation {
     fenced_checkpoint: ExportCheckpoint,
     fenced: bool,
     step: DraftStep,
+}
+
+impl Operation for CreateDraftOperation {
+    type Output = CreatedDraft;
+    type Error = TransferError;
+
+    fn first(&mut self) -> Turn<CreatedDraft> {
+        let connect = self
+            .run
+            .connect("a personal repository login is required", false);
+        match connect {
+            Ok(call) => Ok(Next::Call(call)),
+            Err(error) => Ok(Next::Done((false, Err(error)))),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<CreatedDraft> {
+        self.advance(result)
+            .or_else(|error| Ok(Next::Done((self.fenced, Err(error)))))
+    }
 }
 
 impl CreateDraftOperation {
@@ -637,42 +649,6 @@ impl CreateDraftOperation {
     }
 }
 
-impl Operation for CreateDraftOperation {
-    type Output = CreatedDraft;
-    type Error = TransferError;
-
-    fn first(&mut self) -> Turn<CreatedDraft> {
-        let connect = self
-            .run
-            .connect("a personal repository login is required", false);
-        match connect {
-            Ok(call) => Ok(Next::Call(call)),
-            Err(error) => Ok(Next::Done((false, Err(error)))),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<CreatedDraft> {
-        self.advance(result)
-            .or_else(|error| Ok(Next::Done((self.fenced, Err(error)))))
-    }
-}
-
-/// The record fields mapped from the crate and overrides; a record that would lack a required
-/// field is refused with findings before any remote write.
-fn mapped_fields(
-    session: &Session,
-    document: &Value,
-    overrides: &Value,
-    identity: &ExportIdentity,
-) -> Result<Value, TransferError> {
-    let fields = export_fields(document, overrides, identity)?;
-    let missing = missing_fields(&fields["metadata"], session.endpoint());
-    if !missing.is_empty() {
-        return Err(unmet(missing));
-    }
-    Ok(fields)
-}
-
 #[derive(Debug, PartialEq)]
 enum ReserveStep {
     Connect,
@@ -687,16 +663,6 @@ struct ReserveDoiOperation {
     run: ExportRun,
     record: RepositoryRecord,
     step: ReserveStep,
-}
-
-impl ReserveDoiOperation {
-    fn new(run: ExportRun, record: RepositoryRecord) -> Self {
-        Self {
-            run,
-            record,
-            step: ReserveStep::Connect,
-        }
-    }
 }
 
 impl Operation for ReserveDoiOperation {
@@ -745,49 +711,14 @@ impl Operation for ReserveDoiOperation {
     }
 }
 
-/// The repository's record as the link and job see it; drafts point at the draft endpoint.
-pub(super) fn record_from(
-    session: &Session,
-    record: &Value,
-) -> Result<RepositoryRecord, TransferError> {
-    let id = record_id(record)?.to_string();
-    let published = record["is_published"] == true;
-    let url = match published {
-        true => session.url(&["records", &id])?,
-        false => session.url(&["records", &id, "draft"])?,
-    };
-    Ok(RepositoryRecord {
-        url: url.to_string(),
-        published,
-        parent_id: record["parent"]["id"]
-            .as_str()
-            .ok_or_else(|| invalid("missing parent identity"))?
-            .to_string(),
-        revision_id: record["revision_id"]
-            .as_u64()
-            .ok_or_else(|| invalid("missing record revision"))?,
-        identifier: record["pids"]["doi"]["identifier"]
-            .as_str()
-            .map(str::to_string),
-        html_url: page_url(session, record),
-        concept_identifier: record["parent"]["pids"]["doi"]["identifier"]
-            .as_str()
-            .map(str::to_string),
-        in_review: false,
-        warning: None,
-        identifiers: record_identifiers(session.endpoint(), record, IdentifierOrigin::Published),
-        id,
-    })
-}
-
-/// The file keys of a file listing.
-pub(super) fn file_list(files: &Value) -> Result<Vec<String>, TransferError> {
-    Ok(files["entries"]
-        .as_array()
-        .ok_or_else(|| invalid("missing repository files"))?
-        .iter()
-        .filter_map(|file| file["key"].as_str().map(str::to_string))
-        .collect())
+impl ReserveDoiOperation {
+    fn new(run: ExportRun, record: RepositoryRecord) -> Self {
+        Self {
+            run,
+            record,
+            step: ReserveStep::Connect,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -806,66 +737,6 @@ struct PrepareDraftOperation {
     jsonld: String,
     identity: ExportIdentity,
     step: PrepareStep,
-}
-
-impl PrepareDraftOperation {
-    fn new(
-        run: ExportRun,
-        record: RepositoryRecord,
-        jsonld: String,
-        identity: ExportIdentity,
-    ) -> Self {
-        Self {
-            run,
-            record,
-            jsonld,
-            identity,
-            step: PrepareStep::Connect,
-        }
-    }
-
-    fn requested(&self) -> bool {
-        self.run.destination.draft_id.is_some() || self.run.destination.published_id.is_some()
-    }
-
-    fn same_draft(&self, draft: &Value) -> Result<bool, TransferError> {
-        Ok(record_id(draft)? == self.record.id
-            && draft["parent"]["id"] == self.record.parent_id
-            && draft["is_published"] == false)
-    }
-
-    fn checked(&self, fields: &Value, draft: Value) -> Turn<(RepositoryRecord, [u8; 32])> {
-        if !self.same_draft(&draft)? {
-            return Err(invalid("repository draft identity changed"));
-        }
-        verify_metadata(fields, &draft)?;
-        if !self.requested() && draft["revision_id"].as_u64() != Some(self.record.revision_id) {
-            return Err(invalid("repository metadata changed during creation"));
-        }
-        let mut record = self.record.clone();
-        record.revision_id = draft["revision_id"]
-            .as_u64()
-            .ok_or_else(|| invalid("missing draft revision"))?;
-        Ok(Next::Done((record, metadata_digest(&draft))))
-    }
-
-    fn fields_for(&self, session: &Session, current: &Value) -> Result<Value, TransferError> {
-        let document: Value =
-            serde_json::from_str(&self.jsonld).map_err(|_| invalid("invalid crate metadata"))?;
-        let overrides: Value = serde_json::from_str(&self.run.destination.metadata_json)
-            .map_err(|_| invalid("invalid metadata overrides"))?;
-        let mut fields = mapped_fields(session, &document, &overrides, &self.identity)?;
-        fields["files"] = json!({"enabled": true});
-        // Keeping pids holds the reserved DOI; file access follows the current setting.
-        fields["pids"] = current["pids"].clone();
-        let mut access = json!({"record": current["access"]["record"].as_str().unwrap_or("public"),
-            "files": self.run.file_access()});
-        if current["access"]["embargo"].is_object() {
-            access["embargo"] = current["access"]["embargo"].clone();
-        }
-        fields["access"] = access;
-        Ok(fields)
-    }
 }
 
 impl Operation for PrepareDraftOperation {
@@ -929,6 +800,66 @@ impl Operation for PrepareDraftOperation {
     }
 }
 
+impl PrepareDraftOperation {
+    fn new(
+        run: ExportRun,
+        record: RepositoryRecord,
+        jsonld: String,
+        identity: ExportIdentity,
+    ) -> Self {
+        Self {
+            run,
+            record,
+            jsonld,
+            identity,
+            step: PrepareStep::Connect,
+        }
+    }
+
+    fn requested(&self) -> bool {
+        self.run.destination.draft_id.is_some() || self.run.destination.published_id.is_some()
+    }
+
+    fn same_draft(&self, draft: &Value) -> Result<bool, TransferError> {
+        Ok(record_id(draft)? == self.record.id
+            && draft["parent"]["id"] == self.record.parent_id
+            && draft["is_published"] == false)
+    }
+
+    fn checked(&self, fields: &Value, draft: Value) -> Turn<(RepositoryRecord, [u8; 32])> {
+        if !self.same_draft(&draft)? {
+            return Err(invalid("repository draft identity changed"));
+        }
+        verify_metadata(fields, &draft)?;
+        if !self.requested() && draft["revision_id"].as_u64() != Some(self.record.revision_id) {
+            return Err(invalid("repository metadata changed during creation"));
+        }
+        let mut record = self.record.clone();
+        record.revision_id = draft["revision_id"]
+            .as_u64()
+            .ok_or_else(|| invalid("missing draft revision"))?;
+        Ok(Next::Done((record, metadata_digest(&draft))))
+    }
+
+    fn fields_for(&self, session: &Session, current: &Value) -> Result<Value, TransferError> {
+        let document: Value =
+            serde_json::from_str(&self.jsonld).map_err(|_| invalid("invalid crate metadata"))?;
+        let overrides: Value = serde_json::from_str(&self.run.destination.metadata_json)
+            .map_err(|_| invalid("invalid metadata overrides"))?;
+        let mut fields = mapped_fields(session, &document, &overrides, &self.identity)?;
+        fields["files"] = json!({"enabled": true});
+        // Keeping pids holds the reserved DOI; file access follows the current setting.
+        fields["pids"] = current["pids"].clone();
+        let mut access = json!({"record": current["access"]["record"].as_str().unwrap_or("public"),
+            "files": self.run.file_access()});
+        if current["access"]["embargo"].is_object() {
+            access["embargo"] = current["access"]["embargo"].clone();
+        }
+        fields["access"] = access;
+        Ok(fields)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum DepositStep {
     Connect,
@@ -963,6 +894,34 @@ struct DepositOperation {
     verified: BTreeMap<String, FileDigests>,
     uploaded: u64,
     step: DepositStep,
+}
+
+type DepositOutput = (RepositoryRecord, Vec<String>);
+
+impl Operation for DepositOperation {
+    type Output = DepositOutput;
+    type Error = TransferError;
+
+    fn first(&mut self) -> Turn<DepositOutput> {
+        let call = self
+            .run
+            .connect("a personal repository login is required", true)?;
+        Ok(Next::Call(call))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<DepositOutput> {
+        let session = self.session();
+        match self.advance(result) {
+            // The record was published by an earlier attempt, so a failed check only warns.
+            Err(TransferError::Permanent(message)) if self.published && self.checked => {
+                match session {
+                    Some(session) => self.warn(session, message),
+                    None => Err(TransferError::Permanent(message)),
+                }
+            }
+            turn => turn,
+        }
+    }
 }
 
 impl DepositOperation {
@@ -1200,34 +1159,6 @@ impl DepositOperation {
     }
 }
 
-type DepositOutput = (RepositoryRecord, Vec<String>);
-
-impl Operation for DepositOperation {
-    type Output = DepositOutput;
-    type Error = TransferError;
-
-    fn first(&mut self) -> Turn<DepositOutput> {
-        let call = self
-            .run
-            .connect("a personal repository login is required", true)?;
-        Ok(Next::Call(call))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<DepositOutput> {
-        let session = self.session();
-        match self.advance(result) {
-            // The record was published by an earlier attempt, so a failed check only warns.
-            Err(TransferError::Permanent(message)) if self.published && self.checked => {
-                match session {
-                    Some(session) => self.warn(session, message),
-                    None => Err(TransferError::Permanent(message)),
-                }
-            }
-            turn => turn,
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum UploadStep {
     Hash,
@@ -1251,6 +1182,83 @@ struct UploadEntryOperation {
     range: std::ops::Range<u64>,
     expected: Option<FileDigests>,
     step: UploadStep,
+}
+
+impl Operation for UploadEntryOperation {
+    type Output = FileDigests;
+    type Error = TransferError;
+
+    fn first(&mut self) -> Turn<FileDigests> {
+        let entry = &self.entry;
+        if entry.compression != ArchiveCompression::Stored
+            || entry.compressed_size != entry.uncompressed_size
+        {
+            return Err(invalid("repository snapshot entry is not stored verbatim"));
+        }
+        let end = entry
+            .data_offset
+            .checked_add(entry.uncompressed_size)
+            .filter(|end| *end <= self.artifact.size)
+            .ok_or_else(|| invalid("repository file exceeds snapshot"))?;
+        self.range = entry.data_offset..end;
+        Ok(Next::Call(remote_call(
+            RemoteCall::HashRange {
+                source: self.artifact.location.clone(),
+                range: self.range.clone(),
+                limit: entry.uncompressed_size,
+            },
+            self.session.stop(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<FileDigests> {
+        match self.step {
+            UploadStep::Hash => {
+                let RemoteAnswer::Digests(digests) = reply(result)?? else {
+                    return Err(invalid("unexpected artifact hash answer"));
+                };
+                if digests.size != self.entry.uncompressed_size
+                    || digests.crc32 != self.entry.crc32.to_be_bytes()
+                {
+                    return Err(invalid("crate file differs from snapshot"));
+                }
+                let replaced = self.replace
+                    && self.existing.as_ref().is_some_and(|file| {
+                        file["checksum"].is_string() && verify_file(file, &digests, false).is_err()
+                    });
+                self.expected = Some(digests);
+                if replaced {
+                    let url = self.file_url(&[])?;
+                    self.step = UploadStep::Removed;
+                    return Ok(Next::Call(self.session.delete(url)));
+                }
+                self.after_hash()
+            }
+            UploadStep::Removed => {
+                finished(result)?;
+                self.existing = None;
+                self.after_hash()
+            }
+            UploadStep::Started => {
+                json_body(result)?;
+                self.send()
+            }
+            UploadStep::Sent => {
+                let RemoteAnswer::Digests(sent) = reply(result)?? else {
+                    return Err(invalid("unexpected upload answer"));
+                };
+                if sent.blake3 != self.digests()?.blake3 {
+                    return Err(invalid("crate file changed while uploading"));
+                }
+                self.commit()
+            }
+            UploadStep::Commit => {
+                let digests = self.digests()?.clone();
+                verify_file(&json_body(result)?, &digests, true)?;
+                Ok(Next::Done(digests))
+            }
+        }
+    }
 }
 
 impl UploadEntryOperation {
@@ -1344,83 +1352,6 @@ impl UploadEntryOperation {
     }
 }
 
-impl Operation for UploadEntryOperation {
-    type Output = FileDigests;
-    type Error = TransferError;
-
-    fn first(&mut self) -> Turn<FileDigests> {
-        let entry = &self.entry;
-        if entry.compression != ArchiveCompression::Stored
-            || entry.compressed_size != entry.uncompressed_size
-        {
-            return Err(invalid("repository snapshot entry is not stored verbatim"));
-        }
-        let end = entry
-            .data_offset
-            .checked_add(entry.uncompressed_size)
-            .filter(|end| *end <= self.artifact.size)
-            .ok_or_else(|| invalid("repository file exceeds snapshot"))?;
-        self.range = entry.data_offset..end;
-        Ok(Next::Call(remote_call(
-            RemoteCall::HashRange {
-                source: self.artifact.location.clone(),
-                range: self.range.clone(),
-                limit: entry.uncompressed_size,
-            },
-            self.session.stop(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn<FileDigests> {
-        match self.step {
-            UploadStep::Hash => {
-                let RemoteAnswer::Digests(digests) = reply(result)?? else {
-                    return Err(invalid("unexpected artifact hash answer"));
-                };
-                if digests.size != self.entry.uncompressed_size
-                    || digests.crc32 != self.entry.crc32.to_be_bytes()
-                {
-                    return Err(invalid("crate file differs from snapshot"));
-                }
-                let replaced = self.replace
-                    && self.existing.as_ref().is_some_and(|file| {
-                        file["checksum"].is_string() && verify_file(file, &digests, false).is_err()
-                    });
-                self.expected = Some(digests);
-                if replaced {
-                    let url = self.file_url(&[])?;
-                    self.step = UploadStep::Removed;
-                    return Ok(Next::Call(self.session.delete(url)));
-                }
-                self.after_hash()
-            }
-            UploadStep::Removed => {
-                finished(result)?;
-                self.existing = None;
-                self.after_hash()
-            }
-            UploadStep::Started => {
-                json_body(result)?;
-                self.send()
-            }
-            UploadStep::Sent => {
-                let RemoteAnswer::Digests(sent) = reply(result)?? else {
-                    return Err(invalid("unexpected upload answer"));
-                };
-                if sent.blake3 != self.digests()?.blake3 {
-                    return Err(invalid("crate file changed while uploading"));
-                }
-                self.commit()
-            }
-            UploadStep::Commit => {
-                let digests = self.digests()?.clone();
-                verify_file(&json_body(result)?, &digests, true)?;
-                Ok(Next::Done(digests))
-            }
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum FinishStep {
     Current,
@@ -1445,65 +1376,6 @@ struct FinishDepositOperation {
     metadata: [u8; 32],
     files: BTreeMap<String, FileDigests>,
     step: FinishStep,
-}
-
-impl FinishDepositOperation {
-    fn new(
-        run: ExportRun,
-        session: Session,
-        record: RepositoryRecord,
-        published: bool,
-        metadata: [u8; 32],
-        files: BTreeMap<String, FileDigests>,
-    ) -> Self {
-        Self {
-            run,
-            session,
-            record,
-            published,
-            metadata,
-            files,
-            step: FinishStep::Current,
-        }
-    }
-
-    fn id(&self) -> &str {
-        &self.record.id
-    }
-
-    fn files_call(&self, published: bool) -> Result<IoCall, TransferError> {
-        let url = match published {
-            true => self.session.url(&["records", self.id(), "files"])?,
-            false => self
-                .session
-                .url(&["records", self.id(), "draft", "files"])?,
-        };
-        Ok(self.session.get(url))
-    }
-
-    fn publish(&mut self) -> Turn<RepositoryRecord> {
-        let url = self
-            .session
-            .url(&["records", self.id(), "draft", "actions", "publish"])?;
-        self.step = FinishStep::Publish;
-        Ok(Next::Call(self.session.post(url, None)))
-    }
-
-    fn submit_review(&mut self, current: &Value, community: &str) -> Turn<RepositoryRecord> {
-        // A submission still open stays as it is.
-        if current["parent"]["review"]["status"] == "submitted" {
-            return self.read_review_draft();
-        }
-        let url = self.session.url(&["communities", community])?;
-        self.step = FinishStep::ReviewTarget;
-        Ok(Next::Call(self.session.get(url)))
-    }
-
-    fn read_review_draft(&mut self) -> Turn<RepositoryRecord> {
-        let url = self.session.url(&["records", self.id(), "draft"])?;
-        self.step = FinishStep::ReviewDraft;
-        Ok(Next::Call(self.session.get(url)))
-    }
 }
 
 impl Operation for FinishDepositOperation {
@@ -1642,6 +1514,134 @@ impl Operation for FinishDepositOperation {
             }
         }
     }
+}
+
+impl FinishDepositOperation {
+    fn new(
+        run: ExportRun,
+        session: Session,
+        record: RepositoryRecord,
+        published: bool,
+        metadata: [u8; 32],
+        files: BTreeMap<String, FileDigests>,
+    ) -> Self {
+        Self {
+            run,
+            session,
+            record,
+            published,
+            metadata,
+            files,
+            step: FinishStep::Current,
+        }
+    }
+
+    fn id(&self) -> &str {
+        &self.record.id
+    }
+
+    fn files_call(&self, published: bool) -> Result<IoCall, TransferError> {
+        let url = match published {
+            true => self.session.url(&["records", self.id(), "files"])?,
+            false => self
+                .session
+                .url(&["records", self.id(), "draft", "files"])?,
+        };
+        Ok(self.session.get(url))
+    }
+
+    fn publish(&mut self) -> Turn<RepositoryRecord> {
+        let url = self
+            .session
+            .url(&["records", self.id(), "draft", "actions", "publish"])?;
+        self.step = FinishStep::Publish;
+        Ok(Next::Call(self.session.post(url, None)))
+    }
+
+    fn submit_review(&mut self, current: &Value, community: &str) -> Turn<RepositoryRecord> {
+        // A submission still open stays as it is.
+        if current["parent"]["review"]["status"] == "submitted" {
+            return self.read_review_draft();
+        }
+        let url = self.session.url(&["communities", community])?;
+        self.step = FinishStep::ReviewTarget;
+        Ok(Next::Call(self.session.get(url)))
+    }
+
+    fn read_review_draft(&mut self) -> Turn<RepositoryRecord> {
+        let url = self.session.url(&["records", self.id(), "draft"])?;
+        self.step = FinishStep::ReviewDraft;
+        Ok(Next::Call(self.session.get(url)))
+    }
+}
+
+fn session_of(result: IoResult) -> Result<Session, TransferError> {
+    result.child::<Session, TransferError>()?
+}
+
+fn guarded(result: IoResult) -> Result<(), TransferError> {
+    result.child::<(), TransferError>()?
+}
+
+/// The record fields mapped from the crate and overrides; a record that would lack a required
+/// field is refused with findings before any remote write.
+fn mapped_fields(
+    session: &Session,
+    document: &Value,
+    overrides: &Value,
+    identity: &ExportIdentity,
+) -> Result<Value, TransferError> {
+    let fields = export_fields(document, overrides, identity)?;
+    let missing = missing_fields(&fields["metadata"], session.endpoint());
+    if !missing.is_empty() {
+        return Err(unmet(missing));
+    }
+    Ok(fields)
+}
+
+/// The repository's record as the link and job see it; drafts point at the draft endpoint.
+pub(super) fn record_from(
+    session: &Session,
+    record: &Value,
+) -> Result<RepositoryRecord, TransferError> {
+    let id = record_id(record)?.to_string();
+    let published = record["is_published"] == true;
+    let url = match published {
+        true => session.url(&["records", &id])?,
+        false => session.url(&["records", &id, "draft"])?,
+    };
+    Ok(RepositoryRecord {
+        url: url.to_string(),
+        published,
+        parent_id: record["parent"]["id"]
+            .as_str()
+            .ok_or_else(|| invalid("missing parent identity"))?
+            .to_string(),
+        revision_id: record["revision_id"]
+            .as_u64()
+            .ok_or_else(|| invalid("missing record revision"))?,
+        identifier: record["pids"]["doi"]["identifier"]
+            .as_str()
+            .map(str::to_string),
+        html_url: page_url(session, record),
+        concept_identifier: record["parent"]["pids"]["doi"]["identifier"]
+            .as_str()
+            .map(str::to_string),
+        in_review: false,
+        warning: None,
+        identifiers: record_identifiers(session.endpoint(), record, IdentifierOrigin::Published),
+        id,
+    })
+}
+
+/// The file keys of a file listing.
+pub(super) fn file_list(files: &Value) -> Result<Vec<String>, TransferError> {
+    Ok(files["entries"]
+        .as_array()
+        .ok_or_else(|| invalid("missing repository files"))?
+        .iter()
+        .filter_map(|file| file["key"].as_str().map(str::to_string))
+        .collect())
 }
 
 /// The record's page for people, kept only on the repository's own origin.

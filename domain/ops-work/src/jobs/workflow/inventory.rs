@@ -20,12 +20,6 @@ use aruna_ops_data::s3::object::list::{
     ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
 };
 
-#[derive(Debug, PartialEq)]
-enum InventoryStep {
-    List,
-    Head { key: String, version_id: Ulid },
-}
-
 /// Attributes this execution's outputs under the declared prefixes. A listed key counts only
 /// when this execution durably reserved its version before writing; the current head may
 /// otherwise belong to a duplicate or unrelated write.
@@ -43,6 +37,60 @@ pub struct CollectOutputsOperation {
     keys: HashSet<(NodeId, String, String)>,
     foreign: usize,
     step: InventoryStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum InventoryStep {
+    List,
+    Head { key: String, version_id: Ulid },
+}
+
+impl Operation for CollectOutputsOperation {
+    type Output = Vec<OutputObject>;
+    type Error = JobError;
+
+    fn first(&mut self) -> Result<Next<Vec<OutputObject>>, JobError> {
+        if !self.declares_files && !self.prefixes.is_empty() {
+            return Err(JobError::permanent(
+                "output prefixes require declared file outputs",
+            ));
+        }
+        if self.prefixes.is_empty() {
+            return Ok(Next::Done(Vec::new()));
+        }
+        if self.node_id.is_none() {
+            return Err(JobError::retryable(
+                "output inventory needs a node identity",
+            ));
+        }
+        self.list()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Vec<OutputObject>>, JobError> {
+        let node_id = self
+            .node_id
+            .ok_or_else(|| JobError::retryable("output inventory needs a node identity"))?;
+        match std::mem::replace(&mut self.step, InventoryStep::List) {
+            InventoryStep::List => {
+                let page = result
+                    .child::<ListBucketResult, ListBucketError>()?
+                    .map_err(|error| {
+                        JobError::retryable(format!("output inventory failed: {error}"))
+                    })?;
+                self.listed = page
+                    .objects
+                    .into_iter()
+                    .map(|object| object.head.key)
+                    .collect();
+                self.continuation = page.continuation_token;
+            }
+            InventoryStep::Head { key, version_id } => {
+                let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+                self.record_head(node_id, key, version_id, head)?;
+            }
+        }
+        self.advance(node_id)
+    }
 }
 
 impl CollectOutputsOperation {
@@ -165,54 +213,6 @@ impl CollectOutputsOperation {
             digest,
         };
         insert_output(&mut self.outputs, &mut self.keys, output)
-    }
-}
-
-impl Operation for CollectOutputsOperation {
-    type Output = Vec<OutputObject>;
-    type Error = JobError;
-
-    fn first(&mut self) -> Result<Next<Vec<OutputObject>>, JobError> {
-        if !self.declares_files && !self.prefixes.is_empty() {
-            return Err(JobError::permanent(
-                "output prefixes require declared file outputs",
-            ));
-        }
-        if self.prefixes.is_empty() {
-            return Ok(Next::Done(Vec::new()));
-        }
-        if self.node_id.is_none() {
-            return Err(JobError::retryable(
-                "output inventory needs a node identity",
-            ));
-        }
-        self.list()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Vec<OutputObject>>, JobError> {
-        let node_id = self
-            .node_id
-            .ok_or_else(|| JobError::retryable("output inventory needs a node identity"))?;
-        match std::mem::replace(&mut self.step, InventoryStep::List) {
-            InventoryStep::List => {
-                let page = result
-                    .child::<ListBucketResult, ListBucketError>()?
-                    .map_err(|error| {
-                        JobError::retryable(format!("output inventory failed: {error}"))
-                    })?;
-                self.listed = page
-                    .objects
-                    .into_iter()
-                    .map(|object| object.head.key)
-                    .collect();
-                self.continuation = page.continuation_token;
-            }
-            InventoryStep::Head { key, version_id } => {
-                let head = result.child::<HeadObjectResult, HeadObjectError>()?;
-                self.record_head(node_id, key, version_id, head)?;
-            }
-        }
-        self.advance(node_id)
     }
 }
 

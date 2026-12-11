@@ -84,20 +84,6 @@ pub(crate) enum PreparedWork {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    Check,
-    CopyGrants,
-    Connection,
-    DownloadGrant,
-    UploadGrant,
-    Paused,
-    Source,
-    SourceVersion,
-    Target,
-    Reserve,
-}
-
 /// Checks a work request step by step and reserves its row. It needs the grants of the request's
 /// kind; a paused install starts nothing, and every attempt checks the version it reads again.
 #[derive(Debug, PartialEq)]
@@ -112,6 +98,66 @@ pub(crate) struct PrepareWork {
     current: Step,
     install: Option<PluginInstall>,
     place: Option<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Check,
+    CopyGrants,
+    Connection,
+    DownloadGrant,
+    UploadGrant,
+    Paused,
+    Source,
+    SourceVersion,
+    Target,
+    Reserve,
+}
+
+impl Operation for PrepareWork {
+    type Output = PreparedWork;
+    type Error = CallError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<PreparedWork>, CallError> {
+        Ok(Next::Call(self.call(Step::Check)?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PreparedWork>, CallError> {
+        match self.current {
+            Step::Check => {
+                self.install = Some(result.child::<PluginInstall, CallError>()??);
+            }
+            Step::CopyGrants => {
+                result.child::<BTreeSet<String>, CallError>()??;
+            }
+            Step::Connection | Step::DownloadGrant | Step::UploadGrant => {
+                result.child::<(), CallError>()??;
+            }
+            Step::Source | Step::Target => {
+                self.place = Some(result.child::<(String, String), CallError>()??);
+            }
+            Step::SourceVersion => {
+                let version = result.child::<Option<Ulid>, CallError>()??;
+                // Every attempt checks the version it sends again; a copy's missing source fails
+                // there, a missing upload source now.
+                if version.is_none() && matches!(self.request, WorkRequest::Upload(_)) {
+                    let message = format!("no object at {}", self.source());
+                    return Err(CallError(HostError::new(ErrorKind::NotFound, message)));
+                }
+            }
+            Step::Reserve => {
+                let reserved = result.child::<(WorkRow, Reserve), WorkError>()?;
+                let (row, _) = reserved.map_err(|error| self.refused(error))?;
+                return Ok(Next::Done(self.prepared(row)?));
+            }
+            Step::Paused => return Err(IoError::Unfinished.into()),
+        }
+        self.advance()
+    }
 }
 
 impl PrepareWork {
@@ -380,52 +426,6 @@ impl PrepareWork {
                 action,
             }),
         })
-    }
-}
-
-impl Operation for PrepareWork {
-    type Output = PreparedWork;
-    type Error = CallError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<PreparedWork>, CallError> {
-        Ok(Next::Call(self.call(Step::Check)?))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PreparedWork>, CallError> {
-        match self.current {
-            Step::Check => {
-                self.install = Some(result.child::<PluginInstall, CallError>()??);
-            }
-            Step::CopyGrants => {
-                result.child::<BTreeSet<String>, CallError>()??;
-            }
-            Step::Connection | Step::DownloadGrant | Step::UploadGrant => {
-                result.child::<(), CallError>()??;
-            }
-            Step::Source | Step::Target => {
-                self.place = Some(result.child::<(String, String), CallError>()??);
-            }
-            Step::SourceVersion => {
-                let version = result.child::<Option<Ulid>, CallError>()??;
-                // Every attempt checks the version it sends again; a copy's missing source fails
-                // there, a missing upload source now.
-                if version.is_none() && matches!(self.request, WorkRequest::Upload(_)) {
-                    let message = format!("no object at {}", self.source());
-                    return Err(CallError(HostError::new(ErrorKind::NotFound, message)));
-                }
-            }
-            Step::Reserve => {
-                let reserved = result.child::<(WorkRow, Reserve), WorkError>()?;
-                let (row, _) = reserved.map_err(|error| self.refused(error))?;
-                return Ok(Next::Done(self.prepared(row)?));
-            }
-            Step::Paused => return Err(IoError::Unfinished.into()),
-        }
-        self.advance()
     }
 }
 

@@ -40,14 +40,6 @@ use crate::harvest::repository::source_key;
 use aruna_core::job_request::{SubmitJobError, SubmitJobResult, UploadClaimError};
 use aruna_ops_data::s3::imports::cron::is_running;
 
-/// Kick the drain so a submitted job is claimed promptly; this timer is never persisted.
-pub fn schedule_drain_effect() -> Effect {
-    Effect::Task(TaskEffect::ResetTimer {
-        key: TaskKey::DrainJobQueue,
-        after: Duration::ZERO,
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitJobSpec {
     pub payload: JobPayload,
@@ -61,6 +53,28 @@ pub struct SubmitJobSpec {
     /// Unfinished jobs of this user this node admits, counted in the admitting
     /// transaction. `None` leaves the payload's own limit in charge.
     pub active_cap: Option<u32>,
+}
+
+/// Submits once: a live `job_dedup_index` entry answers its id for the same plan digest or
+/// `JobPlanConflict` for another, a dangling one creates fresh. At least once, so consumers are
+/// idempotent; every check reads in the write transaction the job row commits in.
+#[derive(Debug, PartialEq)]
+pub struct SubmitJobOperation {
+    record: JobRecord,
+    group_checked: bool,
+    upload_checked: bool,
+    /// The claim of the upload an upload-backed import reads, written with the job.
+    upload_claim: Option<(&'static str, Key, Value)>,
+    import_checked: bool,
+    import_rule: Option<BackendImport>,
+    /// The rule of a backend import run with this job as its last run, written with the job.
+    import_claim: Option<(&'static str, Key, Value)>,
+    source_checked: bool,
+    harvest_source: Option<HarvestSource>,
+    source_claim: Option<(&'static str, Key, Value)>,
+    staging_checked: bool,
+    active_cap: Option<u32>,
+    state: SubmitState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,26 +105,75 @@ enum SubmitState {
 
 type Step = Result<Next<SubmitJobResult>, SubmitJobError>;
 
-/// Submits once: a live `job_dedup_index` entry answers its id for the same plan digest or
-/// `JobPlanConflict` for another, a dangling one creates fresh. At least once, so consumers are
-/// idempotent; every check reads in the write transaction the job row commits in.
-#[derive(Debug, PartialEq)]
-pub struct SubmitJobOperation {
-    record: JobRecord,
-    group_checked: bool,
-    upload_checked: bool,
-    /// The claim of the upload an upload-backed import reads, written with the job.
-    upload_claim: Option<(&'static str, Key, Value)>,
-    import_checked: bool,
-    import_rule: Option<BackendImport>,
-    /// The rule of a backend import run with this job as its last run, written with the job.
-    import_claim: Option<(&'static str, Key, Value)>,
-    source_checked: bool,
-    harvest_source: Option<HarvestSource>,
-    source_claim: Option<(&'static str, Key, Value)>,
-    staging_checked: bool,
-    active_cap: Option<u32>,
-    state: SubmitState,
+impl Operation for SubmitJobOperation {
+    type Output = SubmitJobResult;
+    type Error = SubmitJobError;
+
+    fn transaction(&self) -> TransactionMode {
+        match self.checks() {
+            true => TransactionMode::Write,
+            false => TransactionMode::None,
+        }
+    }
+
+    /// A lost commit always runs again with fresh reads, as the submit has always done.
+    fn on_conflict(&mut self, _attempt: u32) -> AfterConflict<SubmitJobResult> {
+        AfterConflict::Rerun
+    }
+
+    fn first(&mut self) -> Step {
+        match self.checks() {
+            true => self.read_dedup(),
+            false => self.write_job(),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        let state = self.state.clone();
+        if let SubmitState::CheckActive = state {
+            let IoResult::Page { rows, .. } = result else {
+                return Err(SubmitJobError::UnexpectedEvent(result.label().to_string()));
+            };
+            return self.active_read(rows.len());
+        }
+        if let SubmitState::WriteJob = state {
+            let IoResult::Done = result else {
+                return Err(SubmitJobError::UnexpectedEvent(result.label().to_string()));
+            };
+            // Kick the drain so the job is claimed promptly; a lost timer only delays it.
+            let output = SubmitJobResult {
+                job_id: self.record.job_id,
+                created: true,
+            };
+            let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
+            return Ok(Next::Then { output, calls });
+        }
+        let [value] = values::<1>(result)?;
+        match state {
+            SubmitState::GroupFence => {
+                aruna_core::structs::identity::group_delete::check_group_write(value.as_deref())?;
+                self.group_checked = true;
+                self.write_job()
+            }
+            SubmitState::ReadDedup => self.dedup_read(value),
+            SubmitState::VerifyDedup {
+                job_id,
+                digest_matches,
+            } => self.verified(job_id, digest_matches, value),
+            SubmitState::ClaimUpload => self.claim_read(value.as_deref()),
+            SubmitState::ReadImport => self.import_read(value.as_deref()),
+            SubmitState::CheckImportRun => self.import_run_read(value.as_deref()),
+            SubmitState::ReadSource => self.source_read(value.as_deref()),
+            SubmitState::CheckSourceRun => self.source_run_read(value.as_deref()),
+            SubmitState::ReadBucket => self.bucket_read(value.as_deref()),
+            SubmitState::ReadRecord { set_id, member_id } => {
+                self.record_read((set_id, member_id), value.as_deref())
+            }
+            SubmitState::Start | SubmitState::CheckActive | SubmitState::WriteJob => Err(
+                SubmitJobError::UnexpectedEvent("a result before the first call".to_string()),
+            ),
+        }
+    }
 }
 
 impl SubmitJobOperation {
@@ -454,6 +517,14 @@ impl SubmitJobOperation {
     }
 }
 
+/// Kick the drain so a submitted job is claimed promptly; this timer is never persisted.
+pub fn schedule_drain_effect() -> Effect {
+    Effect::Task(TaskEffect::ResetTimer {
+        key: TaskKey::DrainJobQueue,
+        after: Duration::ZERO,
+    })
+}
+
 /// The default workspace leaves the plan digest alone; only the bucket an
 /// `Existing`-mode run names changes what an idempotency key stands for.
 fn workspace_plan_digest(
@@ -473,77 +544,6 @@ fn workspace_plan_digest(
         hasher.update(bucket.as_bytes());
     }
     *hasher.finalize().as_bytes()
-}
-
-impl Operation for SubmitJobOperation {
-    type Output = SubmitJobResult;
-    type Error = SubmitJobError;
-
-    fn transaction(&self) -> TransactionMode {
-        match self.checks() {
-            true => TransactionMode::Write,
-            false => TransactionMode::None,
-        }
-    }
-
-    /// A lost commit always runs again with fresh reads, as the submit has always done.
-    fn on_conflict(&mut self, _attempt: u32) -> AfterConflict<SubmitJobResult> {
-        AfterConflict::Rerun
-    }
-
-    fn first(&mut self) -> Step {
-        match self.checks() {
-            true => self.read_dedup(),
-            false => self.write_job(),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        let state = self.state.clone();
-        if let SubmitState::CheckActive = state {
-            let IoResult::Page { rows, .. } = result else {
-                return Err(SubmitJobError::UnexpectedEvent(result.label().to_string()));
-            };
-            return self.active_read(rows.len());
-        }
-        if let SubmitState::WriteJob = state {
-            let IoResult::Done = result else {
-                return Err(SubmitJobError::UnexpectedEvent(result.label().to_string()));
-            };
-            // Kick the drain so the job is claimed promptly; a lost timer only delays it.
-            let output = SubmitJobResult {
-                job_id: self.record.job_id,
-                created: true,
-            };
-            let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
-            return Ok(Next::Then { output, calls });
-        }
-        let [value] = values::<1>(result)?;
-        match state {
-            SubmitState::GroupFence => {
-                aruna_core::structs::identity::group_delete::check_group_write(value.as_deref())?;
-                self.group_checked = true;
-                self.write_job()
-            }
-            SubmitState::ReadDedup => self.dedup_read(value),
-            SubmitState::VerifyDedup {
-                job_id,
-                digest_matches,
-            } => self.verified(job_id, digest_matches, value),
-            SubmitState::ClaimUpload => self.claim_read(value.as_deref()),
-            SubmitState::ReadImport => self.import_read(value.as_deref()),
-            SubmitState::CheckImportRun => self.import_run_read(value.as_deref()),
-            SubmitState::ReadSource => self.source_read(value.as_deref()),
-            SubmitState::CheckSourceRun => self.source_run_read(value.as_deref()),
-            SubmitState::ReadBucket => self.bucket_read(value.as_deref()),
-            SubmitState::ReadRecord { set_id, member_id } => {
-                self.record_read((set_id, member_id), value.as_deref())
-            }
-            SubmitState::Start | SubmitState::CheckActive | SubmitState::WriteJob => Err(
-                SubmitJobError::UnexpectedEvent("a result before the first call".to_string()),
-            ),
-        }
-    }
 }
 
 #[cfg(test)]

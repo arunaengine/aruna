@@ -205,38 +205,18 @@ impl InstallCaller {
     }
 }
 
-/// The answer of a [`InstallCaller::write`] call.
-pub fn written(result: IoResult) -> Result<(), InstallError> {
-    result.child::<Option<PluginInstall>, RecordError>()??;
-    Ok(())
-}
-
-pub(crate) fn config_call(realm_id: RealmId) -> IoCall {
-    IoCall::child(GetConfigOperation::new(realm_id))
-}
-
-pub(crate) fn config_answer(result: IoResult) -> Result<RealmConfigDocument, InstallError> {
-    Ok(result.child::<RealmConfigDocument, GetConfigError>()??)
-}
-
-/// Asks whether the caller is an admin of the group.
-pub(crate) fn admin_call(auth: &AuthContext, group_id: GroupId) -> IoCall {
-    IoCall::child(ServiceCheckOperation::new(ServiceCheckConfig {
-        auth_context: auth.clone(),
-        group_id,
-        target: None,
-    }))
-}
-
-/// Refuses a caller who is not an admin of the group.
-pub(crate) fn admin_answer(result: IoResult) -> Result<(), InstallError> {
-    (result.child::<Option<User>, ServiceCheckError>()?)
-        .map(drop)
-        .map_err(|_| InstallError::Unauthorized)
-}
-
-fn find_install(config: &RealmConfigDocument, id: Ulid) -> Option<&PluginInstall> {
-    (config.installs.iter()).find(|install| install.install_id == id)
+/// Checks a request as a group admin and writes nothing; a preview answers with this. Without
+/// a version, a retry of an existing install keeps its digest and a new install takes the newest.
+#[derive(Debug, PartialEq)]
+pub struct PrepareInstall {
+    auth: AuthContext,
+    realm_id: RealmId,
+    local: Option<NodeId>,
+    request: InstallRequest,
+    executors: BTreeSet<NodeId>,
+    now_ms: u64,
+    ids: IdMint,
+    phase: PreparePhase,
 }
 
 /// A request whose version, settings and grants passed, before its secrets are bound.
@@ -259,18 +239,59 @@ enum PreparePhase {
     Binding(Box<CheckedRequest>),
 }
 
-/// Checks a request as a group admin and writes nothing; a preview answers with this. Without
-/// a version, a retry of an existing install keeps its digest and a new install takes the newest.
-#[derive(Debug, PartialEq)]
-pub struct PrepareInstall {
-    auth: AuthContext,
-    realm_id: RealmId,
-    local: Option<NodeId>,
-    request: InstallRequest,
-    executors: BTreeSet<NodeId>,
-    now_ms: u64,
-    ids: IdMint,
-    phase: PreparePhase,
+impl Operation for PrepareInstall {
+    type Output = Prepared;
+    type Error = InstallError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<Prepared>, InstallError> {
+        Ok(Next::Call(admin_call(&self.auth, self.request.group_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Prepared>, InstallError> {
+        match std::mem::replace(&mut self.phase, PreparePhase::Config) {
+            PreparePhase::Admin => {
+                admin_answer(result)?;
+                Ok(Next::Call(config_call(self.realm_id)))
+            }
+            PreparePhase::Config => {
+                let fresh = self.ids.mint(self.now_ms);
+                let checked = self.checked(config_answer(result)?, fresh)?;
+                let what = (&checked.scope, &checked.grants);
+                let holder = CheckHolder::new(&self.auth, what, &checked.config);
+                self.phase = PreparePhase::Holder(Box::new(checked));
+                Ok(Next::Call(IoCall::child(holder)))
+            }
+            PreparePhase::Holder(checked) => {
+                result.child::<(), InstallError>()??;
+                if checked.manifest.recipes.is_empty() {
+                    return self.bind_next(checked);
+                }
+                let read = AdvertisementsOperation::new(&checked.config);
+                self.phase = PreparePhase::Executors(checked);
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            PreparePhase::Executors(checked) => {
+                let (documents, _) = result.child::<Advertised, IoError>()??;
+                self.executors = (documents.into_iter())
+                    .filter(|(_, document)| !document.executors.is_empty())
+                    .map(|(node, _)| node)
+                    .collect();
+                self.bind_next(checked)
+            }
+            PreparePhase::Binding(checked) => {
+                let bound = result.child::<BoundSlots, BindError>()??;
+                Ok(Next::Done(self.prepared(*checked, bound)))
+            }
+        }
+    }
 }
 
 impl PrepareInstall {
@@ -377,59 +398,14 @@ impl PrepareInstall {
     }
 }
 
-impl Operation for PrepareInstall {
-    type Output = Prepared;
-    type Error = InstallError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<Prepared>, InstallError> {
-        Ok(Next::Call(admin_call(&self.auth, self.request.group_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Prepared>, InstallError> {
-        match std::mem::replace(&mut self.phase, PreparePhase::Config) {
-            PreparePhase::Admin => {
-                admin_answer(result)?;
-                Ok(Next::Call(config_call(self.realm_id)))
-            }
-            PreparePhase::Config => {
-                let fresh = self.ids.mint(self.now_ms);
-                let checked = self.checked(config_answer(result)?, fresh)?;
-                let what = (&checked.scope, &checked.grants);
-                let holder = CheckHolder::new(&self.auth, what, &checked.config);
-                self.phase = PreparePhase::Holder(Box::new(checked));
-                Ok(Next::Call(IoCall::child(holder)))
-            }
-            PreparePhase::Holder(checked) => {
-                result.child::<(), InstallError>()??;
-                if checked.manifest.recipes.is_empty() {
-                    return self.bind_next(checked);
-                }
-                let read = AdvertisementsOperation::new(&checked.config);
-                self.phase = PreparePhase::Executors(checked);
-                Ok(Next::Call(IoCall::child(read)))
-            }
-            PreparePhase::Executors(checked) => {
-                let (documents, _) = result.child::<Advertised, IoError>()??;
-                self.executors = (documents.into_iter())
-                    .filter(|(_, document)| !document.executors.is_empty())
-                    .map(|(node, _)| node)
-                    .collect();
-                self.bind_next(checked)
-            }
-            PreparePhase::Binding(checked) => {
-                let bound = result.child::<BoundSlots, BindError>()??;
-                Ok(Next::Done(self.prepared(*checked, bound)))
-            }
-        }
-    }
+/// Installs a checked request, or resumes the install with its id. Answers once it is settled;
+/// an existing settled install is checked again before it is answered.
+#[derive(Debug, PartialEq)]
+pub struct InstallPrepared {
+    caller: InstallCaller,
+    prepared: Box<Prepared>,
+    ids: IdMint,
+    phase: InstallPhase,
 }
 
 #[derive(Debug, PartialEq)]
@@ -440,14 +416,45 @@ enum InstallPhase {
     Settling,
 }
 
-/// Installs a checked request, or resumes the install with its id. Answers once it is settled;
-/// an existing settled install is checked again before it is answered.
-#[derive(Debug, PartialEq)]
-pub struct InstallPrepared {
-    caller: InstallCaller,
-    prepared: Box<Prepared>,
-    ids: IdMint,
-    phase: InstallPhase,
+impl Operation for InstallPrepared {
+    type Output = PluginInstall;
+    type Error = InstallError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::PluginInstall(self.prepared.scope.install_id))
+    }
+
+    fn first(&mut self) -> Result<Next<PluginInstall>, InstallError> {
+        Ok(Next::Call(config_call(self.caller.actor.realm_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<PluginInstall>, InstallError> {
+        match std::mem::replace(&mut self.phase, InstallPhase::Settling) {
+            InstallPhase::Config => self.start(config_answer(result)?),
+            InstallPhase::Ready(existing) => {
+                let ready = result.child::<Vec<Prerequisite>, AccountError>()?;
+                ready.map_err(|error| InstallError::Step {
+                    step: "check",
+                    error: error.0,
+                })?;
+                Ok(Next::Done(*existing))
+            }
+            InstallPhase::Written(record) => {
+                written(result)?;
+                Ok(self.settle(*record))
+            }
+            InstallPhase::Settling => {
+                let settled = result.child::<PluginInstall, InstallError>()??;
+                let (id, plugin) = (settled.install_id, &settled.plugin);
+                info!(%id, %plugin, version = %settled.version, "Installed a plugin");
+                Ok(Next::Done(settled))
+            }
+        }
+    }
 }
 
 impl InstallPrepared {
@@ -501,56 +508,6 @@ impl InstallPrepared {
     }
 }
 
-impl Operation for InstallPrepared {
-    type Output = PluginInstall;
-    type Error = InstallError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn hold_scope(&self) -> Option<HoldScope> {
-        Some(HoldScope::PluginInstall(self.prepared.scope.install_id))
-    }
-
-    fn first(&mut self) -> Result<Next<PluginInstall>, InstallError> {
-        Ok(Next::Call(config_call(self.caller.actor.realm_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<PluginInstall>, InstallError> {
-        match std::mem::replace(&mut self.phase, InstallPhase::Settling) {
-            InstallPhase::Config => self.start(config_answer(result)?),
-            InstallPhase::Ready(existing) => {
-                let ready = result.child::<Vec<Prerequisite>, AccountError>()?;
-                ready.map_err(|error| InstallError::Step {
-                    step: "check",
-                    error: error.0,
-                })?;
-                Ok(Next::Done(*existing))
-            }
-            InstallPhase::Written(record) => {
-                written(result)?;
-                Ok(self.settle(*record))
-            }
-            InstallPhase::Settling => {
-                let settled = result.child::<PluginInstall, InstallError>()??;
-                let (id, plugin) = (settled.install_id, &settled.plugin);
-                info!(%id, %plugin, version = %settled.version, "Installed a plugin");
-                Ok(Next::Done(settled))
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum SettlePhase {
-    Config,
-    Account(Box<Manifest>),
-    Rules(Box<Manifest>, Vec<Prerequisite>),
-    Write(Box<PluginInstall>),
-    Abandon(Box<InstallError>),
-}
-
 /// Makes a `preparing` record's account and role match it, then writes its settled state:
 /// blocked while something required is not granted, else paused or active. A failure undoes
 /// the account and role, but only while the record is still the revision this call wrote.
@@ -564,52 +521,13 @@ pub(crate) struct SettleInstall {
     now_ms: u64,
 }
 
-impl SettleInstall {
-    pub(crate) fn new(
-        caller: InstallCaller,
-        record: PluginInstall,
-        audit: Option<AdminAuditAction>,
-    ) -> Self {
-        Self {
-            caller,
-            record,
-            audit,
-            phase: SettlePhase::Config,
-            ids: IdMint::default(),
-            now_ms: 0,
-        }
-    }
-
-    fn abandon(&mut self, step: &'static str, error: String) -> Next<PluginInstall> {
-        let failed = InstallError::Step { step, error };
-        self.phase = SettlePhase::Abandon(Box::new(failed));
-        let abandon = AbandonInstall::new(self.caller.clone(), &self.record, step);
-        Next::Call(IoCall::child(abandon))
-    }
-
-    fn settled(&self, manifest: &Manifest, prerequisites: Vec<Prerequisite>) -> PluginInstall {
-        let record = &self.record;
-        let scope = scope_of(self.caller.actor.realm_id, record);
-        let (_, missing) = carry_grants(&parse_grants(&record.grants), manifest, &scope);
-        let mut next = record.clone();
-        next.state = match (missing.is_empty(), record.paused) {
-            (false, _) => InstallState::Blocked,
-            (true, true) => InstallState::Paused,
-            (true, false) => InstallState::Active,
-        };
-        if next.state == InstallState::Active && next.active_since_ms.is_none() {
-            next.active_since_ms = Some(self.caller.now_ms);
-            next.activated_by = Some(self.caller.actor.node_id);
-        }
-        if next.state != InstallState::Blocked {
-            next.requested_by = None;
-            next.requested_at_ms = None;
-        }
-        next.failed = None;
-        next.prerequisites = prerequisites;
-        next.revision += 1;
-        next
-    }
+#[derive(Debug, PartialEq)]
+enum SettlePhase {
+    Config,
+    Account(Box<Manifest>),
+    Rules(Box<Manifest>, Vec<Prerequisite>),
+    Write(Box<PluginInstall>),
+    Abandon(Box<InstallError>),
 }
 
 impl Operation for SettleInstall {
@@ -675,86 +593,66 @@ impl Operation for SettleInstall {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum AbandonPhase {
-    Config,
-    Teardown,
-    Rules,
-    Record,
-}
-
-/// Undoes a failed preparation and records the failed step, unless another change of the
-/// install moved on meanwhile; the undo writes themselves refuse a record that moved on.
-#[derive(Debug, PartialEq)]
-struct AbandonInstall {
-    caller: InstallCaller,
-    record: PluginInstall,
-    step: &'static str,
-    phase: AbandonPhase,
-}
-
-impl AbandonInstall {
-    fn new(caller: InstallCaller, record: &PluginInstall, step: &'static str) -> Self {
+impl SettleInstall {
+    pub(crate) fn new(
+        caller: InstallCaller,
+        record: PluginInstall,
+        audit: Option<AdminAuditAction>,
+    ) -> Self {
         Self {
             caller,
-            record: record.clone(),
-            step,
-            phase: AbandonPhase::Config,
+            record,
+            audit,
+            phase: SettlePhase::Config,
+            ids: IdMint::default(),
+            now_ms: 0,
         }
+    }
+
+    fn abandon(&mut self, step: &'static str, error: String) -> Next<PluginInstall> {
+        let failed = InstallError::Step { step, error };
+        self.phase = SettlePhase::Abandon(Box::new(failed));
+        let abandon = AbandonInstall::new(self.caller.clone(), &self.record, step);
+        Next::Call(IoCall::child(abandon))
+    }
+
+    fn settled(&self, manifest: &Manifest, prerequisites: Vec<Prerequisite>) -> PluginInstall {
+        let record = &self.record;
+        let scope = scope_of(self.caller.actor.realm_id, record);
+        let (_, missing) = carry_grants(&parse_grants(&record.grants), manifest, &scope);
+        let mut next = record.clone();
+        next.state = match (missing.is_empty(), record.paused) {
+            (false, _) => InstallState::Blocked,
+            (true, true) => InstallState::Paused,
+            (true, false) => InstallState::Active,
+        };
+        if next.state == InstallState::Active && next.active_since_ms.is_none() {
+            next.active_since_ms = Some(self.caller.now_ms);
+            next.activated_by = Some(self.caller.actor.node_id);
+        }
+        if next.state != InstallState::Blocked {
+            next.requested_by = None;
+            next.requested_at_ms = None;
+        }
+        next.failed = None;
+        next.prerequisites = prerequisites;
+        next.revision += 1;
+        next
     }
 }
 
-impl Operation for AbandonInstall {
-    type Output = ();
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(Next::Call(config_call(self.caller.actor.realm_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        let id = self.record.install_id;
-        match std::mem::replace(&mut self.phase, AbandonPhase::Record) {
-            AbandonPhase::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.ok();
-                let current = config.as_ref().and_then(|config| find_install(config, id));
-                if current != Some(&self.record) {
-                    let step = self.step;
-                    warn!(%id, step, "A plugin install changed meanwhile; leaving it as it is");
-                    return Ok(Next::Done(()));
-                }
-                self.phase = AbandonPhase::Teardown;
-                let teardown = Teardown::new(self.caller.change(&self.record));
-                Ok(Next::Call(IoCall::child(teardown)))
-            }
-            AbandonPhase::Teardown => {
-                if let Err(error) = result.child::<(), AccountError>()? {
-                    warn!(%id, %error, "Could not undo a failed plugin install step");
-                }
-                // Only an install that never became active loses its rules here.
-                self.phase = AbandonPhase::Rules;
-                Ok(Next::Call(self.caller.retire(&self.record)))
-            }
-            AbandonPhase::Rules => {
-                if let Err(error) = result.child::<(), RulesFailure>()? {
-                    warn!(%error, "Could not remove a plugin install's use rules");
-                }
-                let mut failed = self.record.clone();
-                failed.failed = Some(self.step.to_string());
-                failed.revision += 1;
-                self.phase = AbandonPhase::Record;
-                let expected = Some(self.record.revision);
-                Ok(Next::Call(self.caller.write(expected, &failed, None)))
-            }
-            AbandonPhase::Record => {
-                if let Err(error) = written(result) {
-                    warn!(%id, %error, "Could not record the failed plugin install step");
-                }
-                Ok(Next::Done(()))
-            }
-        }
-    }
+/// Refuses grants the caller does not hold now: each action they allow, with its own access and
+/// operation `plugin.<permission>`, against roles, denies below a subtree, restrictions and
+/// policies. Any policy reading the path refuses every subtree, even one guarded off for plugins.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CheckHolder {
+    auth: AuthContext,
+    scope: InstallScope,
+    patterns: VecDeque<(Permission, String)>,
+    path_policies: bool,
+    rules: Option<PermissionRules>,
+    current: Option<HeldPattern>,
+    phase: HolderPhase,
 }
 
 #[derive(Debug, PartialEq)]
@@ -774,18 +672,41 @@ struct HeldPattern {
     asked: Option<Access>,
 }
 
-/// Refuses grants the caller does not hold now: each action they allow, with its own access and
-/// operation `plugin.<permission>`, against roles, denies below a subtree, restrictions and
-/// policies. Any policy reading the path refuses every subtree, even one guarded off for plugins.
-#[derive(Debug, PartialEq)]
-pub(crate) struct CheckHolder {
-    auth: AuthContext,
-    scope: InstallScope,
-    patterns: VecDeque<(Permission, String)>,
-    path_policies: bool,
-    rules: Option<PermissionRules>,
-    current: Option<HeldPattern>,
-    phase: HolderPhase,
+impl Operation for CheckHolder {
+    type Output = ();
+    type Error = InstallError;
+
+    fn first(&mut self) -> Result<Next<()>, InstallError> {
+        let reads = rule_reads(&self.scope.group());
+        let reads = reads.map_err(|error| InstallError::Unavailable(error.to_string()))?;
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, InstallError> {
+        match self.phase {
+            HolderPhase::Rules => {
+                let rules = read_rules(&self.auth, result.values()?);
+                let rules = rules.map_err(|error| InstallError::Unavailable(error.to_string()))?;
+                self.rules = Some(rules);
+                self.phase = HolderPhase::Group;
+                Ok(Next::Call(IoCall::child(ReadGroupAuth(
+                    self.scope.group_id,
+                ))))
+            }
+            HolderPhase::Group => {
+                let group = result.child::<Option<GroupAuthorizationDocument>, AccountError>()?;
+                let group = group.map_err(|error| InstallError::Unavailable(error.0))?;
+                let mut policies = group.iter().flat_map(|auth| auth.policies.iter());
+                self.path_policies |= policies.any(|policy| policy.reads_path());
+                self.advance()
+            }
+            HolderPhase::Policy => self.compile_policies(result),
+            HolderPhase::Compile => {
+                self.policy_answer(result)?;
+                self.advance()
+            }
+        }
+    }
 }
 
 impl CheckHolder {
@@ -891,45 +812,116 @@ impl CheckHolder {
     }
 }
 
-fn what_held(held: &HeldPattern, access: &Access) -> String {
-    format!("{} ({access}) on {}", held.permission, held.pattern)
+/// Undoes a failed preparation and records the failed step, unless another change of the
+/// install moved on meanwhile; the undo writes themselves refuse a record that moved on.
+#[derive(Debug, PartialEq)]
+struct AbandonInstall {
+    caller: InstallCaller,
+    record: PluginInstall,
+    step: &'static str,
+    phase: AbandonPhase,
 }
 
-impl Operation for CheckHolder {
-    type Output = ();
-    type Error = InstallError;
+#[derive(Debug, PartialEq)]
+enum AbandonPhase {
+    Config,
+    Teardown,
+    Rules,
+    Record,
+}
 
-    fn first(&mut self) -> Result<Next<()>, InstallError> {
-        let reads = rule_reads(&self.scope.group());
-        let reads = reads.map_err(|error| InstallError::Unavailable(error.to_string()))?;
-        Ok(Next::Call(IoCall::Read(reads)))
+impl Operation for AbandonInstall {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        Ok(Next::Call(config_call(self.caller.actor.realm_id)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, InstallError> {
-        match self.phase {
-            HolderPhase::Rules => {
-                let rules = read_rules(&self.auth, result.values()?);
-                let rules = rules.map_err(|error| InstallError::Unavailable(error.to_string()))?;
-                self.rules = Some(rules);
-                self.phase = HolderPhase::Group;
-                Ok(Next::Call(IoCall::child(ReadGroupAuth(
-                    self.scope.group_id,
-                ))))
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        let id = self.record.install_id;
+        match std::mem::replace(&mut self.phase, AbandonPhase::Record) {
+            AbandonPhase::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.ok();
+                let current = config.as_ref().and_then(|config| find_install(config, id));
+                if current != Some(&self.record) {
+                    let step = self.step;
+                    warn!(%id, step, "A plugin install changed meanwhile; leaving it as it is");
+                    return Ok(Next::Done(()));
+                }
+                self.phase = AbandonPhase::Teardown;
+                let teardown = Teardown::new(self.caller.change(&self.record));
+                Ok(Next::Call(IoCall::child(teardown)))
             }
-            HolderPhase::Group => {
-                let group = result.child::<Option<GroupAuthorizationDocument>, AccountError>()?;
-                let group = group.map_err(|error| InstallError::Unavailable(error.0))?;
-                let mut policies = group.iter().flat_map(|auth| auth.policies.iter());
-                self.path_policies |= policies.any(|policy| policy.reads_path());
-                self.advance()
+            AbandonPhase::Teardown => {
+                if let Err(error) = result.child::<(), AccountError>()? {
+                    warn!(%id, %error, "Could not undo a failed plugin install step");
+                }
+                // Only an install that never became active loses its rules here.
+                self.phase = AbandonPhase::Rules;
+                Ok(Next::Call(self.caller.retire(&self.record)))
             }
-            HolderPhase::Policy => self.compile_policies(result),
-            HolderPhase::Compile => {
-                self.policy_answer(result)?;
-                self.advance()
+            AbandonPhase::Rules => {
+                if let Err(error) = result.child::<(), RulesFailure>()? {
+                    warn!(%error, "Could not remove a plugin install's use rules");
+                }
+                let mut failed = self.record.clone();
+                failed.failed = Some(self.step.to_string());
+                failed.revision += 1;
+                self.phase = AbandonPhase::Record;
+                let expected = Some(self.record.revision);
+                Ok(Next::Call(self.caller.write(expected, &failed, None)))
+            }
+            AbandonPhase::Record => {
+                if let Err(error) = written(result) {
+                    warn!(%id, %error, "Could not record the failed plugin install step");
+                }
+                Ok(Next::Done(()))
             }
         }
     }
+}
+
+impl AbandonInstall {
+    fn new(caller: InstallCaller, record: &PluginInstall, step: &'static str) -> Self {
+        Self {
+            caller,
+            record: record.clone(),
+            step,
+            phase: AbandonPhase::Config,
+        }
+    }
+}
+
+/// The answer of a [`InstallCaller::write`] call.
+pub fn written(result: IoResult) -> Result<(), InstallError> {
+    result.child::<Option<PluginInstall>, RecordError>()??;
+    Ok(())
+}
+
+pub(crate) fn config_call(realm_id: RealmId) -> IoCall {
+    IoCall::child(GetConfigOperation::new(realm_id))
+}
+
+pub(crate) fn config_answer(result: IoResult) -> Result<RealmConfigDocument, InstallError> {
+    Ok(result.child::<RealmConfigDocument, GetConfigError>()??)
+}
+
+/// Asks whether the caller is an admin of the group.
+pub(crate) fn admin_call(auth: &AuthContext, group_id: GroupId) -> IoCall {
+    IoCall::child(ServiceCheckOperation::new(ServiceCheckConfig {
+        auth_context: auth.clone(),
+        group_id,
+        target: None,
+    }))
+}
+
+/// Refuses a caller who is not an admin of the group.
+pub(crate) fn admin_answer(result: IoResult) -> Result<(), InstallError> {
+    (result.child::<Option<User>, ServiceCheckError>()?)
+        .map(drop)
+        .map_err(|_| InstallError::Unauthorized)
 }
 
 /// The record of a new install. The account and role ids are fresh, never taken from the
@@ -993,24 +985,6 @@ pub fn pick_version(
 pub fn read_manifest(plugin: &PublishedPlugin) -> Result<Manifest, InstallError> {
     serde_json::from_str(&plugin.manifest)
         .map_err(|error| InstallError::Manifest(error.to_string()))
-}
-
-fn request_digest(
-    digest: &str,
-    scope: &InstallScope,
-    settings: &str,
-    (grants, secrets): (&Grants, &BTreeMap<String, SecretBinding>),
-) -> String {
-    let group = scope.group_id.to_string();
-    let mut request = serde_json::json!([digest, group, settings, stored_grants(grants)]);
-    // Bindings join the digest only when there are any, so earlier installs keep theirs.
-    if let (false, Some(parts)) = (secrets.is_empty(), request.as_array_mut()) {
-        let bound: BTreeMap<&String, String> = (secrets.iter())
-            .map(|(slot, binding)| (slot, binding.to_string()))
-            .collect();
-        parts.push(serde_json::json!(bound));
-    }
-    ArtifactDigest::of(request.to_string().as_bytes()).to_string()
 }
 
 /// One grant line: `read`, or `write` when the plugin writes, and its granted patterns.
@@ -1101,6 +1075,32 @@ pub fn installed_summary(config: &RealmConfigDocument, install: &PluginInstall) 
         }
         None => bare_summary(install),
     }
+}
+
+fn find_install(config: &RealmConfigDocument, id: Ulid) -> Option<&PluginInstall> {
+    (config.installs.iter()).find(|install| install.install_id == id)
+}
+
+fn request_digest(
+    digest: &str,
+    scope: &InstallScope,
+    settings: &str,
+    (grants, secrets): (&Grants, &BTreeMap<String, SecretBinding>),
+) -> String {
+    let group = scope.group_id.to_string();
+    let mut request = serde_json::json!([digest, group, settings, stored_grants(grants)]);
+    // Bindings join the digest only when there are any, so earlier installs keep theirs.
+    if let (false, Some(parts)) = (secrets.is_empty(), request.as_array_mut()) {
+        let bound: BTreeMap<&String, String> = (secrets.iter())
+            .map(|(slot, binding)| (slot, binding.to_string()))
+            .collect();
+        parts.push(serde_json::json!(bound));
+    }
+    ArtifactDigest::of(request.to_string().as_bytes()).to_string()
+}
+
+fn what_held(held: &HeldPattern, access: &Access) -> String {
+    format!("{} ({access}) on {}", held.permission, held.pattern)
 }
 
 /// The summary of `grants` against the manifest's requests.

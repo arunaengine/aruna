@@ -28,21 +28,6 @@ use aruna_core::jobs::JobRunOutcome;
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use aruna_ops_data::vfs::{RevokeMountsOperation, VfsError};
 
-#[derive(Debug, PartialEq)]
-enum CleanupStep {
-    Stop,
-    StopWrite,
-    Authorize,
-    Home(FenceContext),
-    Fence(FenceContext),
-    Cleanup(FenceContext),
-    Tombstone(FenceContext),
-    Record,
-    Revoke,
-    /// The NFS bindings of the run's key go after it, keeping the revoke's failure.
-    Mounts(Option<JobError>),
-}
-
 /// Removes a finished attempt from its backend and revokes the run's credential and NFS bindings.
 /// The revokes run even when the backend work failed, so one failure cannot strand a live key. On
 /// a node with a network the stop record of the execution lands with the attempt tombstone.
@@ -58,6 +43,108 @@ pub struct TerminalCleanupOperation {
     stopped: bool,
     backend_error: Option<JobError>,
     step: CleanupStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum CleanupStep {
+    Stop,
+    StopWrite,
+    Authorize,
+    Home(FenceContext),
+    Fence(FenceContext),
+    Cleanup(FenceContext),
+    Tombstone(FenceContext),
+    Record,
+    Revoke,
+    /// The NFS bindings of the run's key go after it, keeping the revoke's failure.
+    Mounts(Option<JobError>),
+}
+
+impl Operation for TerminalCleanupOperation {
+    type Output = ();
+    type Error = JobError;
+
+    fn first(&mut self) -> Result<Next<()>, JobError> {
+        let Some(serving) = self.serving else {
+            return Ok(self.stop_built(Vec::new()));
+        };
+        let evidence = match self.intent {
+            Some(_) => StopEvidence::Tombstoned,
+            None => StopEvidence::NothingSubmitted,
+        };
+        self.step = CleanupStep::Stop;
+        let stop = StopRecordOperation::new(self.for_job, evidence, serving);
+        Ok(Next::Call(IoCall::child(stop)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, JobError> {
+        match std::mem::replace(&mut self.step, CleanupStep::Revoke) {
+            CleanupStep::Stop => match result.child::<JobWrites, JobError>()? {
+                Ok(stop) => Ok(self.stop_built(stop)),
+                Err(error) => Ok(self.failed(error)),
+            },
+            CleanupStep::StopWrite => match result.done() {
+                Ok(()) => {
+                    self.stopped = true;
+                    Ok(self.revoke())
+                }
+                Err(error) => {
+                    let message = format!("stop record write failed: {error}");
+                    Ok(self.failed(JobError::retryable(message)))
+                }
+            },
+            CleanupStep::Authorize => {
+                let fence = result.child::<FenceContext, JobMutationError>()?;
+                Ok(self.authorized(fence))
+            }
+            CleanupStep::Home(fence) => {
+                let answer = compute_answer(result)?;
+                Ok(self.homed(fence, answer))
+            }
+            CleanupStep::Fence(fence) => {
+                let answer = compute_answer(result)?;
+                Ok(self.fenced(fence, answer))
+            }
+            CleanupStep::Cleanup(fence) => {
+                let answer = compute_answer(result)?;
+                Ok(self.cleaned(fence, answer))
+            }
+            CleanupStep::Tombstone(fence) => {
+                let answer = compute_answer(result)?;
+                Ok(self.tombstoned(fence, answer))
+            }
+            CleanupStep::Record => match result.child::<AttemptControl, JobMutationError>()? {
+                Ok(_) => {
+                    self.stopped = !self.stop.is_empty();
+                    Ok(self.revoke())
+                }
+                Err(error) => Ok(self.failed(JobError::retryable(format!(
+                    "tombstone record failed: {error}"
+                )))),
+            },
+            CleanupStep::Revoke => {
+                let revoke_error = match result.child::<UserAccess, RevokeUserError>()? {
+                    Ok(_) | Err(RevokeUserError::NotFound) => None,
+                    Err(error) => Some(revoke_error(error)),
+                };
+                if self.access_key.is_empty() {
+                    return self.finished(revoke_error, None);
+                }
+                self.step = CleanupStep::Mounts(revoke_error);
+                let mounts = RevokeMountsOperation::new(self.access_key.clone());
+                Ok(Next::Call(IoCall::child(mounts)))
+            }
+            CleanupStep::Mounts(revoke_error) => {
+                let mounts_error = match result.child::<usize, VfsError>()? {
+                    Ok(_) => None,
+                    Err(error) => Some(JobError::retryable(format!(
+                        "NFS mount bindings revoke failed: {error}"
+                    ))),
+                };
+                self.finished(revoke_error, mounts_error)
+            }
+        }
+    }
 }
 
 impl TerminalCleanupOperation {
@@ -253,103 +340,16 @@ impl TerminalCleanupOperation {
     }
 }
 
-fn unexpected_answer() -> JobError {
-    JobError::retryable("the compute backend gave an unexpected answer")
-}
-
-impl Operation for TerminalCleanupOperation {
-    type Output = ();
-    type Error = JobError;
-
-    fn first(&mut self) -> Result<Next<()>, JobError> {
-        let Some(serving) = self.serving else {
-            return Ok(self.stop_built(Vec::new()));
-        };
-        let evidence = match self.intent {
-            Some(_) => StopEvidence::Tombstoned,
-            None => StopEvidence::NothingSubmitted,
-        };
-        self.step = CleanupStep::Stop;
-        let stop = StopRecordOperation::new(self.for_job, evidence, serving);
-        Ok(Next::Call(IoCall::child(stop)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, JobError> {
-        match std::mem::replace(&mut self.step, CleanupStep::Revoke) {
-            CleanupStep::Stop => match result.child::<JobWrites, JobError>()? {
-                Ok(stop) => Ok(self.stop_built(stop)),
-                Err(error) => Ok(self.failed(error)),
-            },
-            CleanupStep::StopWrite => match result.done() {
-                Ok(()) => {
-                    self.stopped = true;
-                    Ok(self.revoke())
-                }
-                Err(error) => {
-                    let message = format!("stop record write failed: {error}");
-                    Ok(self.failed(JobError::retryable(message)))
-                }
-            },
-            CleanupStep::Authorize => {
-                let fence = result.child::<FenceContext, JobMutationError>()?;
-                Ok(self.authorized(fence))
-            }
-            CleanupStep::Home(fence) => {
-                let answer = compute_answer(result)?;
-                Ok(self.homed(fence, answer))
-            }
-            CleanupStep::Fence(fence) => {
-                let answer = compute_answer(result)?;
-                Ok(self.fenced(fence, answer))
-            }
-            CleanupStep::Cleanup(fence) => {
-                let answer = compute_answer(result)?;
-                Ok(self.cleaned(fence, answer))
-            }
-            CleanupStep::Tombstone(fence) => {
-                let answer = compute_answer(result)?;
-                Ok(self.tombstoned(fence, answer))
-            }
-            CleanupStep::Record => match result.child::<AttemptControl, JobMutationError>()? {
-                Ok(_) => {
-                    self.stopped = !self.stop.is_empty();
-                    Ok(self.revoke())
-                }
-                Err(error) => Ok(self.failed(JobError::retryable(format!(
-                    "tombstone record failed: {error}"
-                )))),
-            },
-            CleanupStep::Revoke => {
-                let revoke_error = match result.child::<UserAccess, RevokeUserError>()? {
-                    Ok(_) | Err(RevokeUserError::NotFound) => None,
-                    Err(error) => Some(revoke_error(error)),
-                };
-                if self.access_key.is_empty() {
-                    return self.finished(revoke_error, None);
-                }
-                self.step = CleanupStep::Mounts(revoke_error);
-                let mounts = RevokeMountsOperation::new(self.access_key.clone());
-                Ok(Next::Call(IoCall::child(mounts)))
-            }
-            CleanupStep::Mounts(revoke_error) => {
-                let mounts_error = match result.child::<usize, VfsError>()? {
-                    Ok(_) => None,
-                    Err(error) => Some(JobError::retryable(format!(
-                        "NFS mount bindings revoke failed: {error}"
-                    ))),
-                };
-                self.finished(revoke_error, mounts_error)
-            }
-        }
-    }
-}
-
 /// How the job runtime takes the end of a cleanup run.
 pub fn cleanup_outcome(result: Result<(), JobError>) -> JobRunOutcome {
     match result {
         Ok(()) => JobRunOutcome::Succeeded(JobResultPayload::Cleanup),
         Err(error) => JobRunOutcome::Failed(error),
     }
+}
+
+fn unexpected_answer() -> JobError {
+    JobError::retryable("the compute backend gave an unexpected answer")
 }
 
 /// A live workspace key outlives a terminal job, so no revocation failure is

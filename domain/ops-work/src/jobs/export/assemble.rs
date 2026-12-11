@@ -22,59 +22,161 @@ use super::{
 use crate::jobs::import::{hidden_delete, job_call, stops_of, unexpected};
 use aruna_ops_data::replication::bao_read::BaoReadOutput;
 
-/// The archive parts an export writes, in entry order after sorting by path.
+/// Spools the archive into a hidden blob of the job and returns it as the export's artifact.
 #[derive(Debug, PartialEq)]
-struct ArchiveParts {
-    metadata: Vec<u8>,
-    entries: Vec<PlannedEntry>,
-    report: Option<Vec<u8>>,
-    snapshot_ms: u64,
-}
-
-fn archive_parts(
-    checkpoint: &ExportCheckpoint,
-    opened: Vec<ProbedEntry>,
-) -> Result<ArchiveParts, ExportFailure> {
-    let metadata = (checkpoint.rewritten_jsonld.clone())
-        .ok_or_else(|| ExportFailure::Permanent("rewritten metadata is missing".to_string()))?;
-    let snapshot_ms = snapshot_moment(checkpoint)?;
-    let mut entries = Vec::with_capacity(opened.len());
-    for entry in opened {
-        let entity = &checkpoint.entities[entry.entity_index];
-        let path = (entity.zip_path.clone())
-            .ok_or_else(|| ExportFailure::Permanent("planned ZIP path is missing".to_string()))?;
-        let mut candidate =
-            (entity.candidates.get(entry.candidate_index).cloned()).ok_or_else(|| {
-                ExportFailure::Permanent("planned export candidate is missing".to_string())
-            })?;
-        candidate.expected_blake3 = Some(entry.hash);
-        entries.push(PlannedEntry {
-            entity_index: entry.entity_index,
-            candidate_index: entry.candidate_index,
-            path,
-            candidate,
-            expected_blake3: entry.hash,
-            modified_ms: (entry.resolved_version)
-                .map_or(snapshot_ms, |version| version.timestamp_ms()),
-        });
-    }
-    entries.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(ArchiveParts {
-        metadata,
-        entries,
-        report: checkpoint.report_json.clone(),
-        snapshot_ms,
-    })
+pub(super) struct AssembleOperation {
+    run: ExportScope,
+    parts: Option<ArchiveParts>,
+    now_ms: u64,
+    step: AssembleStep,
 }
 
 #[derive(Debug, PartialEq)]
-enum WriteStep {
-    Metadata,
+enum AssembleStep {
     Open,
-    Stream,
-    Report,
-    Close,
-    Stopped,
+    Group,
+    Discard(ExportFailure),
+}
+
+type AssembleTurn = Result<Next<ArtifactRef>, ExportFailure>;
+
+impl Operation for AssembleOperation {
+    type Output = ArtifactRef;
+    type Error = ExportFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> AssembleTurn {
+        Ok(Next::Call(job_call(JobEffect::OpenZip)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AssembleTurn {
+        match std::mem::replace(&mut self.step, AssembleStep::Group) {
+            AssembleStep::Open => {
+                let event = result.event()?;
+                let Event::Job(JobEvent::ZipOpened { zip, stream }) = event else {
+                    return Err(unexpected("the opened archive", &event).into());
+                };
+                self.start_group(zip, stream)
+            }
+            AssembleStep::Group => {
+                let IoResult::Group(GroupEvent::Finished { results }) = result else {
+                    let got = result.label();
+                    let expected = "the finished artifact group";
+                    return Err(IoError::Unexpected { expected, got }.into());
+                };
+                let mut results = results.into_iter();
+                let (Some(spooled), Some(written)) = (results.next(), results.next()) else {
+                    return Err(ExportFailure::Retryable(
+                        "an artifact member is missing".to_string(),
+                    ));
+                };
+                self.finished(spooled, writer_outcome(written)?)
+            }
+            // The delete is best effort; the failure that caused it decides the outcome.
+            AssembleStep::Discard(error) => Err(error),
+        }
+    }
+}
+
+impl AssembleOperation {
+    pub(super) fn new(
+        run: ExportScope,
+        checkpoint: &ExportCheckpoint,
+        opened: Vec<ProbedEntry>,
+    ) -> Result<Self, ExportFailure> {
+        Ok(Self {
+            run,
+            parts: Some(archive_parts(checkpoint, opened)?),
+            now_ms: 0,
+            step: AssembleStep::Open,
+        })
+    }
+
+    fn start_group(&mut self, zip: ZipWork, stream: aruna_core::jobs::ByteStream) -> AssembleTurn {
+        let parts = self
+            .parts
+            .take()
+            .ok_or_else(|| ExportFailure::Retryable("the archive plan is gone".to_string()))?;
+        let spec = &self.run.spec;
+        let spool = BlobEffect::SpoolHidden {
+            namespace: self.run.job_id.as_ulid(),
+            name: "rocrate.zip".to_string(),
+            created_by: spec.auth_context.user_id,
+            max_bytes: Some(spec.limits.export_artifact_bytes),
+            deadline: None,
+            blob: stream,
+        };
+        let writer = WriteArchiveOperation::new(self.run.sources(), zip, parts);
+        let writer = boxed_suboperation(writer, |result| Event::Child(ChildOutcome::new(result)));
+        self.step = AssembleStep::Group;
+        Ok(Next::Call(IoCall::Group(EffectGroup {
+            members: vec![Effect::blob(spool), Effect::SubOperation(writer)],
+            limit: 2,
+            form: GroupForm::All { deadline: None },
+        })))
+    }
+
+    fn finished(
+        &mut self,
+        spooled: GroupResult,
+        written: Result<(), ExportFailure>,
+    ) -> AssembleTurn {
+        let GroupResult::Done(event) = spooled else {
+            return Err(ExportFailure::Retryable(
+                "the artifact spool did not finish".to_string(),
+            ));
+        };
+        match (event.into_blob(), written) {
+            (
+                Ok(BlobEvent::HiddenSpooled {
+                    location,
+                    blake3,
+                    size,
+                }),
+                Ok(()),
+            ) => {
+                let retention = self.run.spec.limits.artifact_retention_ms;
+                Ok(Next::Done(ArtifactRef {
+                    location,
+                    blake3,
+                    size,
+                    expires_at_ms: self.now_ms.saturating_add(retention),
+                }))
+            }
+            (Ok(BlobEvent::HiddenSpooled { location, .. }), Err(error)) => {
+                match hidden_delete(&location) {
+                    Ok(delete) => {
+                        self.step = AssembleStep::Discard(error);
+                        Ok(Next::Call(delete))
+                    }
+                    Err(_) => Err(error),
+                }
+            }
+            (Ok(BlobEvent::Error(BlobError::SizeLimitExceeded { limit })), _) => {
+                Err(ExportFailure::Permanent(format!(
+                    "assembled ZIP exceeds the {limit} byte artifact limit"
+                )))
+            }
+            (Ok(BlobEvent::Error(_)), Err(ExportFailure::Cancelled)) => {
+                Err(ExportFailure::Cancelled)
+            }
+            (Ok(BlobEvent::Error(_)), Err(ExportFailure::Interrupted)) => {
+                Err(ExportFailure::Interrupted)
+            }
+            (Ok(BlobEvent::Error(error)), _) => Err(ExportFailure::Retryable(error.to_string())),
+            (Ok(event), _) => Err(ExportFailure::Retryable(format!(
+                "unexpected hidden artifact event: {}",
+                event.label()
+            ))),
+            (Err(event), _) => Err(ExportFailure::Retryable(format!(
+                "unexpected hidden artifact event: {}",
+                event.label()
+            ))),
+        }
+    }
 }
 
 /// Writes the crate metadata, every entry from its source and the report into the archive. A
@@ -91,16 +193,33 @@ pub(super) struct WriteArchiveOperation {
     step: WriteStep,
 }
 
-type WriteTurn = Result<Next<()>, ExportFailure>;
-
-fn lost_writer() -> ExportFailure {
-    ExportFailure::Retryable("the archive writer is gone".to_string())
+#[derive(Debug, PartialEq)]
+enum WriteStep {
+    Metadata,
+    Open,
+    Stream,
+    Report,
+    Close,
+    Stopped,
 }
 
-fn stream_status(corrupt: bool) -> OpenStatus {
-    match corrupt {
-        true => OpenStatus::Corrupt,
-        false => OpenStatus::Offline,
+type WriteTurn = Result<Next<()>, ExportFailure>;
+
+impl Operation for WriteArchiveOperation {
+    type Output = ();
+    type Error = ExportFailure;
+
+    fn first(&mut self) -> WriteTurn {
+        let metadata = std::mem::take(&mut self.metadata);
+        self.write_whole(METADATA_PATH, metadata)
+    }
+
+    fn next(&mut self, result: IoResult) -> WriteTurn {
+        let turn = self.advance(result);
+        if turn.is_err() {
+            self.zip = None;
+        }
+        turn
     }
 }
 
@@ -266,41 +385,50 @@ impl WriteArchiveOperation {
     }
 }
 
-impl Operation for WriteArchiveOperation {
-    type Output = ();
-    type Error = ExportFailure;
-
-    fn first(&mut self) -> WriteTurn {
-        let metadata = std::mem::take(&mut self.metadata);
-        self.write_whole(METADATA_PATH, metadata)
-    }
-
-    fn next(&mut self, result: IoResult) -> WriteTurn {
-        let turn = self.advance(result);
-        if turn.is_err() {
-            self.zip = None;
-        }
-        turn
-    }
-}
-
+/// The archive parts an export writes, in entry order after sorting by path.
 #[derive(Debug, PartialEq)]
-enum AssembleStep {
-    Open,
-    Group,
-    Discard(ExportFailure),
+struct ArchiveParts {
+    metadata: Vec<u8>,
+    entries: Vec<PlannedEntry>,
+    report: Option<Vec<u8>>,
+    snapshot_ms: u64,
 }
 
-/// Spools the archive into a hidden blob of the job and returns it as the export's artifact.
-#[derive(Debug, PartialEq)]
-pub(super) struct AssembleOperation {
-    run: ExportScope,
-    parts: Option<ArchiveParts>,
-    now_ms: u64,
-    step: AssembleStep,
+fn archive_parts(
+    checkpoint: &ExportCheckpoint,
+    opened: Vec<ProbedEntry>,
+) -> Result<ArchiveParts, ExportFailure> {
+    let metadata = (checkpoint.rewritten_jsonld.clone())
+        .ok_or_else(|| ExportFailure::Permanent("rewritten metadata is missing".to_string()))?;
+    let snapshot_ms = snapshot_moment(checkpoint)?;
+    let mut entries = Vec::with_capacity(opened.len());
+    for entry in opened {
+        let entity = &checkpoint.entities[entry.entity_index];
+        let path = (entity.zip_path.clone())
+            .ok_or_else(|| ExportFailure::Permanent("planned ZIP path is missing".to_string()))?;
+        let mut candidate =
+            (entity.candidates.get(entry.candidate_index).cloned()).ok_or_else(|| {
+                ExportFailure::Permanent("planned export candidate is missing".to_string())
+            })?;
+        candidate.expected_blake3 = Some(entry.hash);
+        entries.push(PlannedEntry {
+            entity_index: entry.entity_index,
+            candidate_index: entry.candidate_index,
+            path,
+            candidate,
+            expected_blake3: entry.hash,
+            modified_ms: (entry.resolved_version)
+                .map_or(snapshot_ms, |version| version.timestamp_ms()),
+        });
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(ArchiveParts {
+        metadata,
+        entries,
+        report: checkpoint.report_json.clone(),
+        snapshot_ms,
+    })
 }
-
-type AssembleTurn = Result<Next<ArtifactRef>, ExportFailure>;
 
 /// The outcome of the writer in the group's answer.
 fn writer_outcome(result: GroupResult) -> Result<Result<(), ExportFailure>, IoError> {
@@ -317,142 +445,14 @@ fn writer_outcome(result: GroupResult) -> Result<Result<(), ExportFailure>, IoEr
     }
 }
 
-impl AssembleOperation {
-    pub(super) fn new(
-        run: ExportScope,
-        checkpoint: &ExportCheckpoint,
-        opened: Vec<ProbedEntry>,
-    ) -> Result<Self, ExportFailure> {
-        Ok(Self {
-            run,
-            parts: Some(archive_parts(checkpoint, opened)?),
-            now_ms: 0,
-            step: AssembleStep::Open,
-        })
-    }
-
-    fn start_group(&mut self, zip: ZipWork, stream: aruna_core::jobs::ByteStream) -> AssembleTurn {
-        let parts = self
-            .parts
-            .take()
-            .ok_or_else(|| ExportFailure::Retryable("the archive plan is gone".to_string()))?;
-        let spec = &self.run.spec;
-        let spool = BlobEffect::SpoolHidden {
-            namespace: self.run.job_id.as_ulid(),
-            name: "rocrate.zip".to_string(),
-            created_by: spec.auth_context.user_id,
-            max_bytes: Some(spec.limits.export_artifact_bytes),
-            deadline: None,
-            blob: stream,
-        };
-        let writer = WriteArchiveOperation::new(self.run.sources(), zip, parts);
-        let writer = boxed_suboperation(writer, |result| Event::Child(ChildOutcome::new(result)));
-        self.step = AssembleStep::Group;
-        Ok(Next::Call(IoCall::Group(EffectGroup {
-            members: vec![Effect::blob(spool), Effect::SubOperation(writer)],
-            limit: 2,
-            form: GroupForm::All { deadline: None },
-        })))
-    }
-
-    fn finished(
-        &mut self,
-        spooled: GroupResult,
-        written: Result<(), ExportFailure>,
-    ) -> AssembleTurn {
-        let GroupResult::Done(event) = spooled else {
-            return Err(ExportFailure::Retryable(
-                "the artifact spool did not finish".to_string(),
-            ));
-        };
-        match (event.into_blob(), written) {
-            (
-                Ok(BlobEvent::HiddenSpooled {
-                    location,
-                    blake3,
-                    size,
-                }),
-                Ok(()),
-            ) => {
-                let retention = self.run.spec.limits.artifact_retention_ms;
-                Ok(Next::Done(ArtifactRef {
-                    location,
-                    blake3,
-                    size,
-                    expires_at_ms: self.now_ms.saturating_add(retention),
-                }))
-            }
-            (Ok(BlobEvent::HiddenSpooled { location, .. }), Err(error)) => {
-                match hidden_delete(&location) {
-                    Ok(delete) => {
-                        self.step = AssembleStep::Discard(error);
-                        Ok(Next::Call(delete))
-                    }
-                    Err(_) => Err(error),
-                }
-            }
-            (Ok(BlobEvent::Error(BlobError::SizeLimitExceeded { limit })), _) => {
-                Err(ExportFailure::Permanent(format!(
-                    "assembled ZIP exceeds the {limit} byte artifact limit"
-                )))
-            }
-            (Ok(BlobEvent::Error(_)), Err(ExportFailure::Cancelled)) => {
-                Err(ExportFailure::Cancelled)
-            }
-            (Ok(BlobEvent::Error(_)), Err(ExportFailure::Interrupted)) => {
-                Err(ExportFailure::Interrupted)
-            }
-            (Ok(BlobEvent::Error(error)), _) => Err(ExportFailure::Retryable(error.to_string())),
-            (Ok(event), _) => Err(ExportFailure::Retryable(format!(
-                "unexpected hidden artifact event: {}",
-                event.label()
-            ))),
-            (Err(event), _) => Err(ExportFailure::Retryable(format!(
-                "unexpected hidden artifact event: {}",
-                event.label()
-            ))),
-        }
-    }
+fn lost_writer() -> ExportFailure {
+    ExportFailure::Retryable("the archive writer is gone".to_string())
 }
 
-impl Operation for AssembleOperation {
-    type Output = ArtifactRef;
-    type Error = ExportFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> AssembleTurn {
-        Ok(Next::Call(job_call(JobEffect::OpenZip)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AssembleTurn {
-        match std::mem::replace(&mut self.step, AssembleStep::Group) {
-            AssembleStep::Open => {
-                let event = result.event()?;
-                let Event::Job(JobEvent::ZipOpened { zip, stream }) = event else {
-                    return Err(unexpected("the opened archive", &event).into());
-                };
-                self.start_group(zip, stream)
-            }
-            AssembleStep::Group => {
-                let IoResult::Group(GroupEvent::Finished { results }) = result else {
-                    let got = result.label();
-                    let expected = "the finished artifact group";
-                    return Err(IoError::Unexpected { expected, got }.into());
-                };
-                let mut results = results.into_iter();
-                let (Some(spooled), Some(written)) = (results.next(), results.next()) else {
-                    return Err(ExportFailure::Retryable(
-                        "an artifact member is missing".to_string(),
-                    ));
-                };
-                self.finished(spooled, writer_outcome(written)?)
-            }
-            // The delete is best effort; the failure that caused it decides the outcome.
-            AssembleStep::Discard(error) => Err(error),
-        }
+fn stream_status(corrupt: bool) -> OpenStatus {
+    match corrupt {
+        true => OpenStatus::Corrupt,
+        false => OpenStatus::Offline,
     }
 }
 

@@ -35,22 +35,6 @@ use super::{
 use crate::jobs::import_listing::ListingNote;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectResult};
 
-#[derive(Debug, PartialEq)]
-enum Step {
-    Row,
-    Recover,
-    Md5(Box<ImportedObject>),
-    Noted,
-    Head,
-    Version,
-    Twin,
-    Trail,
-    Hash,
-    CopyIndex(Key),
-    Put(u64),
-    Complete,
-}
-
 /// Decides one listed object and imports it when it is new or differs. Writes and deletes in
 /// Aruna win; a failure of this object alone never ends the run.
 #[derive(Debug, PartialEq)]
@@ -72,7 +56,124 @@ pub(super) struct ImportObjectOperation {
     step: Step,
 }
 
+#[derive(Debug, PartialEq)]
+enum Step {
+    Row,
+    Recover,
+    Md5(Box<ImportedObject>),
+    Noted,
+    Head,
+    Version,
+    Twin,
+    Trail,
+    Hash,
+    CopyIndex(Key),
+    Put(u64),
+    Complete,
+}
+
 type Turn = Result<Next<Outcome>, ItemError>;
+
+impl Operation for ImportObjectOperation {
+    type Output = Outcome;
+    type Error = ItemError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn {
+        let run = self.run.clone();
+        let rule = &run.rule;
+        let object = &self.object;
+        if rule.aruna_key(&object.key).is_none() || run.backend.is_reserved(&object.key) {
+            return Ok(Next::Done(Outcome::Ignored));
+        }
+        // An empty file a write's intent names is that write's reservation, in progress.
+        if object.size == 0 && reserved(rule, run.intents.get(&object.key)) {
+            return Ok(Next::Done(Outcome::Skipped));
+        }
+        let names = (rule, run.earlier.as_slice());
+        let intents = run.intents.contains_key(&object.key);
+        if page_skip(names, &run.page, intents, object) {
+            return Ok(Next::Done(Outcome::Skipped));
+        }
+        let row = (IMPORTED_OBJECT_KEYSPACE, self.row_key.clone());
+        Ok(Next::Call(read_call([row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Complete) {
+            Step::Row => self.with_row(result),
+            Step::Recover => match result.child::<Option<Outcome>, ItemError>()?? {
+                Some(outcome) => Ok(Next::Done(outcome)),
+                None => self.place(),
+            },
+            Step::Md5(listed) => {
+                let md5 = result.child::<Option<Option<Vec<u8>>>, ItemError>()??;
+                let Some(md5) = md5 else {
+                    return self.read_head();
+                };
+                if etag_differs(self.object.etag.as_deref(), md5.as_deref()) {
+                    return self.read_head();
+                }
+                let encoded = encode(&listed)?;
+                let seen = self.stored.clone();
+                if seen.as_deref() == Some(encoded.as_slice()) {
+                    return Ok(Next::Done(Outcome::Skipped));
+                }
+                self.step = Step::Noted;
+                Ok(Next::Call(note_call(
+                    &self.run.rule,
+                    self.row_key.clone(),
+                    seen,
+                    encoded,
+                    ListingNote::default(),
+                )))
+            }
+            Step::Noted => {
+                noted(result)?;
+                Ok(Next::Done(Outcome::Skipped))
+            }
+            Step::Head => {
+                self.head = head_of(result)?;
+                match (&self.row, self.head) {
+                    (Some(row), None) => {
+                        let bucket = &self.run.rule.bucket;
+                        let version = version_row(bucket, &self.key, row.version_id)?;
+                        self.step = Step::Version;
+                        Ok(Next::Call(read_call([(BLOB_VERSIONS_KEYSPACE, version)])))
+                    }
+                    _ => self.decided(false),
+                }
+            }
+            Step::Version => {
+                let [version] = values::<1>(result)?;
+                self.decided(version.is_some())
+            }
+            Step::Twin => Ok(Next::Done(result.child::<Outcome, ItemError>()??)),
+            Step::Trail => match result.child::<bool, ItemError>()?? {
+                true => Ok(Next::Done(Outcome::Skipped)),
+                false => self.hash(),
+            },
+            Step::Hash => {
+                let hashed = super::reads::hashed_of(result, &self.object)?;
+                self.hashed(hashed)
+            }
+            Step::CopyIndex(index) => {
+                let [value] = values::<1>(result)?;
+                let index = value.filter(|value| !value.is_empty()).map(|_| index);
+                self.put(index)
+            }
+            Step::Put(size) => {
+                let put = result.child::<PutObjectResult, PutObjectError>()?;
+                self.put_ended(put, size)
+            }
+            // A failed queue write after the commit leaves the obligation for repair.
+            Step::Complete => Ok(Next::Done(Outcome::Imported)),
+        }
+    }
+}
 
 impl ImportObjectOperation {
     pub(super) fn new(
@@ -321,106 +422,5 @@ impl ImportObjectOperation {
             version_id,
             size,
         )))
-    }
-}
-
-impl Operation for ImportObjectOperation {
-    type Output = Outcome;
-    type Error = ItemError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn {
-        let run = self.run.clone();
-        let rule = &run.rule;
-        let object = &self.object;
-        if rule.aruna_key(&object.key).is_none() || run.backend.is_reserved(&object.key) {
-            return Ok(Next::Done(Outcome::Ignored));
-        }
-        // An empty file a write's intent names is that write's reservation, in progress.
-        if object.size == 0 && reserved(rule, run.intents.get(&object.key)) {
-            return Ok(Next::Done(Outcome::Skipped));
-        }
-        let names = (rule, run.earlier.as_slice());
-        let intents = run.intents.contains_key(&object.key);
-        if page_skip(names, &run.page, intents, object) {
-            return Ok(Next::Done(Outcome::Skipped));
-        }
-        let row = (IMPORTED_OBJECT_KEYSPACE, self.row_key.clone());
-        Ok(Next::Call(read_call([row])))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Complete) {
-            Step::Row => self.with_row(result),
-            Step::Recover => match result.child::<Option<Outcome>, ItemError>()?? {
-                Some(outcome) => Ok(Next::Done(outcome)),
-                None => self.place(),
-            },
-            Step::Md5(listed) => {
-                let md5 = result.child::<Option<Option<Vec<u8>>>, ItemError>()??;
-                let Some(md5) = md5 else {
-                    return self.read_head();
-                };
-                if etag_differs(self.object.etag.as_deref(), md5.as_deref()) {
-                    return self.read_head();
-                }
-                let encoded = encode(&listed)?;
-                let seen = self.stored.clone();
-                if seen.as_deref() == Some(encoded.as_slice()) {
-                    return Ok(Next::Done(Outcome::Skipped));
-                }
-                self.step = Step::Noted;
-                Ok(Next::Call(note_call(
-                    &self.run.rule,
-                    self.row_key.clone(),
-                    seen,
-                    encoded,
-                    ListingNote::default(),
-                )))
-            }
-            Step::Noted => {
-                noted(result)?;
-                Ok(Next::Done(Outcome::Skipped))
-            }
-            Step::Head => {
-                self.head = head_of(result)?;
-                match (&self.row, self.head) {
-                    (Some(row), None) => {
-                        let bucket = &self.run.rule.bucket;
-                        let version = version_row(bucket, &self.key, row.version_id)?;
-                        self.step = Step::Version;
-                        Ok(Next::Call(read_call([(BLOB_VERSIONS_KEYSPACE, version)])))
-                    }
-                    _ => self.decided(false),
-                }
-            }
-            Step::Version => {
-                let [version] = values::<1>(result)?;
-                self.decided(version.is_some())
-            }
-            Step::Twin => Ok(Next::Done(result.child::<Outcome, ItemError>()??)),
-            Step::Trail => match result.child::<bool, ItemError>()?? {
-                true => Ok(Next::Done(Outcome::Skipped)),
-                false => self.hash(),
-            },
-            Step::Hash => {
-                let hashed = super::reads::hashed_of(result, &self.object)?;
-                self.hashed(hashed)
-            }
-            Step::CopyIndex(index) => {
-                let [value] = values::<1>(result)?;
-                let index = value.filter(|value| !value.is_empty()).map(|_| index);
-                self.put(index)
-            }
-            Step::Put(size) => {
-                let put = result.child::<PutObjectResult, PutObjectError>()?;
-                self.put_ended(put, size)
-            }
-            // A failed queue write after the commit leaves the obligation for repair.
-            Step::Complete => Ok(Next::Done(Outcome::Imported)),
-        }
     }
 }

@@ -193,18 +193,6 @@ pub fn file_address(local: NodeId, file: &RunFile) -> Option<String> {
     })
 }
 
-fn denied(message: impl Into<String>) -> ContractError {
-    ContractError::Denied {
-        message: message.into(),
-    }
-}
-
-fn not_found(message: impl Into<String>) -> ContractError {
-    ContractError::NotFound {
-        message: message.into(),
-    }
-}
-
 pub(super) fn folder_entry() -> StorageEntry {
     StorageEntry {
         directory: true,
@@ -245,10 +233,6 @@ pub fn resolve(record: &WorkflowRunRecord, address: &str) -> Result<Target, Cont
     })
 }
 
-fn no_area() -> ContractError {
-    ContractError::unsupported("the run names no output bucket to keep its task files in")
-}
-
 /// Finds the group of a bucket and checks `permission` on an object path for the caller; the
 /// check is skipped for the run's own area. Answers the bucket.
 #[derive(Debug, PartialEq)]
@@ -260,31 +244,6 @@ pub struct ObjectAccessOperation {
     permission: Permission,
     check: bool,
     info: Option<BucketInfo>,
-}
-
-impl ObjectAccessOperation {
-    pub fn new(
-        auth: &AuthContext,
-        node_id: NodeId,
-        (bucket, key): (&str, &str),
-        permission: Permission,
-    ) -> Self {
-        Self {
-            auth: auth.clone(),
-            node_id,
-            bucket: bucket.to_owned(),
-            key: key.to_owned(),
-            permission,
-            check: true,
-            info: None,
-        }
-    }
-
-    /// Skips the permission check for objects the run wrote itself.
-    pub fn owned(mut self, owned: bool) -> Self {
-        self.check = !owned;
-        self
-    }
 }
 
 impl Operation for ObjectAccessOperation {
@@ -337,6 +296,31 @@ impl Operation for ObjectAccessOperation {
     }
 }
 
+impl ObjectAccessOperation {
+    pub fn new(
+        auth: &AuthContext,
+        node_id: NodeId,
+        (bucket, key): (&str, &str),
+        permission: Permission,
+    ) -> Self {
+        Self {
+            auth: auth.clone(),
+            node_id,
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
+            permission,
+            check: true,
+            info: None,
+        }
+    }
+
+    /// Skips the permission check for objects the run wrote itself.
+    pub fn owned(mut self, owned: bool) -> Self {
+        self.check = !owned;
+        self
+    }
+}
+
 pub(crate) fn bucket_answer(result: IoResult) -> Result<BucketInfo, CatalogError> {
     result.child::<BucketInfo, CatalogError>()?
 }
@@ -368,6 +352,17 @@ impl DataCall {
     }
 }
 
+/// Answers one stat, listing or chunk read of the coordinator as the run's creator.
+#[derive(Debug, PartialEq)]
+pub struct ReadDataOperation {
+    run: WorkflowRunRecord,
+    node_id: NodeId,
+    call: DataCall,
+    reported_version: Option<Ulid>,
+    entries: Vec<ListEntry>,
+    step: Option<ReadStep>,
+}
+
 #[derive(Debug, PartialEq)]
 struct ListState {
     target: Target,
@@ -395,18 +390,152 @@ enum ReadStep {
     Remote,
 }
 
-/// Answers one stat, listing or chunk read of the coordinator as the run's creator.
-#[derive(Debug, PartialEq)]
-pub struct ReadDataOperation {
-    run: WorkflowRunRecord,
-    node_id: NodeId,
-    call: DataCall,
-    reported_version: Option<Ulid>,
-    entries: Vec<ListEntry>,
-    step: Option<ReadStep>,
-}
-
 type ReadNext = Result<Next<HostRpcResult>, CatalogError>;
+
+impl Operation for ReadDataOperation {
+    type Output = HostRpcResult;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> ReadNext {
+        let raw = match resolve(&self.run, self.call.address()) {
+            Ok(target) => target,
+            Err(error) => return Self::failed(error),
+        };
+        let (pin, target) = remote::resolve_pin(&self.run, raw.clone(), self.node_id);
+        if let Some(node) = target.remote(self.node_id) {
+            let read = RemoteReadOperation::new(self.run.clone(), raw, node, self.call.clone());
+            self.step = Some(ReadStep::Remote);
+            return Ok(Next::Call(IoCall::child(read)));
+        }
+        if remote::is_link_alias(&pin, &target, self.node_id) {
+            self.reported_version = pin.version;
+            if let Some(holder) = pin.remote(self.node_id) {
+                let Some(check) = remote::link_check(&self.run, holder, &pin) else {
+                    return Self::failed(ContractError::invalid(
+                        "an object on another node is read by its exact version",
+                    ));
+                };
+                self.step = Some(ReadStep::PinRemote(target));
+                return Ok(Next::Call(check));
+            }
+            let access = ObjectAccessOperation::new(
+                &creator_auth(&self.run),
+                self.node_id,
+                (&pin.bucket, &pin.key),
+                Permission::READ,
+            )
+            .owned(pin.owned);
+            self.step = Some(ReadStep::PinAccess(pin, target));
+            return Ok(Next::Call(IoCall::child(access)));
+        }
+        self.access_target(target)
+    }
+
+    fn next(&mut self, result: IoResult) -> ReadNext {
+        match self.step.take().ok_or(IoError::Unfinished)? {
+            ReadStep::PinRemote(target) => {
+                use aruna_core::replication_protocol::BaoReadRefusal;
+                use aruna_ops_data::replication::bao_read::BaoReadError;
+                match result.child::<BaoReadOutput, BaoReadError>()? {
+                    Ok(BaoReadOutput::Authorized) => self.access_target(target),
+                    Ok(_) => Err(IoError::Unfinished.into()),
+                    Err(BaoReadError::Refused(BaoReadRefusal::NotFound))
+                        if matches!(self.call, DataCall::Stat { .. }) =>
+                    {
+                        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+                    }
+                    Err(BaoReadError::Refused(refusal)) => {
+                        Self::failed(remote::refusal_error(refusal))
+                    }
+                    Err(error) => Self::failed(ContractError::internal(error.to_string())),
+                }
+            }
+            ReadStep::PinAccess(pin, target) => match bucket_answer(result) {
+                Ok(_) if !self.run.protected && !pin.owned => {
+                    let key = aruna_core::types::Key::from(pin.bucket.as_bytes().to_vec());
+                    self.step = Some(ReadStep::PinEncrypt(pin, target));
+                    Ok(Next::Call(IoCall::Read(vec![(
+                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
+                        key,
+                    )])))
+                }
+                Ok(_) => self.head_pin(pin, target),
+                Err(CatalogError::NotFound) if matches!(self.call, DataCall::Stat { .. }) => {
+                    Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+                }
+                Err(error) => Self::failed(refusal(error, self.call.address())?),
+            },
+            ReadStep::PinEncrypt(pin, target) => {
+                let row = result.value()?;
+                let settings =
+                    aruna_core::structs::storage::encryption::BucketEncryption::from_row(
+                        row.as_deref(),
+                    )
+                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
+                if settings.is_encrypted() {
+                    return Self::failed(denied(
+                        "encrypted inputs require a protected workflow run",
+                    ));
+                }
+                self.head_pin(pin, target)
+            }
+            ReadStep::PinHead(target) => {
+                match result.child::<HeadObjectResult, HeadObjectError>()? {
+                    Ok(_) => self.access_target(target),
+                    Err(
+                        HeadObjectError::NoSuchKey
+                        | HeadObjectError::NoSuchVersion
+                        | HeadObjectError::DeleteMarker,
+                    ) if matches!(self.call, DataCall::Stat { .. }) => {
+                        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+                    }
+                    Err(
+                        HeadObjectError::NoSuchKey
+                        | HeadObjectError::NoSuchVersion
+                        | HeadObjectError::DeleteMarker,
+                    ) => Self::failed(not_found(format!("{} does not exist", self.call.address()))),
+                    Err(error) => Err(CatalogError::Storage(error.to_string())),
+                }
+            }
+            ReadStep::Access(target) => match bucket_answer(result) {
+                Ok(info) if !self.run.protected && !target.owned => {
+                    let key = aruna_core::types::Key::from(target.bucket.as_bytes().to_vec());
+                    self.step = Some(ReadStep::Encryption(target, Box::new(info)));
+                    Ok(Next::Call(IoCall::Read(vec![(
+                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
+                        key,
+                    )])))
+                }
+                Ok(info) => self.accessed(target, info),
+                Err(CatalogError::NotFound) if matches!(self.call, DataCall::Stat { .. }) => {
+                    Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+                }
+                Err(error) => Self::failed(refusal(error, self.call.address())?),
+            },
+            ReadStep::Encryption(target, info) => {
+                let row = result.value()?;
+                let settings =
+                    aruna_core::structs::storage::encryption::BucketEncryption::from_row(
+                        row.as_deref(),
+                    )
+                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
+                if settings.is_encrypted() {
+                    return Self::failed(denied(
+                        "encrypted inputs require a protected workflow run",
+                    ));
+                }
+                self.accessed(target, *info)
+            }
+            ReadStep::Head(target, info) => self.headed(target, *info, result),
+            ReadStep::Folder(target, info) => self.listed(target, *info, true, result),
+            ReadStep::List(target, info) => self.listed(target, *info, false, result),
+            ReadStep::Filter(state) => self.filtered(*state, result),
+            ReadStep::Get(target) => self.got(target, result),
+            ReadStep::Collect(object) => self.collected(*object, result),
+            ReadStep::Remote => Ok(Next::Done(result.child::<HostRpcResult, CatalogError>()??)),
+        }
+    }
+}
 
 impl ReadDataOperation {
     pub fn new(run: WorkflowRunRecord, node_id: NodeId, call: DataCall) -> Self {
@@ -823,163 +952,6 @@ impl ReadDataOperation {
     }
 }
 
-impl Operation for ReadDataOperation {
-    type Output = HostRpcResult;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> ReadNext {
-        let raw = match resolve(&self.run, self.call.address()) {
-            Ok(target) => target,
-            Err(error) => return Self::failed(error),
-        };
-        let (pin, target) = remote::resolve_pin(&self.run, raw.clone(), self.node_id);
-        if let Some(node) = target.remote(self.node_id) {
-            let read = RemoteReadOperation::new(self.run.clone(), raw, node, self.call.clone());
-            self.step = Some(ReadStep::Remote);
-            return Ok(Next::Call(IoCall::child(read)));
-        }
-        if remote::is_link_alias(&pin, &target, self.node_id) {
-            self.reported_version = pin.version;
-            if let Some(holder) = pin.remote(self.node_id) {
-                let Some(check) = remote::link_check(&self.run, holder, &pin) else {
-                    return Self::failed(ContractError::invalid(
-                        "an object on another node is read by its exact version",
-                    ));
-                };
-                self.step = Some(ReadStep::PinRemote(target));
-                return Ok(Next::Call(check));
-            }
-            let access = ObjectAccessOperation::new(
-                &creator_auth(&self.run),
-                self.node_id,
-                (&pin.bucket, &pin.key),
-                Permission::READ,
-            )
-            .owned(pin.owned);
-            self.step = Some(ReadStep::PinAccess(pin, target));
-            return Ok(Next::Call(IoCall::child(access)));
-        }
-        self.access_target(target)
-    }
-
-    fn next(&mut self, result: IoResult) -> ReadNext {
-        match self.step.take().ok_or(IoError::Unfinished)? {
-            ReadStep::PinRemote(target) => {
-                use aruna_core::replication_protocol::BaoReadRefusal;
-                use aruna_ops_data::replication::bao_read::BaoReadError;
-                match result.child::<BaoReadOutput, BaoReadError>()? {
-                    Ok(BaoReadOutput::Authorized) => self.access_target(target),
-                    Ok(_) => Err(IoError::Unfinished.into()),
-                    Err(BaoReadError::Refused(BaoReadRefusal::NotFound))
-                        if matches!(self.call, DataCall::Stat { .. }) =>
-                    {
-                        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
-                    }
-                    Err(BaoReadError::Refused(refusal)) => {
-                        Self::failed(remote::refusal_error(refusal))
-                    }
-                    Err(error) => Self::failed(ContractError::internal(error.to_string())),
-                }
-            }
-            ReadStep::PinAccess(pin, target) => match bucket_answer(result) {
-                Ok(_) if !self.run.protected && !pin.owned => {
-                    let key = aruna_core::types::Key::from(pin.bucket.as_bytes().to_vec());
-                    self.step = Some(ReadStep::PinEncrypt(pin, target));
-                    Ok(Next::Call(IoCall::Read(vec![(
-                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
-                        key,
-                    )])))
-                }
-                Ok(_) => self.head_pin(pin, target),
-                Err(CatalogError::NotFound) if matches!(self.call, DataCall::Stat { .. }) => {
-                    Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
-                }
-                Err(error) => Self::failed(refusal(error, self.call.address())?),
-            },
-            ReadStep::PinEncrypt(pin, target) => {
-                let row = result.value()?;
-                let settings =
-                    aruna_core::structs::storage::encryption::BucketEncryption::from_row(
-                        row.as_deref(),
-                    )
-                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                if settings.is_encrypted() {
-                    return Self::failed(denied(
-                        "encrypted inputs require a protected workflow run",
-                    ));
-                }
-                self.head_pin(pin, target)
-            }
-            ReadStep::PinHead(target) => {
-                match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(_) => self.access_target(target),
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) if matches!(self.call, DataCall::Stat { .. }) => {
-                        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
-                    }
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) => Self::failed(not_found(format!("{} does not exist", self.call.address()))),
-                    Err(error) => Err(CatalogError::Storage(error.to_string())),
-                }
-            }
-            ReadStep::Access(target) => match bucket_answer(result) {
-                Ok(info) if !self.run.protected && !target.owned => {
-                    let key = aruna_core::types::Key::from(target.bucket.as_bytes().to_vec());
-                    self.step = Some(ReadStep::Encryption(target, Box::new(info)));
-                    Ok(Next::Call(IoCall::Read(vec![(
-                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
-                        key,
-                    )])))
-                }
-                Ok(info) => self.accessed(target, info),
-                Err(CatalogError::NotFound) if matches!(self.call, DataCall::Stat { .. }) => {
-                    Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
-                }
-                Err(error) => Self::failed(refusal(error, self.call.address())?),
-            },
-            ReadStep::Encryption(target, info) => {
-                let row = result.value()?;
-                let settings =
-                    aruna_core::structs::storage::encryption::BucketEncryption::from_row(
-                        row.as_deref(),
-                    )
-                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                if settings.is_encrypted() {
-                    return Self::failed(denied(
-                        "encrypted inputs require a protected workflow run",
-                    ));
-                }
-                self.accessed(target, *info)
-            }
-            ReadStep::Head(target, info) => self.headed(target, *info, result),
-            ReadStep::Folder(target, info) => self.listed(target, *info, true, result),
-            ReadStep::List(target, info) => self.listed(target, *info, false, result),
-            ReadStep::Filter(state) => self.filtered(*state, result),
-            ReadStep::Get(target) => self.got(target, result),
-            ReadStep::Collect(object) => self.collected(*object, result),
-            ReadStep::Remote => Ok(Next::Done(result.child::<HostRpcResult, CatalogError>()??)),
-        }
-    }
-}
-
-/// A key as a folder prefix: empty, or ending in `/`.
-fn folder(key: &str) -> String {
-    match key.is_empty() || key.ends_with('/') {
-        true => key.to_owned(),
-        false => format!("{key}/"),
-    }
-}
-
-fn sha256_of(location: &BackendLocation) -> Option<String> {
-    location.hashes.get(HASH_SHA256).map(hex::encode)
-}
-
 /// What a write stores: bytes the coordinator uploaded, or a copy of an object of the run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteBody {
@@ -1030,6 +1002,27 @@ pub fn delivery_target(record: &WorkflowRunRecord, path: &str) -> Result<Target,
     })
 }
 
+/// Writes one object of a run as its creator: an upload's bytes into the area or a bucket the
+/// creator may write, or a delivery that copies an output below the run's output prefix.
+#[derive(Debug, PartialEq)]
+pub struct WriteObjectOperation {
+    run: WorkflowRunRecord,
+    node_id: NodeId,
+    routing: NodeRouting,
+    target: Target,
+    body: Option<WriteBody>,
+    /// The path a delivery names, recorded with the run's outputs.
+    delivered: Option<String>,
+    source: Option<BucketInfo>,
+    stream: Option<(
+        BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
+        u64,
+    )>,
+    ids: IdMint,
+    now_ms: u64,
+    step: WriteStep,
+}
+
 #[derive(Debug, PartialEq)]
 enum WriteStep {
     Target,
@@ -1059,172 +1052,7 @@ enum WriteStep {
     ),
 }
 
-/// Writes one object of a run as its creator: an upload's bytes into the area or a bucket the
-/// creator may write, or a delivery that copies an output below the run's output prefix.
-#[derive(Debug, PartialEq)]
-pub struct WriteObjectOperation {
-    run: WorkflowRunRecord,
-    node_id: NodeId,
-    routing: NodeRouting,
-    target: Target,
-    body: Option<WriteBody>,
-    /// The path a delivery names, recorded with the run's outputs.
-    delivered: Option<String>,
-    source: Option<BucketInfo>,
-    stream: Option<(
-        BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
-        u64,
-    )>,
-    ids: IdMint,
-    now_ms: u64,
-    step: WriteStep,
-}
-
 type WriteNext = Result<Next<HostRpcResult>, CatalogError>;
-
-impl WriteObjectOperation {
-    pub fn new(
-        (run, node_id): (WorkflowRunRecord, NodeId),
-        routing: NodeRouting,
-        target: Target,
-        body: WriteBody,
-    ) -> Self {
-        let body = match body {
-            WriteBody::Copy(source) => {
-                WriteBody::Copy(remote::resolve_precaptured(&run, source, node_id))
-            }
-            other => other,
-        };
-        Self {
-            run,
-            node_id,
-            routing,
-            target,
-            body: Some(body),
-            delivered: None,
-            source: None,
-            stream: None,
-            ids: IdMint::default(),
-            now_ms: 0,
-            step: WriteStep::Target,
-        }
-    }
-
-    /// Records the written object as the delivered output `path` of the run.
-    pub fn delivery(mut self, path: impl Into<String>) -> Self {
-        self.delivered = Some(path.into());
-        self
-    }
-
-    fn failed(error: ContractError) -> WriteNext {
-        Ok(Next::Done(HostRpcResult::Failed(error)))
-    }
-
-    fn access(&self, target: &Target, permission: Permission) -> IoCall {
-        IoCall::child(
-            ObjectAccessOperation::new(
-                &creator_auth(&self.run),
-                self.node_id,
-                (&target.bucket, &target.key),
-                permission,
-            )
-            .owned(target.owned),
-        )
-    }
-
-    fn config(&mut self, info: BucketInfo) -> WriteNext {
-        self.step = WriteStep::Config(Box::new(info));
-        let read = GetConfigOperation::new(self.run.realm_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn put(
-        &mut self,
-        (info, ceiling, routing, gate): (
-            BucketInfo,
-            Option<u64>,
-            RoutingSnapshot,
-            Option<GateContext>,
-        ),
-    ) -> WriteNext {
-        let (body, length) = match self.body.take().ok_or(IoError::Unfinished)? {
-            WriteBody::Bytes(bytes) => {
-                let length = bytes.len() as u64;
-                (BackendStream::once(Bytes::from(bytes)), length)
-            }
-            WriteBody::Copy(_) => self.stream.take().ok_or(IoError::Unfinished)?,
-        };
-        let version = self.ids.mint(self.now_ms);
-        let mut put = PutObjectOperation::new(PutObjectConfig {
-            user_id: self.run.created_by,
-            group_id: info.group_id,
-            realm_id: self.run.realm_id,
-            node_id: self.node_id,
-            request: PutObjectInput {
-                bucket: self.target.bucket.clone(),
-                key: self.target.key.clone(),
-                content_length: Some(length),
-                body: Some(body),
-            },
-            expected_checksums: Vec::new(),
-            checksum_type: None,
-            exists: false,
-            version_source: None,
-            preassigned_version_id: Some(version),
-            quota_ceiling: ceiling,
-            routing,
-        })
-        .with_version_origin(Some(VersionOrigin::Job {
-            run_id: self.run.run_id,
-            started_by: Some(self.run.created_by),
-        }));
-        if self.target.owned || is_run_area(&self.target.key) {
-            put = put.without_journal();
-        }
-        if let Some(gate) = gate {
-            put = put.with_gate(gate);
-        }
-        self.step = WriteStep::Put;
-        Ok(Next::Call(IoCall::child(put)))
-    }
-
-    fn written(&mut self, put: PutObjectResult) -> WriteNext {
-        let version = (!self.target.key.ends_with('/')).then_some(put.version_id);
-        let receipt = UploadReceipt {
-            address: address_of(&self.target.bucket, &self.target.key, version),
-            size: put.location.blob_size,
-            version: version.map(|v| v.to_string()),
-            sha256: sha256_of(&put.location),
-        };
-        let Some(path) = self.delivered.clone() else {
-            return Ok(Next::Done(HostRpcResult::UploadAck {
-                seq: 0,
-                receipt: Some(receipt),
-            }));
-        };
-        let version_id = put.version_id.to_string();
-        let file = RunFile {
-            name: path,
-            bucket: Some(self.target.bucket.clone()),
-            key: Some(self.target.key.clone()),
-            version_id: Some(version_id.clone()),
-            node_id: Some(self.node_id),
-            size: Some(put.location.blob_size),
-            digest: put.location.get_blake3().map(hex::encode),
-        };
-        let origin = RunOrigin {
-            bucket: self.target.bucket.clone(),
-            key: self.target.key.clone(),
-            version_id,
-        };
-        let change = RunChange::Delivered {
-            file,
-            origin: Some(origin),
-        };
-        self.step = WriteStep::Record(Box::new(receipt));
-        Ok(Next::Call(change_call(self.run.run_id, vec![change])))
-    }
-}
 
 impl Operation for WriteObjectOperation {
     type Output = HostRpcResult;
@@ -1392,4 +1220,176 @@ impl Operation for WriteObjectOperation {
             }
         }
     }
+}
+
+impl WriteObjectOperation {
+    pub fn new(
+        (run, node_id): (WorkflowRunRecord, NodeId),
+        routing: NodeRouting,
+        target: Target,
+        body: WriteBody,
+    ) -> Self {
+        let body = match body {
+            WriteBody::Copy(source) => {
+                WriteBody::Copy(remote::resolve_precaptured(&run, source, node_id))
+            }
+            other => other,
+        };
+        Self {
+            run,
+            node_id,
+            routing,
+            target,
+            body: Some(body),
+            delivered: None,
+            source: None,
+            stream: None,
+            ids: IdMint::default(),
+            now_ms: 0,
+            step: WriteStep::Target,
+        }
+    }
+
+    /// Records the written object as the delivered output `path` of the run.
+    pub fn delivery(mut self, path: impl Into<String>) -> Self {
+        self.delivered = Some(path.into());
+        self
+    }
+
+    fn failed(error: ContractError) -> WriteNext {
+        Ok(Next::Done(HostRpcResult::Failed(error)))
+    }
+
+    fn access(&self, target: &Target, permission: Permission) -> IoCall {
+        IoCall::child(
+            ObjectAccessOperation::new(
+                &creator_auth(&self.run),
+                self.node_id,
+                (&target.bucket, &target.key),
+                permission,
+            )
+            .owned(target.owned),
+        )
+    }
+
+    fn config(&mut self, info: BucketInfo) -> WriteNext {
+        self.step = WriteStep::Config(Box::new(info));
+        let read = GetConfigOperation::new(self.run.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn put(
+        &mut self,
+        (info, ceiling, routing, gate): (
+            BucketInfo,
+            Option<u64>,
+            RoutingSnapshot,
+            Option<GateContext>,
+        ),
+    ) -> WriteNext {
+        let (body, length) = match self.body.take().ok_or(IoError::Unfinished)? {
+            WriteBody::Bytes(bytes) => {
+                let length = bytes.len() as u64;
+                (BackendStream::once(Bytes::from(bytes)), length)
+            }
+            WriteBody::Copy(_) => self.stream.take().ok_or(IoError::Unfinished)?,
+        };
+        let version = self.ids.mint(self.now_ms);
+        let mut put = PutObjectOperation::new(PutObjectConfig {
+            user_id: self.run.created_by,
+            group_id: info.group_id,
+            realm_id: self.run.realm_id,
+            node_id: self.node_id,
+            request: PutObjectInput {
+                bucket: self.target.bucket.clone(),
+                key: self.target.key.clone(),
+                content_length: Some(length),
+                body: Some(body),
+            },
+            expected_checksums: Vec::new(),
+            checksum_type: None,
+            exists: false,
+            version_source: None,
+            preassigned_version_id: Some(version),
+            quota_ceiling: ceiling,
+            routing,
+        })
+        .with_version_origin(Some(VersionOrigin::Job {
+            run_id: self.run.run_id,
+            started_by: Some(self.run.created_by),
+        }));
+        if self.target.owned || is_run_area(&self.target.key) {
+            put = put.without_journal();
+        }
+        if let Some(gate) = gate {
+            put = put.with_gate(gate);
+        }
+        self.step = WriteStep::Put;
+        Ok(Next::Call(IoCall::child(put)))
+    }
+
+    fn written(&mut self, put: PutObjectResult) -> WriteNext {
+        let version = (!self.target.key.ends_with('/')).then_some(put.version_id);
+        let receipt = UploadReceipt {
+            address: address_of(&self.target.bucket, &self.target.key, version),
+            size: put.location.blob_size,
+            version: version.map(|v| v.to_string()),
+            sha256: sha256_of(&put.location),
+        };
+        let Some(path) = self.delivered.clone() else {
+            return Ok(Next::Done(HostRpcResult::UploadAck {
+                seq: 0,
+                receipt: Some(receipt),
+            }));
+        };
+        let version_id = put.version_id.to_string();
+        let file = RunFile {
+            name: path,
+            bucket: Some(self.target.bucket.clone()),
+            key: Some(self.target.key.clone()),
+            version_id: Some(version_id.clone()),
+            node_id: Some(self.node_id),
+            size: Some(put.location.blob_size),
+            digest: put.location.get_blake3().map(hex::encode),
+        };
+        let origin = RunOrigin {
+            bucket: self.target.bucket.clone(),
+            key: self.target.key.clone(),
+            version_id,
+        };
+        let change = RunChange::Delivered {
+            file,
+            origin: Some(origin),
+        };
+        self.step = WriteStep::Record(Box::new(receipt));
+        Ok(Next::Call(change_call(self.run.run_id, vec![change])))
+    }
+}
+
+fn denied(message: impl Into<String>) -> ContractError {
+    ContractError::Denied {
+        message: message.into(),
+    }
+}
+
+fn not_found(message: impl Into<String>) -> ContractError {
+    ContractError::NotFound {
+        message: message.into(),
+    }
+}
+
+fn no_area() -> ContractError {
+    ContractError::unsupported("the run names no output bucket to keep its task files in")
+}
+
+/// A key as a folder prefix: empty, or ending in `/`.
+fn folder(key: &str) -> String {
+    match key.is_empty() || key.ends_with('/') {
+        true => key.to_owned(),
+        false => format!("{key}/"),
+    }
+}
+
+fn sha256_of(location: &BackendLocation) -> Option<String> {
+    location.hashes.get(HASH_SHA256).map(hex::encode)
 }

@@ -117,16 +117,6 @@ pub struct ExternalSubmission {
     pub auth_token: Option<AuthToken>,
 }
 
-#[derive(Debug, PartialEq)]
-enum SubmitStep {
-    Config,
-    Guard(Box<RealmConfigDocument>, VecDeque<String>),
-    Labels(Box<RealmConfigDocument>),
-    Resolve(Box<RealmConfigDocument>),
-    Store(Box<(RealmConfigDocument, SubmissionRequest, RequestIdentity)>),
-    Accept,
-}
-
 /// Normalizes, authorizes and admits one external execution request.
 #[derive(Debug, PartialEq)]
 pub struct SubmitExternalOperation {
@@ -142,10 +132,78 @@ pub struct SubmitExternalOperation {
     step: SubmitStep,
 }
 
+#[derive(Debug, PartialEq)]
+enum SubmitStep {
+    Config,
+    Guard(Box<RealmConfigDocument>, VecDeque<String>),
+    Labels(Box<RealmConfigDocument>),
+    Resolve(Box<RealmConfigDocument>),
+    Store(Box<(RealmConfigDocument, SubmissionRequest, RequestIdentity)>),
+    Accept,
+}
+
 type SubmitNext = Result<Next<AcceptedSubmission>, SubmitJobError>;
 
-fn unavailable(reason: &str) -> SubmitJobError {
-    SubmitJobError::PlacementUnavailable(reason.to_string())
+impl Operation for SubmitExternalOperation {
+    type Output = AcceptedSubmission;
+    type Error = SubmitJobError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> SubmitNext {
+        let submission = &mut self.submission;
+        let bucket = submission.workspace_bucket.clone();
+        let mode = submission.workspace_mode;
+        validate_execution(&mut submission.spec, mode, bucket.as_deref())?;
+        store_workspace(&mut submission.spec, mode, bucket)
+            .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
+        self.labels = job_request::required_labels(&self.submission.spec)
+            .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
+        let read = GetConfigOperation::new(self.node()?.realm_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> SubmitNext {
+        match std::mem::replace(&mut self.step, SubmitStep::Accept) {
+            SubmitStep::Config => {
+                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+                let config = config.map_err(|_| unavailable("realm config unavailable"))?;
+                self.configured(config)
+            }
+            SubmitStep::Guard(config, buckets) => match result.child::<(), BucketGuardError>()? {
+                // Offered directories keep the write rules of their own paths.
+                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(*config, buckets),
+                Err(BucketGuardError::TableBucket(bucket)) => {
+                    Err(SubmitJobError::TableBucket(bucket))
+                }
+                Err(BucketGuardError::Storage(error)) => Err(SubmitJobError::Storage(error)),
+                Err(BucketGuardError::Conversion(error)) => Err(SubmitJobError::Conversion(error)),
+            },
+            SubmitStep::Labels(config) => {
+                let read = result.child::<Advertised, IoError>()?;
+                let read = read
+                    .map_err(SubmitJobError::from)
+                    .map_err(placement_failure)?;
+                self.labelled(*config, read)
+            }
+            SubmitStep::Resolve(config) => {
+                let resolved = result.child::<ResolvedInputs, SubmitJobError>()?;
+                self.resolved(*config, resolved.map_err(placement_failure)?)
+            }
+            SubmitStep::Store(state) => {
+                let stored = result.child::<Option<PageManifest>, PageReadError>()?;
+                let manifest = stored
+                    .map_err(|error| SubmitJobError::PlacementUnavailable(error.to_string()))?;
+                self.stored(*state, manifest)
+            }
+            SubmitStep::Accept => {
+                let accepted = result.child::<AcceptedSubmission, SubmitJobError>()?;
+                Ok(Next::Done(accepted.map_err(placement_failure)?))
+            }
+        }
+    }
 }
 
 impl SubmitExternalOperation {
@@ -347,66 +405,8 @@ impl SubmitExternalOperation {
     }
 }
 
-impl Operation for SubmitExternalOperation {
-    type Output = AcceptedSubmission;
-    type Error = SubmitJobError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> SubmitNext {
-        let submission = &mut self.submission;
-        let bucket = submission.workspace_bucket.clone();
-        let mode = submission.workspace_mode;
-        validate_execution(&mut submission.spec, mode, bucket.as_deref())?;
-        store_workspace(&mut submission.spec, mode, bucket)
-            .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
-        self.labels = job_request::required_labels(&self.submission.spec)
-            .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
-        let read = GetConfigOperation::new(self.node()?.realm_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> SubmitNext {
-        match std::mem::replace(&mut self.step, SubmitStep::Accept) {
-            SubmitStep::Config => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let config = config.map_err(|_| unavailable("realm config unavailable"))?;
-                self.configured(config)
-            }
-            SubmitStep::Guard(config, buckets) => match result.child::<(), BucketGuardError>()? {
-                // Offered directories keep the write rules of their own paths.
-                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(*config, buckets),
-                Err(BucketGuardError::TableBucket(bucket)) => {
-                    Err(SubmitJobError::TableBucket(bucket))
-                }
-                Err(BucketGuardError::Storage(error)) => Err(SubmitJobError::Storage(error)),
-                Err(BucketGuardError::Conversion(error)) => Err(SubmitJobError::Conversion(error)),
-            },
-            SubmitStep::Labels(config) => {
-                let read = result.child::<Advertised, IoError>()?;
-                let read = read
-                    .map_err(SubmitJobError::from)
-                    .map_err(placement_failure)?;
-                self.labelled(*config, read)
-            }
-            SubmitStep::Resolve(config) => {
-                let resolved = result.child::<ResolvedInputs, SubmitJobError>()?;
-                self.resolved(*config, resolved.map_err(placement_failure)?)
-            }
-            SubmitStep::Store(state) => {
-                let stored = result.child::<Option<PageManifest>, PageReadError>()?;
-                let manifest = stored
-                    .map_err(|error| SubmitJobError::PlacementUnavailable(error.to_string()))?;
-                self.stored(*state, manifest)
-            }
-            SubmitStep::Accept => {
-                let accepted = result.child::<AcceptedSubmission, SubmitJobError>()?;
-                Ok(Next::Done(accepted.map_err(placement_failure)?))
-            }
-        }
-    }
+fn unavailable(reason: &str) -> SubmitJobError {
+    SubmitJobError::PlacementUnavailable(reason.to_string())
 }
 
 #[cfg(test)]

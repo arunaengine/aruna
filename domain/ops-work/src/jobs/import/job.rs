@@ -42,6 +42,19 @@ impl From<IoError> for ImportJobError {
     }
 }
 
+/// Imports an RO-Crate archive: acquires and validates it, writes its entries one by one, creates
+/// or updates the dataset and cleans up. A failure rolls the written objects back.
+#[derive(Debug, PartialEq)]
+pub struct ImportJobOperation {
+    run: ImportRun,
+    checkpoint: ImportCheckpoint,
+    plan: Option<ImportPlan>,
+    /// Each run, a start or a resume, first needs the source's confirmation of the grant.
+    confirmed: bool,
+    now_ms: u64,
+    step: Step,
+}
+
 #[derive(Debug, PartialEq)]
 enum Step {
     Checkpoint,
@@ -61,27 +74,90 @@ enum Step {
     },
 }
 
-/// Imports an RO-Crate archive: acquires and validates it, writes its entries one by one, creates
-/// or updates the dataset and cleans up. A failure rolls the written objects back.
-#[derive(Debug, PartialEq)]
-pub struct ImportJobOperation {
-    run: ImportRun,
-    checkpoint: ImportCheckpoint,
-    plan: Option<ImportPlan>,
-    /// Each run, a start or a resume, first needs the source's confirmation of the grant.
-    confirmed: bool,
-    now_ms: u64,
-    step: Step,
-}
-
 type Turn = Result<Next<JobRunOutcome>, ImportJobError>;
 
-fn give_up(message: impl Into<String>) -> Turn {
-    Ok(Next::Done(retryable_error(message)))
-}
+impl Operation for ImportJobOperation {
+    type Output = JobRunOutcome;
+    type Error = ImportJobError;
 
-fn missing_plan() -> ImportFailure {
-    ImportFailure::Permanent("import plan is missing".to_string())
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn {
+        let read = ReadStateOperation::<ImportCheckpoint>::new(self.run.job_id);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Report) {
+            Step::Checkpoint => {
+                match result.child::<Option<ImportCheckpoint>, StateReadError>()? {
+                    Ok(stored) => self.checkpoint = stored.unwrap_or_default(),
+                    Err(error) => return give_up(error.0),
+                }
+                self.save(true)
+            }
+            Step::Plan { required } => {
+                match result.child::<Option<ImportPlan>, StateReadError>()? {
+                    Ok(None) if required => {
+                        let error = JobError::permanent("import plan is missing");
+                        Ok(Next::Done(JobRunOutcome::Failed(error)))
+                    }
+                    Ok(plan) => {
+                        self.plan = plan;
+                        self.turn()
+                    }
+                    Err(error) => give_up(error.0),
+                }
+            }
+            Step::Stops => {
+                let stops = stops_of(result)?;
+                self.stopped(stops)
+            }
+            Step::Recheck => match federated_result(result) {
+                Ok(()) => {
+                    self.step = Step::Confirm;
+                    let confirm = ConfirmSourceOperation::new(&self.run.spec, SOURCE_TIMEOUT);
+                    Ok(Next::Call(IoCall::child(confirm)))
+                }
+                Err(failure) => self.failed(failure),
+            },
+            // A refusal fails the job; an unreachable source waits for the next pull or push.
+            Step::Confirm => {
+                let confirmed = (result.child::<(), ImportError>()?).map_err(|error| match error {
+                    ImportError::Storage(error) => ImportFailure::Retryable(error),
+                    ImportError::Unreachable(_) => ImportFailure::Deferred(error.to_string()),
+                    error => ImportFailure::Permanent(error.to_string()),
+                });
+                self.settled(confirmed)
+            }
+            Step::Phase => {
+                let outcome = self.phase_done(result);
+                self.settled(outcome)
+            }
+            Step::Rows(unreached) => match result.child::<(), ImportFailure>()? {
+                Ok(()) => match unreached {
+                    Some(message) => self.mark(Unreached::WriteFailed(message)),
+                    None => self.clean_up(),
+                },
+                Err(failure) => give_up(failure_message(failure)),
+            },
+            Step::Marked => match result.child::<(), ImportFailure>()? {
+                Ok(()) => self.clean_up(),
+                Err(failure) => give_up(failure_message(failure)),
+            },
+            Step::Report => {
+                reported(result)?;
+                self.save(false)
+            }
+            Step::Saved { resumed } => match result.child::<(), JobMutationError>()? {
+                Ok(()) if resumed => self.resume(),
+                Ok(()) => self.turn(),
+                Err(error) => give_up(error.to_string()),
+            },
+        }
+    }
 }
 
 impl ImportJobOperation {
@@ -282,88 +358,12 @@ impl ImportJobOperation {
     }
 }
 
-impl Operation for ImportJobOperation {
-    type Output = JobRunOutcome;
-    type Error = ImportJobError;
+fn give_up(message: impl Into<String>) -> Turn {
+    Ok(Next::Done(retryable_error(message)))
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn {
-        let read = ReadStateOperation::<ImportCheckpoint>::new(self.run.job_id);
-        Ok(Next::Call(IoCall::child(read)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Report) {
-            Step::Checkpoint => {
-                match result.child::<Option<ImportCheckpoint>, StateReadError>()? {
-                    Ok(stored) => self.checkpoint = stored.unwrap_or_default(),
-                    Err(error) => return give_up(error.0),
-                }
-                self.save(true)
-            }
-            Step::Plan { required } => {
-                match result.child::<Option<ImportPlan>, StateReadError>()? {
-                    Ok(None) if required => {
-                        let error = JobError::permanent("import plan is missing");
-                        Ok(Next::Done(JobRunOutcome::Failed(error)))
-                    }
-                    Ok(plan) => {
-                        self.plan = plan;
-                        self.turn()
-                    }
-                    Err(error) => give_up(error.0),
-                }
-            }
-            Step::Stops => {
-                let stops = stops_of(result)?;
-                self.stopped(stops)
-            }
-            Step::Recheck => match federated_result(result) {
-                Ok(()) => {
-                    self.step = Step::Confirm;
-                    let confirm = ConfirmSourceOperation::new(&self.run.spec, SOURCE_TIMEOUT);
-                    Ok(Next::Call(IoCall::child(confirm)))
-                }
-                Err(failure) => self.failed(failure),
-            },
-            // A refusal fails the job; an unreachable source waits for the next pull or push.
-            Step::Confirm => {
-                let confirmed = (result.child::<(), ImportError>()?).map_err(|error| match error {
-                    ImportError::Storage(error) => ImportFailure::Retryable(error),
-                    ImportError::Unreachable(_) => ImportFailure::Deferred(error.to_string()),
-                    error => ImportFailure::Permanent(error.to_string()),
-                });
-                self.settled(confirmed)
-            }
-            Step::Phase => {
-                let outcome = self.phase_done(result);
-                self.settled(outcome)
-            }
-            Step::Rows(unreached) => match result.child::<(), ImportFailure>()? {
-                Ok(()) => match unreached {
-                    Some(message) => self.mark(Unreached::WriteFailed(message)),
-                    None => self.clean_up(),
-                },
-                Err(failure) => give_up(failure_message(failure)),
-            },
-            Step::Marked => match result.child::<(), ImportFailure>()? {
-                Ok(()) => self.clean_up(),
-                Err(failure) => give_up(failure_message(failure)),
-            },
-            Step::Report => {
-                reported(result)?;
-                self.save(false)
-            }
-            Step::Saved { resumed } => match result.child::<(), JobMutationError>()? {
-                Ok(()) if resumed => self.resume(),
-                Ok(()) => self.turn(),
-                Err(error) => give_up(error.to_string()),
-            },
-        }
-    }
+fn missing_plan() -> ImportFailure {
+    ImportFailure::Permanent("import plan is missing".to_string())
 }
 
 #[cfg(test)]

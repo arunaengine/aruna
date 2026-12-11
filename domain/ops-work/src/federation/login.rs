@@ -77,36 +77,6 @@ pub struct IssueHandoffOperation {
     ids: IdMint,
 }
 
-impl IssueHandoffOperation {
-    pub fn new(config: IssueHandoffConfig) -> Self {
-        Self {
-            config,
-            ids: IdMint::default(),
-        }
-    }
-
-    /// Signs the handoff with the name of the read user; a missing user signs without one.
-    fn sign(&mut self, user: Option<User>) -> Result<Signed<LoginHandoff>, IssueHandoffError> {
-        let name = match user {
-            Some(user) if user.is_deactivated() => return Err(IssueHandoffError::Deactivated),
-            Some(user) => Some(user.name).filter(|name| !name.is_empty()),
-            None => None,
-        };
-        let handoff_id = self.ids.mint(self.config.now.saturating_mul(1000));
-        let config = &self.config;
-        let handoff = LoginHandoff::new(
-            config.auth_context.realm_id,
-            config.auth_context.user_id,
-            &config.descriptor,
-            config.nonce.clone(),
-            name,
-            config.now,
-            handoff_id,
-        )?;
-        Ok(Signed::sign(handoff, &config.node_capabilities)?)
-    }
-}
-
 impl Operation for IssueHandoffOperation {
     type Output = Signed<LoginHandoff>;
     type Error = IssueHandoffError;
@@ -137,6 +107,36 @@ impl Operation for IssueHandoffOperation {
             .transpose()
             .map_err(|error| IssueHandoffError::Read(error.into()))?;
         self.sign(user).map(Next::Done)
+    }
+}
+
+impl IssueHandoffOperation {
+    pub fn new(config: IssueHandoffConfig) -> Self {
+        Self {
+            config,
+            ids: IdMint::default(),
+        }
+    }
+
+    /// Signs the handoff with the name of the read user; a missing user signs without one.
+    fn sign(&mut self, user: Option<User>) -> Result<Signed<LoginHandoff>, IssueHandoffError> {
+        let name = match user {
+            Some(user) if user.is_deactivated() => return Err(IssueHandoffError::Deactivated),
+            Some(user) => Some(user.name).filter(|name| !name.is_empty()),
+            None => None,
+        };
+        let handoff_id = self.ids.mint(self.config.now.saturating_mul(1000));
+        let config = &self.config;
+        let handoff = LoginHandoff::new(
+            config.auth_context.realm_id,
+            config.auth_context.user_id,
+            &config.descriptor,
+            config.nonce.clone(),
+            name,
+            config.now,
+            handoff_id,
+        )?;
+        Ok(Signed::sign(handoff, &config.node_capabilities)?)
     }
 }
 
@@ -174,6 +174,16 @@ pub enum FederatedLoginError {
 
 super::io_failure!(FederatedLoginError);
 
+/// Admits a login handoff against the current settings and opens an 8 hour federated session,
+/// for the local account the login is linked to when that link resolves unambiguously.
+#[derive(Debug, PartialEq)]
+pub struct FederatedLoginOperation {
+    config: FederatedLoginConfig,
+    phase: LoginPhase,
+    /// The realm config read at admission, for the cutoff checks of the session ids.
+    realm: Option<RealmConfigDocument>,
+}
+
 #[derive(Debug, PartialEq)]
 enum LoginPhase {
     Config,
@@ -184,14 +194,40 @@ enum LoginPhase {
 
 type LoginTurn = Result<Next<CreatedSession>, FederatedLoginError>;
 
-/// Admits a login handoff against the current settings and opens an 8 hour federated session,
-/// for the local account the login is linked to when that link resolves unambiguously.
-#[derive(Debug, PartialEq)]
-pub struct FederatedLoginOperation {
-    config: FederatedLoginConfig,
-    phase: LoginPhase,
-    /// The realm config read at admission, for the cutoff checks of the session ids.
-    realm: Option<RealmConfigDocument>,
+impl Operation for FederatedLoginOperation {
+    type Output = CreatedSession;
+    type Error = FederatedLoginError;
+
+    fn first(&mut self) -> LoginTurn {
+        let target = DocumentTarget::RealmConfig {
+            realm_id: self.config.realm_id,
+        };
+        Ok(Next::Call(read_row(
+            target.storage_keyspace(),
+            target.storage_key(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> LoginTurn {
+        match std::mem::replace(&mut self.phase, LoginPhase::Session) {
+            LoginPhase::Config => {
+                let [value] = values::<1>(result)?;
+                let bytes = value.ok_or(GetConfigError::DocumentNotFound)?;
+                let realm =
+                    RealmConfigDocument::from_bytes(&bytes).map_err(GetConfigError::from)?;
+                self.admit(realm)?;
+                self.phase = LoginPhase::Claims;
+                let key = alias_claims_key(&self.config.handoff.payload.user);
+                Ok(Next::Call(read_row(FEDERATION_KEYSPACE, key)))
+            }
+            LoginPhase::Claims => self.claims_read(result),
+            LoginPhase::Owner(owner) => self.owner_read(result, owner),
+            LoginPhase::Session => {
+                let created = result.child::<CreatedSession, CreateSessionError>()??;
+                Ok(Next::Done(created))
+            }
+        }
+    }
 }
 
 impl FederatedLoginOperation {
@@ -287,42 +323,6 @@ impl FederatedLoginOperation {
                 self.session(owner, Some(foreign))
             }
             _ => self.session(foreign, None),
-        }
-    }
-}
-
-impl Operation for FederatedLoginOperation {
-    type Output = CreatedSession;
-    type Error = FederatedLoginError;
-
-    fn first(&mut self) -> LoginTurn {
-        let target = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        Ok(Next::Call(read_row(
-            target.storage_keyspace(),
-            target.storage_key(),
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> LoginTurn {
-        match std::mem::replace(&mut self.phase, LoginPhase::Session) {
-            LoginPhase::Config => {
-                let [value] = values::<1>(result)?;
-                let bytes = value.ok_or(GetConfigError::DocumentNotFound)?;
-                let realm =
-                    RealmConfigDocument::from_bytes(&bytes).map_err(GetConfigError::from)?;
-                self.admit(realm)?;
-                self.phase = LoginPhase::Claims;
-                let key = alias_claims_key(&self.config.handoff.payload.user);
-                Ok(Next::Call(read_row(FEDERATION_KEYSPACE, key)))
-            }
-            LoginPhase::Claims => self.claims_read(result),
-            LoginPhase::Owner(owner) => self.owner_read(result, owner),
-            LoginPhase::Session => {
-                let created = result.child::<CreatedSession, CreateSessionError>()??;
-                Ok(Next::Done(created))
-            }
         }
     }
 }

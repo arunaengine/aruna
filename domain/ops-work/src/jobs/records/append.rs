@@ -113,6 +113,70 @@ enum AppendState {
     Clear,
 }
 
+impl Operation for AppendRecordOperation {
+    type Output = AppendOutcome;
+    type Error = RecordStoreError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            RecordStoreError::RealmConfigMissing | RecordStoreError::UnknownAlias
+        )
+    }
+
+    fn first(&mut self) -> Step {
+        self.read_config()
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        match (self.state, result) {
+            (AppendState::ReadConfig, result @ IoResult::Child(_)) => {
+                let value = result.child::<Option<Value>, JobMutationError>()?;
+                let value = value.map_err(|error| StorageError::ReadError(error.to_string()))?;
+                self.keep_view(value)?;
+                self.read_row()
+            }
+            (AppendState::ReadRow, IoResult::Values(values)) => {
+                self.keep_row(values)?;
+                self.scan_pending()
+            }
+            (AppendState::ScanPending, IoResult::Page { rows, .. }) => {
+                self.keep_pending(rows);
+                self.read_pending()
+            }
+            (AppendState::ReadPending, IoResult::Values(values)) => {
+                let rows = self.found(values);
+                self.keep_records(rows)?;
+                self.read_evidence()
+            }
+            (AppendState::ReadEvidence, IoResult::Values(values)) => {
+                let rows = self.found(values);
+                self.keep_records(rows)?;
+                self.scan_kind()
+            }
+            (AppendState::ScanKind, IoResult::Page { rows, next }) => {
+                self.scanned = self.scanned.saturating_add(rows.len());
+                self.keep_records(rows)?;
+                self.next_page(next)
+            }
+            (AppendState::Write, IoResult::Done) => self.clear_pending(),
+            (AppendState::Clear, IoResult::Done) => match self.outcome.take() {
+                Some(outcome) => Ok(Next::Done(outcome)),
+                None => Err(RecordStoreError::NotFinished),
+            },
+            (state, other) => Err(RecordStoreError::unexpected(
+                &state,
+                "a result of this step",
+                other.label(),
+            )),
+        }
+    }
+}
+
 impl AppendRecordOperation {
     pub fn new(config: AppendRecordConfig) -> Self {
         Self {
@@ -500,70 +564,6 @@ impl AppendRecordOperation {
             ),
             admission,
             admitted,
-        }
-    }
-}
-
-impl Operation for AppendRecordOperation {
-    type Output = AppendOutcome;
-    type Error = RecordStoreError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            RecordStoreError::RealmConfigMissing | RecordStoreError::UnknownAlias
-        )
-    }
-
-    fn first(&mut self) -> Step {
-        self.read_config()
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        match (self.state, result) {
-            (AppendState::ReadConfig, result @ IoResult::Child(_)) => {
-                let value = result.child::<Option<Value>, JobMutationError>()?;
-                let value = value.map_err(|error| StorageError::ReadError(error.to_string()))?;
-                self.keep_view(value)?;
-                self.read_row()
-            }
-            (AppendState::ReadRow, IoResult::Values(values)) => {
-                self.keep_row(values)?;
-                self.scan_pending()
-            }
-            (AppendState::ScanPending, IoResult::Page { rows, .. }) => {
-                self.keep_pending(rows);
-                self.read_pending()
-            }
-            (AppendState::ReadPending, IoResult::Values(values)) => {
-                let rows = self.found(values);
-                self.keep_records(rows)?;
-                self.read_evidence()
-            }
-            (AppendState::ReadEvidence, IoResult::Values(values)) => {
-                let rows = self.found(values);
-                self.keep_records(rows)?;
-                self.scan_kind()
-            }
-            (AppendState::ScanKind, IoResult::Page { rows, next }) => {
-                self.scanned = self.scanned.saturating_add(rows.len());
-                self.keep_records(rows)?;
-                self.next_page(next)
-            }
-            (AppendState::Write, IoResult::Done) => self.clear_pending(),
-            (AppendState::Clear, IoResult::Done) => match self.outcome.take() {
-                Some(outcome) => Ok(Next::Done(outcome)),
-                None => Err(RecordStoreError::NotFinished),
-            },
-            (state, other) => Err(RecordStoreError::unexpected(
-                &state,
-                "a result of this step",
-                other.label(),
-            )),
         }
     }
 }

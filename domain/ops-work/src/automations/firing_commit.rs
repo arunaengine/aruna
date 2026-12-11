@@ -78,6 +78,18 @@ pub(crate) struct FiringCommitResult {
     pub child_runs: Vec<(usize, Ulid)>,
 }
 
+/// Applies one conditional [`FiringDelta`] inside a write transaction and reconciles `active_key`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FiringCommitOperation {
+    auto_id: Ulid,
+    firing_id: Ulid,
+    delta: FiringDelta,
+    extra_writes: Vec<(KeySpace, Key, Value)>,
+    extra_deletes: Vec<(KeySpace, Key)>,
+    now_ms: u64,
+    step: TxStep,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum TxStep {
     Read,
@@ -93,16 +105,115 @@ enum TxStep {
     Delete(Box<FiringCommitResult>),
 }
 
-/// Applies one conditional [`FiringDelta`] inside a write transaction and reconciles `active_key`.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FiringCommitOperation {
-    auto_id: Ulid,
-    firing_id: Ulid,
-    delta: FiringDelta,
-    extra_writes: Vec<(KeySpace, Key, Value)>,
-    extra_deletes: Vec<(KeySpace, Key)>,
-    now_ms: u64,
-    step: TxStep,
+impl Operation for FiringCommitOperation {
+    type Output = FiringCommitResult;
+    type Error = AutomationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<FiringCommitResult>, AutomationError> {
+        self.step = TxStep::Read;
+        let mut reads = vec![(
+            AUTOMATION_RUNS_KEYSPACE,
+            firing_key(self.auto_id, self.firing_id),
+        )];
+        if matches!(self.delta, FiringDelta::Resume) {
+            reads.push((AUTOMATIONS_KEYSPACE, record_key(self.auto_id)));
+        }
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<FiringCommitResult>, AutomationError> {
+        match std::mem::replace(&mut self.step, TxStep::Read) {
+            TxStep::Read => {
+                let (bytes, auto_bytes) = if matches!(self.delta, FiringDelta::Resume) {
+                    let values = result.values()?;
+                    let firing_bytes = values
+                        .first()
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .ok_or(AutomationError::NotFound)?;
+                    let auto_bytes = values
+                        .get(1)
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .ok_or(AutomationError::NotFound)?;
+                    (firing_bytes, Some(auto_bytes))
+                } else {
+                    (result.value()?.ok_or(AutomationError::NotFound)?, None)
+                };
+                let mut firing = Firing::from_bytes(&bytes)?;
+                let (changed, claimed, child_runs) = self.apply_delta(&mut firing)?;
+                let out = FiringCommitResult {
+                    firing,
+                    changed,
+                    claimed,
+                    child_runs,
+                };
+                if let Some(auto_bytes) = auto_bytes {
+                    let auto = Automation::from_bytes(&auto_bytes)?;
+                    self.step = TxStep::CheckActive {
+                        out: Box::new(out),
+                        limit: auto.spec.scope.limits.active_firings(),
+                        active_count: 0,
+                    };
+                    return Ok(Next::Call(active_page(None)));
+                }
+                self.commit_out(out)
+            }
+            TxStep::CheckActive {
+                out,
+                limit,
+                mut active_count,
+            } => {
+                let (rows, next) = result.page()?;
+                for (key, value) in rows {
+                    let same_auto = decode_ulid(&value) == Some(self.auto_id);
+                    let same_firing = key.get(1..17).and_then(decode_ulid) == Some(self.firing_id);
+                    if same_auto && !same_firing {
+                        active_count = active_count.saturating_add(1);
+                    }
+                }
+                if let Some(after) = next {
+                    self.step = TxStep::CheckActive {
+                        out,
+                        limit,
+                        active_count,
+                    };
+                    return Ok(Next::Call(active_page(Some(after))));
+                }
+                if active_count >= limit {
+                    return Err(AutomationError::limited(
+                        "max_active_firings limit reached",
+                        ACTIVE_RETRY_SECONDS,
+                    ));
+                }
+                self.commit_out(*out)
+            }
+            TxStep::Write { out, deletes } => {
+                result.done()?;
+                if !deletes.is_empty() {
+                    self.step = TxStep::Delete(out);
+                    return Ok(Next::Call(IoCall::Delete(deletes)));
+                }
+                Ok(Next::Done(*out))
+            }
+            TxStep::Delete(out) => {
+                result.done()?;
+                Ok(Next::Done(*out))
+            }
+        }
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
 }
 
 type DeltaOutcome = (bool, bool, Vec<(usize, Ulid)>);
@@ -445,117 +556,6 @@ impl FiringCommitOperation {
             }
         }
         Ok((changed, claimed, child_runs))
-    }
-}
-
-impl Operation for FiringCommitOperation {
-    type Output = FiringCommitResult;
-    type Error = AutomationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<FiringCommitResult>, AutomationError> {
-        self.step = TxStep::Read;
-        let mut reads = vec![(
-            AUTOMATION_RUNS_KEYSPACE,
-            firing_key(self.auto_id, self.firing_id),
-        )];
-        if matches!(self.delta, FiringDelta::Resume) {
-            reads.push((AUTOMATIONS_KEYSPACE, record_key(self.auto_id)));
-        }
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<FiringCommitResult>, AutomationError> {
-        match std::mem::replace(&mut self.step, TxStep::Read) {
-            TxStep::Read => {
-                let (bytes, auto_bytes) = if matches!(self.delta, FiringDelta::Resume) {
-                    let values = result.values()?;
-                    let firing_bytes = values
-                        .first()
-                        .and_then(Option::as_ref)
-                        .cloned()
-                        .ok_or(AutomationError::NotFound)?;
-                    let auto_bytes = values
-                        .get(1)
-                        .and_then(Option::as_ref)
-                        .cloned()
-                        .ok_or(AutomationError::NotFound)?;
-                    (firing_bytes, Some(auto_bytes))
-                } else {
-                    (result.value()?.ok_or(AutomationError::NotFound)?, None)
-                };
-                let mut firing = Firing::from_bytes(&bytes)?;
-                let (changed, claimed, child_runs) = self.apply_delta(&mut firing)?;
-                let out = FiringCommitResult {
-                    firing,
-                    changed,
-                    claimed,
-                    child_runs,
-                };
-                if let Some(auto_bytes) = auto_bytes {
-                    let auto = Automation::from_bytes(&auto_bytes)?;
-                    self.step = TxStep::CheckActive {
-                        out: Box::new(out),
-                        limit: auto.spec.scope.limits.active_firings(),
-                        active_count: 0,
-                    };
-                    return Ok(Next::Call(active_page(None)));
-                }
-                self.commit_out(out)
-            }
-            TxStep::CheckActive {
-                out,
-                limit,
-                mut active_count,
-            } => {
-                let (rows, next) = result.page()?;
-                for (key, value) in rows {
-                    let same_auto = decode_ulid(&value) == Some(self.auto_id);
-                    let same_firing = key.get(1..17).and_then(decode_ulid) == Some(self.firing_id);
-                    if same_auto && !same_firing {
-                        active_count = active_count.saturating_add(1);
-                    }
-                }
-                if let Some(after) = next {
-                    self.step = TxStep::CheckActive {
-                        out,
-                        limit,
-                        active_count,
-                    };
-                    return Ok(Next::Call(active_page(Some(after))));
-                }
-                if active_count >= limit {
-                    return Err(AutomationError::limited(
-                        "max_active_firings limit reached",
-                        ACTIVE_RETRY_SECONDS,
-                    ));
-                }
-                self.commit_out(*out)
-            }
-            TxStep::Write { out, deletes } => {
-                result.done()?;
-                if !deletes.is_empty() {
-                    self.step = TxStep::Delete(out);
-                    return Ok(Next::Call(IoCall::Delete(deletes)));
-                }
-                Ok(Next::Done(*out))
-            }
-            TxStep::Delete(out) => {
-                result.done()?;
-                Ok(Next::Done(*out))
-            }
-        }
-    }
-
-    fn expected_error(error: &AutomationError) -> bool {
-        error.is_expected()
     }
 }
 
