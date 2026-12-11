@@ -47,72 +47,11 @@ pub const REBUILD_INTERVAL: Duration = Duration::from_secs(60);
 /// Pacing between the passes of a cycle that still has work to do.
 pub const WORK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The single row naming the generation readers may serve, plus the resumable
-/// state of the maintenance cycle.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct VisibilityState {
-    generation: u64,
-    ready: bool,
-    /// Fingerprint of the visible set the published generation was built from.
-    /// A pass whose fingerprint matches it publishes nothing.
-    digest: [u8; 32],
-    /// Largest effective OAI datestamp lifted above a registry timestamp because
-    /// the record was newly exposed by a visibility change.
-    max_uplift_ms: u64,
-    /// The registry walk in flight, if any.
-    pass: Option<PassState>,
-    /// Superseded generations may still hold rows; resume deleting after this key.
-    prune_after: Option<Vec<u8>>,
-    pruning: bool,
-}
+type Evaluators = std::collections::HashMap<(RealmId, GroupId), PolicyEvaluator>;
 
-/// A resumable registry walk. It compares the registry against the published
-/// generation until a difference shows up, and only then writes a new one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct PassState {
-    /// Timestamp-index cursor to resume the walk after.
-    cursor: Option<Vec<u8>>,
-    /// Fingerprint accumulated so far.
-    digest: [u8; 32],
-    /// The generation being written; `None` while the walk only compares.
-    building: Option<u64>,
-    /// Time the visible-set change was detected. Initial construction preserves
-    /// registry timestamps; later additions use this as their OAI creation time.
-    changed_at_ms: Option<u64>,
-    /// Largest uplift copied or created while building this generation.
-    max_uplift_ms: u64,
-}
+type PageTurn = Result<Next<VisiblePage>, VisibilityError>;
 
-/// What one bounded maintenance pass accomplished.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassOutcome {
-    /// Work remains; run the next pass without waiting out the idle interval.
-    Continue,
-    /// The published generation matches the registry and nothing is left to prune.
-    Idle,
-}
-
-/// Per-pass work limits, so shutdown latency stays independent of registry size. Tests
-/// shrink them to drive many passes over a small registry.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PassBounds {
-    /// Registry records per scan batch.
-    batch: usize,
-    /// Scan batches per pass.
-    batches: usize,
-    /// Index rows inspected per prune pass.
-    prune: usize,
-}
-
-impl Default for PassBounds {
-    fn default() -> Self {
-        Self {
-            batch: BUILD_BATCH,
-            batches: PASS_BATCHES,
-            prune: PRUNE_BATCH,
-        }
-    }
-}
+type PassTurn = Result<Next<PassOutcome>, VisibilityError>;
 
 #[derive(Debug, PartialEq)]
 pub enum VisibilityError {
@@ -138,6 +77,21 @@ impl From<UpdatedPageError> for VisibilityError {
     }
 }
 
+impl From<IoError> for VisibilityError {
+    fn from(error: IoError) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+/// What one bounded maintenance pass accomplished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassOutcome {
+    /// Work remains; run the next pass without waiting out the idle interval.
+    Continue,
+    /// The published generation matches the registry and nothing is left to prune.
+    Idle,
+}
+
 /// One page of anonymously visible records with the index cursor of each, so a
 /// caller stopping early can resume at exactly the record it emitted last.
 #[derive(Debug, PartialEq)]
@@ -155,145 +109,11 @@ pub struct VisiblePage {
     pub budget_hit: bool,
 }
 
-fn index_key(generation: u64, updated_at_ms: u64, document_id: Ulid) -> Key {
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(&generation.to_be_bytes());
-    bytes.extend_from_slice(&updated_at_ms.to_be_bytes());
-    bytes.extend_from_slice(&document_id.to_bytes());
-    ByteView::from(bytes)
-}
-
-fn parse_index_key(key: &[u8]) -> Result<(u64, u64, Ulid), ConversionError> {
-    if key.len() != 32 {
-        return Err(ConversionError::InvalidLength(format!(
-            "expected 32-byte visibility index key, got {}",
-            key.len()
-        )));
-    }
-    let generation = u64::from_be_bytes(key[..8].try_into()?);
-    let updated_at_ms = u64::from_be_bytes(key[8..16].try_into()?);
-    let document_id = Ulid::from_bytes(key[16..32].try_into()?);
-    Ok((generation, updated_at_ms, document_id))
-}
-
-fn index_datestamp(value: &[u8]) -> Result<u64, ConversionError> {
-    if value.len() != 8 {
-        return Err(ConversionError::InvalidLength(format!(
-            "expected 8-byte visibility datestamp, got {}",
-            value.len()
-        )));
-    }
-    Ok(u64::from_be_bytes(value.try_into()?))
-}
-
-fn state_key() -> Key {
-    ByteView::from(b"visibility".to_vec())
-}
-
-/// Whether an anonymous caller may read `record` right now. Public documents are
-/// still subject to the group's `metadata.read` request policies.
-fn record_visible(record: &MetadataRegistryRecord, evaluators: &Evaluators) -> bool {
-    if !record.public {
-        return false;
-    }
-    let request = policy_request_with(
-        &record.permission_path,
-        &Permission::READ,
-        None,
-        PolicyRequestExtras::operation("metadata.read"),
-    );
-    evaluators
-        .get(&(record.realm_id, record.group_id))
-        .is_some_and(|evaluator| evaluator.evaluate(&request).is_ok())
-}
-
-type Evaluators = std::collections::HashMap<(RealmId, GroupId), PolicyEvaluator>;
-
-fn scan_effect(start: IterStart, limit: usize) -> Effect {
-    Effect::Storage(StorageEffect::Iter {
-        key_space: VISIBILITY_INDEX_KEYSPACE,
-        prefix: None,
-        start: Some(start),
-        limit,
-        txn_id: None,
-    })
-}
-
-/// Rewrites a cursor minted against an older generation onto the current one, so
-/// a resumption token survives a rebuild without restarting the enumeration.
-fn rebase_cursor(cursor: &Key, generation: u64) -> Option<Key> {
-    let (_, updated_at_ms, document_id) = parse_index_key(cursor.as_ref()).ok()?;
-    Some(index_key(generation, updated_at_ms, document_id))
-}
-
-impl From<IoError> for VisibilityError {
-    fn from(error: IoError) -> Self {
-        Self::Storage(error.into())
-    }
-}
-
-fn state_read() -> IoCall {
-    IoCall::Read(vec![(VISIBILITY_STATE_KEYSPACE, state_key())])
-}
-
-/// The visibility state a [`state_read`] answered; an unreadable row reads as none.
-fn read_state(result: IoResult) -> Result<Option<VisibilityState>, VisibilityError> {
-    let value = result.value()?;
-    Ok(value.and_then(|value| postcard::from_bytes::<VisibilityState>(value.as_ref()).ok()))
-}
-
-fn state_write(state: &VisibilityState) -> Result<IoCall, VisibilityError> {
-    let value: Value = postcard::to_allocvec(state)
-        .map_err(|error| StorageReadError::Conversion(ConversionError::PostcardError(error)))?
-        .into();
-    let row = (VISIBILITY_STATE_KEYSPACE, state_key(), value);
-    Ok(IoCall::Write(vec![row]))
-}
-
-fn index_row(generation: u64, updated_at_ms: u64, document_id: Ulid) -> (&'static str, Key) {
-    let key = index_key(generation, updated_at_ms, document_id);
-    (VISIBILITY_INDEX_KEYSPACE, key)
-}
-
-fn datestamp_value(value: Option<Value>) -> Result<Option<u64>, VisibilityError> {
-    let datestamp = value
-        .map(|value| index_datestamp(value.as_ref()))
-        .transpose();
-    Ok(datestamp.map_err(StorageReadError::Conversion)?)
-}
-
-fn scan_call(start: IterStart, limit: usize) -> IoCall {
-    IoCall::Effect(Box::new(scan_effect(start, limit)))
-}
-
-fn scanned(result: IoResult) -> Result<PageRows, VisibilityError> {
-    Ok(parse_storage_scan(result.event()?)?)
-}
-
-fn evaluators_call(records: &[MetadataRegistryRecord]) -> IoCall {
-    let scopes = records
-        .iter()
-        .map(|record| (record.realm_id, record.group_id));
-    IoCall::child(PolicyBulkOperation::new(scopes))
-}
-
-/// The evaluators of an [`evaluators_call`]; a failed load fails closed.
-fn evaluators(result: IoResult) -> Result<Evaluators, VisibilityError> {
-    let loaded = result.child::<Evaluators, PolicyEnforcementError>()?;
-    loaded.map_err(|_| VisibilityError::Unavailable)
-}
-
 /// Whether an anonymous caller may read one record right now, for the read-by-id path that
 /// does not go through the index.
 #[derive(Debug, PartialEq)]
 pub struct AnonReadableOperation {
     record: MetadataRegistryRecord,
-}
-
-impl AnonReadableOperation {
-    pub fn new(record: MetadataRegistryRecord) -> Self {
-        Self { record }
-    }
 }
 
 impl Operation for AnonReadableOperation {
@@ -315,6 +135,12 @@ impl Operation for AnonReadableOperation {
     }
 }
 
+impl AnonReadableOperation {
+    pub fn new(record: MetadataRegistryRecord) -> Self {
+        Self { record }
+    }
+}
+
 /// Effective OAI datestamp for a currently published record. A missing row means the
 /// visibility generation has not yet caught up, so GetRecord must fail closed rather than
 /// expose an old datestamp that an incremental harvest cannot find.
@@ -322,15 +148,6 @@ impl Operation for AnonReadableOperation {
 pub struct EffectiveDatestampOperation {
     record: MetadataRegistryRecord,
     state_read: bool,
-}
-
-impl EffectiveDatestampOperation {
-    pub fn new(record: MetadataRegistryRecord) -> Self {
-        Self {
-            record,
-            state_read: false,
-        }
-    }
 }
 
 impl Operation for EffectiveDatestampOperation {
@@ -358,12 +175,13 @@ impl Operation for EffectiveDatestampOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum PageStage {
-    State,
-    Scan,
-    Record(Key, u64),
-    Admit,
+impl EffectiveDatestampOperation {
+    pub fn new(record: MetadataRegistryRecord) -> Self {
+        Self {
+            record,
+            state_read: false,
+        }
+    }
 }
 
 /// Pages anonymously visible records in `[from_ms, until_ms]` after `after`. Fails closed: no
@@ -389,7 +207,82 @@ pub struct VisiblePageOperation {
     stage: PageStage,
 }
 
-type PageTurn = Result<Next<VisiblePage>, VisibilityError>;
+#[derive(Debug, PartialEq)]
+enum PageStage {
+    State,
+    Scan,
+    Record(Key, u64),
+    Admit,
+}
+
+impl Operation for VisiblePageOperation {
+    type Output = VisiblePage;
+    type Error = VisibilityError;
+
+    fn first(&mut self) -> PageTurn {
+        Ok(Next::Call(state_read()))
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn {
+        match std::mem::replace(&mut self.stage, PageStage::Scan) {
+            PageStage::State => {
+                let state = read_state(result)?.ok_or(VisibilityError::Unavailable)?;
+                if !state.ready {
+                    return Err(VisibilityError::Unavailable);
+                }
+                self.generation = state.generation;
+                let from_ms = self.window.0;
+                let scan_from_ms = if from_ms <= state.max_uplift_ms {
+                    0
+                } else {
+                    from_ms
+                };
+                let rebased =
+                    (self.after.as_ref()).and_then(|key| rebase_cursor(key, state.generation));
+                self.start = Some(match rebased {
+                    Some(cursor) => IterStart::After(cursor),
+                    None => IterStart::At(index_key(state.generation, scan_from_ms, Ulid::nil())),
+                });
+                self.scan()
+            }
+            PageStage::Scan => {
+                let (batch, next) = scanned(result)?;
+                if batch.is_empty() {
+                    self.more = false;
+                    return self.end();
+                }
+                self.batch = batch.into();
+                self.next = next;
+                self.rows()
+            }
+            PageStage::Record(key, effective_ms) => {
+                let record =
+                    result.child::<Option<MetadataRegistryRecord>, StorageReadError>()??;
+                let (_, updated_at_ms, _) =
+                    parse_index_key(key.as_ref()).map_err(StorageReadError::Conversion)?;
+                if let Some(mut record) =
+                    record.filter(|record| record.updated_at_ms == updated_at_ms)
+                {
+                    record.updated_at_ms = effective_ms;
+                    self.pending.push((key, record));
+                }
+                if let Some(turn) = self.checked() {
+                    return turn;
+                }
+                self.rows()
+            }
+            PageStage::Admit => {
+                let evaluators = evaluators(result)?;
+                let pending = std::mem::take(&mut self.pending);
+                let visible = pending
+                    .into_iter()
+                    .filter(|(_, record)| record_visible(record, &evaluators));
+                self.entries.extend(visible);
+                self.admitted()
+            }
+        }
+    }
+}
 
 impl VisiblePageOperation {
     pub fn new((from_ms, until_ms): (u64, u64), after: Option<Key>, limit: usize) -> Self {
@@ -523,96 +416,12 @@ impl VisiblePageOperation {
     }
 }
 
-impl Operation for VisiblePageOperation {
-    type Output = VisiblePage;
-    type Error = VisibilityError;
-
-    fn first(&mut self) -> PageTurn {
-        Ok(Next::Call(state_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> PageTurn {
-        match std::mem::replace(&mut self.stage, PageStage::Scan) {
-            PageStage::State => {
-                let state = read_state(result)?.ok_or(VisibilityError::Unavailable)?;
-                if !state.ready {
-                    return Err(VisibilityError::Unavailable);
-                }
-                self.generation = state.generation;
-                let from_ms = self.window.0;
-                let scan_from_ms = if from_ms <= state.max_uplift_ms {
-                    0
-                } else {
-                    from_ms
-                };
-                let rebased =
-                    (self.after.as_ref()).and_then(|key| rebase_cursor(key, state.generation));
-                self.start = Some(match rebased {
-                    Some(cursor) => IterStart::After(cursor),
-                    None => IterStart::At(index_key(state.generation, scan_from_ms, Ulid::nil())),
-                });
-                self.scan()
-            }
-            PageStage::Scan => {
-                let (batch, next) = scanned(result)?;
-                if batch.is_empty() {
-                    self.more = false;
-                    return self.end();
-                }
-                self.batch = batch.into();
-                self.next = next;
-                self.rows()
-            }
-            PageStage::Record(key, effective_ms) => {
-                let record =
-                    result.child::<Option<MetadataRegistryRecord>, StorageReadError>()??;
-                let (_, updated_at_ms, _) =
-                    parse_index_key(key.as_ref()).map_err(StorageReadError::Conversion)?;
-                if let Some(mut record) =
-                    record.filter(|record| record.updated_at_ms == updated_at_ms)
-                {
-                    record.updated_at_ms = effective_ms;
-                    self.pending.push((key, record));
-                }
-                if let Some(turn) = self.checked() {
-                    return turn;
-                }
-                self.rows()
-            }
-            PageStage::Admit => {
-                let evaluators = evaluators(result)?;
-                let pending = std::mem::take(&mut self.pending);
-                let visible = pending
-                    .into_iter()
-                    .filter(|(_, record)| record_visible(record, &evaluators));
-                self.entries.extend(visible);
-                self.admitted()
-            }
-        }
-    }
-}
-
 /// The datestamp of the oldest anonymously visible record, for `earliestDatestamp`. Follows
 /// continuations so denied leading candidates do not report an empty repository, and fails
 /// closed once the walk budget is spent.
 #[derive(Debug, PartialEq, Default)]
 pub struct EarliestVisibleOperation {
     pages: usize,
-}
-
-impl EarliestVisibleOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn page(&mut self, after: Option<Key>) -> Result<Next<Option<u64>>, VisibilityError> {
-        if self.pages == EARLIEST_PAGES {
-            return Err(VisibilityError::Unavailable);
-        }
-        self.pages += 1;
-        let page = VisiblePageOperation::new((0, u64::MAX), after, 1);
-        Ok(Next::Call(IoCall::child(page)))
-    }
 }
 
 impl Operation for EarliestVisibleOperation {
@@ -635,15 +444,33 @@ impl Operation for EarliestVisibleOperation {
     }
 }
 
-/// Folds one visible record into a pass fingerprint. XOR keeps the fold order-independent
-/// and resumable, so a pass can persist it and continue later.
-fn fold_visible(digest: &mut [u8; 32], updated_at_ms: u64, document_id: Ulid) {
-    let mut bytes = [0u8; 24];
-    bytes[..8].copy_from_slice(&updated_at_ms.to_be_bytes());
-    bytes[8..].copy_from_slice(&document_id.to_bytes());
-    for (slot, byte) in digest.iter_mut().zip(blake3::hash(&bytes).as_bytes()) {
-        *slot ^= byte;
+impl EarliestVisibleOperation {
+    pub fn new() -> Self {
+        Self::default()
     }
+
+    fn page(&mut self, after: Option<Key>) -> Result<Next<Option<u64>>, VisibilityError> {
+        if self.pages == EARLIEST_PAGES {
+            return Err(VisibilityError::Unavailable);
+        }
+        self.pages += 1;
+        let page = VisiblePageOperation::new((0, u64::MAX), after, 1);
+        Ok(Next::Call(IoCall::child(page)))
+    }
+}
+
+/// One bounded step of index maintenance. A cycle writes a new generation only once the
+/// visible set differs, so a steady-state pass rewrites nothing; a persisted cursor keeps
+/// the walk bounded.
+#[derive(Debug, PartialEq)]
+pub struct VisibilityPassOperation {
+    bounds: PassBounds,
+    state: VisibilityState,
+    pass: Option<PassState>,
+    batches: usize,
+    next_after: Option<Key>,
+    now_ms: u64,
+    stage: PassStage,
 }
 
 #[derive(Debug, PartialEq)]
@@ -661,34 +488,104 @@ enum PassStage {
     Pruned(Option<Key>),
 }
 
-/// The per-group policy loads of one page after its bulk load failed.
-#[derive(Debug, PartialEq)]
-struct GroupLoads {
-    records: Vec<MetadataRegistryRecord>,
-    scopes: std::collections::VecDeque<(RealmId, GroupId)>,
-    loading: (RealmId, GroupId),
-    evaluators: Evaluators,
-}
+impl Operation for VisibilityPassOperation {
+    type Output = PassOutcome;
+    type Error = VisibilityError;
 
-/// One bounded step of index maintenance. A cycle writes a new generation only once the
-/// visible set differs, so a steady-state pass rewrites nothing; a persisted cursor keeps
-/// the walk bounded.
-#[derive(Debug, PartialEq)]
-pub struct VisibilityPassOperation {
-    bounds: PassBounds,
-    state: VisibilityState,
-    pass: Option<PassState>,
-    batches: usize,
-    next_after: Option<Key>,
-    now_ms: u64,
-    stage: PassStage,
-}
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 
-type PassTurn = Result<Next<PassOutcome>, VisibilityError>;
+    fn first(&mut self) -> PassTurn {
+        Ok(Next::Call(state_read()))
+    }
 
-impl Default for VisibilityPassOperation {
-    fn default() -> Self {
-        Self::bounded(PassBounds::default())
+    fn next(&mut self, result: IoResult) -> PassTurn {
+        match std::mem::replace(&mut self.stage, PassStage::Written) {
+            PassStage::State => {
+                self.state = read_state(result)?.unwrap_or_default();
+                if self.state.pruning {
+                    let start = match self.state.prune_after.clone() {
+                        Some(cursor) => IterStart::After(Key::from(cursor)),
+                        None => IterStart::At(index_key(0, 0, Ulid::nil())),
+                    };
+                    self.stage = PassStage::PruneScan;
+                    return Ok(Next::Call(scan_call(start, self.bounds.prune)));
+                }
+                let state = &self.state;
+                self.pass = Some(state.pass.clone().unwrap_or_else(|| PassState {
+                    cursor: None,
+                    digest: [0u8; 32],
+                    // Nothing is published yet, so there is nothing to compare against.
+                    building: (!state.ready).then_some(state.generation + 1),
+                    changed_at_ms: None,
+                    max_uplift_ms: 0,
+                }));
+                self.page()
+            }
+            PassStage::Page => {
+                let page = result.child::<UpdatedRecordsPage, UpdatedPageError>()??;
+                self.next_after = page.next_after;
+                self.stage = PassStage::Evaluators(page.records.clone());
+                Ok(Next::Call(evaluators_call(&page.records)))
+            }
+            PassStage::Evaluators(records) => {
+                match result.child::<Evaluators, PolicyEnforcementError>()? {
+                    Ok(evaluators) => self.evaluated(records, &evaluators),
+                    Err(_) => {
+                        let mut scopes: Vec<_> = (records.iter())
+                            .map(|record| (record.realm_id, record.group_id))
+                            .collect();
+                        scopes.sort();
+                        scopes.dedup();
+                        let loads = GroupLoads {
+                            records,
+                            scopes: scopes.into(),
+                            loading: (RealmId::from_bytes([0; 32]), GroupId::nil()),
+                            evaluators: Evaluators::new(),
+                        };
+                        self.load_group(loads)
+                    }
+                }
+            }
+            PassStage::Groups(mut loads) => {
+                if let Ok(evaluator) = result.child::<PolicyEvaluator, PolicyEnforcementError>()? {
+                    loads.evaluators.insert(loads.loading, evaluator);
+                }
+                self.load_group(*loads)
+            }
+            PassStage::Datestamps(visible) => {
+                let values = result.values()?;
+                let datestamps = (values.into_iter())
+                    .map(datestamp_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.build(visible, datestamps)
+            }
+            PassStage::Written => {
+                result.done()?;
+                self.batched()
+            }
+            PassStage::Saved(outcome) => {
+                result.done()?;
+                Ok(Next::Done(outcome))
+            }
+            PassStage::PruneScan => self.prune(result),
+            PassStage::Pruned(next) => {
+                result.done()?;
+                match next {
+                    Some(next) => self.state.prune_after = Some(next.as_ref().to_vec()),
+                    None => {
+                        self.state.pruning = false;
+                        self.state.prune_after = None;
+                    }
+                }
+                let outcome = match self.state.pruning {
+                    true => PassOutcome::Continue,
+                    false => PassOutcome::Idle,
+                };
+                self.save(outcome)
+            }
+        }
     }
 }
 
@@ -872,104 +769,9 @@ impl VisibilityPassOperation {
     }
 }
 
-impl Operation for VisibilityPassOperation {
-    type Output = PassOutcome;
-    type Error = VisibilityError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> PassTurn {
-        Ok(Next::Call(state_read()))
-    }
-
-    fn next(&mut self, result: IoResult) -> PassTurn {
-        match std::mem::replace(&mut self.stage, PassStage::Written) {
-            PassStage::State => {
-                self.state = read_state(result)?.unwrap_or_default();
-                if self.state.pruning {
-                    let start = match self.state.prune_after.clone() {
-                        Some(cursor) => IterStart::After(Key::from(cursor)),
-                        None => IterStart::At(index_key(0, 0, Ulid::nil())),
-                    };
-                    self.stage = PassStage::PruneScan;
-                    return Ok(Next::Call(scan_call(start, self.bounds.prune)));
-                }
-                let state = &self.state;
-                self.pass = Some(state.pass.clone().unwrap_or_else(|| PassState {
-                    cursor: None,
-                    digest: [0u8; 32],
-                    // Nothing is published yet, so there is nothing to compare against.
-                    building: (!state.ready).then_some(state.generation + 1),
-                    changed_at_ms: None,
-                    max_uplift_ms: 0,
-                }));
-                self.page()
-            }
-            PassStage::Page => {
-                let page = result.child::<UpdatedRecordsPage, UpdatedPageError>()??;
-                self.next_after = page.next_after;
-                self.stage = PassStage::Evaluators(page.records.clone());
-                Ok(Next::Call(evaluators_call(&page.records)))
-            }
-            PassStage::Evaluators(records) => {
-                match result.child::<Evaluators, PolicyEnforcementError>()? {
-                    Ok(evaluators) => self.evaluated(records, &evaluators),
-                    Err(_) => {
-                        let mut scopes: Vec<_> = (records.iter())
-                            .map(|record| (record.realm_id, record.group_id))
-                            .collect();
-                        scopes.sort();
-                        scopes.dedup();
-                        let loads = GroupLoads {
-                            records,
-                            scopes: scopes.into(),
-                            loading: (RealmId::from_bytes([0; 32]), GroupId::nil()),
-                            evaluators: Evaluators::new(),
-                        };
-                        self.load_group(loads)
-                    }
-                }
-            }
-            PassStage::Groups(mut loads) => {
-                if let Ok(evaluator) = result.child::<PolicyEvaluator, PolicyEnforcementError>()? {
-                    loads.evaluators.insert(loads.loading, evaluator);
-                }
-                self.load_group(*loads)
-            }
-            PassStage::Datestamps(visible) => {
-                let values = result.values()?;
-                let datestamps = (values.into_iter())
-                    .map(datestamp_value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.build(visible, datestamps)
-            }
-            PassStage::Written => {
-                result.done()?;
-                self.batched()
-            }
-            PassStage::Saved(outcome) => {
-                result.done()?;
-                Ok(Next::Done(outcome))
-            }
-            PassStage::PruneScan => self.prune(result),
-            PassStage::Pruned(next) => {
-                result.done()?;
-                match next {
-                    Some(next) => self.state.prune_after = Some(next.as_ref().to_vec()),
-                    None => {
-                        self.state.pruning = false;
-                        self.state.prune_after = None;
-                    }
-                }
-                let outcome = match self.state.pruning {
-                    true => PassOutcome::Continue,
-                    false => PassOutcome::Idle,
-                };
-                self.save(outcome)
-            }
-        }
+impl Default for VisibilityPassOperation {
+    fn default() -> Self {
+        Self::bounded(PassBounds::default())
     }
 }
 
@@ -980,18 +782,6 @@ pub struct RebuildIndexOperation {
     bounds: PassBounds,
     passes: usize,
     reading: bool,
-}
-
-impl RebuildIndexOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn pass(&mut self) -> Result<Next<u64>, VisibilityError> {
-        self.passes += 1;
-        let pass = VisibilityPassOperation::bounded(self.bounds);
-        Ok(Next::Call(IoCall::child(pass)))
-    }
 }
 
 impl Operation for RebuildIndexOperation {
@@ -1013,6 +803,216 @@ impl Operation for RebuildIndexOperation {
         }
         self.reading = true;
         Ok(Next::Call(state_read()))
+    }
+}
+
+impl RebuildIndexOperation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn pass(&mut self) -> Result<Next<u64>, VisibilityError> {
+        self.passes += 1;
+        let pass = VisibilityPassOperation::bounded(self.bounds);
+        Ok(Next::Call(IoCall::child(pass)))
+    }
+}
+
+/// The per-group policy loads of one page after its bulk load failed.
+#[derive(Debug, PartialEq)]
+struct GroupLoads {
+    records: Vec<MetadataRegistryRecord>,
+    scopes: std::collections::VecDeque<(RealmId, GroupId)>,
+    loading: (RealmId, GroupId),
+    evaluators: Evaluators,
+}
+
+/// The single row naming the generation readers may serve, plus the resumable
+/// state of the maintenance cycle.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct VisibilityState {
+    generation: u64,
+    ready: bool,
+    /// Fingerprint of the visible set the published generation was built from.
+    /// A pass whose fingerprint matches it publishes nothing.
+    digest: [u8; 32],
+    /// Largest effective OAI datestamp lifted above a registry timestamp because
+    /// the record was newly exposed by a visibility change.
+    max_uplift_ms: u64,
+    /// The registry walk in flight, if any.
+    pass: Option<PassState>,
+    /// Superseded generations may still hold rows; resume deleting after this key.
+    prune_after: Option<Vec<u8>>,
+    pruning: bool,
+}
+
+/// A resumable registry walk. It compares the registry against the published
+/// generation until a difference shows up, and only then writes a new one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PassState {
+    /// Timestamp-index cursor to resume the walk after.
+    cursor: Option<Vec<u8>>,
+    /// Fingerprint accumulated so far.
+    digest: [u8; 32],
+    /// The generation being written; `None` while the walk only compares.
+    building: Option<u64>,
+    /// Time the visible-set change was detected. Initial construction preserves
+    /// registry timestamps; later additions use this as their OAI creation time.
+    changed_at_ms: Option<u64>,
+    /// Largest uplift copied or created while building this generation.
+    max_uplift_ms: u64,
+}
+
+/// Per-pass work limits, so shutdown latency stays independent of registry size. Tests
+/// shrink them to drive many passes over a small registry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PassBounds {
+    /// Registry records per scan batch.
+    batch: usize,
+    /// Scan batches per pass.
+    batches: usize,
+    /// Index rows inspected per prune pass.
+    prune: usize,
+}
+
+impl Default for PassBounds {
+    fn default() -> Self {
+        Self {
+            batch: BUILD_BATCH,
+            batches: PASS_BATCHES,
+            prune: PRUNE_BATCH,
+        }
+    }
+}
+
+fn index_key(generation: u64, updated_at_ms: u64, document_id: Ulid) -> Key {
+    let mut bytes = Vec::with_capacity(32);
+    bytes.extend_from_slice(&generation.to_be_bytes());
+    bytes.extend_from_slice(&updated_at_ms.to_be_bytes());
+    bytes.extend_from_slice(&document_id.to_bytes());
+    ByteView::from(bytes)
+}
+
+fn parse_index_key(key: &[u8]) -> Result<(u64, u64, Ulid), ConversionError> {
+    if key.len() != 32 {
+        return Err(ConversionError::InvalidLength(format!(
+            "expected 32-byte visibility index key, got {}",
+            key.len()
+        )));
+    }
+    let generation = u64::from_be_bytes(key[..8].try_into()?);
+    let updated_at_ms = u64::from_be_bytes(key[8..16].try_into()?);
+    let document_id = Ulid::from_bytes(key[16..32].try_into()?);
+    Ok((generation, updated_at_ms, document_id))
+}
+
+fn index_datestamp(value: &[u8]) -> Result<u64, ConversionError> {
+    if value.len() != 8 {
+        return Err(ConversionError::InvalidLength(format!(
+            "expected 8-byte visibility datestamp, got {}",
+            value.len()
+        )));
+    }
+    Ok(u64::from_be_bytes(value.try_into()?))
+}
+
+fn state_key() -> Key {
+    ByteView::from(b"visibility".to_vec())
+}
+
+/// Whether an anonymous caller may read `record` right now. Public documents are
+/// still subject to the group's `metadata.read` request policies.
+fn record_visible(record: &MetadataRegistryRecord, evaluators: &Evaluators) -> bool {
+    if !record.public {
+        return false;
+    }
+    let request = policy_request_with(
+        &record.permission_path,
+        &Permission::READ,
+        None,
+        PolicyRequestExtras::operation("metadata.read"),
+    );
+    evaluators
+        .get(&(record.realm_id, record.group_id))
+        .is_some_and(|evaluator| evaluator.evaluate(&request).is_ok())
+}
+
+fn scan_effect(start: IterStart, limit: usize) -> Effect {
+    Effect::Storage(StorageEffect::Iter {
+        key_space: VISIBILITY_INDEX_KEYSPACE,
+        prefix: None,
+        start: Some(start),
+        limit,
+        txn_id: None,
+    })
+}
+
+/// Rewrites a cursor minted against an older generation onto the current one, so
+/// a resumption token survives a rebuild without restarting the enumeration.
+fn rebase_cursor(cursor: &Key, generation: u64) -> Option<Key> {
+    let (_, updated_at_ms, document_id) = parse_index_key(cursor.as_ref()).ok()?;
+    Some(index_key(generation, updated_at_ms, document_id))
+}
+
+fn state_read() -> IoCall {
+    IoCall::Read(vec![(VISIBILITY_STATE_KEYSPACE, state_key())])
+}
+
+/// The visibility state a [`state_read`] answered; an unreadable row reads as none.
+fn read_state(result: IoResult) -> Result<Option<VisibilityState>, VisibilityError> {
+    let value = result.value()?;
+    Ok(value.and_then(|value| postcard::from_bytes::<VisibilityState>(value.as_ref()).ok()))
+}
+
+fn state_write(state: &VisibilityState) -> Result<IoCall, VisibilityError> {
+    let value: Value = postcard::to_allocvec(state)
+        .map_err(|error| StorageReadError::Conversion(ConversionError::PostcardError(error)))?
+        .into();
+    let row = (VISIBILITY_STATE_KEYSPACE, state_key(), value);
+    Ok(IoCall::Write(vec![row]))
+}
+
+fn index_row(generation: u64, updated_at_ms: u64, document_id: Ulid) -> (&'static str, Key) {
+    let key = index_key(generation, updated_at_ms, document_id);
+    (VISIBILITY_INDEX_KEYSPACE, key)
+}
+
+fn datestamp_value(value: Option<Value>) -> Result<Option<u64>, VisibilityError> {
+    let datestamp = value
+        .map(|value| index_datestamp(value.as_ref()))
+        .transpose();
+    Ok(datestamp.map_err(StorageReadError::Conversion)?)
+}
+
+fn scan_call(start: IterStart, limit: usize) -> IoCall {
+    IoCall::Effect(Box::new(scan_effect(start, limit)))
+}
+
+fn scanned(result: IoResult) -> Result<PageRows, VisibilityError> {
+    Ok(parse_storage_scan(result.event()?)?)
+}
+
+fn evaluators_call(records: &[MetadataRegistryRecord]) -> IoCall {
+    let scopes = records
+        .iter()
+        .map(|record| (record.realm_id, record.group_id));
+    IoCall::child(PolicyBulkOperation::new(scopes))
+}
+
+/// The evaluators of an [`evaluators_call`]; a failed load fails closed.
+fn evaluators(result: IoResult) -> Result<Evaluators, VisibilityError> {
+    let loaded = result.child::<Evaluators, PolicyEnforcementError>()?;
+    loaded.map_err(|_| VisibilityError::Unavailable)
+}
+
+/// Folds one visible record into a pass fingerprint. XOR keeps the fold order-independent
+/// and resumable, so a pass can persist it and continue later.
+fn fold_visible(digest: &mut [u8; 32], updated_at_ms: u64, document_id: Ulid) {
+    let mut bytes = [0u8; 24];
+    bytes[..8].copy_from_slice(&updated_at_ms.to_be_bytes());
+    bytes[8..].copy_from_slice(&document_id.to_bytes());
+    for (slot, byte) in digest.iter_mut().zip(blake3::hash(&bytes).as_bytes()) {
+        *slot ^= byte;
     }
 }
 
