@@ -13,7 +13,7 @@ use aruna_core::automation::keys::{kept_key, seen_key};
 use aruna_core::automation::record::{
     Automation, KeptEvent, Lifecycle, PauseReason, RunStatus, Trigger,
 };
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::StagingSourceError;
 use aruna_core::id_mint::IdMint;
@@ -21,8 +21,10 @@ use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATIONS_KEYSPACE, EVENT_JOURNAL_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::operation::Operation;
-use aruna_core::plugin_runs::{AUTO_PENDING_ROW, SourceEvent, SourceKind};
-use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord, run_key};
+use aruna_core::plugin_runs::{AUTO_PENDING_ROW, SourceEvent, SourceKind, finished_run_key};
+use aruna_core::structs::execution::workflow_run::{
+    FinishedRun, RunState, WorkflowRunRecord, run_key,
+};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::types::{GroupId, Key};
@@ -73,7 +75,7 @@ pub struct MatchEventsOperation {
     config: Option<RealmConfigDocument>,
     autos: Vec<Automation>,
     rows: Vec<JournalRow>,
-    current_row: Option<(Vec<u8>, RowDisposition)>,
+    current_row: Option<(Vec<u8>, SourceKind, RowDisposition)>,
     matches: Vec<PendingMatch>,
     report: MatchReport,
     step: MatchStep,
@@ -303,14 +305,16 @@ impl MatchEventsOperation {
                 let Ok(run_id) = Ulid::from_string(&event.revision) else {
                     return self.next_match();
                 };
+                let (pending, ..) = self.current_row.as_ref().ok_or(IoError::Unfinished)?;
+                let finished = finished_run_key(pending);
                 self.step = MatchStep::Enrich {
                     automation_index,
                     event,
                 };
-                Ok(Next::Call(IoCall::Read(vec![(
-                    WORKFLOW_RUN_KEYSPACE,
-                    run_key(run_id),
-                )])))
+                Ok(Next::Call(IoCall::Read(vec![
+                    (WORKFLOW_RUN_KEYSPACE, run_key(run_id)),
+                    (EVENT_JOURNAL_KEYSPACE, Key::from(finished)),
+                ])))
             }
             _ => self.next_match(),
         }
@@ -402,10 +406,13 @@ impl MatchEventsOperation {
         automation_index: usize,
         event: SourceEvent,
     ) -> Result<Next<MatchReport>, AutomationError> {
-        let Some(bytes) = result.value()? else {
-            return self.next_match();
+        // The finished run row keeps the trigger fields once the run row is deleted.
+        let [live, kept] = aruna_core::rows::values::<2>(result)?;
+        let run = match (live, kept) {
+            (Some(row), _) => FinishedRun::from(&WorkflowRunRecord::from_bytes(&row)?),
+            (None, Some(kept)) => FinishedRun::from_bytes(&kept)?,
+            (None, None) => return self.next_match(),
         };
-        let run = WorkflowRunRecord::from_bytes(&bytes)?;
         let auto = &self.autos[automation_index];
         if run
             .automation
@@ -538,14 +545,16 @@ impl MatchEventsOperation {
             };
             return Ok(Next::Call(IoCall::Read(vec![(AUTOMATIONS_KEYSPACE, key)])));
         }
-        if let Some((row_key, disposition)) = self.current_row.take() {
+        if let Some((row_key, kind, disposition)) = self.current_row.take() {
             match disposition {
                 RowDisposition::Drop => {
+                    let finished = finished_run_key(&row_key);
+                    let mut drops = vec![(EVENT_JOURNAL_KEYSPACE, Key::from(row_key))];
+                    if kind == SourceKind::RunFinished {
+                        drops.push((EVENT_JOURNAL_KEYSPACE, Key::from(finished)));
+                    }
                     self.step = MatchStep::DropPending;
-                    return Ok(Next::Call(IoCall::Delete(vec![(
-                        EVENT_JOURNAL_KEYSPACE,
-                        Key::from(row_key),
-                    )])));
+                    return Ok(Next::Call(IoCall::Delete(drops)));
                 }
                 RowDisposition::Retain => {
                     self.report.deferred += 1;
@@ -559,7 +568,7 @@ impl MatchEventsOperation {
         let Some((row_key, event)) = self.rows.pop() else {
             return Ok(Next::Done(std::mem::take(&mut self.report)));
         };
-        self.current_row = Some((row_key, RowDisposition::Drop));
+        self.current_row = Some((row_key, event.kind, RowDisposition::Drop));
         for automation_index in 0..self.autos.len() {
             if Self::coarse_matches(&self.autos[automation_index], &event) {
                 self.matches.push(PendingMatch {
@@ -672,7 +681,7 @@ impl MatchEventsOperation {
     }
 
     fn retain_current(&mut self) {
-        if let Some((_, disposition)) = &mut self.current_row {
+        if let Some((_, _, disposition)) = &mut self.current_row {
             *disposition = RowDisposition::Retain;
         }
     }

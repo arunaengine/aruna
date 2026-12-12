@@ -580,3 +580,85 @@ async fn advances_with_cursor() {
     assert_eq!((wrapped.scanned, wrapped.fired), (1, 1));
     assert_eq!(wrapped.next_cursor, None);
 }
+
+#[tokio::test]
+async fn deleted_run_fires() {
+    use aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE;
+    use aruna_core::plugin_runs::{AUTO_PENDING_ROW, FINISHED_RUN_ROW};
+    use aruna_core::structs::execution::workflow_run::RunFile;
+
+    use crate::workflows::runs::cancel::DeleteRunOperation;
+    use crate::workflows::runs::{ChangeRunOperation, RunChange};
+
+    let env = Env::new().await;
+    let wf_id = Ulid::from_bytes([63; 16]);
+    let mut spec = env.base_spec();
+    spec.triggers = vec![Trigger::RunFinished {
+        workflow_id: wf_id,
+        status: None,
+        applet_id: None,
+    }];
+    let auto = env.create_active(spec).await;
+    let run_id = Ulid::from_bytes([64; 16]);
+    let mut run = env.sample_run(run_id, wf_id, RunState::Running, None);
+    run.outputs.push(RunFile {
+        name: "result.csv".into(),
+        bucket: Some("out".into()),
+        key: Some("result.csv".into()),
+        version_id: None,
+        node_id: None,
+        size: Some(3),
+        digest: None,
+    });
+    env.write_row(
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_id),
+        run.to_bytes().unwrap(),
+    )
+    .await;
+    let finish = RunChange::State {
+        state: RunState::Succeeded,
+        error: None,
+    };
+    drive(ChangeRunOperation::new(run_id, vec![finish]), &env.ctx)
+        .await
+        .unwrap();
+
+    // Deleting the run from history before matching keeps its completion trigger.
+    drive(DeleteRunOperation::new(&env.owner, run_id), &env.ctx)
+        .await
+        .unwrap();
+    assert!(
+        env.read_row(WORKFLOW_RUN_KEYSPACE, &run_key(run_id))
+            .await
+            .is_none()
+    );
+    let report = drive(MatchEventsOperation::new(env.realm), &env.ctx)
+        .await
+        .unwrap();
+    assert_eq!(report.fired, 1);
+    let firings = drive(
+        super::firing_reads::ListFiringsOperation::new(
+            &env.owner,
+            (None, Some(auto.automation_id)),
+            None,
+            env.node,
+            None,
+            10,
+        ),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert!(firings.items.iter().any(|f| matches!(
+        &f.trigger,
+        TriggerPayload::RunFinished { run_id: fired, outputs, .. }
+            if *fired == run_id && outputs.len() == 1 && outputs[0].name == "result.csv"
+    )));
+    let left = env.scan_rows(EVENT_JOURNAL_KEYSPACE).await;
+    assert!(
+        !left
+            .iter()
+            .any(|(key, _)| [AUTO_PENDING_ROW, FINISHED_RUN_ROW].contains(&key[0]))
+    );
+}

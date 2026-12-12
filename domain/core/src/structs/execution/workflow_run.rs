@@ -482,6 +482,31 @@ pub struct AppletOrigin {
     pub visitor: Option<String>,
 }
 
+/// The fields of a finished run that its completion trigger reads, kept until the trigger is
+/// matched even when the run itself is deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedRun {
+    pub run_id: Ulid,
+    pub workflow_id: Ulid,
+    pub state: RunState,
+    pub outputs: Vec<RunFile>,
+    pub automation: Option<AutomationOrigin>,
+    pub applet: Option<AppletOrigin>,
+}
+
+impl From<&WorkflowRunRecord> for FinishedRun {
+    fn from(record: &WorkflowRunRecord) -> Self {
+        Self {
+            run_id: record.run_id,
+            workflow_id: record.workflow_id,
+            state: record.state,
+            outputs: record.outputs.clone(),
+            automation: record.automation.clone(),
+            applet: record.applet.clone(),
+        }
+    }
+}
+
 /// One task of a run, with the state of its newest attempt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowTaskRecord {
@@ -558,6 +583,7 @@ macro_rules! postcard_codec {
 }
 
 postcard_codec!(
+    FinishedRun,
     WorkflowTaskRecord,
     RunEventRecord,
     RunKeyRecord,

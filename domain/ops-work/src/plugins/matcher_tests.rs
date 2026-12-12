@@ -374,6 +374,20 @@ fn user_pending_dropped() {
     assert_eq!(keys.len(), 3);
     assert_eq!(keys[0], (EVENT_JOURNAL_KEYSPACE, pending.into()));
     assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(1));
+    // A finished run's trigger fields go with its automation pending row.
+    let run = SourceEvent {
+        kind: SourceKind::RunFinished,
+        ..plain_event(6)
+    };
+    let pending = journal_key(PENDING_ROW, 6, Ulid::from_parts(3, 5));
+    let mut plan = match_page((&[], false), 9, 2, vec![pending.clone()]);
+    plan.first().unwrap();
+    let values = IoResult::Values(vec![Some(run.to_bytes().unwrap().into())]);
+    let Next::Call(IoCall::Delete(keys)) = plan.next(values).unwrap() else {
+        panic!("the run's journal rows go");
+    };
+    let finished = finished_run_key(&pending);
+    assert!(keys.contains(&(EVENT_JOURNAL_KEYSPACE, finished.into())));
     // Keys that are all gone read nothing more.
     let mut empty = match_page((&[], true), 9, 2, vec![vec![PENDING_ROW, 1]]);
     assert!(matches!(empty.first(), Ok(Next::Call(IoCall::Read(_)))));

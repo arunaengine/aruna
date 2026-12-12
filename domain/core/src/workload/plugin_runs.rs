@@ -231,12 +231,13 @@ pub fn parse_queue_key(key: &[u8]) -> Option<(Ulid, Ulid)> {
 /// How long a node keeps its journal rows for replay.
 pub const JOURNAL_RETENTION_MS: u64 = 7 * 24 * 3600 * 1000;
 
-/// Row kinds of the journal keyspace: kept rows for replay, rows not matched yet, and the
-/// source-id rows that keep each source id from being journaled twice on a node.
+/// Row kinds of the journal keyspace: kept rows for replay, rows not matched yet, the source-id
+/// rows that keep each source id from being journaled twice on a node, and finished run records.
 pub const JOURNAL_ROW: u8 = b'j';
 pub const PENDING_ROW: u8 = b'u';
 pub const AUTO_PENDING_ROW: u8 = b'a';
 pub const SOURCE_ROW: u8 = b'i';
+pub const FINISHED_RUN_ROW: u8 = b'f';
 
 /// Key of the source-id row of `source`; its value is the event's anchor.
 pub fn source_key(source: &str) -> Vec<u8> {
@@ -486,6 +487,26 @@ pub fn journal_entries(
         event.anchor_ms.to_be_bytes().to_vec().into(),
     ));
     Ok(entries)
+}
+
+/// The row that keeps `run`, the encoded trigger fields of a `RunFinished` `event`, beside its
+/// automation pending row, so the matcher still reads them after the run is deleted.
+pub fn finished_run_row(event: &SourceEvent, run: Vec<u8>) -> (&'static str, ByteView, ByteView) {
+    let key = journal_key(
+        FINISHED_RUN_ROW,
+        event.journaled_ms,
+        source_suffix(&event.source),
+    );
+    (EVENT_JOURNAL_KEYSPACE, key.into(), run.into())
+}
+
+/// Key of the finished run row beside the automation pending row `pending`.
+pub fn finished_run_key(pending: &[u8]) -> Vec<u8> {
+    [
+        &[FINISHED_RUN_ROW][..],
+        pending.get(1..).unwrap_or_default(),
+    ]
+    .concat()
 }
 
 /// The journal key suffix of `source`: the event's canonical identity hashed, so it needs no
@@ -821,6 +842,8 @@ mod tests {
         assert_eq!(entries[0].1[1..], entries[1].1[1..]);
         assert_eq!(entries[0].1[1..], entries[2].1[1..]);
         assert_eq!(SourceEvent::from_bytes(&entries[0].2).unwrap(), event);
+        let finished = finished_run_row(&event, Vec::new());
+        assert_eq!(finished.1.to_vec(), finished_run_key(&entries[2].1));
         let early = journal_key(JOURNAL_ROW, 4, Ulid::from_parts(9, 9));
         assert!(early < entries[0].1.to_vec());
         let dataset = SourceEvent {
