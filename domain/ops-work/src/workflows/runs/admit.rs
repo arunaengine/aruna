@@ -454,8 +454,16 @@ impl Operation for StartRunOperation {
                 let admitted = result.child::<AdmittedRun, CatalogError>()??;
                 match admitted.created {
                     true => self.submit(admitted.record),
-                    false => Ok(Next::Done(admitted)),
+                    false => self.replayed(admitted.record),
                 }
+            }
+            AdmitStep::Reconcile => self.reconciled(result),
+            AdmitStep::Replayed => {
+                let record = super::run_answer(result)?.ok_or_else(gone)?;
+                Ok(Next::Done(AdmittedRun {
+                    record,
+                    created: false,
+                }))
             }
             AdmitStep::Submit(record) => self.attach_job(record, result),
             AdmitStep::Job(_) => {
@@ -560,14 +568,39 @@ impl StartRunOperation {
         result: IoResult,
     ) -> AdmitNext {
         match super::run_answer(result)? {
-            Some(record) if digest == self.request.digest() => Ok(Next::Done(AdmittedRun {
-                record,
-                created: false,
-            })),
+            Some(record) if digest == self.request.digest() => self.replayed(record),
             Some(_) => Err(CatalogError::Conflict(
                 "the idempotency key started another run with other values".into(),
             )),
             None => self.next_input(*view),
+        }
+    }
+
+    /// Answers a replayed run. A run interrupted before its job was attached first finds that job
+    /// by its key or queues it once, so a replay never returns a run that nothing drives.
+    fn replayed(&mut self, record: WorkflowRunRecord) -> AdmitNext {
+        if record.parent_job_id.is_some() || record.state.is_terminal() {
+            return Ok(Next::Done(AdmittedRun {
+                record,
+                created: false,
+            }));
+        }
+        let reconcile = ReconcileRunOperation::new(record.run_id, self.node, false, None).keeping();
+        self.step = AdmitStep::Reconcile;
+        Ok(Next::Call(IoCall::child(reconcile)))
+    }
+
+    /// Reads the reconciled run again; a full active job limit keeps the run and its key.
+    fn reconciled(&mut self, result: IoResult) -> AdmitNext {
+        match result.child::<ReconciledRun, CatalogError>()?? {
+            ReconciledRun::Ready { run_id, .. } => {
+                self.step = AdmitStep::Replayed;
+                Ok(Next::Call(super::read_run(run_id)))
+            }
+            ReconciledRun::Capacity => Err(CatalogError::Capacity(
+                "active job limit reached; the run is kept for a later retry".into(),
+            )),
+            ReconciledRun::Missing(_) | ReconciledRun::Deferred => Err(gone()),
         }
     }
 
@@ -1369,6 +1402,8 @@ enum AdmitStep {
         local_only: bool,
     },
     Record,
+    Reconcile,
+    Replayed,
     Submit(Box<WorkflowRunRecord>),
     Job(Box<WorkflowRunRecord>),
     Failed(CatalogError),
@@ -1457,6 +1492,11 @@ fn run_job_spec(record: &WorkflowRunRecord, owner: NodeId, now_ms: u64) -> Submi
         workspace_bucket: None,
         active_cap: record.limits.and_then(|limits| limits.active_cap),
     }
+}
+
+/// A replayed run whose job could not be found or queued yet; the request may be repeated.
+fn gone() -> CatalogError {
+    CatalogError::Unavailable("the run could not be queued yet; retry the request".into())
 }
 
 /// A bucket answer; a missing bucket makes the request invalid with `missing` as the reason.
@@ -1582,6 +1622,7 @@ pub(crate) struct ReconcileRunOperation {
     local: (NodeId, RealmId),
     cancelling: bool,
     idempotency_row: Option<Key>,
+    keep: bool,
     now_ms: u64,
     step: ReconcileStep,
 }
@@ -1598,9 +1639,16 @@ impl ReconcileRunOperation {
             local,
             cancelling,
             idempotency_row,
+            keep: false,
             now_ms: 0,
             step: ReconcileStep::ReadRun,
         }
+    }
+
+    /// Keeps the run when a full active job limit refuses its job, so a later retry queues it.
+    pub(crate) fn keeping(mut self) -> Self {
+        self.keep = true;
+        self
     }
 }
 
@@ -1721,8 +1769,8 @@ impl ReconcileRunOperation {
         Ok(Next::Call(IoCall::child(submit)))
     }
 
-    /// Attaches the submitted job. A full active job limit deletes the run, a storage, placement,
-    /// clock or range move failure defers, and any other failure marks the run failed.
+    /// Attaches the submitted job. A full active job limit deletes the run unless it is kept, a
+    /// storage, placement, clock or range move failure defers, and any other failure fails it.
     fn attach_job(
         &mut self,
         record: Box<WorkflowRunRecord>,
@@ -1735,6 +1783,9 @@ impl ReconcileRunOperation {
                     record.run_id,
                     vec![RunChange::Job(submitted.job_id)],
                 )))
+            }
+            Err(SubmitJobError::ActiveJobLimit { .. }) if self.keep => {
+                Ok(Next::Done(ReconciledRun::Capacity))
             }
             Err(SubmitJobError::ActiveJobLimit { .. }) => {
                 let mut drops = vec![

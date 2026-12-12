@@ -20,6 +20,7 @@ use aruna_core::types::KeySpace;
 use tracing::warn;
 use ulid::Ulid;
 
+use super::admit::{ReconcileRunOperation, ReconciledRun};
 use super::run::{cancel_job_call, wake_call};
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
@@ -38,6 +39,8 @@ const DELETE_ROWS: usize = 256;
 enum CancelStep {
     Access,
     Cancelling,
+    Reconcile,
+    Reread,
     Parent(Box<WorkflowRunRecord>),
     Stopped(Box<WorkflowRunRecord>),
     Tasks(Box<WorkflowRunRecord>),
@@ -76,6 +79,16 @@ impl CancelRunOperation {
         Ok(Next::Call(IoCall::child(RunTasksOperation::new(
             self.run_id,
         ))))
+    }
+
+    /// Cancels the run's job when it has one, then its children.
+    fn stop_parent(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
+        let Some(job_id) = record.parent_job_id else {
+            return self.children(record);
+        };
+        let cancel = CancelOwnedOperation::new(record.created_by, job_id, self.now_ms);
+        self.step = CancelStep::Parent(record);
+        Ok(Next::Call(IoCall::child(cancel)))
     }
 
     fn next_child(&mut self, record: Box<WorkflowRunRecord>, mut jobs: Vec<JobId>) -> CancelNext {
@@ -139,14 +152,28 @@ impl Operation for CancelRunOperation {
                 };
                 Ok(Next::Call(change_call(self.run_id, vec![change])))
             }
+            // A run interrupted before its job was attached finds that job by its key first, or
+            // ends cancelled when it never had one.
             CancelStep::Cancelling => {
                 let record = Box::new(changed(result)?);
-                let Some(job_id) = record.parent_job_id else {
-                    return self.children(record);
-                };
-                let cancel = CancelOwnedOperation::new(record.created_by, job_id, self.now_ms);
-                self.step = CancelStep::Parent(record);
-                Ok(Next::Call(IoCall::child(cancel)))
+                if record.parent_job_id.is_some() {
+                    return self.stop_parent(record);
+                }
+                let reconcile = ReconcileRunOperation::new(self.run_id, self.serving, true, None);
+                self.step = CancelStep::Reconcile;
+                Ok(Next::Call(IoCall::child(reconcile)))
+            }
+            CancelStep::Reconcile => {
+                let reconciled = result.child::<ReconciledRun, CatalogError>()??;
+                if let ReconciledRun::Missing(_) = reconciled {
+                    return Err(CatalogError::NotFound);
+                }
+                self.step = CancelStep::Reread;
+                Ok(Next::Call(super::read_run(self.run_id)))
+            }
+            CancelStep::Reread => {
+                let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                self.stop_parent(Box::new(record))
             }
             CancelStep::Parent(record) => {
                 let report = result.child::<CancelReport<CancelJobOutcome>, JobReadError>()?;
