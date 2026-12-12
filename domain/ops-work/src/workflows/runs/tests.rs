@@ -832,6 +832,68 @@ async fn cancels_and_deletes() {
     assert_eq!(drive(twice, context).await, Err(CatalogError::NotFound));
 }
 
+// Delete keeps an ended automation run while its firing is active, then removes it once it ends.
+#[tokio::test]
+async fn deletes_after_firing() {
+    use aruna_core::automation::keys::active_key;
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::keyspaces::{AUTOMATION_RUNS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+    use aruna_core::structs::execution::workflow_run::{AutomationOrigin, run_key};
+    use aruna_runner::testing::{read_value, write_value};
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let store = &context.storage_handle;
+    let alice = runs.fixture.alice.clone();
+    let mut ended = runs.started().await;
+    let firing_id = Ulid::from_bytes([91; 16]);
+    let automation_id = Ulid::from_bytes([92; 16]);
+    ended.state = RunState::Succeeded;
+    ended.finished_at_ms = Some(100);
+    ended.automation = Some(AutomationOrigin {
+        automation_id,
+        firing_id,
+        stage: "run".into(),
+        applet_id: None,
+        visitor: None,
+        outside_input: false,
+        depth: 0,
+    });
+    let row = run_key(ended.run_id);
+    write_value(
+        store,
+        WORKFLOW_RUN_KEYSPACE,
+        row.clone(),
+        ended.to_bytes().unwrap(),
+    )
+    .await;
+    let active = active_key(firing_id);
+    let firing = automation_id.to_bytes().to_vec();
+    write_value(store, AUTOMATION_RUNS_KEYSPACE, active.clone(), firing).await;
+
+    let held = DeleteRunOperation::new(&alice, ended.run_id);
+    assert!(matches!(
+        drive(held, context).await,
+        Err(CatalogError::Conflict(_))
+    ));
+    let kept = read_value(store, WORKFLOW_RUN_KEYSPACE, row.to_vec()).await;
+    assert!(kept.is_some(), "the firing still reads the run's outputs");
+
+    let finish = StorageEffect::Delete {
+        key_space: AUTOMATION_RUNS_KEYSPACE,
+        key: active,
+        txn_id: None,
+    };
+    store.send_storage_effect(finish).await;
+    let delete = DeleteRunOperation::new(&alice, ended.run_id);
+    assert_eq!(drive(delete, context).await, Ok(()));
+    assert!(
+        read_value(store, WORKFLOW_RUN_KEYSPACE, row.to_vec())
+            .await
+            .is_none()
+    );
+}
+
 // Cancelling a running run stops its child jobs that have not ended, as its creator.
 #[tokio::test]
 async fn cancels_children() {
