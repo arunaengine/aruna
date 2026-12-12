@@ -315,6 +315,13 @@ impl ForwardUploadOperation {
         Ok(Next::Call(store_call(&self.upload, next)))
     }
 
+    /// Drops a delete the realm refused because its head moved, unless a newer row replaced it.
+    fn retire(&mut self) -> Forwarding {
+        self.step = UploadStep::Parked;
+        let retire = StoreUploadOperation::retire(self.upload.clone());
+        Ok(Next::Call(IoCall::child(retire)))
+    }
+
     /// Spends one attempt and backs off, parking the row once the attempts are spent.
     fn retry(&mut self, reason: String) -> Forwarding {
         let attempts = self.upload.attempts().saturating_add(1);
@@ -400,6 +407,9 @@ impl ForwardUploadOperation {
                 let settle = SettleUploadOperation::new(self.upload.clone(), ack);
                 Ok(Next::Call(IoCall::child(settle)))
             }
+            // The realm head moved after this delete was planned: the stale request goes, and
+            // the next pass decides against the new head.
+            PullStep::Ended(Err(SyncRefusal::HeadChanged)) => self.retire(),
             PullStep::Ended(Err(refusal)) if permanent(&refusal) => {
                 self.park(format!("{refusal:?}"))
             }
@@ -562,6 +572,7 @@ fn pull_of(
         target_bucket: folder.remote.bucket.clone(),
         target_key: folder.remote.remote_key(&upload.relative),
         deleted: upload.deleted,
+        expected_head: upload.remote_version,
     })
 }
 
@@ -734,6 +745,7 @@ mod tests {
             blake3: Some([5u8; 32]),
             size: 1,
             local_version: Some(Ulid::generate()),
+            remote_version: None,
             queued_at_ms: 0,
             state: UploadState::Pending {
                 due_at_ms: 0,

@@ -586,6 +586,9 @@ pub struct SyncPull {
     pub target_key: String,
     /// A local delete asks for a delete marker instead of a version.
     pub deleted: bool,
+    /// The realm head a two-way delete was planned against; the marker is written only while
+    /// it is still the head.
+    pub expected_head: Option<Ulid>,
 }
 
 impl SyncPull {
@@ -667,6 +670,8 @@ pub enum SyncRefusal {
     /// The target key belongs to a range of a distributed bucket that this node does not
     /// coordinate; the named coordinator node takes the pull.
     Coordinator(crate::id::NodeId),
+    /// The realm head moved since the device planned this delete, so it was not applied.
+    HeadChanged,
 }
 
 /// A stable label of `refusal` for logs.
@@ -678,6 +683,7 @@ pub fn refusal_kind(refusal: &SyncRefusal) -> &'static str {
         SyncRefusal::Invalid(_) => "invalid",
         SyncRefusal::Unavailable => "unavailable",
         SyncRefusal::Coordinator(_) => "coordinator",
+        SyncRefusal::HeadChanged => "head_changed",
     }
 }
 

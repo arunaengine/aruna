@@ -162,6 +162,7 @@ fn maps_upload_state() {
         blake3: None,
         size: 5,
         local_version: None,
+        remote_version: None,
         queued_at_ms: 1,
         state,
     };

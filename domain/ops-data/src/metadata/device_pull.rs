@@ -349,9 +349,12 @@ impl Operation for CommitPullOperation {
             CommitStage::Deleted => {
                 let deleted = result.child::<DeleteObjectResult, DeleteObjectError>();
                 let deleted = match deleted.map_err(unavailable).and_then(|deleted| {
-                    deleted.map_err(|error| {
-                        debug!(error = %error, "A forwarded sync delete failed");
-                        SyncRefusal::Unavailable
+                    deleted.map_err(|error| match error {
+                        DeleteObjectError::VersionChanged => SyncRefusal::HeadChanged,
+                        error => {
+                            debug!(error = %error, "A forwarded sync delete failed");
+                            SyncRefusal::Unavailable
+                        }
                     })
                 }) {
                     Ok(deleted) => deleted,
@@ -501,9 +504,13 @@ impl CommitPullOperation {
         };
         // The marker carries the device version it came from, and the receipt committed with
         // it makes a retried delete the same one.
-        let delete = DeleteObjectOperation::new(input)
+        let mut delete = DeleteObjectOperation::new(input)
             .with_metadata(pull_tags(&self.request))
             .with_fence(guards, receipts);
+        // A two-way delete never covers a head written after the device planned it.
+        if let Some(head) = self.request.expected_head {
+            delete = delete.with_head(head);
+        }
         self.stage = CommitStage::Deleted;
         Ok(Next::Call(IoCall::child(delete)))
     }
