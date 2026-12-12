@@ -603,6 +603,7 @@ fn refusal_text(refusal: &SyncRefusal) -> String {
         SyncRefusal::Invalid(reason) => reason.clone(),
         SyncRefusal::Unavailable => "the member node is unreachable or busy; retry".to_string(),
         SyncRefusal::Coordinator(node) => format!("node {node} coordinates this key"),
+        SyncRefusal::HeadChanged => "the realm head changed".to_string(),
     }
 }
 

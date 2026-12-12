@@ -34,6 +34,7 @@ fn request(deleted: bool) -> SyncPull {
         target_bucket: "lab".to_string(),
         target_key: "note.txt".to_string(),
         deleted,
+        expected_head: None,
     }
 }
 

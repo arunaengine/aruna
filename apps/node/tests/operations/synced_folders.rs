@@ -503,6 +503,7 @@ async fn fences_overlapping_pulls() -> TestResult<()> {
         target_bucket: REMOTE_BUCKET.to_string(),
         target_key: folder.remote.remote_key(&upload.relative),
         deleted: false,
+        expected_head: None,
     };
     let token = AuthToken::internal(AuthContext {
         user_id: realm.user_id,
@@ -542,6 +543,93 @@ async fn fences_overlapping_pulls() -> TestResult<()> {
         versions.items.len(),
         1,
         "one device version, one realm version"
+    );
+    Ok(())
+}
+
+/// Polls an accepted pull until the realm node answers for good, whatever the answer.
+async fn pull_ended(
+    context: &std::sync::Arc<DriverContext>,
+    peer: aruna_core::id::NodeId,
+    token: &AuthToken,
+    pull: &SyncPull,
+    status: SyncPullStatus,
+) -> SyncPullStatus {
+    let mut first = Some(status);
+    let ended = poll_until(HANG_CAP, async || {
+        let status = match first.take() {
+            Some(status) => status,
+            None => pull_status(context, peer, token.clone(), pull).await,
+        };
+        (!matches!(status, SyncPullStatus::Pending { .. })).then_some(status)
+    })
+    .await;
+    ended.unwrap_or_else(|| panic!("hang cap fired: `a sync pull never ended`"))
+}
+
+/// A delete planned against one realm head never covers a version saved after it, and a
+/// committed delete still replays once the head has moved to its own marker.
+#[tokio::test]
+async fn fences_stale_delete() -> TestResult<()> {
+    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let group_id = realm.seed_group().await?;
+    let device = realm.user_node();
+    let server = realm.node(0);
+    create_bucket(&server.context, group_id, realm.user_id).await?;
+    let root = tempfile::tempdir()?;
+    let folder = bind(&realm, root.path(), group_id).await?;
+    let key = folder.remote.remote_key("note.txt");
+    let planned = put_object(&realm, &server.context, group_id, &key, b"synced").await?;
+    // A colleague saves a new version after the device planned its delete.
+    let saved = put_object(&realm, &server.context, group_id, &key, b"colleague").await?;
+    let delete = |expected_head| -> TestResult<SyncPull> {
+        Ok(SyncPull {
+            source: VersionedObjectArn::new(
+                realm.realm_id,
+                device.node_id(),
+                folder.local_bucket.clone(),
+                "note.txt".to_string(),
+                Ulid::from_parts(5, 5),
+            )?,
+            blake3: None,
+            size: 0,
+            target_bucket: REMOTE_BUCKET.to_string(),
+            target_key: key.clone(),
+            deleted: true,
+            expected_head: Some(expected_head),
+        })
+    };
+    let token = AuthToken::internal(AuthContext {
+        user_id: realm.user_id,
+        realm_id: realm.realm_id,
+        path_restrictions: None,
+        session: None,
+    });
+    let peer = device.node_id();
+    let stale = delete(planned)?;
+    // Delivered late or retried after the realm was unreachable, the stale delete is refused.
+    for _ in 0..2 {
+        let accepted = accept_pull(&server.context, peer, token.clone(), stale.clone()).await;
+        assert_eq!(
+            pull_ended(&server.context, peer, &token, &stale, accepted).await,
+            SyncPullStatus::Refused(SyncRefusal::HeadChanged)
+        );
+    }
+    let kept = read_object(&realm, &server.context, group_id, &key).await?;
+    assert_eq!(kept, b"colleague");
+
+    let current = delete(saved)?;
+    let accepted = accept_pull(&server.context, peer, token.clone(), current.clone()).await;
+    // The first request starts work. Even its first successful poll reads the stored receipt.
+    assert!(matches!(accepted, SyncPullStatus::Pending { .. }));
+    let marker = pull_done(&server.context, peer, &token, &current, accepted).await?;
+    let replay = accept_pull(&server.context, peer, token, current).await;
+    assert_eq!(
+        replay,
+        SyncPullStatus::Done(SyncPullAck {
+            version_id: marker.version_id,
+            already_applied: true,
+        })
     );
     Ok(())
 }
@@ -1197,6 +1285,7 @@ async fn recovers_missing_bucket() -> TestResult<()> {
         blake3: None,
         size: local.size,
         local_version: Some(local.version_id),
+        remote_version: None,
         queued_at_ms: 1,
         state: UploadState::Failed {
             reason: "NotFound".to_string(),

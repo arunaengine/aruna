@@ -431,6 +431,7 @@ pub(crate) fn pull_call(
         target_bucket: target.bucket.clone(),
         target_key: key.to_owned(),
         deleted: false,
+        expected_head: None,
     };
     let token = AuthToken::internal(auth.clone());
     Ok(IoCall::child(ForwardPullOperation::new(

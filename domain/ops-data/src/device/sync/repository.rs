@@ -47,6 +47,8 @@ pub struct SyncUpload {
     pub size: u64,
     /// Device-local version the realm node reads. Absent for a delete.
     pub local_version: Option<Ulid>,
+    /// The realm head a two-way delete expects to replace.
+    pub remote_version: Option<Ulid>,
     pub queued_at_ms: u64,
     pub state: UploadState,
 }
@@ -182,7 +184,9 @@ pub fn scan_folder(
 
 /// Whether two rows publish the same local version of one file.
 pub fn same_version(stored: &SyncUpload, upload: &SyncUpload) -> bool {
-    stored.local_version == upload.local_version && stored.deleted == upload.deleted
+    stored.local_version == upload.local_version
+        && stored.deleted == upload.deleted
+        && stored.remote_version == upload.remote_version
 }
 
 /// The state an explicit sync gives one upload: a backed-off one is due now with its
@@ -227,6 +231,7 @@ pub struct StoreUploadOperation {
     /// Also refuses the write unless the folder is active, so a pause stops a new claim.
     while_active: bool,
     written: bool,
+    retiring: bool,
 }
 
 impl StoreUploadOperation {
@@ -237,6 +242,16 @@ impl StoreUploadOperation {
             guarded,
             while_active: false,
             written: false,
+            retiring: false,
+        }
+    }
+
+    /// Drops the row while it still holds this upload's state and version.
+    pub fn retire(upload: SyncUpload) -> Self {
+        let next = upload.state.clone();
+        Self {
+            retiring: true,
+            ..Self::new(upload, next, true)
         }
     }
 
@@ -247,6 +262,11 @@ impl StoreUploadOperation {
     }
 
     fn write(&mut self) -> Next<bool> {
+        if self.retiring {
+            self.written = true;
+            let key = base_key(self.upload.folder_id, &self.upload.relative);
+            return Next::Call(IoCall::Delete(vec![(SYNC_UPLOAD_KEYSPACE, key)]));
+        }
         let updated = SyncUpload {
             state: self.next.clone(),
             ..self.upload.clone()
@@ -321,6 +341,7 @@ mod pure_tests {
             blake3: None,
             size: 1,
             local_version: Some(Ulid::from_bytes([5; 16])),
+            remote_version: None,
             queued_at_ms: 1,
             state,
         }
@@ -377,6 +398,29 @@ mod pure_tests {
         store.first().unwrap();
         assert!(store.next(IoResult::Woke).is_err());
         assert_eq!(requeued(&failed(), 7), Some(due()));
+    }
+
+    // A stale delete leaves only while its row still holds it; a newer request stays queued.
+    #[test]
+    fn retires_held_row() {
+        let row = SyncUpload {
+            deleted: true,
+            remote_version: Some(Ulid::from_bytes([6; 16])),
+            ..upload(due())
+        };
+        let key = base_key(row.folder_id, &row.relative);
+        let mut retire = StoreUploadOperation::retire(row.clone());
+        retire.first().unwrap();
+        let delete = Next::Call(IoCall::Delete(vec![(SYNC_UPLOAD_KEYSPACE, key)]));
+        assert_eq!(retire.next(stored(&row)), Ok(delete));
+        assert_eq!(retire.next(IoResult::Done), Ok(Next::Done(true)));
+        let newer = SyncUpload {
+            remote_version: Some(Ulid::from_bytes([7; 16])),
+            ..row.clone()
+        };
+        let mut retire = StoreUploadOperation::retire(row);
+        retire.first().unwrap();
+        assert_eq!(retire.next(stored(&newer)), Ok(Next::Done(false)));
     }
 
     #[test]

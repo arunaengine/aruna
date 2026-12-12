@@ -571,6 +571,7 @@ fn queued_upload(folder_id: Ulid, relative: &str, base: &SyncBase, now: u64) -> 
         blake3: local.blake3,
         size: local.size,
         local_version: local.version_id.or(base.local_version_id),
+        remote_version: None,
         queued_at_ms: now,
         state: UploadState::Pending {
             due_at_ms: now,

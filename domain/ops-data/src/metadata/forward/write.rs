@@ -126,5 +126,8 @@ pub(super) fn batch_refusal(refusal: SyncRefusal) -> MetadataWriteError {
         SyncRefusal::Coordinator(node) => {
             MetadataWriteError::Undeliverable(format!("node {node} coordinates this key"))
         }
+        SyncRefusal::HeadChanged => {
+            MetadataWriteError::Undeliverable("the realm head changed".to_string())
+        }
     }
 }

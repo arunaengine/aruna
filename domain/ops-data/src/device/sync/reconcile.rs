@@ -12,8 +12,8 @@ use aruna_core::keyspaces::{SYNC_BASE_KEYSPACE, SYNC_UPLOAD_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::offered_directory::fingerprint_complete;
 use aruna_core::structs::synced_folder::{
-    EntrySide, EntryState, Observed, PendingMark, RemoteHead, SyncAction, SyncBase, SyncedBytes,
-    SyncedFolder, WriteGuard, decide,
+    EntrySide, EntryState, FolderMode, Observed, PendingMark, RemoteHead, SyncAction, SyncBase,
+    SyncedBytes, SyncedFolder, WriteGuard, decide,
 };
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
@@ -480,10 +480,16 @@ impl ReconcileFolderOperation {
         local: Option<&Observed>,
         base: Option<&SyncBase>,
     ) -> Result<bool, ReconcileError> {
+        // A two-way delete is planned only when the remote head matches the synced base.
+        let remote_version = base
+            .filter(|_| deleted && self.input.folder.mode == FolderMode::TwoWay)
+            .and_then(|base| base.synced.as_ref())
+            .map(|synced| synced.remote_version_id);
         let upload = SyncUpload {
             folder_id: self.input.folder.folder_id,
             relative: relative.to_string(),
             deleted,
+            remote_version,
             fingerprint: local
                 .map(|local| local.fingerprint.clone())
                 .unwrap_or_default(),
@@ -513,6 +519,7 @@ impl ReconcileFolderOperation {
             .queued
             .get(index)
             .and_then(Option::as_ref)
+            .filter(|queued| queued.remote_version == upload.remote_version)
             .is_some_and(|queued| {
                 matches!(
                     &queued.state,
@@ -932,6 +939,7 @@ pub(super) mod pure_tests {
             blake3: Some([5u8; 32]),
             size: 5,
             local_version: observed("5-1-1-1").version_id,
+            remote_version: None,
             queued_at_ms: 1,
             state: UploadState::Pending {
                 due_at_ms: 1,
@@ -963,6 +971,7 @@ pub(super) mod pure_tests {
             blake3: Some([5u8; 32]),
             size: local.size,
             local_version: local.version_id,
+            remote_version: None,
             queued_at_ms: 1,
             state: UploadState::Failed {
                 reason: "NotFound".to_string(),
@@ -1037,6 +1046,26 @@ pub(super) mod pure_tests {
         let plan = run(operation, base);
         assert_eq!(plan.uploads, 1);
         assert_eq!(plan.pending, 0);
+    }
+
+    #[test]
+    fn delete_names_head() {
+        // A two-way delete names the realm head it replaces, so a later save is never covered.
+        let version = Ulid::from_bytes([4u8; 16]);
+        let synced = base("5-1-1-1", Some(version));
+        let (mut operation, _) = operation(None, None, Some(head(version, false)));
+        assert_eq!(
+            operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
+            Ok(true)
+        );
+        let mut row = SyncUpload::from_bytes(&operation.writes[0].2).expect("row decodes");
+        assert_eq!(row.remote_version, Some(version));
+        row.remote_version = Some(Ulid::from_bytes([7; 16]));
+        operation.queued = vec![Some(row)];
+        assert_eq!(
+            operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
+            Ok(true)
+        );
     }
 
     #[test]

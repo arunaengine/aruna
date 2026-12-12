@@ -99,7 +99,11 @@ impl From<PublishRunError> for ServerError {
             PublishRunError::NotFound => ServerError::NotFound,
             PublishRunError::NotFinished
             | PublishRunError::Collision(_)
-            | PublishRunError::TargetChanged => ServerError::Conflict(error.to_string()),
+            | PublishRunError::TargetChanged
+            | PublishRunError::Refused {
+                refusal: SyncRefusal::HeadChanged,
+                ..
+            } => ServerError::Conflict(error.to_string()),
             PublishRunError::NotRealmNode(_)
             | PublishRunError::Refused {
                 refusal: SyncRefusal::NotFound | SyncRefusal::Invalid(_),

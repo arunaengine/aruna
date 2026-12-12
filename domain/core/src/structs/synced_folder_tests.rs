@@ -24,6 +24,7 @@ fn tags_name_receipt() {
         target_bucket: "lab".to_string(),
         target_key: "a/note.txt".to_string(),
         deleted,
+        expected_head: None,
     };
     let tags = std::collections::HashMap::from([
         (SYNC_VERSION_TAG.to_string(), source.version.to_string()),
