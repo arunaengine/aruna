@@ -253,6 +253,25 @@ async fn edits_share_actor() {
     assert_eq!((stored.actor, stored.counter), (first.actor, 2));
 }
 
+// The edit counts onto the stored replica, not onto the copy read before its hold.
+#[tokio::test]
+async fn counts_current_replica() {
+    let (_dir, context, record) = device().await;
+    let owner = UserId::local(Ulid::generate(), record.realm_id);
+    let stored = replica(&record);
+    let store = crate::device::replica_store::store_replica(&stored);
+    drive(store, &context).await.unwrap();
+    let stale = ReplicaRecord {
+        pending_edits: 1,
+        ..stored
+    };
+    let edit = apply_local_edit(owner, node(1), &stale, contact("ada"), 0);
+    drive(edit, &context).await.expect("edit applies");
+    let read = crate::device::replica_store::read_replica(record.document_id);
+    let current = drive(read, &context).await.unwrap().unwrap();
+    assert_eq!(current.pending_edits, 1);
+}
+
 #[tokio::test]
 async fn queue_preserves_graph() {
     // Planning must not expose an edit that cannot enter the durable queue.

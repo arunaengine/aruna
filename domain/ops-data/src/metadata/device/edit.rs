@@ -29,7 +29,7 @@ use ulid::Ulid;
 use crate::device::enqueue_draft::{EnqueueDraftError, EnqueueDraftInput, EnqueueDraftOperation};
 use crate::device::publish_queue::{PublishEntry, PublishKind, PublishState};
 use crate::device::replica::{ReplicaRecord, mark_edited};
-use crate::device::replica_store::store_replica;
+use crate::device::replica_store::{read_replica, store_replica};
 use crate::device::sync_status::read_publish_entries;
 use crate::metadata::deletion_guard::metadata_call;
 use aruna_core::metadata::api::UpdateDocumentMutation;
@@ -99,6 +99,7 @@ enum EditStep {
     Queue,
     Merge,
     Flush,
+    Current,
     Render,
     Store,
     Arm,
@@ -161,6 +162,15 @@ impl Operation for ApplyEditOperation {
             // Best effort: a failure leaves exactly the queued work the replay covers.
             EditStep::Flush => {
                 warn_unflushed(&metadata_event(result)?);
+                self.step = EditStep::Current;
+                let current = read_replica(self.record()?.document_id);
+                Ok(Next::Call(IoCall::child(current)))
+            }
+            // The caller read the replica before this hold; a discard may have changed it since.
+            EditStep::Current => {
+                if let Ok(Some(current)) = result.child::<Option<ReplicaRecord>, IoError>()? {
+                    self.replica = current;
+                }
                 self.step = EditStep::Render;
                 let render = render(&self.record()?.graph_iri);
                 Ok(Next::Call(IoCall::child(render)))
