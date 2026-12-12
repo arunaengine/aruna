@@ -50,8 +50,13 @@ pub type ProjectedDocument = (Ulid, Ulid, String);
 
 type ProjectedRows = (LinkRows, usize);
 
-/// The documents a reference lookup found and the subjects of each.
-pub type ReferenceMatches = (Vec<MetadataRegistryRecord>, BTreeMap<Ulid, Vec<String>>);
+/// The documents a reference lookup found, the subjects of each, and the document to resume
+/// after when more postings may follow.
+pub type ReferenceMatches = (
+    Vec<MetadataRegistryRecord>,
+    BTreeMap<Ulid, Vec<String>>,
+    Option<Ulid>,
+);
 
 /// Keeps the storage cause intact so callers can tell an overloaded backend
 /// apart from a genuine index or document problem.
@@ -684,13 +689,14 @@ impl RebuildIrisOperation {
 }
 
 /// The live documents whose current postings name `object_iri` through `predicate_iri`, with
-/// their subjects: backlink pages by document id and one point read per document, at most
-/// `limit` documents and a bounded number of index rows. Never a walk over the registry.
+/// their subjects: whole backlink pages by document id after `after` and one point read per
+/// document, until `limit` documents or the row budget end it. Never a walk over the registry.
 #[derive(Debug, PartialEq)]
 pub struct ReferenceLookupOperation {
     iris: (String, String),
     limit: usize,
     budget: LinkBudget,
+    start: Option<Ulid>,
     after: Option<Ulid>,
     next: Option<Ulid>,
     found: Vec<MetadataRegistryRecord>,
@@ -721,8 +727,10 @@ impl Operation for ReferenceLookupOperation {
                 let page = result.child::<(BacklinkPage, LinkBudget), BacklinkError>();
                 let (page, left) = match page.map_err(|error| backend(&error))? {
                     Ok(found) => found,
-                    // The budget bounds the lookup; the documents found so far are the answer.
-                    Err(BacklinkError::BudgetExhausted) => return Ok(Next::Done(self.answer())),
+                    // A spent budget ends the lookup after its last whole page; the cursor resumes.
+                    Err(BacklinkError::BudgetExhausted) if self.after != self.start => {
+                        return Ok(Next::Done(self.answer(self.after)));
+                    }
                     Err(error) => return Err(backend(&error)),
                 };
                 self.budget = left;
@@ -765,9 +773,7 @@ impl Operation for ReferenceLookupOperation {
                 let (predicate_iri, object_iri) = (&self.iris.0, &self.iris.1);
                 let page_matches = collect_iri_matches(postings, &live, predicate_iri, object_iri);
                 for record in live {
-                    if self.found.len() < self.limit
-                        && let Some(subjects) = page_matches.get(&record.document_id)
-                    {
+                    if let Some(subjects) = page_matches.get(&record.document_id) {
                         self.matches.insert(record.document_id, subjects.clone());
                         self.found.push(record);
                     }
@@ -779,7 +785,10 @@ impl Operation for ReferenceLookupOperation {
 }
 
 impl ReferenceLookupOperation {
-    pub fn new((predicate_iri, object_iri): (&str, &str), limit: usize) -> Self {
+    pub fn new(
+        (predicate_iri, object_iri): (&str, &str),
+        (after, limit): (Option<Ulid>, usize),
+    ) -> Self {
         Self {
             iris: (predicate_iri.to_string(), object_iri.to_string()),
             limit,
@@ -787,7 +796,8 @@ impl ReferenceLookupOperation {
                 seeks: limit.max(INDEX_PAGE_SIZE),
                 rows: limit.saturating_mul(2).max(INDEX_PAGE_SIZE * 2),
             },
-            after: None,
+            start: after,
+            after,
             next: None,
             found: Vec::new(),
             matches: BTreeMap::new(),
@@ -797,7 +807,7 @@ impl ReferenceLookupOperation {
 
     fn page(&mut self) -> Result<Next<ReferenceMatches>, MetadataIriError> {
         if self.found.len() >= self.limit {
-            return Ok(Next::Done(self.answer()));
+            return Ok(Next::Done(self.answer(self.after)));
         }
         let (predicate_iri, object_iri) = (&self.iris.0, &self.iris.1);
         let read = BacklinksOperation::new(
@@ -809,10 +819,11 @@ impl ReferenceLookupOperation {
         Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn answer(&mut self) -> ReferenceMatches {
+    fn answer(&mut self, more: Option<Ulid>) -> ReferenceMatches {
         (
             std::mem::take(&mut self.found),
             std::mem::take(&mut self.matches),
+            more,
         )
     }
 }
@@ -824,7 +835,7 @@ impl ReferenceLookupOperation {
                 self.after = Some(next);
                 self.page()
             }
-            None => Ok(Next::Done(self.answer())),
+            None => Ok(Next::Done(self.answer(None))),
         }
     }
 }

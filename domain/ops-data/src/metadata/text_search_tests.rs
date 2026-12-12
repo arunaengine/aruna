@@ -90,7 +90,7 @@ fn reference_listing_describes() {
         (first.document_id, vec!["urn:s:b".to_string()]),
         (second.document_id, vec!["urn:s:a".to_string()]),
     ]);
-    let found = (vec![first.clone(), second.clone()], matches);
+    let found: ReferenceMatches = (vec![first.clone(), second.clone()], matches, None);
     assert!(runs_child(
         listing.next(child(Ok::<_, MetadataIriError>(found)))
     ));
@@ -114,6 +114,62 @@ fn reference_listing_describes() {
         skipped: 0,
     });
     assert_eq!(listing.next(visible), Ok(Next::Call(described)));
+}
+
+#[test]
+fn reference_batches_continue() {
+    // A lookup batch of another group's documents does not end the search before a later
+    // document of the asked group, with a text query and with a listing.
+    let mut other = record(1);
+    other.group_id = Ulid::from_parts(3, 3);
+    let wanted = record(2);
+    let subjects = |record: &MetadataRegistryRecord| {
+        Matches::from([(record.document_id, vec!["urn:s".to_string()])])
+    };
+    for query in ["data", ""] {
+        let reference = Some(("urn:p".to_string(), "urn:o".to_string()));
+        let filter = (None, Some(wanted.group_id));
+        let ask = (query.to_string(), 5);
+        let mut search = LocalSearchOperation::new((realm(), None), filter, ask, reference);
+        assert!(runs_child(search.first()));
+        let first = (
+            vec![other.clone()],
+            subjects(&other),
+            Some(other.document_id),
+        );
+        assert!(runs_child(
+            search.next(child(Ok::<_, MetadataIriError>(first)))
+        ));
+        let hidden = VisibleRecords {
+            records: Vec::new(),
+            readable_groups: 0,
+        };
+        let more = search.next(child(Ok::<_, MetadataError>(hidden)));
+        assert!(runs_child(more), "the lookup resumes after the first batch");
+        let second: ReferenceMatches = (vec![wanted.clone()], subjects(&wanted), None);
+        assert!(runs_child(
+            search.next(child(Ok::<_, MetadataIriError>(second)))
+        ));
+        let visible = VisibleRecords {
+            records: vec![wanted.clone()],
+            readable_groups: 0,
+        };
+        let expected = match query {
+            "" => MetadataEffect::DescribeHits {
+                targets: vec![(wanted.clone(), "urn:s".to_string())],
+                skipped: 0,
+            },
+            _ => MetadataEffect::SearchScope {
+                records: vec![wanted.clone()],
+                exact: true,
+                watermark: None,
+                query: query.to_string(),
+                limit: 5,
+            },
+        };
+        let done = search.next(child(Ok::<_, MetadataError>(visible)));
+        assert_eq!(done, Ok(Next::Call(graph_call(expected))));
+    }
 }
 
 #[test]
