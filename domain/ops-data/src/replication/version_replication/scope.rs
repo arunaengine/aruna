@@ -22,7 +22,7 @@ use aruna_core::structs::storage::replication::{
     ArunaArn, ReplicationFailure, ReplicationItemError, ReplicationSuboperationResult,
 };
 use aruna_core::structs::storage::replication_queue::{
-    ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, SyncOrigin,
+    ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode, SyncOrigin,
 };
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::sync_relationship::{ReferenceHandling, SyncMode, SyncRelationship};
@@ -196,6 +196,10 @@ impl ReplicateScopeOperation {
             return self.fail(ReplicateScopeError::NotFinished);
         };
         let version_key = VersionKey::new(&self.input.bucket, key, *version_id);
+        // A missing version that was requested on demand is not delivered.
+        if value.is_none() && self.input.mode == ReplicationMode::OnDemand {
+            return self.fail(ReplicateObjectError::VersionNotFound.into());
+        }
         if let Some(value) = value {
             let version = match BlobVersion::from_bytes(value.as_ref()) {
                 Ok(version) => version,

@@ -694,13 +694,9 @@ impl ReplicateObjectOperation {
                     key = %self.request.key,
                     version_id = %self.request.version_id,
                     target_node = %self.request.target_node_id,
-                    "Failed to resolve on-demand reference access; skipping version"
+                    "Failed to resolve on-demand reference access"
                 );
-                if self.sync.is_some() {
-                    self.fail(ReplicationError::ReplicationFailed.into())
-                } else {
-                    self.skip_version()
-                }
+                self.fail(ReplicationError::ReplicationFailed.into())
             }
         }
     }
@@ -947,13 +943,9 @@ impl ReplicateObjectOperation {
                     version_id = %self.request.version_id,
                     target_node = %self.request.target_node_id,
                     error = %error,
-                    "Reading on-demand reference source failed; skipping version"
+                    "Reading on-demand reference source failed"
                 );
-                if self.sync.is_some() {
-                    self.fail(ReplicationError::ReplicationFailed.into())
-                } else {
-                    self.skip_version()
-                }
+                self.fail(ReplicationError::ReplicationFailed.into())
             }
             Ok(other) => self.invalid(
                 "Event::StagingSource(StagingSourceEvent::ReadResult)",
