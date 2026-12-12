@@ -327,7 +327,9 @@ impl PublishStageOperation {
             key: self.destination(stage),
             content_length: stage.logical_size,
             exists: self.input.expected_head.is_some(),
-            preassigned_version_id: Some(stage.stage_id),
+            // Minted at publication: the head fallback after a removed marker follows version
+            // order, and the stage id dates from the older checkpoint.
+            preassigned_version_id: None,
             routing: self.input.routing.clone(),
         })
         .with_bucket(grant.bucket.clone());
