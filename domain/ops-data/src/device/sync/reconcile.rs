@@ -513,8 +513,8 @@ impl ReconcileFolderOperation {
                 last_error: None,
             },
         };
-        // Rewriting the row would reset its backoff and its attempt count, so
-        // an entry that is already owed is left exactly as the drain left it.
+        // Rewriting the row would reset its backoff and its attempt count, so an entry
+        // that is already owed or spent its attempts is left exactly as the drain left it.
         if self
             .queued
             .get(index)
@@ -523,7 +523,12 @@ impl ReconcileFolderOperation {
             .is_some_and(|queued| {
                 matches!(
                     &queued.state,
-                    UploadState::Pending { .. } | UploadState::Transferring { .. }
+                    UploadState::Pending { .. }
+                        | UploadState::Transferring { .. }
+                        | UploadState::Failed {
+                            retryable: true,
+                            ..
+                        }
                 ) && queued.deleted == upload.deleted
                     && queued.local_version == upload.local_version
             })
@@ -538,7 +543,7 @@ impl ReconcileFolderOperation {
 impl ReconcileFolderOperation {
     /// Whether the realm is already owed exactly these local bytes. The queued
     /// row is the decision this pass would take again, and repeating it before
-    /// the realm answers adds a second conflicted copy of the same file.
+    /// the realm answers or the owner retries adds a second conflicted copy.
     fn awaits_upload(
         &self,
         index: usize,
@@ -557,7 +562,12 @@ impl ReconcileFolderOperation {
             .is_some_and(|queued| {
                 matches!(
                     &queued.state,
-                    UploadState::Pending { .. } | UploadState::Transferring { .. }
+                    UploadState::Pending { .. }
+                        | UploadState::Transferring { .. }
+                        | UploadState::Failed {
+                            retryable: true,
+                            ..
+                        }
                 ) && !queued.deleted
                     && queued.local_version == Some(version)
             })
@@ -959,11 +969,8 @@ pub(super) mod pure_tests {
         }
     }
 
-    #[test]
-    fn requeues_failed_upload() {
-        // A permanent refusal may become valid after the remote bucket appears.
-        let local = observed("5-1-1-1");
-        let queued = SyncUpload {
+    fn failed_upload(local: &Observed, reason: &str, retryable: bool) -> SyncUpload {
+        SyncUpload {
             folder_id: folder().folder_id,
             relative: "paper.txt".to_string(),
             deleted: false,
@@ -974,13 +981,39 @@ pub(super) mod pure_tests {
             remote_version: None,
             queued_at_ms: 1,
             state: UploadState::Failed {
-                reason: "NotFound".to_string(),
-                retryable: false,
+                reason: reason.to_string(),
+                retryable,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn requeues_failed_upload() {
+        // A permanent refusal may become valid after the remote bucket appears.
+        let local = observed("5-1-1-1");
+        let queued = failed_upload(&local, "NotFound", false);
         let (operation, base) = operation(Some(local), None, None);
         let plan = run_queued(operation, base, Some(queued));
         assert_eq!(plan.uploads, 1);
+    }
+
+    #[test]
+    fn keeps_exhausted_upload() {
+        // Spent attempts wait for an explicit sync: an automatic pass must not start
+        // them over, while a new local version is published on its own.
+        let local = observed("5-1-1-1");
+        let queued = failed_upload(&local, "the realm is unreachable", true);
+        let changed = Observed {
+            version_id: Some(Ulid::from_bytes([7u8; 16])),
+            ..local.clone()
+        };
+        for (observed, uploads) in [(local, 0), (changed, 1)] {
+            let (operation, base) = operation(Some(observed), None, None);
+            assert_eq!(
+                run_queued(operation, base, Some(queued.clone())).uploads,
+                uploads
+            );
+        }
     }
 
     #[test]
