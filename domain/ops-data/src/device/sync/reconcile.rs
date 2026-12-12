@@ -390,7 +390,9 @@ impl ReconcileFolderOperation {
                     local,
                     remote,
                 )?;
-                if upload && self.push_upload(index, relative, false, local, base.as_ref())? {
+                if upload
+                    && self.push_upload(index, relative, false, (local, remote), base.as_ref())?
+                {
                     self.plan.uploads += 1;
                 }
             }
