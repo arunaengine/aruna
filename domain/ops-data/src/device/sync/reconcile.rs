@@ -948,11 +948,8 @@ pub(super) mod pure_tests {
         }
     }
 
-    #[test]
-    fn requeues_failed_upload() {
-        // A permanent refusal may become valid after the remote bucket appears.
-        let local = observed("5-1-1-1");
-        let queued = SyncUpload {
+    fn failed_upload(local: &Observed, reason: &str, retryable: bool) -> SyncUpload {
+        SyncUpload {
             folder_id: folder().folder_id,
             relative: "paper.txt".to_string(),
             deleted: false,
@@ -962,10 +959,17 @@ pub(super) mod pure_tests {
             local_version: local.version_id,
             queued_at_ms: 1,
             state: UploadState::Failed {
-                reason: "NotFound".to_string(),
-                retryable: false,
+                reason: reason.to_string(),
+                retryable,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn requeues_failed_upload() {
+        // A permanent refusal may become valid after the remote bucket appears.
+        let local = observed("5-1-1-1");
+        let queued = failed_upload(&local, "NotFound", false);
         let (operation, base) = operation(Some(local), None, None);
         let plan = run_queued(operation, base, Some(queued));
         assert_eq!(plan.uploads, 1);
@@ -976,20 +980,7 @@ pub(super) mod pure_tests {
         // Spent attempts wait for an explicit sync: an automatic pass must not start
         // them over, while a new local version is published on its own.
         let local = observed("5-1-1-1");
-        let queued = SyncUpload {
-            folder_id: folder().folder_id,
-            relative: "paper.txt".to_string(),
-            deleted: false,
-            fingerprint: local.fingerprint.clone(),
-            blake3: Some([5u8; 32]),
-            size: local.size,
-            local_version: local.version_id,
-            queued_at_ms: 1,
-            state: UploadState::Failed {
-                reason: "the realm is unreachable".to_string(),
-                retryable: true,
-            },
-        };
+        let queued = failed_upload(&local, "the realm is unreachable", true);
         let changed = Observed {
             version_id: Some(Ulid::from_bytes([7u8; 16])),
             ..local.clone()
