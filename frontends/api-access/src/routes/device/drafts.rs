@@ -341,13 +341,16 @@ for.
 **Behavior**
 - Removing a published entry drops the local record only; the realm document it created stays.
 - A draft whose forward is in flight is refused until its outcome is recorded, because the create
-  may already have applied."#,
+  may already have applied.
+- Removing an unpublished edit discards it: later edits no longer build on it and the document no
+  longer counts it as pending. An edit that a later queued edit builds on is refused until that
+  edit is removed."#,
     params(("draft_id" = String, Path, description = "Local draft ULID, for example 01JDRAFT0123456789ABCDEFGH")),
     responses(
         (status = 204, description = "The draft is gone from the device queue"),
         (status = 400, description = "The draft id is not a ULID", body = ErrorResponse),
         (status = 404, description = "No such draft, or this node is not a user node", body = ErrorResponse),
-        (status = 409, description = "A forward for this draft is in flight", body = ErrorResponse),
+        (status = 409, description = "A forward for this draft is in flight, or a later queued edit builds on it", body = ErrorResponse),
         crate::openapi::DeviceErrors
     ),
     security(("bearer_auth" = []))
@@ -362,7 +365,9 @@ async fn delete_draft(
         .await
         .map_err(|error| match error {
             DeleteDraftError::NotFound => ServerError::NotFound,
-            DeleteDraftError::PublishInFlight => ServerError::Conflict(error.to_string()),
+            DeleteDraftError::PublishInFlight | DeleteDraftError::DependentEdits => {
+                ServerError::Conflict(error.to_string())
+            }
             other => ServerError::InternalError(other.into()),
         })?;
     Ok(StatusCode::NO_CONTENT)
