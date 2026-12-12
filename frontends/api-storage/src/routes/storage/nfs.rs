@@ -634,7 +634,7 @@ local S3 keys with COPY access on the bucket and PUT on the destination key.
         "expected_head": "01JABCDEF0123456789ABCDEFN",
         "destination_key": "recovered/raw/run-1.csv"})),
     responses((status = 200, body = StagePublished, description = "The published version", example = json!({
-            "version_id": "01JABCDEF0123456789ABCDEFK", "key": "recovered/raw/run-1.csv"})),
+            "version_id": "01KAV9FT01123456789ABCDEFP", "key": "recovered/raw/run-1.csv"})),
         (status = 400, body = ErrorResponse, description = "Malformed id or destination key"),
         (status = 403, body = ErrorResponse, description = "Not the caller's key, no bucket admin, or PUT refused"),
         (status = 404, body = ErrorResponse, description = "No such bucket or retained stage"),
