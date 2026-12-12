@@ -1,5 +1,5 @@
-//! Guarded NFS checkpoints with fresh write admission and owned aborts, and directory opens
-//! that page past delete markers to a child the caller may see.
+//! Guarded NFS checkpoints with fresh write admission and owned aborts, empty writes that stage
+//! nothing, and directory opens that page past delete markers to a child the caller may see.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -79,6 +79,53 @@ fn clean_commit_skips() {
         panic!("expected the verifier with the guard release");
     };
     assert_eq!((output, calls), ([7; 8], vec![release()]));
+}
+
+#[test]
+fn empty_write_unchanged() {
+    // An empty write past the end is checked and answered with the current size and verifier;
+    // it stages nothing and makes no checkpoint, at either stable level.
+    for stable in [WriteStable::Unstable, WriteStable::FileSync] {
+        let mut operation = VfsWriteOperation::new(WriteInput {
+            context: context(),
+            key: "p/a".to_string(),
+            instance_id: 1,
+            owner_id: 1,
+            change: StageChange::Write {
+                offset: 9,
+                data: Vec::new(),
+                append: false,
+            },
+            stable,
+            anonymous: false,
+            checkpoint: Some(CommitInput {
+                context: context(),
+                instance_id: 1,
+                record: dirty_stage(),
+                previous: None,
+            }),
+        });
+        let turn = operation.first();
+        assert!(matches!(asked(&turn), VfsEffect::AcquireGuards { .. }));
+        let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
+        assert!(matches!(asked(&turn), VfsEffect::LookupInstance { .. }));
+        let turn = operation.next(vfs(VfsEvent::Instance(Some(instance()))));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let turn = operation.next(granted());
+        assert_eq!(turn, Ok(Next::Call(release())));
+        let turn = operation.next(vfs(VfsEvent::Done));
+        assert_eq!(asked(&turn), VfsEffect::WriteVerifier);
+        let turn = operation.next(vfs(VfsEvent::Verifier { verifier: [7; 8] }));
+        let written = WriteResult {
+            written: 0,
+            new_size: 5,
+            change: 0,
+            verifier: [7; 8],
+            committed: true,
+            publish: false,
+        };
+        assert_eq!(turn, Ok(Next::Done(written)));
+    }
 }
 
 #[test]
