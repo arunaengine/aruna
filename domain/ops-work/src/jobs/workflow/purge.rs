@@ -326,7 +326,7 @@ impl PurgeRun {
             upload_id_marker,
             max_uploads: limit,
         });
-        IoCall::child(list.including_in_progress().complete_scan())
+        IoCall::child(list.including_in_progress())
     }
 
     fn authorize_call(&self, key: &str) -> IoCall {

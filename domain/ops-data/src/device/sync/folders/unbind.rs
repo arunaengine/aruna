@@ -447,8 +447,7 @@ impl AbortUploadsOperation {
             upload_id_marker: None,
             max_uploads: self.left.min(ListUploadsOperation::DEFAULT_MAX_UPLOADS),
         })
-        .including_in_progress()
-        .complete_scan();
+        .including_in_progress();
         Ok(Next::Call(IoCall::child(list)))
     }
 
