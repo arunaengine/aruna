@@ -159,8 +159,22 @@ fn walk_entries(
     let mut listed = HashMap::new();
     let mut seen = 0usize;
     let mut entries = Vec::new();
+    // The first entry the walk could not read; it fails the page instead of reading as removed.
+    let mut failure = None;
     loop {
-        let (path, child) = match walk.step_with(|path, child| visit_child(&root, path, child)) {
+        let step = walk.step_with(|path, child| {
+            if failure.is_some() {
+                return false;
+            }
+            visit_child(&root, path, child).unwrap_or_else(|error| {
+                failure = Some(error);
+                false
+            })
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let (path, child) = match step {
             Step::List(directory) => {
                 let resolved = root.resolve(&directory)?;
                 let looped = ancestors(&directory).any(|up| listed.get(up) == Some(&resolved));
@@ -211,23 +225,59 @@ fn walk_entries(
 }
 
 /// Reads the metadata of a child the walk is about to visit, unless its scan read it already.
-fn visit_child(root: &OfferedRoot, path: &str, child: &mut LocalChild) -> bool {
+fn visit_child(
+    root: &OfferedRoot,
+    path: &str,
+    child: &mut LocalChild,
+) -> Result<bool, StagingSourceError> {
     if child.value.is_some() {
-        return true;
+        return Ok(true);
     }
-    let Some(metadata) = entry_metadata(root, path) else {
-        return false;
+    let Some(metadata) = entry_metadata(root, path)? else {
+        return Ok(false);
     };
     child.is_dir = metadata.is_dir();
     child.value = Some(metadata);
-    true
+    Ok(true)
 }
 
 /// The metadata of a file or directory at `path`. A link out of the offered folder, a vanished
 /// entry and one that is neither file nor directory have none; they are skipped, not errors.
-fn entry_metadata(root: &OfferedRoot, path: &str) -> Option<cap_std::fs::Metadata> {
-    let metadata = root.directory.metadata(root.resolve(path).ok()?).ok()?;
-    (metadata.is_dir() || metadata.is_file()).then_some(metadata)
+/// Any other failure is an error, so an entry that could not be read never looks removed.
+fn entry_metadata(
+    root: &OfferedRoot,
+    path: &str,
+) -> Result<Option<cap_std::fs::Metadata>, StagingSourceError> {
+    if validate_relative(path).is_err() {
+        return Ok(None);
+    }
+    let resolved = match std::fs::canonicalize(root.path.join(path)) {
+        Ok(resolved) => resolved,
+        Err(error) => return absent_entry(error),
+    };
+    let Some(inside) = root.inside(&resolved) else {
+        return Ok(None);
+    };
+    match root.directory.metadata(inside) {
+        Ok(metadata) => Ok((metadata.is_dir() || metadata.is_file()).then_some(metadata)),
+        Err(error) => absent_entry(error),
+    }
+}
+
+/// Skips an entry whose read failed because it is not there: it vanished, a parent stopped
+/// being a directory, or it is a link that loops. Any other failure fails the walk.
+fn absent_entry(
+    error: std::io::Error,
+) -> Result<Option<cap_std::fs::Metadata>, StagingSourceError> {
+    #[cfg(not(windows))]
+    let looped = error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
+    #[cfg(windows)]
+    let looped = false;
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Ok(None),
+        _ if looped => Ok(None),
+        _ => Err(map_io_error(error)),
+    }
 }
 
 /// The paths that contain `path`, nearest first, down to the root of the offered folder.
@@ -306,7 +356,9 @@ fn flat_window(
         if passed || beyond {
             return;
         }
-        let metadata = entry_metadata(root, &join_path(directory, &name));
+        let metadata = entry_metadata(root, &join_path(directory, &name))
+            .ok()
+            .flatten();
         let Some(metadata) = metadata.filter(|metadata| !(files_only && metadata.is_dir())) else {
             return;
         };
@@ -432,10 +484,14 @@ impl OfferedRoot {
         validate_relative(relative)?;
         // Preserve absolute in-root links; only the directory handle grants access.
         let resolved = std::fs::canonicalize(self.path.join(relative)).map_err(map_io_error)?;
-        let path = resolved
-            .strip_prefix(&self.path)
-            .map_err(|_| StagingSourceError::AccessDenied)?;
-        Ok(if path.as_os_str().is_empty() {
+        self.inside(&resolved)
+            .ok_or(StagingSourceError::AccessDenied)
+    }
+
+    /// A resolved path relative to the root, or `None` when it lies outside it.
+    fn inside(&self, resolved: &Path) -> Option<PathBuf> {
+        let path = resolved.strip_prefix(&self.path).ok()?;
+        Some(if path.as_os_str().is_empty() {
             PathBuf::from(".")
         } else {
             path.to_path_buf()
@@ -777,6 +833,60 @@ pub(crate) mod tests {
         assert_eq!(entries[0].size, Some(2));
         let metadata = std::fs::metadata(root.path().join("nested/inner.txt")).unwrap();
         assert_eq!(entries[0].stat, Some(FileStat::from_metadata(&metadata)));
+    }
+
+    // An entry the walk cannot read fails the listing instead of reading as removed, while a
+    // dangling link is still skipped as absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn walk_fails_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let locked = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f.txt"), b"data").unwrap();
+        std::fs::write(locked.path().join("g.txt"), b"data").unwrap();
+        std::os::unix::fs::symlink(root.path().join("gone"), root.path().join("dangling")).unwrap();
+        std::os::unix::fs::symlink(locked.path().join("g.txt"), root.path().join("link")).unwrap();
+        // Before the lock the link only leaves the folder, so it is skipped.
+        let listed = list_local(&access(root.path(), ""), Vec::new(), 10, true, true).await;
+        let paths: Vec<String> = (listed.unwrap().0.into_iter())
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(paths, vec!["f.txt"]);
+
+        // Now the link cannot be resolved at all, so the walk cannot tell where it leads.
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let blocked = std::fs::metadata(locked.path().join("g.txt")).is_err();
+        let listed = list_local(&access(root.path(), ""), Vec::new(), 10, true, true).await;
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A user who bypasses permissions cannot produce the failure.
+        if blocked {
+            assert!(matches!(listed, Err(StagingSourceError::AccessDenied)));
+        }
+    }
+
+    // Only a missing entry or a looping link reads as absent; every other failure is an error.
+    #[cfg(unix)]
+    #[test]
+    fn classifies_entry_errors() {
+        let error =
+            |errno: rustix::io::Errno| std::io::Error::from_raw_os_error(errno.raw_os_error());
+        for errno in [
+            rustix::io::Errno::NOENT,
+            rustix::io::Errno::NOTDIR,
+            rustix::io::Errno::LOOP,
+        ] {
+            assert!(matches!(absent_entry(error(errno)), Ok(None)));
+        }
+        assert!(matches!(
+            absent_entry(error(rustix::io::Errno::ACCESS)),
+            Err(StagingSourceError::AccessDenied)
+        ));
+        assert!(matches!(
+            absent_entry(error(rustix::io::Errno::IO)),
+            Err(StagingSourceError::ReadError(_))
+        ));
     }
 
     #[cfg(unix)]
