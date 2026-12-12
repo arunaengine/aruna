@@ -22,7 +22,7 @@ use aruna_core::structs::storage::replication::{
     ArunaArn, ReplicationFailure, ReplicationItemError, ReplicationSuboperationResult,
 };
 use aruna_core::structs::storage::replication_queue::{
-    ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, SyncOrigin,
+    ReferenceAdvance, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode, SyncOrigin,
 };
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::sync_relationship::{ReferenceHandling, SyncMode, SyncRelationship};
@@ -35,7 +35,7 @@ use ulid::Ulid;
 
 pub(super) const MAX_SCOPE_VERSIONS: usize = 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReplicateScopeResult {
     pub replicated: u64,
     pub replicated_bytes: u64,
@@ -61,6 +61,8 @@ pub enum ReplicateScopeError {
     ReplicateObjectError(#[from] ReplicateObjectError),
     #[error("Source bucket not found")]
     BucketNotFound,
+    #[error("Source version not found")]
+    VersionNotFound,
     #[error("replication scope exceeds {limit} versions")]
     ScopeLimit { limit: usize },
     #[error("operation did not finish")]
@@ -82,6 +84,7 @@ impl ReplicateScopeError {
             Self::ReplicationError(ReplicationError::ReplicationRejected(reason)) => {
                 ReplicationItemError::from_peer_reason(reason).failure
             }
+            Self::VersionNotFound => ReplicationFailure::SourceVersionMissing,
             _ => ReplicationFailure::Other,
         }
     }
@@ -196,6 +199,11 @@ impl ReplicateScopeOperation {
             return self.fail(ReplicateScopeError::NotFinished);
         };
         let version_key = VersionKey::new(&self.input.bucket, key, *version_id);
+        // A missing version that was requested on demand is not delivered.
+        let standalone = self.input.mode == ReplicationMode::OnDemand && self.sync.is_none();
+        if value.is_none() && standalone {
+            return self.fail(ReplicateScopeError::VersionNotFound);
+        }
         if let Some(value) = value {
             let version = match BlobVersion::from_bytes(value.as_ref()) {
                 Ok(version) => version,
@@ -306,8 +314,12 @@ impl ReplicateScopeOperation {
             }
             Err(error) => {
                 self.result.failed += 1;
-                self.result.failure = Some(error.failure);
-                self.result.last_error = Some(error.message.clone());
+                // A retryable failure keeps the job queued over a missing source version.
+                let missing = error.failure == ReplicationFailure::SourceVersionMissing;
+                if !(missing && self.result.failure == Some(ReplicationFailure::Other)) {
+                    self.result.failure = Some(error.failure);
+                    self.result.last_error = Some(error.message.clone());
+                }
             }
         }
 

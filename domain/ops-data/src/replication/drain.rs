@@ -1445,6 +1445,11 @@ impl ProcessJobOperation {
             return self.store(Some((result.replicated, None)), outcome);
         }
         let failure = result.failure;
+        // A missing source must not retire another version still waiting for its key.
+        if failure == Some(ReplicationFailure::SourceVersionMissing) && !result.awaiting.is_empty()
+        {
+            return self.finish(Ok(BlobJobOutcome::AwaitingKey(result.awaiting)));
+        }
         if failure.is_some_and(ReplicationFailure::is_writer_denied) {
             return self.finish(Ok(BlobJobOutcome::Failed));
         }
@@ -1491,7 +1496,9 @@ impl ProcessJobOperation {
     }
 
     fn after_failure(&mut self, failure: Option<ReplicationFailure>, error: String) -> JobTurn {
-        if failure.is_some_and(ReplicationFailure::is_denied) {
+        // A requested version that is gone or changed fails the request instead of retrying.
+        let missing = failure == Some(ReplicationFailure::SourceVersionMissing);
+        if missing || failure.is_some_and(ReplicationFailure::is_denied) {
             return self.finish(Ok(BlobJobOutcome::Failed));
         }
         let Some(relationship) = self.relationship.as_mut() else {
@@ -1775,6 +1782,9 @@ fn cursor_merge(
 mod step_tests {
     use super::super::page::deliver::MetadataPages;
     use super::*;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::errors::StorageError;
+    use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicationMode};
 
     fn empty_page() -> IoResult {
         IoResult::Page {
@@ -1821,6 +1831,55 @@ mod step_tests {
     fn jobless_reads_nothing() {
         let mut read = JobRelationshipsOperation::new(&[]);
         assert_eq!(read.first(), Ok(Next::Done(HashMap::new())));
+    }
+
+    /// The run of an on-demand version job whose scope ended with `outcome`.
+    fn scoped(outcome: Result<ReplicateScopeResult, ReplicateScopeError>) -> JobResult {
+        let input = ReplicateScopeInput {
+            bucket: "bucket".to_string(),
+            target: ReplicateScopeTarget::Version {
+                key: "key".to_string(),
+                version_id: Ulid::from_parts(5, 5),
+            },
+            target_node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            auth_context: AuthContext::anonymous(RealmId::from_bytes([9; 32])),
+            replicate_delete_markers: true,
+            mode: ReplicationMode::OnDemand,
+        };
+        let record = BlobJobRecord::new(input, None, 0, Ulid::from_parts(9, 9));
+        let mut job = ProcessJobOperation::new(record, None, NodeRouting::default(), None);
+        job.step = JobStep::Scope;
+        let Ok(Next::Done(run)) = job.next(IoResult::Child(ChildOutcome::new(outcome))) else {
+            panic!("the job run ends after its scope");
+        };
+        run.result
+    }
+
+    #[test]
+    fn missing_source_fails() {
+        use aruna_core::structs::storage::encryption::BucketKeyRef;
+
+        let failed = |failure| ReplicateScopeResult {
+            failed: 1,
+            last_error: Some("failed".to_string()),
+            failure: Some(failure),
+            ..Default::default()
+        };
+        let missing = ReplicationFailure::SourceVersionMissing;
+        assert_eq!(scoped(Ok(failed(missing))), Ok(BlobJobOutcome::Failed));
+        let absent = Err(ReplicateScopeError::VersionNotFound);
+        assert_eq!(scoped(absent), Ok(BlobJobOutcome::Failed));
+        let key = BucketKeyRef::new(Ulid::from_parts(7, 7), 1);
+        let mut mixed = failed(missing);
+        mixed.awaiting.push(key);
+        assert_eq!(
+            scoped(Ok(mixed)),
+            Ok(BlobJobOutcome::AwaitingKey(vec![key]))
+        );
+        // Temporary faults keep the job queued for its next attempt.
+        assert!(scoped(Ok(failed(ReplicationFailure::Other))).is_err());
+        let storage = Err(ReplicateScopeError::StorageError(StorageError::KeyNotFound));
+        assert!(scoped(storage).is_err());
     }
 
     #[test]

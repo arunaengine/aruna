@@ -37,9 +37,10 @@ use super::{
     ReplicateObjectOperation, ReplicateObjectState, ReplicateScopeError, ReplicateScopeOperation,
     ReplicationFailure, ReplicationVersion, SourceAuthorization,
 };
+use crate::replication::error::ReplicationError;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, StagingSourceEffect, StorageEffect};
-use aruna_core::errors::BlobError;
+use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
 use aruna_core::events::{BlobEvent, Event, StagingSourceEvent, StorageEvent, SubOperationEvent};
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE,
@@ -536,6 +537,24 @@ mod scope_results {
             Some(ReplicationFailure::PlaintextRefused)
         );
         assert_eq!(turn, Ok(Next::Done(op.result.clone())));
+    }
+
+    #[test]
+    fn retryable_failure_wins() {
+        // A retryable item keeps the job queued even when another source version is missing.
+        let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket));
+        op.state = ReplicateScopeState::RunVersionReplication;
+        for (failure, reason) in [
+            (ReplicationFailure::Other, "retry"),
+            (ReplicationFailure::SourceVersionMissing, "missing"),
+        ] {
+            let message = reason.to_string();
+            op.accept_item(Err(ReplicationItemError { failure, message }))
+                .unwrap();
+        }
+        assert_eq!(op.result.failed, 2);
+        assert_eq!(op.result.failure, Some(ReplicationFailure::Other));
+        assert_eq!(op.result.last_error.as_deref(), Some("retry"));
     }
 }
 
@@ -1481,7 +1500,7 @@ fn unknown_digest_matches() {
         advance_count: 0,
     };
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Some(false));
+    assert_eq!(op.reference_matches(&cached), Ok(false));
 
     cached.digests.insert(
         ChecksumAlgorithm::Sha256,
@@ -1492,7 +1511,7 @@ fn unknown_digest_matches() {
         },
     );
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Some(true));
+    assert_eq!(op.reference_matches(&cached), Ok(true));
 }
 
 #[test]
@@ -1794,6 +1813,162 @@ fn reference_cleans_blob() {
         op.result,
         ReplicationSuboperationResult::ReplicatedBytes(42)
     );
+}
+
+/// An on-demand reference waiting for its source read.
+fn reading_reference(version_id: Ulid) -> ReplicateObjectOperation {
+    let mut op =
+        ReplicateObjectOperation::new(request_with_mode(version_id, ReplicationMode::OnDemand));
+    op.first().unwrap();
+    op.next(row(Some(
+        reference_blob_version().to_bytes().unwrap().into(),
+    )))
+    .unwrap();
+    let access = ResolvedSourceAccess::OpenDal {
+        kind: SourceConnectorKind::Http,
+        config: HashMap::new(),
+        path: "ref/file.txt".to_string(),
+        version: None,
+    };
+    op.next(event_result(Event::SubOperation(
+        SubOperationEvent::VersionAccessResolved {
+            result: Box::new(Ok(access)),
+        },
+    )))
+    .unwrap();
+    op.next(plain_settings()).unwrap();
+    load_routing(&mut op).unwrap();
+    op
+}
+
+#[test]
+fn read_error_retries() {
+    let version_id = Ulid::generate();
+    let mut failed = reading_reference(version_id);
+    let error = StagingSourceError::NotFound;
+    let effects = failed.next(event_result(Event::staging(StagingSourceEvent::Error {
+        error,
+    })));
+    assert_eq!(effects, Err(ReplicationError::ReplicationFailed.into()));
+
+    // The next attempt reads the restored source and writes its bytes.
+    let mut restored = reading_reference(version_id);
+    let effects = restored.next(event_result(Event::staging(
+        StagingSourceEvent::ReadResult {
+            metadata: reference_cached_metadata(),
+            stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+        },
+    )));
+    assert!(matches!(
+        (asked(&effects)).as_blob(),
+        Some(BlobEffect::Write { .. })
+    ));
+}
+
+#[test]
+fn missing_validator_retries() {
+    let mut op = reading_reference(Ulid::from_parts(5, 5));
+    let mut metadata = reference_cached_metadata();
+    metadata.etag = None;
+    let read = StagingSourceEvent::ReadResult {
+        metadata,
+        stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+    };
+    let result = op.next(event_result(Event::staging(read)));
+    assert_eq!(result, Err(ReplicationError::ReplicationFailed.into()));
+}
+
+#[test]
+fn changed_source_fails() {
+    let mut op = reading_reference(Ulid::generate());
+    let mut changed = reference_cached_metadata();
+    changed.etag = Some("etag-2".to_string());
+    let effects = op.next(event_result(Event::staging(
+        StagingSourceEvent::ReadResult {
+            metadata: changed,
+            stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+        },
+    )));
+
+    assert_eq!(effects, Err(ReplicateObjectError::SourceChanged));
+    let failure = ReplicateObjectError::SourceChanged.failure_category();
+    assert_eq!(failure, ReplicationFailure::SourceVersionMissing);
+}
+
+#[test]
+fn access_error_retries() {
+    let mut op = ReplicateObjectOperation::new(request_with_mode(
+        Ulid::generate(),
+        ReplicationMode::OnDemand,
+    ));
+    op.first().unwrap();
+    op.next(row(Some(
+        reference_blob_version().to_bytes().unwrap().into(),
+    )))
+    .unwrap();
+    let effects = op.next(event_result(Event::SubOperation(
+        SubOperationEvent::VersionAccessResolved {
+            result: Box::new(Err(SourceResolutionError::NotFound)),
+        },
+    )));
+    assert_eq!(effects, Err(ReplicationError::ReplicationFailed.into()));
+}
+
+#[test]
+fn missing_version_fails() {
+    let target = ReplicateScopeTarget::Version {
+        key: "dir/file.txt".to_string(),
+        version_id: Ulid::generate(),
+    };
+    let missing = |mode| {
+        let mut input = scope_input(target.clone());
+        input.mode = mode;
+        let mut op = ReplicateScopeOperation::new(input);
+        op.first().unwrap();
+        op.next(row(Some(bucket_info().to_bytes().unwrap().into())))
+            .unwrap();
+        op.next(row(None))
+    };
+    let error = ReplicateScopeError::VersionNotFound;
+    assert_eq!(error.failure(), ReplicationFailure::SourceVersionMissing);
+    assert_eq!(missing(ReplicationMode::OnDemand), Err(error));
+    // A live job for a version that is gone still ends without work.
+    assert!(matches!(
+        missing(ReplicationMode::Live),
+        Ok(Next::Done(result)) if result.failed == 0
+    ));
+}
+
+#[test]
+fn delivered_version_skips() {
+    let mut op = ReplicateObjectOperation::new(request_with_mode(
+        Ulid::generate(),
+        ReplicationMode::OnDemand,
+    ));
+    let location = materialized_location();
+    op.replication_version = Some(ReplicationVersion::Materialized {
+        created_at: SystemTime::now(),
+        created_by: test_user_id(),
+        location: location.clone(),
+        source: Some(reference_source_binding()),
+        metadata: HashMap::new(),
+    });
+    op.build_manifest(None).unwrap();
+    op.cleanup_reference_blob = Some(location.clone());
+    let stream_id = Ulid::generate();
+    op.stream_id = Some(stream_id);
+    op.state = ReplicateObjectState::AwaitNegotiation;
+
+    let payload = VersionReplicationMessage::VersionNegotiationResponse(
+        ReplicationNegotiationResult::AlreadyReplicatedVersion,
+    )
+    .to_bytes()
+    .unwrap();
+    let effects = op.next(blob(BlobEvent::MessageReceived { stream_id, payload }));
+
+    let delete = Effect::blob(BlobEffect::Delete { location });
+    assert_eq!(asked(&effects), &delete);
+    assert_eq!(op.result, ReplicationSuboperationResult::Skipped);
 }
 
 /// Encrypted copies: the source decides after the target's answer and its own settings.
