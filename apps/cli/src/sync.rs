@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::error::CliError;
+use crate::transfer::is_scratch;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -135,7 +136,8 @@ pub fn plan(
     Ok(result)
 }
 
-/// Every regular file below `root`, skipping partial downloads; symbolic links are not followed.
+/// Every regular file below `root`, skipping and reporting names reserved for unfinished
+/// downloads; symbolic links are not followed.
 pub fn walk_local(root: &Path) -> Result<Vec<LocalFile>, CliError> {
     let mut files = Vec::new();
     let mut folders = vec![root.to_path_buf()];
@@ -148,7 +150,14 @@ pub fn walk_local(root: &Path) -> Result<Vec<LocalFile>, CliError> {
                 folders.push(path);
                 continue;
             }
-            if !kind.is_file() || path.to_string_lossy().ends_with(".aruna-part") {
+            if !kind.is_file() {
+                continue;
+            }
+            if is_scratch(&entry.file_name().to_string_lossy()) {
+                eprintln!(
+                    "warning: skipped {}, which is named like an unfinished download",
+                    path.display()
+                );
                 continue;
             }
             let relative = path

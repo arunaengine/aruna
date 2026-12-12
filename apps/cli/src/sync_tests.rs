@@ -112,12 +112,26 @@ fn walks_nested_files() {
     std::fs::create_dir_all(dir.path().join("sub/deeper")).unwrap();
     std::fs::write(dir.path().join("top.txt"), b"1").unwrap();
     std::fs::write(dir.path().join("sub/deeper/low.txt"), b"22").unwrap();
-    std::fs::write(dir.path().join("sub/skip.txt.aruna-part"), b"x").unwrap();
+    std::fs::write(dir.path().join("sub/data.csv.aruna-part"), b"333").unwrap();
+    std::fs::write(dir.path().join("sub/.data.csv.a1B2c3.aruna-part"), b"x").unwrap();
     let files = walk_local(dir.path()).unwrap();
     assert_eq!(
         files,
-        vec![local("sub/deeper/low.txt", 2), local("top.txt", 1)]
+        vec![
+            local("sub/data.csv.aruna-part", 3),
+            local("sub/deeper/low.txt", 2),
+            local("top.txt", 1),
+        ]
     );
+    assert_eq!(walk_local(dir.path()).unwrap(), files);
+    let listed = [remote("sub/data.csv.aruna-part", 3, Some("h"))];
+    let result = plan(Direction::Download, &files, &listed, |path| {
+        assert_eq!(path, "sub/data.csv.aruna-part");
+        Ok("h".into())
+    })
+    .unwrap();
+    assert!(result.transfers.is_empty());
+    assert_eq!(result.same, 1);
 }
 
 #[test]

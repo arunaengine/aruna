@@ -22,6 +22,8 @@ pub const S3_REGION: &str = "us-east-1";
 const MAX_PARTS: u64 = 10_000;
 const PART_UPLOADS: usize = 4;
 const PARTIAL_SUFFIX: &str = ".aruna-part";
+/// Random characters in a scratch file name, fixed so that `is_scratch` can recognize it.
+const SCRATCH_RANDOM: usize = 6;
 /// The message of the node's refusal to refresh an expired session.
 const SESSION_EXPIRED: &str = "session has expired";
 const REFRESH_BEFORE: chrono::TimeDelta =
@@ -769,8 +771,24 @@ fn scratch_file(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     prefix.push(".");
     tempfile::Builder::new()
         .prefix(&prefix)
+        .rand_bytes(SCRATCH_RANDOM)
         .suffix(PARTIAL_SUFFIX)
         .tempfile_in(folder)
+}
+
+/// Whether a file name has the `.<name>.<random>.aruna-part` form of `scratch_file`.
+pub(crate) fn is_scratch(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(PARTIAL_SUFFIX))
+    else {
+        return false;
+    };
+    stem.rsplit_once('.').is_some_and(|(original, random)| {
+        !original.is_empty()
+            && random.len() == SCRATCH_RANDOM
+            && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }
 
 #[cfg(test)]
