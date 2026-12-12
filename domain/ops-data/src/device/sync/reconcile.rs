@@ -20,7 +20,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use super::repository::{
-    MAX_HASH_BATCH, SyncUpload, UploadState, base_entry, base_key, same_version, upload_entry,
+    MAX_HASH_BATCH, SyncUpload, UploadState, base_entry, base_key, upload_entry,
 };
 
 /// How long a file must have been still before its stat may stand in for its
@@ -346,7 +346,7 @@ impl ReconcileFolderOperation {
                 )?;
             }
             SyncAction::Upload { deleted } => {
-                if self.push_upload(index, relative, deleted, (local, remote), base.as_ref())? {
+                if self.push_upload(index, relative, deleted, local, base.as_ref())? {
                     self.plan.uploads += 1;
                 }
                 let entry = upload_entry_state(deleted, base.is_some());
@@ -390,9 +390,7 @@ impl ReconcileFolderOperation {
                     local,
                     remote,
                 )?;
-                if upload
-                    && self.push_upload(index, relative, false, (local, remote), base.as_ref())?
-                {
+                if upload && self.push_upload(index, relative, false, local, base.as_ref())? {
                     self.plan.uploads += 1;
                 }
             }
@@ -476,15 +474,19 @@ impl ReconcileFolderOperation {
         index: usize,
         relative: &str,
         deleted: bool,
-        (local, remote): (Option<&Observed>, Option<&RemoteHead>),
+        local: Option<&Observed>,
         base: Option<&SyncBase>,
     ) -> Result<bool, ReconcileError> {
-        // A two-way delete replaces only the realm head it was planned against.
-        let fenced = deleted && self.input.folder.mode == FolderMode::TwoWay;
+        // A two-way delete is planned only when the remote head matches the synced base.
+        let remote_version = base
+            .filter(|_| deleted && self.input.folder.mode == FolderMode::TwoWay)
+            .and_then(|base| base.synced.as_ref())
+            .map(|synced| synced.remote_version_id);
         let upload = SyncUpload {
             folder_id: self.input.folder.folder_id,
             relative: relative.to_string(),
             deleted,
+            remote_version,
             fingerprint: local
                 .map(|local| local.fingerprint.clone())
                 .unwrap_or_default(),
@@ -493,7 +495,6 @@ impl ReconcileFolderOperation {
             local_version: local
                 .and_then(|local| local.version_id)
                 .or_else(|| base.and_then(|base| base.local_version_id)),
-            remote_version: remote.filter(|_| fenced).map(|remote| remote.version_id),
             queued_at_ms: self.input.now_ms,
             state: UploadState::Pending {
                 due_at_ms: self.input.now_ms,
@@ -507,11 +508,13 @@ impl ReconcileFolderOperation {
             .queued
             .get(index)
             .and_then(Option::as_ref)
+            .filter(|queued| queued.remote_version == upload.remote_version)
             .is_some_and(|queued| {
                 matches!(
                     &queued.state,
                     UploadState::Pending { .. } | UploadState::Transferring { .. }
-                ) && same_version(queued, &upload)
+                ) && queued.deleted == upload.deleted
+                    && queued.local_version == upload.local_version
             })
         {
             return Ok(false);
@@ -1007,15 +1010,19 @@ pub(super) mod pure_tests {
         // A two-way delete names the realm head it replaces, so a later save is never covered.
         let version = Ulid::from_bytes([4u8; 16]);
         let synced = base("5-1-1-1", Some(version));
-        let remote = head(version, false);
-        let (mut operation, _) = operation(None, None, None);
-        let rows = (None, Some(&remote));
+        let (mut operation, _) = operation(None, None, Some(head(version, false)));
         assert_eq!(
-            operation.push_upload(0, "paper.txt", true, rows, Some(&synced)),
+            operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
             Ok(true)
         );
-        let row = SyncUpload::from_bytes(&operation.writes[0].2).expect("row decodes");
+        let mut row = SyncUpload::from_bytes(&operation.writes[0].2).expect("row decodes");
         assert_eq!(row.remote_version, Some(version));
+        row.remote_version = Some(Ulid::from_bytes([7; 16]));
+        operation.queued = vec![Some(row)];
+        assert_eq!(
+            operation.push_upload(0, "paper.txt", true, None, Some(&synced)),
+            Ok(true)
+        );
     }
 
     #[test]
