@@ -1,4 +1,4 @@
-//! Tests family projection truncation, cache reuse, and corrupt or outdated cache rows.
+//! Tests family projection truncation, bridging, cache reuse, and corrupt or outdated cache rows.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,11 +7,11 @@ use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::{FAMILY_PROJECTION_KEYSPACE, JOB_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{
-    JobRecordEnvelope, LogicalJobState, PhysicalExecutionState,
+    JobFamilyRecord, JobRecordEnvelope, LogicalJobState, PhysicalExecutionState,
 };
 use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::structs::execution::job::input::JobPayload;
-use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::execution::job::local::{AttemptIntent, JobRecord, owner_index_key};
 use aruna_core::types::{Key, Value};
 
 use crate::jobs::records::project::{
@@ -19,6 +19,7 @@ use crate::jobs::records::project::{
 };
 use crate::jobs::records::reduce::reduce_family;
 use crate::jobs::records::{MAX_PROJECTION_RECORDS, RecordStoreError};
+use crate::jobs::store::list_jobs::ListJobsOperation;
 use crate::tests::records::{Family, payload, user};
 use aruna_core::structs::execution::job::record_keys::record_key;
 use aruna_core::structs::execution::job::record_rows::{
@@ -44,6 +45,17 @@ impl Run {
             .iter()
             .find(|(key_space, _, _)| *key_space == FAMILY_PROJECTION_KEYSPACE)
             .and_then(|(_, _, value)| ProjectionCache::decode(value))
+    }
+
+    fn job_value(&self) -> Option<&Value> {
+        self.writes
+            .iter()
+            .find(|(key_space, _, _)| *key_space == JOB_KEYSPACE)
+            .map(|(_, _, value)| value)
+    }
+
+    fn written_job(&self) -> Option<JobRecord> {
+        (self.job_value()).map(|value| JobRecord::from_bytes(value).expect("job row decodes"))
     }
 
     fn job_rows(&self) -> usize {
@@ -161,6 +173,34 @@ fn encoded(cache: &ProjectionCache) -> Value {
     Value::from(to_bytes(cache).expect("cache row encodes").as_slice())
 }
 
+/// Lists the stored job `row` through the native listing, behind the empty owner index row
+/// admission writes, keeping only jobs in `state` when one is given.
+fn listed(row: &Value, state: Option<JobState>) -> Vec<JobRecord> {
+    let stored = JobRecord::from_bytes(row).expect("job row decodes");
+    let owner = stored.created_by;
+    let mut listing = ListJobsOperation::new(owner, None, 8, move |record: &JobRecord| {
+        state.is_none_or(|state| record.state == state)
+    });
+    assert!(matches!(
+        listing.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    let index = owner_index_key(owner, stored.created_at_ms, stored.job_id);
+    let page = IoResult::Page {
+        rows: vec![(index, Value::from(Vec::<u8>::new().as_slice()))],
+        next: None,
+    };
+    assert!(matches!(
+        listing.next(page),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    let Ok(Next::Done((records, _))) = listing.next(IoResult::Values(vec![Some(row.clone())]))
+    else {
+        panic!("one index row ends the listing");
+    };
+    records
+}
+
 #[test]
 fn truncation_survives_cache() {
     // A family too large to reduce at once is never cached, so every later read
@@ -224,6 +264,87 @@ fn full_projection_bridges() {
     let cached = run.cache_row().expect("cache row written");
     assert!(!cached.stale);
     assert!(cached.projection.is_some());
+}
+
+#[test]
+fn late_success_corrects() {
+    // A holder bridges a cancel before the success record arrives. The next complete
+    // projection moves the same row to success, so list, state filter and detail agree.
+    let family = Family::new([8u8; 32]);
+    let spec = family.spec();
+    let claim = family.claim(&spec);
+    let cancel = family.cancel(&spec);
+    let records = vec![
+        family.sign(&family.holder, JobFamilyRecord::Spec(Box::new(spec))),
+        family.sign(&family.holder, JobFamilyRecord::Claim(claim)),
+        family.sign(&family.holder, JobFamilyRecord::Cancel(cancel)),
+    ];
+    let first = run(
+        &family,
+        &rows(&records, records.len()),
+        None,
+        Some(job_row(&family, JobState::Queued)),
+    );
+    let cancelled = first.written_job().expect("cancel bridged");
+    assert_eq!(cancelled.state, JobState::Cancelled);
+
+    let mut late = records.clone();
+    late.extend(family.run(1, 0, PhysicalExecutionState::Succeeded));
+    let local = Value::from(cancelled.to_bytes().expect("job row encodes").as_slice());
+    let stale = encoded(&ProjectionCache::invalidated(None));
+    let second = run(
+        &family,
+        &rows(&late, late.len()),
+        Some(stale),
+        Some(local.clone()),
+    );
+    let detail = second
+        .projected()
+        .projection
+        .as_ref()
+        .expect("family projects");
+    assert_eq!(detail.state, LogicalJobState::Succeeded);
+    let row = second.job_value().expect("success bridged");
+    let all = listed(row, None);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].state, JobState::Succeeded);
+    assert!(all[0].cancel_requested);
+    assert_eq!(listed(row, Some(JobState::Succeeded)), all);
+    assert!(listed(row, Some(JobState::Cancelled)).is_empty());
+
+    // A truncated projection is partial and leaves the cancelled row as it is.
+    let stored = rows(&late, MAX_PROJECTION_RECORDS);
+    let partial = run(&family, &stored, None, Some(local));
+    assert!(partial.projected().truncated);
+    assert!(partial.writes.is_empty());
+}
+
+#[test]
+fn attempt_keeps_cancel() {
+    // A row that ran or recorded its own physical attempt keeps that attempt's cancelled outcome.
+    let family = Family::new([9u8; 32]);
+    let records = family.run(1, 0, PhysicalExecutionState::Succeeded);
+    let cancelled =
+        JobRecord::from_bytes(&job_row(&family, JobState::Cancelled)).expect("job row decodes");
+    let mut ran = cancelled.clone();
+    ran.has_run = true;
+    let mut intended = cancelled;
+    intended.attempt_intent = Some(AttemptIntent {
+        attempt_no: 0,
+        external_name: "attempt-0".to_string(),
+        executor_kind: "docker".to_string(),
+        pinned_image: "alpine".to_string(),
+        attempt_epoch: 0,
+        backend: "docker".to_string(),
+        config_generation: 0,
+        home_digest: [0u8; 32],
+    });
+    for local in [ran, intended] {
+        let local = Value::from(local.to_bytes().expect("job row encodes").as_slice());
+        let run = run(&family, &rows(&records, records.len()), None, Some(local));
+        assert!(run.bridged);
+        assert_eq!(run.job_rows(), 0);
+    }
 }
 
 #[test]
