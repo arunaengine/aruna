@@ -408,6 +408,17 @@ fn keeps_foreign_partials() {
     assert_ne!(first.path(), second.path());
     assert_ne!(first.path(), foreign.as_path());
     assert!(first.path().to_string_lossy().ends_with(PARTIAL_SUFFIX));
+    let name = first.path().file_name().unwrap().to_string_lossy();
+    assert!(is_scratch(&name), "{name}");
+    for name in [
+        "data.csv.aruna-part",
+        ".data.csv.aruna-part",
+        "..a1B2c3.aruna-part",
+        ".data.csv.a1B2.aruna-part",
+        ".data.csv.a1-2c3.aruna-part",
+    ] {
+        assert!(!is_scratch(name), "{name}");
+    }
     let scratch = first.path().to_path_buf();
     drop(first);
     assert!(!scratch.exists());
