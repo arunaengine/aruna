@@ -48,6 +48,8 @@ use aruna_ops_work::jobs::workflow::reconcile::{
 };
 use aruna_ops_work::jobs::workflow::supervise::AbandonSessionOperation;
 use aruna_ops_work::jobs::{FLUSH_INTERVAL_MS, JOB_HEARTBEAT_MS, JOB_MAX_ATTEMPTS};
+use aruna_ops_work::workflows::runs::admit::{ReconcileRunOperation, ReconciledRun};
+use aruna_ops_work::workflows::runs::recover::UnattachedRunsOperation;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::effect_adapters::job::{JobHost, with_job_host};
 use aruna_runner::jobs::context::JobContext;
@@ -304,6 +306,7 @@ pub async fn recover_until_stopped(
     if recovered > 0 {
         info!(recovered, "Re-queued stale in-flight jobs after restart");
     }
+    recover_runs(context, now_ms, &stopped).await;
     Ok(recovered)
 }
 
@@ -565,6 +568,42 @@ impl JobHost for ExecutionHost {
         (session.as_ref())
             .filter(|session| session.job_id() == job_id)
             .cloned()
+    }
+}
+
+/// Queues or attaches the job of each local run a stop left without one. Runs admitted from
+/// `before_ms` on belong to live admissions; a failure is logged and the next start tries again.
+async fn recover_runs(context: &DriverContext, before_ms: u64, stopped: &impl Fn() -> bool) {
+    let Some(local) = context.node_and_realm() else {
+        return;
+    };
+    let mut after = None;
+    while !stopped() {
+        let page = UnattachedRunsOperation::new(local.0, before_ms, after);
+        let (run_ids, next) = match drive(page, context).await {
+            Ok(page) => page,
+            Err(error) => {
+                warn!(error = %error, "Failed to list workflow runs without a job");
+                return;
+            }
+        };
+        for run_id in run_ids {
+            if stopped() {
+                return;
+            }
+            let reconcile = ReconcileRunOperation::new(run_id, local, false, None).keeping();
+            match drive(reconcile, context).await {
+                Ok(ReconciledRun::Ready { .. } | ReconciledRun::Missing(_)) => {}
+                Ok(other) => warn!(run = %run_id, outcome = ?other, "A workflow run stays queued"),
+                Err(error) => {
+                    warn!(run = %run_id, error = %error, "Failed to recover a workflow run")
+                }
+            }
+        }
+        let Some(next) = next else {
+            return;
+        };
+        after = Some(next);
     }
 }
 
