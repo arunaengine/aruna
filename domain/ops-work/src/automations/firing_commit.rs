@@ -349,17 +349,26 @@ impl FiringCommitOperation {
                             outputs,
                             error,
                         } => {
+                            // A late result also settles a stage left needing attention.
                             if let Some(st) = firing.stages.get_mut(*idx)
-                                && st.state.is_in_flight()
+                                && (st.state.is_in_flight()
+                                    || (st.state == StageState::NeedsAttention
+                                        && state.is_terminal()))
                                 && st.receipt.workflow_run_id == Some(*run_id)
                             {
                                 st.state = *state;
                                 if *state == StageState::Succeeded {
                                     st.receipt.outputs = outputs.clone();
-                                } else if *state == StageState::Failed {
+                                    st.error = None;
+                                } else if matches!(
+                                    *state,
+                                    StageState::Failed | StageState::NeedsAttention
+                                ) {
                                     st.error = error.clone();
                                 }
-                                st.finished_at_ms = Some(now_ms);
+                                if state.is_terminal() {
+                                    st.finished_at_ms = Some(now_ms);
+                                }
                                 changed = true;
                             }
                         }

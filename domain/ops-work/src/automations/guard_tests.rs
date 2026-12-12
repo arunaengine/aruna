@@ -30,7 +30,7 @@ use ulid::Ulid;
 
 use super::AutomationError;
 use super::check::{CheckAutoOperation, render_trigger_stage};
-use super::control::CancelFiringOperation;
+use super::control::{CancelFiringOperation, ResolveStageOperation};
 use super::copy_stage::{call_intent, stage_intent_id};
 use super::firing_reads::GetFiringOperation;
 use super::flow_tests::Env;
@@ -900,6 +900,85 @@ async fn flags_missing_child() {
     .unwrap();
     assert_eq!(missing.state, FiringState::NeedsAttention);
     assert_eq!(missing.stages[0].state, StageState::NeedsAttention);
+}
+
+// A child left unknown after its last attempt frees the one slot and asks a person; a stage
+// resolved by hand stays resolved, and a late success still settles the other.
+#[tokio::test]
+async fn unknown_child_attention() {
+    let env = Env::new().await;
+    let wf_id = Ulid::from_bytes([63; 16]);
+    let spec = run_spec(wf_id);
+    let auto = env.create_active(spec.clone()).await;
+    let reason = "the coordinator ended without a result: channel closed";
+
+    let (late_id, manual_id) = (Ulid::from_bytes([150; 16]), Ulid::from_bytes([151; 16]));
+    let mut late_rec = env.sample_run(late_id, wf_id, RunState::Unknown, None);
+    late_rec.error = Some(reason.into());
+    let mut manual_rec = late_rec.clone();
+    manual_rec.run_id = manual_id;
+    for rec in [&late_rec, &manual_rec] {
+        env.write_row(
+            WORKFLOW_RUN_KEYSPACE,
+            run_key(rec.run_id),
+            rec.to_bytes().unwrap(),
+        )
+        .await;
+    }
+    let mut late_f = manual_firing(Ulid::from_bytes([152; 16]), &auto, &spec, &env, 10);
+    late_f.stages[0].state = StageState::Running;
+    late_f.stages[0].receipt.workflow_run_id = Some(late_id);
+    let mut manual_f = manual_firing(Ulid::from_bytes([153; 16]), &auto, &spec, &env, 11);
+    manual_f.stages[0].state = StageState::Running;
+    manual_f.stages[0].receipt.workflow_run_id = Some(manual_id);
+    let waiting = manual_firing(Ulid::from_bytes([154; 16]), &auto, &spec, &env, 12);
+    for firing in [&late_f, &manual_f, &waiting] {
+        write_firing(&env, firing).await;
+    }
+
+    let step = || drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx);
+    let firing = |id| drive(GetFiringOperation::new(&env.owner, id, env.node), &env.ctx);
+    step().await.unwrap();
+    for id in [late_f.firing_id, manual_f.firing_id] {
+        let (flagged, _) = firing(id).await.unwrap();
+        assert_eq!(flagged.state, FiringState::NeedsAttention);
+        assert_eq!(flagged.stages[0].state, StageState::NeedsAttention);
+        assert_eq!(flagged.stages[0].error.as_deref(), Some(reason));
+        assert_eq!(flagged.active_runs(), 0);
+    }
+    step().await.unwrap();
+    let (started, _) = firing(waiting.firing_id).await.unwrap();
+    assert_ne!(started.stages[0].state, StageState::Ready);
+
+    let resolve = ResolveStageOperation::new(
+        &env.owner,
+        manual_f.firing_id,
+        "run".into(),
+        false,
+        None,
+        env.node,
+    );
+    let resolved = drive(resolve, &env.ctx).await.unwrap();
+    assert_eq!(resolved.state, FiringState::Failed);
+
+    late_rec.state = RunState::Succeeded;
+    late_rec.error = None;
+    manual_rec.state = RunState::Succeeded;
+    for rec in [&late_rec, &manual_rec] {
+        env.write_row(
+            WORKFLOW_RUN_KEYSPACE,
+            run_key(rec.run_id),
+            rec.to_bytes().unwrap(),
+        )
+        .await;
+    }
+    step().await.unwrap();
+    let (settled, _) = firing(late_f.firing_id).await.unwrap();
+    assert_eq!(settled.state, FiringState::Succeeded);
+    assert_eq!(settled.stages[0].state, StageState::Succeeded);
+    assert_eq!(settled.stages[0].error, None);
+    let (kept, _) = firing(manual_f.firing_id).await.unwrap();
+    assert_eq!(kept.stages[0].state, StageState::Failed);
 }
 
 #[tokio::test]

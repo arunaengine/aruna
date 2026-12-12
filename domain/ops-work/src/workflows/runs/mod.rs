@@ -298,6 +298,8 @@ fn change_run(
                     );
                     writes.extend(journal_entries(&event)?);
                 }
+            } else if state == RunState::Unknown {
+                record.error = error;
             }
             let payload = events::state_json(record);
             events::push(record, "state", payload, writes)
