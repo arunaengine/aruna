@@ -538,6 +538,23 @@ mod scope_results {
         );
         assert_eq!(turn, Ok(Next::Done(op.result.clone())));
     }
+
+    #[test]
+    fn retryable_failure_wins() {
+        // A retryable item keeps the job queued even when another source version is missing.
+        let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket));
+        op.state = ReplicateScopeState::RunVersionReplication;
+        for failure in [
+            ReplicationFailure::Other,
+            ReplicationFailure::SourceVersionMissing,
+        ] {
+            let message = "failed".to_string();
+            op.accept_item(Err(ReplicationItemError { failure, message }))
+                .unwrap();
+        }
+        assert_eq!(op.result.failed, 2);
+        assert_eq!(op.result.failure, Some(ReplicationFailure::Other));
+    }
 }
 
 #[test]
@@ -1848,6 +1865,23 @@ fn read_error_retries() {
 }
 
 #[test]
+fn changed_source_fails() {
+    let mut op = reading_reference(Ulid::generate());
+    let mut changed = reference_cached_metadata();
+    changed.etag = Some("etag-2".to_string());
+    let effects = op.next(event_result(Event::staging(
+        StagingSourceEvent::ReadResult {
+            metadata: changed,
+            stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+        },
+    )));
+
+    assert_eq!(effects, Err(ReplicateObjectError::SourceChanged));
+    let failure = ReplicateObjectError::SourceChanged.failure_category();
+    assert_eq!(failure, ReplicationFailure::SourceVersionMissing);
+}
+
+#[test]
 fn access_error_retries() {
     let mut op = ReplicateObjectOperation::new(request_with_mode(
         Ulid::generate(),
@@ -1881,8 +1915,9 @@ fn missing_version_fails() {
             .unwrap();
         op.next(row(None))
     };
-    let expected = ReplicateScopeError::from(ReplicateObjectError::VersionNotFound);
-    assert_eq!(missing(ReplicationMode::OnDemand), Err(expected));
+    let error = ReplicateScopeError::VersionNotFound;
+    assert_eq!(error.failure(), ReplicationFailure::SourceVersionMissing);
+    assert_eq!(missing(ReplicationMode::OnDemand), Err(error));
     // A live job for a version that is gone still ends without work.
     assert!(matches!(
         missing(ReplicationMode::Live),

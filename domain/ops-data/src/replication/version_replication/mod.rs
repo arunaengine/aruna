@@ -132,6 +132,8 @@ pub enum ReplicateObjectError {
     PlaintextRefused,
     #[error("the source version waits for its content hash")]
     PendingSource,
+    #[error("the source no longer matches the requested version")]
+    SourceChanged,
     #[error(transparent)]
     Blob(#[from] BlobError),
 }
@@ -146,6 +148,7 @@ impl ReplicateObjectError {
                 ReplicationItemError::from_peer_reason(reason).failure
             }
             Self::PlaintextRefused => ReplicationFailure::PlaintextRefused,
+            Self::SourceChanged => ReplicationFailure::SourceVersionMissing,
             _ => ReplicationFailure::Other,
         }
     }
@@ -889,6 +892,10 @@ impl ReplicateObjectOperation {
             }) => {
                 match self.reference_matches(&source_metadata) {
                     Some(true) => {}
+                    // A standalone request asked for this version, so changed bytes leave unsent.
+                    Some(false) if self.sync.is_none() => {
+                        return self.fail(ReplicateObjectError::SourceChanged);
+                    }
                     Some(false) => return self.skip_version(),
                     None => return self.fail(ReplicateObjectError::VersionNotFound),
                 }

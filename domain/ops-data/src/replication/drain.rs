@@ -1490,7 +1490,9 @@ impl ProcessJobOperation {
     }
 
     fn after_failure(&mut self, failure: Option<ReplicationFailure>, error: String) -> JobTurn {
-        if failure.is_some_and(ReplicationFailure::is_denied) {
+        // A requested version that is gone or changed fails the request instead of retrying.
+        let missing = failure == Some(ReplicationFailure::SourceVersionMissing);
+        if missing || failure.is_some_and(ReplicationFailure::is_denied) {
             return self.finish(Ok(BlobJobOutcome::Failed));
         }
         let Some(relationship) = self.relationship.as_mut() else {
@@ -1727,6 +1729,9 @@ fn cursor_merge(
 mod step_tests {
     use super::super::page::deliver::MetadataPages;
     use super::*;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::errors::StorageError;
+    use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicationMode};
 
     fn empty_page() -> IoResult {
         IoResult::Page {
@@ -1773,6 +1778,51 @@ mod step_tests {
     fn jobless_reads_nothing() {
         let mut read = JobRelationshipsOperation::new(&[]);
         assert_eq!(read.first(), Ok(Next::Done(HashMap::new())));
+    }
+
+    /// The run of an on-demand version job whose scope ended with `outcome`.
+    fn scoped(outcome: Result<ReplicateScopeResult, ReplicateScopeError>) -> JobResult {
+        let input = ReplicateScopeInput {
+            bucket: "bucket".to_string(),
+            target: ReplicateScopeTarget::Version {
+                key: "key".to_string(),
+                version_id: Ulid::from_parts(5, 5),
+            },
+            target_node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            auth_context: AuthContext::anonymous(RealmId::from_bytes([9; 32])),
+            replicate_delete_markers: true,
+            mode: ReplicationMode::OnDemand,
+        };
+        let record = BlobJobRecord::new(input, None, 0, Ulid::from_parts(9, 9));
+        let mut job = ProcessJobOperation::new(record, None, NodeRouting::default(), None);
+        job.step = JobStep::Scope;
+        let Ok(Next::Done(run)) = job.next(IoResult::Child(ChildOutcome::new(outcome))) else {
+            panic!("the job run ends after its scope");
+        };
+        run.result
+    }
+
+    #[test]
+    fn missing_source_fails() {
+        let failed = |failure| {
+            Ok(ReplicateScopeResult {
+                replicated: 0,
+                replicated_bytes: 0,
+                skipped: 0,
+                failed: 1,
+                last_error: Some("failed".to_string()),
+                failure: Some(failure),
+                awaiting: Vec::new(),
+            })
+        };
+        let missing = ReplicationFailure::SourceVersionMissing;
+        assert_eq!(scoped(failed(missing)), Ok(BlobJobOutcome::Failed));
+        let absent = Err(ReplicateScopeError::VersionNotFound);
+        assert_eq!(scoped(absent), Ok(BlobJobOutcome::Failed));
+        // Temporary faults keep the job queued for its next attempt.
+        assert!(scoped(failed(ReplicationFailure::Other)).is_err());
+        let storage = Err(ReplicateScopeError::StorageError(StorageError::KeyNotFound));
+        assert!(scoped(storage).is_err());
     }
 
     #[test]

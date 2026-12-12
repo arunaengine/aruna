@@ -3038,6 +3038,38 @@ async fn empty_drain_deletes() {
     assert!(read_jobs(&storage).await.is_empty());
 }
 
+#[tokio::test]
+async fn missing_version_fails() {
+    // An on-demand version absent on the source fails its request instead of retrying.
+    let storage = MemoryStorage::open();
+    write_bucket(&storage, "bucket").await;
+    write_auth_docs(&storage, Ulid::from_parts(2, 2)).await;
+    write_group(&storage, Ulid::from_parts(2, 2)).await;
+    let net_handle = NetHandle::new(aruna_runner::testing::local_net(), storage.clone())
+        .await
+        .expect("net handle starts");
+    let context = DriverContext {
+        net_handle: Some(net_handle),
+        ..plain_context(&storage)
+    };
+    let target = ReplicateScopeTarget::Version {
+        key: "key".to_string(),
+        version_id: Ulid::from_parts(5, 5),
+    };
+    let input = ReplicateScopeInput {
+        target,
+        ..on_demand_input()
+    };
+    drive(QueueBlobOperation::new(input, None), &context)
+        .await
+        .expect("queue succeeds");
+
+    let result = process_blob_batch(&context).await.expect("drain succeeds");
+
+    assert_eq!((result.succeeded, result.failed), (0, 1));
+    assert!(read_jobs(&storage).await.is_empty());
+}
+
 #[test]
 fn job_stats_pages() {
     let relationship = Ulid::from_parts(7, 7);
