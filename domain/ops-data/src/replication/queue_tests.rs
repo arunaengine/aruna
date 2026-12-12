@@ -18,8 +18,8 @@ use aruna_storage::storage::handle::StorageHandle;
 use super::super::drain::{
     AdvanceCursorOperation, BlobDrainResult, BlobJobScan, JobRelationshipsOperation,
     LoadAuthOperation, ProcessBatchOperation, REPLICATION_CURSOR_KEY, ReplicationScanCursor,
-    ScanJobsOperation, SourceRefusal, StoreRelationshipOperation, job_source_auth, mark_failure,
-    mark_progress, mark_success, reschedule_call,
+    RescheduleJobOperation, ScanJobsOperation, SourceRefusal, StoreRelationshipOperation,
+    job_source_auth, mark_failure, mark_progress, mark_success, reschedule_call,
 };
 use super::super::page::deliver::MetadataPages;
 use super::super::retire::{BlobJobOutcome, RetireJobOperation};
@@ -51,6 +51,16 @@ async fn retire_job(
         context,
     )
     .await
+}
+
+/// Reschedules a failed job through the fenced operation, as the drain does.
+async fn reschedule_job(
+    context: &DriverContext,
+    key: Vec<u8>,
+    job: &BlobJobRecord,
+) -> Result<(), BlobQueueError> {
+    let (write, _) = reschedule_call(key.clone(), job, "unavailable".to_string(), 7)?;
+    drive(RescheduleJobOperation::new(key, job.job_id, write), context).await
 }
 use super::super::obligations::{
     DeleteObligationOperation, LiveRepairResult, LiveRepairWrite, OBLIGATION_BATCH_SIZE,
@@ -811,6 +821,41 @@ async fn retire_keeps_replaced() {
         .await
         .expect("retires");
     assert!(read_jobs(&storage).await.is_empty());
+}
+
+#[tokio::test]
+async fn reschedule_keeps_replaced() {
+    // A failed run writes its job back only while the row holds it: a row an enqueue wrote
+    // again during the run keeps its own id, request and due time.
+    let storage = MemoryStorage::open();
+    let context = plain_context(&storage);
+    let failed = BlobJobRecord::new(on_demand_input(), None, 7, Ulid::generate());
+    let replaced = BlobJobRecord::new(on_demand_input(), None, 7, Ulid::generate());
+    let key = blob_job_key(&failed).unwrap().to_vec();
+    write_queue_record(
+        &storage,
+        REPLICATION_JOB_KEYSPACE,
+        key.clone(),
+        replaced.to_bytes().unwrap(),
+    )
+    .await;
+
+    reschedule_job(&context, key.clone(), &failed)
+        .await
+        .expect("reschedules");
+    assert_eq!(
+        read_jobs(&storage).await,
+        vec![(key.clone(), replaced.clone())]
+    );
+
+    reschedule_job(&context, key.clone(), &replaced)
+        .await
+        .expect("reschedules");
+    let jobs = read_jobs(&storage).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].1.job_id, replaced.job_id);
+    assert_eq!(jobs[0].1.attempts, 1);
+    assert!(jobs[0].1.due_at_ms > replaced.due_at_ms);
 }
 
 fn plain_context(storage: &StorageHandle) -> DriverContext {

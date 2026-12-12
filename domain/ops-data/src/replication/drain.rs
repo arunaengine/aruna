@@ -345,7 +345,7 @@ impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
                 self.next_job()
             }
             BatchStep::Rescheduled => {
-                result.done()?;
+                result.child::<(), BlobQueueError>()??;
                 self.next_job()
             }
             BatchStep::Parked => {
@@ -475,10 +475,11 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
     }
 
     fn reschedule(&mut self, (key, job): Job, error: String) -> BatchTurn {
-        let (write, due) = reschedule_call(key, &job, error, self.now_ms)?;
+        let (write, due) = reschedule_call(key.clone(), &job, error, self.now_ms)?;
         self.next_due_ms = min_due_at(self.next_due_ms, due);
         self.failed = self.failed.saturating_add(1);
-        self.call(BatchStep::Rescheduled, write)
+        let reschedule = RescheduleJobOperation::new(key, job.job_id, write);
+        self.call(BatchStep::Rescheduled, IoCall::child(reschedule))
     }
 
     fn job_done(&mut self, job: Job, run: JobRun) -> BatchTurn {
@@ -1606,6 +1607,53 @@ pub(super) fn reschedule_call(
         ByteView::from(next_job.to_bytes()?),
     );
     Ok((IoCall::Write(vec![row]), due_at_ms))
+}
+
+/// Writes a failed job back in one transaction only while its row still holds this job, so an
+/// enqueue that wrote the row again during the run keeps its own id and due time.
+#[derive(Debug, PartialEq)]
+pub(super) struct RescheduleJobOperation {
+    key: Vec<u8>,
+    job_id: Ulid,
+    write: Option<IoCall>,
+}
+
+impl Operation for RescheduleJobOperation {
+    type Output = ();
+    type Error = BlobQueueError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Turn<()> {
+        Ok(Next::Call(read_row(
+            REPLICATION_JOB_KEYSPACE,
+            self.key.clone(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        let Some(write) = self.write.take() else {
+            result.done()?;
+            return Ok(Next::Done(()));
+        };
+        let stored = (result.value()?).and_then(|value| BlobJobRecord::from_bytes(&value).ok());
+        match stored.is_some_and(|stored| stored.job_id == self.job_id) {
+            true => Ok(Next::Call(write)),
+            false => Ok(Next::Done(())),
+        }
+    }
+}
+
+impl RescheduleJobOperation {
+    pub(super) fn new(key: Vec<u8>, job_id: Ulid, write: IoCall) -> Self {
+        Self {
+            key,
+            job_id,
+            write: Some(write),
+        }
+    }
 }
 
 fn cursor_key() -> Key {
