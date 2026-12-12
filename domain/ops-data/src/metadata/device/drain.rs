@@ -13,7 +13,7 @@ use aruna_core::keyspaces::{
     DEVICE_FENCE_KEYSPACE, DEVICE_INTAKE_KEYSPACE, DEVICE_REPLICA_KEYSPACE,
 };
 use aruna_core::metadata::{AuthToken, MetadataActor, MetadataError};
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::{outside_answer, outside_call, read_row, values};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{NodeRealm, RealmConfigDocument, RealmId};
@@ -584,6 +584,11 @@ impl Operation for SettleEditOperation {
     type Output = bool;
     type Error = IoError;
 
+    // An edit holds the document while rendering and storing its updated replica count.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DocumentWrite(self.document_id))
+    }
+
     fn first(&mut self) -> Result<Next<bool>, IoError> {
         Ok(Next::Call(IoCall::Read(vec![
             (DEVICE_INTAKE_KEYSPACE, publish_key(self.claimed.draft_id)),
@@ -934,10 +939,9 @@ mod tests {
         store(&context, &first).await;
         store(&context, &second).await;
         let settle = |entry: &PublishEntry| {
-            drive(
-                SettleEditOperation::new(entry.clone(), id),
-                context.as_ref(),
-            )
+            let operation = SettleEditOperation::new(entry.clone(), id);
+            assert_eq!(operation.hold_scope(), Some(HoldScope::DocumentWrite(id)));
+            drive(operation, context.as_ref())
         };
         let pending = || async {
             let replica = drive(read_replica(id), context.as_ref()).await.unwrap();
