@@ -1444,6 +1444,11 @@ impl ProcessJobOperation {
             return self.store(Some((result.replicated, None)), outcome);
         }
         let failure = result.failure;
+        // A missing source must not retire another version still waiting for its key.
+        if failure == Some(ReplicationFailure::SourceVersionMissing) && !result.awaiting.is_empty()
+        {
+            return self.finish(Ok(BlobJobOutcome::AwaitingKey(result.awaiting)));
+        }
         if failure.is_some_and(ReplicationFailure::is_writer_denied) {
             return self.finish(Ok(BlobJobOutcome::Failed));
         }
@@ -1804,23 +1809,27 @@ mod step_tests {
 
     #[test]
     fn missing_source_fails() {
-        let failed = |failure| {
-            Ok(ReplicateScopeResult {
-                replicated: 0,
-                replicated_bytes: 0,
-                skipped: 0,
-                failed: 1,
-                last_error: Some("failed".to_string()),
-                failure: Some(failure),
-                awaiting: Vec::new(),
-            })
+        use aruna_core::structs::storage::encryption::BucketKeyRef;
+
+        let failed = |failure| ReplicateScopeResult {
+            failed: 1,
+            last_error: Some("failed".to_string()),
+            failure: Some(failure),
+            ..Default::default()
         };
         let missing = ReplicationFailure::SourceVersionMissing;
-        assert_eq!(scoped(failed(missing)), Ok(BlobJobOutcome::Failed));
+        assert_eq!(scoped(Ok(failed(missing))), Ok(BlobJobOutcome::Failed));
         let absent = Err(ReplicateScopeError::VersionNotFound);
         assert_eq!(scoped(absent), Ok(BlobJobOutcome::Failed));
+        let key = BucketKeyRef::new(Ulid::from_parts(7, 7), 1);
+        let mut mixed = failed(missing);
+        mixed.awaiting.push(key);
+        assert_eq!(
+            scoped(Ok(mixed)),
+            Ok(BlobJobOutcome::AwaitingKey(vec![key]))
+        );
         // Temporary faults keep the job queued for its next attempt.
-        assert!(scoped(failed(ReplicationFailure::Other)).is_err());
+        assert!(scoped(Ok(failed(ReplicationFailure::Other))).is_err());
         let storage = Err(ReplicateScopeError::StorageError(StorageError::KeyNotFound));
         assert!(scoped(storage).is_err());
     }

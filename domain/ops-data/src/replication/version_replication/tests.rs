@@ -544,16 +544,17 @@ mod scope_results {
         // A retryable item keeps the job queued even when another source version is missing.
         let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket));
         op.state = ReplicateScopeState::RunVersionReplication;
-        for failure in [
-            ReplicationFailure::Other,
-            ReplicationFailure::SourceVersionMissing,
+        for (failure, reason) in [
+            (ReplicationFailure::Other, "retry"),
+            (ReplicationFailure::SourceVersionMissing, "missing"),
         ] {
-            let message = "failed".to_string();
+            let message = reason.to_string();
             op.accept_item(Err(ReplicationItemError { failure, message }))
                 .unwrap();
         }
         assert_eq!(op.result.failed, 2);
         assert_eq!(op.result.failure, Some(ReplicationFailure::Other));
+        assert_eq!(op.result.last_error.as_deref(), Some("retry"));
     }
 }
 
@@ -1499,7 +1500,7 @@ fn unknown_digest_matches() {
         advance_count: 0,
     };
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Some(false));
+    assert_eq!(op.reference_matches(&cached), Ok(false));
 
     cached.digests.insert(
         ChecksumAlgorithm::Sha256,
@@ -1510,7 +1511,7 @@ fn unknown_digest_matches() {
         },
     );
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Some(true));
+    assert_eq!(op.reference_matches(&cached), Ok(true));
 }
 
 #[test]
@@ -1862,6 +1863,19 @@ fn read_error_retries() {
         (asked(&effects)).as_blob(),
         Some(BlobEffect::Write { .. })
     ));
+}
+
+#[test]
+fn missing_validator_retries() {
+    let mut op = reading_reference(Ulid::from_parts(5, 5));
+    let mut metadata = reference_cached_metadata();
+    metadata.etag = None;
+    let read = StagingSourceEvent::ReadResult {
+        metadata,
+        stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+    };
+    let result = op.next(event_result(Event::staging(read)));
+    assert_eq!(result, Err(ReplicationError::ReplicationFailed.into()));
 }
 
 #[test]

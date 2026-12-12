@@ -35,7 +35,7 @@ use ulid::Ulid;
 
 pub(super) const MAX_SCOPE_VERSIONS: usize = 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReplicateScopeResult {
     pub replicated: u64,
     pub replicated_bytes: u64,
@@ -318,8 +318,8 @@ impl ReplicateScopeOperation {
                 let missing = error.failure == ReplicationFailure::SourceVersionMissing;
                 if !(missing && self.result.failure == Some(ReplicationFailure::Other)) {
                     self.result.failure = Some(error.failure);
+                    self.result.last_error = Some(error.message.clone());
                 }
-                self.result.last_error = Some(error.message.clone());
             }
         }
 
