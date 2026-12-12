@@ -30,12 +30,12 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::plugin_runs::{SourceEvent, journal_entries};
+use aruna_core::plugin_runs::{SourceEvent, finished_run_row, journal_entries};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::workflow::workflow_permission_path;
 use aruna_core::structs::execution::workflow_run::{
-    RunFile, RunOrigin, RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord, run_key,
-    task_key,
+    FinishedRun, RunFile, RunOrigin, RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord,
+    run_key, task_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::types::{Key, KeySpace, Value};
@@ -297,6 +297,8 @@ fn change_run(
                         now_ms,
                     );
                     writes.extend(journal_entries(&event)?);
+                    let run = FinishedRun::from(&*record).to_bytes()?;
+                    writes.push(finished_run_row(&event, run));
                 }
             }
             let payload = events::state_json(record);
