@@ -129,19 +129,23 @@ impl Operation for StepFiringsOperation {
             }
             StepPhase::PollRuns(polling) => {
                 let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
-                let deltas = build_poll_deltas(
-                    polling,
-                    result.values()?,
-                    &mut self.track.active_runs,
-                    firing,
-                )?;
+                let deltas = build_poll_deltas(polling, result.values()?, firing)?;
                 match deltas.is_empty() {
                     true => self.evaluate_current(),
-                    false => self.tx_step(FiringDelta::Poll(deltas), StepPhase::CommitPoll),
+                    false => self.tx_step(
+                        FiringDelta::Poll(deltas),
+                        StepPhase::CommitPoll(firing.active_runs()),
+                    ),
                 }
             }
-            StepPhase::CommitPoll => {
+            StepPhase::CommitPoll(before) => {
                 self.take_tx(result)?;
+                // A concurrent cancellation can leave a polled stage in flight.
+                let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+                if let Some(count) = self.track.active_runs.get_mut(&firing.automation_id) {
+                    let released = before.saturating_sub(firing.active_runs());
+                    *count = count.saturating_sub(released);
+                }
                 self.evaluate_current()
             }
             StepPhase::Evaluate | StepPhase::CommitCancel | StepPhase::ReleaseRun => {

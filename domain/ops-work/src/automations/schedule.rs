@@ -77,7 +77,7 @@ pub(crate) enum StepPhase {
     ReconcileRun(usize),
     CommitRecovery(bool),
     PollRuns(Vec<(usize, Ulid)>),
-    CommitPoll,
+    CommitPoll(usize),
     Evaluate,
     RetryCancel(usize, Ulid),
     CommitCancel,
@@ -239,7 +239,6 @@ pub(crate) fn polled_runs(firing: &Firing) -> Vec<(usize, Ulid)> {
 pub(crate) fn build_poll_deltas(
     polling: Vec<(usize, Ulid)>,
     values: Vec<Option<Value>>,
-    active_runs: &mut BTreeMap<Ulid, usize>,
     firing: &Firing,
 ) -> Result<Vec<PollDelta>, AutomationError> {
     let mut deltas = Vec::new();
@@ -270,9 +269,6 @@ pub(crate) fn build_poll_deltas(
                 }
             }
         };
-        if in_flight && let Some(count) = active_runs.get_mut(&firing.automation_id) {
-            *count = count.saturating_sub(1);
-        }
         deltas.push(delta);
     }
     Ok(deltas)
