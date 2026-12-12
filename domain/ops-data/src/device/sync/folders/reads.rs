@@ -45,6 +45,17 @@ impl FolderRow for SyncBase {
     }
 }
 
+/// The path of a base row that holds synced bytes; any other row reads as none.
+#[derive(Debug, PartialEq)]
+pub struct SyncedPath(pub String);
+
+impl FolderRow for SyncedPath {
+    fn of(key: &[u8], value: &[u8]) -> Option<Self> {
+        let base = SyncBase::from_bytes(value).ok()?;
+        base.synced.and_then(|_| key_path(key)).map(Self)
+    }
+}
+
 /// Every readable row below a prefix, page by page; a row that does not decode is skipped.
 #[derive(Debug, PartialEq)]
 pub struct FolderRowsOperation<T> {
@@ -89,6 +100,11 @@ pub fn list_folders() -> FolderRowsOperation<SyncedFolder> {
 
 /// The base rows of one folder.
 pub fn folder_bases(folder_id: Ulid) -> FolderRowsOperation<SyncBase> {
+    FolderRowsOperation::new(SYNC_BASE_KEYSPACE, folder_prefix(folder_id), SYNC_PAGE_SIZE)
+}
+
+/// The paths of one folder's base rows that hold synced bytes.
+pub fn synced_paths(folder_id: Ulid) -> FolderRowsOperation<SyncedPath> {
     FolderRowsOperation::new(SYNC_BASE_KEYSPACE, folder_prefix(folder_id), SYNC_PAGE_SIZE)
 }
 

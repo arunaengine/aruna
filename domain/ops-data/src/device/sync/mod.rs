@@ -13,7 +13,7 @@ pub mod reconcile;
 pub mod remove;
 pub mod repository;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -42,7 +42,7 @@ use crate::staging::offered_directory::{
 
 use download::ApplyDownloadsOperation;
 use folders::bind::RequestVersionsOperation;
-use folders::reads::read_bound;
+use folders::reads::{SyncedPath, read_bound, synced_paths};
 use folders::{FolderError, store_progress};
 use reconcile::{ReconcileError, ReconcileFolderOperation, ReconcileInput, ReconcilePlan};
 use repository::SYNC_PAGE_SIZE;
@@ -116,6 +116,7 @@ pub fn folder_pass(ids: Option<(NodeId, RealmId)>, folder: SyncedFolder) -> Fold
         folder,
         step: PassStep::Current,
         local: BTreeMap::new(),
+        removed: BTreeSet::new(),
         view: RemoteView::default(),
         pages: VecDeque::new(),
         plan: ReconcilePlan::default(),
@@ -130,6 +131,8 @@ pub struct FolderPassOperation {
     stored: SyncedFolder,
     step: PassStep,
     local: BTreeMap<String, Observed>,
+    /// Synced paths a complete walk of an upload-only folder no longer saw.
+    removed: BTreeSet<String>,
     view: RemoteView,
     pages: VecDeque<Vec<String>>,
     plan: ReconcilePlan,
@@ -142,6 +145,7 @@ pub struct FolderPassOperation {
 enum PassStep {
     Current,
     Sweep,
+    Bases,
     Heads,
     Decide,
     Download,
@@ -181,6 +185,16 @@ impl Operation for FolderPassOperation {
                     Err(error) => self.fail(error.into()),
                 }
             }
+            PassStep::Bases => match result.child::<Vec<SyncedPath>, FolderError>()? {
+                Ok(paths) => {
+                    self.removed = (paths.into_iter())
+                        .map(|path| path.0)
+                        .filter(|path| !self.local.contains_key(path))
+                        .collect();
+                    self.decide_all()
+                }
+                Err(_) => self.fail(ReconcileFolderError::Unavailable),
+            },
             PassStep::Heads => match result.child::<RemoteView, ReconcileFolderError>()? {
                 Ok(view) => {
                     self.view = view;
@@ -274,8 +288,11 @@ impl FolderPassOperation {
                 (file.relative, observed)
             })
             .collect();
+        // Only a complete walk gets here, so a synced path it did not see was removed locally.
         if self.folder.mode == FolderMode::UploadOnly {
-            return self.decide_all();
+            self.step = PassStep::Bases;
+            let bases = synced_paths(self.folder.folder_id);
+            return Ok(Next::Call(IoCall::child(bases)));
         }
         let auth = AuthContext {
             user_id: self.folder.created_by,
@@ -293,6 +310,7 @@ impl FolderPassOperation {
     fn decide_all(&mut self) -> PassTurn {
         let mut keys: Vec<String> = (self.local.keys())
             .chain(self.view.heads.keys())
+            .chain(self.removed.iter())
             .filter(|key| self.view.covers(key))
             .cloned()
             .collect();
@@ -314,6 +332,10 @@ impl FolderPassOperation {
             folder: self.folder.clone(),
             local: subset(&self.local, &page),
             remote: subset(&self.view.heads, &page),
+            removed: (page.iter())
+                .filter(|key| self.removed.contains(*key))
+                .cloned()
+                .collect(),
             now_ms: self.now_ms,
         };
         self.step = PassStep::Decide;
@@ -573,6 +595,92 @@ mod pure_tests {
                 _ => panic!("expected a folder check"),
             }
         }
+    }
+
+    /// An upload-only pass that walked `seen` completely and now pages its synced base paths.
+    fn swept_pass(seen: &[String]) -> FolderPassOperation {
+        use aruna_core::calls::ChildOutcome;
+
+        use crate::staging::offered_directory::ObservedFile;
+
+        let mut folder = reconcile::pure_tests::folder();
+        folder.mode = FolderMode::UploadOnly;
+        let ids = Some((folder.remote.node_id, folder.created_by.realm_id));
+        let mut pass = folder_pass(ids, folder.clone());
+        pass.first().unwrap();
+        let current = ChildOutcome::new(Ok::<_, FolderError>(folder));
+        pass.next(IoResult::Child(current)).unwrap();
+        let observed = (seen.iter())
+            .map(|relative| ObservedFile {
+                relative: relative.clone(),
+                fingerprint: "5-1-1-1".to_string(),
+                size: 5,
+                modified_at_ms: Some(3),
+                version_id: Ulid::from_bytes([6u8; 16]),
+                stat: None,
+            })
+            .collect();
+        let sweep = OfferDirectoryResult {
+            bucket: "folder-x".to_string(),
+            files: seen.len(),
+            removed: 0,
+            observed,
+        };
+        let swept = ChildOutcome::new(Ok::<_, OfferedDirectoryError>(sweep));
+        let bases = pass.next(IoResult::Child(swept)).unwrap();
+        assert!(matches!(bases, Next::Call(IoCall::Child(_))));
+        assert_eq!(pass.step, PassStep::Bases);
+        pass
+    }
+
+    /// Every path the pass decides once it read `synced`, the first page through its base reads.
+    fn decided_paths(pass: &mut FolderPassOperation, synced: &[String]) -> Vec<String> {
+        use aruna_core::calls::ChildOutcome;
+        use aruna_core::effects::{Effect, StorageEffect};
+        use aruna_core::keyspaces::SYNC_BASE_KEYSPACE;
+
+        let paths = synced.iter().cloned().map(SyncedPath).collect::<Vec<_>>();
+        let read = ChildOutcome::new(Ok::<_, FolderError>(paths));
+        let Next::Call(IoCall::Child(mut decide)) = pass.next(IoResult::Child(read)).unwrap()
+        else {
+            panic!("the pass decides a page");
+        };
+        let mut decided: Vec<String> = (decide.start().iter())
+            .flat_map(|effect| match effect {
+                Effect::Storage(StorageEffect::BatchRead { reads, .. }) => reads.clone(),
+                _ => Vec::new(),
+            })
+            .filter(|(space, _)| *space == SYNC_BASE_KEYSPACE)
+            .filter_map(|(_, key)| repository::key_path(&key[..]))
+            .collect();
+        decided.extend(pass.pages.iter().flatten().cloned());
+        decided
+    }
+
+    // A complete walk that no longer sees a synced path decides it, on any page of the folder.
+    #[test]
+    fn pages_removed_paths() {
+        let synced: Vec<String> = (0..300).map(|index| format!("f-{index:03}")).collect();
+        let seen: Vec<String> = synced
+            .iter()
+            .filter(|path| *path != "f-150")
+            .cloned()
+            .collect();
+        let mut pass = swept_pass(&seen);
+        let synced = [synced, vec!["g.txt".to_string()]].concat();
+        let decided = decided_paths(&mut pass, &synced);
+        assert_eq!(decided.len(), 301);
+        assert!(decided.contains(&"f-150".to_string()));
+        assert!(decided.contains(&"g.txt".to_string()));
+        assert_eq!(
+            pass.removed,
+            BTreeSet::from(["f-150".to_string(), "g.txt".to_string()])
+        );
+
+        // The last file of the folder is gone: the walk sees nothing, the base still names it.
+        let mut pass = swept_pass(&[]);
+        let decided = decided_paths(&mut pass, &["paper.txt".to_string()]);
+        assert_eq!(decided, vec!["paper.txt".to_string()]);
     }
 
     fn view(boundary: &str) -> RemoteView {
