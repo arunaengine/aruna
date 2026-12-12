@@ -138,9 +138,14 @@ impl LocalSearchOperation {
     // Every listed subject scores the same, so the page is cut in tie order before describing.
     fn describe(&self, visible: Vec<MetadataRegistryRecord>, matches: &Matches) -> IoCall {
         let mut targets = (visible.into_iter())
-            .filter_map(|record| {
-                let subject_iri = matches.get(&record.document_id)?.first()?.clone();
-                Some((record, subject_iri))
+            .flat_map(|record| {
+                let subjects = matches
+                    .get(&record.document_id)
+                    .cloned()
+                    .unwrap_or_default();
+                subjects
+                    .into_iter()
+                    .map(move |subject_iri| (record.clone(), subject_iri))
             })
             .collect::<Vec<_>>();
         targets.sort_by(|(left, left_subject), (right, right_subject)| {
