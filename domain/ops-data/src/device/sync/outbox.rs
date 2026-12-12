@@ -339,8 +339,9 @@ impl ForwardUploadOperation {
         let Some(folder) = folder else {
             return self.drop_row();
         };
-        // An unbinding folder publishes nothing more; its entries are going.
-        if folder.state == FolderState::Deleting {
+        // Only an active folder publishes: an unbinding one's entries are going, and a paused
+        // one's stay queued unchanged until it resumes.
+        if folder.state != FolderState::Active {
             return Ok(Next::Done(ForwardOutcome::Settled));
         }
         // A deletion the owner stopped propagating stays local; the next pass reports it.
@@ -362,7 +363,8 @@ impl ForwardUploadOperation {
         };
         self.moved = Some(claimed.clone());
         self.step = UploadStep::Claim;
-        Ok(Next::Call(store_call(&self.upload, claimed)))
+        let claim = StoreUploadOperation::new(self.upload.clone(), claimed, true).while_active();
+        Ok(Next::Call(IoCall::child(claim)))
     }
 
     fn walk(&mut self) -> Result<&mut PullWalk, IoError> {
@@ -837,6 +839,62 @@ mod tests {
             stored(&context, &entry).await.state,
             UploadState::Pending { attempts: 1, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn waits_while_paused() {
+        // A paused folder sends nothing and keeps its rows as queued; after resume each row is
+        // forwarded once, which spends one attempt here because no realm node answers.
+        let (_tempdir, context) = context().await;
+        let context = Arc::new(context);
+        let paused = SyncedFolder {
+            state: FolderState::Paused,
+            propagate_deletes: true,
+            ..folder(Ulid::generate())
+        };
+        store_folder(&context, &paused).await.unwrap();
+        let put = upload(paused.folder_id);
+        // A delete a stopped drain left running is due again after a restart.
+        let delete = SyncUpload {
+            relative: "old.txt".to_string(),
+            deleted: true,
+            local_version: None,
+            state: UploadState::Transferring {
+                attempts: 1,
+                bytes_done: 0,
+            },
+            ..upload(paused.folder_id)
+        };
+        for entry in [&put, &delete] {
+            store(&context, entry).await;
+            assert_eq!(
+                forward(&context, entry.clone()).await,
+                ForwardOutcome::Settled
+            );
+            assert_eq!(stored(&context, entry).await, *entry);
+        }
+        // A claim that read the folder before the pause is refused in its own transaction.
+        let running = UploadState::Transferring {
+            attempts: 0,
+            bytes_done: 0,
+        };
+        let claim = StoreUploadOperation::new(put.clone(), running, true).while_active();
+        assert_eq!(drive(claim, &context).await, Ok(false));
+        assert_eq!(stored(&context, &put).await, put);
+
+        let active = SyncedFolder {
+            state: FolderState::Active,
+            ..paused
+        };
+        store_folder(&context, &active).await.unwrap();
+        for entry in [&put, &delete] {
+            assert_eq!(
+                forward(&context, entry.clone()).await,
+                ForwardOutcome::Recheck
+            );
+            let attempts = stored(&context, entry).await.attempts();
+            assert_eq!(attempts, entry.attempts() + 1);
+        }
     }
 
     #[tokio::test]
