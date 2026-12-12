@@ -3,17 +3,21 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
-    EVENT_JOURNAL_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, REPLICATION_JOB_KEYSPACE, S3_BUCKET_KEYSPACE,
+    EVENT_JOURNAL_KEYSPACE, NODE_STATE_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE,
+    REPLICATION_JOB_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, SourceKind, journal_entries};
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::BucketKeyRef;
-use aruna_core::structs::storage::replication_queue::{BlobJobRecord, ReplicateScopeTarget};
+use aruna_core::structs::storage::replication_queue::{
+    BlobJobRecord, ReplicateScopeTarget, blob_job_key,
+};
 use aruna_core::structs::sync_relationship::{SyncRelationship, SyncState, sync_relationship_key};
-use aruna_core::types::Value;
+use aruna_core::types::{Key, KeySpace, Value};
 
 use super::queue::BlobQueueError;
 
@@ -28,6 +32,8 @@ pub enum BlobJobOutcome {
     Retired,
     /// The job waits, parked, for one of these locked source keys.
     AwaitingKey(Vec<BucketKeyRef>),
+    /// The run saved its place at its budget; the job stays queued and due.
+    Continues,
 }
 
 #[derive(Debug, PartialEq)]
@@ -41,9 +47,9 @@ enum RetireState {
 
 type Step = Result<Next<()>, BlobQueueError>;
 
-/// Retires a processed job in one transaction: its row goes only while it still holds this job,
-/// so an enqueue that wrote the row again during the run keeps its own run. The plugin event of
-/// a completed or failed sync job joins the same transaction.
+/// Retires a processed job in one transaction: its row and saved place go only while the row still
+/// holds this job, so an enqueue that wrote the row again during the run keeps its own run. The
+/// plugin event of a completed or failed sync job joins the same transaction.
 #[derive(Debug, PartialEq)]
 pub struct RetireJobOperation {
     key: Vec<u8>,
@@ -59,7 +65,9 @@ impl RetireJobOperation {
         let kind = match outcome {
             BlobJobOutcome::Completed => Some(SourceKind::SyncCompleted),
             BlobJobOutcome::Failed => Some(SourceKind::SyncFailed),
-            BlobJobOutcome::Retired | BlobJobOutcome::AwaitingKey(_) => None,
+            BlobJobOutcome::Retired
+            | BlobJobOutcome::AwaitingKey(_)
+            | BlobJobOutcome::Continues => None,
         };
         Self {
             key,
@@ -140,8 +148,8 @@ impl RetireJobOperation {
             return self.write_event(event);
         }
         self.state = RetireState::DeleteJob(event);
-        let row = (REPLICATION_JOB_KEYSPACE, self.key.clone().into());
-        Ok(Next::Call(IoCall::Delete(vec![row])))
+        let rows = job_rows(&self.key, &self.job)?;
+        Ok(Next::Call(IoCall::Delete(rows)))
     }
 
     fn write_event(&mut self, event: Option<SourceEvent>) -> Step {
@@ -187,6 +195,19 @@ impl Operation for RetireJobOperation {
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
     }
+}
+
+/// The `NODE_STATE_KEYSPACE` row where a long scope run of `job` saves its place.
+pub(super) fn resume_row(job: &BlobJobRecord) -> Result<Key, ConversionError> {
+    Ok([b"blob_scope_resume/", blob_job_key(job)?.as_ref()]
+        .concat()
+        .into())
+}
+
+/// A retired job's queue row and the place its scope run saved.
+fn job_rows(key: &[u8], job: &BlobJobRecord) -> Result<Vec<(KeySpace, Key)>, ConversionError> {
+    let row = (REPLICATION_JOB_KEYSPACE, key.to_vec().into());
+    Ok(vec![row, (NODE_STATE_KEYSPACE, resume_row(job)?)])
 }
 
 #[cfg(test)]

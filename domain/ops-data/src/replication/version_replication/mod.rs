@@ -9,7 +9,7 @@ mod scope;
 mod sync;
 
 pub use authorization::{SourceAuthorization, SourceAuthorizationError};
-pub use scope::{ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult};
+pub use scope::{ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult, ScopeResume};
 pub use sync::map_sync_key;
 
 use crate::connectors::resolver::{NATIVE_SET_ID, ResolveBindingInput, resolve_binding_effect};
