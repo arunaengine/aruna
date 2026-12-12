@@ -98,7 +98,8 @@ fn task_row(task: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Polls a node job at its status URL until it succeeds, fails or is cancelled.
+/// Polls a node job at its status URL until it succeeds, fails, is cancelled or stops
+/// unresolved after this node spent its attempts.
 pub async fn wait_job(api: &Api, status_url: &str) -> Result<Value, CliError> {
     let mut last = String::new();
     loop {
@@ -111,10 +112,50 @@ pub async fn wait_job(api: &Api, status_url: &str) -> Result<Value, CliError> {
                 status["job_id"].as_str().unwrap_or_default()
             );
         }
-        if JOB_ENDED.contains(&state.as_str()) {
+        if wait_over(&status) {
             return Ok(status);
         }
         last = state;
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// An `indeterminate` job stays open for a later success unless this node spent its attempts.
+fn wait_over(status: &Value) -> bool {
+    let state = status["state"].as_str().unwrap_or("unknown");
+    JOB_ENDED.contains(&state)
+        || (state == "indeterminate" && status["locally_exhausted"].as_bool() == Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn first_stop(states: &[Value]) -> Option<usize> {
+        states.iter().position(wait_over)
+    }
+
+    #[test]
+    fn exhausted_import_stops() {
+        let states = [
+            json!({ "state": "queued" }),
+            json!({ "state": "running", "error": { "kind": "retryable" } }),
+            json!({ "state": "indeterminate", "locally_exhausted": false }),
+            json!({ "state": "queued", "attempts": 2 }),
+            json!({ "state": "indeterminate", "locally_exhausted": true }),
+        ];
+        assert_eq!(first_stop(&states), Some(4));
+    }
+
+    #[test]
+    fn indeterminate_keeps_polling() {
+        let states = [
+            json!({ "state": "indeterminate", "locally_exhausted": false }),
+            json!({ "state": "indeterminate" }),
+            json!({ "state": "running" }),
+            json!({ "state": "succeeded", "locally_exhausted": false }),
+        ];
+        assert_eq!(first_stop(&states), Some(3));
     }
 }
