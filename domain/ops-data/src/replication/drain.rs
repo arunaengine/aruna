@@ -46,11 +46,11 @@ use super::page::deliver::{DeliverPagesOperation, PageReport, PageTransport, pag
 use super::parking::{PARKED_DUE, ParkJobOperation};
 use super::plaintext::{HolderCheckOperation, PlaintextError, job_consent, relationship_consent};
 use super::queue::BlobQueueError;
-use super::retire::{BlobJobOutcome, RetireJobOperation};
+use super::retire::{BlobJobOutcome, RetireJobOperation, resume_row};
 use super::source_rules::SourceAuthOperation;
 use super::version_replication::{
-    ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult, SourceAuthorization,
-    SourceAuthorizationError,
+    ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult, ScopeResume,
+    SourceAuthorization, SourceAuthorizationError,
 };
 use crate::replication::mirror_repair::SyncMirrorError;
 use crate::replication::mirror_repair::kick::KickRepairOperation;
@@ -507,6 +507,11 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
             Ok(BlobJobOutcome::AwaitingKey(keys)) => {
                 let park = ParkJobOperation::new(job.0, job.1, keys, self.now_ms);
                 self.call(BatchStep::Parked, IoCall::child(park))
+            }
+            // The run saved its place: the job stays queued and due, and a later drain goes on.
+            Ok(BlobJobOutcome::Continues) => {
+                self.has_more_due = true;
+                self.next_job()
             }
             Err(error) => self.reschedule(job, error),
         }
@@ -1147,8 +1152,13 @@ impl ProcessJobOperation {
 
     fn gated(&mut self, gate: Option<GateContext>) -> JobTurn {
         let routing = self.node_routing.take().ok_or(IoError::Unfinished)?;
-        let mut operation =
-            ReplicateScopeOperation::new(self.job.input.clone()).with_routing(routing);
+        let resume = ScopeResume {
+            row: resume_row(&self.job)?,
+            job_id: self.job.job_id,
+        };
+        let mut operation = ReplicateScopeOperation::new(self.job.input.clone())
+            .with_routing(routing)
+            .with_resume(resume);
         if let Some(gate) = gate {
             operation = operation.with_gate(gate);
         }
@@ -1419,8 +1429,11 @@ impl ProcessJobOperation {
             Ok(result) => result,
             Err(error) => return self.failure(Some(scope_failure(&error)), error.to_string()),
         };
-        if result.failed == 0 && !result.awaiting.is_empty() {
-            let outcome = Ok(BlobJobOutcome::AwaitingKey(result.awaiting));
+        if result.failed == 0 && (result.resumes || !result.awaiting.is_empty()) {
+            let outcome = Ok(match result.resumes {
+                true => BlobJobOutcome::Continues,
+                false => BlobJobOutcome::AwaitingKey(result.awaiting),
+            });
             let progressed = (self.relationship.as_mut()).filter(|_| result.replicated > 0);
             let Some(relationship) = progressed else {
                 return self.finish(outcome);
