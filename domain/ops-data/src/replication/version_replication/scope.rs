@@ -552,7 +552,14 @@ impl ReplicateScopeOperation {
     }
 
     fn request_iteration_page(&mut self) -> ScopeTurn {
-        let prefix = match VersionKey::bucket_prefix(&self.input.bucket) {
+        // An exact object reads only its own versions.
+        let prefix = match self.iteration_prefix.as_deref() {
+            Some(key) if self.exact_object_exists => {
+                VersionKey::object_prefix(&self.input.bucket, key)
+            }
+            _ => VersionKey::bucket_prefix(&self.input.bucket),
+        };
+        let prefix = match prefix {
             Ok(prefix) => prefix,
             Err(err) => return self.fail(err.into()),
         };

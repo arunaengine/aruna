@@ -425,9 +425,11 @@ fn exact_hit_iterates() {
     assert!(matches!(effects, Ok(Next::Call(IoCall::Read(_)))));
 
     let effects = op.next(row(Some(vec![2u8].into())));
-    let Ok(Next::Call(IoCall::Page { .. })) = &effects else {
+    let Ok(Next::Call(IoCall::Page { prefix, .. })) = &effects else {
         panic!("expected iteration after exact object lookup")
     };
+    let own = VersionKey::object_prefix("bucket", "dir/file.txt").unwrap();
+    assert_eq!(prefix.as_ref(), own.as_slice());
 
     let matching_version = Ulid::generate();
     let effects = op.next(page(
