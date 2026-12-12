@@ -486,9 +486,17 @@ impl ReconcileFolderOperation {
                 .unwrap_or_default(),
             blake3: local.and_then(|local| local.blake3),
             size: local.map(|local| local.size).unwrap_or_default(),
+            // A downloaded file has no local version, so its delete is named by the synced
+            // remote version: a later delete of a recreated key must not replay this one.
             local_version: local
                 .and_then(|local| local.version_id)
-                .or_else(|| base.and_then(|base| base.local_version_id)),
+                .or_else(|| base.and_then(|base| base.local_version_id))
+                .or_else(|| {
+                    let synced = base.and_then(|base| base.synced.as_ref());
+                    synced
+                        .filter(|_| deleted)
+                        .map(|synced| synced.remote_version_id)
+                }),
             queued_at_ms: self.input.now_ms,
             state: UploadState::Pending {
                 due_at_ms: self.input.now_ms,
@@ -1009,6 +1017,32 @@ pub(super) mod pure_tests {
         assert!(plan.downloads.is_empty());
         assert_eq!(plan.uploads, 0);
         assert_eq!(plan.pending, 1);
+    }
+
+    #[test]
+    fn names_each_delete() {
+        // Two deletes of downloaded files at one key must not share a receipt,
+        // while a pass over a delete that is still owed adds no second row.
+        let mut rows = Vec::new();
+        for version in [Ulid::from_bytes([4u8; 16]), Ulid::from_bytes([5u8; 16])] {
+            let downloaded = Some(base("5-1-1-1", Some(version)));
+            let (mut operation, stored) = operation(None, downloaded, None);
+            assert!(
+                operation
+                    .push_upload(0, "paper.txt", true, None, stored.as_ref())
+                    .unwrap()
+            );
+            let row = SyncUpload::from_bytes(&operation.writes[0].2).expect("a row");
+            assert_eq!(row.local_version, Some(version));
+            rows.push((version, row));
+        }
+        assert_ne!(rows[0].1.local_version, rows[1].1.local_version);
+
+        let (version, row) = rows.swap_remove(0);
+        let downloaded = Some(base("5-1-1-1", Some(version)));
+        let (operation, stored) = operation(None, downloaded, Some(head(version, false)));
+        let plan = run_queued(operation, stored, Some(row));
+        assert_eq!(plan.uploads, 0);
     }
 
     /// Whether the first thing this pass asks for is a hash of the file.
