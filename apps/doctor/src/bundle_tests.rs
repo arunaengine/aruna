@@ -176,6 +176,30 @@ fn refuses_running_node() {
     write_bundle(&sources, &file).unwrap();
 }
 
+// A retained checkpoint lives in the stage folder, which a bundle does not hold.
+#[test]
+fn refuses_retained_checkpoint() {
+    use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
+    use aruna_core::structs::storage::vfs::{BucketScope, VfsKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sources = stopped_node(dir.path());
+    let main = OptimisticTxDatabase::builder(&sources.database_dir)
+        .open()
+        .unwrap();
+    let stage = VfsKey::RetainedStage(BucketScope::new("photos", 1), ulid::Ulid::from(9_u128));
+    let stage = stage.to_bytes().unwrap();
+    insert(main.inner(), NFS_STATE_KEYSPACE, &stage, b"stage");
+    drop(main);
+    let file = dir.path().join("node.bundle");
+    let refused = write_bundle(&sources, &file);
+    assert!(
+        matches!(&refused, Err(SnapshotError::Io(error)) if error.to_string().contains("(count 1)")),
+        "{refused:?}"
+    );
+    assert!(!file.exists() && !leftovers(dir.path()));
+}
+
 /// `bytes` written again without the section `skip`, with the manifest naming `node` if given.
 fn rewrite(bytes: &[u8], skip: &str, node: Option<&[u8]>) -> Vec<u8> {
     let mut reader = SnapshotReader::new(bytes).unwrap();
