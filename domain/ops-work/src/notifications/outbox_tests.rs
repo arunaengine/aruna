@@ -354,6 +354,94 @@ fn rejected_holder_retries() {
     );
 }
 
+fn deliver_call(holder: NodeId, records: Vec<NotificationRecord>) -> Turn {
+    let message = NotificationTransportMessage::DeliverBatch { records };
+    let request = NotificationRequest {
+        node: holder,
+        message,
+    };
+    let effect = Effect::Net(NetEffect::Notification(Box::new(request)));
+    Ok(Next::Call(IoCall::from(effect)))
+}
+
+/// Drains `rows` at `now_ms` up to the first delivery to the only holder.
+fn remote_drain(now_ms: u64, holder: NodeId, rows: Vec<(Key, Value)>) -> DrainOutboxOperation {
+    let (_, config) = config_bytes(holder);
+    let mut operation = DrainOutboxOperation::new(Some(node_id(1)), now_ms);
+    operation.first().unwrap();
+    operation.next(IoResult::Page { rows, next: None }).unwrap();
+    assert!(matches!(
+        operation.next(IoResult::Values(vec![Some(config)])),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+    operation
+}
+
+/// A full remote inbox keeps only its transient rows; the direct notices arrive once.
+#[test]
+fn remote_full_isolated() {
+    let holder = node_id(2);
+    let full = || {
+        answer(NotificationTransportMessage::InboxFull {
+            recipient: user(1, 2),
+        })
+    };
+    let transient = record(user(1, 2), NotificationClass::Transient, NOW_MS);
+    let direct = record(user(1, 2), NotificationClass::Direct, NOW_MS);
+    let other = record(user(1, 3), NotificationClass::Direct, NOW_MS);
+    let rows: Vec<(Key, Value)> = [&transient, &direct, &other]
+        .into_iter()
+        .enumerate()
+        .map(|(at, notice)| {
+            let outbox = NotificationOutboxRecord {
+                outbox_id: Ulid::from_parts(NOW_MS - 1_000, at as u128),
+                record: notice.clone(),
+            };
+            let (_, key, value) = outbox_write_entry(&outbox).expect("row encodes");
+            (key, value)
+        })
+        .collect();
+    let keys: Vec<Key> = rows.iter().map(|(key, _)| key.clone()).collect();
+
+    let mut operation = remote_drain(NOW_MS, holder, rows.clone());
+    let unaffected = vec![direct, other];
+    assert_eq!(
+        operation.next(full()),
+        deliver_call(holder, unaffected.clone())
+    );
+    let ack = answer(NotificationTransportMessage::DeliverAck { written: 2 });
+    assert_eq!(operation.next(ack), deletes(keys[1..].to_vec()));
+    assert_eq!(
+        operation.next(delete_result()),
+        Ok(Next::Done(Some(DELIVERY_RETRY_AFTER)))
+    );
+
+    // Later runs carry only the held row, until the inbox frees a slot.
+    let later = NOW_MS + DELIVERY_RETRY_AFTER.as_millis() as u64;
+    let mut operation = remote_drain(later, holder, rows[..1].to_vec());
+    assert_eq!(
+        operation.next(full()),
+        Ok(Next::Done(Some(DELIVERY_RETRY_AFTER)))
+    );
+    let mut operation = remote_drain(later * 2 - NOW_MS, holder, rows[..1].to_vec());
+    let ack = answer(NotificationTransportMessage::DeliverAck { written: 1 });
+    assert_eq!(operation.next(ack), deletes(keys[..1].to_vec()));
+}
+
+/// A full answer for a recipient the batch does not hold is a failed holder.
+#[test]
+fn stray_full_fails() {
+    let (mut operation, _) = at_remote(node_id(2));
+    let full = answer(NotificationTransportMessage::InboxFull {
+        recipient: user(1, 3),
+    });
+    assert_eq!(
+        operation.next(full),
+        Ok(Next::Done(Some(DELIVERY_RETRY_AFTER)))
+    );
+    assert!(operation.failed_holders.contains(&node_id(2)));
+}
+
 #[test]
 fn expired_rows_dropped() {
     let (key, value) = outbox_row(record(user(1, 2), NotificationClass::Direct, NOW_MS));

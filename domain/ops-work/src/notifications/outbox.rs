@@ -67,6 +67,7 @@ enum DrainState {
     DeleteLocal,
     Remote {
         holder: NodeId,
+        records: Vec<NotificationRecord>,
         keys: Vec<Key>,
     },
     DeleteRemote,
@@ -121,8 +122,17 @@ impl Operation for DrainOutboxOperation {
                 self.deleted(*event)?;
                 self.next_remote()
             }
-            (DrainState::Remote { holder, keys }, IoResult::Event(event)) => match *event {
-                Event::Net(NetEvent::Notification(answer)) => self.answered(holder, keys, answer),
+            (
+                DrainState::Remote {
+                    holder,
+                    records,
+                    keys,
+                },
+                IoResult::Event(event),
+            ) => match *event {
+                Event::Net(NetEvent::Notification(answer)) => {
+                    self.answered(holder, records, keys, answer)
+                }
                 other => Err(unexpected_event("NetEvent::Notification", &other)),
             },
             (DrainState::Head, IoResult::Event(event)) => match *event {
@@ -336,20 +346,9 @@ impl DrainOutboxOperation {
             Err(InboxError::TransientCap(recipient)) => {
                 warn!(%recipient, "Notification inbox is full; retrying its delivery");
                 self.retry = true;
-                let capped = |record: &NotificationRecord| {
-                    record.recipient == recipient && record.class == NotificationClass::Transient
-                };
-                let count = (self.page.local.iter())
-                    .filter(|(_, record)| capped(record))
-                    .count();
-                if count == 0 {
+                if !hold_back(&mut self.page.local, recipient) {
                     return self.next_remote();
                 }
-                let mut kept = 0;
-                self.page.local.retain(|(_, record)| {
-                    kept += usize::from(capped(record));
-                    !capped(record) || kept <= count / 2
-                });
                 self.upsert_local()
             }
             Err(error) => {
@@ -405,7 +404,11 @@ impl DrainOutboxOperation {
                 false => self.close(),
             };
         };
-        self.state = DrainState::Remote { holder, keys };
+        self.state = DrainState::Remote {
+            holder,
+            records: records.clone(),
+            keys,
+        };
         let message = NotificationTransportMessage::DeliverBatch { records };
         let request = NotificationRequest {
             node: holder,
@@ -418,6 +421,7 @@ impl DrainOutboxOperation {
     fn answered(
         &mut self,
         holder: NodeId,
+        records: Vec<NotificationRecord>,
         keys: Vec<Key>,
         answer: Result<Box<NotificationTransportMessage>, String>,
     ) -> Turn {
@@ -425,12 +429,35 @@ impl DrainOutboxOperation {
             Ok(NotificationTransportMessage::DeliverAck { .. }) => {
                 return self.delete(DrainState::DeleteRemote, keys);
             }
+            Ok(NotificationTransportMessage::InboxFull { recipient }) => {
+                return self.remote_full(holder, records, keys, recipient);
+            }
             Ok(NotificationTransportMessage::Reject(reason)) | Err(reason) => reason,
             Ok(_) => "unexpected notification response".to_string(),
         };
         warn!(holder = %holder, %error, "Failed to deliver notifications to remote holder");
         self.failed_holders.insert(holder);
         self.retry = true;
+        self.next_remote()
+    }
+
+    /// The holder stored nothing: the full inbox keeps some transient rows back, the rest go again.
+    fn remote_full(
+        &mut self,
+        holder: NodeId,
+        records: Vec<NotificationRecord>,
+        keys: Vec<Key>,
+        recipient: UserId,
+    ) -> Turn {
+        warn!(holder = %holder, %recipient, "Remote notification inbox is full; retrying its delivery");
+        self.retry = true;
+        let mut rows: Vec<(Key, NotificationRecord)> = keys.into_iter().zip(records).collect();
+        if !hold_back(&mut rows, recipient) {
+            self.failed_holders.insert(holder);
+        } else if !rows.is_empty() {
+            let (keys, records) = rows.into_iter().unzip();
+            self.page.remote.push_front((holder, records, keys));
+        }
         self.next_remote()
     }
 
@@ -503,6 +530,21 @@ impl RestoreOutboxOperation {
             arming: false,
         }
     }
+}
+
+/// Keeps the earlier half of `recipient`'s transient rows; the later half stays in the outbox.
+/// Returns whether `rows` held any.
+fn hold_back(rows: &mut Vec<(Key, NotificationRecord)>, recipient: UserId) -> bool {
+    let capped = |record: &NotificationRecord| {
+        record.recipient == recipient && record.class == NotificationClass::Transient
+    };
+    let count = rows.iter().filter(|(_, record)| capped(record)).count();
+    let mut kept = 0;
+    rows.retain(|(_, record)| {
+        kept += usize::from(capped(record));
+        !capped(record) || kept <= count / 2
+    });
+    count > 0
 }
 
 /// The check for rows appended during the run, sent as an effect.

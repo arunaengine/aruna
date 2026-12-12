@@ -138,6 +138,10 @@ impl Operation for DeliverBatchOperation {
             (DeliverState::Upsert(config), result) => {
                 let outcome = match result.child::<InboxWriteOutcome, InboxError>()? {
                     Ok(outcome) => outcome,
+                    Err(InboxError::TransientCap(recipient)) => {
+                        let full = NotificationTransportMessage::InboxFull { recipient };
+                        return Ok(Next::Done(full));
+                    }
                     Err(error) => return reject(error.to_string()),
                 };
                 if outcome.recipients.is_empty() {
@@ -235,6 +239,16 @@ mod call_tests {
         assert_eq!(
             rejected(deliver.next(failed)),
             InboxError::Conflict.to_string()
+        );
+
+        let mut deliver = DeliverBatchOperation::new(peer_input(), batch());
+        deliver.state = DeliverState::Upsert(config.clone());
+        let full = child::<InboxWriteOutcome, _>(Err(InboxError::TransientCap(user(1, 2))));
+        assert_eq!(
+            deliver.next(full),
+            Ok(Next::Done(NotificationTransportMessage::InboxFull {
+                recipient: user(1, 2)
+            }))
         );
 
         let mut deliver = DeliverBatchOperation::new(peer_input(), batch());

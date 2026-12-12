@@ -425,6 +425,11 @@ pub enum NotificationTransportMessage {
     /// The holder could not take the request now and stored nothing; the sender keeps it and
     /// tries again later, unlike after a `Reject`.
     Unavailable(String),
+    /// The inbox of `recipient` holds all the transient notices it may keep, so the holder stored
+    /// nothing; the sender holds back some of that recipient's transient rows and sends the rest.
+    InboxFull {
+        recipient: UserId,
+    },
 }
 
 impl NotificationTransportMessage {
@@ -448,6 +453,7 @@ impl NotificationTransportMessage {
             NotificationTransportMessage::DeliverWatchEvents { .. } => "deliver_watch_events",
             NotificationTransportMessage::WatchEventsAck { .. } => "watch_events_ack",
             NotificationTransportMessage::Unavailable(_) => "unavailable",
+            NotificationTransportMessage::InboxFull { .. } => "inbox_full",
         }
     }
 }
