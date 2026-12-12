@@ -73,6 +73,8 @@ pub struct ReconcileInput {
     pub folder: SyncedFolder,
     pub local: BTreeMap<String, Observed>,
     pub remote: BTreeMap<String, RemoteHead>,
+    /// Synced paths a complete walk no longer saw; each is decided as a local removal.
+    pub removed: BTreeSet<String>,
     pub now_ms: u64,
 }
 
@@ -133,6 +135,7 @@ impl Operation for ReconcileFolderOperation {
             .local
             .keys()
             .chain(self.input.remote.keys())
+            .chain(self.input.removed.iter())
             .cloned()
             .collect();
         paths.sort();
@@ -811,6 +814,7 @@ pub(super) mod pure_tests {
             remote: remote
                 .map(|remote| BTreeMap::from([("paper.txt".to_string(), remote)]))
                 .unwrap_or_default(),
+            removed: BTreeSet::new(),
             now_ms: OBSERVED_AT_MS,
         };
         (ReconcileFolderOperation::new(input), base)
@@ -904,6 +908,7 @@ pub(super) mod pure_tests {
             folder: folder(),
             local,
             remote: BTreeMap::new(),
+            removed: BTreeSet::new(),
             now_ms: 10,
         });
         operation.first().unwrap();
@@ -984,6 +989,36 @@ pub(super) mod pure_tests {
         assert_eq!(plan.downloads.len(), 1);
         assert!(plan.downloads[0].conflicted);
         assert_eq!(plan.downloads[0].guard, WriteGuard::MustNotExist);
+    }
+
+    #[test]
+    fn decides_upload_removal() {
+        // A synced file the walk no longer saw publishes a delete marker, or is reported when
+        // the owner keeps deletions local.
+        let version = Ulid::from_bytes([4u8; 16]);
+        for propagate_deletes in [true, false] {
+            let input = ReconcileInput {
+                folder: SyncedFolder {
+                    mode: FolderMode::UploadOnly,
+                    propagate_deletes,
+                    ..folder()
+                },
+                local: BTreeMap::new(),
+                remote: BTreeMap::new(),
+                removed: BTreeSet::from(["paper.txt".to_string()]),
+                now_ms: OBSERVED_AT_MS,
+            };
+            let synced = Some(base("5-1-1-1", Some(version)));
+            let mut operation = ReconcileFolderOperation::new(input.clone());
+            operation.first().unwrap();
+            let decided = operation.next(stored_rows(synced.clone(), None)).unwrap();
+            assert!(
+                matches!(decided, Next::Call(IoCall::Child(_))),
+                "the entry is recorded"
+            );
+            let plan = run(ReconcileFolderOperation::new(input), synced);
+            assert_eq!(plan.uploads, usize::from(propagate_deletes));
+        }
     }
 
     #[test]
