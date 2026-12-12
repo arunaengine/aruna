@@ -108,7 +108,7 @@ impl Operation for VfsWriteOperation {
                 self.finish(verifier, true)
             }
             WriteStep::Verifier => match vfs_event(result)? {
-                VfsEvent::Verifier { verifier } => self.finish(verifier, false),
+                VfsEvent::Verifier { verifier } => self.finish(verifier, self.is_empty()),
                 other => Err(unexpected(&other)),
             },
         }
@@ -154,7 +154,18 @@ impl VfsWriteOperation {
         if summary.instance_id != self.input.instance_id || summary.delete_pending {
             return Err(VfsError::DeletePending);
         }
+        if self.is_empty() {
+            self.result = Some(WriteResult {
+                written: 0,
+                new_size: summary.logical_size,
+                change: summary.change,
+                verifier: [0; 8],
+                committed: false,
+                publish: false,
+            });
+        }
         let length = match &self.input.change {
+            StageChange::Write { data, .. } if data.is_empty() => Some(summary.logical_size),
             StageChange::Write {
                 data, append: true, ..
             } => summary.logical_size.checked_add(data.len() as u64),
@@ -198,6 +209,10 @@ impl VfsWriteOperation {
     }
 
     fn stage(&mut self) -> WriteTurn {
+        // An empty write stages nothing; after its checks it answers with the current size.
+        if self.is_empty() {
+            return self.unguard();
+        }
         let (scope, instance_id, owner_id) =
             (self.scope()?, self.input.instance_id, self.input.owner_id);
         let group_id = (self.grant.as_ref())
@@ -248,6 +263,10 @@ impl VfsWriteOperation {
             committed: false,
             publish: self.input.anonymous && resize,
         });
+        self.unguard()
+    }
+
+    fn unguard(&mut self) -> WriteTurn {
         let release = self.held.release();
         let release = release.into_iter().next().ok_or(VfsError::Conflict)?;
         self.call(WriteStep::Released, release)
@@ -257,7 +276,7 @@ impl VfsWriteOperation {
     fn released(&mut self, result: IoResult) -> WriteTurn {
         vfs_event(result)?;
         let resize = matches!(self.input.change, StageChange::Truncate { .. });
-        let durable = self.input.stable != WriteStable::Unstable || resize;
+        let durable = (self.input.stable != WriteStable::Unstable || resize) && !self.is_empty();
         match (durable, self.input.checkpoint.clone()) {
             (true, Some(mut checkpoint)) => {
                 if let Some(result) = &self.result {
@@ -268,6 +287,10 @@ impl VfsWriteOperation {
             }
             _ => self.call(WriteStep::Verifier, vfs_call(VfsEffect::WriteVerifier)),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(&self.input.change, StageChange::Write { data, .. } if data.is_empty())
     }
 
     fn finish(&mut self, verifier: [u8; 8], committed: bool) -> WriteTurn {
