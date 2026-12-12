@@ -16,7 +16,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::types::KeySpace;
+use aruna_core::types::{Key, KeySpace};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -209,14 +209,15 @@ impl Operation for CancelRunOperation {
     }
 }
 
-/// Deletes an ended run: its row first, so it is gone at once, then its tasks, events, log and
-/// stored crate.
+/// Deletes an ended run: its tasks, events, log and stored crate first, then its row and visitor
+/// index last, so a retry after an interrupted delete still finds the run and finishes it.
 #[derive(Debug, PartialEq)]
 pub struct DeleteRunOperation {
     auth: AuthContext,
     run_id: Ulid,
     spaces: Vec<KeySpace>,
     accessed: bool,
+    parent: Vec<(KeySpace, Key)>,
 }
 
 impl DeleteRunOperation {
@@ -231,10 +232,11 @@ impl DeleteRunOperation {
                 WORKFLOW_TASK_KEYSPACE,
             ],
             accessed: false,
+            parent: Vec::new(),
         }
     }
 
-    fn page(&self) -> Next<()> {
+    fn page(&mut self) -> Next<()> {
         match self.spaces.last() {
             Some(space) => Next::Call(IoCall::Page {
                 space,
@@ -242,6 +244,9 @@ impl DeleteRunOperation {
                 after: None,
                 limit: DELETE_ROWS,
             }),
+            None if !self.parent.is_empty() => {
+                Next::Call(IoCall::Delete(std::mem::take(&mut self.parent)))
+            }
             None => Next::Done(()),
         }
     }
@@ -266,11 +271,11 @@ impl Operation for DeleteRunOperation {
                     record.state.as_str()
                 )));
             }
-            let mut deletes = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
+            self.parent = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
             if let Some(index_key) = record.visitor_index_key() {
-                deletes.push((APPLETS_KEYSPACE, index_key));
+                self.parent.push((APPLETS_KEYSPACE, index_key));
             }
-            return Ok(Next::Call(IoCall::Delete(deletes)));
+            return Ok(self.page());
         }
         match result {
             IoResult::Done => Ok(self.page()),
