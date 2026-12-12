@@ -578,6 +578,15 @@ While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/bac
 only), writes an atomic snapshot across all Fjall stores and Git repos, verifies its BLAKE3
 checksum, and refuses to overwrite an existing destination file:
 
+> [!IMPORTANT]
+> Neither a backup nor a bundle holds `ARUNA_VFS_STAGE_DIR`. Both commands refuse to publish a file
+> while the node store references SMB or NFS checkpoints there: open writes, sealed SMB closes, and
+> stages retained after a failed publish. A node restored from such a file would not start with the
+> file servers on. While the node runs, close open SMB and NFS writes so the node publishes them,
+> and publish retained stages with the stage recovery routes
+> (`GET /data/buckets/{bucket}/nfs/stages`, then `POST .../stages/{stage_id}/publish`), then run
+> the command again.
+
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
@@ -602,6 +611,8 @@ Before a hardware move or a planned rebuild, stop the node and write one bundle 
 the whole node: the main store (with the node identity and the keys derived from it),
 `craqle/store`, `document-sync`, the Git repositories, every file below `CONTENT_DIR`, `.env`, and
 `backends.toml` when the node has one. The file ends with entry counts and a BLAKE3 checksum.
+Close SMB and NFS writes and publish retained stages before you stop the node, as described for
+live backups above. A stopped node cannot publish them, and the bundle command refuses them.
 
 ```bash
 cd /srv/aruna

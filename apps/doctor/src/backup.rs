@@ -10,9 +10,11 @@ use crate::storage::{
     ImportKeyspaceState, ensure_target_path, keyspace_name, publish_dir, staging_dir, sync_dir,
     sync_dirs,
 };
+use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::keyspaces::{CHECK_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE};
 use aruna_core::structs::storage::broken::StorageCheck;
-use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES};
+use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
+use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, PREFIXES};
 use aruna_storage::snapshot::{SnapshotError, SnapshotReader, SnapshotRecord, SnapshotStats};
 use craqle::{CraqleNode, CraqleOptions, SearchStorage};
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode, Readable};
@@ -91,7 +93,8 @@ pub fn backup_file(socket: &Path, target: &Path) -> Result<(u64, SnapshotStats),
 }
 
 /// Lets `write` fill an owner-only temporary file beside `target`, checks the whole file and
-/// only then publishes it as `target`, never over a file created meanwhile.
+/// only then publishes it as `target`, never over a file created meanwhile. A file whose node
+/// store references file server checkpoints is refused: it cannot carry the stage folder.
 pub(crate) fn publish_file(
     target: &Path,
     write: impl FnOnce(File) -> Result<(), SnapshotError>,
@@ -112,7 +115,30 @@ pub(crate) fn publish_file(
     partial.as_file().sync_all()?;
     let bytes = partial.as_file().metadata()?.len();
     let mut reader = SnapshotReader::new(BufReader::new(File::open(partial.path())?))?;
-    while reader.next_with(|_| Ok(Some(std::io::sink())))?.is_some() {}
+    let (mut in_state, mut checkpoints) = (false, 0_u64);
+    let state = format!("{MAIN_PREFIX}{NFS_STATE_KEYSPACE}");
+    // Only pending SMB close values are read whole, as only they need decoding.
+    while let Some(record) = reader.next_with(|key| {
+        let decoded = in_state && key.first() == Some(&CLOSE_TAG);
+        Ok((!decoded).then(std::io::sink))
+    })? {
+        match record {
+            SnapshotRecord::Keyspace(name) => in_state = name == state,
+            SnapshotRecord::Entry { key, value } if in_state => {
+                checkpoints += u64::from(holds_checkpoint(&key, &value));
+            }
+            SnapshotRecord::Entry { .. } | SnapshotRecord::EndKeyspace => {}
+        }
+    }
+    if checkpoints > 0 {
+        let message = format!(
+            "this file cannot hold the file server checkpoints its node store references \
+             (count {checkpoints}), so a restored node would not start with SMB or NFS on. Close \
+             open SMB and NFS writes, publish retained stages through \
+             /data/buckets/{{bucket}}/nfs/stages, and retry"
+        );
+        return Err(std::io::Error::other(message).into());
+    }
     match partial.persist_noclobber(target) {
         Ok(_) => {}
         Err(failed) if failed.error.kind() == ErrorKind::AlreadyExists => {
@@ -366,6 +392,17 @@ fn git_file(root: &Path, key: &[u8]) -> Result<Option<GitValue>, SnapshotError> 
     Ok(Some(GitValue::File(File::create(path)?)))
 }
 
+/// Whether an `nfs_state` row references a stage file, as node startup recovery reads it: every
+/// live or retained stage, and a pending SMB close with a sealed checkpoint.
+fn holds_checkpoint(key: &[u8], value: &[u8]) -> bool {
+    match key.first() {
+        Some(&STAGE_TAG) => true,
+        Some(&CLOSE_TAG) => PendingCloseRecord::from_bytes(value)
+            .is_ok_and(|record| record.sealed_checkpoint.is_some()),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::restore_backup;
@@ -521,6 +558,123 @@ mod tests {
             } else {
                 assert!(result.is_err());
                 assert!(!target.exists());
+            }
+        }
+    }
+
+    /// A serialized SMB pending close row, with a sealed checkpoint when `sealed`.
+    fn pending_close(sealed: bool) -> Vec<u8> {
+        use aruna_core::structs::identity::auth::AuthContext;
+        use aruna_core::structs::identity::realm::RealmId;
+        use aruna_core::structs::storage::vfs::{BucketScope, FileIdentity, HandleIdentity};
+        use aruna_core::structs::storage::vfs::{HandleKind, PendingCloseRecord, SealedClose};
+        use aruna_core::structs::storage::vfs::{StageBase, VfsRecord};
+        use aruna_core::user::id::UserId;
+        use ulid::Ulid;
+
+        let realm_id = RealmId::from_bytes([1; 32]);
+        let owner_user = UserId::new(Ulid::from_parts(1, 1), realm_id);
+        let token = Ulid::from_parts(5, 5);
+        let sealed_checkpoint = sealed.then(|| SealedClose {
+            stage_id: Ulid::from_parts(6, 6),
+            generation: 1,
+            logical_size: 4,
+            base: StageBase::Unpublished {
+                token,
+                predecessor: None,
+            },
+            handle_id: None,
+        });
+        let record = PendingCloseRecord {
+            scope: BucketScope::new("photos", 1),
+            open_id: Ulid::from_parts(2, 2),
+            instance_id: 9,
+            boot_generation: 4,
+            identity: HandleIdentity::File(FileIdentity::Unpublished {
+                token,
+                predecessor: None,
+            }),
+            key: "file.txt".into(),
+            kind: HandleKind::File,
+            access_key: "AKUSER1".into(),
+            write: true,
+            delete_on_close: false,
+            delete_pending: false,
+            disposition_owner: None,
+            version_id: None,
+            owner_user,
+            auth: AuthContext::new(owner_user, realm_id),
+            group_id: Ulid::from_parts(4, 4),
+            sealed_checkpoint,
+            prior_publish: None,
+            attempts: 0,
+            next_at_ms: 100,
+            generation: 0,
+            lease_until_ms: 0,
+        };
+        record.to_bytes().unwrap()
+    }
+
+    // A live backup is refused while a live or retained stage or a sealed SMB close references
+    // a checkpoint. Other file server rows, such as an unsealed close, are backed up.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_referenced_checkpoints() {
+        use super::backup_file;
+        use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
+        use aruna_core::structs::storage::vfs::{BucketScope, VfsKey};
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source_root = dir.path().join("source");
+        let source = open_source(&source_root);
+        let state = source
+            .main
+            .inner()
+            .keyspace(NFS_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+            .unwrap();
+        let bucket = BucketScope::new("photos", 1);
+        let close = VfsKey::PendingClose(bucket.clone(), ulid::Ulid::from(2_u128));
+        let close = close.to_bytes().unwrap();
+        state
+            .insert(VfsKey::Boot.to_bytes().unwrap(), "boot")
+            .unwrap();
+        state
+            .insert(close.as_slice(), pending_close(false))
+            .unwrap();
+        let socket = dir.path().join("backup.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let serve = |target: &Path| {
+            let bytes = backup_bytes(&source_root, &source);
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.write_all(&bytes).unwrap();
+                });
+                let result = backup_file(&socket, target);
+                server.join().unwrap();
+                result
+            })
+        };
+        serve(&dir.path().join("unsealed.backup")).unwrap();
+
+        let retained = VfsKey::RetainedStage(bucket.clone(), ulid::Ulid::from(9_u128));
+        let live = VfsKey::LiveStage(bucket, 3).to_bytes().unwrap();
+        for (name, key, value) in [
+            ("live", live, b"stage".to_vec()),
+            ("retained", retained.to_bytes().unwrap(), b"stage".to_vec()),
+            ("sealed", close.clone(), pending_close(true)),
+        ] {
+            let before = state.get(key.as_slice()).unwrap();
+            state.insert(key.as_slice(), value).unwrap();
+            let target = dir.path().join(format!("{name}.backup"));
+            let refused = serve(&target).unwrap_err().to_string();
+            assert!(refused.contains("(count 1)"), "{name}: {refused}");
+            assert!(!target.exists(), "{name}");
+            match before {
+                Some(before) => state.insert(key.as_slice(), before).unwrap(),
+                None => state.remove(key.as_slice()).unwrap(),
             }
         }
     }
