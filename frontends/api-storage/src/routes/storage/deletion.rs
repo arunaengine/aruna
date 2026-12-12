@@ -341,8 +341,7 @@ pub async fn deletion_preflight(
             key_marker: request.multipart_key_marker,
             upload_id_marker: multipart_upload_marker,
             max_uploads: limit,
-        })
-        .complete_scan(),
+        }),
         &state.get_ctx(),
     )
     .await

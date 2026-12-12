@@ -1,4 +1,4 @@
-//! Tests multipart upload listing: bucket filters, scan budgets, ordering, markers and prefixes.
+//! Tests multipart upload listing: bucket filters, full scans, ordering, markers and prefixes.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -15,11 +15,6 @@ use std::time::{Duration, SystemTime};
 impl ListUploadsOperation {
     fn with_scan_limit(mut self, scan_round_limit: usize) -> Self {
         self.scan_round_limit = scan_round_limit;
-        self
-    }
-
-    fn with_scan_budget(mut self, max_scan_rows: usize) -> Self {
-        self.max_scan_rows = max_scan_rows;
         self
     }
 }
@@ -136,25 +131,86 @@ async fn scans_foreign_rounds() {
 }
 
 #[tokio::test]
-async fn scan_budget_fails() {
+async fn foreign_rows_paginate() {
     let storage_handle = storage::memory::MemoryStorage::open();
     let driver_ctx = test_context(storage_handle.clone());
 
-    for (index, key) in ["a", "b", "c"].into_iter().enumerate() {
+    let rows = [
+        ("bucket", "z/1"),
+        ("other", "a"),
+        ("bucket", "dir/3"),
+        ("other", "b"),
+        ("bucket", "a.txt"),
+        ("other", "c"),
+        ("bucket", "dir/1"),
+        ("other", "d"),
+        ("bucket", "m.txt"),
+        ("other", "e"),
+        ("bucket", "dir/2"),
+    ];
+    for (index, (bucket, key)) in rows.into_iter().enumerate() {
         seed_upload(
             &storage_handle,
-            &upload_record(Ulid::from_bytes([(index + 1) as u8; 16]), "other", key),
+            &upload_record(Ulid::from_bytes([(index + 1) as u8; 16]), bucket, key),
         )
         .await;
     }
 
-    let result = drive(
-        ListUploadsOperation::new(input("bucket", 1)).with_scan_budget(2),
+    let page = |key_marker: Option<String>, upload_id_marker: Option<Ulid>| {
+        ListUploadsOperation::new(ListUploadsInput {
+            bucket: "bucket".to_string(),
+            prefix: None,
+            delimiter: Some("/".to_string()),
+            key_marker,
+            upload_id_marker,
+            max_uploads: 2,
+        })
+        .with_scan_limit(2)
+    };
+    let first = drive(page(None, None), &driver_ctx).await.unwrap();
+    assert_eq!(first.uploads.len(), 1);
+    assert_eq!(first.uploads[0].key, "a.txt");
+    assert_eq!(first.common_prefixes, vec!["dir/"]);
+    assert!(first.is_truncated);
+    assert_eq!(first.next_key_marker.as_deref(), Some("dir/3"));
+    assert_eq!(first.next_upload_marker, Some(Ulid::from_bytes([3; 16])));
+
+    let second = drive(
+        page(first.next_key_marker, first.next_upload_marker),
         &driver_ctx,
     )
-    .await;
+    .await
+    .unwrap();
+    assert_eq!(second.uploads.len(), 1);
+    assert_eq!(second.uploads[0].key, "m.txt");
+    assert_eq!(second.common_prefixes, vec!["z/"]);
+    assert!(!second.is_truncated);
+    assert_eq!(second.next_key_marker, None);
+}
 
-    assert_eq!(result, Err(ListUploadsError::ScanBudgetExceeded));
+#[test]
+fn retains_one_page() {
+    let mut operation = ListUploadsOperation::new(input("bucket", 2));
+    for index in (1..=20u8).rev() {
+        operation.retain(upload_record(
+            Ulid::from_bytes([index; 16]),
+            "bucket",
+            &format!("key-{index:02}"),
+        ));
+        assert!(operation.candidates.len() <= 3);
+    }
+
+    let Next::Done(result) = operation.finish() else {
+        panic!("finish returns a page");
+    };
+    let keys: Vec<&str> = result
+        .uploads
+        .iter()
+        .map(|upload| upload.key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["key-01", "key-02"]);
+    assert!(result.is_truncated);
+    assert_eq!(result.next_key_marker.as_deref(), Some("key-02"));
 }
 
 #[tokio::test]

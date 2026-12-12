@@ -1,8 +1,7 @@
-//! Shares the S3 listing helpers: common prefixes, resume markers and page building.
+//! Shares the S3 listing helpers: common prefixes and resume markers.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::structs::storage::blob::common_prefix_of;
 use std::cmp::Ordering;
 use ulid::Ulid;
 
@@ -23,19 +22,6 @@ impl ListMarker<'_> {
             Ordering::Equal => self.id.is_some_and(|marker| id > marker),
         }
     }
-}
-
-/// Drops entries at or before `marker`; `key_of`/`id_of` supply the sort pair.
-pub fn retain_after_marker<T>(
-    entries: &mut Vec<T>,
-    marker: Option<ListMarker<'_>>,
-    key_of: impl Fn(&T) -> &str,
-    id_of: impl Fn(&T) -> Ulid,
-) {
-    let Some(marker) = marker else {
-        return;
-    };
-    entries.retain(|entry| marker.is_after(key_of(entry), id_of(entry)));
 }
 
 /// Common prefixes emitted by one page, the group a resume marker already
@@ -94,68 +80,5 @@ pub fn split_after_marker<T>(
     match entries.iter().position(|entry| id_of(entry) == marker) {
         Some(index) => entries.split_off(index + 1),
         None => Vec::new(),
-    }
-}
-
-/// One listing page: retained entries, emitted prefixes, the last
-/// emitted index and whether input entries remained.
-#[derive(Debug)]
-pub struct ListingPage<T> {
-    pub entries: Vec<T>,
-    pub prefixes: Vec<String>,
-    pub truncated: bool,
-    pub last_index: Option<usize>,
-}
-
-/// Builds one listing page from sorted entries: consecutive entries sharing a
-/// common prefix collapse into one prefix, other entries are cloned, and `limit`
-/// caps the number of emitted entries.
-pub fn build_page<T: Clone>(
-    entries: &[T],
-    limit: usize,
-    prefix: Option<&str>,
-    delimiter: Option<&str>,
-    key_of: impl Fn(&T) -> &str,
-) -> ListingPage<T> {
-    let mut kept = Vec::new();
-    let mut prefixes = Vec::new();
-    let mut last_index = None;
-    let mut index = 0;
-
-    while index < entries.len() {
-        if kept.len() + prefixes.len() >= limit {
-            return ListingPage {
-                entries: kept,
-                prefixes,
-                truncated: true,
-                last_index,
-            };
-        }
-        match common_prefix_of(key_of(&entries[index]), prefix, delimiter) {
-            Some(group) => {
-                let mut last = index;
-                while last + 1 < entries.len()
-                    && common_prefix_of(key_of(&entries[last + 1]), prefix, delimiter).as_deref()
-                        == Some(group.as_str())
-                {
-                    last += 1;
-                }
-                last_index = Some(last);
-                prefixes.push(group);
-                index = last + 1;
-            }
-            None => {
-                last_index = Some(index);
-                kept.push(entries[index].clone());
-                index += 1;
-            }
-        }
-    }
-
-    ListingPage {
-        entries: kept,
-        prefixes,
-        truncated: false,
-        last_index,
     }
 }
