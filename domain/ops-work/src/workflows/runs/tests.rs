@@ -44,13 +44,16 @@ use aruna_workflow_contract::preflight::RunLogEntry;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::admit::{AdmittedRun, PinnedInput, RunRequest, StartRunOperation};
+use super::admit::{
+    AdmittedRun, PinnedInput, ReconcileRunOperation, ReconciledRun, RecordRunOperation, RunRequest,
+    StartRunOperation,
+};
 use super::cancel::{CancelRunOperation, DeleteRunOperation};
 use super::data::{area_of, resolve};
 use super::events::ReadEventsOperation;
 use super::log::{AppendLogOperation, LoadLogOperation};
 use super::reads::{ListTasksOperation, RunSnapshotOperation, TaskFilter, log_chunk};
-use super::recover::{InterruptRunOperation, Interrupted};
+use super::recover::{InterruptRunOperation, Interrupted, UnattachedRunsOperation};
 use super::run::{
     AnswerCallOperation, ApplyEventOperation, CallNode, Chunk, FinishRunOperation, Inbound,
     PrepareRunOperation, Prepared, SessionOperation, Uploads, inbound,
@@ -371,6 +374,219 @@ async fn admits_once() {
     );
     let events = runs.events(first.record.run_id, 0).await;
     assert_eq!(events, vec![(1, "run".to_owned())]);
+}
+
+// A run interrupted before its job was submitted or attached gets exactly one job on replay.
+#[tokio::test]
+async fn replays_interrupted_admission() {
+    let runs = runs().await;
+    let alice = runs.fixture.alice.clone();
+    let request = runs.request(Some("before"), json!({"message": "Hola"}));
+    let unsubmitted = record_only(&runs, &request, 31).await;
+    let first = runs.start(&alice, request.clone()).await.unwrap();
+    assert_eq!(
+        (first.created, first.record.run_id),
+        (false, unsubmitted.run_id)
+    );
+    let job = first
+        .record
+        .parent_job_id
+        .expect("the replay queues the job");
+    let again = runs.start(&alice, request).await.unwrap();
+    assert_eq!(again.record.parent_job_id, Some(job));
+    assert_eq!(run_job(&runs, &unsubmitted).await, Some(job));
+
+    let request = runs.request(Some("after"), json!({"message": "Hola"}));
+    let admitted = runs.start(&alice, request.clone()).await.unwrap().record;
+    let job = admitted.parent_job_id.unwrap();
+    detach(&runs, &admitted).await;
+    let replayed = runs.start(&alice, request).await.unwrap();
+    assert_eq!(
+        (replayed.record.run_id, replayed.record.parent_job_id),
+        (admitted.run_id, Some(job))
+    );
+}
+
+// Cancelling a run without an attached job attaches and cancels its job, or ends it cancelled.
+#[tokio::test]
+async fn cancels_unattached_runs() {
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, runs.fixture.alice.clone());
+    let request = runs.request(Some("never"), json!({"message": "Hola"}));
+    let unsubmitted = record_only(&runs, &request, 32).await;
+    let cancel = CancelRunOperation::new(&alice, unsubmitted.run_id, runs.serving());
+    let cancelled = drive(cancel, context).await.unwrap();
+    assert_eq!(
+        (cancelled.state, cancelled.parent_job_id),
+        (RunState::Cancelled, None)
+    );
+    assert_eq!(run_job(&runs, &unsubmitted).await, None);
+
+    let admitted = runs.started().await;
+    detach(&runs, &admitted).await;
+    let cancel = CancelRunOperation::new(&alice, admitted.run_id, runs.serving());
+    let cancelled = drive(cancel, context).await.unwrap();
+    assert_eq!(
+        (cancelled.state, cancelled.parent_job_id),
+        (RunState::Cancelled, admitted.parent_job_id)
+    );
+}
+
+// A failed job lookup while cancelling a run without a job answers a retryable error.
+#[tokio::test]
+async fn defers_failed_lookup() {
+    let runs = runs().await;
+    let mut record = sample_run();
+    (record.node_id, record.parent_job_id) = (runs.fixture.node, None);
+    let mut cancel = CancelRunOperation::new(&runs.fixture.alice, record.run_id, runs.serving());
+    assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let access = crate::workflows::Access {
+        read: true,
+        write: true,
+    };
+    let accessed = ChildOutcome::new(Ok::<_, CatalogError>((record.clone(), access)));
+    let marking = cancel.next(IoResult::Child(accessed));
+    assert!(matches!(marking, Ok(Next::Call(IoCall::Child(_)))));
+    record.state = RunState::Cancelling;
+    let marked = ChildOutcome::new(Ok::<_, CatalogError>(record));
+    let lookup = cancel.next(IoResult::Child(marked));
+    assert!(matches!(lookup, Ok(Next::Call(IoCall::Child(_)))));
+    let deferred = ChildOutcome::new(Ok::<_, CatalogError>(ReconciledRun::Deferred));
+    let answer = cancel.next(IoResult::Child(deferred));
+    assert!(
+        matches!(answer, Err(CatalogError::Unavailable(_))),
+        "{answer:?}"
+    );
+}
+
+// A full active job limit on replay keeps the run and its key, and a later replay queues it.
+#[tokio::test]
+async fn keeps_capped_replay() {
+    use aruna_core::structs::execution::workflow_run::RunLimits;
+
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, runs.fixture.alice.clone());
+    let cap = RunLimits {
+        active_cap: Some(1),
+        ..RunLimits::default()
+    };
+    let start = StartRunOperation::new(&alice, runs.serving(), runs.request(None, json!({})));
+    let active = drive(start.with_limits(cap), context).await.unwrap().record;
+    let request = runs.request(Some("capped"), json!({"message": "Hola"}));
+    let mut capped = active.clone();
+    capped.run_id = Ulid::from_bytes([33; 16]);
+    let capped = record_with(&runs, &request, capped).await;
+    let refused = runs.start(&alice, request.clone()).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Capacity(_))),
+        "{refused:?}"
+    );
+
+    let cancel = CancelRunOperation::new(&alice, active.run_id, runs.serving());
+    drive(cancel, context).await.unwrap();
+    let replayed = runs.start(&alice, request).await.unwrap();
+    assert_eq!(replayed.record.run_id, capped.run_id);
+    assert!(replayed.record.parent_job_id.is_some());
+}
+
+// A restart queues the job of a run stopped before submission and attaches the job of one
+// stopped before attachment, without a client retry; attached and later runs are left alone.
+#[tokio::test]
+async fn recovers_unattached_runs() {
+    let runs = runs().await;
+    let (context, local) = (&runs.fixture.context, runs.serving());
+    let unsubmitted = record_only(&runs, &runs.request(None, json!({})), 34).await;
+    let submitted = runs.started().await;
+    detach(&runs, &submitted).await;
+    let list = |before_ms| UnattachedRunsOperation::new(local.0, before_ms, None);
+    let (later, _) = drive(list(0), context).await.unwrap();
+    assert!(later.is_empty());
+    let (mut found, _) = drive(list(u64::MAX), context).await.unwrap();
+    found.sort();
+    let mut expected = vec![unsubmitted.run_id, submitted.run_id];
+    expected.sort();
+    assert_eq!(found, expected);
+
+    for run_id in found {
+        let reconcile = ReconcileRunOperation::new(run_id, local, false, None).keeping();
+        let reconciled = drive(reconcile, context).await.unwrap();
+        assert!(
+            matches!(reconciled, ReconciledRun::Ready { .. }),
+            "{reconciled:?}"
+        );
+    }
+    let queued = stored_run(&runs, unsubmitted.run_id).await;
+    assert!(queued.parent_job_id.is_some());
+    assert_eq!(queued.parent_job_id, run_job(&runs, &unsubmitted).await);
+    let attached = stored_run(&runs, submitted.run_id).await;
+    assert_eq!(attached.parent_job_id, submitted.parent_job_id);
+    let (rest, _) = drive(list(u64::MAX), context).await.unwrap();
+    assert!(rest.is_empty());
+}
+
+/// Stores a run with its key the way admission does, without submitting its job.
+async fn record_only(runs: &Runs, request: &RunRequest, seed: u8) -> WorkflowRunRecord {
+    let mut record = runs.started().await;
+    record.run_id = Ulid::from_bytes([seed; 16]);
+    record_with(runs, request, record).await
+}
+
+async fn record_with(
+    runs: &Runs,
+    request: &RunRequest,
+    mut record: WorkflowRunRecord,
+) -> WorkflowRunRecord {
+    use aruna_core::structs::execution::workflow_run::run_key_row;
+
+    (record.lineage, record.parent_job_id, record.last_event_seq) = (record.run_id, None, 0);
+    let key = (request.idempotency_key.as_deref()).map(|key| {
+        let row = run_key_row(request.group_id, runs.fixture.alice.user_id, key);
+        (row, request.digest())
+    });
+    let store = RecordRunOperation::new(record, key);
+    let stored = drive(store, &runs.fixture.context).await.unwrap();
+    assert!(stored.created);
+    stored.record
+}
+
+/// Drops the run's job from its record, as a stop between submission and attachment leaves it.
+async fn detach(runs: &Runs, record: &WorkflowRunRecord) {
+    use aruna_core::structs::execution::workflow_run::run_key;
+
+    let mut detached = record.clone();
+    detached.parent_job_id = None;
+    aruna_runner::testing::write_value(
+        &runs.fixture.context.storage_handle,
+        aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE,
+        run_key(record.run_id),
+        detached.to_bytes().unwrap(),
+    )
+    .await;
+}
+
+async fn stored_run(runs: &Runs, run_id: Ulid) -> WorkflowRunRecord {
+    use aruna_core::structs::execution::workflow_run::run_key;
+
+    let stored = aruna_runner::testing::read_value(
+        &runs.fixture.context.storage_handle,
+        aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE,
+        run_key(run_id).to_vec(),
+    )
+    .await;
+    WorkflowRunRecord::from_bytes(&stored.unwrap()).unwrap()
+}
+
+/// The job the run's deduplication key names.
+async fn run_job(runs: &Runs, record: &WorkflowRunRecord) -> Option<JobId> {
+    use aruna_core::structs::execution::job::local::user_dedup_key;
+
+    let dedup = user_dedup_key(
+        record.created_by,
+        &format!("workflow-run/{}", record.run_id),
+    );
+    let find = crate::jobs::submit::local::DedupJobOperation::new(record.created_by, &dedup);
+    let found = drive(find, &runs.fixture.context).await.unwrap();
+    found.map(|(job_id, _)| job_id)
 }
 
 /// Marks `bucket` as encrypting, the way enabling bucket encryption stores it.
@@ -730,6 +946,75 @@ async fn cancels_and_deletes() {
     assert_eq!(drive(read, context).await, Err(CatalogError::NotFound));
     let twice = DeleteRunOperation::new(&alice, queued.run_id);
     assert_eq!(drive(twice, context).await, Err(CatalogError::NotFound));
+}
+
+// Delete keeps an ended automation run while its firing is active, then removes it once it ends.
+#[tokio::test]
+async fn deletes_after_firing() {
+    use aruna_core::automation::keys::active_key;
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::keyspaces::{AUTOMATION_RUNS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+    use aruna_core::structs::execution::workflow_run::{AutomationOrigin, run_key};
+    use aruna_runner::testing::{read_value, write_value};
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let store = &context.storage_handle;
+    let alice = runs.fixture.alice.clone();
+    let mut ended = runs.started().await;
+    let firing_id = Ulid::from_bytes([91; 16]);
+    let automation_id = Ulid::from_bytes([92; 16]);
+    ended.state = RunState::Succeeded;
+    ended.finished_at_ms = Some(100);
+    ended.automation = Some(AutomationOrigin {
+        automation_id,
+        firing_id,
+        stage: "run".into(),
+        applet_id: None,
+        visitor: None,
+        outside_input: false,
+        depth: 0,
+    });
+    let row = run_key(ended.run_id);
+    write_value(
+        store,
+        WORKFLOW_RUN_KEYSPACE,
+        row.clone(),
+        ended.to_bytes().unwrap(),
+    )
+    .await;
+    let active = active_key(firing_id);
+    let firing = automation_id.to_bytes().to_vec();
+    write_value(store, AUTOMATION_RUNS_KEYSPACE, active.clone(), firing).await;
+
+    let events = rows(context, RUN_EVENT_KEYSPACE, row.to_vec()).await;
+    assert!(events > 0);
+    let held = DeleteRunOperation::new(&alice, ended.run_id);
+    assert!(matches!(
+        drive(held, context).await,
+        Err(CatalogError::Conflict(_))
+    ));
+    let kept = read_value(store, WORKFLOW_RUN_KEYSPACE, row.to_vec()).await;
+    assert!(kept.is_some(), "the firing still reads the run's outputs");
+    assert_eq!(
+        rows(context, RUN_EVENT_KEYSPACE, row.to_vec()).await,
+        events
+    );
+
+    let finish = StorageEffect::Delete {
+        key_space: AUTOMATION_RUNS_KEYSPACE,
+        key: active,
+        txn_id: None,
+    };
+    store.send_storage_effect(finish).await;
+    let delete = DeleteRunOperation::new(&alice, ended.run_id);
+    assert_eq!(drive(delete, context).await, Ok(()));
+    assert_eq!(rows(context, RUN_EVENT_KEYSPACE, row.to_vec()).await, 0);
+    assert!(
+        read_value(store, WORKFLOW_RUN_KEYSPACE, row.to_vec())
+            .await
+            .is_none()
+    );
 }
 
 // Cancelling a running run stops its child jobs that have not ended, as its creator.

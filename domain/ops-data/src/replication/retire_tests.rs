@@ -100,14 +100,18 @@ fn read(key_space: &'static str, key: Vec<u8>) -> Step {
 
 #[test]
 fn completed_job_journals() {
-    // The job's own row goes, and the completed sync job journals one event in the same commit.
+    // The job's own row and saved place go, and the completed sync job journals one event in the
+    // same commit.
     let mut operation =
         RetireJobOperation::new(b"row".to_vec(), job(), &BlobJobOutcome::Completed, 5);
     assert_eq!(
         operation.transaction(),
         aruna_core::operation::TransactionMode::Write
     );
-    let delete = IoCall::Delete(vec![(REPLICATION_JOB_KEYSPACE, b"row".to_vec().into())]);
+    let delete = IoCall::Delete(vec![
+        (REPLICATION_JOB_KEYSPACE, b"row".to_vec().into()),
+        (NODE_STATE_KEYSPACE, resume_row(&job()).unwrap()),
+    ]);
     let relationship_key = sync_relationship_key("bucket", Ulid::from_parts(7, 7));
     assert_eq!(
         operation.first(),

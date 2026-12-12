@@ -17,7 +17,7 @@ use aruna_core::vfs_effects::{VfsEffect, VfsEvent};
 use super::*;
 use crate::s3::bucket::key::test_rows::authority_rows;
 use crate::s3::object::put::{PutObjectError, PutObjectResult};
-use crate::vfs::handles_tests::{asked, context, granted, id, user};
+use crate::vfs::handles_tests::{asked, context, grant, granted, id, user};
 use crate::vfs::hosts::tests::{row, stranger};
 use crate::vfs::mutate::tests::stored;
 
@@ -139,7 +139,7 @@ fn publish_stage_completes() {
         key: "recovered/a".to_string(),
         content_length: 5,
         exists: false,
-        preassigned_version_id: Some(id(12)),
+        preassigned_version_id: None,
         quota_ceiling: None,
         routing: NodeRouting::default().snapshot(id(3)),
     };
@@ -163,17 +163,47 @@ fn publish_stage_completes() {
     ));
     let put_res = IoResult::Child(ChildOutcome::new(Ok::<_, PutObjectError>(
         PutObjectResult {
-            version_id: id(12),
+            version_id: id(14),
             ..stored()
         },
     )));
     let Ok(Next::Then { output, calls }) = op.next(put_res) else {
         panic!("expected post-put sync, checkpoint removal and completion");
     };
-    assert_eq!(output.version_id, id(12));
+    assert_eq!(output.version_id, id(14));
     assert_eq!(output.key, "recovered/a");
     assert_eq!(calls.len(), 3);
     assert!(matches!(calls[0], IoCall::Sync));
     assert!(matches!(calls[1], IoCall::Effect(_)));
     assert!(matches!(calls[2], IoCall::Child(_)));
+}
+
+/// A stage older than the head it replaces gets a version minted at publication, so removing
+/// a later delete marker falls back to the published bytes and not to the replaced head.
+#[test]
+fn publish_mints_version() {
+    let mut op = PublishStageOperation::new(PublishStageInput {
+        admin: admin(),
+        stage_id: id(12),
+        generation: 2,
+        expected_head: Some(id(14)),
+        expected_life: None,
+        destination: None,
+        routing: NodeRouting::default(),
+    });
+    admitted(&mut op, &[user()]).unwrap();
+    op.next(IoResult::Values(vec![row(&retained(2))])).unwrap();
+    let prepare = PreparePutOperation::new(PreparePutInput {
+        realm_id: context().realm_id,
+        node_id: context().node_id,
+        user_id: user(),
+        bucket: "bucket".to_string(),
+        key: "p/a".to_string(),
+        content_length: 5,
+        exists: true,
+        preassigned_version_id: None,
+        routing: NodeRouting::default(),
+    })
+    .with_bucket(grant().bucket);
+    assert_eq!(op.next(granted()), Ok(Next::Call(IoCall::child(prepare))));
 }

@@ -68,7 +68,7 @@ async fn lookup_iri_references(
     limit: usize,
 ) -> Result<ReferenceMatches, MetadataIriError> {
     drive(
-        ReferenceLookupOperation::new((predicate_iri, object_iri), limit),
+        ReferenceLookupOperation::new((predicate_iri, object_iri), (None, limit)),
         context,
     )
     .await
@@ -243,16 +243,17 @@ async fn lookup_reads_points() {
         jobs_runtime: None,
         query_handle: None,
     };
-    let (found, matches) = lookup_iri_references(&context, "p", OBJECT, 8)
+    let (found, matches, more) = lookup_iri_references(&context, "p", OBJECT, 8)
         .await
         .unwrap();
     let ids: Vec<Ulid> = found.iter().map(|record| record.document_id).collect();
     assert_eq!(ids, [first, last], "a stale posting names no document");
-    assert_eq!(matches.len(), 2);
-    let (capped, _) = lookup_iri_references(&context, "p", OBJECT, 1)
+    assert_eq!((matches.len(), more), (2, None));
+    // A lookup keeps whole pages, so a document past the limit is not dropped from its page.
+    let (capped, _, more) = lookup_iri_references(&context, "p", OBJECT, 1)
         .await
         .unwrap();
-    assert_eq!(capped.len(), 1);
+    assert_eq!((capped.len(), more), (2, None));
 }
 
 #[tokio::test]
@@ -696,25 +697,39 @@ fn rebuild_counts_postings() {
 
 #[test]
 fn lookup_empty_page() {
-    let mut lookup = ReferenceLookupOperation::new(("p", OBJECT), 10);
+    let mut lookup = ReferenceLookupOperation::new(("p", OBJECT), (None, 10));
     assert!(runs_child(lookup.first()));
     let page = (BacklinkPage::default(), open_budget());
     let answered = child(Ok::<_, BacklinkError>(page));
     assert_eq!(
         lookup.next(answered),
-        Ok(Next::Done((Vec::new(), BTreeMap::new())))
+        Ok(Next::Done((Vec::new(), BTreeMap::new(), None)))
     );
 }
 
 #[test]
 fn lookup_budget_ends() {
-    let mut lookup = ReferenceLookupOperation::new(("p", OBJECT), 10);
+    // A spent budget ends the lookup with a cursor past its last whole page, never as complete.
+    let spent = || {
+        child(Err::<(BacklinkPage, LinkBudget), _>(
+            BacklinkError::BudgetExhausted,
+        ))
+    };
+    let mut stuck = ReferenceLookupOperation::new(("p", OBJECT), (None, 10));
+    stuck.first().unwrap();
+    assert!(stuck.next(spent()).is_err(), "no page was read");
+
+    let paged = Ulid::from_parts(9, 1);
+    let mut lookup = ReferenceLookupOperation::new(("p", OBJECT), (None, 10));
     lookup.first().unwrap();
-    let spent = child(Err::<(BacklinkPage, LinkBudget), _>(
-        BacklinkError::BudgetExhausted,
-    ));
+    let page = BacklinkPage {
+        documents: BTreeMap::new(),
+        next: Some(paged),
+    };
+    let answered = child(Ok::<_, BacklinkError>((page, open_budget())));
+    assert!(runs_child(lookup.next(answered)));
     assert_eq!(
-        lookup.next(spent),
-        Ok(Next::Done((Vec::new(), BTreeMap::new())))
+        lookup.next(spent()),
+        Ok(Next::Done((Vec::new(), BTreeMap::new(), Some(paged))))
     );
 }

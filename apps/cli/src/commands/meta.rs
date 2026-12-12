@@ -250,6 +250,11 @@ async fn import(
     let status = wait_job(api, status_url).await?;
     match status["state"].as_str() {
         Some("succeeded") => report(context, &status, "Import finished."),
+        Some("indeterminate") => Err(CliError::usage(format!(
+            "Import job {} is unresolved. This node spent its attempts without a verdict. \
+             Check it later at {status_url}.",
+            text(&status["job_id"])
+        ))),
         _ => Err(CliError::usage(format!(
             "the import job ended as {}: {}",
             text(&status["state"]),

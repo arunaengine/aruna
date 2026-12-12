@@ -427,13 +427,14 @@ pub async fn get_run(
 
 **Errors**
 - 404 for an unknown run or one the caller cannot read; a second delete is a 404.
-- 409 while the run is queued, planning, running or cancelling."#,
+- 409 while the run is queued, planning, running or cancelling.
+- 409 while the automation firing that started the run is still active, even if the run has ended."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 204, description = "Deleted"),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended", body = ErrorResponse)
+        (status = 409, description = "The run or its automation firing is still active", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

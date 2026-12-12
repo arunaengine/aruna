@@ -400,7 +400,8 @@ fn handles_upload_head() {
         let mut ref_op = MatchEventsOperation::new(realm);
         ref_op.config = Some(config.clone());
         ref_op.autos.push(auto.clone());
-        ref_op.current_row = Some((vec![AUTO_PENDING_ROW, 1], RowDisposition::Drop));
+        let kind = SourceKind::DataUploaded;
+        ref_op.current_row = Some((vec![AUTO_PENDING_ROW, 1], kind, RowDisposition::Drop));
         ref_op
             .rows
             .push((vec![AUTO_PENDING_ROW, 2], second_event.clone()));

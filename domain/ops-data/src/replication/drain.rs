@@ -46,11 +46,11 @@ use super::page::deliver::{DeliverPagesOperation, PageReport, PageTransport, pag
 use super::parking::{PARKED_DUE, ParkJobOperation};
 use super::plaintext::{HolderCheckOperation, PlaintextError, job_consent, relationship_consent};
 use super::queue::BlobQueueError;
-use super::retire::{BlobJobOutcome, RetireJobOperation};
+use super::retire::{BlobJobOutcome, RetireJobOperation, resume_row};
 use super::source_rules::SourceAuthOperation;
 use super::version_replication::{
-    ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult, SourceAuthorization,
-    SourceAuthorizationError,
+    ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult, ScopeResume,
+    SourceAuthorization, SourceAuthorizationError,
 };
 use crate::replication::mirror_repair::SyncMirrorError;
 use crate::replication::mirror_repair::kick::KickRepairOperation;
@@ -345,7 +345,7 @@ impl<T: PageTransport> Operation for ProcessBatchOperation<T> {
                 self.next_job()
             }
             BatchStep::Rescheduled => {
-                result.done()?;
+                result.child::<(), BlobQueueError>()??;
                 self.next_job()
             }
             BatchStep::Parked => {
@@ -475,10 +475,11 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
     }
 
     fn reschedule(&mut self, (key, job): Job, error: String) -> BatchTurn {
-        let (write, due) = reschedule_call(key, &job, error, self.now_ms)?;
+        let (write, due) = reschedule_call(key.clone(), &job, error, self.now_ms)?;
         self.next_due_ms = min_due_at(self.next_due_ms, due);
         self.failed = self.failed.saturating_add(1);
-        self.call(BatchStep::Rescheduled, write)
+        let reschedule = RescheduleJobOperation::new(key, job.job_id, write);
+        self.call(BatchStep::Rescheduled, IoCall::child(reschedule))
     }
 
     fn job_done(&mut self, job: Job, run: JobRun) -> BatchTurn {
@@ -507,6 +508,11 @@ impl<T: PageTransport> ProcessBatchOperation<T> {
             Ok(BlobJobOutcome::AwaitingKey(keys)) => {
                 let park = ParkJobOperation::new(job.0, job.1, keys, self.now_ms);
                 self.call(BatchStep::Parked, IoCall::child(park))
+            }
+            // The run saved its place: the job stays queued and due, and a later drain goes on.
+            Ok(BlobJobOutcome::Continues) => {
+                self.has_more_due = true;
+                self.next_job()
             }
             Err(error) => self.reschedule(job, error),
         }
@@ -1147,8 +1153,13 @@ impl ProcessJobOperation {
 
     fn gated(&mut self, gate: Option<GateContext>) -> JobTurn {
         let routing = self.node_routing.take().ok_or(IoError::Unfinished)?;
-        let mut operation =
-            ReplicateScopeOperation::new(self.job.input.clone()).with_routing(routing);
+        let resume = ScopeResume {
+            row: resume_row(&self.job)?,
+            job_id: self.job.job_id,
+        };
+        let mut operation = ReplicateScopeOperation::new(self.job.input.clone())
+            .with_routing(routing)
+            .with_resume(resume);
         if let Some(gate) = gate {
             operation = operation.with_gate(gate);
         }
@@ -1419,8 +1430,11 @@ impl ProcessJobOperation {
             Ok(result) => result,
             Err(error) => return self.failure(Some(scope_failure(&error)), error.to_string()),
         };
-        if result.failed == 0 && !result.awaiting.is_empty() {
-            let outcome = Ok(BlobJobOutcome::AwaitingKey(result.awaiting));
+        if result.failed == 0 && (result.resumes || !result.awaiting.is_empty()) {
+            let outcome = Ok(match result.resumes {
+                true => BlobJobOutcome::Continues,
+                false => BlobJobOutcome::AwaitingKey(result.awaiting),
+            });
             let progressed = (self.relationship.as_mut()).filter(|_| result.replicated > 0);
             let Some(relationship) = progressed else {
                 return self.finish(outcome);
@@ -1444,6 +1458,11 @@ impl ProcessJobOperation {
             return self.store(Some((result.replicated, None)), outcome);
         }
         let failure = result.failure;
+        // A missing source must not retire another version still waiting for its key.
+        if failure == Some(ReplicationFailure::SourceVersionMissing) && !result.awaiting.is_empty()
+        {
+            return self.finish(Ok(BlobJobOutcome::AwaitingKey(result.awaiting)));
+        }
         if failure.is_some_and(ReplicationFailure::is_writer_denied) {
             return self.finish(Ok(BlobJobOutcome::Failed));
         }
@@ -1490,7 +1509,9 @@ impl ProcessJobOperation {
     }
 
     fn after_failure(&mut self, failure: Option<ReplicationFailure>, error: String) -> JobTurn {
-        if failure.is_some_and(ReplicationFailure::is_denied) {
+        // A requested version that is gone or changed fails the request instead of retrying.
+        let missing = failure == Some(ReplicationFailure::SourceVersionMissing);
+        if missing || failure.is_some_and(ReplicationFailure::is_denied) {
             return self.finish(Ok(BlobJobOutcome::Failed));
         }
         let Some(relationship) = self.relationship.as_mut() else {
@@ -1606,6 +1627,53 @@ pub(super) fn reschedule_call(
         ByteView::from(next_job.to_bytes()?),
     );
     Ok((IoCall::Write(vec![row]), due_at_ms))
+}
+
+/// Writes a failed job back in one transaction only while its row still holds this job, so an
+/// enqueue that wrote the row again during the run keeps its own id and due time.
+#[derive(Debug, PartialEq)]
+pub(super) struct RescheduleJobOperation {
+    key: Vec<u8>,
+    job_id: Ulid,
+    write: Option<IoCall>,
+}
+
+impl Operation for RescheduleJobOperation {
+    type Output = ();
+    type Error = BlobQueueError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Turn<()> {
+        Ok(Next::Call(read_row(
+            REPLICATION_JOB_KEYSPACE,
+            self.key.clone(),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        let Some(write) = self.write.take() else {
+            result.done()?;
+            return Ok(Next::Done(()));
+        };
+        let stored = (result.value()?).and_then(|value| BlobJobRecord::from_bytes(&value).ok());
+        match stored.is_some_and(|stored| stored.job_id == self.job_id) {
+            true => Ok(Next::Call(write)),
+            false => Ok(Next::Done(())),
+        }
+    }
+}
+
+impl RescheduleJobOperation {
+    pub(super) fn new(key: Vec<u8>, job_id: Ulid, write: IoCall) -> Self {
+        Self {
+            key,
+            job_id,
+            write: Some(write),
+        }
+    }
 }
 
 fn cursor_key() -> Key {
@@ -1727,6 +1795,9 @@ fn cursor_merge(
 mod step_tests {
     use super::super::page::deliver::MetadataPages;
     use super::*;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::errors::StorageError;
+    use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicationMode};
 
     fn empty_page() -> IoResult {
         IoResult::Page {
@@ -1773,6 +1844,55 @@ mod step_tests {
     fn jobless_reads_nothing() {
         let mut read = JobRelationshipsOperation::new(&[]);
         assert_eq!(read.first(), Ok(Next::Done(HashMap::new())));
+    }
+
+    /// The run of an on-demand version job whose scope ended with `outcome`.
+    fn scoped(outcome: Result<ReplicateScopeResult, ReplicateScopeError>) -> JobResult {
+        let input = ReplicateScopeInput {
+            bucket: "bucket".to_string(),
+            target: ReplicateScopeTarget::Version {
+                key: "key".to_string(),
+                version_id: Ulid::from_parts(5, 5),
+            },
+            target_node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            auth_context: AuthContext::anonymous(RealmId::from_bytes([9; 32])),
+            replicate_delete_markers: true,
+            mode: ReplicationMode::OnDemand,
+        };
+        let record = BlobJobRecord::new(input, None, 0, Ulid::from_parts(9, 9));
+        let mut job = ProcessJobOperation::new(record, None, NodeRouting::default(), None);
+        job.step = JobStep::Scope;
+        let Ok(Next::Done(run)) = job.next(IoResult::Child(ChildOutcome::new(outcome))) else {
+            panic!("the job run ends after its scope");
+        };
+        run.result
+    }
+
+    #[test]
+    fn missing_source_fails() {
+        use aruna_core::structs::storage::encryption::BucketKeyRef;
+
+        let failed = |failure| ReplicateScopeResult {
+            failed: 1,
+            last_error: Some("failed".to_string()),
+            failure: Some(failure),
+            ..Default::default()
+        };
+        let missing = ReplicationFailure::SourceVersionMissing;
+        assert_eq!(scoped(Ok(failed(missing))), Ok(BlobJobOutcome::Failed));
+        let absent = Err(ReplicateScopeError::VersionNotFound);
+        assert_eq!(scoped(absent), Ok(BlobJobOutcome::Failed));
+        let key = BucketKeyRef::new(Ulid::from_parts(7, 7), 1);
+        let mut mixed = failed(missing);
+        mixed.awaiting.push(key);
+        assert_eq!(
+            scoped(Ok(mixed)),
+            Ok(BlobJobOutcome::AwaitingKey(vec![key]))
+        );
+        // Temporary faults keep the job queued for its next attempt.
+        assert!(scoped(Ok(failed(ReplicationFailure::Other))).is_err());
+        let storage = Err(ReplicateScopeError::StorageError(StorageError::KeyNotFound));
+        assert!(scoped(storage).is_err());
     }
 
     #[test]

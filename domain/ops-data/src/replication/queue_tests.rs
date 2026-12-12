@@ -18,8 +18,8 @@ use aruna_storage::storage::handle::StorageHandle;
 use super::super::drain::{
     AdvanceCursorOperation, BlobDrainResult, BlobJobScan, JobRelationshipsOperation,
     LoadAuthOperation, ProcessBatchOperation, REPLICATION_CURSOR_KEY, ReplicationScanCursor,
-    ScanJobsOperation, SourceRefusal, StoreRelationshipOperation, job_source_auth, mark_failure,
-    mark_progress, mark_success, reschedule_call,
+    RescheduleJobOperation, ScanJobsOperation, SourceRefusal, StoreRelationshipOperation,
+    job_source_auth, mark_failure, mark_progress, mark_success, reschedule_call,
 };
 use super::super::page::deliver::MetadataPages;
 use super::super::retire::{BlobJobOutcome, RetireJobOperation};
@@ -51,6 +51,16 @@ async fn retire_job(
         context,
     )
     .await
+}
+
+/// Reschedules a failed job through the fenced operation, as the drain does.
+async fn reschedule_job(
+    context: &DriverContext,
+    key: Vec<u8>,
+    job: &BlobJobRecord,
+) -> Result<(), BlobQueueError> {
+    let (write, _) = reschedule_call(key.clone(), job, "unavailable".to_string(), 7)?;
+    drive(RescheduleJobOperation::new(key, job.job_id, write), context).await
 }
 use super::super::obligations::{
     DeleteObligationOperation, LiveRepairResult, LiveRepairWrite, OBLIGATION_BATCH_SIZE,
@@ -811,6 +821,41 @@ async fn retire_keeps_replaced() {
         .await
         .expect("retires");
     assert!(read_jobs(&storage).await.is_empty());
+}
+
+#[tokio::test]
+async fn reschedule_keeps_replaced() {
+    // A failed run writes its job back only while the row holds it: a row an enqueue wrote
+    // again during the run keeps its own id, request and due time.
+    let storage = MemoryStorage::open();
+    let context = plain_context(&storage);
+    let failed = BlobJobRecord::new(on_demand_input(), None, 7, Ulid::generate());
+    let replaced = BlobJobRecord::new(on_demand_input(), None, 7, Ulid::generate());
+    let key = blob_job_key(&failed).unwrap().to_vec();
+    write_queue_record(
+        &storage,
+        REPLICATION_JOB_KEYSPACE,
+        key.clone(),
+        replaced.to_bytes().unwrap(),
+    )
+    .await;
+
+    reschedule_job(&context, key.clone(), &failed)
+        .await
+        .expect("reschedules");
+    assert_eq!(
+        read_jobs(&storage).await,
+        vec![(key.clone(), replaced.clone())]
+    );
+
+    reschedule_job(&context, key.clone(), &replaced)
+        .await
+        .expect("reschedules");
+    let jobs = read_jobs(&storage).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].1.job_id, replaced.job_id);
+    assert_eq!(jobs[0].1.attempts, 1);
+    assert!(jobs[0].1.due_at_ms > replaced.due_at_ms);
 }
 
 fn plain_context(storage: &StorageHandle) -> DriverContext {
@@ -2998,6 +3043,38 @@ async fn failed_drain_retains() {
 }
 
 #[tokio::test]
+async fn missing_version_fails() {
+    // An on-demand version absent on the source fails its request instead of retrying.
+    let storage = MemoryStorage::open();
+    write_bucket(&storage, "bucket").await;
+    write_auth_docs(&storage, Ulid::from_parts(2, 2)).await;
+    write_group(&storage, Ulid::from_parts(2, 2)).await;
+    let net_handle = NetHandle::new(aruna_runner::testing::local_net(), storage.clone())
+        .await
+        .expect("net handle starts");
+    let context = DriverContext {
+        net_handle: Some(net_handle),
+        ..plain_context(&storage)
+    };
+    let target = ReplicateScopeTarget::Version {
+        key: "key".to_string(),
+        version_id: Ulid::from_parts(5, 5),
+    };
+    let input = ReplicateScopeInput {
+        target,
+        ..on_demand_input()
+    };
+    drive(QueueBlobOperation::new(input, None), &context)
+        .await
+        .expect("queue succeeds");
+
+    let result = process_blob_batch(&context).await.expect("drain succeeds");
+
+    assert_eq!((result.succeeded, result.failed), (0, 1));
+    assert!(read_jobs(&storage).await.is_empty());
+}
+
+#[tokio::test]
 async fn empty_drain_deletes() {
     // Standalone jobs revalidate the writer against the local node.
     let storage = MemoryStorage::open();
@@ -3036,6 +3113,108 @@ async fn empty_drain_deletes() {
 
     assert_eq!(result.succeeded, 1);
     assert!(read_jobs(&storage).await.is_empty());
+}
+
+/// A drain context for standalone jobs over `markers` delete markers in "bucket", one per key.
+async fn marker_context(markers: u128) -> (StorageHandle, DriverContext) {
+    let storage = MemoryStorage::open();
+    write_bucket(&storage, "bucket").await;
+    write_auth_docs(&storage, Ulid::from_parts(2, 2)).await;
+    write_group(&storage, Ulid::from_parts(2, 2)).await;
+    let marker = BlobVersion::deleted(SystemTime::UNIX_EPOCH, user());
+    let rows = (0..markers)
+        .map(|index| {
+            let key = VersionKey::new(
+                "bucket",
+                format!("other-{index:05}"),
+                Ulid::from_parts(1, index),
+            );
+            let value = marker.to_bytes().unwrap();
+            (
+                BLOB_VERSIONS_KEYSPACE,
+                key.to_bytes().unwrap().into(),
+                value.into(),
+            )
+        })
+        .collect();
+    write_rows(&storage, rows).await.unwrap();
+    let net_handle = NetHandle::new(aruna_runner::testing::local_net(), storage.clone())
+        .await
+        .expect("net handle starts");
+    let mut context = test_context(storage.clone());
+    context.net_handle = Some(net_handle);
+    (storage, context)
+}
+
+async fn saved_places(storage: &StorageHandle) -> usize {
+    let prefix = b"blob_scope_resume/".to_vec().into();
+    let (rows, _) = aruna_storage::scan::iter_prefix_page(
+        storage,
+        NODE_STATE_KEYSPACE,
+        Some(prefix),
+        None,
+        16,
+        None,
+    )
+    .await
+    .unwrap();
+    rows.len()
+}
+
+async fn queue_markers(context: &DriverContext, target: ReplicateScopeTarget) {
+    let input = ReplicateScopeInput {
+        target,
+        replicate_delete_markers: false,
+        ..on_demand_input()
+    };
+    drive(QueueBlobOperation::new(input, None), context)
+        .await
+        .expect("queue succeeds");
+}
+
+#[tokio::test]
+async fn long_scope_resumes() {
+    // A bucket past the version budget saves its place and the next drain finishes it.
+    let (storage, context) = marker_context(1100).await;
+    queue_markers(&context, ReplicateScopeTarget::Bucket).await;
+
+    let first = process_blob_batch(&context).await.expect("drain runs");
+    assert!(first.has_more_due);
+    assert_eq!((first.succeeded, first.failed), (0, 0));
+    let jobs = read_jobs(&storage).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        (jobs[0].1.attempts, jobs[0].1.last_error.as_ref()),
+        (0, None)
+    );
+    assert_eq!(saved_places(&storage).await, 1);
+
+    let second = process_blob_batch(&context).await.expect("drain runs");
+    assert_eq!((second.succeeded, second.failed), (1, 0));
+    assert!(read_jobs(&storage).await.is_empty());
+    assert_eq!(saved_places(&storage).await, 0);
+}
+
+#[tokio::test]
+async fn object_ignores_others() {
+    // Unrelated keys past the budget do not slow an exact object job.
+    let (storage, context) = marker_context(1100).await;
+    let key = "key".to_string();
+    let marker = BlobVersion::deleted(SystemTime::UNIX_EPOCH, user());
+    let row = VersionKey::new("bucket", key.clone(), Ulid::from_parts(9, 9));
+    let rows = vec![(
+        BLOB_VERSIONS_KEYSPACE,
+        row.to_bytes().unwrap().into(),
+        marker.to_bytes().unwrap().into(),
+    )];
+    write_rows(&storage, rows).await.unwrap();
+    queue_markers(&context, ReplicateScopeTarget::Object { key }).await;
+
+    let result = process_blob_batch(&context).await.expect("drain runs");
+
+    assert_eq!((result.succeeded, result.failed), (1, 0));
+    assert!(read_jobs(&storage).await.is_empty());
+    assert_eq!(saved_places(&storage).await, 0);
 }
 
 #[test]

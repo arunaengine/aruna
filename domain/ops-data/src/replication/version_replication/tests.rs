@@ -30,19 +30,20 @@ fn asked<T: std::fmt::Debug, E: std::fmt::Debug>(turn: &Result<Next<T>, E>) -> &
     }
 }
 
-use super::scope::{MAX_SCOPE_VERSIONS, ReplicateScopeState};
+use super::scope::{MAX_SCOPE_VERSIONS, ReplicateScopeState, SavedPlace, ScopeResume};
 use super::sync::{SyncTransferContext, target_key};
 use super::{
     NATIVE_RELATIONSHIP_ID, NATIVE_SET_ID, ObjectTurn, ReplicateObjectError,
     ReplicateObjectOperation, ReplicateObjectState, ReplicateScopeError, ReplicateScopeOperation,
     ReplicationFailure, ReplicationVersion, SourceAuthorization,
 };
+use crate::replication::error::ReplicationError;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, StagingSourceEffect, StorageEffect};
-use aruna_core::errors::BlobError;
+use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
 use aruna_core::events::{BlobEvent, Event, StagingSourceEvent, StorageEvent, SubOperationEvent};
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::replication_protocol::{VersionReplicationMessage, VersionReplicationRequest};
@@ -61,6 +62,7 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobVersion, BucketInfo, CurrentVersionPointer, VersionKey,
 };
 use aruna_core::structs::storage::distribution::delivery::Publication;
+use aruna_core::structs::storage::encryption::BucketKeyRef;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::format::StoredFormat;
@@ -425,9 +427,11 @@ fn exact_hit_iterates() {
     assert!(matches!(effects, Ok(Next::Call(IoCall::Read(_)))));
 
     let effects = op.next(row(Some(vec![2u8].into())));
-    let Ok(Next::Call(IoCall::Page { .. })) = &effects else {
+    let Ok(Next::Call(IoCall::Page { prefix, .. })) = &effects else {
         panic!("expected iteration after exact object lookup")
     };
+    let own = VersionKey::object_prefix("bucket", "dir/file.txt").unwrap();
+    assert_eq!(prefix.as_ref(), own.as_slice());
 
     let matching_version = Ulid::generate();
     let effects = op.next(page(
@@ -457,31 +461,185 @@ fn scope_dedups_versions() {
         Some(cursor),
     ));
 
-    assert!(matches!(effects, Ok(Next::Call(IoCall::Page { .. }))));
-    assert_eq!(op.pending_versions.len(), 1);
+    assert!(matches!(effects, Ok(Next::Call(IoCall::Child(_)))));
+    assert!(op.pending_versions.is_empty());
     assert_eq!(op.pending_keys.len(), 1);
 }
 
-#[test]
-fn scope_rejects_overflow() {
-    // A page pushing the examined total past the budget is rejected before
-    // any of its versions are enqueued.
-    let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket));
-    op.state = ReplicateScopeState::IterateVersions;
-    let values = (0..=MAX_SCOPE_VERSIONS)
-        .map(|index| {
-            version_entry(
-                &format!("key-{index}"),
-                Ulid::from_bytes((index as u128 + 1).to_be_bytes()),
-            )
-        })
+/// Filtered delete markers: a page runs no item, so only the budget ends a run.
+fn marker_page(range: std::ops::Range<u128>, next: Option<u8>) -> IoResult {
+    let rows = range
+        .map(|index| version_entry(&format!("key-{index}"), Ulid::from_parts(1, index)))
         .collect();
+    page(rows, next.map(|cursor| vec![cursor].into()))
+}
 
-    let effects = op.next(page(values, None));
+fn resumed_scope(target: ReplicateScopeTarget, resume: &ScopeResume) -> ReplicateScopeOperation {
+    let mut input = scope_input(target);
+    input.replicate_delete_markers = false;
+    let mut op = ReplicateScopeOperation::new(input).with_resume(resume.clone());
+    op.first().unwrap();
+    op.next(row(Some(bucket_info().to_bytes().unwrap().into())))
+        .unwrap();
+    op
+}
 
-    assert!(op.pending_versions.is_empty());
+fn saved_place(job_id: Ulid, after: u8) -> IoResult {
+    let place = SavedPlace {
+        job_id,
+        after: vec![after],
+    };
+    row(Some(postcard::to_allocvec(&place).unwrap().into()))
+}
+
+#[test]
+fn budget_saves_place() {
+    // A run that reaches the budget saves the page cursor and reports that it goes on.
+    let resume = ScopeResume {
+        row: b"resume".to_vec().into(),
+        job_id: Ulid::from_parts(5, 5),
+    };
+    let mut op = resumed_scope(ReplicateScopeTarget::Bucket, &resume);
+    assert_eq!(op.state, ReplicateScopeState::ReadResume);
+    let turn = op.next(row(None));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Page { after: None, .. }))
+    ));
+
+    let turn = op.next(marker_page(0..512, Some(1)));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+    let Ok(Next::Call(IoCall::Write(rows))) = op.next(marker_page(512..1024, Some(2))) else {
+        panic!("the budget saves the place");
+    };
+    let [(space, key, value)] = rows.as_slice() else {
+        panic!("one saved place");
+    };
+    assert_eq!((*space, key), (NODE_STATE_KEYSPACE, &resume.row));
+    let saved: SavedPlace = postcard::from_bytes(value.as_ref()).unwrap();
+    assert_eq!((saved.job_id, saved.after), (resume.job_id, vec![2]));
+
+    let Ok(Next::Done(result)) = op.next(IoResult::Done) else {
+        panic!("the run ends after saving");
+    };
+    assert!(result.resumes);
+    assert_eq!(op.examined_versions, MAX_SCOPE_VERSIONS);
+}
+
+#[test]
+fn restart_uses_place() {
+    // The next run starts after the saved cursor; retiring the job deletes the place.
+    let resume = ScopeResume {
+        row: b"resume".to_vec().into(),
+        job_id: Ulid::from_parts(5, 5),
+    };
+    let mut op = resumed_scope(ReplicateScopeTarget::Bucket, &resume);
+    let turn = op.next(saved_place(resume.job_id, 2));
+    let Ok(Next::Call(IoCall::Page { after, .. })) = turn else {
+        panic!("the run goes on from the saved place");
+    };
+    assert_eq!(after, Some(vec![2u8].into()));
+
+    let Ok(Next::Done(result)) = op.next(marker_page(1024..1100, None)) else {
+        panic!("the last page ends the run");
+    };
+    assert!(!result.resumes);
+
+    // A place saved by an earlier job of the same key starts over.
+    let mut fresh = resumed_scope(ReplicateScopeTarget::Bucket, &resume);
+    let turn = fresh.next(saved_place(Ulid::from_parts(6, 6), 2));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Page { after: None, .. }))
+    ));
+}
+
+#[test]
+fn delivery_before_save() {
+    // Selected items run before the place is saved; a failed or waiting item keeps the old place.
+    let resume = ScopeResume {
+        row: b"resume".to_vec().into(),
+        job_id: Ulid::from_parts(5, 5),
+    };
+    let waiting = BucketKeyRef::new(Ulid::from_parts(70, 70), 2);
+    let outcomes = [
+        Ok(ReplicationSuboperationResult::Replicated),
+        Err(ReplicateObjectError::PlaintextRefused),
+        Ok(ReplicationSuboperationResult::AwaitingKey(waiting)),
+    ];
+    for last in outcomes {
+        let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket))
+            .with_resume(resume.clone());
+        op.first().unwrap();
+        op.next(row(Some(bucket_info().to_bytes().unwrap().into())))
+            .unwrap();
+        op.next(row(None)).unwrap();
+        op.examined_versions = MAX_SCOPE_VERSIONS - 2;
+        let selected = (0..2)
+            .map(|index| version_entry(&format!("key-{index}"), Ulid::from_parts(2, index)))
+            .collect();
+        let turn = op.next(page(selected, Some(vec![3u8].into())));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let delivered = Ok::<_, ReplicateObjectError>(ReplicationSuboperationResult::Replicated);
+        let turn = op.next(IoResult::Child(ChildOutcome::new(delivered)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let clean = matches!(last, Ok(ReplicationSuboperationResult::Replicated));
+        let turn = op.next(IoResult::Child(ChildOutcome::new(last)));
+        if clean {
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_)))));
+            let Ok(Next::Done(result)) = op.next(IoResult::Done) else {
+                panic!("the run ends after saving");
+            };
+            assert!(result.resumes);
+            assert_eq!(result.replicated, 2);
+        } else {
+            let Ok(Next::Done(result)) = turn else {
+                panic!("the run ends without saving");
+            };
+            assert!(!result.resumes);
+            assert_eq!(result.replicated, 1);
+        }
+    }
+}
+
+#[test]
+fn long_history_resumes() {
+    // One key with more versions than the budget also goes on across runs.
+    let resume = ScopeResume {
+        row: b"resume".to_vec().into(),
+        job_id: Ulid::from_parts(5, 5),
+    };
+    let key = "dir/file.txt".to_string();
+    let mut op = resumed_scope(ReplicateScopeTarget::Object { key: key.clone() }, &resume);
+    op.next(row(Some(vec![2u8].into()))).unwrap();
+    let turn = op.next(row(None));
+    let Ok(Next::Call(IoCall::Page { prefix, .. })) = turn else {
+        panic!("the object scan starts");
+    };
+    let own = VersionKey::object_prefix("bucket", &key).unwrap();
+    assert_eq!(prefix.as_ref(), own.as_slice());
+    let history = |range: std::ops::Range<u128>, next: u8| {
+        let rows = range
+            .map(|index| version_entry(&key, Ulid::from_parts(1, index)))
+            .collect();
+        page(rows, Some(vec![next].into()))
+    };
+    op.next(history(0..512, 1)).unwrap();
+    let turn = op.next(history(512..1024, 2));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_)))));
+}
+
+#[test]
+fn budget_needs_place() {
+    // Without a place to save, a run at the budget fails instead of dropping the rest.
+    let mut input = scope_input(ReplicateScopeTarget::Bucket);
+    input.replicate_delete_markers = false;
+    let mut op = ReplicateScopeOperation::new(input);
+    op.state = ReplicateScopeState::IterateVersions;
+    op.next(marker_page(0..512, Some(1))).unwrap();
+    let turn = op.next(marker_page(512..1024, Some(2)));
     assert_eq!(
-        effects,
+        turn,
         Err(ReplicateScopeError::ScopeLimit {
             limit: MAX_SCOPE_VERSIONS,
         })
@@ -537,6 +695,24 @@ mod scope_results {
         );
         assert_eq!(turn, Ok(Next::Done(op.result.clone())));
     }
+
+    #[test]
+    fn retryable_failure_wins() {
+        // A retryable item keeps the job queued even when another source version is missing.
+        let mut op = ReplicateScopeOperation::new(scope_input(ReplicateScopeTarget::Bucket));
+        op.state = ReplicateScopeState::RunVersionReplication;
+        for (failure, reason) in [
+            (ReplicationFailure::Other, "retry"),
+            (ReplicationFailure::SourceVersionMissing, "missing"),
+        ] {
+            let message = reason.to_string();
+            op.accept_item(Err(ReplicationItemError { failure, message }))
+                .unwrap();
+        }
+        assert_eq!(op.result.failed, 2);
+        assert_eq!(op.result.failure, Some(ReplicationFailure::Other));
+        assert_eq!(op.result.last_error.as_deref(), Some("retry"));
+    }
 }
 
 #[test]
@@ -549,6 +725,9 @@ fn scope_paginates_cursor() {
         vec![version_entry("dir/first", Ulid::from_bytes([1u8; 16]))],
         Some(cursor.clone()),
     ));
+    // The page's version runs before the next page is read.
+    assert!(matches!(effects, Ok(Next::Call(IoCall::Child(_)))));
+    let effects = op.accept_item(Ok(ReplicationSuboperationResult::Replicated));
     let Ok(Next::Call(IoCall::Page { after: start, .. })) = &effects else {
         panic!("expected next scope page")
     };
@@ -559,15 +738,23 @@ fn scope_paginates_cursor() {
         None,
     ));
     assert!(matches!(effects, Ok(Next::Call(IoCall::Child(_)))));
-    assert_eq!(op.pending_versions.len(), 1);
+    assert!(op.pending_versions.is_empty());
+    let effects = op.accept_item(Ok(ReplicationSuboperationResult::Replicated));
+    assert_eq!(effects, Ok(Next::Done(op.result.clone())));
 }
 
 #[tokio::test]
 async fn scope_caps_denied() {
-    // Authorization-denied pages must consume the same finite scan budget.
+    // Authorization-denied pages consume the same budget, and the run keeps the earlier place.
     let input = scope_input(ReplicateScopeTarget::Bucket);
     let (_directory, authorization) = source_auth(&input, false).await;
-    let mut op = ReplicateScopeOperation::new(input).with_source_authorization(authorization);
+    let resume = ScopeResume {
+        row: b"resume".to_vec().into(),
+        job_id: Ulid::from_parts(5, 5),
+    };
+    let mut op = ReplicateScopeOperation::new(input)
+        .with_source_authorization(authorization)
+        .with_resume(resume);
     op.state = ReplicateScopeState::IterateVersions;
 
     let first = (0..512)
@@ -592,23 +779,11 @@ async fn scope_caps_denied() {
         .collect();
     let cursor = vec![2u8].into();
     let effects = op.next(page(second, Some(cursor)));
-    assert!(matches!(effects, Ok(Next::Call(IoCall::Page { .. }))));
     assert_eq!(op.examined_versions, MAX_SCOPE_VERSIONS);
     assert!(op.pending_versions.is_empty());
-
-    let effects = op.next(page(
-        vec![version_entry(
-            "key-1024",
-            Ulid::from_bytes((MAX_SCOPE_VERSIONS as u128 + 1).to_be_bytes()),
-        )],
-        None,
-    ));
-    assert_eq!(
-        effects,
-        Err(ReplicateScopeError::ScopeLimit {
-            limit: MAX_SCOPE_VERSIONS,
-        })
-    );
+    assert_eq!(op.result.failed, MAX_SCOPE_VERSIONS as u64);
+    assert!(!op.result.resumes);
+    assert_eq!(effects, Ok(Next::Done(op.result.clone())));
 }
 
 #[tokio::test]
@@ -1481,7 +1656,7 @@ fn unknown_digest_matches() {
         advance_count: 0,
     };
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Some(false));
+    assert_eq!(op.reference_matches(&cached), Ok(false));
 
     cached.digests.insert(
         ChecksumAlgorithm::Sha256,
@@ -1492,7 +1667,7 @@ fn unknown_digest_matches() {
         },
     );
     op.replication_version = Some(reference(cached.clone()));
-    assert_eq!(op.reference_matches(&cached), Some(true));
+    assert_eq!(op.reference_matches(&cached), Ok(true));
 }
 
 #[test]
@@ -1794,6 +1969,162 @@ fn reference_cleans_blob() {
         op.result,
         ReplicationSuboperationResult::ReplicatedBytes(42)
     );
+}
+
+/// An on-demand reference waiting for its source read.
+fn reading_reference(version_id: Ulid) -> ReplicateObjectOperation {
+    let mut op =
+        ReplicateObjectOperation::new(request_with_mode(version_id, ReplicationMode::OnDemand));
+    op.first().unwrap();
+    op.next(row(Some(
+        reference_blob_version().to_bytes().unwrap().into(),
+    )))
+    .unwrap();
+    let access = ResolvedSourceAccess::OpenDal {
+        kind: SourceConnectorKind::Http,
+        config: HashMap::new(),
+        path: "ref/file.txt".to_string(),
+        version: None,
+    };
+    op.next(event_result(Event::SubOperation(
+        SubOperationEvent::VersionAccessResolved {
+            result: Box::new(Ok(access)),
+        },
+    )))
+    .unwrap();
+    op.next(plain_settings()).unwrap();
+    load_routing(&mut op).unwrap();
+    op
+}
+
+#[test]
+fn read_error_retries() {
+    let version_id = Ulid::generate();
+    let mut failed = reading_reference(version_id);
+    let error = StagingSourceError::NotFound;
+    let effects = failed.next(event_result(Event::staging(StagingSourceEvent::Error {
+        error,
+    })));
+    assert_eq!(effects, Err(ReplicationError::ReplicationFailed.into()));
+
+    // The next attempt reads the restored source and writes its bytes.
+    let mut restored = reading_reference(version_id);
+    let effects = restored.next(event_result(Event::staging(
+        StagingSourceEvent::ReadResult {
+            metadata: reference_cached_metadata(),
+            stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+        },
+    )));
+    assert!(matches!(
+        (asked(&effects)).as_blob(),
+        Some(BlobEffect::Write { .. })
+    ));
+}
+
+#[test]
+fn missing_validator_retries() {
+    let mut op = reading_reference(Ulid::from_parts(5, 5));
+    let mut metadata = reference_cached_metadata();
+    metadata.etag = None;
+    let read = StagingSourceEvent::ReadResult {
+        metadata,
+        stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+    };
+    let result = op.next(event_result(Event::staging(read)));
+    assert_eq!(result, Err(ReplicationError::ReplicationFailed.into()));
+}
+
+#[test]
+fn changed_source_fails() {
+    let mut op = reading_reference(Ulid::generate());
+    let mut changed = reference_cached_metadata();
+    changed.etag = Some("etag-2".to_string());
+    let effects = op.next(event_result(Event::staging(
+        StagingSourceEvent::ReadResult {
+            metadata: changed,
+            stream: BackendStream::new(stream::empty::<Result<Bytes, std::io::Error>>()),
+        },
+    )));
+
+    assert_eq!(effects, Err(ReplicateObjectError::SourceChanged));
+    let failure = ReplicateObjectError::SourceChanged.failure_category();
+    assert_eq!(failure, ReplicationFailure::SourceVersionMissing);
+}
+
+#[test]
+fn access_error_retries() {
+    let mut op = ReplicateObjectOperation::new(request_with_mode(
+        Ulid::generate(),
+        ReplicationMode::OnDemand,
+    ));
+    op.first().unwrap();
+    op.next(row(Some(
+        reference_blob_version().to_bytes().unwrap().into(),
+    )))
+    .unwrap();
+    let effects = op.next(event_result(Event::SubOperation(
+        SubOperationEvent::VersionAccessResolved {
+            result: Box::new(Err(SourceResolutionError::NotFound)),
+        },
+    )));
+    assert_eq!(effects, Err(ReplicationError::ReplicationFailed.into()));
+}
+
+#[test]
+fn missing_version_fails() {
+    let target = ReplicateScopeTarget::Version {
+        key: "dir/file.txt".to_string(),
+        version_id: Ulid::generate(),
+    };
+    let missing = |mode| {
+        let mut input = scope_input(target.clone());
+        input.mode = mode;
+        let mut op = ReplicateScopeOperation::new(input);
+        op.first().unwrap();
+        op.next(row(Some(bucket_info().to_bytes().unwrap().into())))
+            .unwrap();
+        op.next(row(None))
+    };
+    let error = ReplicateScopeError::VersionNotFound;
+    assert_eq!(error.failure(), ReplicationFailure::SourceVersionMissing);
+    assert_eq!(missing(ReplicationMode::OnDemand), Err(error));
+    // A live job for a version that is gone still ends without work.
+    assert!(matches!(
+        missing(ReplicationMode::Live),
+        Ok(Next::Done(result)) if result.failed == 0
+    ));
+}
+
+#[test]
+fn delivered_version_skips() {
+    let mut op = ReplicateObjectOperation::new(request_with_mode(
+        Ulid::generate(),
+        ReplicationMode::OnDemand,
+    ));
+    let location = materialized_location();
+    op.replication_version = Some(ReplicationVersion::Materialized {
+        created_at: SystemTime::now(),
+        created_by: test_user_id(),
+        location: location.clone(),
+        source: Some(reference_source_binding()),
+        metadata: HashMap::new(),
+    });
+    op.build_manifest(None).unwrap();
+    op.cleanup_reference_blob = Some(location.clone());
+    let stream_id = Ulid::generate();
+    op.stream_id = Some(stream_id);
+    op.state = ReplicateObjectState::AwaitNegotiation;
+
+    let payload = VersionReplicationMessage::VersionNegotiationResponse(
+        ReplicationNegotiationResult::AlreadyReplicatedVersion,
+    )
+    .to_bytes()
+    .unwrap();
+    let effects = op.next(blob(BlobEvent::MessageReceived { stream_id, payload }));
+
+    let delete = Effect::blob(BlobEffect::Delete { location });
+    assert_eq!(asked(&effects), &delete);
+    assert_eq!(op.result, ReplicationSuboperationResult::Skipped);
 }
 
 /// Encrypted copies: the source decides after the target's answer and its own settings.

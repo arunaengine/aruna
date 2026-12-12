@@ -385,6 +385,8 @@ pub enum ReplicationFailure {
     Other,
     /// An encrypted source refused a plain target without a permitted plaintext request.
     PlaintextRefused,
+    /// The requested source version is gone or no longer matches; terminal.
+    SourceVersionMissing,
 }
 
 impl ReplicationFailure {

@@ -20,7 +20,7 @@ use ulid::Ulid;
 
 use crate::metadata::iri_index::{MetadataIriError, ReferenceLookupOperation, ReferenceMatches};
 use crate::metadata::registry_cache::{Registry, RegistryReadOperation, cache_answer};
-use crate::metadata::search_cursor::{compare_hits, tie_order};
+use crate::metadata::search_cursor::{SEARCH_DEPTH, compare_hits, tie_order};
 use crate::metadata::span_timing::ReadTiming;
 use crate::metadata::visible_scope::{ReadScopeOperation, VisibleRecords};
 
@@ -30,6 +30,12 @@ type Matches = BTreeMap<Ulid, Vec<String>>;
 
 fn graph_call(effect: MetadataEffect) -> IoCall {
     IoCall::Effect(Box::new(Effect::Metadata(effect)))
+}
+
+/// One batch of the documents whose postings name the reference, after `after`.
+fn lookup((predicate_iri, object_iri): &(String, String), after: Option<Ulid>) -> IoCall {
+    let iris = (predicate_iri.as_str(), object_iri.as_str());
+    IoCall::child(ReferenceLookupOperation::new(iris, (after, SEARCH_DEPTH)))
 }
 
 fn unexpected(answer: &MetadataEvent) -> MetadataError {
@@ -57,6 +63,8 @@ pub struct LocalSearchOperation {
     query: String,
     limit: usize,
     reference: Option<(String, String)>,
+    /// The readable documents of the reference batches scoped so far, and where the next starts.
+    listed: (Vec<MetadataRegistryRecord>, Matches, Option<Ulid>),
     watermark: Option<SearchWatermark>,
     stage: SearchStage,
     timing: ReadTiming,
@@ -77,6 +85,7 @@ impl LocalSearchOperation {
             query,
             limit,
             reference,
+            listed: (Vec::new(), Matches::new(), None),
             watermark: None,
             stage: SearchStage::Registry,
             timing: ReadTiming::default(),
@@ -123,7 +132,7 @@ impl LocalSearchOperation {
         }
         if let Some(matches) = matches.filter(|_| self.query.trim().is_empty()) {
             self.stage = SearchStage::Describe;
-            return Ok(Next::Call(self.describe(visible, &matches)));
+            return Ok(Next::Call(self.describe(&visible, &matches)));
         }
         self.stage = SearchStage::Search;
         Ok(Next::Call(graph_call(MetadataEffect::SearchScope {
@@ -136,11 +145,15 @@ impl LocalSearchOperation {
     }
 
     // Every listed subject scores the same, so the page is cut in tie order before describing.
-    fn describe(&self, visible: Vec<MetadataRegistryRecord>, matches: &Matches) -> IoCall {
-        let mut targets = (visible.into_iter())
-            .filter_map(|record| {
-                let subject_iri = matches.get(&record.document_id)?.first()?.clone();
-                Some((record, subject_iri))
+    fn describe(&self, visible: &[MetadataRegistryRecord], matches: &Matches) -> IoCall {
+        let mut targets = visible
+            .iter()
+            .flat_map(|record| {
+                matches
+                    .get(&record.document_id)
+                    .into_iter()
+                    .flatten()
+                    .map(move |subject| (record, subject))
             })
             .collect::<Vec<_>>();
         targets.sort_by(|(left, left_subject), (right, right_subject)| {
@@ -155,6 +168,10 @@ impl LocalSearchOperation {
                 !mark.precedes(1.0, &record.graph_iri, subject)
             })
         });
+        let targets = targets
+            .into_iter()
+            .map(|(record, subject)| (record.clone(), subject.clone()))
+            .collect();
         graph_call(MetadataEffect::DescribeHits { targets, skipped })
     }
 }
@@ -192,13 +209,9 @@ impl Operation for LocalSearchOperation {
             ));
         }
         Ok(Next::Call(match &self.reference {
-            Some((predicate_iri, object_iri)) => {
+            Some(reference) => {
                 self.stage = SearchStage::References;
-                let iris = (predicate_iri.as_str(), object_iri.as_str());
-                IoCall::child(ReferenceLookupOperation::new(
-                    iris,
-                    crate::metadata::search_cursor::SEARCH_DEPTH,
-                ))
+                lookup(reference, None)
             }
             None => IoCall::child(RegistryReadOperation::new()),
         }))
@@ -222,7 +235,8 @@ impl LocalSearchOperation {
             }
             SearchStage::References => {
                 let found = result.child::<ReferenceMatches, MetadataIriError>()?;
-                let (records, matches) = found?;
+                let (records, matches, more) = found?;
+                self.listed.2 = more;
                 self.timing.restart();
                 self.scope(&records, Some(matches))
             }
@@ -232,8 +246,10 @@ impl LocalSearchOperation {
                     self.timing
                         .note("readable_groups", visible.readable_groups as u64);
                 }
-                let visible = visible.records;
-                self.search(visible, matches)
+                match matches {
+                    Some(matches) => self.scoped_batch(visible.records, matches),
+                    None => self.search(visible.records, None),
+                }
             }
             SearchStage::Describe => match cache_answer(result)? {
                 MetadataEvent::SearchResult { hits } => Ok(Next::Done(hits)),
@@ -251,6 +267,24 @@ impl LocalSearchOperation {
                 other => Err(unexpected(&other)),
             },
         }
+    }
+
+    // Each reference batch is scoped before the next, so documents the caller may not read
+    // never take the place of later readable ones.
+    fn scoped_batch(&mut self, visible: Vec<MetadataRegistryRecord>, mut matches: Matches) -> Turn {
+        let (records, subjects, more) = &mut self.listed;
+        for record in visible {
+            if let Some(found) = matches.remove(&record.document_id) {
+                subjects.insert(record.document_id, found);
+                records.push(record);
+            }
+        }
+        if let (Some(after), Some(reference)) = (more.take(), &self.reference) {
+            self.stage = SearchStage::References;
+            return Ok(Next::Call(lookup(reference, Some(after))));
+        }
+        let (records, subjects, _) = std::mem::take(&mut self.listed);
+        self.search(records, Some(subjects))
     }
 
     fn searched(&mut self, result: IoResult) -> Result<MetadataEvent, MetadataError> {

@@ -9,7 +9,7 @@ use aruna_core::keyspaces::{
     SYNC_BASE_KEYSPACE, SYNC_LOG_KEYSPACE, SYNC_UPLOAD_KEYSPACE, SYNCED_FOLDER_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::structs::synced_folder::{SyncActionRecord, SyncBase, SyncedFolder};
+use aruna_core::structs::synced_folder::{FolderState, SyncActionRecord, SyncBase, SyncedFolder};
 use aruna_core::types::{Key, TxnId, Value};
 use byteview::ByteView;
 use serde::{Deserialize, Serialize};
@@ -224,6 +224,8 @@ pub struct StoreUploadOperation {
     upload: SyncUpload,
     next: UploadState,
     guarded: bool,
+    /// Also refuses the write unless the folder is active, so a pause stops a new claim.
+    while_active: bool,
     written: bool,
 }
 
@@ -233,8 +235,15 @@ impl StoreUploadOperation {
             upload,
             next,
             guarded,
+            while_active: false,
             written: false,
         }
+    }
+
+    /// Refuses the guarded write unless the folder row is still active in the same transaction.
+    pub fn while_active(mut self) -> Self {
+        self.while_active = true;
+        self
     }
 
     fn write(&mut self) -> Next<bool> {
@@ -259,8 +268,11 @@ impl Operation for StoreUploadOperation {
             return Ok(self.write());
         }
         let key = base_key(self.upload.folder_id, &self.upload.relative);
-        let row = (SYNC_UPLOAD_KEYSPACE, key);
-        Ok(Next::Call(IoCall::Read(vec![row])))
+        let mut rows = vec![(SYNC_UPLOAD_KEYSPACE, key)];
+        if self.while_active {
+            rows.push((SYNCED_FOLDER_KEYSPACE, folder_key(self.upload.folder_id)));
+        }
+        Ok(Next::Call(IoCall::Read(rows)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, StoreUploadError> {
@@ -268,11 +280,17 @@ impl Operation for StoreUploadOperation {
             result.done()?;
             return Ok(Next::Done(true));
         }
-        let stored = result.values()?.into_iter().next().flatten();
+        let mut rows = result.values()?.into_iter();
+        let stored = rows.next().flatten();
         let stored = stored.and_then(|bytes| SyncUpload::from_bytes(&bytes).ok());
-        let holds = stored.is_some_and(|stored| {
-            stored.state == self.upload.state && same_version(&stored, &self.upload)
-        });
+        let folder = rows.next().flatten();
+        let folder = folder.and_then(|bytes| SyncedFolder::from_bytes(&bytes).ok());
+        let active =
+            !self.while_active || folder.is_some_and(|folder| folder.state == FolderState::Active);
+        let holds = active
+            && stored.is_some_and(|stored| {
+                stored.state == self.upload.state && same_version(&stored, &self.upload)
+            });
         Ok(match holds {
             true => self.write(),
             false => Next::Done(false),

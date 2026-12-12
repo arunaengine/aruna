@@ -3,11 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::automation::keys::active_key;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    APPLETS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_CRATE_KEYSPACE,
-    WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE,
+    WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
@@ -20,6 +21,7 @@ use aruna_core::types::{Key, KeySpace};
 use tracing::warn;
 use ulid::Ulid;
 
+use super::admit::{ReconcileRunOperation, ReconciledRun};
 use super::run::{cancel_job_call, wake_call};
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
@@ -38,6 +40,8 @@ const DELETE_ROWS: usize = 256;
 enum CancelStep {
     Access,
     Cancelling,
+    Reconcile,
+    Reread,
     Parent(Box<WorkflowRunRecord>),
     Stopped(Box<WorkflowRunRecord>),
     Tasks(Box<WorkflowRunRecord>),
@@ -76,6 +80,16 @@ impl CancelRunOperation {
         Ok(Next::Call(IoCall::child(RunTasksOperation::new(
             self.run_id,
         ))))
+    }
+
+    /// Cancels the run's job when it has one, then its children.
+    fn stop_parent(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
+        let Some(job_id) = record.parent_job_id else {
+            return self.children(record);
+        };
+        let cancel = CancelOwnedOperation::new(record.created_by, job_id, self.now_ms);
+        self.step = CancelStep::Parent(record);
+        Ok(Next::Call(IoCall::child(cancel)))
     }
 
     fn next_child(&mut self, record: Box<WorkflowRunRecord>, mut jobs: Vec<JobId>) -> CancelNext {
@@ -139,14 +153,31 @@ impl Operation for CancelRunOperation {
                 };
                 Ok(Next::Call(change_call(self.run_id, vec![change])))
             }
+            // A run interrupted before its job was attached finds that job by its key first, or
+            // ends cancelled when it never had one.
             CancelStep::Cancelling => {
                 let record = Box::new(changed(result)?);
-                let Some(job_id) = record.parent_job_id else {
-                    return self.children(record);
-                };
-                let cancel = CancelOwnedOperation::new(record.created_by, job_id, self.now_ms);
-                self.step = CancelStep::Parent(record);
-                Ok(Next::Call(IoCall::child(cancel)))
+                if record.parent_job_id.is_some() {
+                    return self.stop_parent(record);
+                }
+                let reconcile = ReconcileRunOperation::new(self.run_id, self.serving, true, None);
+                self.step = CancelStep::Reconcile;
+                Ok(Next::Call(IoCall::child(reconcile)))
+            }
+            // A failed job lookup keeps the run cancelling; repeating the cancel finishes it.
+            CancelStep::Reconcile => match result.child::<ReconciledRun, CatalogError>()?? {
+                ReconciledRun::Missing(_) => Err(CatalogError::NotFound),
+                ReconciledRun::Deferred => Err(CatalogError::Unavailable(
+                    "the run's job could not be looked up yet; retry the cancel".into(),
+                )),
+                ReconciledRun::Ready { .. } | ReconciledRun::Capacity => {
+                    self.step = CancelStep::Reread;
+                    Ok(Next::Call(super::read_run(self.run_id)))
+                }
+            },
+            CancelStep::Reread => {
+                let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
+                self.stop_parent(Box::new(record))
             }
             CancelStep::Parent(record) => {
                 let report = result.child::<CancelReport<CancelJobOutcome>, JobReadError>()?;
@@ -209,14 +240,15 @@ impl Operation for CancelRunOperation {
     }
 }
 
-/// Deletes an ended run: its tasks, events, log and stored crate first, then its row and visitor
-/// index last, so a retry after an interrupted delete still finds the run and finishes it.
+/// Keeps a run while its automation firing is active. Deletes the run and visitor index only
+/// after the child rows so a retry can finish an interrupted deletion.
 #[derive(Debug, PartialEq)]
 pub struct DeleteRunOperation {
     auth: AuthContext,
     run_id: Ulid,
     spaces: Vec<KeySpace>,
     accessed: bool,
+    checking: bool,
     parent: Vec<(KeySpace, Key)>,
 }
 
@@ -232,6 +264,7 @@ impl DeleteRunOperation {
                 WORKFLOW_TASK_KEYSPACE,
             ],
             accessed: false,
+            checking: false,
             parent: Vec::new(),
         }
     }
@@ -274,6 +307,19 @@ impl Operation for DeleteRunOperation {
             self.parent = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
             if let Some(index_key) = record.visitor_index_key() {
                 self.parent.push((APPLETS_KEYSPACE, index_key));
+            }
+            if let Some(origin) = &record.automation {
+                self.checking = true;
+                let active = (AUTOMATION_RUNS_KEYSPACE, active_key(origin.firing_id));
+                return Ok(Next::Call(IoCall::Read(vec![active])));
+            }
+            return Ok(self.page());
+        }
+        if std::mem::take(&mut self.checking) {
+            if result.value()?.is_some() {
+                return Err(CatalogError::Conflict(
+                    "the run's automation still needs its result".into(),
+                ));
             }
             return Ok(self.page());
         }

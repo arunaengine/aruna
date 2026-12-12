@@ -9,7 +9,7 @@ mod scope;
 mod sync;
 
 pub use authorization::{SourceAuthorization, SourceAuthorizationError};
-pub use scope::{ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult};
+pub use scope::{ReplicateScopeError, ReplicateScopeOperation, ReplicateScopeResult, ScopeResume};
 pub use sync::map_sync_key;
 
 use crate::connectors::resolver::{NATIVE_SET_ID, ResolveBindingInput, resolve_binding_effect};
@@ -132,6 +132,8 @@ pub enum ReplicateObjectError {
     PlaintextRefused,
     #[error("the source version waits for its content hash")]
     PendingSource,
+    #[error("the source no longer matches the requested version")]
+    SourceChanged,
     #[error(transparent)]
     Blob(#[from] BlobError),
 }
@@ -146,6 +148,7 @@ impl ReplicateObjectError {
                 ReplicationItemError::from_peer_reason(reason).failure
             }
             Self::PlaintextRefused => ReplicationFailure::PlaintextRefused,
+            Self::SourceChanged => ReplicationFailure::SourceVersionMissing,
             _ => ReplicationFailure::Other,
         }
     }
@@ -573,19 +576,26 @@ impl ReplicateObjectOperation {
         Ok(Next::Done(ReplicationSuboperationResult::Skipped))
     }
 
-    fn reference_matches(&self, metadata: &SourceMetadata) -> Option<bool> {
-        let ReplicationVersion::Reference {
+    fn reference_matches(&self, metadata: &SourceMetadata) -> Result<bool, ReplicateObjectError> {
+        let Some(ReplicationVersion::Reference {
             cached_metadata, ..
-        } = self.replication_version.as_ref()?
+        }) = self.replication_version.as_ref()
         else {
-            return None;
+            return Err(ReplicateObjectError::VersionNotFound);
         };
-        // An unconfirmed observation may still be kept: the write checks the recorded digests.
-        Some(match cached_metadata.compare(metadata) {
-            ObservationMatch::Same => true,
-            ObservationMatch::Unknown => !cached_metadata.enforced_checksums().is_empty(),
-            ObservationMatch::Changed => false,
-        })
+        let standalone = self.sync.is_none() && self.request.mode == ReplicationMode::OnDemand;
+        match cached_metadata.compare(metadata) {
+            ObservationMatch::Same => Ok(true),
+            // The write checks recorded digests even when a validator was omitted.
+            ObservationMatch::Unknown if !cached_metadata.enforced_checksums().is_empty() => {
+                Ok(true)
+            }
+            ObservationMatch::Unknown if standalone => {
+                Err(ReplicationError::ReplicationFailed.into())
+            }
+            ObservationMatch::Changed if standalone => Err(ReplicateObjectError::SourceChanged),
+            ObservationMatch::Unknown | ObservationMatch::Changed => Ok(false),
+        }
     }
 
     fn resolve_reference(&mut self, version: ReplicationVersion) -> ObjectTurn {
@@ -694,13 +704,9 @@ impl ReplicateObjectOperation {
                     key = %self.request.key,
                     version_id = %self.request.version_id,
                     target_node = %self.request.target_node_id,
-                    "Failed to resolve on-demand reference access; skipping version"
+                    "Failed to resolve on-demand reference access"
                 );
-                if self.sync.is_some() {
-                    self.fail(ReplicationError::ReplicationFailed.into())
-                } else {
-                    self.skip_version()
-                }
+                self.fail(ReplicationError::ReplicationFailed.into())
             }
         }
     }
@@ -723,9 +729,9 @@ impl ReplicateObjectOperation {
         match event.into_staging() {
             Ok(StagingSourceEvent::HeadResult { metadata }) => {
                 match self.reference_matches(&metadata) {
-                    Some(true) => {}
-                    Some(false) => return self.skip_version(),
-                    None => return self.fail(ReplicateObjectError::VersionNotFound),
+                    Ok(true) => {}
+                    Ok(false) => return self.skip_version(),
+                    Err(error) => return self.fail(error),
                 }
                 self.reference_metadata = Some(metadata);
                 let key = match self.reference_state_key() {
@@ -892,9 +898,9 @@ impl ReplicateObjectOperation {
                 stream,
             }) => {
                 match self.reference_matches(&source_metadata) {
-                    Some(true) => {}
-                    Some(false) => return self.skip_version(),
-                    None => return self.fail(ReplicateObjectError::VersionNotFound),
+                    Ok(true) => {}
+                    Ok(false) => return self.skip_version(),
+                    Err(error) => return self.fail(error),
                 }
                 let Some(ReplicationVersion::Reference { created_by, .. }) =
                     self.replication_version.as_ref()
@@ -947,13 +953,9 @@ impl ReplicateObjectOperation {
                     version_id = %self.request.version_id,
                     target_node = %self.request.target_node_id,
                     error = %error,
-                    "Reading on-demand reference source failed; skipping version"
+                    "Reading on-demand reference source failed"
                 );
-                if self.sync.is_some() {
-                    self.fail(ReplicationError::ReplicationFailed.into())
-                } else {
-                    self.skip_version()
-                }
+                self.fail(ReplicationError::ReplicationFailed.into())
             }
             Ok(other) => self.invalid(
                 "Event::StagingSource(StagingSourceEvent::ReadResult)",
