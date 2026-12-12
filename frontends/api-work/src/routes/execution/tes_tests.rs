@@ -1313,6 +1313,55 @@ fn derives_family_tags() {
     assert!(minimal.tags.is_empty());
 }
 
+#[test]
+fn filters_projected_state() {
+    // A failed family's exit code lives only in its projection, so the state
+    // filter must agree with the task detail, also next to a derived tag.
+    let mut report = family_fixture();
+    report.job.state = JobState::Failed;
+    report.outputs.clear();
+    let mut no_exit = report.clone();
+    report.canonical_result.as_mut().unwrap().exit_code = Some(7);
+    no_exit.canonical_result = None;
+    let job_tag = format!(
+        "tag_key=aruna-engine.org%2Fjob-id&tag_value={}",
+        report.job.job_id
+    );
+    for (report, state, expected, other) in [
+        (
+            &report,
+            TesState::ExecutorError,
+            "EXECUTOR_ERROR",
+            "SYSTEM_ERROR",
+        ),
+        (
+            &no_exit,
+            TesState::SystemError,
+            "SYSTEM_ERROR",
+            "EXECUTOR_ERROR",
+        ),
+    ] {
+        let record = family_record(report);
+        let details = TaskDetails::from_report(report);
+        let task = project_task(&record, &details, TesView::Minimal, ("http://x", realm()));
+        assert_eq!(task.state, Some(state));
+        // The admitting node's row has no result, so it must not prefilter.
+        let mut local = record.clone();
+        local.result = None;
+        for raw_query in [None, Some(job_tag.as_str())] {
+            let query = |state: &str| ListTasksQuery {
+                state: Some(state.to_string()),
+                ..Default::default()
+            };
+            let matching = TaskFilters::from_query(&query(expected), raw_query).unwrap();
+            let excluded = TaskFilters::from_query(&query(other), raw_query).unwrap();
+            assert!(matching.matches_base(&local) && excluded.matches_base(&local));
+            assert!(matching.matches_details(&record, &details));
+            assert!(!excluded.matches_details(&record, &details));
+        }
+    }
+}
+
 /// Writes a live user cutoff for `user` into this realm's config.
 async fn deactivate(state: &ServerState, user: UserId) {
     use aruna_core::structs::identity::realm::TokenRevocation;
@@ -1950,6 +1999,63 @@ async fn lists_derived_tags() {
         Some(&target.to_string())
     );
     assert!(page.next_page_token.is_none());
+}
+
+#[tokio::test]
+async fn lists_state_pages() {
+    // A state filter scans projected records and still fills one-task pages.
+    let (_dir, state) = build_state().await;
+    let owner = user(2);
+    let group = Ulid::from_bytes([5u8; 16]);
+    let access = issued_access(&state, group);
+    write_credential(&state, &access).await;
+    for (byte, job_state) in [
+        (8u8, JobState::Running),
+        (9, JobState::Queued),
+        (10, JobState::Running),
+    ] {
+        let (spec, _) =
+            map_execution_spec(&sample_task(group), None, ExecutionTarget::Realm).unwrap();
+        let mut record = execution_record(JobId::from_bytes([byte; 16]), owner, spec);
+        record.state = job_state;
+        insert_job(&state.get_ctx(), &record).await.unwrap();
+    }
+
+    let mut page_token = None;
+    let mut listed_ids = Vec::new();
+    loop {
+        let listed = list_tasks(
+            State(state.clone()),
+            Extension(None),
+            ConnectInfo("127.0.0.1:1".parse().unwrap()),
+            None,
+            basic_headers(&access, TES_SECRET),
+            RawQuery(None),
+            Query(ListTasksQuery {
+                state: Some("RUNNING".to_string()),
+                page_size: Some(1),
+                page_token: page_token.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page: TesTasksResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page.tasks.len(), 1);
+        assert_eq!(page.tasks[0].state, Some(TesState::Running));
+        listed_ids.extend(page.tasks.into_iter().filter_map(|task| task.id));
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            break;
+        }
+    }
+    listed_ids.sort();
+    let mut expected = [8u8, 10].map(|byte| JobId::from_bytes([byte; 16]).to_string());
+    expected.sort();
+    assert_eq!(listed_ids, expected);
 }
 
 #[tokio::test]

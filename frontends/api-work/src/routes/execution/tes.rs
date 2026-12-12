@@ -553,7 +553,8 @@ pub async fn list_tasks(
         &headers,
         direct.as_deref(),
     );
-    let page = if filters.has_derived() {
+    // State and derived tags come from the family projection, so they filter projected records.
+    let page = if filters.has_derived() || filters.state.is_some() {
         list_derived(&state, &caller, &filters, cursor, limit).await
     } else {
         let (records, next_cursor) = match list_owned_jobs(
@@ -1177,7 +1178,6 @@ impl TaskFilters {
         };
         let tags = project_tags(spec);
         (self.names_run() || !tags.contains_key(WORKFLOW_RUN_TAG))
-            && self.state.is_none_or(|state| tes_state(record) == state)
             && self.name_prefix.as_deref().is_none_or(|prefix| {
                 spec.name
                     .as_deref()
@@ -1194,7 +1194,8 @@ impl TaskFilters {
     }
 
     fn matches_details(&self, record: &JobRecord, details: &TaskDetails) -> bool {
-        if !self.matches_base(record) {
+        if !self.matches_base(record) || self.state.is_some_and(|state| tes_state(record) != state)
+        {
             return false;
         }
         let JobPayload::Execution(spec) = &record.payload else {
