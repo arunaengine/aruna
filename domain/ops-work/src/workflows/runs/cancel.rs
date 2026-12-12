@@ -240,15 +240,16 @@ impl Operation for CancelRunOperation {
     }
 }
 
-/// Deletes an ended run: its row first, so it is gone at once, then its tasks, events, log and
-/// stored crate. A run whose automation firing is still active stays, like in retention.
+/// Keeps a run while its automation firing is active. Deletes the run and visitor index only
+/// after the child rows so a retry can finish an interrupted deletion.
 #[derive(Debug, PartialEq)]
 pub struct DeleteRunOperation {
     auth: AuthContext,
     run_id: Ulid,
     spaces: Vec<KeySpace>,
     accessed: bool,
-    held: Vec<(KeySpace, Key)>,
+    checking: bool,
+    parent: Vec<(KeySpace, Key)>,
 }
 
 impl DeleteRunOperation {
@@ -263,11 +264,12 @@ impl DeleteRunOperation {
                 WORKFLOW_TASK_KEYSPACE,
             ],
             accessed: false,
-            held: Vec::new(),
+            checking: false,
+            parent: Vec::new(),
         }
     }
 
-    fn page(&self) -> Next<()> {
+    fn page(&mut self) -> Next<()> {
         match self.spaces.last() {
             Some(space) => Next::Call(IoCall::Page {
                 space,
@@ -275,6 +277,9 @@ impl DeleteRunOperation {
                 after: None,
                 limit: DELETE_ROWS,
             }),
+            None if !self.parent.is_empty() => {
+                Next::Call(IoCall::Delete(std::mem::take(&mut self.parent)))
+            }
             None => Next::Done(()),
         }
     }
@@ -299,24 +304,24 @@ impl Operation for DeleteRunOperation {
                     record.state.as_str()
                 )));
             }
-            let mut deletes = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
+            self.parent = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
             if let Some(index_key) = record.visitor_index_key() {
-                deletes.push((APPLETS_KEYSPACE, index_key));
+                self.parent.push((APPLETS_KEYSPACE, index_key));
             }
             if let Some(origin) = &record.automation {
-                self.held = deletes;
+                self.checking = true;
                 let active = (AUTOMATION_RUNS_KEYSPACE, active_key(origin.firing_id));
                 return Ok(Next::Call(IoCall::Read(vec![active])));
             }
-            return Ok(Next::Call(IoCall::Delete(deletes)));
+            return Ok(self.page());
         }
-        if !self.held.is_empty() {
+        if std::mem::take(&mut self.checking) {
             if result.value()?.is_some() {
                 return Err(CatalogError::Conflict(
                     "the run's automation still needs its result".into(),
                 ));
             }
-            return Ok(Next::Call(IoCall::Delete(std::mem::take(&mut self.held))));
+            return Ok(self.page());
         }
         match result {
             IoResult::Done => Ok(self.page()),

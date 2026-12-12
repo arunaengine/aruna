@@ -9,8 +9,13 @@ use std::sync::{Arc, Mutex};
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
+use aruna_core::effects::StorageEffect;
+use aruna_core::events::{Event, StorageEvent};
 use aruna_core::job_request::SubmitJobError;
-use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::keyspaces::{
+    APPLETS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, REALM_CONFIG_KEYSPACE, RUN_EVENT_KEYSPACE,
+    RUN_LOG_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
@@ -19,14 +24,15 @@ use aruna_core::structs::execution::job::input::{
 };
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::workflow_run::{
-    CacheScope, RunOutput, RunState, WorkflowRunRecord, WorkflowTaskRecord,
+    AppletOrigin, CacheScope, RunOutput, RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key,
+    run_prefix, task_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_workflow_contract::host::{
     DirectInput, HostRpcRequest, HostRpcResult, StagedFile, StartTask, TaskFolders, TaskResources,
 };
@@ -810,6 +816,116 @@ async fn recovers_from_log() {
     );
 }
 
+// A delete stopped after its first page of child rows keeps the run, and a retry removes every
+// child row, then the run row and its visitor index.
+#[tokio::test]
+async fn retries_interrupted_delete() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    let queued = runs.started().await;
+    let cancel = CancelRunOperation::new(&alice, queued.run_id, runs.serving());
+    let mut record = drive(cancel, context).await.unwrap();
+    record.applet = Some(AppletOrigin {
+        applet_id: Ulid(7),
+        outside_input: false,
+        visitor: Some("visitor".into()),
+    });
+    let run_id = record.run_id;
+    let index_key = record.visitor_index_key().unwrap();
+    let run_row = record.to_bytes().unwrap();
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_id).to_vec(),
+        run_row,
+    )
+    .await;
+    write(context, APPLETS_KEYSPACE, index_key.to_vec(), vec![1]).await;
+    // More task rows than one delete page holds, so the delete needs several pages.
+    for task_id in 0..300 {
+        let key = task_key(run_id, task_id).to_vec();
+        write(context, WORKFLOW_TASK_KEYSPACE, key, vec![1]).await;
+    }
+    let spaces = [
+        RUN_EVENT_KEYSPACE,
+        RUN_LOG_KEYSPACE,
+        WORKFLOW_CRATE_KEYSPACE,
+    ];
+    for space in spaces {
+        let mut key = run_prefix(run_id).to_vec();
+        key.push(1);
+        write(context, space, key, vec![1]).await;
+    }
+
+    let stopped = FirstPage {
+        delete: DeleteRunOperation::new(&alice, run_id),
+        deletes: 0,
+    };
+    assert!(drive(stopped, context).await.is_err());
+    let left = rows(context, WORKFLOW_TASK_KEYSPACE, run_prefix(run_id).to_vec()).await;
+    assert!((1..300).contains(&left));
+    assert_eq!(
+        rows(context, WORKFLOW_RUN_KEYSPACE, run_key(run_id).to_vec()).await,
+        1
+    );
+    assert_eq!(rows(context, APPLETS_KEYSPACE, index_key.to_vec()).await, 1);
+
+    let retry = DeleteRunOperation::new(&alice, run_id);
+    assert_eq!(drive(retry, context).await, Ok(()));
+    for space in spaces
+        .into_iter()
+        .chain([WORKFLOW_TASK_KEYSPACE, WORKFLOW_RUN_KEYSPACE])
+    {
+        assert_eq!(rows(context, space, run_prefix(run_id).to_vec()).await, 0);
+    }
+    assert_eq!(rows(context, APPLETS_KEYSPACE, index_key.to_vec()).await, 0);
+    let twice = DeleteRunOperation::new(&alice, run_id);
+    assert_eq!(drive(twice, context).await, Err(CatalogError::NotFound));
+}
+
+/// A run delete that stops before its second delete call, like a restart after the first page.
+#[derive(Debug, PartialEq)]
+struct FirstPage {
+    delete: DeleteRunOperation,
+    deletes: usize,
+}
+
+impl Operation for FirstPage {
+    type Output = ();
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<()>, CatalogError> {
+        self.delete.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
+        let next = self.delete.next(result)?;
+        if matches!(next, Next::Call(IoCall::Delete(_))) {
+            self.deletes += 1;
+            if self.deletes > 1 {
+                return Err(CatalogError::Storage("stopped".into()));
+            }
+        }
+        Ok(next)
+    }
+}
+
+/// The number of rows under `prefix` in `space`.
+async fn rows(context: &DriverContext, space: &'static str, prefix: Vec<u8>) -> usize {
+    let effect = StorageEffect::Iter {
+        key_space: space,
+        prefix: Some(prefix.into()),
+        start: None,
+        limit: 1000,
+        txn_id: None,
+    };
+    match context.storage_handle.send_storage_effect(effect).await {
+        Event::Storage(StorageEvent::IterResult { values, .. }) => values.len(),
+        other => panic!("unexpected iter: {other:?}"),
+    }
+}
+
 // Cancel ends a run whose job never started, refuses an ended run, and delete waits for the end.
 #[tokio::test]
 async fn cancels_and_deletes() {
@@ -882,6 +998,8 @@ async fn deletes_after_firing() {
     let firing = automation_id.to_bytes().to_vec();
     write_value(store, AUTOMATION_RUNS_KEYSPACE, active.clone(), firing).await;
 
+    let events = rows(context, RUN_EVENT_KEYSPACE, row.to_vec()).await;
+    assert!(events > 0);
     let held = DeleteRunOperation::new(&alice, ended.run_id);
     assert!(matches!(
         drive(held, context).await,
@@ -889,6 +1007,10 @@ async fn deletes_after_firing() {
     ));
     let kept = read_value(store, WORKFLOW_RUN_KEYSPACE, row.to_vec()).await;
     assert!(kept.is_some(), "the firing still reads the run's outputs");
+    assert_eq!(
+        rows(context, RUN_EVENT_KEYSPACE, row.to_vec()).await,
+        events
+    );
 
     let finish = StorageEffect::Delete {
         key_space: AUTOMATION_RUNS_KEYSPACE,
@@ -898,6 +1020,7 @@ async fn deletes_after_firing() {
     store.send_storage_effect(finish).await;
     let delete = DeleteRunOperation::new(&alice, ended.run_id);
     assert_eq!(drive(delete, context).await, Ok(()));
+    assert_eq!(rows(context, RUN_EVENT_KEYSPACE, row.to_vec()).await, 0);
     assert!(
         read_value(store, WORKFLOW_RUN_KEYSPACE, row.to_vec())
             .await
