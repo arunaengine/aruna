@@ -123,7 +123,7 @@ impl LocalSearchOperation {
         }
         if let Some(matches) = matches.filter(|_| self.query.trim().is_empty()) {
             self.stage = SearchStage::Describe;
-            return Ok(Next::Call(self.describe(visible, &matches)));
+            return Ok(Next::Call(self.describe(&visible, &matches)));
         }
         self.stage = SearchStage::Search;
         Ok(Next::Call(graph_call(MetadataEffect::SearchScope {
@@ -136,16 +136,15 @@ impl LocalSearchOperation {
     }
 
     // Every listed subject scores the same, so the page is cut in tie order before describing.
-    fn describe(&self, visible: Vec<MetadataRegistryRecord>, matches: &Matches) -> IoCall {
-        let mut targets = (visible.into_iter())
+    fn describe(&self, visible: &[MetadataRegistryRecord], matches: &Matches) -> IoCall {
+        let mut targets = visible
+            .iter()
             .flat_map(|record| {
-                let subjects = matches
+                matches
                     .get(&record.document_id)
-                    .cloned()
-                    .unwrap_or_default();
-                subjects
                     .into_iter()
-                    .map(move |subject_iri| (record.clone(), subject_iri))
+                    .flatten()
+                    .map(move |subject| (record, subject))
             })
             .collect::<Vec<_>>();
         targets.sort_by(|(left, left_subject), (right, right_subject)| {
@@ -160,6 +159,10 @@ impl LocalSearchOperation {
                 !mark.precedes(1.0, &record.graph_iri, subject)
             })
         });
+        let targets = targets
+            .into_iter()
+            .map(|(record, subject)| (record.clone(), subject.clone()))
+            .collect();
         graph_call(MetadataEffect::DescribeHits { targets, skipped })
     }
 }
