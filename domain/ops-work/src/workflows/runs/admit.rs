@@ -1607,7 +1607,7 @@ impl Operation for RecordRunOperation {
 
 /// Outcome of reconciling a recovered workflow run's coordinator job before adoption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReconciledRun {
+pub enum ReconciledRun {
     Ready { run_id: Ulid, terminal: bool },
     Missing(Ulid),
     Capacity,
@@ -1617,7 +1617,7 @@ pub(crate) enum ReconciledRun {
 /// Loads a recovered run and reconciles a missing `parent_job_id` through its `workflow-run/{id}`
 /// job deduplication key before a caller adopts or cancels it.
 #[derive(Debug, PartialEq)]
-pub(crate) struct ReconcileRunOperation {
+pub struct ReconcileRunOperation {
     run_id: Ulid,
     local: (NodeId, RealmId),
     cancelling: bool,
@@ -1628,7 +1628,7 @@ pub(crate) struct ReconcileRunOperation {
 }
 
 impl ReconcileRunOperation {
-    pub(crate) fn new(
+    pub fn new(
         run_id: Ulid,
         local: (NodeId, RealmId),
         cancelling: bool,
@@ -1646,7 +1646,7 @@ impl ReconcileRunOperation {
     }
 
     /// Keeps the run when a full active job limit refuses its job, so a later retry queues it.
-    pub(crate) fn keeping(mut self) -> Self {
+    pub fn keeping(mut self) -> Self {
         self.keep = true;
         self
     }

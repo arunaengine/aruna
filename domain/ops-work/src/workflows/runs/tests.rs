@@ -38,13 +38,16 @@ use aruna_workflow_contract::preflight::RunLogEntry;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::admit::{AdmittedRun, PinnedInput, RecordRunOperation, RunRequest, StartRunOperation};
+use super::admit::{
+    AdmittedRun, PinnedInput, ReconcileRunOperation, ReconciledRun, RecordRunOperation, RunRequest,
+    StartRunOperation,
+};
 use super::cancel::{CancelRunOperation, DeleteRunOperation};
 use super::data::{area_of, resolve};
 use super::events::ReadEventsOperation;
 use super::log::{AppendLogOperation, LoadLogOperation};
 use super::reads::{ListTasksOperation, RunSnapshotOperation, TaskFilter, log_chunk};
-use super::recover::{InterruptRunOperation, Interrupted};
+use super::recover::{InterruptRunOperation, Interrupted, UnattachedRunsOperation};
 use super::run::{
     AnswerCallOperation, ApplyEventOperation, CallNode, Chunk, FinishRunOperation, Inbound,
     PrepareRunOperation, Prepared, SessionOperation, Uploads, inbound,
@@ -423,6 +426,33 @@ async fn cancels_unattached_runs() {
     );
 }
 
+// A failed job lookup while cancelling a run without a job answers a retryable error.
+#[tokio::test]
+async fn defers_failed_lookup() {
+    let runs = runs().await;
+    let mut record = sample_run();
+    (record.node_id, record.parent_job_id) = (runs.fixture.node, None);
+    let mut cancel = CancelRunOperation::new(&runs.fixture.alice, record.run_id, runs.serving());
+    assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let access = crate::workflows::Access {
+        read: true,
+        write: true,
+    };
+    let accessed = ChildOutcome::new(Ok::<_, CatalogError>((record.clone(), access)));
+    let marking = cancel.next(IoResult::Child(accessed));
+    assert!(matches!(marking, Ok(Next::Call(IoCall::Child(_)))));
+    record.state = RunState::Cancelling;
+    let marked = ChildOutcome::new(Ok::<_, CatalogError>(record));
+    let lookup = cancel.next(IoResult::Child(marked));
+    assert!(matches!(lookup, Ok(Next::Call(IoCall::Child(_)))));
+    let deferred = ChildOutcome::new(Ok::<_, CatalogError>(ReconciledRun::Deferred));
+    let answer = cancel.next(IoResult::Child(deferred));
+    assert!(
+        matches!(answer, Err(CatalogError::Unavailable(_))),
+        "{answer:?}"
+    );
+}
+
 // A full active job limit on replay keeps the run and its key, and a later replay queues it.
 #[tokio::test]
 async fn keeps_capped_replay() {
@@ -453,6 +483,41 @@ async fn keeps_capped_replay() {
     assert!(replayed.record.parent_job_id.is_some());
 }
 
+// A restart queues the job of a run stopped before submission and attaches the job of one
+// stopped before attachment, without a client retry; attached and later runs are left alone.
+#[tokio::test]
+async fn recovers_unattached_runs() {
+    let runs = runs().await;
+    let (context, local) = (&runs.fixture.context, runs.serving());
+    let unsubmitted = record_only(&runs, &runs.request(None, json!({})), 34).await;
+    let submitted = runs.started().await;
+    detach(&runs, &submitted).await;
+    let list = |before_ms| UnattachedRunsOperation::new(local.0, before_ms, None);
+    let (later, _) = drive(list(0), context).await.unwrap();
+    assert!(later.is_empty());
+    let (mut found, _) = drive(list(u64::MAX), context).await.unwrap();
+    found.sort();
+    let mut expected = vec![unsubmitted.run_id, submitted.run_id];
+    expected.sort();
+    assert_eq!(found, expected);
+
+    for run_id in found {
+        let reconcile = ReconcileRunOperation::new(run_id, local, false, None).keeping();
+        let reconciled = drive(reconcile, context).await.unwrap();
+        assert!(
+            matches!(reconciled, ReconciledRun::Ready { .. }),
+            "{reconciled:?}"
+        );
+    }
+    let queued = stored_run(&runs, unsubmitted.run_id).await;
+    assert!(queued.parent_job_id.is_some());
+    assert_eq!(queued.parent_job_id, run_job(&runs, &unsubmitted).await);
+    let attached = stored_run(&runs, submitted.run_id).await;
+    assert_eq!(attached.parent_job_id, submitted.parent_job_id);
+    let (rest, _) = drive(list(u64::MAX), context).await.unwrap();
+    assert!(rest.is_empty());
+}
+
 /// Stores a run with its key the way admission does, without submitting its job.
 async fn record_only(runs: &Runs, request: &RunRequest, seed: u8) -> WorkflowRunRecord {
     let mut record = runs.started().await;
@@ -468,9 +533,11 @@ async fn record_with(
     use aruna_core::structs::execution::workflow_run::run_key_row;
 
     (record.lineage, record.parent_job_id, record.last_event_seq) = (record.run_id, None, 0);
-    let key = request.idempotency_key.as_deref().unwrap();
-    let row = run_key_row(request.group_id, runs.fixture.alice.user_id, key);
-    let store = RecordRunOperation::new(record, Some((row, request.digest())));
+    let key = (request.idempotency_key.as_deref()).map(|key| {
+        let row = run_key_row(request.group_id, runs.fixture.alice.user_id, key);
+        (row, request.digest())
+    });
+    let store = RecordRunOperation::new(record, key);
     let stored = drive(store, &runs.fixture.context).await.unwrap();
     assert!(stored.created);
     stored.record
@@ -489,6 +556,18 @@ async fn detach(runs: &Runs, record: &WorkflowRunRecord) {
         detached.to_bytes().unwrap(),
     )
     .await;
+}
+
+async fn stored_run(runs: &Runs, run_id: Ulid) -> WorkflowRunRecord {
+    use aruna_core::structs::execution::workflow_run::run_key;
+
+    let stored = aruna_runner::testing::read_value(
+        &runs.fixture.context.storage_handle,
+        aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE,
+        run_key(run_id).to_vec(),
+    )
+    .await;
+    WorkflowRunRecord::from_bytes(&stored.unwrap()).unwrap()
 }
 
 /// The job the run's deduplication key names.

@@ -163,14 +163,17 @@ impl Operation for CancelRunOperation {
                 self.step = CancelStep::Reconcile;
                 Ok(Next::Call(IoCall::child(reconcile)))
             }
-            CancelStep::Reconcile => {
-                let reconciled = result.child::<ReconciledRun, CatalogError>()??;
-                if let ReconciledRun::Missing(_) = reconciled {
-                    return Err(CatalogError::NotFound);
+            // A failed job lookup keeps the run cancelling; repeating the cancel finishes it.
+            CancelStep::Reconcile => match result.child::<ReconciledRun, CatalogError>()?? {
+                ReconciledRun::Missing(_) => Err(CatalogError::NotFound),
+                ReconciledRun::Deferred => Err(CatalogError::Unavailable(
+                    "the run's job could not be looked up yet; retry the cancel".into(),
+                )),
+                ReconciledRun::Ready { .. } | ReconciledRun::Capacity => {
+                    self.step = CancelStep::Reread;
+                    Ok(Next::Call(super::read_run(self.run_id)))
                 }
-                self.step = CancelStep::Reread;
-                Ok(Next::Call(super::read_run(self.run_id)))
-            }
+            },
             CancelStep::Reread => {
                 let record = super::run_answer(result)?.ok_or(CatalogError::NotFound)?;
                 self.stop_parent(Box::new(record))
