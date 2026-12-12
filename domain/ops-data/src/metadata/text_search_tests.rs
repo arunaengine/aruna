@@ -75,6 +75,57 @@ fn group_search_exact() {
     assert_eq!(done, Ok(Next::Done(hits)));
 }
 
+// Lists one document whose two subjects both match the reference, `limit` deep after `mark`.
+fn listed(limit: usize, mark: Option<SearchWatermark>) -> Turn {
+    let reference = Some(("urn:p".to_string(), "urn:o".to_string()));
+    let ask = (String::new(), limit);
+    let mut listing =
+        LocalSearchOperation::new((realm(), None), (None, None), ask, reference).after(mark);
+    assert!(runs_child(listing.first()));
+    let mut found = ReferenceMatches::default();
+    found.0.push(record(1));
+    found.1.insert(
+        record(1).document_id,
+        vec!["urn:s:a".to_string(), "urn:s:b".to_string()],
+    );
+    assert!(runs_child(
+        listing.next(child(Ok::<_, MetadataIriError>(found)))
+    ));
+    listing.next(child(Ok::<_, MetadataError>(VisibleRecords {
+        records: vec![record(1)],
+        readable_groups: 0,
+    })))
+}
+
+#[test]
+fn listing_keeps_subjects() {
+    let mut targets = vec![
+        (record(1), "urn:s:a".to_string()),
+        (record(1), "urn:s:b".to_string()),
+    ];
+    targets.sort_by(|(left, left_subject), (right, right_subject)| {
+        tie_order(
+            (&left.graph_iri, left_subject),
+            (&right.graph_iri, right_subject),
+        )
+    });
+    let page = |targets: &[(MetadataRegistryRecord, String)], skipped| {
+        let targets = targets.to_vec();
+        Ok(Next::Call(graph_call(MetadataEffect::DescribeHits {
+            targets,
+            skipped,
+        })))
+    };
+    assert_eq!(listed(5, None), page(&targets, 0));
+    assert_eq!(listed(1, None), page(&targets[..1], 0));
+    let mark = SearchWatermark {
+        score: 1.0,
+        graph_iri: record(1).graph_iri,
+        subject_iri: targets[0].1.clone(),
+    };
+    assert_eq!(listed(2, Some(mark)), page(&targets, 1));
+}
+
 #[test]
 fn reference_listing_describes() {
     let reference = Some(("urn:p".to_string(), "urn:o".to_string()));
