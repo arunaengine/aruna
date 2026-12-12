@@ -11,6 +11,7 @@ use crate::remote::{self, Placement, RemotePath};
 use crate::sync::{self, Direction, Plan, RemoteFile};
 use crate::transfer::{self, S3Access};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
@@ -141,6 +142,8 @@ pub async fn sync(context: &mut Context<'_>, args: SyncArgs) -> Result<(), CliEr
         return Ok(());
     }
     let part_size = args.part_size * MIB;
+    let downloads = direction == Direction::Download && !plan.transfers.is_empty();
+    let entries = downloads.then(|| first_entries(&listed));
     let done = async {
         for item in &plan.transfers {
             let key = format!("{prefix}{}", item.path);
@@ -150,7 +153,8 @@ pub async fn sync(context: &mut Context<'_>, args: SyncArgs) -> Result<(), CliEr
                 }
                 Direction::Download => {
                     let local = sync::local_path(&root, &item.path)?;
-                    let expected = remote_digest(&listed, &key);
+                    let found = entries.as_ref().and_then(|map| map.get(key.as_str()));
+                    let expected = found.and_then(|entry| entry.blake3());
                     let client = bucket.access().await?.client().await?;
                     let name = &bucket.placement.bucket;
                     let size = Some(item.size);
@@ -376,8 +380,13 @@ fn check_targets(
     }
 }
 
-fn remote_digest<'a>(listed: &'a [remote::ObjectEntry], key: &str) -> Option<&'a str> {
-    listed.iter().find(|entry| entry.key == key)?.blake3()
+/// The first listed entry of each key, so a download finds its digest without a linear search.
+fn first_entries(listed: &[remote::ObjectEntry]) -> HashMap<&str, &remote::ObjectEntry> {
+    let mut entries = HashMap::new();
+    for entry in listed {
+        entries.entry(entry.key.as_str()).or_insert(entry);
+    }
+    entries
 }
 
 fn print_plan(
@@ -456,5 +465,61 @@ mod tests {
         assert!(wrong.to_string().contains("checksum mismatch"), "{wrong}");
         assert!(verify_stored(Some(&entry(4, Some("abc"))), "k", 3, "abc").is_err());
         assert!(verify_stored(None, "k", 3, "abc").is_err());
+    }
+
+    #[test]
+    fn maps_listed_digests() {
+        let listed = [
+            ("p/dir/", 0, None),
+            ("p/same", 3, Some("aa")),
+            ("p/bare", 4, None),
+            ("p/new", 5, Some("bb")),
+            ("p/changed", 3, Some("cc")),
+            ("p/bare", 4, Some("ee")),
+            ("p/new", 5, Some("ff")),
+        ]
+        .map(|(key, size, blake3)| remote::ObjectEntry {
+            key: key.into(),
+            ..entry(size, blake3)
+        });
+        let entries = first_entries(&listed);
+        let digest = |key: &str| entries.get(key).and_then(|entry| entry.blake3());
+        assert_eq!(entries.len(), 5);
+        for listed_entry in &listed {
+            let key = listed_entry.key.as_str();
+            let first = listed.iter().find(|entry| entry.key == key);
+            assert_eq!(digest(key), first.and_then(|entry| entry.blake3()), "{key}");
+        }
+        let remote_files: Vec<RemoteFile> = listed[..5]
+            .iter()
+            .filter(|entry| !entry.key.ends_with('/'))
+            .map(|entry| RemoteFile {
+                path: entry.key["p/".len()..].to_string(),
+                size: entry.size.unwrap_or_default(),
+                blake3: entry.blake3().map(str::to_string),
+            })
+            .collect();
+        let local =
+            [("same", 3), ("bare", 3), ("changed", 3)].map(|(path, size)| sync::LocalFile {
+                path: path.into(),
+                size,
+            });
+        let plan = sync::plan(Direction::Download, &local, &remote_files, |path| {
+            Ok(if path == "same" { "AA" } else { "dd" }.to_string())
+        })
+        .unwrap();
+        let expected: Vec<(&str, Option<&str>)> = plan
+            .transfers
+            .iter()
+            .map(|item| {
+                let key = format!("p/{}", item.path);
+                (item.path.as_str(), digest(&key))
+            })
+            .collect();
+        assert_eq!(
+            expected,
+            [("bare", None), ("new", Some("bb")), ("changed", Some("cc"))]
+        );
+        assert_eq!(plan.same, 1);
     }
 }
