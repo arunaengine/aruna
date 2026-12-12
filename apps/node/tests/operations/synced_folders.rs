@@ -620,12 +620,17 @@ async fn fences_stale_delete() -> TestResult<()> {
 
     let current = delete(saved)?;
     let accepted = accept_pull(&server.context, peer, token.clone(), current.clone()).await;
+    // The first request starts work. Even its first successful poll reads the stored receipt.
+    assert!(matches!(accepted, SyncPullStatus::Pending { .. }));
     let marker = pull_done(&server.context, peer, &token, &current, accepted).await?;
-    assert!(!marker.already_applied);
-    let accepted = accept_pull(&server.context, peer, token.clone(), current.clone()).await;
-    let replay = pull_done(&server.context, peer, &token, &current, accepted).await?;
-    assert_eq!(replay.version_id, marker.version_id);
-    assert!(replay.already_applied);
+    let replay = accept_pull(&server.context, peer, token, current).await;
+    assert_eq!(
+        replay,
+        SyncPullStatus::Done(SyncPullAck {
+            version_id: marker.version_id,
+            already_applied: true,
+        })
+    );
     Ok(())
 }
 
