@@ -3,11 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::automation::keys::active_key;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    APPLETS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_CRATE_KEYSPACE,
-    WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    APPLETS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE,
+    WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
@@ -16,7 +17,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::types::KeySpace;
+use aruna_core::types::{Key, KeySpace};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -210,13 +211,14 @@ impl Operation for CancelRunOperation {
 }
 
 /// Deletes an ended run: its row first, so it is gone at once, then its tasks, events, log and
-/// stored crate.
+/// stored crate. A run whose automation firing is still active stays, like in retention.
 #[derive(Debug, PartialEq)]
 pub struct DeleteRunOperation {
     auth: AuthContext,
     run_id: Ulid,
     spaces: Vec<KeySpace>,
     accessed: bool,
+    held: Vec<(KeySpace, Key)>,
 }
 
 impl DeleteRunOperation {
@@ -231,6 +233,7 @@ impl DeleteRunOperation {
                 WORKFLOW_TASK_KEYSPACE,
             ],
             accessed: false,
+            held: Vec::new(),
         }
     }
 
@@ -270,7 +273,20 @@ impl Operation for DeleteRunOperation {
             if let Some(index_key) = record.visitor_index_key() {
                 deletes.push((APPLETS_KEYSPACE, index_key));
             }
+            if let Some(origin) = &record.automation {
+                self.held = deletes;
+                let active = (AUTOMATION_RUNS_KEYSPACE, active_key(origin.firing_id));
+                return Ok(Next::Call(IoCall::Read(vec![active])));
+            }
             return Ok(Next::Call(IoCall::Delete(deletes)));
+        }
+        if !self.held.is_empty() {
+            if result.value()?.is_some() {
+                return Err(CatalogError::Conflict(
+                    "the run's automation still needs its result".into(),
+                ));
+            }
+            return Ok(Next::Call(IoCall::Delete(std::mem::take(&mut self.held))));
         }
         match result {
             IoResult::Done => Ok(self.page()),
