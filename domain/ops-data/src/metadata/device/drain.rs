@@ -6,12 +6,15 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{DEVICE_FENCE_KEYSPACE, DEVICE_INTAKE_KEYSPACE};
+use aruna_core::keyspaces::{
+    DEVICE_FENCE_KEYSPACE, DEVICE_INTAKE_KEYSPACE, DEVICE_REPLICA_KEYSPACE,
+};
 use aruna_core::metadata::{AuthToken, MetadataActor, MetadataError};
-use aruna_core::operation::Operation;
-use aruna_core::rows::{outside_answer, outside_call, read_row};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::{outside_answer, outside_call, read_row, values};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{NodeRealm, RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -26,8 +29,7 @@ use crate::device::publish_queue::{
     ClaimError, ClaimStateOperation, DrainOutcome, MAX_PUBLISH_ATTEMPTS, PUBLISH_PAGE_SIZE,
     PublishEntry, PublishKind, PublishState, entry_with_state, publish_entry, publish_key,
 };
-use crate::device::replica::{ReplicaRecord, SelectionError};
-use crate::device::replica_store::{read_replica, store_replica};
+use crate::device::replica::{ReplicaRecord, SelectionError, replica_entry, replica_key};
 use crate::device::retry::{exhausted, retry_due_at};
 use crate::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, CreateDocumentResult,
@@ -211,8 +213,7 @@ enum ForwardStep {
     Refused,
     Apply,
     Reject,
-    ReadReplica,
-    StoreReplica,
+    Settle,
     Create,
     Track,
     Stored,
@@ -296,19 +297,13 @@ impl Operation for ForwardEntryOperation {
                 }
                 self.settled()
             }
-            // Records that the realm has seen one of this replica's edits.
-            ForwardStep::ReadReplica => {
-                let replica = result.child::<Option<ReplicaRecord>, IoError>()?;
-                let Ok(Some(mut replica)) = replica else {
-                    return self.settled();
-                };
-                replica.pending_edits = replica.pending_edits.saturating_sub(1);
-                self.step = ForwardStep::StoreReplica;
-                Ok(Next::Call(IoCall::child(store_replica(&replica))))
-            }
-            ForwardStep::StoreReplica => {
-                result.child::<(), IoError>()?.ok();
-                self.settled()
+            // A failed settle leaves the claim due, so the edit is replayed and settled then.
+            ForwardStep::Settle => {
+                if let Err(error) = result.child::<bool, IoError>()? {
+                    let draft_id = self.entry.draft_id;
+                    warn!(%error, %draft_id, "Failed to settle a published edit");
+                }
+                Ok(Next::Done(()))
             }
             ForwardStep::Create => {
                 self.created(result.child::<CreateDocumentResult, MetadataWriteError>()?)
@@ -363,7 +358,9 @@ impl ForwardEntryOperation {
 
     fn claim(&mut self, next: PublishState, step: ForwardStep) -> ForwardTurn {
         self.step = step;
-        let claim = ClaimStateOperation::new(self.entry.clone(), next);
+        let claim = ClaimStateOperation::new(self.entry.clone(), next.clone());
+        // Settling an accepted edit later matches this claimed row.
+        self.entry.state = next;
         Ok(Next::Call(IoCall::child(claim)))
     }
 
@@ -477,9 +474,9 @@ impl ForwardEntryOperation {
             Ok(_) => {
                 let draft_id = self.entry.draft_id;
                 info!(%draft_id, %document_id, "Published an offline edit");
-                self.state = Some(PublishState::Published { document_id });
-                self.step = ForwardStep::ReadReplica;
-                Ok(Next::Call(IoCall::child(read_replica(document_id))))
+                self.step = ForwardStep::Settle;
+                let settle = SettleEditOperation::new(self.entry.clone(), document_id);
+                Ok(Next::Call(IoCall::child(settle)))
             }
             // Later edits must neither reuse this actor nor wait for this dot.
             Err(error) if permanent(&error) => {
@@ -536,6 +533,75 @@ impl ForwardEntryOperation {
     fn settled(&mut self) -> ForwardTurn {
         let state = self.state.take().ok_or(IoError::Unfinished)?;
         self.store(state)
+    }
+}
+
+/// Marks a claimed edit published and counts it off the current replica in one transaction.
+/// An entry that no longer carries its claim is settled or gone, so a replayed acceptance
+/// changes nothing. Outputs whether it settled the entry.
+#[derive(Debug, PartialEq)]
+struct SettleEditOperation {
+    claimed: PublishEntry,
+    document_id: Ulid,
+    written: bool,
+}
+
+impl SettleEditOperation {
+    fn new(claimed: PublishEntry, document_id: Ulid) -> Self {
+        Self {
+            claimed,
+            document_id,
+            written: false,
+        }
+    }
+
+    fn write(
+        &mut self,
+        entry: Option<Value>,
+        replica: Option<Value>,
+    ) -> Result<Next<bool>, IoError> {
+        let current = entry.and_then(|bytes| PublishEntry::from_bytes(&bytes).ok());
+        if !current.is_some_and(|current| current.state == self.claimed.state) {
+            return Ok(Next::Done(false));
+        }
+        let codec = |error: ConversionError| IoError::Codec(error.to_string());
+        let published = PublishState::Published {
+            document_id: self.document_id,
+        };
+        let row = publish_entry(&entry_with_state(&self.claimed, published)).map_err(codec)?;
+        let mut rows = vec![row];
+        let replica = replica.and_then(|bytes| ReplicaRecord::from_bytes(&bytes).ok());
+        if let Some(mut replica) = replica {
+            replica.pending_edits = replica.pending_edits.saturating_sub(1);
+            rows.push(replica_entry(&replica).map_err(codec)?);
+        }
+        self.written = true;
+        Ok(Next::Call(IoCall::Write(rows)))
+    }
+}
+
+impl Operation for SettleEditOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        Ok(Next::Call(IoCall::Read(vec![
+            (DEVICE_INTAKE_KEYSPACE, publish_key(self.claimed.draft_id)),
+            (DEVICE_REPLICA_KEYSPACE, replica_key(self.document_id)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        if self.written {
+            result.done()?;
+            return Ok(Next::Done(true));
+        }
+        let [entry, replica] = values::<2>(result)?;
+        self.write(entry, replica)
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
     }
 }
 
@@ -604,11 +670,14 @@ mod tests {
     use crate::device::delete_draft::DeleteDraftOperation;
     use crate::device::enqueue_draft::{EnqueueDraftInput, EnqueueDraftOperation};
     use crate::device::inspect_draft::{InspectDraftError, InspectDraftOperation};
+    use crate::device::replica_store::{read_replica, store_replica};
     use crate::tests::device::{context, read_value};
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::metadata::{MetadataBatch, MetadataBatchSource};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::user::id::UserId;
     use aruna_runner::driver::{DriverContext, drive};
+    use craqle::VectorClock;
     use std::sync::Arc;
 
     fn entry() -> PublishEntry {
@@ -823,6 +892,69 @@ mod tests {
                 .state,
             publishing()
         );
+    }
+
+    // Two outstanding edits count down one each; a replayed acceptance of the first changes
+    // nothing, and the rest of the current replica is kept.
+    #[tokio::test]
+    async fn settles_edits_once() {
+        let (_tempdir, context) = context().await;
+        let context = Arc::new(context);
+        let mut replica = crate::tests::device::replica();
+        replica.pending_edits = 2;
+        replica.last_error = Some("kept".to_string());
+        drive(store_replica(&replica), context.as_ref())
+            .await
+            .unwrap();
+        let id = replica.document_id;
+        let claimed = |counter| {
+            let mut entry = entry();
+            entry.kind = PublishKind::Edit {
+                document_id: id,
+                batch: Box::new(MetadataBatch {
+                    graph_iri: replica.graph_iri.clone(),
+                    actor: [7u8; 32],
+                    counter,
+                    base_clock: VectorClock::default(),
+                    ops: Vec::new(),
+                    timestamp_millis: 9,
+                }),
+                authored: MetadataBatchSource::UpsertDataEntity {
+                    jsonld: "{}".to_string(),
+                },
+            };
+            entry.state = PublishState::Publishing {
+                document_id: id,
+                due_at_ms: 1,
+                attempts: 1,
+            };
+            entry
+        };
+        let (first, second) = (claimed(1), claimed(2));
+        store(&context, &first).await;
+        store(&context, &second).await;
+        let settle = |entry: &PublishEntry| {
+            drive(
+                SettleEditOperation::new(entry.clone(), id),
+                context.as_ref(),
+            )
+        };
+        let pending = || async {
+            let replica = drive(read_replica(id), context.as_ref()).await.unwrap();
+            replica.map(|replica| replica.pending_edits)
+        };
+
+        assert_eq!(settle(&first).await, Ok(true));
+        assert_eq!(settle(&first).await, Ok(false));
+        assert_eq!(pending().await, Some(1));
+        let inspect = InspectDraftOperation::new(first.draft_id);
+        let state = drive(inspect, context.as_ref()).await.unwrap().state;
+        assert_eq!(state, PublishState::Published { document_id: id });
+
+        assert_eq!(settle(&second).await, Ok(true));
+        let stored = drive(read_replica(id), context.as_ref()).await.unwrap();
+        replica.pending_edits = 0;
+        assert_eq!(stored, Some(replica));
     }
 
     #[test]
