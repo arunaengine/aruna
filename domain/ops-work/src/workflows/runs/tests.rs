@@ -748,7 +748,7 @@ async fn plays_whole_run() {
 }
 
 // A coordinator that broke off leaves the run for the next attempt, which replays the stored
-// log; the last attempt fails the run.
+// log; the last attempt leaves the run unknown and keeps the reason.
 #[tokio::test]
 async fn recovers_from_log() {
     let runs = runs().await;
@@ -797,6 +797,17 @@ async fn recovers_from_log() {
     .await
     .unwrap();
     assert_eq!(after.record.state, RunState::Unknown);
+    let reason = "the coordinator ended without a result: channel closed";
+    assert_eq!(after.record.error.as_deref(), Some(reason));
+    let read = ReadEventsOperation::new(&runs.fixture.alice, record.run_id, 0, 100);
+    let batch = drive(read, context).await.unwrap();
+    let streamed = batch.events.last().expect("the state change is streamed");
+    let payload: Value = serde_json::from_str(&streamed.payload_json).unwrap();
+    assert_eq!(streamed.event_type, "state");
+    assert_eq!(
+        (payload["state"].as_str(), payload["error"].as_str()),
+        (Some("unknown"), Some(reason))
+    );
 }
 
 // Cancel ends a run whose job never started, refuses an ended run, and delete waits for the end.

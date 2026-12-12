@@ -349,17 +349,30 @@ impl FiringCommitOperation {
                             outputs,
                             error,
                         } => {
+                            // Only a terminal result may settle a stage that started cancelling
+                            // or requested attention after this poll began.
                             if let Some(st) = firing.stages.get_mut(*idx)
-                                && st.state.is_in_flight()
+                                && !firing.state.is_terminal()
                                 && st.receipt.workflow_run_id == Some(*run_id)
+                                && (st.state == StageState::Running
+                                    || (state.is_terminal()
+                                        && matches!(
+                                            st.state,
+                                            StageState::Cancelling | StageState::NeedsAttention
+                                        )))
                             {
-                                st.state = *state;
                                 if *state == StageState::Succeeded {
                                     st.receipt.outputs = outputs.clone();
-                                } else if *state == StageState::Failed {
+                                    st.error = None;
+                                } else if *state != StageState::Cancelled
+                                    || st.state == StageState::NeedsAttention
+                                {
                                     st.error = error.clone();
                                 }
-                                st.finished_at_ms = Some(now_ms);
+                                st.state = *state;
+                                if state.is_terminal() {
+                                    st.finished_at_ms = Some(now_ms);
+                                }
                                 changed = true;
                             }
                         }
@@ -632,8 +645,7 @@ mod tests {
         (firing, actor)
     }
 
-    #[test]
-    fn cancel_and_reply() {
+    fn running_firing() -> (Firing, Ulid) {
         let (mut firing, _) = sample_firing(StageKind::Run {
             workflow_id: Ulid::from_bytes([5; 16]),
             version: 1,
@@ -648,6 +660,48 @@ mod tests {
         let run_id = Ulid::from_bytes([6; 16]);
         firing.stages[0].state = StageState::Running;
         firing.stages[0].receipt.workflow_run_id = Some(run_id);
+        (firing, run_id)
+    }
+
+    #[test]
+    fn poll_respects_cancel() {
+        let (mut firing, run_id) = running_firing();
+        let (auto, id) = (firing.automation_id, firing.firing_id);
+        let poll = |state, error| {
+            let delta = PollDelta::Finished {
+                idx: 0,
+                run_id,
+                state,
+                outputs: Vec::new(),
+                error,
+            };
+            FiringCommitOperation::new(auto, id, FiringDelta::Poll(vec![delta]))
+        };
+        let unknown = poll(StageState::NeedsAttention, Some("no result".into()));
+        let mut cancelling = firing.clone();
+        cancelling.begin_cancel(20);
+        let before = cancelling.clone();
+        assert!(!unknown.apply_delta(&mut cancelling).unwrap().0);
+        assert_eq!(cancelling, before);
+        assert_eq!(cancelling.active_runs(), 1);
+
+        assert!(unknown.apply_delta(&mut firing).unwrap().0);
+        assert_eq!(firing.active_runs(), 0);
+        let mut stopped = firing.clone();
+        stopped.begin_cancel(20);
+        let success = poll(StageState::Succeeded, None);
+        assert!(!success.apply_delta(&mut stopped).unwrap().0);
+        assert_eq!(stopped.state, FiringState::Cancelled);
+
+        let cancelled = poll(StageState::Cancelled, None);
+        assert!(cancelled.apply_delta(&mut firing).unwrap().0);
+        assert_eq!(firing.stages[0].state, StageState::Cancelled);
+        assert_eq!(firing.stages[0].error, None);
+    }
+
+    #[test]
+    fn cancel_and_reply() {
+        let (firing, run_id) = running_firing();
 
         let mut cancel = FiringCommitOperation::new(
             firing.automation_id,

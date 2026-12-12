@@ -77,7 +77,7 @@ pub(crate) enum StepPhase {
     ReconcileRun(usize),
     CommitRecovery(bool),
     PollRuns(Vec<(usize, Ulid)>),
-    CommitPoll,
+    CommitPoll(usize),
     Evaluate,
     RetryCancel(usize, Ulid),
     CommitCancel,
@@ -217,14 +217,18 @@ impl RunTrack {
     }
 }
 
-pub(crate) fn in_flight_runs(firing: &Firing) -> Vec<(usize, Ulid)> {
+/// Run stages whose child run may still report: in flight, or awaiting attention after an
+/// indeterminate run, so a late result still settles the stage.
+pub(crate) fn polled_runs(firing: &Firing) -> Vec<(usize, Ulid)> {
     firing
         .stages
         .iter()
         .enumerate()
         .filter_map(|(i, stage)| {
-            (stage.state.is_in_flight()
-                && matches!(firing.spec.stages[i].kind, StageKind::Run { .. }))
+            (matches!(
+                stage.state,
+                StageState::Running | StageState::Cancelling | StageState::NeedsAttention
+            ) && matches!(firing.spec.stages[i].kind, StageKind::Run { .. }))
             .then_some(stage.receipt.workflow_run_id)
             .flatten()
             .map(|id| (i, id))
@@ -235,19 +239,25 @@ pub(crate) fn in_flight_runs(firing: &Firing) -> Vec<(usize, Ulid)> {
 pub(crate) fn build_poll_deltas(
     polling: Vec<(usize, Ulid)>,
     values: Vec<Option<Value>>,
-    active_runs: &mut BTreeMap<Ulid, usize>,
-    auto_id: Ulid,
+    firing: &Firing,
 ) -> Result<Vec<PollDelta>, AutomationError> {
     let mut deltas = Vec::new();
     for ((idx, run_id), bytes) in polling.into_iter().zip(values) {
+        let stage = firing.stages.get(idx).map(|stage| stage.state);
+        let in_flight = stage.is_some_and(StageState::is_in_flight);
         let delta = match bytes {
-            None => PollDelta::Missing { idx, run_id },
+            None if in_flight => PollDelta::Missing { idx, run_id },
+            None => continue,
             Some(raw) => {
                 let rec = WorkflowRunRecord::from_bytes(&raw)?;
                 let state = match rec.state {
                     RunState::Succeeded => StageState::Succeeded,
                     RunState::Failed => StageState::Failed,
                     RunState::Cancelled => StageState::Cancelled,
+                    // Retries are exhausted without a result: free the slot and ask a person.
+                    RunState::Unknown if stage == Some(StageState::Running) => {
+                        StageState::NeedsAttention
+                    }
                     _ => continue,
                 };
                 PollDelta::Finished {
@@ -259,9 +269,6 @@ pub(crate) fn build_poll_deltas(
                 }
             }
         };
-        if let Some(count) = active_runs.get_mut(&auto_id) {
-            *count = count.saturating_sub(1);
-        }
         deltas.push(delta);
     }
     Ok(deltas)

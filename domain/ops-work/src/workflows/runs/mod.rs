@@ -300,6 +300,8 @@ fn change_run(
                     let run = FinishedRun::from(&*record).to_bytes()?;
                     writes.push(finished_run_row(&event, run));
                 }
+            } else if state == RunState::Unknown {
+                record.error = error;
             }
             let payload = events::state_json(record);
             events::push(record, "state", payload, writes)

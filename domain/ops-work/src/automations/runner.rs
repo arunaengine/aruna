@@ -22,8 +22,8 @@ use super::matcher::{MatchCursor, MatchEventsOperation, MatchReport};
 use super::schedule::{
     ClaimRecovery, DispatchPlan, NextAction, ReconcileAction, RecoveryStep, RunTrack, StepPhase,
     build_poll_deltas, build_stage_dispatch, cancel_reply_delta, claim_recovery_call, decode_pair,
-    drop_active_call, firing_commit_call, first_stranded_claim, in_flight_runs, load_pair_call,
-    poll_reads_call, resolve_claim_recovery, resolve_reconciled_run, stage_outcome_delta,
+    drop_active_call, firing_commit_call, first_stranded_claim, load_pair_call, poll_reads_call,
+    polled_runs, resolve_claim_recovery, resolve_reconciled_run, stage_outcome_delta,
     start_run_delta,
 };
 use super::timer::{TickTimersOperation, TimerReport};
@@ -128,20 +128,24 @@ impl Operation for StepFiringsOperation {
                 }
             }
             StepPhase::PollRuns(polling) => {
-                let aid = self
-                    .firing
-                    .as_ref()
-                    .ok_or(IoError::Unfinished)?
-                    .automation_id;
-                let deltas =
-                    build_poll_deltas(polling, result.values()?, &mut self.track.active_runs, aid)?;
+                let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+                let deltas = build_poll_deltas(polling, result.values()?, firing)?;
                 match deltas.is_empty() {
                     true => self.evaluate_current(),
-                    false => self.tx_step(FiringDelta::Poll(deltas), StepPhase::CommitPoll),
+                    false => self.tx_step(
+                        FiringDelta::Poll(deltas),
+                        StepPhase::CommitPoll(firing.active_runs()),
+                    ),
                 }
             }
-            StepPhase::CommitPoll => {
+            StepPhase::CommitPoll(before) => {
                 self.take_tx(result)?;
+                // A concurrent cancellation can leave a polled stage in flight.
+                let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
+                if let Some(count) = self.track.active_runs.get_mut(&firing.automation_id) {
+                    let released = before.saturating_sub(firing.active_runs());
+                    *count = count.saturating_sub(released);
+                }
                 self.evaluate_current()
             }
             StepPhase::Evaluate | StepPhase::CommitCancel | StepPhase::ReleaseRun => {
@@ -307,7 +311,7 @@ impl StepFiringsOperation {
                 );
             }
         }
-        let polling = in_flight_runs(firing);
+        let polling = polled_runs(firing);
         if polling.is_empty() {
             return self.evaluate_current();
         }
