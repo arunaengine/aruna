@@ -13,9 +13,9 @@ rust-version.workspace = true
 [dependencies]
 aes-gcm-core = { workspace = true }
 bls12_381_plus = { workspace = true }
+hash2curve = { workspace = true }
 rand_core = { workspace = true }
 sha2 = { workspace = true, features = ["zeroize"] }
-sha2_010 = { workspace = true }
 thiserror-core = { workspace = true }
 zeroize = { workspace = true, features = ["alloc"] }
 

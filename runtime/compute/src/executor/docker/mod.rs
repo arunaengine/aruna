@@ -17,6 +17,7 @@ use aruna_core::compute::{
     TaskSpec, TombstoneEvidence, TombstoneSpec, UserSpec, literal_prefix,
 };
 use async_trait::async_trait;
+use bollard::container::{StartContainerResult, StopContainerResult};
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HostConfig,
@@ -24,9 +25,10 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     ContainerArchiveInfoOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
-    DownloadFromContainerOptionsBuilder, InspectContainerOptions, ListContainersOptionsBuilder,
-    ListImagesOptions, LogsOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
-    StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    DownloadFromContainerOptionsBuilder, InspectContainerOptions, InspectImageOptions,
+    ListContainersOptionsBuilder, ListImagesOptions, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
+    UploadToContainerOptionsBuilder,
 };
 use bollard::{Docker, body_try_stream};
 use futures_util::StreamExt;
@@ -211,7 +213,7 @@ impl DockerBackend {
         check_cancel(cancel)?;
         let inspected = tokio::select! {
             _ = cancel.cancelled() => return Err(BackendError::Cancelled),
-            result = self.docker.inspect_image(image) => result,
+            result = self.docker.inspect_image(image, None::<InspectImageOptions>) => result,
         };
         check_cancel(cancel)?;
         match inspected {
@@ -325,7 +327,8 @@ impl DockerBackend {
             .t(self.config.stop_grace_secs)
             .build();
         match self.docker.stop_container(container_id, Some(opts)).await {
-            Ok(()) => Ok(true),
+            Ok(StopContainerResult::Stopped) => Ok(true),
+            Ok(StopContainerResult::AlreadyStopped) => Ok(false),
             Err(e) => match classify(&e) {
                 BackendError::NotFound(_) | BackendError::Conflict(_) => Ok(false),
                 other => Err(other),
@@ -339,8 +342,8 @@ impl DockerBackend {
             .start_container(name, None::<StartContainerOptions>)
             .await
         {
-            Ok(()) => Ok(()),
             // 304 Not Modified: already running (submit race). Treat as success.
+            Ok(StartContainerResult::Started | StartContainerResult::AlreadyStarted) => Ok(()),
             Err(e) => match classify(&e) {
                 BackendError::Conflict(_) => Ok(()),
                 other => Err(other),
@@ -576,7 +579,7 @@ impl ExecutorBackend for DockerBackend {
         self.ensure_image(image, cancel).await?;
         let inspect = self
             .docker
-            .inspect_image(image)
+            .inspect_image(image, None::<InspectImageOptions>)
             .await
             .map_err(|error| classify(&error))?;
         validate_image_volumes(&self.config, &inspect)?;
@@ -1470,7 +1473,9 @@ fn inspect_to_status(inspect: ContainerInspectResponse) -> AttemptStatus {
         ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::EMPTY => {
             AttemptPhase::Submitted
         }
-        ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD
+        ContainerStateStatusEnum::EXITED
+        | ContainerStateStatusEnum::STOPPED
+        | ContainerStateStatusEnum::DEAD
             if state.oom_killed == Some(true) =>
         {
             AttemptPhase::Failed {
@@ -1479,7 +1484,7 @@ fn inspect_to_status(inspect: ContainerInspectResponse) -> AttemptStatus {
         }
         // No exit code is no evidence about the payload itself, so the daemon,
         // not the job, is what failed here.
-        ContainerStateStatusEnum::EXITED => match exit_code {
+        ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::STOPPED => match exit_code {
             Some(code) => AttemptPhase::Exited { code },
             None => AttemptPhase::SystemError {
                 reason: state
