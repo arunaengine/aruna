@@ -10,9 +10,14 @@ use axum::body::to_bytes;
 
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_ACCESS_KEYSPACE,
+    AUTH_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_TOMBSTONE_KEYSPACE, GROUP_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, USER_ACCESS_KEYSPACE,
 };
+use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
 use aruna_core::structs::execution::job::local::{JobError, OutputObject};
+use aruna_core::structs::execution::job::prune::FamilyTombstone;
+use aruna_core::structs::execution::job::record_keys::{alias_key, family_prefix};
+use aruna_core::structs::execution::job::record_rows;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
@@ -2056,6 +2061,79 @@ async fn lists_state_pages() {
     let mut expected = [8u8, 10].map(|byte| JobId::from_bytes([byte; 16]).to_string());
     expected.sort();
     assert_eq!(listed_ids, expected);
+}
+
+#[tokio::test]
+async fn lists_skips_pruned() {
+    // The owner index keeps a pruned job; its tombstone must not fail the whole page.
+    let (_dir, state) = build_state().await;
+    let owner = user(2);
+    let group = Ulid::from_bytes([5u8; 16]);
+    let access = issued_access(&state, group);
+    write_credential(&state, &access).await;
+    let (pruned, kept) = (JobId::from_bytes([8u8; 16]), JobId::from_bytes([9u8; 16]));
+    for job_id in [pruned, kept] {
+        let (spec, _) =
+            map_execution_spec(&sample_task(group), None, ExecutionTarget::Realm).unwrap();
+        insert_job(&state.get_ctx(), &execution_record(job_id, owner, spec))
+            .await
+            .unwrap();
+    }
+    let family = JobFamilyId {
+        submission_id: SubmissionId([1u8; 32]),
+        request_digest: [2u8; 32],
+    };
+    let tombstone = FamilyTombstone {
+        pruned_at_ms: 1,
+        last_record_ms: 1,
+        finished: true,
+        created_by: Some(owner),
+        aliases: vec![pruned],
+    };
+    for (key_space, key, value) in [
+        (
+            FAMILY_ALIAS_KEYSPACE,
+            alias_key(pruned, &family),
+            Vec::new(),
+        ),
+        (
+            FAMILY_TOMBSTONE_KEYSPACE,
+            family_prefix(&family),
+            record_rows::to_bytes(&tombstone).unwrap(),
+        ),
+    ] {
+        let _ = state
+            .get_ctx()
+            .storage_handle
+            .send_storage_effect(StorageEffect::Write {
+                key_space,
+                key,
+                value: value.into(),
+                txn_id: None,
+            })
+            .await;
+    }
+    let owner_auth = auth_for(owner).unwrap();
+    let route = family_report(&state.get_ctx(), &owner_auth, pruned).await;
+    assert!(matches!(route, Some(Err(JobRouteError::Pruned))));
+
+    let listed = list_tasks(
+        State(state),
+        Extension(None),
+        ConnectInfo("127.0.0.1:1".parse().unwrap()),
+        None,
+        basic_headers(&access, TES_SECRET),
+        RawQuery(None),
+        Query(ListTasksQuery::default()),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(listed.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let page: TesTasksResponse = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<_> = page.tasks.into_iter().filter_map(|task| task.id).collect();
+    assert_eq!(ids, vec![kept.to_string()]);
 }
 
 #[tokio::test]
