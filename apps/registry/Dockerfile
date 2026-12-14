@@ -13,7 +13,7 @@ RUN apt-get update \
 COPY . .
 RUN cargo build --release --locked -p aruna-registry
 
-FROM gcr.io/distroless/cc-debian13@sha256:ed7c407fd64eb0af9dddb9456b94cee188a40a7f53cf38c9836e1e9ae14fca02
+FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
 WORKDIR /run
 COPY --from=builder /build/target/release/aruna-registry .
 ENV ARUNA_REGISTRY_LISTEN=0.0.0.0:8080 ARUNA_REGISTRY_DATA=/data

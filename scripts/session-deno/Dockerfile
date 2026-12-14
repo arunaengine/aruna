@@ -2,16 +2,16 @@
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
-FROM denoland/deno:bin-2.9.3 AS deno
+FROM denoland/deno:bin-2.9.9 AS deno
 
 FROM python:3.13-slim-bookworm
 
 COPY --from=deno /deno /usr/local/bin/deno
 
 RUN pip install --no-cache-dir \
-      jupyter-client==8.6.3 \
-      fsspec==2025.7.0 \
-      s3fs==2025.7.0
+      jupyter-client==8.10.0 \
+      fsspec==2026.9.0 \
+      s3fs==2026.9.0
 
 COPY scripts/session-helper/session-helper /opt/aruna/session-helper
 COPY scripts/session-helper/session-start /opt/aruna/session-start
