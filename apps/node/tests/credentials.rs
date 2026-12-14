@@ -973,11 +973,13 @@ async fn token_opens_scope(seed: &SeedNode) -> TestResult<()> {
             ("x-aruna-object-key", header.clone(), &plain),
             ("x-amz-security-token", token.clone(), &credentials),
         ] {
-            let region = format!("us-east-1,SignedHeaders={header},");
             let config = token_client(endpoint, client, None)
                 .config()
                 .to_builder()
-                .region(aws_sdk_s3::config::Region::new(region))
+                .endpoint_resolver(DecoyRegion {
+                    url: endpoint.endpoint_url.clone(),
+                    region: format!("us-east-1,SignedHeaders={header},"),
+                })
                 .build();
             let tamper = Tamper {
                 header,
@@ -1346,5 +1348,35 @@ impl aws_sdk_s3::config::Intercept for Tamper {
             headers.insert("authorization", authorization);
         }
         Ok(())
+    }
+}
+
+/// Sends to the node but signs for `region`, which the S3 client refuses as a configured region.
+#[derive(Debug)]
+struct DecoyRegion {
+    url: String,
+    region: String,
+}
+
+impl aws_sdk_s3::config::endpoint::ResolveEndpoint for DecoyRegion {
+    fn resolve_endpoint<'a>(
+        &'a self,
+        params: &'a aws_sdk_s3::config::endpoint::Params,
+    ) -> aws_sdk_s3::config::endpoint::EndpointFuture<'a> {
+        let scheme = std::collections::HashMap::from([
+            ("name".to_owned(), "sigv4".into()),
+            ("signingName".to_owned(), "s3".into()),
+            ("signingRegion".to_owned(), self.region.clone().into()),
+            ("disableDoubleEncoding".to_owned(), true.into()),
+        ]);
+        let endpoint = aws_sdk_s3::config::endpoint::Endpoint::builder()
+            .url(format!(
+                "{}/{}",
+                self.url,
+                params.bucket().unwrap_or_default()
+            ))
+            .property("authSchemes", vec![scheme.into()])
+            .build();
+        aws_sdk_s3::config::endpoint::EndpointFuture::ready(Ok(endpoint))
     }
 }
