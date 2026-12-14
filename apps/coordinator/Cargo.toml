@@ -30,16 +30,16 @@ uwe = { git = "https://github.com/arunaengine/uwe-rs", rev = "87098cb90cfd1027a7
 wir = { git = "https://github.com/arunaengine/uwe-rs", rev = "87098cb90cfd1027a72e0c3504fcf13f611189e4" }
 workflow-graph = { git = "https://github.com/arunaengine/uwe-rs", rev = "87098cb90cfd1027a72e0c3504fcf13f611189e4" }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
-sha2 = "0.11.1"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 
 [[test]]
 name = "session"
