@@ -6242,9 +6242,9 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "httpdate"
-version = "1.0.3"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "humantime"
@@ -9397,9 +9397,9 @@ checksum = "7011d97b484a5ebdc4b1fdb3b12d5e4bbbea56e9d22b688f2e79e04b65a7d8a6"
 
 [[package]]
 name = "pem"
-version = "4.0.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
 dependencies = [
  "base64 0.23.1",
  "serde_core",
@@ -9659,9 +9659,9 @@ dependencies = [
 
 [[package]]
 name = "pointers"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbf5c5664092902e22cf70bffe15ec6cbeed0a2250307ee669444f4cbdf4190a"
+checksum = "5106bc6a8d8963dbe66c6b3ab48a4e370f9ac035e58d86243f1abbc97cde61b8"
 
 [[package]]
 name = "poly1305"
@@ -10727,9 +10727,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.13.0"
+version = "3.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
+checksum = "a06d302d2b11ffd3eba944bad952c2acf98cc0b94bbe4f892fec3400bacd109b"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -10750,6 +10750,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.3",
  "sse-stream",
  "thiserror 2.0.21",
@@ -10765,9 +10766,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.13.0"
+version = "3.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03d22c4a0b99627a9517664b6d23ca9f641cc0c1aa25a3a48d100056592874fb"
+checksum = "cb56facdba9ee409a2c1a251513a14f49620cfc2abc1827734bc86f25518f752"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -12398,9 +12399,9 @@ dependencies = [
 
 [[package]]
 name = "tar"
-version = "0.4.46"
+version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
