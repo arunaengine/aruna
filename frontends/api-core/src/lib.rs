@@ -5,10 +5,6 @@
 
 // Fresh builds overflow the default query depth in nested async layouts.
 #![recursion_limit = "512"]
-#![expect(
-    clippy::result_large_err,
-    reason = "route errors keep their detail inline; boxing it would allocate on every error"
-)]
 
 pub mod access_errors;
 pub mod auth;

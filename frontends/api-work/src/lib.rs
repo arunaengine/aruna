@@ -5,10 +5,6 @@
 
 // Fresh builds overflow the default query depth in nested async layouts and job examples.
 #![recursion_limit = "512"]
-#![expect(
-    clippy::result_large_err,
-    reason = "route errors keep their detail inline; boxing it would allocate on every error"
-)]
 
 // The shared modules keep the paths these routes had inside the former single API crate.
 use aruna_api_core::{
