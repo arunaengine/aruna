@@ -109,7 +109,7 @@ aruna-workflow-contract = { path = "domain/workflow-contract" }
 aes = "0.9.4"
 aes-gcm = "0.11.1"
 aes-gcm-core = { package = "aes-gcm", version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
-ahash = "0.8.14"
+ahash = "0.8.17"
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 # Arrow and Parquet 58, the versions DataFusion 54 and Iceberg 0.11 both build on.
 arrow-array = "58.4.2"
@@ -123,19 +123,19 @@ async_zip = { package = "astral_async_zip", version = "0.0.22", features = [
     "tokio",
     "deflate",
 ] }
-aws-config = { version = "1.13.4", default-features = false, features = [
+aws-config = { version = "1.14.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
-aws-sdk-s3 = { version = "1.162.0", default-features = false, features = [
+aws-sdk-s3 = { version = "1.165.0", default-features = false, features = [
     "default-https-client",
     "http-1x",
     "rt-tokio",
 ] }
-aws-smithy-http-client = { version = "1.5.3", default-features = false, features = [
+aws-smithy-http-client = { version = "1.6.1", default-features = false, features = [
     "rustls-aws-lc",
 ] }
-aws-smithy-runtime-api = { version = "1.22.1", features = ["client"] }
+aws-smithy-runtime-api = { version = "1.23.0", features = ["client"] }
 axum = "0.8.9"
 bao-tree = "0.17.0"
 base64 = "0.23.1"
@@ -149,7 +149,7 @@ cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
 cel-interpreter = "0.10.0"
 chacha20poly1305 = "0.11.0"
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
 # Pinned to craqle 0.3.2 main (data entity removal) and Irokle 0.3.2; resolves the irokle below.
@@ -163,7 +163,7 @@ crossfire = "3.1.23"
 csv = "1.4.0"
 datafusion = "54.2.0"
 # Builds libdbus from source, so Linux binaries need no libdbus development package.
-dbus-secret-service-keyring-store = { version = "1.0.1", features = [
+dbus-secret-service-keyring-store = { version = "1.1.0", features = [
     "crypto-rust",
     "vendored",
 ] }
@@ -175,24 +175,24 @@ flate2 = "1.1.11"
 futures = "0.3.34"
 futures-core = "0.3.34"
 futures-util = { version = "0.3.34", features = ["io"] }
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 governor = "0.10.4"
 globset = "0.4.22"
 hex = "0.4.3"
 hmac = "0.13.0"
 hostname = "0.4.2"
-hpke = { version = "0.15.2", default-features = false, features = [
+hpke = { version = "0.15.3", default-features = false, features = [
     "alloc",
     "aes",
     "getrandom",
     "x25519",
 ] }
 html5ever = "0.40.1"
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 httparse = "1.10.1"
-hyper = { version = "1.13.0", features = ["full"] }
-hyper-util = { version = "0.1.21", features = [
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1.22", features = [
     "server",
     "server-auto",
     "http1",
@@ -203,15 +203,15 @@ hyper-util = { version = "0.1.21", features = [
 # Iceberg reads and writes through aruna-query's object_store adapter, not its OpenDAL one.
 iceberg = "0.11.0"
 iceberg-datafusion = "0.11.0"
-ipnet = "2.12.2"
-iroh = "1.5.0"
+ipnet = "2.12.3"
+iroh = "1.7.0"
 # Pinned to the exact revision craqle uses so one irokle crate is resolved.
 irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "063d8be559f6f181257b22cca2d4cbde7d046969", features = [
     "fjall",
     "iroh",
 ] }
 iroh-io = "0.6.2"
-jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 json-patch = "4.2.0"
 jsonptr = "0.7.1"
@@ -253,8 +253,8 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
     "trace",
     "rt-tokio",
 ] }
-oxrdf = "0.3.5"
-oxttl = "0.2.5"
+oxrdf = "0.3.6"
+oxttl = "0.2.6"
 parking_lot = "0.13.0"
 parquet = "58.4.2"
 pbkdf2 = "0.13.0"
@@ -264,7 +264,7 @@ postcard = { version = "1.2.0", features = ["alloc"] }
 prometheus-client = "0.26.0"
 proptest = "1.12.0"
 quick-xml = "0.42.0"
-rand = "0.10.4"
+rand = "0.10.5"
 rand_core = { version = "0.10.1", default-features = false }
 rc4 = "0.2.0"
 regex = "1.13.2"
@@ -274,17 +274,17 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "rustls",
     "stream",
 ] }
-rmcp = { version = "3.11.0", default-features = false, features = [
+rmcp = { version = "3.13.0", default-features = false, features = [
     "server",
     "macros",
     "transport-streamable-http-server",
 ] }
 rust_xlsxwriter = "0.105.0"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
-rustls = { version = "0.23.46", features = ["ring"] }
+rustls = { version = "0.23.49", features = ["ring"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std"] }
-rcgen = "0.14.10"
-kube = { version = "5.2.0", default-features = false, features = [
+rcgen = "0.14.12"
+kube = { version = "5.3.0", default-features = false, features = [
     "client",
     "jsonpatch",
     "runtime",
@@ -295,16 +295,16 @@ k8s-openapi = { version = "0.29.0", features = ["v1_33"] }
 s3s = "0.17.0"
 schemars = { version = "1.2.3", features = ["chrono04"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde-saphyr = "2.2.0"
 sha1 = "0.11.0"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 sha2_010 = { package = "sha2", version = "0.10.9", default-features = false }
 smallvec = "1.16.6"
-spareval = "0.2.9"
-spargebra = { version = "0.4.8", features = ["sparql-12"] }
+spareval = "0.2.10"
+spargebra = { version = "0.4.9", features = ["sparql-12"] }
 subtle = "2.6.1"
-sysinfo = { version = "0.40.4", default-features = false, features = [
+sysinfo = { version = "0.40.5", default-features = false, features = [
     "system",
 ] }
 tar = "0.4.46"
@@ -313,7 +313,7 @@ tantivy = "0.27.0"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 thiserror-core = { package = "thiserror", version = "2.0.21", default-features = false }
-tokio = { version = "1.54.1", features = ["full", "tracing"] }
+tokio = { version = "1.54.2", features = ["full", "tracing"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 toml = "1.2.3"
@@ -321,7 +321,7 @@ tokio-util = { version = "0.7.20", features = ["compat", "io-util", "rt"] }
 tower = { version = "0.5.3", features = ["limit"] }
 tower-http = { version = "0.7.1", features = ["compression-br", "compression-gzip", "cors", "fs", "timeout"] }
 tracing = "0.1.44"
-tracing-core = "0.1.36"
+tracing-core = "0.1.37"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = [
     "env-filter",
@@ -373,7 +373,7 @@ windows-native-keyring-store = "1.1.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 zeroize = "1.9.2"
-zip = { version = "9.8.2", default-features = false }
+zip = { version = "9.9.0", default-features = false }
 zstd = "0.14.5"
 
 [profile.release]

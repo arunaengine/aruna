@@ -87,6 +87,8 @@ fn client_config(ca_pem: &str, identity: Identity, alpn: bool) -> Arc<ClientConf
     for certificate in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         roots.add(certificate.expect("CA PEM")).expect("CA root");
     }
+    // rustls deprecates ring only for lacking post-quantum key exchange; Aruna keeps ring.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])

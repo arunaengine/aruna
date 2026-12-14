@@ -95,6 +95,8 @@ enum RouteMode {
     Redirect(String, u16),
 }
 
+// rustls deprecates ring and the implicit-provider builder; the test keeps both.
+#[allow(deprecated)]
 async fn start_tls_server(mode: RouteMode) -> (String, reqwest::Client) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let key = KeyPair::generate().unwrap();

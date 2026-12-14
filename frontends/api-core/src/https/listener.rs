@@ -255,6 +255,8 @@ fn server_config(
     store: Arc<CertificateStore>,
     route: HostRoute,
 ) -> Result<Arc<ServerConfig>, rustls::Error> {
+    // rustls deprecates ring only for lacking post-quantum key exchange; Aruna keeps ring.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
