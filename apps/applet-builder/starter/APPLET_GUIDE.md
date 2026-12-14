@@ -23,17 +23,17 @@ access:
 
 | Library | Version | Use for | License |
 | --- | --- | --- | --- |
-| `vue` | 3.5.46 | framework | MIT |
-| `vite` | 8.4.0 | bundler | MIT |
+| `vue` | 3.5.47 | framework | MIT |
+| `vite` | 8.4.3 | bundler | MIT |
 | `typescript` | 6.0.3 | language | Apache-2.0 |
 | `tailwindcss` | 4.3.5 | styling | MIT |
 | `reka-ui` | 2.12.0 | accessible component primitives | MIT |
-| `@lucide/vue` | 1.84.0 | icons | ISC |
+| `@lucide/vue` | 1.91.0 | icons | ISC |
 | `echarts` | 6.1.0 | charts | Apache-2.0 |
 | `three` | 0.187.0 | 3D views | MIT |
 | `@tanstack/vue-table` | 9.3.1 | tables | MIT |
-| `maplibre-gl` | 6.20.0 | maps | BSD-3-Clause |
-| `papaparse` | 5.7.1 | CSV parsing | MIT |
+| `maplibre-gl` | 6.22.0 | maps | BSD-3-Clause |
+| `papaparse` | 5.7.2 | CSV parsing | MIT |
 
 - Reach for these libraries first before adding dependencies.
 - You may add other packages whose license is outside the GPL family (GPL, LGPL, AGPL). Pin every
