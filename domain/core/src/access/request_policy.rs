@@ -980,10 +980,21 @@ mod tests {
         assert!(
             analysis
                 .unknown_variables
-                .contains(&"unknown_var".to_string())
+                .iter()
+                .any(|item| item == "unknown_var")
         );
-        assert!(analysis.unknown_functions.contains(&"mystery".to_string()));
-        assert!(analysis.referenced_variables.contains(&"body".to_string()));
+        assert!(
+            analysis
+                .unknown_functions
+                .iter()
+                .any(|item| item == "mystery")
+        );
+        assert!(
+            analysis
+                .referenced_variables
+                .iter()
+                .any(|item| item == "body")
+        );
     }
 
     #[test]

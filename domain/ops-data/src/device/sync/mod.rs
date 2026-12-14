@@ -670,8 +670,8 @@ mod pure_tests {
         let synced = [synced, vec!["g.txt".to_string()]].concat();
         let decided = decided_paths(&mut pass, &synced);
         assert_eq!(decided.len(), 301);
-        assert!(decided.contains(&"f-150".to_string()));
-        assert!(decided.contains(&"g.txt".to_string()));
+        assert!(decided.iter().any(|item| item == "f-150"));
+        assert!(decided.iter().any(|item| item == "g.txt"));
         assert_eq!(
             pass.removed,
             BTreeSet::from(["f-150".to_string(), "g.txt".to_string()])

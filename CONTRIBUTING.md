@@ -36,10 +36,10 @@ See [REPO_STRUCTURE.md](REPO_STRUCTURE.md) for the full map.
 ## Toolchains
 
 - Builds use stable Rust `1.100.1`, pinned in `rust-toolchain.toml`.
-- Formatting and linting use `nightly-2026-09-14`. Install it if needed:
+- Formatting and linting use `nightly-2026-12-14`. Install it if needed:
 
   ```bash
-  rustup toolchain install nightly-2026-09-14 -c rustfmt -c clippy
+  rustup toolchain install nightly-2026-12-14 -c rustfmt -c clippy
   ```
 
 ## Local checks

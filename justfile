@@ -8,8 +8,8 @@ lint:
 	python3 scripts/dev/check_style.py
 	python3 scripts/dev/check_layers_tests.py
 	python3 scripts/dev/check_layers.py
-	cargo +nightly-2026-09-14 fmt --all -- --check
-	cargo +nightly-2026-09-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
+	cargo +nightly-2026-12-14 fmt --all -- --check
+	cargo +nightly-2026-12-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 # Static structure, naming, comment and layer checks; no toolchain or build.
 style:

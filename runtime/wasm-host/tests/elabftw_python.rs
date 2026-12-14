@@ -217,7 +217,9 @@ async fn enrols_tagged() {
     let calls = team.calls.lock().unwrap().clone();
     assert_eq!(calls[0], "objects /r/g/lab/data/n/b/elabftw/");
     assert!(
-        calls.contains(&"create elabftw/12 elabftw/12".to_string()),
+        calls
+            .iter()
+            .any(|item| item == "create elabftw/12 elabftw/12"),
         "{calls:?}"
     );
     let merge = (calls.iter()).find(|call| call.contains("metadatamerge"));

@@ -1289,14 +1289,14 @@ jobs:
         if: ${{ !cancelled() }}
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
         with:
-          toolchain: nightly-2026-09-14
+          toolchain: nightly-2026-12-14
           components: rustfmt
 
       - name: Check formatting
         if: ${{ !cancelled() }}
         run: |
-          cargo +nightly-2026-09-14 fmt --all -- --check
-          cargo +nightly-2026-09-14 fmt --manifest-path apps/coordinator/Cargo.toml -- --check
+          cargo +nightly-2026-12-14 fmt --all -- --check
+          cargo +nightly-2026-12-14 fmt --manifest-path apps/coordinator/Cargo.toml -- --check
 
       - name: Run the checker self-tests
         if: ${{ !cancelled() }}
@@ -1384,7 +1384,7 @@ jobs:
     timeout-minutes: 60
     env:
       # The cache keys and cleans by the active compiler, which must be the nightly Clippy uses.
-      RUSTUP_TOOLCHAIN: nightly-2026-09-14
+      RUSTUP_TOOLCHAIN: nightly-2026-12-14
       # Clippy skips code generation, with which one API crate build peaked at 3.8 GB, so four
       # jobs fit 15.7 GB plus 8 GB of swap. The memory log below records the real peak.
       CARGO_BUILD_JOBS: "4"
@@ -1402,7 +1402,7 @@ jobs:
       - name: Install nightly clippy
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
         with:
-          toolchain: nightly-2026-09-14
+          toolchain: nightly-2026-12-14
           components: clippy
 
       - name: Set up Rust
@@ -1412,7 +1412,7 @@ jobs:
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
       - name: Run clippy
-        run: cargo +nightly-2026-09-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo +nightly-2026-12-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}

@@ -642,7 +642,7 @@ mod coverage {
         let first = read(&node, None).await.unwrap();
         assert!(!first.complete);
         assert_eq!(first.unreached, vec![node_id(PEER).to_string()]);
-        assert!(first.limits.contains(&"bounded_page".to_string()));
+        assert!(first.limits.iter().any(|item| item == "bounded_page"));
 
         let Err(ServerError::ServiceUnavailableReason(reason)) = read(&node, first.cursor).await
         else {

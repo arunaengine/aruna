@@ -1040,5 +1040,5 @@ fn passes_vault_env() {
         .insert("WEBIN_PASSWORD".to_string(), password);
     let body = build_config(&DockerConfig::default(), &fence(), &spec);
     let env = body.env.unwrap();
-    assert!(env.contains(&"WEBIN_PASSWORD=canary-5e1f".to_string()));
+    assert!(env.iter().any(|item| item == "WEBIN_PASSWORD=canary-5e1f"));
 }

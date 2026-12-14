@@ -703,7 +703,12 @@ async fn stalled_write_abandoned() {
         [1],
         "the stalled write is recorded as unknown"
     );
-    assert!(!broker.calls().contains(&"metadata_patch_done".to_string()));
+    assert!(
+        !broker
+            .calls()
+            .iter()
+            .any(|item| item == "metadata_patch_done")
+    );
 }
 
 #[tokio::test(start_paused = true)]

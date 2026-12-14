@@ -668,7 +668,7 @@ fn merge_moves_everything() {
         .unwrap()
     };
     let (a_after, b_after, c_after) = (stored(a), stored(b), stored(c));
-    assert!(a_after.subject_ids.contains(&"subject-b".to_string()));
+    assert!(a_after.subject_ids.iter().any(|item| item == "subject-b"));
     assert_eq!(a_after.merged_user_ids(), vec![b, c]);
     assert_eq!(
         a_after.attributes.get("orcid").map(String::as_str),

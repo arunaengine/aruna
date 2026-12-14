@@ -443,7 +443,7 @@ mod tests {
             .map(|entry| entry.backend)
             .collect::<Vec<_>>();
         assert_eq!(named.len(), 2);
-        assert!(named.contains(&"node:gone".to_string()));
+        assert!(named.iter().any(|name| name == "node:gone"));
     }
     #[test]
     fn lists_sorted_keyspaces() {
