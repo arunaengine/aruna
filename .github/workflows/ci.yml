@@ -475,7 +475,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
@@ -600,7 +600,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
@@ -746,7 +746,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
@@ -915,7 +915,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
