@@ -327,7 +327,7 @@ async fn serves_subfolder() {
     }
     let builder = LocalFsBuilder::default().root("/").folder("../");
     assert!(Operator::new(builder).is_err());
-    assert!(!served("sub/").info().capability().write);
+    assert!(!served("sub/").info().capability().write());
 }
 
 #[tokio::test]

@@ -600,7 +600,7 @@ impl BlobHandler {
             };
             match assembled {
                 Ok((id, tag)) => {
-                    let versioned = operator.info().capability().read_with_version;
+                    let versioned = operator.info().capability().read_with_version();
                     version = id.filter(|id| versioned && id != "null");
                     etag = tag;
                 }
@@ -690,7 +690,7 @@ impl BlobHandler {
         size: u64,
     ) -> Option<String> {
         let capability = operator.info().capability();
-        if etag.is_empty() || !capability.list_with_versions || !capability.read_with_version {
+        if etag.is_empty() || !capability.list_with_versions() || !capability.read_with_version() {
             return None;
         }
         let listed = operator.list_with(path).versions(true);

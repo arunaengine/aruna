@@ -35,7 +35,7 @@ pub(super) fn conditional(
     location: &mut BackendLocation,
     plain: &PlainPath,
 ) -> Result<bool, BlobError> {
-    if operator.info().capability().write_with_if_not_exists || !plain.if_not_exists {
+    if operator.info().capability().write_with_if_not_exists() || !plain.if_not_exists {
         return Ok(plain.if_not_exists);
     }
     unconditional(location, plain).map(|()| false)
@@ -289,7 +289,7 @@ impl BlobHandler {
                 other => Ok(Some(other)),
             };
         }
-        let versioned = operator.info().capability().read_with_version;
+        let versioned = operator.info().capability().read_with_version();
         let written = written.filter(|version| versioned && version != "null");
         if !proved {
             let size = source.blob_size;
@@ -386,7 +386,7 @@ impl BlobHandler {
             }
         };
         self.record_upload(plain.ulid, None).await?;
-        let versioned = operator.info().capability().read_with_version;
+        let versioned = operator.info().capability().read_with_version();
         let written = written.filter(|version| versioned && version != "null");
         location.blob_size = size;
         location.hashes = source.hashes.clone();
@@ -413,7 +413,7 @@ impl BlobHandler {
     ) -> Result<(), BlobError> {
         let stat = operator.stat_with(path);
         let stat = match version {
-            Some(version) if operator.info().capability().stat_with_version => {
+            Some(version) if operator.info().capability().stat_with_version() => {
                 stat.version(version)
             }
             _ => stat,
@@ -690,7 +690,7 @@ impl BlobHandler {
                 .map_err(|_| {
                     BlobError::WriteError("timed out writing the folder object".into())
                 })??;
-            let versioned = operator.info().capability().read_with_version;
+            let versioned = operator.info().capability().read_with_version();
             let version = version.filter(|id| versioned && id != "null");
             let etag = etag.map(|tag| tag.trim_matches('"').to_string());
             return Ok((version, etag));
@@ -831,7 +831,7 @@ impl BlobHandler {
             Err(error) => return BlobEvent::Error(error),
         };
         let stat = operator.stat_with(&path);
-        let stat = match version.filter(|_| operator.info().capability().stat_with_version) {
+        let stat = match version.filter(|_| operator.info().capability().stat_with_version()) {
             Some(version) => stat.version(&version),
             None => stat,
         };
@@ -872,7 +872,7 @@ impl BlobHandler {
         if version.is_empty() {
             return (self.delete_unversioned(&operator, &path, &location, etag)).await;
         }
-        if !operator.info().capability().delete_with_version {
+        if !operator.info().capability().delete_with_version() {
             return BlobEvent::Error(BlobError::CleanupUnsupported);
         }
         let delete = operator.delete_with(&path).version(&version);
@@ -911,7 +911,7 @@ impl BlobHandler {
         }
         // The delete itself names the ETag where the storage can; elsewhere a write between
         // the check and the delete is the accepted remaining risk.
-        let guarded = operator.info().capability().delete_with_if_match;
+        let guarded = operator.info().capability().delete_with_if_match();
         let unsupported = || opendal::Error::new(ErrorKind::Unsupported, "no conditional delete");
         let delete = match guarded {
             true => {

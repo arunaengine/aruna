@@ -14,7 +14,7 @@ use opendal::raw::{
     new_task_join_error, oio,
 };
 use opendal::{
-    Buffer, Builder, Capability, Configurator, Error, ErrorKind, Metadata, MetadataBuilder,
+    Buffer, Builder, Capability, Configurator, Error, ErrorKind, Hints, Metadata, MetadataBuilder,
     OperationContext, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -62,21 +62,22 @@ impl Service for LocalFs {
 
     fn capability(&self) -> Capability {
         let writable = self.core.writable;
-        Capability {
-            stat: true,
-            read: true,
-            list: true,
-            list_with_recursive: true,
-            list_with_start_after: true,
-            write: writable,
-            write_can_empty: writable,
-            write_can_multi: writable,
-            write_with_if_not_exists: writable,
-            create_dir: writable,
-            delete: writable,
-            shared: true,
-            ..Default::default()
-        }
+        Capability::new()
+            .with_stat(true)
+            .with_read(true)
+            .with_list(true)
+            .with_list_with_recursive(true)
+            .with_list_with_start_after(true)
+            .with_write(writable)
+            .with_write_can_empty(writable)
+            .with_write_can_multi(writable)
+            .with_write_with_if_not_exists(writable)
+            .with_create_dir(writable)
+            .with_delete(writable)
+    }
+
+    fn hints(&self) -> Hints {
+        Hints::new().with_shared(true).with_dir_stat(true)
     }
 
     async fn create_dir(

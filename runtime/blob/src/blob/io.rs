@@ -1929,7 +1929,7 @@ impl BlobHandler {
 /// A version id only counts when the backend can read it back; S3 names a suspended one `null`.
 /// GCS generation ids exist without bucket versioning, so they never count.
 pub(super) fn backend_version(operator: &Operator, metadata: &opendal::Metadata) -> Option<String> {
-    if !operator.info().capability().read_with_version {
+    if !operator.info().capability().read_with_version() {
         return None;
     }
     metadata
@@ -1945,7 +1945,7 @@ pub(super) fn reader_at<'a>(
     version: Option<&'a str>,
 ) -> impl Future<Output = Result<opendal::Reader, opendal::Error>> + 'a {
     let reader = operator.reader_with(path);
-    match version.filter(|_| operator.info().capability().read_with_version) {
+    match version.filter(|_| operator.info().capability().read_with_version()) {
         Some(version) => reader.version(version),
         None => reader,
     }
