@@ -141,7 +141,7 @@ to build from source.
 #### Command line client
 
 For terminal workflows, automation, and mounting folders today, `aruna-cli` talks directly to a
-node's REST and S3 APIs with no local node required. Install with Rust 1.99.1 or newer, or
+node's REST and S3 APIs with no local node required. Install with Rust 1.100.1 or newer, or
 download a prebuilt archive from the
 [releases page](https://github.com/arunaengine/aruna/releases):
 

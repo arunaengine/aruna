@@ -35,7 +35,7 @@ See [REPO_STRUCTURE.md](REPO_STRUCTURE.md) for the full map.
 
 ## Toolchains
 
-- Builds use stable Rust `1.99.1`, pinned in `rust-toolchain.toml`.
+- Builds use stable Rust `1.100.1`, pinned in `rust-toolchain.toml`.
 - Formatting and linting use `nightly-2026-09-14`. Install it if needed:
 
   ```bash

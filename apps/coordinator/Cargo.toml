@@ -8,7 +8,7 @@ version = "3.0.0-alpha.238"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/arunaengine/aruna"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 publish = false
 # One test binary: each one links all of uwe.
 autotests = false
