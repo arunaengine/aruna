@@ -380,15 +380,15 @@ jobs:
         with:
           tool: grcov@0.10.9,cargo-nextest@0.9.152
 
-      # Start MinIO detached before the main suite so it boots while tests run.
-      - name: Start MinIO
+      # Start RustFS detached before the main suite so it boots while tests run.
+      - name: Start RustFS
         if: matrix.shard == 1
         run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=aruna-test \
-            -e MINIO_ROOT_PASSWORD=aruna-test-secret \
-            cgr.dev/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066a49bf6fc941712572799185bc9670a595990 \
-            server /data
+          docker run -d --name rustfs -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=aruna-test \
+            -e RUSTFS_SECRET_KEY=aruna-test-secret \
+            rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c \
+            /data
 
       - name: Download the test archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -413,15 +413,15 @@ jobs:
           set -euo pipefail
           ready=0
           for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+            if curl -sf http://127.0.0.1:9000/health > /dev/null; then
               ready=1
               break
             fi
             sleep 2
           done
           if [ "$ready" -ne 1 ]; then
-            echo "MinIO did not become ready" >&2
-            docker logs minio >&2 || true
+            echo "RustFS did not become ready" >&2
+            docker logs rustfs >&2 || true
             exit 1
           fi
           cargo-nextest nextest run \
@@ -678,14 +678,14 @@ jobs:
         with:
           tool: grcov@0.10.9,cargo-nextest@0.9.152
 
-      - name: Start MinIO
+      - name: Start RustFS
         if: matrix.shard == 1
         run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=aruna-test \
-            -e MINIO_ROOT_PASSWORD=aruna-test-secret \
-            cgr.dev/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066a49bf6fc941712572799185bc9670a595990 \
-            server /data
+          docker run -d --name rustfs -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=aruna-test \
+            -e RUSTFS_SECRET_KEY=aruna-test-secret \
+            rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c \
+            /data
 
       - name: Download the test archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -709,15 +709,15 @@ jobs:
           set -euo pipefail
           ready=0
           for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+            if curl -sf http://127.0.0.1:9000/health > /dev/null; then
               ready=1
               break
             fi
             sleep 2
           done
           if [ "$ready" -ne 1 ]; then
-            echo "MinIO did not become ready" >&2
-            docker logs minio >&2 || true
+            echo "RustFS did not become ready" >&2
+            docker logs rustfs >&2 || true
             exit 1
           fi
           cargo-nextest nextest run \

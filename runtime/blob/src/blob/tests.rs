@@ -4317,7 +4317,7 @@ async fn needs_paired_secret() {
 #[tokio::test]
 #[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
 async fn s3_group_backend() {
-    // The tenant endpoint path: MinIO stands in for a group-owned store.
+    // The tenant endpoint path: the test S3 server stands in for a group-owned store.
     let env = s3_env();
     let context = setup_s3_mixed(&env).await;
     let bucket = unique_name("tenant-");
