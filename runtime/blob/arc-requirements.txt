@@ -9,7 +9,7 @@ cwl-utils==0.47
 cwltool==3.3.20261106131234
 et-xmlfile==2.0.0
 fable-library==5.13.0
-filelock==4.5.3
+filelock==4.6.0
 humanfriendly==10.1
 idna==3.22
 lxml==6.2.1

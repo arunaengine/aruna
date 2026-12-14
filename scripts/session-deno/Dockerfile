@@ -4,7 +4,7 @@
 
 FROM denoland/deno:bin-2.9.9 AS deno
 
-FROM python:3.13-slim-bookworm
+FROM python:3.15-slim-trixie
 
 COPY --from=deno /deno /usr/local/bin/deno
 
