@@ -54,7 +54,9 @@ use aruna_core::replication_protocol::{
     BaoReadRefusal, BaoReadRequest, BaoReadTarget, VersionReplicationMessage,
 };
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
+use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
 use aruna_ops_identity::auth::check_permissions::CheckPermissionsConfig;
+use aruna_ops_identity::auth::error::ArunaBearerError;
 use aruna_ops_identity::placement::policy::gate::{
     GateContext, PolicyGateError, PolicyGateOutcome, gate_decision, write_gate,
 };
@@ -375,6 +377,8 @@ pub struct IncomingBaoOperation {
 enum IncomingBaoState {
     Init,
     ReadRealm,
+    /// A device peer waits for the account status of its owner.
+    OwnerStatus,
     /// A logical version target is looked up in this node's member bucket of the set.
     LocateVersion,
     ReadExactVersion,
@@ -416,6 +420,9 @@ impl Operation for IncomingBaoOperation {
     fn next(&mut self, result: IoResult) -> ServeTurn {
         match self.state {
             IncomingBaoState::ReadRealm => self.handle_realm(result.value()?),
+            IncomingBaoState::OwnerStatus => {
+                self.owner_checked(result.child::<bool, ArunaBearerError>()?)
+            }
             IncomingBaoState::LocateVersion => self.handle_located(result.values()?),
             IncomingBaoState::ReadExactVersion => self.handle_exact_version(result.value()?),
             IncomingBaoState::ReadKept => self.handle_kept(result.values()?),
@@ -950,6 +957,7 @@ impl IncomingBaoOperation {
         match self.state {
             IncomingBaoState::Init => "init",
             IncomingBaoState::ReadRealm => "read_realm",
+            IncomingBaoState::OwnerStatus => "owner_status",
             IncomingBaoState::LocateVersion => "locate_version",
             IncomingBaoState::ReadExactVersion => "read_exact_version",
             IncomingBaoState::ReadKept => "read_kept",
@@ -973,19 +981,22 @@ impl IncomingBaoOperation {
     /// Who this serve runs as. A User peer is owner-bound: admitted as a realm member
     /// without internal trust and forced to its config-named owner, so a device cannot
     /// read as anyone else (D12). Other kinds keep the internal-trust gate.
-    fn admit_peer(&mut self, document: &RealmConfigDocument) -> Option<BaoReadRefusal> {
+    fn admit_peer(
+        &mut self,
+        document: &RealmConfigDocument,
+    ) -> Result<Option<UserId>, BaoReadRefusal> {
         let owner = node_kind(document, self.peer).and_then(|kind| kind.owner());
         let internal_trust = owner.is_none();
         if ensure_realm_peer(document, self.peer, self.request.realm_id, internal_trust).is_err() {
-            return Some(BaoReadRefusal::RealmPeerDenied);
+            return Err(BaoReadRefusal::RealmPeerDenied);
         }
         if let Some(owner) = owner {
             if self.request.auth_context.user_id != owner {
-                return Some(BaoReadRefusal::ReadDenied);
+                return Err(BaoReadRefusal::ReadDenied);
             }
             self.request.auth_context.user_id = owner;
         }
-        None
+        Ok(owner)
     }
 
     fn handle_realm(&mut self, value: Option<Value>) -> ServeTurn {
@@ -996,14 +1007,34 @@ impl IncomingBaoOperation {
             Ok(document) => document,
             Err(_) => return self.send_refusal(BaoReadRefusal::BackendFailure),
         };
-        if let Some(refusal) = self.admit_peer(&document) {
-            return self.send_refusal(refusal);
-        }
+        let owner = match self.admit_peer(&document) {
+            Ok(owner) => owner,
+            Err(refusal) => return self.send_refusal(refusal),
+        };
         self.local_owner = node_kind(&document, self.local_node).and_then(|kind| kind.owner());
         self.peer_is_infra = document
             .sync_eligible_nodes()
             .is_ok_and(|ids| ids.contains(&self.peer));
         self.peer_placement = document.placement_entry(self.peer).cloned();
+        let Some(owner) = owner else {
+            return self.serve_target();
+        };
+        // A device names its owner without a credential the owner's cutoff could judge, so it
+        // reads only while the owner's account is active.
+        self.state = IncomingBaoState::OwnerStatus;
+        let status = AccountDeactivatedOperation::new(&owner);
+        Ok(Next::Call(IoCall::child(status)))
+    }
+
+    fn owner_checked(&mut self, deactivated: Result<bool, ArunaBearerError>) -> ServeTurn {
+        match deactivated {
+            Ok(false) => self.serve_target(),
+            Ok(true) => self.send_refusal(BaoReadRefusal::ReadDenied),
+            Err(_) => self.send_refusal(BaoReadRefusal::BackendFailure),
+        }
+    }
+
+    fn serve_target(&mut self) -> ServeTurn {
         match &self.request.target {
             BaoReadTarget::ExactVersion(target) | BaoReadTarget::LinkAccess(target) => {
                 if target.realm_id != self.request.realm_id || target.node_id != self.local_node {
