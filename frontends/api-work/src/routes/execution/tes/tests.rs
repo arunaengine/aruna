@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::view::{TaskDetails, TesView, family_record, project_task, tes_state};
+use super::view::{
+    TaskDetails, TesView, build_task_log, family_record, project_tags, project_task, tes_state,
+};
 use super::*;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::structs::execution::job::identity::JobState;
@@ -18,7 +20,7 @@ use aruna_core::keyspaces::{
 use aruna_core::structs::execution::job::family::{
     JobFamilyId, PhysicalExecutionResult, ResultMessage, SubmissionId,
 };
-use aruna_core::structs::execution::job::local::{JobError, OutputObject};
+use aruna_core::structs::execution::job::local::{JobError, JobResultPayload, OutputObject};
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
 use aruna_core::structs::execution::job::record_keys::{alias_key, family_prefix};
 use aruna_core::structs::execution::job::record_rows;

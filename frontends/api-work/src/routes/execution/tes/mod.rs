@@ -28,7 +28,7 @@ use aruna_core::structs::execution::job::input::{
     ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, JobPayload,
     OutputDestination, OutputSelection, WORKFLOW_RUN_TAG,
 };
-use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload, WorkspaceMode};
+use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::group_permission_path;
@@ -52,7 +52,7 @@ use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use self::view::{TaskDetails, TesView, family_record, project_task, tes_state};
+use self::view::{TaskDetails, TesView, family_record, project_tags, project_task, tes_state};
 use crate::auth::require_owner;
 use crate::auth::{ValidatedBearer, require_realm_auth, require_unrestricted_auth};
 use crate::error::ServerError;
@@ -1351,86 +1351,6 @@ async fn task_record(
         Some(Err(error)) => Err(TesError::from_job_route(error)),
         None => Ok(Some((record, TaskDetails::default()))),
     }
-}
-
-fn project_tags(spec: &ExecutionSpec) -> BTreeMap<String, String> {
-    let mut tags = spec.tags.clone();
-    tags.entry(GROUP_TAG_KEY.to_string())
-        .or_insert_with(|| spec.group_id.to_string());
-    if let Some(constraint) = &spec.executor_constraint {
-        tags.entry(EXECUTOR_TAG_KEY.to_string())
-            .or_insert_with(|| constraint.clone());
-    }
-    if let Some(backend) = &spec.backend {
-        tags.entry(BACKEND_TAG_KEY.to_string())
-            .or_insert_with(|| backend.clone());
-    }
-    tags
-}
-
-fn build_task_log(record: &JobRecord, _base_url: &str) -> TesTaskLog {
-    let start_time = record.started_at_ms.map(rfc3339);
-    let mut executor_log = TesExecutorLog {
-        start_time: start_time.clone(),
-        end_time: record.finished_at_ms.map(rfc3339),
-        ..Default::default()
-    };
-    let mut outputs = Vec::new();
-    if let Some(JobResultPayload::Execution {
-        exit_code,
-        outputs: captured,
-        stdout,
-        stderr,
-        ..
-    }) = &record.result
-    {
-        executor_log.exit_code = *exit_code;
-        executor_log.stdout = (!stdout.is_empty()).then(|| stdout.clone());
-        executor_log.stderr = (!stderr.is_empty()).then(|| stderr.clone());
-        outputs = captured
-            .iter()
-            .map(|output| TesFileLog {
-                // Names the exact version, so the caller still retrieves this
-                // output after a later write becomes the object's latest.
-                url: format!(
-                    "s3://{}/{}?versionId={}",
-                    output.bucket, output.key, output.version_id
-                ),
-                path: if output.container_path.is_empty() {
-                    output.key.clone()
-                } else {
-                    output.container_path.clone()
-                },
-                size_bytes: output.size.to_string(),
-            })
-            .collect();
-    }
-    let system_logs = record
-        .last_error
-        .as_ref()
-        .map(|error| vec![error.message.clone()])
-        .unwrap_or_default();
-
-    // Executor logs are emitted only once the task is terminal; a running task
-    // has no meaningful (and TES-required) exit_code yet.
-    let logs = if record.state.is_terminal() {
-        vec![executor_log]
-    } else {
-        Vec::new()
-    };
-    TesTaskLog {
-        logs,
-        start_time,
-        end_time: record.finished_at_ms.map(rfc3339),
-        outputs,
-        system_logs,
-    }
-}
-
-fn rfc3339(ms: u64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms as i64)
-        .map(|dt| dt.to_rfc3339())
-        .unwrap_or_default()
 }
 
 /// Where the task runs, from its tag. An unknown value is refused rather than
