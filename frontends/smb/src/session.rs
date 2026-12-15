@@ -172,7 +172,9 @@ impl CreditWindow {
 
     /// Grants up to `requested` new credits while keeping at least one outstanding.
     pub fn grant(&mut self, requested: u16) -> u16 {
-        let room = self.limit.saturating_sub(self.outstanding());
+        // The span, not the outstanding count, is bounded: a skipped lowest id stalls the
+        // window, so `used` never holds `limit` ids.
+        let room = self.limit.saturating_sub(self.end - self.start);
         let mut granted = u64::from(requested).min(room);
         if granted == 0 && self.outstanding() == 0 {
             granted = 1;
@@ -358,6 +360,34 @@ mod tests {
         assert!(window.consume(4, 1));
     }
 
+    // A peer that never sends the lowest granted MessageId stops receiving credits; the span
+    // and the consumed ids stay within the limit until that id arrives.
+    #[test]
+    fn skipped_id_stalls() {
+        let mut window = CreditWindow::new(512);
+        assert!(window.consume(0, 1));
+        let mut next = 2;
+        for _ in 0..200 {
+            window.grant(512);
+            if window.end > next {
+                let charge = u16::try_from(window.end - next).expect("a charge within the limit");
+                assert!(window.consume(next, charge));
+                next = window.end;
+            }
+            assert!(window.end - window.start <= 512);
+            assert!(window.used.len() < 512);
+        }
+        assert_eq!(window.used.len(), 511);
+        assert_eq!(window.grant(512), 0, "a stalled window grants nothing");
+        assert!(window.consume(1, 1));
+        assert!(window.used.is_empty());
+        assert_eq!(
+            window.grant(512),
+            512,
+            "the window reopens once the id arrives"
+        );
+    }
+
     /// MessageIds near the window start and at the top of the u64 range.
     fn message_id() -> impl Strategy<Value = u64> {
         prop_oneof![0u64..96, (u64::MAX - 96)..=u64::MAX]
@@ -366,8 +396,8 @@ mod tests {
     proptest! {
         #![proptest_config(seeded(256))]
 
-        // Peer MessageIds and charges never wrap the window: an id is consumed at most once
-        // and only inside the granted range, and at most `limit` credits stay outstanding.
+        // Peer MessageIds and charges never wrap the window: an id is consumed at most once,
+        // only inside the granted range, and the span and consumed ids stay within the limit.
         #[test]
         fn credits_never_wrap(
             steps in vec((message_id(), prop_oneof![0u16..4, any::<u16>()], 0u16..80), 1..48),
@@ -385,7 +415,28 @@ mod tests {
                 }
                 window.grant(requested);
                 prop_assert!(window.outstanding() <= 32);
+                prop_assert!(window.end - window.start <= 32 && window.used.len() < 32);
             }
+        }
+
+        // A client that consumes its granted ids in order, with any charge it holds credits
+        // for and any requested credits, always holds a credit and is never refused.
+        #[test]
+        fn ordered_client_served(
+            steps in vec((any::<u16>(), any::<u16>()), 1..64),
+            limit in 0u16..=600,
+        ) {
+            let mut window = CreditWindow::new(limit);
+            let mut next = 0;
+            for (charge, requested) in steps {
+                let held = window.end - next;
+                prop_assert!(held >= 1, "the client holds a credit");
+                let charge = u64::from(charge) % (held + 1);
+                prop_assert!(window.consume(next, charge as u16), "MessageId {} refused", next);
+                next += charge.max(1);
+                window.grant(requested);
+            }
+            prop_assert!(window.end > next, "the client holds a credit");
         }
     }
 }
