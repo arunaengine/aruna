@@ -701,7 +701,7 @@ impl RecvStream {
             return stream.read_to_end(size_limit).await;
         }
         let mut bytes = Vec::new();
-        AsyncReadExt::take(&mut *self, size_limit as u64 + 1)
+        AsyncReadExt::take(&mut *self, (size_limit as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| ReadToEndError::Read(ReadError::ClosedStream))?;
@@ -1152,6 +1152,26 @@ fn cancelled_pipe() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "local stream cancelled")
 }
 
+/// The accepting end of an in-process stream whose dialer sent `bytes` and finished.
+#[cfg(test)]
+pub(crate) async fn sent_stream(bytes: &[u8]) -> BiStream {
+    use tokio::io::AsyncWriteExt;
+
+    let (stream_tx, mut stream_rx) = mpsc::channel(1);
+    let cancellation = Arc::new(StreamCancellation::new());
+    let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let mut dialed = open_loopback(Alpn::Bao, node, &stream_tx, &cancellation)
+        .expect("an empty queue takes the dial");
+    dialed
+        .0
+        .write_all(bytes)
+        .await
+        .expect("the pipe holds the bytes");
+    dialed.0.finish().expect("a local stream finishes");
+    let (_, accepted, _) = stream_rx.try_recv().expect("the dial is queued");
+    accepted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,6 +1259,25 @@ mod tests {
         let state = budget.state.lock();
         assert_eq!(state.global, 0);
         assert!(state.per_peer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_read_limit() {
+        // A profile export reads its body without a limit, `usize::MAX`; one past it must not
+        // overflow, and a limit only refuses bytes beyond it.
+        let bytes: Vec<u8> = (0..16).collect();
+        let mut unlimited = sent_stream(&bytes).await;
+        assert_eq!(
+            unlimited.1.read_to_end(usize::MAX).await.ok(),
+            Some(bytes.clone())
+        );
+        let mut exact = sent_stream(&bytes).await;
+        assert_eq!(exact.1.read_to_end(16).await.ok(), Some(bytes.clone()));
+        let mut over = sent_stream(&bytes).await;
+        assert!(matches!(
+            over.1.read_to_end(15).await,
+            Err(ReadToEndError::TooLong)
+        ));
     }
 
     #[test]
