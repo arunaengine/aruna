@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 
 use aruna_kpabe::Error;
-use aruna_kpabe::envelope::{Envelope, seal};
+use aruna_kpabe::envelope::{Envelope, open, seal};
 use aruna_kpabe::policy::{Attribute, Policy};
 use aruna_kpabe::scheme::{
     MasterSecret, PublicParameters, UserKey, encapsulate, issue, setup_from_seed,
@@ -83,10 +83,18 @@ fn build() -> Fixture {
         .iter()
         .map(|key| encode(key).expect("fixed key"))
         .collect();
-    let envelopes = sealed
+    let envelopes: Vec<Vec<u8>> = sealed
         .iter()
         .map(|envelope| envelope.to_bytes().expect("fixed envelope"))
         .collect();
+    // Positive control at every start: each fixed envelope opens to the object key from its
+    // bytes, so the envelope target keeps a known answer even when the seed files are stale.
+    for bytes in &envelopes {
+        let envelope = Envelope::from_bytes(&parameters, bytes).expect("a fixed envelope decodes");
+        let object =
+            open(&parameters, &keys[0], &envelope, CONTEXT).expect("a fixed envelope opens");
+        assert_eq!(object.as_bytes(), &OBJECT, "a fixed envelope lost its key");
+    }
     Fixture {
         parameters,
         master,
