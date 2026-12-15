@@ -2,10 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::holders::{chosen_holder, holder_hint, holder_redirect};
 use super::{
     Caller, DATA_PREFIX, DownloadQuery, DrsError, DrsErrorPayload, ResolveOutcome, ResolveQuery,
-    chosen_holder, drs_auth, drs_denied_error, drs_error, holder_hint, holder_redirect,
-    resolve_object, routed_deadline,
+    drs_auth, drs_denied_error, drs_error, resolve_object, routed_deadline,
 };
 use crate::download::{self, AdmissionError};
 use crate::forwarded::client_ip;
