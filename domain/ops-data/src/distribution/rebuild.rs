@@ -197,13 +197,9 @@ impl RebuildOperation {
 }
 
 #[derive(Debug, Error, PartialEq)]
-#[error("{0}")]
-pub struct BeginRebuildsError(String);
-
-impl From<IoError> for BeginRebuildsError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum BeginRebuildsError {
+    #[error(transparent)]
+    Io(#[from] IoError),
 }
 
 /// Begins a counter rebuild of every active range account without one, a page at a time, and
