@@ -2,13 +2,20 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{ApiStagingStrategy, staging_job_response, staging_job_visible};
+use super::ApiStagingStrategy;
 use crate::auth::{RealmAuth, ValidatedBearer};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::job_service::{list_owned_jobs, read_staging_routed};
 use crate::jobs::{decode_cursor as decode_job_cursor, encode_cursor as encode_job_cursor};
 use crate::server::state::ServerState;
 use aruna_core::staging_checkpoint::ReadCheckpointOperation;
+use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::input::{
+    JobPayload, StagingJobCheckpoint, StagingJobPhase,
+};
+use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::execution::staging::StagingStrategy;
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_runner::driver::drive;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -243,4 +250,119 @@ pub async fn get_staging_job(
         StatusCode::OK,
         Json(staging_job_response(&record, checkpoint.as_ref())?),
     ))
+}
+
+pub(super) fn staging_job_visible(
+    record: &JobRecord,
+    auth: &AuthContext,
+    bucket: Option<&str>,
+) -> bool {
+    let JobPayload::Staging(spec) = &record.payload else {
+        return false;
+    };
+    bucket.is_none_or(|bucket| spec.bucket == bucket)
+        && (auth.path_restrictions.is_none() || spec.auth_context == *auth)
+}
+
+/// The staging view of a job state; states outside the collapsed four keep their job name.
+fn staging_state(state: JobState) -> &'static str {
+    match state {
+        JobState::Queued | JobState::Claimed => "queued",
+        JobState::Preparing | JobState::Ready | JobState::Running => "running",
+        JobState::Succeeded => "done",
+        JobState::Failed => "failed",
+        JobState::AwaitingKey
+        | JobState::Cancelling
+        | JobState::Indeterminate
+        | JobState::Cancelled
+        | JobState::NotRun => state.name(),
+    }
+}
+
+pub(super) fn staging_job_response(
+    record: &JobRecord,
+    checkpoint: Option<&StagingJobCheckpoint>,
+) -> ServerResult<StagingJobResponse> {
+    let JobPayload::Staging(spec) = &record.payload else {
+        return Err(ServerError::NotFound);
+    };
+    let phase = match record.state {
+        JobState::Succeeded => StagingJobPhase::Completed,
+        JobState::Failed | JobState::Cancelled => StagingJobPhase::Failed,
+        _ => checkpoint
+            .map(|checkpoint| checkpoint.phase)
+            .unwrap_or(StagingJobPhase::Queued),
+    };
+    let progress = checkpoint
+        .map(|checkpoint| StagingProgressResponse {
+            items_current: checkpoint.items_current,
+            items_total: checkpoint.items_total,
+            bytes_current: checkpoint.bytes_current,
+            bytes_total: checkpoint.bytes_total,
+            current_path: checkpoint.current_path.clone(),
+        })
+        .unwrap_or_else(|| StagingProgressResponse {
+            items_current: record.progress.current,
+            items_total: record.progress.total,
+            bytes_current: 0,
+            bytes_total: None,
+            current_path: None,
+        });
+    Ok(StagingJobResponse {
+        job_id: record.job_id.to_string(),
+        strategy: match spec.strategy {
+            StagingStrategy::Reference => ApiStagingStrategy::Reference,
+            StagingStrategy::Snapshot => ApiStagingStrategy::Snapshot,
+            StagingStrategy::Sync => ApiStagingStrategy::Sync,
+        },
+        group_id: spec.group_id.to_string(),
+        connector_id: spec.connector_id.to_string(),
+        bucket: spec.bucket.clone(),
+        state: staging_state(record.state).to_string(),
+        phase: staging_phase_name(phase).to_string(),
+        submitted_at: format_job_time(record.created_at_ms),
+        finished_at: record.finished_at_ms.map(format_job_time),
+        error: record
+            .last_error
+            .as_ref()
+            .map(|error| error.message.clone()),
+        paused_until: (record.progress.paused_until)
+            .and_then(|until| until.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|since| i64::try_from(since.as_millis()).ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|until| until.to_rfc3339()),
+        progress,
+        errors: checkpoint
+            .map(|checkpoint| {
+                checkpoint
+                    .errors
+                    .iter()
+                    .map(|error| StagingErrorResponse {
+                        source_path: error.source_path.clone(),
+                        target_key: error.target_key.clone(),
+                        error: error.error.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+fn staging_phase_name(phase: StagingJobPhase) -> &'static str {
+    match phase {
+        StagingJobPhase::Queued => "queued",
+        StagingJobPhase::Discovering => "discovering",
+        StagingJobPhase::Inspecting => "inspecting",
+        StagingJobPhase::Registering => "registering",
+        StagingJobPhase::Downloading => "downloading",
+        StagingJobPhase::Writing => "writing",
+        StagingJobPhase::Completed => "completed",
+        StagingJobPhase::Failed => "failed",
+    }
+}
+
+fn format_job_time(timestamp_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(timestamp_ms as i64)
+        .map(|timestamp| timestamp.to_rfc3339())
+        .unwrap_or_default()
 }
