@@ -30,11 +30,6 @@ use aruna_core::structs::execution::job::identity::{JobId, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{ExportReportRow, ImportReportRow};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_ops_work::jobs::REPORT_MAX_ROWS;
-use aruna_ops_work::jobs::command::{
-    CollisionPolicy as CommandCollisionPolicy, ExecutionInput, ExecutionOutput,
-    ExecutionTarget as CommandExecutionTarget, InputMode as CommandInputMode, SessionMountSpec,
-    SubmitExecutionCommand, WorkspaceMode as CommandWorkspaceMode, WorkspaceSpec,
-};
 use aruna_ops_work::jobs::export::grant::AdmitGrantOperation;
 use aruna_ops_work::jobs::job::artifacts::{ArtifactLookup, OwnedArtifact};
 use aruna_ops_work::jobs::job::cancel::RoutedCancelOutcome;
@@ -75,119 +70,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(cancel_job))
         .routes(routes!(get_job_report))
         .routes(routes!(get_job_artifact, head_job_artifact))
-}
-
-/// REST maps its schema-bearing request body into the transport-independent
-/// application command the admission entry point consumes.
-impl From<SubmitExecutionRequest> for SubmitExecutionCommand {
-    fn from(request: SubmitExecutionRequest) -> Self {
-        Self {
-            group_id: request.group_id,
-            name: request.name,
-            description: request.description,
-            image: request.image,
-            runtime: request.runtime,
-            session_idle_ms: request.session_idle_ms,
-            session_mount: request.session_mount.map(Into::into),
-            entrypoint: request.entrypoint,
-            command: request.command,
-            env: request.env,
-            tags: request.tags,
-            workdir: request.workdir,
-            cpu_cores: request.cpu_cores,
-            ram_bytes: request.ram_bytes,
-            max_walltime_ms: request.max_walltime_ms,
-            executor_constraint: request.executor_constraint,
-            backend: request.backend,
-            inputs: request.inputs.into_iter().map(Into::into).collect(),
-            outputs: request.outputs.into_iter().map(Into::into).collect(),
-            output_prefixes: request.output_prefixes,
-            collision_policy: request.collision_policy.into(),
-            idempotency_key: request.idempotency_key,
-            workspace: request.workspace.map(Into::into),
-            target: request.target.map(Into::into),
-        }
-    }
-}
-
-impl From<ExecutionInputRequest> for ExecutionInput {
-    fn from(input: ExecutionInputRequest) -> Self {
-        Self {
-            bucket: input.bucket,
-            key: input.key,
-            version_id: input.version_id,
-            source_node_id: input.source_node_id,
-            dest_key: input.dest_key,
-            container_path: input.container_path,
-            mode: input.mode.into(),
-        }
-    }
-}
-
-impl From<ExecutionOutputRequest> for ExecutionOutput {
-    fn from(output: ExecutionOutputRequest) -> Self {
-        Self {
-            container_path: output.container_path,
-            dest_key: output.dest_key,
-            bucket: output.bucket,
-        }
-    }
-}
-
-impl From<InputModeRequest> for CommandInputMode {
-    fn from(mode: InputModeRequest) -> Self {
-        match mode {
-            InputModeRequest::Snapshot => Self::Snapshot,
-            InputModeRequest::FloatingReference => Self::FloatingReference,
-            InputModeRequest::ExactReference => Self::ExactReference,
-        }
-    }
-}
-
-impl From<CollisionPolicyRequest> for CommandCollisionPolicy {
-    fn from(policy: CollisionPolicyRequest) -> Self {
-        match policy {
-            CollisionPolicyRequest::Reject => Self::Reject,
-            CollisionPolicyRequest::Replace => Self::Replace,
-            CollisionPolicyRequest::KeepExisting => Self::KeepExisting,
-        }
-    }
-}
-
-impl From<WorkspaceModeRequest> for CommandWorkspaceMode {
-    fn from(mode: WorkspaceModeRequest) -> Self {
-        match mode {
-            WorkspaceModeRequest::None => Self::None,
-            WorkspaceModeRequest::Existing => Self::Existing,
-        }
-    }
-}
-
-impl From<WorkspaceRequest> for WorkspaceSpec {
-    fn from(workspace: WorkspaceRequest) -> Self {
-        Self {
-            mode: workspace.mode.into(),
-            bucket: workspace.bucket,
-        }
-    }
-}
-
-impl From<SessionMountRequest> for SessionMountSpec {
-    fn from(mount: SessionMountRequest) -> Self {
-        Self {
-            prefix: mount.prefix,
-            path: mount.path,
-        }
-    }
-}
-
-impl From<ExecutionTarget> for CommandExecutionTarget {
-    fn from(target: ExecutionTarget) -> Self {
-        match target {
-            ExecutionTarget::Realm => Self::Realm,
-            ExecutionTarget::Local => Self::Local,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
