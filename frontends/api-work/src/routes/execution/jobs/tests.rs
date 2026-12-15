@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::report::{ReportCursor, decode_report_row};
 use super::status::node_url;
 use super::*;
 use crate::auth::UnrestrictedAuth;
@@ -12,12 +13,12 @@ use crate::jobs::{
 };
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::structs::checksum::HASH_BLAKE3;
-use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::identity::{JobId, JobState, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{
     ArtifactRef, CollisionPolicy, ComputeResources, ExecutionSpec, ExportOmissionCounts,
-    ExportRoCrateResult, ExportRoCrateSpec, ImportMetadataTarget, ImportRoCrateResult,
-    ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget, JobPayload, OutputDestination,
-    RoCrateLimits,
+    ExportRoCrateResult, ExportRoCrateSpec, ImportMetadataTarget, ImportReportRow,
+    ImportRoCrateResult, ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget, JobPayload,
+    OutputDestination, RoCrateLimits,
 };
 use aruna_core::structs::execution::job::local::{
     JobProgress, JobRecord, JobResultPayload, WorkspaceMode,

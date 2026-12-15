@@ -5,6 +5,9 @@
 use std::sync::Arc;
 
 use crate::job_service::read_report_routed;
+use aruna_core::jobs::JobKind;
+use aruna_core::structs::execution::job::identity::{JobId, SYSTEM_ENTRY_PREFIX};
+use aruna_core::structs::execution::job::input::{ExportReportRow, ImportReportRow};
 use aruna_ops_work::jobs::REPORT_MAX_ROWS;
 use aruna_ops_work::jobs::job::reports::JobReportLookup;
 use axum::extract::{Path, Query, State};
@@ -14,7 +17,7 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::{coded_response, decode_report_cursor, decode_report_row, encode_report_cursor};
+use super::coded_response;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
@@ -201,4 +204,107 @@ pub async fn get_job_report(
                 .into_response())
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ReportCursor {
+    pub(super) job_id: JobId,
+    pub(super) report_digest: [u8; 32],
+    pub(super) last_key: Vec<u8>,
+}
+
+fn decode_report_cursor(cursor: Option<&str>) -> ServerResult<Option<ReportCursor>> {
+    cursor
+        .map(|cursor| aruna_core::cursor::decode_value(cursor).map_err(|_| ServerError::BadRequest))
+        .transpose()
+}
+
+pub(super) fn decode_report_row(
+    kind: JobKind,
+    entry_key: &[u8],
+    value: &[u8],
+) -> ServerResult<serde_json::Value> {
+    let row = match kind {
+        JobKind::ImportRoCrate => {
+            let row: ImportReportRow = postcard::from_bytes(value)
+                .map_err(|error| ServerError::InternalError(error.into()))?;
+            let visible_key = entry_key
+                .strip_prefix(&[SYSTEM_ENTRY_PREFIX])
+                .unwrap_or(entry_key);
+            if row.entry_key.as_bytes() != visible_key {
+                return Err(ServerError::InternalError(
+                    "stored import report entry key does not match its row"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            serde_json::to_value(row)
+        }
+        JobKind::ExportRoCrate => {
+            let row: ExportReportRow = postcard::from_bytes(value)
+                .map_err(|error| ServerError::InternalError(error.into()))?;
+            if row.entry_key.as_bytes() != entry_key {
+                return Err(ServerError::InternalError(
+                    "stored export report entry key does not match its row"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            serde_json::to_value(row)
+        }
+        JobKind::Execution => {
+            use aruna_core::structs::execution::job::input::{
+                SessionReportDetail, SessionReportRow,
+            };
+
+            let row: SessionReportRow = postcard::from_bytes(value)
+                .map_err(|error| ServerError::InternalError(error.into()))?;
+            if row.entry_key.as_bytes() != entry_key {
+                return Err(ServerError::InternalError(
+                    "stored session report entry key does not match its row"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            let (code, message) = match &row.detail {
+                SessionReportDetail::Input {
+                    dest_key,
+                    bytes,
+                    version_id,
+                    ..
+                } => (
+                    "input",
+                    format!("{dest_key} ({bytes} bytes, source version {version_id})"),
+                ),
+                SessionReportDetail::Touched {
+                    bucket,
+                    key,
+                    operation,
+                } => (operation.as_str(), format!("{bucket}/{key}")),
+                SessionReportDetail::End { reason } => ("ended", reason.clone()),
+            };
+            Ok(
+                serde_json::json!({ "entry_key": row.entry_key, "code": code, "message": message, "detail": row.detail }),
+            )
+        }
+        _ => return Err(ServerError::NotFound),
+    };
+    row.map_err(|error| ServerError::InternalError(error.into()))
+}
+
+fn encode_report_cursor(
+    job_id: JobId,
+    report_digest: [u8; 32],
+    last_key: Option<Vec<u8>>,
+) -> ServerResult<Option<String>> {
+    last_key
+        .map(|last_key| {
+            aruna_core::cursor::encode_value(&ReportCursor {
+                job_id,
+                report_digest,
+                last_key,
+            })
+            .map_err(|error| ServerError::InternalError(error.into()))
+        })
+        .transpose()
 }
