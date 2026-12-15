@@ -14,6 +14,7 @@ use crate::jobs::{
     output_buckets, validate_output_prefixes, workspace_request,
 };
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
+use aruna_core::jobs::JobKind;
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::execution::job::identity::{JobId, JobState, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{
