@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::holders::pin_holder;
+use super::resolve::resolve_object;
 use super::{
     ACCESS_ID_HTTPS, BULK_PROBE_CONCURRENCY, DATA_PREFIX, DRS_ROUTED_TIMEOUT, DrsAccessMethod,
     DrsAccessUrl, DrsBulk, DrsBulkBody, DrsBulkItem, DrsChecksum, DrsError, DrsErrorPayload,
     DrsObjectResponse, DrsPartOf, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject, drs_auth,
-    drs_denied_error, drs_json_response, encode_component, resolve_object, routed_deadline,
+    drs_denied_error, drs_json_response, encode_component, routed_deadline,
 };
 use crate::forwarded::{DirectOrigin, external_base_url};
 use crate::server::state::ServerState;

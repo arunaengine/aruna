@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::holders::{chosen_holder, holder_hint, holder_redirect};
+use super::resolve::resolve_object;
 use super::{
     Caller, DATA_PREFIX, DownloadQuery, DrsError, DrsErrorPayload, ResolveOutcome, ResolveQuery,
-    drs_auth, drs_denied_error, drs_error, resolve_object, routed_deadline,
+    drs_auth, drs_denied_error, drs_error, routed_deadline,
 };
 use crate::download::{self, AdmissionError};
 use crate::forwarded::client_ip;
