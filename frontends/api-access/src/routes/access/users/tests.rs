@@ -218,7 +218,7 @@ async fn registers_with_userinfo() {
         header::AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {}", sign_minimal("user-from-userinfo"))).unwrap(),
     );
-    let (status, Json(created)) = super::register_user(
+    let (status, Json(created)) = super::registration::register_user(
         State(state.clone()),
         headers.clone(),
         Json(RegisterUserRequest {
@@ -248,7 +248,7 @@ async fn registers_with_userinfo() {
     );
 
     // Repeat registration returns the existing user unchanged.
-    let (again_status, Json(again)) = super::register_user(
+    let (again_status, Json(again)) = super::registration::register_user(
         State(state.clone()),
         headers,
         Json(RegisterUserRequest {
@@ -269,7 +269,7 @@ async fn registers_with_userinfo() {
         header::AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {}", sign_minimal("bare-subject"))).unwrap(),
     );
-    let (bare_status, Json(bare)) = super::register_user(
+    let (bare_status, Json(bare)) = super::registration::register_user(
         State(state),
         bare_headers,
         Json(RegisterUserRequest {
