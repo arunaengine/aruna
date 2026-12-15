@@ -31,7 +31,6 @@ use base64::engine::general_purpose::STANDARD;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 use ulid::Ulid;
-use utoipa::OpenApi;
 
 use axum::body::to_bytes;
 
