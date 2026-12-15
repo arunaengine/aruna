@@ -319,6 +319,9 @@ impl ConnectionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::seeded;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     #[test]
     fn credits_consume_once() {
@@ -353,5 +356,36 @@ mod tests {
         assert!(window.consume(0, 4));
         assert!(!window.consume(3, 1));
         assert!(window.consume(4, 1));
+    }
+
+    /// MessageIds near the window start and at the top of the u64 range.
+    fn message_id() -> impl Strategy<Value = u64> {
+        prop_oneof![0u64..96, (u64::MAX - 96)..=u64::MAX]
+    }
+
+    proptest! {
+        #![proptest_config(seeded(256))]
+
+        // Peer MessageIds and charges never wrap the window: an id is consumed at most once
+        // and only inside the granted range, and at most `limit` credits stay outstanding.
+        #[test]
+        fn credits_never_wrap(
+            steps in vec((message_id(), prop_oneof![0u16..4, any::<u16>()], 0u16..80), 1..48),
+        ) {
+            let mut window = CreditWindow::new(32);
+            let mut consumed = BTreeSet::new();
+            for (message_id, charge, requested) in steps {
+                let (start, end) = (window.start, window.end);
+                if window.consume(message_id, charge) {
+                    let last = message_id + u64::from(charge.max(1));
+                    prop_assert!(message_id >= start && last <= end);
+                    for id in message_id..last {
+                        prop_assert!(consumed.insert(id), "MessageId {} reused", id);
+                    }
+                }
+                window.grant(requested);
+                prop_assert!(window.outstanding() <= 32);
+            }
+        }
     }
 }
