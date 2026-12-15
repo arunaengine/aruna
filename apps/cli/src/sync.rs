@@ -181,16 +181,38 @@ pub fn walk_local(root: &Path) -> Result<Vec<LocalFile>, CliError> {
 
 /// Whether a remote key relative to a folder stays below it on every platform: no empty, `.` or
 /// `..` part, no part ending in a period or space (Windows drops them), no backslash, no absolute
-/// path, and on Windows no colon (drive or stream).
+/// path, and on Windows no colon (drive or stream) and no device name such as `CON`.
 pub fn is_safe_key(relative: &str) -> bool {
     !relative.contains('\\')
-        && !(cfg!(windows) && relative.contains(':'))
+        && !(cfg!(windows) && (relative.contains(':') || names_device(relative)))
         && relative
             .split('/')
             .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
         && Path::new(relative)
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Whether a part of the key names a Windows device such as `CON`, `NUL` or `COM1`: the part up to
+/// its first period, trailing spaces trimmed, compared without case. Windows opens such a device.
+pub fn names_device(relative: &str) -> bool {
+    relative.split('/').any(|part| {
+        let stem = part.split('.').next().unwrap_or(part);
+        let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+        let numbered = |prefix: &str| {
+            let mut rest = stem.strip_prefix(prefix).unwrap_or_default().chars();
+            let digit = matches!(
+                rest.next(),
+                Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+            );
+            digit && rest.next().is_none()
+        };
+        matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || numbered("COM")
+            || numbered("LPT")
+    })
 }
 
 /// The path of a remote key below `root`; refuses unsafe keys and linked folders below the root.
@@ -201,6 +223,9 @@ pub fn local_path(root: &Path, relative: &str) -> Result<PathBuf, CliError> {
             root.display()
         ))
     };
+    if cfg!(windows) && names_device(relative) {
+        return Err(refuse("a part names a Windows device such as CON or NUL"));
+    }
     if !is_safe_key(relative) {
         return Err(refuse("the key is not a plain relative path"));
     }

@@ -215,4 +215,33 @@ mod tests {
         assert!(text.starts_with("a node is unreachable"), "{text}");
         assert!(text.ends_with(": upstream down"), "{text}");
     }
+
+    #[test]
+    fn hints_each_status() {
+        // Each status class gets its own hint, and empty parts leave no stray separators.
+        let text = |status, path, body| ApiError::from_body(status, path, body).to_string();
+        assert_eq!(text(404, "", ""), "not found (HTTP 404)");
+        assert_eq!(text(422, "", ""), "the request was rejected (HTTP 422)");
+        assert_eq!(text(418, "", ""), "request failed (HTTP 418)");
+        assert_eq!(
+            text(429, "/p", r#"{"error":"slow down","code":"rate"}"#),
+            "rate limited; wait a moment and retry (HTTP 429, rate) at /p: slow down"
+        );
+        assert_eq!(
+            text(
+                400,
+                "",
+                r#"{"error":"bad","details":"why","omitted_findings":0}"#
+            ),
+            "the request was rejected (HTTP 400): bad\n  why"
+        );
+    }
+
+    #[test]
+    fn truncates_plain_body() {
+        // A long text body is cut to 300 characters on character boundaries.
+        let body = "\u{e9}".repeat(400);
+        let error = ApiError::from_body(500, "", &body);
+        assert_eq!(error.body.error, "\u{e9}".repeat(300));
+    }
 }

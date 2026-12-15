@@ -5,6 +5,7 @@
 // The macOS NetFS and Windows WNet calls are reachable only through FFI, so this module opts in
 // to unsafe code and keeps a SAFETY comment on every site.
 #![allow(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -659,6 +660,8 @@ mod macos_netfs {
     const SINT32_KIND: CfIndex = 3;
     const MNT_RDONLY: i32 = 0x0000_0001;
 
+    // SAFETY: the functions match their C prototypes; the two callback statics are `u8` stand-ins
+    // for exported structures, and only their addresses reach CoreFoundation.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         #[link_name = "kCFAllocatorDefault"]
@@ -701,6 +704,7 @@ mod macos_netfs {
         fn cf_num_new(alloc: CfAlloc, kind: CfIndex, value_ptr: *const c_void) -> CfNum;
     }
 
+    // SAFETY: the declaration matches the C prototype of NetFSMountURLSync in NetFS.h.
     #[link(name = "NetFS", kind = "framework")]
     unsafe extern "C" {
         #[link_name = "NetFSMountURLSync"]
@@ -720,12 +724,14 @@ mod macos_netfs {
     impl Drop for CfOwned {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `CfOwned` holds one owned, non-null reference, and drop runs once.
                 unsafe { cf_release(self.0) };
             }
         }
     }
 
     fn cf_string(text: &str) -> Result<CfOwned, CliError> {
+        // SAFETY: CF copies the bytes of `text`, which outlive the call; the length is in bytes.
         let raw =
             unsafe { cf_str_bytes(CF_ALLOC, text.as_ptr(), text.len() as CfIndex, UTF8_ENC, 0) };
         if raw.is_null() {
@@ -737,6 +743,7 @@ mod macos_netfs {
     }
 
     fn cf_dict() -> Result<CfOwned, CliError> {
+        // SAFETY: the callback structs are the framework's own statics, passed only by address.
         let raw = unsafe {
             cf_dict_new(
                 CF_ALLOC,
@@ -762,6 +769,7 @@ mod macos_netfs {
         has_prefix: bool,
     ) -> Result<(), CliError> {
         let url_str = cf_string(share_url)?;
+        // SAFETY: `url_str` is a live CFString owned here, and a null base URL is allowed.
         let url = unsafe { cf_url_str(CF_ALLOC, url_str.0, std::ptr::null()) };
         if url.is_null() {
             return Err(CliError::usage(format!("invalid SMB URL: {share_url}")));
@@ -769,6 +777,7 @@ mod macos_netfs {
         let url = CfOwned(url);
 
         let bytes = dir.as_os_str().as_bytes();
+        // SAFETY: `bytes` borrows the path and outlives the call, and the length is in bytes.
         let path_url = unsafe { cf_url_path(CF_ALLOC, bytes.as_ptr(), bytes.len() as CfIndex, 1) };
         if path_url.is_null() {
             return Err(CliError::Io(std::io::Error::other(format!(
@@ -784,13 +793,16 @@ mod macos_netfs {
         let open_opts = cf_dict()?;
         let ui_key = cf_string("UIOption")?;
         let no_ui = cf_string("NoUI")?;
+        // SAFETY: all three are live CF objects, and the dictionary retains the key and value.
         unsafe { cf_dict_set(open_opts.0.cast_mut(), ui_key.0, no_ui.0) };
 
         let mount_opts = cf_dict()?;
         let at_dir_key = cf_string("MountAtMountDir")?;
+        // SAFETY: all three are live CF objects, and the dictionary retains the key and value.
         unsafe { cf_dict_set(mount_opts.0.cast_mut(), at_dir_key.0, CF_TRUE) };
         let sub_key = cf_string("AllowSubMounts")?;
         if has_prefix {
+            // SAFETY: all three are live CF objects, and the dictionary retains the key and value.
             unsafe { cf_dict_set(mount_opts.0.cast_mut(), sub_key.0, CF_TRUE) };
         }
         let _flags_key;
@@ -798,6 +810,7 @@ mod macos_netfs {
         if read_only {
             _flags_key = cf_string("MountFlags")?;
             let flags = MNT_RDONLY;
+            // SAFETY: `flags` is a live i32, which matches the kCFNumberSInt32Type kind passed.
             let num = unsafe { cf_num_new(CF_ALLOC, SINT32_KIND, (&raw const flags).cast()) };
             if num.is_null() {
                 return Err(CliError::Io(std::io::Error::other(
@@ -805,12 +818,14 @@ mod macos_netfs {
                 )));
             }
             _flags_val = CfOwned(num);
+            // SAFETY: all three are live CF objects, and the dictionary retains the key and value.
             unsafe {
                 cf_dict_set(mount_opts.0.cast_mut(), _flags_key.0, _flags_val.0);
             }
         }
 
         let mut mountpoints: CfArray = std::ptr::null();
+        // SAFETY: all arguments are live CF objects owned here; `mountpoints` is a writable slot.
         let status = unsafe {
             netfs_mount(
                 url.0,
@@ -823,6 +838,8 @@ mod macos_netfs {
             )
         };
         if !mountpoints.is_null() {
+            // SAFETY: assumes NetFS hands any non-null `mountpoints` to the caller, also when the
+            // mount fails; it is released once here.
             unsafe { cf_release(mountpoints) };
         }
         if status != 0 {
@@ -885,6 +902,7 @@ mod windows_net {
             lpRemoteName: PWSTR(remote_wide.as_mut_ptr()),
             ..NETRESOURCEW::default()
         };
+        // SAFETY: `resource` and the NUL-terminated wide strings it points to outlive the call.
         let code = unsafe {
             WNetAddConnection2W(
                 &resource,
@@ -904,6 +922,7 @@ mod windows_net {
 
     pub(super) fn disconnect(target: &str) -> Result<(), CliError> {
         let wide = to_wide(target);
+        // SAFETY: `wide` is a NUL-terminated UTF-16 name that outlives the call.
         let code =
             unsafe { WNetCancelConnection2W(PCWSTR(wide.as_ptr()), NET_CONNECT_FLAGS(0), false) };
         if code == NO_ERROR || code == ERROR_NOT_CONNECTED {

@@ -863,4 +863,59 @@ mod tests {
         assert!(args.no_mount);
         assert!(parse(&["mount", "data", "--access-key", "AK1"]).is_err());
     }
+
+    #[test]
+    fn checks_query_options() {
+        // A query needs a table, downloads only a stored result, and stores Parquet by default.
+        let base = ["query", "data", "SELECT 1", "--table", "t=a.csv"];
+        let Command::Query(args) = parse(&base).unwrap().command else {
+            panic!("expected query");
+        };
+        assert_eq!(args.output_format, "parquet");
+        assert!(parse(&base[..3]).is_err());
+        assert!(parse(&[&base[..], &["--download", "o.parquet"]].concat()).is_err());
+        let stored = [&base[..], &["--output", "data/r", "--download", "o"]].concat();
+        assert!(parse(&stored).is_ok());
+    }
+
+    #[test]
+    fn bounds_part_size() {
+        // S3 parts are 5 MiB to 5 GiB, so copy and sync refuse sizes outside that range.
+        for command in ["cp", "sync"] {
+            for (size, valid) in [("4", false), ("5", true), ("5120", true), ("5121", false)] {
+                let line = [command, "a", "data/a", "--part-size", size];
+                assert_eq!(parse(&line).is_ok(), valid, "{command} {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn parses_scope_prefixes() {
+        // Only read= and write= in any case set the permission; other text stays in the pattern.
+        let scope = |raw: &str| {
+            let parsed = parse_scope(raw).unwrap();
+            (parsed.pattern, parsed.permission)
+        };
+        assert_eq!(scope("Read=b/**"), ("b/**".to_string(), "READ"));
+        assert_eq!(scope("wRiTe=b/**"), ("b/**".to_string(), "WRITE"));
+        assert_eq!(scope("admin=b/**"), ("admin=b/**".to_string(), "WRITE"));
+        assert_eq!(scope("b/a=c"), ("b/a=c".to_string(), "WRITE"));
+        assert!(parse_scope("").is_err());
+        assert!(parse_scope("read=").is_err());
+    }
+
+    #[test]
+    fn keeps_mount_defaults() {
+        // Without options a mount picks its driver and a free port and stays writable.
+        let Command::Mount(args) = parse(&["mount", "data"]).unwrap().command else {
+            panic!("expected mount");
+        };
+        assert_eq!(
+            (args.driver, args.port, args.read_only, args.no_mount),
+            (MountDriver::Auto, 0, false, false)
+        );
+        assert_eq!(args.mountpoint, None);
+        assert!(parse(&["mount", "data", "--port", "65536"]).is_err());
+        assert!(parse(&["mount", "data", "--driver", "nfs"]).is_err());
+    }
 }
