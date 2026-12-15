@@ -6,14 +6,20 @@ use super::{PolicyRefBody, SCAN_DEFAULT_LIMIT, decode_cursor};
 use crate::auth::RealmAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
+use aruna_clock::unix_timestamp_millis;
+use aruna_core::structs::storage::blob::VersionKey;
 use aruna_ops_identity::placement::policy::diagnostics::{
     DiagnosticsError, DiagnosticsInput, PolicyDiagnosticsOperation,
+};
+use aruna_ops_identity::placement::policy::quarantine::{
+    QuarantineError, ResolveQuarantineConfig, ResolveQuarantineOperation,
 };
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use ulid::Ulid;
 use utoipa::{IntoParams, ToSchema};
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -175,4 +181,132 @@ pub async fn get_placement_diagnostics(
         cursor: report.cursor.map(hex::encode),
         complete: report.complete,
     }))
+}
+
+/// One quarantined copy an operator decides about, named exactly.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct QuarantineResolveRequest {
+    /// `revalidate` re-evaluates every local copy against the current subject;
+    /// `release` first drops the local registrations of the named version.
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct QuarantineResolveResponse {
+    pub released: bool,
+    pub scanned: usize,
+    pub restored: usize,
+    pub quarantined: usize,
+    /// True once nothing quarantined remains: this node admits and serves
+    /// governed data again.
+    pub cleared: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/data/placement/quarantine",
+    tag = "data/placement",
+    summary = "Resolve the quarantined copies that block governed admission",
+    description = r#"Revalidates or releases the quarantined copies that keep this node from admitting governed data.
+
+**Authentication**: realm bearer token with WRITE on the realm-configuration path, checked inside
+the operation.
+
+**Behavior**
+- While any copy stays quarantined this node serves no governed data and admits no new governed
+  work, including new execution targets; this route is how an operator ends that state.
+- List the quarantined copies with `GET /data/placement/diagnostics` first: each violation names the
+  exact bucket, key and version to act on.
+- `revalidate` re-evaluates every local registration against the subject this node advertises now,
+  restoring the ones that comply again.
+- `release` additionally drops every local registration of the one named version first, which makes
+  that version locally unavailable rather than serveable and never deletes data on another node.
+- The block ends only when the walk finds nothing quarantined, which the response reports as
+  `cleared`; a still-quarantined copy leaves the node draining, which is the safe state, not an
+  error.
+
+**Limits** (all refused with 400)
+- A release needs `bucket`, `key` and `version_id`.
+- Sending them with `revalidate` is refused, so an accidental release is impossible."#,
+    request_body(
+        content = QuarantineResolveRequest,
+        description = "The decision plus, for a release, the exact version it applies to",
+        example = json!({
+            "action": "release",
+            "bucket": "datasets",
+            "key": "raw/sample.fastq",
+            "version_id": "01K2ZK4Q0X3D5M6P7R8S9T0V3B"
+        })
+    ),
+    responses(
+        (status = 200, description = "What the walk decided, and whether governed admission is open again", body = QuarantineResolveResponse, example = json!({
+            "released": true,
+            "scanned": 128,
+            "restored": 127,
+            "quarantined": 0,
+            "cleared": true
+        })),
+        (status = 400, description = "Unknown `action`, a release without an exact version, or a version that could not be parsed", body = ErrorResponse),
+        (status = 403, description = "Token from another realm, or no WRITE on the realm-configuration path", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn resolve_placement_quarantine(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Json(request): Json<QuarantineResolveRequest>,
+) -> ServerResult<Json<QuarantineResolveResponse>> {
+    let release = quarantine_release(&request)?;
+    let resolution = drive(
+        ResolveQuarantineOperation::new(ResolveQuarantineConfig {
+            auth_context: auth.clone(),
+            realm_id: auth.realm_id,
+            release,
+            now_ms: unix_timestamp_millis(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| match error {
+        QuarantineError::Unauthorized => ServerError::Forbidden,
+        other => ServerError::InternalError(other.into()),
+    })?;
+    Ok(Json(QuarantineResolveResponse {
+        released: resolution.released,
+        scanned: resolution.scanned,
+        restored: resolution.restored,
+        quarantined: resolution.quarantined,
+        cleared: resolution.cleared,
+    }))
+}
+
+/// The version a release names, or `None` for a plain revalidation. A version
+/// sent with `revalidate` is refused rather than silently ignored.
+fn quarantine_release(request: &QuarantineResolveRequest) -> ServerResult<Option<VersionKey>> {
+    let named = request.bucket.is_some() || request.key.is_some() || request.version_id.is_some();
+    match request.action.as_str() {
+        "revalidate" if !named => Ok(None),
+        "release" => {
+            let (Some(bucket), Some(key), Some(version_id)) = (
+                request.bucket.as_deref(),
+                request.key.as_deref(),
+                request.version_id.as_deref(),
+            ) else {
+                return Err(ServerError::BadRequestReason(
+                    "a release names an exact bucket, key and version_id".to_string(),
+                ));
+            };
+            let version_id = Ulid::from_string(version_id).map_err(|_| ServerError::BadRequest)?;
+            Ok(Some(VersionKey::new(bucket, key, version_id)))
+        }
+        _ => Err(ServerError::BadRequestReason(
+            "action must be revalidate or release".to_string(),
+        )),
+    }
 }
