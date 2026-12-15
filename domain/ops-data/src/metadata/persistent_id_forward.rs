@@ -7,7 +7,8 @@ use aruna_core::id::NodeId;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::placement::resolve_shard_holders;
-use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::request_policy::PolicyRequestExtras;
+use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::persistent_id::PersistentIdMapping;
@@ -35,6 +36,7 @@ use aruna_core::metadata::protocol::{
     PersistentIdResolution,
 };
 use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::forward::authorize::ForwardAuthError;
 use aruna_ops_identity::forward::authorize::ForwardedCallerOperation;
@@ -89,7 +91,8 @@ impl Operation for PidRouteOperation {
 }
 
 impl PidRouteOperation {
-    /// `caller` is checked for WRITE on the document before identifiers are added.
+    /// `caller` is checked for WRITE on the document before identifiers are added, and decides
+    /// whether a private status may be shown.
     pub fn new(
         node: PidNode,
         document_id: Ulid,
@@ -152,8 +155,8 @@ impl PidRouteOperation {
             .digest()
             .map_err(|_| MetadataApiError::ServiceUnavailable)?;
         let auth_token = match &self.request {
-            // Identifiers carry the caller's own authority to the authority's WRITE check.
-            PersistentIdRequest::AddIdentifiers { .. } => {
+            // Identifiers and status reads carry the caller's authority to the authority's check.
+            PersistentIdRequest::AddIdentifiers { .. } | PersistentIdRequest::Status => {
                 self.caller.clone().map(AuthToken::internal)
             }
             _ => self.auth_token.clone(),
@@ -211,6 +214,7 @@ pub struct ServePidOperation {
 #[derive(Debug, PartialEq)]
 enum ServeStage {
     Config,
+    Reader,
     Read,
     Caller,
     Record(AuthContext),
@@ -237,12 +241,16 @@ impl Operation for ServePidOperation {
                 let config = config.inspect_err(config_unavailable).ok();
                 Ok(self.configured(config))
             }
+            ServeStage::Reader => match result.child::<AuthContext, ForwardAuthError>()? {
+                Ok(auth) => {
+                    self.stage = ServeStage::Read;
+                    Ok(Next::Call(self.local(Some(auth))))
+                }
+                Err(error) => Ok(Self::served(Err(read_error(write_denied(error))))),
+            },
             ServeStage::Read => {
                 let outcome = result.child::<PersistentIdOutcome, MetadataApiError>()?;
-                Ok(Self::served(outcome.map_err(|error| match self.request {
-                    PersistentIdRequest::Status => MetadataReadError::Unavailable,
-                    _ => read_error(error),
-                })))
+                Ok(Self::served(outcome.map_err(read_error)))
             }
             ServeStage::Caller => match result.child::<AuthContext, ForwardAuthError>()? {
                 Ok(auth) => Ok(self.caller(auth)),
@@ -318,6 +326,13 @@ impl ServePidOperation {
         };
         if pid_authority_node(&config, realm_id, self.document_id) != Some(node_id) {
             return Next::Done(MetadataTransportMessage::ForwardedWriteUnavailable);
+        }
+        // A status read shows a private mapping only to the caller its token names.
+        if let (PersistentIdRequest::Status, Some(token)) = (&self.request, &self.auth_token) {
+            self.stage = ServeStage::Reader;
+            let token = Some(token.clone());
+            let caller = ForwardedCallerOperation::for_token(self.peer, realm_id, token);
+            return Next::Call(IoCall::child(caller));
         }
         if matches!(
             self.request,
@@ -419,7 +434,8 @@ impl ServePidOperation {
 }
 
 /// Answers one PID request on this node as its authority. Adding identifiers needs the
-/// caller's WRITE on the document first.
+/// caller's WRITE on the document first; a private status needs its READ on the document, or
+/// the WRITE on the PID administration path a withdrawal needs.
 #[derive(Debug, PartialEq)]
 pub struct LocalPidOperation {
     node: PidNode,
@@ -434,6 +450,12 @@ enum LocalStage {
     Answer,
     Record,
     Checked,
+    /// A stored status waits for the registry row that says whether it is public now.
+    Visibility(Box<PersistentIdMapping>),
+    /// A private status waits for the caller's READ on the document.
+    Reader(Box<PersistentIdMapping>),
+    /// A private status waits for the caller's WRITE on the PID administration path.
+    Admin(Box<PersistentIdMapping>),
 }
 
 impl Operation for LocalPidOperation {
@@ -451,7 +473,7 @@ impl Operation for LocalPidOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
-        match self.stage {
+        match std::mem::replace(&mut self.stage, LocalStage::Answer) {
             LocalStage::Record => {
                 let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
                 let record = record
@@ -475,7 +497,32 @@ impl Operation for LocalPidOperation {
                     .map_err(write_denied)?;
                 self.answer()
             }
-            LocalStage::Answer => Ok(Next::Done(self.answered(result)?)),
+            LocalStage::Answer => match self.answered(result)? {
+                PersistentIdOutcome::Status(Some(mapping)) => Ok(self.visibility(mapping)),
+                outcome => Ok(Next::Done(outcome)),
+            },
+            LocalStage::Visibility(mapping) => {
+                let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
+                let record = record.map_err(|error| {
+                    MetadataApiError::Internal(format!("metadata registry read failed: {error:?}"))
+                })?;
+                self.judged(mapping, record)
+            }
+            LocalStage::Reader(mapping) => {
+                let checked = result.child::<(), AuthorizeError>()?;
+                match checked.map_err(ForwardAuthError::from) {
+                    Ok(()) => Ok(shown(mapping)),
+                    Err(ForwardAuthError::Forbidden) => self.admin_check(mapping),
+                    Err(error) => Err(write_denied(error)),
+                }
+            }
+            LocalStage::Admin(mapping) => {
+                let checked = result.child::<(), AuthorizeError>()?;
+                checked
+                    .map_err(ForwardAuthError::from)
+                    .map_err(write_denied)?;
+                Ok(shown(mapping))
+            }
         }
     }
 }
@@ -536,6 +583,50 @@ impl LocalPidOperation {
                 }
             }
         })
+    }
+
+    fn visibility(&mut self, mapping: Box<PersistentIdMapping>) -> Next<PersistentIdOutcome> {
+        self.stage = LocalStage::Visibility(mapping);
+        Next::Call(IoCall::child(DocumentRecordOperation::new(
+            self.document_id,
+        )))
+    }
+
+    /// The registry row's visibility now wins over the one frozen with the intent; without a
+    /// caller a private mapping stays hidden.
+    fn judged(
+        &mut self,
+        mapping: Box<PersistentIdMapping>,
+        record: Option<MetadataRegistryRecord>,
+    ) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
+        let public = record
+            .as_ref()
+            .map(|record| record.public)
+            .or(mapping.public);
+        if public == Some(true) {
+            return Ok(shown(mapping));
+        }
+        let caller = self.caller.as_ref().ok_or(MetadataApiError::NotFound)?;
+        let (realm_id, _) = self.node;
+        let path = (mapping.permission_path.clone())
+            .or_else(|| record.map(|record| record.permission_path))
+            .unwrap_or_else(|| format!("/{realm_id}/admin/pids/**"));
+        let check = path_check(realm_id, caller, &path, Permission::READ);
+        self.stage = LocalStage::Reader(mapping);
+        Ok(Next::Call(check))
+    }
+
+    /// Whoever may withdraw the identifier may also read its status.
+    fn admin_check(
+        &mut self,
+        mapping: Box<PersistentIdMapping>,
+    ) -> Result<Next<PersistentIdOutcome>, MetadataApiError> {
+        let caller = self.caller.as_ref().ok_or(MetadataApiError::NotFound)?;
+        let (realm_id, _) = self.node;
+        let path = format!("/{realm_id}/admin/pids/{}", self.document_id);
+        let check = path_check(realm_id, caller, &path, Permission::WRITE);
+        self.stage = LocalStage::Admin(mapping);
+        Ok(Next::Call(check))
     }
 }
 
@@ -771,6 +862,28 @@ fn transition(request: &PersistentIdRequest) -> Option<PidChange> {
     Some(PidChange::Transition(transition))
 }
 
+/// The status a caller was allowed to see.
+fn shown(mapping: Box<PersistentIdMapping>) -> Next<PersistentIdOutcome> {
+    Next::Done(PersistentIdOutcome::Status(Some(mapping)))
+}
+
+/// The caller's `permission` on `path`, judged as the REST routes judge it.
+fn path_check(
+    realm_id: RealmId,
+    caller: &AuthContext,
+    path: &str,
+    permission: Permission,
+) -> IoCall {
+    let extras = PolicyRequestExtras::rest();
+    IoCall::child(AuthorizeOperation::new(
+        realm_id,
+        caller,
+        path,
+        &permission,
+        extras,
+    ))
+}
+
 fn write_denied(error: ForwardAuthError) -> MetadataApiError {
     match error {
         ForwardAuthError::Unauthorized => MetadataApiError::Unauthorized,
@@ -782,10 +895,20 @@ fn write_denied(error: ForwardAuthError) -> MetadataApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::structs::persistent_id::PersistentIdRevision;
     use aruna_core::structs::placement::record::{
         FIRST_GRANTABLE_HANDLE, HANDLE_RANGE_SIZE, HandleRange, METADATA_HANDLE, PlacementBinding,
+        PlacementRef,
     };
     use aruna_core::structured_id::{BucketId, PlacementHandle, StructuredId};
+    use aruna_core::user::id::UserId;
+    use aruna_ops_identity::forward::write_peer::WritePeerOperation;
+
+    type LocalTurn = Result<Next<PersistentIdOutcome>, MetadataApiError>;
+    type ServeTurn = Result<Next<MetadataTransportMessage>, MetadataApiError>;
 
     fn minted(handle: u32) -> Ulid {
         let handle = PlacementHandle::new(handle).unwrap();
@@ -868,5 +991,330 @@ mod tests {
             .strategies
             .retain(|strategy| strategy.strategy_id != strategy_id);
         assert!(!outside_realm(&config, realm_id, minted(METADATA_HANDLE)));
+    }
+
+    fn realm() -> RealmId {
+        RealmId::from_bytes([8; 32])
+    }
+
+    fn node(seed: u8) -> NodeId {
+        iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    fn document() -> Ulid {
+        let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
+        let id = MetaResourceId::from_parts(1, handle, BucketId::new(9).unwrap(), 1).unwrap();
+        id.as_ulid()
+    }
+
+    fn caller(seed: u8) -> AuthContext {
+        AuthContext {
+            user_id: UserId::local(Ulid::from_bytes([seed; 16]), realm()),
+            ..AuthContext::anonymous(realm())
+        }
+    }
+
+    fn child<T, E>(result: Result<T, E>) -> IoResult
+    where
+        T: Send + std::fmt::Debug + PartialEq + 'static,
+        E: Send + std::fmt::Debug + PartialEq + 'static,
+    {
+        IoResult::Child(ChildOutcome::new(result))
+    }
+
+    fn permission_path() -> String {
+        let group_id = Ulid::from_bytes([3; 16]);
+        MetadataRegistryRecord::permission_path_for(&realm(), group_id, "docs/one", document())
+    }
+
+    /// A stored mapping whose intent froze `public`.
+    fn mapping(public: bool) -> PersistentIdMapping {
+        let revision = PersistentIdRevision {
+            event_id: Ulid::from_bytes([5; 16]),
+            actor: node(1),
+            occurred_at_ms: 1,
+        };
+        let job_id = JobId::from_bytes([6; 16]);
+        let requested_by = caller(1).user_id;
+        let path = permission_path();
+        PersistentIdMapping::requested(
+            document(),
+            false,
+            requested_by,
+            job_id,
+            public,
+            path,
+            revision,
+        )
+    }
+
+    /// The document's registry row, `public` now.
+    fn record(public: bool) -> MetadataRegistryRecord {
+        MetadataRegistryRecord {
+            realm_id: realm(),
+            group_id: Ulid::from_bytes([3; 16]),
+            document_id: document(),
+            document_path: "docs/one".to_string(),
+            graph_iri: MetadataRegistryRecord::graph_iri_for(document()),
+            public,
+            permission_path: permission_path(),
+            placement: PlacementRef::NIL,
+            holder_node_ids: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            establishing_event_id: Ulid::from_bytes([1; 16]),
+            last_event_id: Ulid::from_bytes([1; 16]),
+        }
+    }
+
+    /// A status read by `viewer` of `stored`, answered up to its registry row read.
+    fn status_read(viewer: Option<AuthContext>, stored: PersistentIdMapping) -> LocalPidOperation {
+        let request = PersistentIdRequest::Status;
+        let mut local = LocalPidOperation::new((realm(), None), document(), request, viewer);
+        let read = IoCall::child(MappingReadOperation::new(document()));
+        assert_eq!(local.first(), Ok(Next::Call(read)));
+        let row = IoCall::child(DocumentRecordOperation::new(document()));
+        let asked = local.next(child(Ok::<_, PersistentIdError>(Some(stored))));
+        assert_eq!(asked, Ok(Next::Call(row)));
+        local
+    }
+
+    fn row(record: Option<MetadataRegistryRecord>) -> IoResult {
+        child(Ok::<_, StorageReadError>(record))
+    }
+
+    fn shown_status(stored: PersistentIdMapping) -> LocalTurn {
+        Ok(Next::Done(PersistentIdOutcome::Status(Some(Box::new(
+            stored,
+        )))))
+    }
+
+    /// The permission check a status read asks for, built independently of the operation.
+    fn asked_check(viewer: &AuthContext, path: &str, permission: Permission) -> LocalTurn {
+        let extras = PolicyRequestExtras::rest();
+        let check = AuthorizeOperation::new(realm(), viewer, path, &permission, extras);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn admin_path() -> String {
+        format!("/{}/admin/pids/{}", realm(), document())
+    }
+
+    fn allowed() -> IoResult {
+        child(Ok::<(), AuthorizeError>(()))
+    }
+
+    fn denied() -> IoResult {
+        child(Err::<(), _>(AuthorizeError::PermissionDenied))
+    }
+
+    #[test]
+    fn private_status_hidden() {
+        // Without a caller a private mapping is refused like a missing document.
+        let mut local = status_read(None, mapping(false));
+        let answer = local.next(row(Some(record(false))));
+        assert_eq!(answer, Err(MetadataApiError::NotFound));
+    }
+
+    #[test]
+    fn public_status_shown() {
+        let mut local = status_read(None, mapping(true));
+        assert_eq!(
+            local.next(row(Some(record(true)))),
+            shown_status(mapping(true))
+        );
+        // Without a registry row the visibility frozen with the intent decides.
+        let mut kept = status_read(None, mapping(true));
+        assert_eq!(kept.next(row(None)), shown_status(mapping(true)));
+        let mut hidden = status_read(None, mapping(false));
+        assert_eq!(hidden.next(row(None)), Err(MetadataApiError::NotFound));
+    }
+
+    #[test]
+    fn live_visibility_wins() {
+        // The registry row's visibility now overrides the frozen one in both directions.
+        let mut published = status_read(None, mapping(false));
+        let answer = published.next(row(Some(record(true))));
+        assert_eq!(answer, shown_status(mapping(false)));
+        let mut withdrawn = status_read(None, mapping(true));
+        let answer = withdrawn.next(row(Some(record(false))));
+        assert_eq!(answer, Err(MetadataApiError::NotFound));
+    }
+
+    #[test]
+    fn reader_sees_status() {
+        let reader = caller(2);
+        let mut local = status_read(Some(reader.clone()), mapping(false));
+        let asked = local.next(row(Some(record(false))));
+        assert_eq!(
+            asked,
+            asked_check(&reader, &permission_path(), Permission::READ)
+        );
+        assert_eq!(local.next(allowed()), shown_status(mapping(false)));
+    }
+
+    #[test]
+    fn admin_sees_status() {
+        // Whoever may withdraw the identifier reads its status without READ on the document.
+        let admin = caller(3);
+        let mut local = status_read(Some(admin.clone()), mapping(false));
+        let asked = local.next(row(Some(record(false))));
+        assert_eq!(
+            asked,
+            asked_check(&admin, &permission_path(), Permission::READ)
+        );
+        let asked = local.next(denied());
+        assert_eq!(asked, asked_check(&admin, &admin_path(), Permission::WRITE));
+        assert_eq!(local.next(allowed()), shown_status(mapping(false)));
+    }
+
+    #[test]
+    fn stranger_refused() {
+        let stranger = caller(4);
+        let mut local = status_read(Some(stranger.clone()), mapping(false));
+        let asked = local.next(row(Some(record(false))));
+        assert_eq!(
+            asked,
+            asked_check(&stranger, &permission_path(), Permission::READ)
+        );
+        let asked = local.next(denied());
+        assert_eq!(
+            asked,
+            asked_check(&stranger, &admin_path(), Permission::WRITE)
+        );
+        assert_eq!(local.next(denied()), Err(MetadataApiError::Forbidden));
+        // A failed check is an outage, never a verdict.
+        let mut failed = status_read(Some(stranger), mapping(false));
+        let asked = failed.next(row(Some(record(false))));
+        assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))));
+        let broken = child(Err::<(), _>(AuthorizeError::CheckFailed(
+            "down".to_string(),
+        )));
+        assert_eq!(
+            failed.next(broken),
+            Err(MetadataApiError::ServiceUnavailable)
+        );
+    }
+
+    #[test]
+    fn missing_mapping_answers() {
+        let request = PersistentIdRequest::Status;
+        let mut local = LocalPidOperation::new((realm(), None), document(), request, None);
+        local.first().unwrap();
+        let missing = child(Ok::<Option<PersistentIdMapping>, PersistentIdError>(None));
+        let answer = local.next(missing);
+        assert_eq!(answer, Ok(Next::Done(PersistentIdOutcome::Status(None))));
+    }
+
+    /// Four servers and the device `node(9)` of the user `caller(2)`.
+    fn served_config() -> RealmConfigDocument {
+        let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());
+        config.seed_default_placement();
+        for seed in 1..=4 {
+            config.ensure_node(node(seed), RealmNodeKind::Server);
+        }
+        let owner = caller(2).user_id;
+        config.ensure_node(node(9), RealmNodeKind::User { owner });
+        config
+    }
+
+    fn authority() -> NodeId {
+        pid_authority_node(&served_config(), realm(), document()).unwrap()
+    }
+
+    /// A `request` the device `node(9)` forwards with `token`, past its first call.
+    fn forwarded(token: Option<AuthToken>, request: PersistentIdRequest) -> ServePidOperation {
+        let config_digest = served_config().digest().unwrap();
+        let message = MetadataTransportMessage::ForwardPersistentId {
+            auth_token: token,
+            config_digest,
+            document_id: document(),
+            request,
+        };
+        let mut serve = ServePidOperation::new(node(9), (realm(), authority()), message).unwrap();
+        let config = IoCall::child(GetConfigOperation::new(realm()));
+        assert_eq!(serve.first(), Ok(Next::Call(config)));
+        serve
+    }
+
+    fn config_answer() -> IoResult {
+        child(Ok::<_, GetConfigError>(served_config()))
+    }
+
+    fn forwarded_answer(result: Result<PersistentIdOutcome, MetadataReadError>) -> ServeTurn {
+        Ok(Next::Done(
+            MetadataTransportMessage::ForwardedPersistentId { result },
+        ))
+    }
+
+    #[test]
+    fn tokenless_status_public() {
+        // Without a token the authority answers as it would answer an anonymous caller.
+        let mut serve = forwarded(None, PersistentIdRequest::Status);
+        let request = PersistentIdRequest::Status;
+        let local = LocalPidOperation::new((realm(), Some(authority())), document(), request, None);
+        assert_eq!(
+            serve.next(config_answer()),
+            Ok(Next::Call(IoCall::child(local)))
+        );
+        let hidden = child(Err::<PersistentIdOutcome, _>(MetadataApiError::NotFound));
+        let answer = serve.next(hidden);
+        assert_eq!(answer, forwarded_answer(Err(MetadataReadError::NotFound)));
+    }
+
+    #[test]
+    fn device_reads_owner() {
+        // A device forwarding its owner's token gets the status read as that owner.
+        let owner = caller(2);
+        let token = AuthToken::internal(owner.clone());
+        let mut serve = forwarded(Some(token.clone()), PersistentIdRequest::Status);
+        let resolve = ForwardedCallerOperation::for_token(node(9), realm(), Some(token));
+        assert_eq!(
+            serve.next(config_answer()),
+            Ok(Next::Call(IoCall::child(resolve)))
+        );
+        let request = PersistentIdRequest::Status;
+        let local = (realm(), Some(authority()));
+        let local = LocalPidOperation::new(local, document(), request, Some(owner.clone()));
+        let resolved = child(Ok::<_, ForwardAuthError>(owner));
+        assert_eq!(serve.next(resolved), Ok(Next::Call(IoCall::child(local))));
+        let outcome = PersistentIdOutcome::Status(Some(Box::new(mapping(false))));
+        let answer = serve.next(child(Ok::<_, MetadataApiError>(outcome.clone())));
+        assert_eq!(answer, forwarded_answer(Ok(outcome)));
+    }
+
+    #[test]
+    fn refused_device_unauthorized() {
+        // The caller check is the peer check that refuses a device of a deactivated owner.
+        let token = AuthToken::internal(caller(2));
+        let mut resolve =
+            ForwardedCallerOperation::for_token(node(9), realm(), Some(token.clone()));
+        let peer_check = WritePeerOperation::new(node(9), token.clone());
+        assert_eq!(resolve.first(), Ok(Next::Call(IoCall::child(peer_check))));
+        let mut serve = forwarded(Some(token), PersistentIdRequest::Status);
+        serve.next(config_answer()).unwrap();
+        let refused = child(Err::<AuthContext, _>(ForwardAuthError::Unauthorized));
+        let answer = serve.next(refused);
+        assert_eq!(
+            answer,
+            forwarded_answer(Err(MetadataReadError::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn resolve_stays_public() {
+        // A landing lookup needs no caller, here or forwarded with a token.
+        let pid = MetadataRegistryRecord::graph_iri_for(document());
+        let request = PersistentIdRequest::Resolve { pid: pid.clone() };
+        let mut local = LocalPidOperation::new((realm(), None), document(), request.clone(), None);
+        let resolve = LocalResolveOperation::new(realm(), document(), pid);
+        assert_eq!(local.first(), Ok(Next::Call(IoCall::child(resolve))));
+        let token = Some(AuthToken::internal(caller(2)));
+        let mut serve = forwarded(token, request.clone());
+        let local = LocalPidOperation::new((realm(), Some(authority())), document(), request, None);
+        assert_eq!(
+            serve.next(config_answer()),
+            Ok(Next::Call(IoCall::child(local)))
+        );
     }
 }
