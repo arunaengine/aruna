@@ -1,0 +1,308 @@
+//! Checks the stored layout number before a node reads any other row, and marks a fresh store.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::cmp::Ordering;
+
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+use aruna_core::operation::Operation;
+use aruna_core::structs::identity::node_layout::{
+    LAYOUT_ROW, UnreadableLayout, decode_layout, encode_layout,
+};
+use aruna_core::types::Value;
+use byteview::ByteView;
+
+/// How a node starts on its database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutStart {
+    /// The database holds the layout this build expects.
+    Current,
+    /// The database held no node state and no number; this build wrote and synced its number.
+    Fresh,
+}
+
+/// Why a node does not start on its database.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LayoutError {
+    /// Older data, or data from before layout numbers when `stored` is `None`: `aruna-doctor
+    /// migrate` brings it to `expected`.
+    #[error("the database holds layout {}, this build expects {expected}", shown(.stored))]
+    NeedsMigrate { stored: Option<u32>, expected: u32 },
+    /// Data a newer build wrote, which this build must not read.
+    #[error("the database holds layout {stored}, newer than layout {expected} of this build")]
+    NeedsNewer { stored: u32, expected: u32 },
+    #[error(transparent)]
+    Unreadable(#[from] UnreadableLayout),
+    #[error(transparent)]
+    Io(#[from] IoError),
+}
+
+/// Reads the layout row and the identity row, then admits or refuses the start. A store with
+/// neither is fresh: it gets the expected number, synced before any identity is written.
+#[derive(Debug, PartialEq)]
+pub struct CheckLayoutOperation {
+    expected: u32,
+    state: State,
+}
+
+#[derive(Debug, PartialEq)]
+enum State {
+    Read,
+    Written,
+    Synced,
+}
+
+impl Operation for CheckLayoutOperation {
+    type Output = LayoutStart;
+    type Error = LayoutError;
+
+    fn first(&mut self) -> Result<Next<LayoutStart>, LayoutError> {
+        self.state = State::Read;
+        Ok(Next::Call(IoCall::Read(vec![
+            (NODE_STATE_KEYSPACE, ByteView::from(LAYOUT_ROW)),
+            (NODE_STATE_KEYSPACE, ByteView::from(NODE_STATE_KEY)),
+        ])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LayoutStart>, LayoutError> {
+        match self.state {
+            State::Read => self.decide(result.values()?),
+            State::Written => {
+                result.done()?;
+                self.state = State::Synced;
+                Ok(Next::Call(IoCall::Sync))
+            }
+            State::Synced => {
+                result.done()?;
+                Ok(Next::Done(LayoutStart::Fresh))
+            }
+        }
+    }
+
+    /// A refusal answers the check; only an unreadable row or a runner failure is a failure.
+    fn expected_error(error: &LayoutError) -> bool {
+        matches!(
+            error,
+            LayoutError::NeedsMigrate { .. } | LayoutError::NeedsNewer { .. }
+        )
+    }
+}
+
+impl CheckLayoutOperation {
+    /// A check against `expected`, the layout number of the running build.
+    pub fn new(expected: u32) -> Self {
+        Self {
+            expected,
+            state: State::Read,
+        }
+    }
+
+    /// Compares the stored number with the expected one, or writes it into a fresh store.
+    fn decide(&mut self, values: Vec<Option<Value>>) -> Result<Next<LayoutStart>, LayoutError> {
+        let [layout, identity] = <[_; 2]>::try_from(values).map_err(|_| IoError::Unexpected {
+            expected: "IoResult::Values with two values",
+            got: "IoResult::Values",
+        })?;
+        let expected = self.expected;
+        match layout {
+            Some(bytes) => {
+                let stored = decode_layout(&bytes)?;
+                match stored.cmp(&expected) {
+                    Ordering::Equal => Ok(Next::Done(LayoutStart::Current)),
+                    Ordering::Less => Err(LayoutError::NeedsMigrate {
+                        stored: Some(stored),
+                        expected,
+                    }),
+                    Ordering::Greater => Err(LayoutError::NeedsNewer { stored, expected }),
+                }
+            }
+            // Node state without a number predates layout numbers; the node never marks it itself.
+            None if identity.is_some() => Err(LayoutError::NeedsMigrate {
+                stored: None,
+                expected,
+            }),
+            None => {
+                self.state = State::Written;
+                let value = Value::from(encode_layout(expected).to_vec());
+                let row = (NODE_STATE_KEYSPACE, ByteView::from(LAYOUT_ROW), value);
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+        }
+    }
+}
+
+/// A stored number, or `none` when the row is missing.
+fn shown(stored: &Option<u32>) -> String {
+    stored.map_or_else(|| "none".to_string(), |stored| stored.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn number(stored: u32) -> Option<Value> {
+        Some(Value::from(encode_layout(stored).to_vec()))
+    }
+
+    fn stored_state() -> Option<Value> {
+        Some(Value::from(b"identity".to_vec()))
+    }
+
+    /// The check for layout 3 after its first call, answered with `layout` and `identity`.
+    fn checked(
+        layout: Option<Value>,
+        identity: Option<Value>,
+    ) -> Result<Next<LayoutStart>, LayoutError> {
+        let mut operation = CheckLayoutOperation::new(3);
+        operation.first().unwrap();
+        operation.next(IoResult::Values(vec![layout, identity]))
+    }
+
+    #[test]
+    fn reads_both_rows() {
+        let mut operation = CheckLayoutOperation::new(3);
+        let read = IoCall::Read(vec![
+            (NODE_STATE_KEYSPACE, ByteView::from(LAYOUT_ROW)),
+            (NODE_STATE_KEYSPACE, ByteView::from(NODE_STATE_KEY)),
+        ]);
+        assert_eq!(operation.first(), Ok(Next::Call(read)));
+    }
+
+    #[test]
+    fn equal_number_starts() {
+        assert_eq!(
+            checked(number(3), stored_state()),
+            Ok(Next::Done(LayoutStart::Current))
+        );
+        // A store marked fresh that stopped before its identity was written starts again.
+        assert_eq!(
+            checked(number(3), None),
+            Ok(Next::Done(LayoutStart::Current))
+        );
+    }
+
+    #[test]
+    fn fresh_store_marked() {
+        // No number and no node state: write the number, sync it, then start.
+        let mut operation = CheckLayoutOperation::new(3);
+        operation.first().unwrap();
+        let row = (
+            NODE_STATE_KEYSPACE,
+            ByteView::from(LAYOUT_ROW),
+            number(3).unwrap(),
+        );
+        assert_eq!(
+            operation.next(IoResult::Values(vec![None, None])),
+            Ok(Next::Call(IoCall::Write(vec![row])))
+        );
+        assert_eq!(operation.next(IoResult::Done), Ok(Next::Call(IoCall::Sync)));
+        assert_eq!(
+            operation.next(IoResult::Done),
+            Ok(Next::Done(LayoutStart::Fresh))
+        );
+    }
+
+    #[test]
+    fn older_needs_migrate() {
+        let refused = LayoutError::NeedsMigrate {
+            stored: Some(2),
+            expected: 3,
+        };
+        assert_eq!(checked(number(2), stored_state()), Err(refused.clone()));
+        assert_eq!(checked(number(2), None), Err(refused.clone()));
+        assert_eq!(
+            refused.to_string(),
+            "the database holds layout 2, this build expects 3"
+        );
+    }
+
+    #[test]
+    fn unmarked_needs_migrate() {
+        // Every node from before layout numbers holds node state and no number.
+        let refused = LayoutError::NeedsMigrate {
+            stored: None,
+            expected: 3,
+        };
+        assert_eq!(checked(None, stored_state()), Err(refused.clone()));
+        assert_eq!(
+            refused.to_string(),
+            "the database holds layout none, this build expects 3"
+        );
+    }
+
+    #[test]
+    fn newer_needs_binary() {
+        let refused = LayoutError::NeedsNewer {
+            stored: 4,
+            expected: 3,
+        };
+        assert_eq!(checked(number(4), stored_state()), Err(refused.clone()));
+        assert_eq!(checked(number(4), None), Err(refused));
+    }
+
+    #[test]
+    fn rejects_unreadable_number() {
+        let short = Some(Value::from(vec![0, 3]));
+        assert_eq!(
+            checked(short, stored_state()),
+            Err(LayoutError::Unreadable(UnreadableLayout { length: 2 }))
+        );
+        let long = Some(Value::from(vec![0, 0, 0, 0, 3]));
+        assert_eq!(
+            checked(long, None),
+            Err(LayoutError::Unreadable(UnreadableLayout { length: 5 }))
+        );
+    }
+
+    #[test]
+    fn refuses_unfit_results() {
+        let mut read = CheckLayoutOperation::new(3);
+        read.first().unwrap();
+        assert_eq!(
+            read.next(IoResult::Done),
+            Err(LayoutError::Io(IoError::Unexpected {
+                expected: "IoResult::Values",
+                got: "IoResult::Done",
+            }))
+        );
+        let mut short = CheckLayoutOperation::new(3);
+        short.first().unwrap();
+        assert_eq!(
+            short.next(IoResult::Values(vec![None])),
+            Err(LayoutError::Io(IoError::Unexpected {
+                expected: "IoResult::Values with two values",
+                got: "IoResult::Values",
+            }))
+        );
+        let mut written = CheckLayoutOperation::new(3);
+        written.first().unwrap();
+        written.next(IoResult::Values(vec![None, None])).unwrap();
+        assert_eq!(
+            written.next(IoResult::Values(vec![None])),
+            Err(LayoutError::Io(IoError::Unexpected {
+                expected: "IoResult::Done",
+                got: "IoResult::Values",
+            }))
+        );
+    }
+
+    #[test]
+    fn refusals_are_expected() {
+        let migrate = LayoutError::NeedsMigrate {
+            stored: None,
+            expected: 3,
+        };
+        let newer = LayoutError::NeedsNewer {
+            stored: 4,
+            expected: 3,
+        };
+        let unreadable = LayoutError::Unreadable(UnreadableLayout { length: 0 });
+        assert!(CheckLayoutOperation::expected_error(&migrate));
+        assert!(CheckLayoutOperation::expected_error(&newer));
+        assert!(!CheckLayoutOperation::expected_error(&unreadable));
+        assert!(!CheckLayoutOperation::expected_error(&LayoutError::Io(
+            IoError::Aborted
+        )));
+    }
+}
