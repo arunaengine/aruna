@@ -5,7 +5,7 @@
 pub mod background;
 pub mod federation;
 pub mod https;
-mod layout;
+pub mod layout;
 pub mod listeners;
 pub mod query;
 pub mod realm;

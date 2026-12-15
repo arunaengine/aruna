@@ -8,8 +8,13 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
 use tracing::{error, info};
 
-/// Checks the layout number of the store at `database_path` before any other row is read. A
-/// fresh store gets this build's number; any other mismatch stops the start.
+/// The way out the refusal names when `migrate` cannot finish.
+const MIGRATE_FAILED: &str = "If migrate fails or lists unknown rows, keep this release \
+     stopped, restore the backup taken before the upgrade, start the previous release on it and \
+     report the listed rows.";
+
+/// Checks the layout number of the store at `database_path` before the node reads its rows
+/// through an operation. A fresh store gets this build's number; any other mismatch stops it.
 pub(crate) async fn check_layout(
     storage: &StorageHandle,
     database_path: &str,
@@ -41,9 +46,10 @@ pub(crate) async fn check_layout(
     Err(refused)
 }
 
-/// A start refused on the layout number, with the database path its action names.
+/// A start refused on the layout number, with the database path its action names. The process
+/// exits with `REFUSED_EXIT_CODE` for it.
 #[derive(Debug)]
-pub(crate) struct LayoutRefused {
+pub struct LayoutRefused {
     error: LayoutError,
     database_path: String,
 }
@@ -59,7 +65,7 @@ impl std::fmt::Display for LayoutRefused {
                 f,
                 "The database at {path} holds storage layout {stored}, and this release expects \
                  layout {expected}. Run `aruna-doctor migrate {path}` with this release, then \
-                 start the node again."
+                 start the node again. {MIGRATE_FAILED}"
             ),
             LayoutError::NeedsMigrate {
                 stored: None,
@@ -68,7 +74,8 @@ impl std::fmt::Display for LayoutRefused {
                 f,
                 "The database at {path} has no storage layout number: a release from before \
                  layout numbers wrote it. This release expects layout {expected}. Run \
-                 `aruna-doctor migrate {path}` with this release, then start the node again."
+                 `aruna-doctor migrate {path}` with this release, then start the node again. \
+                 {MIGRATE_FAILED}"
             ),
             LayoutError::NeedsNewer { stored, expected } => write!(
                 f,
@@ -101,5 +108,95 @@ fn stored_number(error: &LayoutError) -> Option<u32> {
         LayoutError::NeedsMigrate { stored, .. } => *stored,
         LayoutError::NeedsNewer { stored, .. } => Some(*stored),
         LayoutError::Unreadable(_) | LayoutError::Io(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+    use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
+    use aruna_storage::storage::worker::FjallStorage;
+    use tempfile::tempdir;
+
+    /// A store in `dir` that holds `rows` in the node state keyspace.
+    async fn store_with(dir: &tempfile::TempDir, rows: &[(&[u8], Vec<u8>)]) -> StorageHandle {
+        let path = dir.path().to_str().expect("utf8 path");
+        let storage = FjallStorage::open(path).expect("storage opens");
+        for (key, value) in rows {
+            storage
+                .send_storage_effect(StorageEffect::Write {
+                    key_space: NODE_STATE_KEYSPACE,
+                    key: key.to_vec().into(),
+                    value: value.clone().into(),
+                    txn_id: None,
+                })
+                .await;
+        }
+        storage
+    }
+
+    async fn layout_row(storage: &StorageHandle) -> Option<Vec<u8>> {
+        let event = storage
+            .send_storage_effect(StorageEffect::Read {
+                key_space: NODE_STATE_KEYSPACE,
+                key: LAYOUT_ROW.to_vec().into(),
+                txn_id: None,
+            })
+            .await;
+        let Event::Storage(StorageEvent::ReadResult { value, .. }) = event else {
+            panic!("expected a layout read result, got {event:?}");
+        };
+        value.map(|value| value.to_vec())
+    }
+
+    #[tokio::test]
+    async fn marks_fresh_store() {
+        let temp = tempdir().expect("temp dir");
+        let storage = store_with(&temp, &[]).await;
+
+        check_layout(&storage, "/data")
+            .await
+            .expect("a fresh store starts");
+
+        let current = encode_layout(LAYOUT_NUMBER).to_vec();
+        assert_eq!(layout_row(&storage).await, Some(current));
+        check_layout(&storage, "/data")
+            .await
+            .expect("a marked store starts again");
+    }
+
+    #[tokio::test]
+    async fn refuses_unmarked_store() {
+        // Every node from before layout numbers holds its identity and no number.
+        let temp = tempdir().expect("temp dir");
+        let storage = store_with(&temp, &[(NODE_STATE_KEY, b"identity".to_vec())]).await;
+
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
+
+        assert!(matches!(
+            refused.error,
+            LayoutError::NeedsMigrate { stored: None, .. }
+        ));
+        assert!(
+            refused
+                .to_string()
+                .contains("Run `aruna-doctor migrate /data`")
+        );
+        assert_eq!(layout_row(&storage).await, None);
+    }
+
+    #[tokio::test]
+    async fn refuses_newer_store() {
+        let newer = encode_layout(LAYOUT_NUMBER + 1).to_vec();
+        let temp = tempdir().expect("temp dir");
+        let storage = store_with(&temp, &[(LAYOUT_ROW, newer.clone())]).await;
+
+        let refused = check_layout(&storage, "/data").await.expect_err("refused");
+
+        assert!(matches!(refused.error, LayoutError::NeedsNewer { .. }));
+        assert_eq!(layout_row(&storage).await, Some(newer));
     }
 }

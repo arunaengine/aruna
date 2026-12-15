@@ -196,7 +196,7 @@ pub(crate) async fn acquire(
     }
     aruna_runner::driver::set_hang_limits(settings.hang_limits);
     let storage_handle = open_storage(&settings)?;
-    // Before any other row is read and before any task starts, so no rows of another layout load.
+    // Before an operation reads a row or a task starts, so no row of another layout loads.
     super::layout::check_layout(&storage_handle, &settings.storage_path).await?;
     // The node runtime always exists here; a missing one is a concrete startup
     // error, never a scheduler-less handle that only looks started.

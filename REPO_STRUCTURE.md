@@ -239,7 +239,8 @@ crates remain forbidden even as dev-dependencies. The current state:
 4. A change to a stored row shape, a key layout or a keyspace raises `LAYOUT_NUMBER` in
    `domain/core/src/structs/identity/node_layout.rs`. The same change adds the
    `aruna-doctor migrate` step that brings older data to it (`apps/doctor/src/migrate/`) and a
-   test of that step. A node refuses to start on another number.
+   test of that step. A node refuses to start on another number and exits with
+   `REFUSED_EXIT_CODE` (81) from the same file.
 
 ## Node lifecycle
 

@@ -10,7 +10,9 @@
 use aruna::application::ProcessOutcome;
 use aruna::application::run_node;
 use aruna::default_env;
+use aruna::startup::layout::LayoutRefused;
 use aruna::telemetry::{init_tracing, shutdown_tracing};
+use aruna_core::structs::identity::node_layout::REFUSED_EXIT_CODE;
 use tracing::warn;
 
 /// Process entry. Prerequisites and helper dispatch happen before the node
@@ -140,7 +142,9 @@ async fn run_runtime() {
         }
         Err(error) => {
             eprintln!("{error}");
-            std::process::exit(1);
+            // A supervisor runs migrate on this code instead of treating the refusal as a crash.
+            let refused = error.is::<LayoutRefused>();
+            std::process::exit(if refused { REFUSED_EXIT_CODE } else { 1 });
         }
     }
 }

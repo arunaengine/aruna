@@ -9,6 +9,10 @@ pub const LAYOUT_NUMBER: u32 = 1;
 /// The row of the node state keyspace that holds the layout number. No sync path reads it.
 pub const LAYOUT_ROW: &[u8] = b"layout_number";
 
+/// Exit status of a node that refused its database for another layout number, so a supervisor
+/// tells "run `aruna-doctor migrate`" or "use the newer release" apart from a crash (1).
+pub const REFUSED_EXIT_CODE: i32 = 81;
+
 /// The stored bytes of a layout number.
 pub fn encode_layout(number: u32) -> [u8; 4] {
     // Four big-endian bytes instead of a postcard row: a fixed width with no fields, so this
@@ -44,6 +48,18 @@ mod tests {
             Ok(LAYOUT_NUMBER)
         );
         assert_eq!(decode_layout(&[0, 0, 1, 0]), Ok(256));
+    }
+
+    #[test]
+    fn exit_code_distinct() {
+        // A supervisor reads the code alone: it must not collide with a stop, a crash or a wipe.
+        let taken = [
+            0,
+            1,
+            crate::device_wipe::WIPED_EXIT_CODE,
+            crate::device_wipe::INCOMPLETE_EXIT_CODE,
+        ];
+        assert!(!taken.contains(&REFUSED_EXIT_CODE));
     }
 
     #[test]
