@@ -1,0 +1,372 @@
+//! Serves the staging job submission route and fans a distributed import out to coordinators.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::batch::{StageBatchRequest, normalize_prefix};
+use super::{
+    ApiStagingStrategy, SubmitStagingResponse, check_table, coordinator_jobs,
+    ensure_prefix_permission, ensure_source_permission, local_connector, validate_source_path,
+};
+use crate::auth::{
+    RealmAuth, ValidatedBearer, blob_permission_path, ensure_permission, parse_connector_id,
+    parse_group_id,
+};
+use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::job_service::submit_staging_job;
+use crate::lookup::bucket_info;
+use crate::routes::management_relay::RELAY_HOP_HEADER;
+use crate::server::state::ServerState;
+use aruna_core::id::NodeId;
+use aruna_core::structs::execution::job::input::{
+    StagingJobItem, StagingJobPrefix, StagingJobSpec,
+};
+use aruna_core::structs::execution::staging::StagingStrategy;
+use aruna_core::structs::identity::auth::Permission;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use std::str::FromStr;
+use std::sync::Arc;
+
+#[utoipa::path(
+    post,
+    path = "/data/staging/jobs",
+    tag = "data/staging",
+    summary = "Submit a background staging job",
+    description = r#"Records a staging batch as a durable job on this node and returns before any object is read.
+
+**Authentication**: realm bearer token; every named item and prefix is authorized before the job is
+accepted, so acceptance already implies READ on each source path and WRITE on each target key.
+Nothing is authorized later while the job runs.
+
+**Behavior**
+- Takes the same body as the blocking batch route but returns as soon as the work is recorded: a 202
+  means the job is durable and queued on this node, and nothing has been read or copied yet.
+- Unlike the blocking route there is no cap on the number of items, and prefixes are stored and
+  walked by the job rather than expanded here.
+- S3 prefixes are walked as one flat listing with a provider cursor; other sources are walked
+  directory by directory from a durable queue. Each page and its checkpoint are written together,
+  and references are registered from listing metadata (size, ETag, last-modified) without a HEAD
+  per file. HTTP index pages round sizes and times, so each of their files gets one HEAD.
+- `checksum_manifest` names an `md5sum` or `sha256sum` file below each prefix. It is read before
+  the prefix, and each imported file carries its digest; a later complete read of a reference and a
+  snapshot copy keep bytes only when they match it.
+- There is no idempotency key, so resubmitting the same body creates another job and stages the same
+  objects a second time.
+- `table` imports from a CSV or TSV list instead of `items` and `prefixes` (reference strategy
+  only). `source` is `{"connector": path or URL below the connector}` or
+  `{"object": {"bucket", "key"}}`, a list uploaded into Aruna and read as the caller.
+  `format`: `delimiter` (default `,`), `quote` (default `"`, `null` for none), `header`
+  (`first_row` default, `{"row": n}`, `last_comment`, `{"columns": [...]}`), `comment`, `nulls`
+  (default `[""]`), `gzip` (default: by `.gz` name or magic bytes); UTF-8. `rows`: `kind` (`file`:
+  one object per row; `folder`: the row names a directory whose files are listed), `source` and
+  `target` templates (`{column}`, `{column|basename}`), `filter` (`[{"column", "any_of"}]`),
+  `keep` (columns stored as object metadata; `null` keeps all), `text` and `exact` (columns
+  search matches as free text or as `column=value`). File rows may name `size` (column of the
+  byte count; such a row is registered without a HEAD), `checksums` (`[{"algorithm": "md5" |
+  "sha1" | "sha256", "column"}]`, hex digests recorded on the reference: a read whose source
+  gives no strong ETag checks the whole bytes against them) and `modified` (column of an RFC
+  3339 time, recorded as the file's modification time, or a date, which is only checked).
+  `record` rows are complete object records that are trusted, so the source is never asked:
+  they need `size`, take `checksums` and `modified` like file rows, and the columns `etag`,
+  `content_type` and `metadata` (a JSON object of strings) when the table has them. A record
+  row without a source writes an empty object, such as a folder marker `name/`. A
+  bad value fails its row. `connector_id` is always required: every row is read through it, so
+  rows that name http(s) URLs need a connector whose base holds them for egress. A list in a
+  bucket (`object`) is itself read without the connector. `rate` paces requests to the connector per
+  node (default 10 per second); transient answers back off and honour `Retry-After`. A folder row
+  writes a zero-byte folder object at `target/` carrying the row's metadata. The table and every
+  row are read under the caller's permissions; rows are authorized by the job, one by one.
+- `mirrors` gives every imported file further sources of the same bytes, all equal to the
+  first: `[{"connector_id", "from", "to"}]` adds the file's source path with `from` replaced by
+  `to`, read through that connector of the group (the caller needs READ below `to`). File and
+  record rows may also name `mirrors` (`[{"connector_id", "source"}]`, a template like
+  `source`). A read tries the sources that did not fail lately first; a source serves only
+  bytes it proves equal to the version (recorded checksums or the same strong ETag). A file
+  whose further source is invalid or unreadable for the caller fails. A re-import without
+  `mirrors` keeps the further sources of unchanged files. Not for distributed buckets.
+- Progress and completion are observed by reading the job by its id.
+- In a distributed bucket every coordinator imports only the keys of the ranges it coordinates:
+  this node relays the job to the other coordinators with the caller's bearer token and lists their
+  jobs in `coordinator_jobs`; it starts no job of its own when it coordinates no range.
+- Every coordinator imports with its own copy of the connector under the same id. A connector
+  without credentials is registered on the other coordinators first; credentials never leave this
+  node, so a connector holding some must be registered on each coordinator by its owner with the
+  same `connector_id`, else that coordinator's entry names the missing connector.
+
+**Limits**
+- At least one item or prefix is required, or a `table`.
+- A header and every row of a table must fit into 256 KiB.
+- `node_id`, when given, must be this node, because the job runs where it was submitted."#,
+    request_body(
+        content = StageBatchRequest,
+        description = "One connector and target bucket for the job, plus the `items` and `prefixes` it should stage, or one `table`",
+        examples(
+            ("Prefixes" = (
+                summary = "Stage a prefix with its checksum manifest",
+                value = json!({
+                    "group_id": "01JABCDEF0123456789ABCDEFG",
+                    "connector_id": "01JCONNECTOR0123456789ABCD",
+                    "bucket": "research-raw",
+                    "strategy": "snapshot",
+                    "prefixes": [
+                        {
+                            "source_prefix": "refseq/2026",
+                            "target_prefix": "genomes/2026"
+                        }
+                    ],
+                    "checksum_manifest": "MD5SUMS"
+                })
+            )),
+            ("Assembly summary" = (
+                summary = "Import NCBI assembly folders from a summary file (connector rooted at https://ftp.ncbi.nlm.nih.gov/genomes/)",
+                value = json!({
+                    "group_id": "01JABCDEF0123456789ABCDEFG",
+                    "connector_id": "01JCONNECTOR0123456789ABCD",
+                    "bucket": "ncbi-refseq",
+                    "strategy": "reference",
+                    "table": {
+                        "source": {"connector": "ASSEMBLY_REPORTS/assembly_summary_refseq.txt"},
+                        "format": {"delimiter": "\t", "header": "last_comment", "comment": "#", "nulls": ["na", ""]},
+                        "rows": {
+                            "kind": "folder",
+                            "source": "{ftp_path}",
+                            "target": "{ftp_path|basename}",
+                            "filter": [{"column": "assembly_accession", "any_of": ["GCF_000005845.2", "GCF_000001405.40"]}],
+                            "text": ["assembly_accession", "bioproject", "biosample", "wgs_master", "organism_name", "infraspecific_name", "isolate", "asm_name", "asm_submitter", "gbrs_paired_asm"],
+                            "exact": ["taxid", "species_taxid", "assembly_level", "group"]
+                        }
+                    }
+                })
+            )),
+            ("Uploaded list" = (
+                summary = "Import one file per row of an uploaded CSV, keeping two columns",
+                value = json!({
+                    "group_id": "01JABCDEF0123456789ABCDEFG",
+                    "connector_id": "01JCONNECTOR0123456789ABCD",
+                    "bucket": "samples",
+                    "strategy": "reference",
+                    "table": {
+                        "source": {"object": {"bucket": "lists", "key": "samples.csv"}},
+                        "rows": {
+                            "kind": "file",
+                            "source": "{url}",
+                            "target": "samples/{url|basename}",
+                            "keep": ["sample", "description"],
+                            "text": ["description"],
+                            "exact": ["sample"]
+                        }
+                    }
+                })
+            ))
+        )
+    ),
+    responses(
+        (
+            status = 202,
+            description = "The job is durably queued on this node",
+            body = SubmitStagingResponse,
+            example = json!({
+                "job_id": "01JJOB0123456789ABCDEFGHJ"
+            })
+        ),
+        (status = 400, description = "The group or connector id does not parse, `node_id` names another node, a source path, prefix or checksum manifest name is not confined, a target key is blank, neither items nor prefixes nor a table were given, or the table descriptor is invalid", body = ErrorResponse),
+        (status = 403, description = "Token from another realm, or no READ on a source path or the table, or no WRITE on a target key or the table's destination bucket", body = ErrorResponse),
+        (status = 404, description = "The bucket is unknown to this node or belongs to another group, a source path does not exist, or the connector is not registered on this node (code `connector_not_found`)", body = ErrorResponse),
+        (status = 501, description = "The `sync` strategy is declared but not implemented", body = ErrorResponse),
+        (status = 503, description = "Job placement or the structured id clock is unavailable, or a key range of the distributed bucket is moving away from this node; the response carries `Retry-After` and the identical body may be resubmitted", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn submit_staging(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<StageBatchRequest>,
+) -> ServerResult<(StatusCode, Json<SubmitStagingResponse>)> {
+    let relayed = StageBatchRequest {
+        node_id: None,
+        ..request.clone()
+    };
+    let group_id = parse_group_id(&request.group_id)?;
+    if request.connector_id.trim().is_empty() {
+        return Err(ServerError::BadRequestReason(
+            "connector_id is required: the files of items, prefixes and table rows are read \
+             through a connector; a table list in a bucket is read without one"
+                .to_string(),
+        ));
+    }
+    let connector_id = parse_connector_id(&request.connector_id)?;
+    if request.strategy == ApiStagingStrategy::Sync {
+        return Err(ServerError::Unimplemented);
+    }
+    let node_id = request
+        .node_id
+        .as_deref()
+        .map(NodeId::from_str)
+        .transpose()
+        .map_err(|_| ServerError::BadRequest)?
+        .unwrap_or_else(|| state.get_node_id());
+    if node_id != state.get_node_id() {
+        return Err(ServerError::BadRequestReason(
+            "staging node must be the local node".to_string(),
+        ));
+    }
+    let bucket_info = bucket_info(&state, &request.bucket).await?;
+    if bucket_info.group_id != group_id {
+        return Err(ServerError::NotFound);
+    }
+
+    let mut items = Vec::new();
+    for item in request.items.unwrap_or_default() {
+        validate_source_path(&item.source_path)?;
+        if item.target_key.trim().is_empty() {
+            return Err(ServerError::BadRequest);
+        }
+        ensure_source_permission(&state, &auth, group_id, connector_id, &item.source_path).await?;
+        ensure_permission(
+            &state,
+            &auth,
+            blob_permission_path(&state, group_id, &request.bucket, &item.target_key),
+            Permission::WRITE,
+        )
+        .await?;
+        items.push(StagingJobItem {
+            source_path: item.source_path,
+            target_key: item.target_key,
+        });
+    }
+
+    let mut prefixes = Vec::new();
+    for prefix in request.prefixes.unwrap_or_default() {
+        let source_prefix = normalize_prefix(&prefix.source_prefix)?;
+        ensure_prefix_permission(
+            &state,
+            &auth,
+            group_id,
+            connector_id,
+            source_prefix.trim_end_matches('/'),
+        )
+        .await?;
+        ensure_permission(
+            &state,
+            &auth,
+            blob_permission_path(
+                &state,
+                group_id,
+                &request.bucket,
+                prefix.target_prefix.trim_matches('/'),
+            ),
+            Permission::WRITE,
+        )
+        .await?;
+        prefixes.push(StagingJobPrefix {
+            source_prefix: source_prefix.trim_end_matches('/').to_string(),
+            target_prefix: prefix.target_prefix.trim_matches('/').to_string(),
+        });
+    }
+    let table = request.table;
+    if let Some(table) = table.as_ref() {
+        let reference = request.strategy == ApiStagingStrategy::Reference;
+        if !items.is_empty() || !prefixes.is_empty() || !reference {
+            return Err(ServerError::BadRequestReason(
+                "a table import takes no items or prefixes and uses the reference strategy"
+                    .to_string(),
+            ));
+        }
+        check_table(
+            &state,
+            &auth,
+            (group_id, connector_id),
+            &request.bucket,
+            table,
+        )
+        .await?;
+    } else if items.is_empty() && prefixes.is_empty() {
+        return Err(ServerError::BadRequestReason(
+            "at least one staging item or prefix is required".to_string(),
+        ));
+    }
+    let checksum_manifest = request
+        .checksum_manifest
+        .filter(|name| !name.trim().is_empty());
+    if let Some(name) = checksum_manifest.as_deref() {
+        validate_source_path(name)?;
+    }
+
+    let mirror_columns = (table.iter()).flat_map(|table| &table.rows.mirrors);
+    let mirror_connectors = (request.mirrors.iter())
+        .map(|mapping| (mapping.connector_id, mapping.to.as_str()))
+        .chain(mirror_columns.map(|column| (column.connector_id, "")));
+    for (mirror_id, prefix) in mirror_connectors {
+        if bucket_info.distribution.is_some() {
+            return Err(ServerError::BadRequestReason(
+                "imports into a distributed bucket take no further sources".to_string(),
+            ));
+        }
+        local_connector(&state, group_id, mirror_id).await?;
+        let prefix = prefix.trim_matches('/');
+        ensure_prefix_permission(&state, &auth, group_id, mirror_id, prefix).await?;
+    }
+
+    crate::routes::relay::relayed_set(&bucket_info, &headers)?;
+    let source = local_connector(&state, group_id, connector_id).await?;
+    // A distributed bucket imports by range: every coordinator runs a job for its own keys.
+    let fan_out =
+        (bucket_info.distribution.as_ref()).filter(|_| !headers.contains_key(RELAY_HOP_HEADER));
+    let (local, coordinator_jobs) = match fan_out {
+        Some(binding) => {
+            let caller = (bearer.as_ref(), &relayed);
+            coordinator_jobs(&state, binding, caller, &source).await?
+        }
+        None => (true, Vec::new()),
+    };
+    if !local {
+        let job_id = (coordinator_jobs.iter())
+            .find_map(|job| job.job_id.clone())
+            .ok_or_else(|| {
+                ServerError::ServiceUnavailableReason(
+                    "no coordinator of the distributed bucket accepted the job".to_string(),
+                )
+            })?;
+        let response = SubmitStagingResponse {
+            job_id,
+            coordinator_jobs,
+        };
+        return Ok((StatusCode::ACCEPTED, Json(response)));
+    }
+    let result = submit_staging_job(
+        &state.get_ctx(),
+        StagingJobSpec {
+            auth_context: auth,
+            group_id,
+            node_id,
+            connector_id,
+            bucket: request.bucket,
+            bucket_identity: bucket_info.identity(),
+            strategy: match request.strategy {
+                ApiStagingStrategy::Snapshot => StagingStrategy::Snapshot,
+                ApiStagingStrategy::Reference => StagingStrategy::Reference,
+                ApiStagingStrategy::Sync => unreachable!(),
+            },
+            items,
+            prefixes,
+            checksum_manifest,
+            table,
+            mirrors: request.mirrors,
+        },
+        node_id,
+        state.rocrate_limits().artifact_retention_ms,
+    )
+    .await
+    .map_err(ServerError::from)?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SubmitStagingResponse {
+            job_id: result.job_id.to_string(),
+            coordinator_jobs,
+        }),
+    ))
+}
