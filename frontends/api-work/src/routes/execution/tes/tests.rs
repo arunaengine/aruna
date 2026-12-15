@@ -2,9 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::view::{TaskDetails, TesView, family_record};
+use super::view::{TaskDetails, TesView, family_record, project_task, tes_state};
 use super::*;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
+use aruna_core::structs::execution::job::identity::JobState;
 use std::time::Duration;
 
 use axum::body::to_bytes;

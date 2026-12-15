@@ -6,13 +6,19 @@ use std::collections::BTreeMap;
 
 use aruna_core::structs::execution::job::family::{PhysicalExecutionResult, ResultMessage};
 use aruna_core::structs::execution::job::identity::JobState;
-use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::input::{
+    InputSelection, InputSource, JobPayload, OutputDestination,
+};
 use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload};
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_ops_work::jobs::lifecycle::report::FamilyReport;
+use ulid::Ulid;
 
+use super::wire::{TesExecutor, TesFileType, TesInput, TesOutput, TesResources, TesState, TesTask};
 use super::{
     ID_TAG_KEY, KIND_TAG_KEY, NODE_TAG_KEY, STATE_TAG_KEY, TRANSFER_TAG_KEY, TesError,
-    WAITING_TAG_KEY,
+    WAITING_TAG_KEY, build_task_log, project_tags, rfc3339,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,4 +143,176 @@ fn result_tail(
         .and_then(pick)
         .map(|tail| tail.as_str().to_string())
         .unwrap_or_default()
+}
+
+pub(super) fn project_task(
+    record: &JobRecord,
+    details: &TaskDetails,
+    view: TesView,
+    (base_url, realm_id): (&str, RealmId),
+) -> TesTask {
+    let id = record.job_id.to_string();
+    let state = tes_state(record);
+    if view == TesView::Minimal {
+        return TesTask {
+            id: Some(id),
+            state: Some(state),
+            ..Default::default()
+        };
+    }
+
+    let JobPayload::Execution(spec) = &record.payload else {
+        // Never reached for a TES task id, but keep the projection total.
+        return TesTask {
+            id: Some(id),
+            state: Some(state),
+            ..Default::default()
+        };
+    };
+
+    // Docker runs entrypoint + command together; project the full argv.
+    let command = match &spec.entrypoint {
+        Some(entrypoint) => entrypoint.iter().chain(&spec.command).cloned().collect(),
+        None => spec.command.clone(),
+    };
+    let executors = vec![TesExecutor {
+        image: spec.image.clone(),
+        command,
+        workdir: spec.workdir.clone(),
+        env: spec.env.clone(),
+        ..Default::default()
+    }];
+
+    let inputs = spec
+        .inputs
+        .iter()
+        .filter_map(|input| {
+            let container_path = input.container_path.as_ref()?;
+            Some(TesInput {
+                name: input.name.clone(),
+                description: input.description.clone(),
+                url: Some(input_url(record, input, realm_id)),
+                path: container_path.clone(),
+                kind: TesFileType::File,
+                ..Default::default()
+            })
+        })
+        .collect();
+
+    let outputs = spec
+        .file_outputs
+        .iter()
+        .map(|output| {
+            let url = match &output.destination {
+                OutputDestination::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
+                OutputDestination::RunArea { prefix } => format!("run-area://{prefix}"),
+            };
+            TesOutput {
+                name: output.name.clone(),
+                description: output.description.clone(),
+                url: Some(url),
+                path: output.container_path.clone(),
+                path_prefix: output.path_prefix.clone(),
+                kind: TesFileType::File,
+            }
+        })
+        .collect();
+
+    let resources = Some(TesResources {
+        cpu_cores: spec.resources.cpu_cores,
+        ram_gb: spec
+            .resources
+            .ram_bytes
+            .map(|bytes| bytes as f64 / 1_000_000_000.0),
+        disk_gb: spec
+            .resources
+            .disk_bytes
+            .map(|bytes| bytes as f64 / 1_000_000_000.0),
+        preemptible: Some(spec.resources.preemptible),
+        ..Default::default()
+    });
+
+    let mut tags = project_tags(spec);
+    details.stamp(record, &mut tags);
+
+    let mut log = build_task_log(record, base_url);
+    if view == TesView::Basic {
+        log.system_logs.clear();
+        for executor in &mut log.logs {
+            executor.stdout = None;
+            executor.stderr = None;
+        }
+    }
+
+    TesTask {
+        id: Some(id),
+        state: Some(state),
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        executors,
+        inputs,
+        outputs,
+        resources,
+        tags,
+        logs: vec![log],
+        creation_time: Some(rfc3339(record.created_at_ms)),
+        ..Default::default()
+    }
+}
+
+/// Map an internal job state onto its TES external state. `Failed` splits on
+/// evidence: a non-zero container exit is an executor error; post-processing and
+/// evidence-free failures are system errors. `Indeterminate` maps to TES `UNKNOWN`.
+pub(super) fn tes_state(record: &JobRecord) -> TesState {
+    if record.cancel_requested && !record.state.is_terminal() {
+        return TesState::Canceling;
+    }
+    match record.state {
+        JobState::Queued | JobState::Claimed => TesState::Queued,
+        JobState::Preparing | JobState::Ready => TesState::Initializing,
+        JobState::Running => TesState::Running,
+        JobState::Cancelling => TesState::Canceling,
+        JobState::AwaitingKey => TesState::Paused,
+        JobState::Indeterminate => TesState::Unknown,
+        JobState::Succeeded => TesState::Complete,
+        JobState::Failed => match &record.result {
+            Some(JobResultPayload::Execution {
+                exit_code: Some(code),
+                ..
+            }) if *code != 0 => TesState::ExecutorError,
+            _ => TesState::SystemError,
+        },
+        JobState::Cancelled => TesState::Canceled,
+        JobState::NotRun => TesState::SystemError,
+    }
+}
+
+/// An input as the versioned object ARN a submission accepts: its source at the node and
+/// version the run captured, or else named; a plain `s3://` url only when it names neither.
+/// So a saved or repeated task reads exactly the data this run read.
+fn input_url(record: &JobRecord, input: &InputSelection, realm_id: RealmId) -> String {
+    let InputSource::S3 {
+        bucket,
+        key,
+        version_id,
+    } = &input.source
+    else {
+        // Only plugin tasks carry inline bytes; they have no url to show.
+        return String::new();
+    };
+    let captured =
+        (record.captured_inputs.iter()).find(|captured| captured.destination_key == input.dest_key);
+    let pinned = match captured {
+        Some(captured) => Some((captured.source_node_id, captured.version_id)),
+        None => (input.source_node_id).zip(
+            version_id
+                .as_deref()
+                .and_then(|v| Ulid::from_string(v).ok()),
+        ),
+    };
+    pinned
+        .and_then(|(node_id, version)| {
+            VersionedObjectArn::new(realm_id, node_id, bucket, key, version).ok()
+        })
+        .map_or_else(|| format!("s3://{bucket}/{key}"), |arn| arn.to_string())
 }
