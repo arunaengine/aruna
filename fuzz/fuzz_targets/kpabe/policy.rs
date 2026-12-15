@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use arbitrary::Arbitrary;
 use aruna_fuzz::kpabe::{CONTEXT, fixture};
 use aruna_kpabe::policy::{Attribute, Policy};
-use aruna_kpabe::scheme::{decapsulate, encapsulate, issue};
+use aruna_kpabe::scheme::{KemKey, decapsulate, encapsulate, issue};
 use aruna_kpabe::{MAX_ATTRIBUTE_BYTES, MAX_BYTES, MAX_EPOCHS, MAX_ROWS};
 use libfuzzer_sys::fuzz_target;
 use rand::{SeedableRng, rngs::StdRng};
@@ -47,14 +47,29 @@ fuzz_target!(|input: Input| {
         Policy::new(&input.domain, &epochs, scopes),
         Ok(policy.clone())
     );
-    let facts: Vec<_> = input.facts.iter().map(Label::attribute).collect();
-    if labels.len() > SMALL || facts.len() > SMALL {
+    if labels.len() > SMALL {
         return;
     }
     let fixture = fixture();
     let mut rng = StdRng::from_seed([4; 32]);
     let key = issue(&fixture.parameters, &fixture.master, &policy, &mut rng)
         .expect("a small admitted policy issues");
+    // Random facts rarely satisfy a policy, so a set taken from its own labels must always open.
+    let mut satisfying = vec![labels[0].clone(), Attribute::Epoch(epochs[0])];
+    satisfying.extend(scopes.first().cloned());
+    let (ciphertext, shared) = encapsulate(&fixture.parameters, &satisfying, &mut rng)
+        .expect("a satisfying set encapsulates");
+    let recovered =
+        decapsulate(&fixture.parameters, &key, &ciphertext).expect("a satisfying set decapsulates");
+    assert_eq!(
+        derived(&recovered),
+        derived(&shared),
+        "a satisfying set recovered another key"
+    );
+    let facts: Vec<_> = input.facts.iter().map(Label::attribute).collect();
+    if facts.len() > SMALL {
+        return;
+    }
     let Ok((ciphertext, shared)) = encapsulate(&fixture.parameters, &facts, &mut rng) else {
         return;
     };
@@ -67,8 +82,8 @@ fuzz_target!(|input: Input| {
     );
     if let Ok(recovered) = recovered {
         assert_eq!(
-            recovered.derive(CONTEXT).expect("derives").as_bytes(),
-            shared.derive(CONTEXT).expect("derives").as_bytes(),
+            derived(&recovered),
+            derived(&shared),
             "a satisfied policy recovered another key"
         );
     }
@@ -140,4 +155,8 @@ fn satisfies(labels: &[Attribute], facts: &[Attribute]) -> bool {
     facts.contains(&labels[0])
         && epochs.iter().any(|label| facts.contains(label))
         && (scopes.is_empty() || scopes.iter().any(|label| facts.contains(label)))
+}
+
+fn derived(key: &KemKey) -> [u8; 32] {
+    *key.derive(CONTEXT).expect("a KEM key derives").as_bytes()
 }

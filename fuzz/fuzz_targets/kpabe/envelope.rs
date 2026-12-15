@@ -10,18 +10,19 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let fixture = fixture();
+    // Seal accepts any object key, so only the fixed envelopes have a known one.
+    let known = fixture.envelopes.iter().any(|bytes| bytes == data);
     let Ok(envelope) = Envelope::from_bytes(&fixture.parameters, data) else {
+        assert!(!known, "a fixed envelope did not decode");
         return;
     };
     let encoded = envelope
         .to_bytes()
         .expect("an accepted envelope re-encodes");
     assert_eq!(encoded, data, "an accepted envelope is not canonical");
-    if let Ok(object) = open(&fixture.parameters, &fixture.key, &envelope, CONTEXT) {
-        assert_eq!(
-            object.as_bytes(),
-            &OBJECT,
-            "an envelope opened to another object key"
-        );
+    let opened = open(&fixture.parameters, &fixture.key, &envelope, CONTEXT);
+    if known {
+        let object = opened.expect("a fixed envelope opens with the fixed key");
+        assert_eq!(object.as_bytes(), &OBJECT, "a fixed envelope lost its key");
     }
 });

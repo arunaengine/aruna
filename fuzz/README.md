@@ -15,9 +15,9 @@ Run the commands below from the repository root. They need `cargo install cargo-
 | Target | Input and checks |
 | --- | --- |
 | `kpabe_ciphertext` | KEM ciphertext bytes: an accepted one re-encodes to the same bytes and is decapsulated with a fixed key |
-| `kpabe_envelope` | Envelope bytes: an accepted one re-encodes to the same bytes and opens only to the fixed object key |
+| `kpabe_envelope` | Envelope bytes: an accepted one re-encodes to the same bytes and is opened with a fixed key; the fixed seed envelopes must open to the fixed object key |
 | `kpabe_parameters` | Public parameter bytes: an accepted one re-encodes to the same bytes |
-| `kpabe_policy` | Structured policy and attribute set: admission matches a model of the policy rules, and small keys decapsulate exactly the satisfying sets |
+| `kpabe_policy` | Structured policy and attribute set: admission matches a model of the policy rules; small keys decapsulate a set built from their own labels and exactly the satisfying input sets |
 | `kpabe_user_key` | Plain user key bytes: an accepted one re-encodes to the same bytes and opens only to the fixed object key |
 
 `src/` holds the fixtures shared by the targets of one area, such as `src/kpabe.rs`.
@@ -27,12 +27,13 @@ Run the commands below from the repository root. They need `cargo install cargo-
 ```bash
 cargo +nightly-2026-12-14 fuzz list
 mkdir -p fuzz/corpus/kpabe_envelope
-cargo +nightly-2026-12-14 fuzz run kpabe_envelope fuzz/corpus/kpabe_envelope \
+cargo +nightly-2026-12-14 fuzz run --debug-assertions kpabe_envelope fuzz/corpus/kpabe_envelope \
   fuzz/seeds/kpabe_envelope -- -max_total_time=60
 ```
 
-libFuzzer writes new inputs to the first corpus folder and only reads the others. A run without
-corpus folders uses `fuzz/corpus/<target>` alone.
+`--debug-assertions` keeps overflow checks on, as in the workflow; cargo fuzz 0.13.2 already turns
+them on unless `-O` is given. libFuzzer writes new inputs to the first corpus folder and only reads
+the others. A run without corpus folders uses `fuzz/corpus/<target>` alone.
 
 ## Seeds
 
@@ -57,8 +58,8 @@ A failing run writes the input to `fuzz/artifacts/<target>/`, and the workflow u
 as the `fuzz-artifacts` artifact. Replay and shrink it with:
 
 ```bash
-cargo +nightly-2026-12-14 fuzz run <target> fuzz/artifacts/<target>/<crash file>
-cargo +nightly-2026-12-14 fuzz tmin <target> fuzz/artifacts/<target>/<crash file>
+cargo +nightly-2026-12-14 fuzz run --debug-assertions <target> fuzz/artifacts/<target>/<crash file>
+cargo +nightly-2026-12-14 fuzz tmin --debug-assertions <target> fuzz/artifacts/<target>/<crash file>
 ```
 
 Keep the fixed input as a deterministic regression test in the crate that owns the decoder.
