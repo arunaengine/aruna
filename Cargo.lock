@@ -1652,6 +1652,7 @@ dependencies = [
  "lru 0.19.2",
  "parking_lot 0.13.0",
  "postcard",
+ "proptest",
  "serde",
  "smallvec",
  "tempfile",

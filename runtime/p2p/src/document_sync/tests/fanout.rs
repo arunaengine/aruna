@@ -3,15 +3,18 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::{
-    DocumentSyncService, INBOUND_FRAME_TIMEOUT, INBOUND_GLOBAL_BYTES, INBOUND_PEER_BYTES,
-    INBOUND_PEER_STREAMS, INBOUND_STREAM_TIMEOUT, InboundByteReservation, InboundSyncBudget,
-    OUTBOUND_PEER_LIMIT, PeerSelection, SYNC_FANOUT_KEYSPACE, select_sync_peers,
+    DocumentSyncService, FRAME_LEN_LIMIT, INBOUND_FRAME_TIMEOUT, INBOUND_GLOBAL_BYTES,
+    INBOUND_PEER_BYTES, INBOUND_PEER_STREAMS, INBOUND_STREAM_TIMEOUT, InboundByteReservation,
+    InboundSyncBudget, OUTBOUND_PEER_LIMIT, PeerSelection, SYNC_FANOUT_KEYSPACE, SYNC_STREAM_BYTES,
+    select_sync_peers,
 };
 use super::*;
 use crate::document_sync::cursor::advance_cursor;
 use crate::document_sync::cursor::current_cursor;
+use crate::document_sync::cursor::read_sync_frame;
 use crate::document_sync::cursor::remove_cursor;
 use crate::error::NetError;
+use crate::streams::sent_stream;
 use crate::test_support::sync_options;
 use ::irokle::PeerId;
 use std::collections::BTreeSet;
@@ -500,6 +503,122 @@ fn empty_frame_released() {
     let state = budget.state.lock();
     assert_eq!(state.global_bytes, 0);
     assert!(state.per_peer_bytes.is_empty());
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 64,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x5c0d_2026),
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    // Step 0 opens a stream and reserves, 1 reserves more on an open stream, 2 drops one.
+    #[test]
+    fn reservations_release_exactly(
+        steps in proptest::collection::vec((0u8..3, 0u8..6, 0usize..6, 0usize..8), 1..200),
+    ) {
+        let sizes = [
+            0,
+            1,
+            INBOUND_PEER_BYTES / 2,
+            INBOUND_PEER_BYTES,
+            INBOUND_PEER_BYTES + 1,
+            usize::MAX,
+        ];
+        let budget = Arc::new(InboundSyncBudget::default());
+        let mut streams: Vec<(InboundByteReservation, u8, usize)> = Vec::new();
+        for (step, seed, size, pick) in steps {
+            let bytes = sizes[size];
+            let target = match step {
+                0 => {
+                    let reservation = InboundByteReservation::new(budget.clone(), peer(seed));
+                    streams.push((reservation, seed, 0));
+                    Some(streams.len() - 1)
+                }
+                1 if !streams.is_empty() => Some(pick % streams.len()),
+                2 if !streams.is_empty() => {
+                    drop(streams.swap_remove(pick % streams.len()));
+                    None
+                }
+                _ => None,
+            };
+            if let Some(index) = target {
+                let owner = streams[index].1;
+                let global: u128 = streams.iter().map(|(_, _, held)| *held as u128).sum();
+                let held: u128 = streams
+                    .iter()
+                    .filter(|(_, other, _)| *other == owner)
+                    .map(|(_, _, held)| *held as u128)
+                    .sum();
+                let fits = global + bytes as u128 <= INBOUND_GLOBAL_BYTES as u128
+                    && held + bytes as u128 <= INBOUND_PEER_BYTES as u128;
+                proptest::prop_assert_eq!(streams[index].0.reserve(bytes).is_ok(), fits);
+                if fits {
+                    streams[index].2 += bytes;
+                }
+            }
+            reservations_match(&budget, &streams);
+        }
+        streams.clear();
+        reservations_match(&budget, &streams);
+    }
+}
+
+fn reservations_match(budget: &InboundSyncBudget, streams: &[(InboundByteReservation, u8, usize)]) {
+    let mut expected = BTreeMap::new();
+    for (_, seed, held) in streams.iter().filter(|(_, _, held)| *held > 0) {
+        *expected.entry(peer(*seed)).or_insert(0) += held;
+    }
+    let state = budget.state.lock();
+    assert_eq!(state.global_bytes, expected.values().sum::<usize>());
+    assert_eq!(state.per_peer_bytes, expected);
+}
+
+#[tokio::test]
+async fn sync_frame_limits() {
+    let budget = Arc::new(InboundSyncBudget::default());
+    let mut reservation = InboundByteReservation::new(budget, peer(1));
+    let stream_error = |result: std::result::Result<Option<Vec<u8>>, NetError>| match result {
+        Err(NetError::Stream(message)) => message,
+        other => panic!("expected a stream error, got {other:?}"),
+    };
+    let limit = FRAME_LEN_LIMIT as u32;
+    let mut bytes_read = 0;
+
+    let mut over = sent_stream(&(limit + 1).to_be_bytes()).await;
+    let error = read_sync_frame(&mut over.1, &mut bytes_read, &mut reservation).await;
+    assert_eq!(
+        stream_error(error),
+        "document sync frame exceeds maximum length"
+    );
+    assert_eq!(bytes_read, 0);
+    // At the limit the length passes and only the missing payload fails.
+    let mut at = sent_stream(&limit.to_be_bytes()).await;
+    let error = read_sync_frame(&mut at.1, &mut bytes_read, &mut reservation).await;
+    assert_eq!(
+        stream_error(error),
+        "incomplete document sync frame payload"
+    );
+    assert_eq!(bytes_read, 4 + FRAME_LEN_LIMIT);
+
+    let mut cut = sent_stream(&[0, 0]).await;
+    let error = read_sync_frame(&mut cut.1, &mut 0, &mut reservation).await;
+    assert_eq!(stream_error(error), "incomplete document sync frame length");
+    // Two empty frames: the first reaches the stream budget exactly, the second passes it.
+    let mut near = SYNC_STREAM_BYTES - 4;
+    let mut empty = sent_stream(&[0; 8]).await;
+    let first = read_sync_frame(&mut empty.1, &mut near, &mut reservation).await;
+    assert_eq!(first.ok(), Some(Some(Vec::new())));
+    assert_eq!(near, SYNC_STREAM_BYTES);
+    let second = read_sync_frame(&mut empty.1, &mut near, &mut reservation).await;
+    assert_eq!(
+        stream_error(second),
+        format!("document sync stream exceeded {SYNC_STREAM_BYTES} bytes")
+    );
+    let mut ended = sent_stream(&[]).await;
+    let end = read_sync_frame(&mut ended.1, &mut 0, &mut reservation).await;
+    assert_eq!(end.ok(), Some(None));
 }
 
 #[tokio::test]

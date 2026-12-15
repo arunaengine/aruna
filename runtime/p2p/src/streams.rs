@@ -1261,6 +1261,86 @@ mod tests {
         assert!(state.per_peer.is_empty());
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0xb0d6_2026),
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        // Steps 0-2 take a handshake, 3 frees one, 4-6 accept a peer and 7 closes a connection.
+        #[test]
+        fn budgets_release_exactly(
+            steps in proptest::collection::vec(
+                (0u8..8, 0usize..64, proptest::prelude::any::<usize>()),
+                1..1500,
+            ),
+        ) {
+            let peers: Vec<NodeId> = (0..64).map(peer).collect();
+            let budget = Arc::new(InboundConnectionBudget::default());
+            let handshakes = Arc::new(Semaphore::new(INBOUND_CONNECTION_LIMIT));
+            let mut shaking = Vec::new();
+            let mut admitted: Vec<(InboundConnectionPermit, NodeId)> = Vec::new();
+            for (step, index, pick) in steps {
+                match step {
+                    0..=2 => {
+                        let permit = handshakes.clone().try_acquire_owned();
+                        proptest::prop_assert_eq!(
+                            permit.is_ok(),
+                            shaking.len() < INBOUND_CONNECTION_LIMIT
+                        );
+                        shaking.extend(permit.ok());
+                    }
+                    3 if !shaking.is_empty() => drop(shaking.swap_remove(pick % shaking.len())),
+                    4..=6 => {
+                        let held = admitted.iter().filter(|(_, owner)| *owner == peers[index]);
+                        let free = held.count() < CONNECTION_PEER_LIMIT;
+                        match budget.acquire() {
+                            None => proptest::prop_assert_eq!(
+                                admitted.len(),
+                                INBOUND_CONNECTION_LIMIT
+                            ),
+                            Some(mut permit) => {
+                                proptest::prop_assert!(admitted.len() < INBOUND_CONNECTION_LIMIT);
+                                proptest::prop_assert_eq!(permit.admit(peers[index]), free);
+                                if free {
+                                    admitted.push((permit, peers[index]));
+                                }
+                            }
+                        }
+                    }
+                    7 if !admitted.is_empty() => {
+                        drop(admitted.swap_remove(pick % admitted.len()));
+                    }
+                    _ => {}
+                }
+                budget_matches(&budget, &admitted);
+                proptest::prop_assert_eq!(
+                    handshakes.available_permits(),
+                    INBOUND_CONNECTION_LIMIT - shaking.len()
+                );
+            }
+            drop(shaking);
+            admitted.clear();
+            budget_matches(&budget, &admitted);
+            proptest::prop_assert_eq!(handshakes.available_permits(), INBOUND_CONNECTION_LIMIT);
+        }
+    }
+
+    fn budget_matches(
+        budget: &InboundConnectionBudget,
+        admitted: &[(InboundConnectionPermit, NodeId)],
+    ) {
+        let mut expected = BTreeMap::new();
+        for (_, owner) in admitted {
+            *expected.entry(*owner).or_insert(0) += 1;
+        }
+        let state = budget.state.lock();
+        assert_eq!(state.global, admitted.len());
+        assert_eq!(state.per_peer, expected);
+    }
+
     #[tokio::test]
     async fn local_read_limit() {
         // A profile export reads its body without a limit, `usize::MAX`; one past it must not
