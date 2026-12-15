@@ -25,5 +25,6 @@ A useful report names:
 ## Scope notes
 
 - The attribute-based encryption in `domain/kpabe` has had no independent cryptographic review.
+  Reports about it are welcome.
 - The keys in the tracked `.env` file are published demonstration keys. A node refuses to start
   on them unless it is told to. Reports about these keys are out of scope.

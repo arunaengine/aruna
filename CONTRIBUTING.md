@@ -10,7 +10,7 @@ Thanks for your interest in contributing to Aruna. Please follow our
 ## Report issues and ideas
 
 Open a [GitHub issue](https://github.com/arunaengine/aruna/issues) to report bugs or propose
-features.
+features. Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
 
 ## Before you start
 

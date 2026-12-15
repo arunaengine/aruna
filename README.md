@@ -274,7 +274,8 @@ host networking), run `just local`.
 ## Feedback and contributions
 
 Open an [issue](https://github.com/arunaengine/aruna/issues) for bugs or feature ideas, or open a
-pull request. Feedback from the v3 public preview directly shapes what we prioritize.
+pull request. Feedback from the v3 public preview directly shapes what we prioritize. Report a
+vulnerability as the [security policy](./SECURITY.md) describes.
 
 Read the [contributor guide](./CONTRIBUTING.md) and the [Code of Conduct](./CODE_OF_CONDUCT.md)
 before contributing.

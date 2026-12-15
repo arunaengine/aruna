@@ -58,7 +58,7 @@ They start an operation in the same way as an HTTP request does.
 | Foundations | `domain/kpabe/wasm` | the browser binding of `aruna-kpabe` for the portal's key worker |
 | Foundations | `runtime/clock` | host clocks and the OS random source for the runner, backends and inputs; never core or operations |
 | Plugins | `plugins/sdk` | the Rust library that plugin authors build against |
-| Plugins | `plugins/examples/elabftw`, `plugins/examples/announcer/rust` | the two example plugins that are workspace members; the other examples build on their own |
+| Plugins | `plugins/examples/elabftw`, `plugins/examples/announcer/rust` | the two Rust example plugins; the other examples are Python or JavaScript sources and are no crates |
 | Tests | `testing/harness` (`aruna-test-harness`) | test helpers that drive operations through the drivers; only dev-dependencies use it |
 | Tests | `plugins/fixture` | the test guest of the plugin runtime tests: probes host calls and exhausts each budget |
 
