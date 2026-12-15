@@ -103,6 +103,9 @@ mod cgroup {
 
 #[cfg(windows)]
 pub(crate) mod windows {
+    // Job Objects are reachable only through raw Win32 calls.
+    #![allow(unsafe_code)]
+
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
