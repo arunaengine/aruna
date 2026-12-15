@@ -37,7 +37,7 @@ use aruna_test_harness::jobs::{claim_job, complete_job, transition_to_running};
 use axum::http::header::RANGE;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 use ulid::Ulid;
 
