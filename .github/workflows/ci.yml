@@ -1378,6 +1378,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/tests/build_images.sh
 
+      - name: Run upgrade check contract tests
+        if: ${{ !cancelled() }}
+        run: bash scripts/tests/upgrade_check.sh
+
   clippy:
     runs-on: ubuntu-latest
     # Hang cap for one workspace clippy build, not a performance budget.
