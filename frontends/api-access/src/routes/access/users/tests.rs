@@ -79,7 +79,7 @@ async fn federated_profile_synthesized() {
     assert_eq!(info.user.user_id, foreign.to_string());
     assert_eq!(info.user.name, "Ada");
     assert!(info.user.attributes.is_empty());
-    let error = super::get_token(
+    let error = super::token::get_token(
         State(state),
         axum::http::HeaderMap::new(),
         Extension(Some(auth)),
