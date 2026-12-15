@@ -2,13 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{
-    UserDeviceResponse, evict_device, list_user_devices, preferences_from_attributes,
-    revoke_user_device,
-};
+use super::{UserDeviceResponse, evict_device, list_user_devices, revoke_user_device};
 use crate::auth::UnrestrictedAuth;
 use crate::auth::extract;
 use crate::error::ServerError;
+use crate::routes::access::users::profile::preferences_from_attributes;
 use crate::server::state::ServerState;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
