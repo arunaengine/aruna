@@ -236,15 +236,20 @@ crates remain forbidden even as dev-dependencies. The current state:
 2. Never change an existing encoding silently.
 3. Test round trips and malformed bytes at the record boundary, and one real
    temporary-storage persistence test.
+4. A change to a stored row shape, a key layout or a keyspace raises `LAYOUT_NUMBER` in
+   `domain/core/src/structs/identity/node_layout.rs`. The same change adds the
+   `aruna-doctor migrate` step that brings older data to it (`apps/doctor/src/migrate/`) and a
+   test of that step. A node refuses to start on another number.
 
 ## Node lifecycle
 
 `apps/node/src/main.rs` starts the Tokio runtime and calls
 `aruna::application::run_node`, which runs in order:
 
-1. `startup::resources::acquire` opens storage, resolves identity, enrollment
-   and settings, then builds the network, metadata, blob, compute, operations
-   and task resources. On failure it tears down only what it acquired.
+1. `startup::resources::acquire` opens storage, checks its layout number,
+   resolves identity, enrollment and settings, then builds the network,
+   metadata, blob, compute, operations and task resources. On failure it tears
+   down only what it acquired.
 2. `startup::realm::prepare` replays metadata and prepares the realm mode
    (initialize, join or provision).
 3. `startup::listeners::bind` binds REST (including the optional authenticated SMB

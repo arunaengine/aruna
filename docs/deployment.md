@@ -690,9 +690,34 @@ restored `.env`.
    docker compose run --rm --no-deps aruna /run/aruna-doctor migrate /data
    ```
 
+   As its last step, `migrate` writes the storage layout number of the new release into the
+   database. Its output shows the number before and after the run (`layout_before`,
+   `layout_after`). A run that fails keeps the old number.
+
 5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
    with the new version.
+
+The node checks the storage layout number of its database before it reads anything else. If the
+number is missing or older than the release expects, the node does not start until `migrate` has
+run. It exits with a message like this one, which a node prints on its first start after the
+upgrade from a release without layout numbers:
+
+```text
+The database at /data has no storage layout number: a release from before layout numbers wrote it.
+This release expects layout 1. Run `aruna-doctor migrate /data` with this release, then start the
+node again.
+```
+
+For older data with a number the message names both numbers, for example "holds storage layout 1,
+and this release expects layout 2". A new, empty database gets its number on the first start.
+`aruna-doctor info` shows the number the release expects and, while the node is stopped, the
+number the database holds.
+
+Rolling back to an older release: an older binary refuses a database that a newer release has
+migrated, and a binary from before layout numbers does not check at all. Never start an older
+binary on migrated data. Restore the pre-upgrade backup into a new folder instead (see "Restoring
+from backup") and start the older release on it.
 
 ## Storage backends, external S3, and encryption
 
