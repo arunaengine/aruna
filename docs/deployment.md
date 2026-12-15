@@ -946,6 +946,23 @@ Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 - `GET /readyz` (`/ready`), returning `200` once storage, network, and listeners are ready
 - `GET /metrics` for Prometheus scraping
 
+The SMB and NFS servers and the peer transport add these metric families. Every label value comes
+from a fixed set, never from a user, share, path, host or peer id.
+
+| Family | Type | Labels | Counts |
+| --- | --- | --- | --- |
+| `aruna_smb_requests_total` | counter | `command`, `status` | SMB requests; `status` is `success`, `client_error`, `access_denied`, `server_error` or `cancelled` |
+| `aruna_smb_request_duration_seconds` | histogram | `command` | Time from an SMB request to its answer |
+| `aruna_smb_sessions_total` | counter | `outcome` | Session setups: `opened`, or refused as `bad_credentials`, `invalid_request`, `unsupported`, `unknown_session`, `server_error` or `closed` (mostly the handshake rate limit) |
+| `aruna_smb_connections` | gauge | none | Open SMB connections over TCP and the tunnel |
+| `aruna_nfs_operations_total` | counter | `operation`, `status` | NFS operations by their RFC 8881 name, with the SMB `status` values |
+| `aruna_nfs_compound_duration_seconds` | histogram | none | Time to run one COMPOUND |
+| `aruna_nfs_sessions_total` | counter | `outcome` | CREATE_SESSION results: `created` or `refused` |
+| `aruna_nfs_connections` | gauge | none | Open NFS connections, counted from before TLS admission |
+| `aruna_peer_inbound_streams_total` | counter | `protocol`, `outcome` | Inbound peer streams: `admitted`, `refused_budget`, `refused_device`, `refused_untrusted` or `dropped`; a refused connection counts as one stream |
+| `aruna_peer_handshake_failures_total` | counter | `reason` | Inbound connections lost before their protocol was known: `limit`, `error`, `timeout` or `unknown_protocol` |
+| `aruna_peer_inbound_connected` | gauge | `kind` | Peers with an open inbound connection: `infrastructure` or `device` |
+
 Example Prometheus scrape and alert rules are in [`scripts/observability/prometheus.yml`](../scripts/observability/prometheus.yml)
 and [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml). `ArunaNodeDown`
 expects the scrape job name `aruna` from `prometheus.yml`. Two alerts have severity `critical`

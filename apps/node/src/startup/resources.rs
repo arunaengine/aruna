@@ -586,6 +586,9 @@ async fn fill(
         config.storage_path.clone().into(),
         config.blob_root.clone().into(),
     );
+    if let Some(net_handle) = driver_ctx.net_handle.as_ref() {
+        net_handle.peer_metrics().register(&acquired.metrics);
+    }
     let ops_listener = TcpListener::bind(config.ops_socket_addr).await?;
     let bound = ops_listener.local_addr()?;
     let ops_handle = tokio::spawn(async move {

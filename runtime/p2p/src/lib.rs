@@ -48,7 +48,7 @@ use aruna_core::events::{Event, NetError as CoreNetError, NetEvent, StorageEvent
 use aruna_core::handle::{Handle, StoragePort};
 use aruna_core::heartbeat::{HeldHeartbeat, NodeHeartbeat};
 use aruna_core::id::NodeId;
-use aruna_core::metrics::NotificationWatchMetrics;
+use aruna_core::metrics::{NotificationWatchMetrics, PeerMetrics};
 use aruna_core::structs::execution::notification_watch::{WatchInterestEntry, WatchInterestTable};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::info::{NetState, NetworkDiagnosticsState};
@@ -637,6 +637,11 @@ impl NetHandle {
 
     pub fn notification_watch_metrics(&self) -> &NotificationWatchMetrics {
         &self.inner.notification_watch_metrics
+    }
+
+    /// The inbound stream, handshake and connected peer metrics of this transport.
+    pub fn peer_metrics(&self) -> &PeerMetrics {
+        self.inner.inbound_admission.metrics()
     }
 
     /// Replaces the whole watch interest cache (startup and full rebuilds).

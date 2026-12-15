@@ -17,6 +17,7 @@ use crate::info::{self, VolumeFacts, class};
 use crate::messages::{
     self, CreateContext, FileTimes, LOCK_EXCLUSIVE, LOCK_IMMEDIATE, LOCK_SHARED, LOCK_UNLOCK,
 };
+use crate::metrics::RequestTimer;
 use crate::path::{join_path, parse_path};
 use crate::rename::parse_rename;
 use crate::server::Connection;
@@ -163,8 +164,9 @@ struct Authorized {
 impl<B: SmbBackend> Connection<B> {
     /// Runs one element and maps a status error to an ERROR response.
     pub(crate) async fn execute(self: &Arc<Self>, element: &Element, context: Context) -> Reply {
+        let timer = RequestTimer::start(&self.shared.metrics, element.header.command);
         let Some(command) = Command::from_code(element.header.command) else {
-            return Reply::fail(status::INVALID_PARAMETER);
+            return timer.finish(Reply::fail(status::INVALID_PARAMETER));
         };
         let outcome = match command {
             Command::TreeConnect => self.tree_connect(element, context).await,
@@ -188,7 +190,7 @@ impl<B: SmbBackend> Connection<B> {
             Command::SessionSetup => Err(status::NOT_SUPPORTED),
             Command::Negotiate | Command::Cancel => Err(status::INVALID_PARAMETER),
         };
-        outcome.unwrap_or_else(Reply::fail)
+        timer.finish(outcome.unwrap_or_else(Reply::fail))
     }
 
     /// Resolves the session credential, takes a per-principal work permit and runs live
