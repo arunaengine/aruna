@@ -376,7 +376,7 @@ needs READ on the document's frozen permission path, or the WRITE on
             ])
         ),
         (status = 400, description = "Malformed document id", body = ErrorResponse),
-        (status = 403, description = "Caller lacks READ on the document", body = ErrorResponse),
+        (status = 403, description = "Caller lacks READ on the document and WRITE on its persistent id administration path", body = ErrorResponse),
         (status = 404, description = "Document not found, or a private record read anonymously", body = ErrorResponse)
     ),
     security(("bearer_auth" = []), ())
