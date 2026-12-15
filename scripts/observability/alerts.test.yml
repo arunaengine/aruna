@@ -119,3 +119,284 @@ tests:
       - eval_time: 20m
         alertname: ArunaQueueProbeDown
         exp_alerts: []
+
+  # Node A stays unreachable and fires after five minutes; node B is back after four.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="aruna",instance="node-a:3002"}'
+        values: "1+0x4 0+0x15"
+      - series: 'up{job="aruna",instance="node-b:3002"}'
+        values: "1+0x4 0+0x3 1+0x12"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArunaNodeDown
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ArunaNodeDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: node-a:3002
+              job: aruna
+            exp_annotations:
+              summary: Aruna node metrics cannot be scraped
+              description: >-
+                Prometheus has not reached the node's metrics endpoint for five
+                minutes, so the node is down or its ops listener is unreachable.
+                Every other Aruna alert for this node is blind. Check the container
+                state, its log and port 3002.
+
+  # Node A never finishes startup; node B finishes after fourteen minutes.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_node_started{instance="node-a:3002"}'
+        values: "0+0x30"
+      - series: 'aruna_node_started{instance="node-b:3002"}'
+        values: "0+0x13 1+0x16"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ArunaStartupStalled
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ArunaStartupStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna node has not finished startup for 15 minutes
+              description: >-
+                The ops listener answers but the node has not reached its ready
+                phase, so it serves no traffic. Check the startup lines in the node
+                log and the checks that /readyz reports on port 3002.
+
+  # The channel closes on node A and stays closed. Node B shows it for one scrape, as at
+  # the end of a normal shutdown.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_storage_channel_closed{instance="node-a:3002"}'
+        values: "0+0x4 1+0x10"
+      - series: 'aruna_storage_channel_closed{instance="node-b:3002"}'
+        values: "0+0x4 1 0+0x9"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArunaStorageWorkerDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ArunaStorageWorkerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna storage worker has stopped
+              description: >-
+                The storage effect channel is closed, so the node can neither read
+                nor write and /healthz answers 503. A liveness probe restarts the
+                node; without one, read the storage error in the node log and
+                restart the node.
+
+  # Without conflicts node A fails 1.1% of its storage requests and node B 0.9%, although
+  # node B's error total, conflicts included, is 1.9%.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_storage_requests_total{instance="node-a:3002"}'
+        values: "0+1000x30"
+      - series: 'aruna_storage_errors_total{instance="node-a:3002"}'
+        values: "0+21x30"
+      - series: 'aruna_storage_conflicts_total{instance="node-a:3002"}'
+        values: "0+10x30"
+      - series: 'aruna_storage_requests_total{instance="node-b:3002"}'
+        values: "0+1000x30"
+      - series: 'aruna_storage_errors_total{instance="node-b:3002"}'
+        values: "0+19x30"
+      - series: 'aruna_storage_conflicts_total{instance="node-b:3002"}'
+        values: "0+10x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArunaStorageErrors
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ArunaStorageErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna storage requests are failing
+              description: >-
+                More than 1% of storage requests ended in an error other than a
+                transaction conflict for ten minutes. Check free disk space and disk
+                health, then the storage errors in the node log.
+
+  # Node A's recovery driver stops after five minutes; node B counts only partial passes.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_recovery_pass_total{instance="node-a:3002",outcome="failed"}'
+        values: "0+0x4 1+0x10"
+      - series: 'aruna_recovery_pass_total{instance="node-b:3002",outcome="failed"}'
+        values: "0+0x14"
+      - series: 'aruna_recovery_pass_total{instance="node-b:3002",outcome="partial"}'
+        values: "0+1x14"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArunaRecoveryStopped
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ArunaRecoveryStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna remote recovery driver has stopped
+              description: >-
+                The recovery driver ended with an error or a panic and will not run
+                again in this process; convergence now depends on durable retry
+                timers. Read the startup.recovery.degraded event, fix its cause and
+                restart the node to start a new driver.
+
+  # Node A's sampler stops after five minutes while its probe still reports up. Node B's
+  # last success stays four minutes old; node C's probe is down, which ArunaQueueProbeDown covers.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_queue_probe_last_success_timestamp_seconds{instance="node-a:3002",queue="document_sync_outbox"}'
+        values: "0+60x5 300+0x25"
+      - series: 'aruna_queue_probe_up{instance="node-a:3002",queue="document_sync_outbox"}'
+        values: "1+0x30"
+      - series: 'aruna_queue_probe_last_success_timestamp_seconds{instance="node-b:3002",queue="document_sync_outbox"}'
+        values: "-240+60x30"
+      - series: 'aruna_queue_probe_up{instance="node-b:3002",queue="document_sync_outbox"}'
+        values: "1+0x30"
+      - series: 'aruna_queue_probe_last_success_timestamp_seconds{instance="node-c:3002",queue="document_sync_outbox"}'
+        values: "0+0x30"
+      - series: 'aruna_queue_probe_up{instance="node-c:3002",queue="document_sync_outbox"}'
+        values: "0+0x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArunaQueueProbeStale
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: ArunaQueueProbeStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+              queue: document_sync_outbox
+            exp_annotations:
+              summary: Aruna durable queue metrics are no longer refreshed
+              description: >-
+                The queue probe still reports success but its last success is more
+                than five minutes old, so queue depth and age are frozen and the
+                backlog alerts are blind. Check the node log for the queue lag
+                sampler and restart the node if it stopped.
+
+  # Node A parks one more job every five minutes; node B holds five parked jobs.
+  - interval: 5m
+    input_series:
+      - series: 'aruna_queue_depth{instance="node-a:3002",queue="metadata_materialization_dead_letters"}'
+        values: "0+1x60"
+      - series: 'aruna_queue_depth{instance="node-b:3002",queue="metadata_materialization_dead_letters"}'
+        values: "5+0x60"
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: ArunaDeadLettersGrowing
+        exp_alerts: []
+      - eval_time: 4h
+        alertname: ArunaDeadLettersGrowing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+              queue: metadata_materialization_dead_letters
+            exp_annotations:
+              summary: Aruna parked materialization jobs keep growing
+              description: >-
+                The number of materialization jobs parked after repeated failures
+                has risen for hours, so more documents keep failing to materialize.
+                Parked jobs are requeued on their own; check the materialization
+                errors in the node log.
+
+  # Node A answers 5.2% of its requests with 500 and node B 4.8%. Node C answers half
+  # with 503, and node D fails every request but serves fewer than 0.1 per second.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_http_requests_total{instance="node-a:3002",interface="rest",method="GET",code="200"}'
+        values: "0+569x30"
+      - series: 'aruna_http_requests_total{instance="node-a:3002",interface="rest",method="GET",code="500"}'
+        values: "0+31x30"
+      - series: 'aruna_http_requests_total{instance="node-b:3002",interface="rest",method="GET",code="200"}'
+        values: "0+571x30"
+      - series: 'aruna_http_requests_total{instance="node-b:3002",interface="rest",method="GET",code="500"}'
+        values: "0+29x30"
+      - series: 'aruna_http_requests_total{instance="node-c:3002",interface="s3",method="PUT",code="200"}'
+        values: "0+300x30"
+      - series: 'aruna_http_requests_total{instance="node-c:3002",interface="s3",method="PUT",code="503"}'
+        values: "0+300x30"
+      - series: 'aruna_http_requests_total{instance="node-d:3002",interface="s3",method="GET",code="500"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArunaServerErrors
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ArunaServerErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+              interface: rest
+            exp_annotations:
+              summary: Aruna answers more than 5% of requests with server errors
+              description: >-
+                For ten minutes more than 5% of the requests on one interface ended
+                with a 5xx status other than 503. Check the "Responses by Interface
+                and Code" dashboard panel, then the request errors in the node log.
+
+  # Node A answers GetObject within 2.5 to 5 seconds (p95 about 4.9 s) and node B within 1
+  # to 2.5 seconds (p95 about 2.4 s). Node C is slow only on PutObject, which is left out.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-a:3002",interface="s3",op="GetObject",le="1.0"}'
+        values: "0+0x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-a:3002",interface="s3",op="GetObject",le="2.5"}'
+        values: "0+0x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-a:3002",interface="s3",op="GetObject",le="5.0"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-a:3002",interface="s3",op="GetObject",le="+Inf"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_count{instance="node-a:3002",interface="s3",op="GetObject"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-b:3002",interface="s3",op="GetObject",le="1.0"}'
+        values: "0+0x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-b:3002",interface="s3",op="GetObject",le="2.5"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-b:3002",interface="s3",op="GetObject",le="5.0"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-b:3002",interface="s3",op="GetObject",le="+Inf"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_count{instance="node-b:3002",interface="s3",op="GetObject"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-c:3002",interface="s3",op="PutObject",le="5.0"}'
+        values: "0+0x30"
+      - series: 'aruna_http_request_duration_seconds_bucket{instance="node-c:3002",interface="s3",op="PutObject",le="+Inf"}'
+        values: "0+60x30"
+      - series: 'aruna_http_request_duration_seconds_count{instance="node-c:3002",interface="s3",op="PutObject"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArunaS3ReadsSlow
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ArunaS3ReadsSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna S3 reads are slow
+              description: >-
+                The 95th percentile of S3 list, head and get requests stayed above
+                2.5 seconds for fifteen minutes. Check the "p95 Latency by Interface
+                and Operation" dashboard panel, the storage errors and, for objects
+                held on other nodes, peer reachability.
