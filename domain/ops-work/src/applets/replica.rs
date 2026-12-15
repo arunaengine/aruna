@@ -89,6 +89,11 @@ impl Operation for ReplicateAppletOperation {
         }
         let config = result.child::<RealmConfigDocument, GetConfigError>()?;
         let config = config.map_err(|error| AppletError::Storage(error.to_string()))?;
+        // Holders keep a copy only from an infrastructure node, so a device host sends none.
+        let local = config.node_kind(&self.local.0);
+        if !local.is_some_and(|kind| kind.is_sync_eligible()) {
+            return Ok(Next::Done(0));
+        }
         self.sends = record_holders(&config, self.applet.group_id, self.local.0);
         let message = MetadataTransportMessage::StoreApplet {
             applet: Box::new(self.applet.clone()),
@@ -104,8 +109,8 @@ impl Operation for ReplicateAppletOperation {
 }
 
 /// Keeps the copy of an applet its host node `peer` sent. It refuses a sender that is not the
-/// applet's host or no infrastructure node of the realm, and a node that holds none of the
-/// group's records.
+/// applet's host or is not an infrastructure node of the realm, and a node that holds none of
+/// the group's records.
 #[derive(Debug, PartialEq)]
 pub struct StoreAppletOperation {
     peer: NodeId,
@@ -430,7 +435,10 @@ mod tests {
     }
 
     /// A realm config whose only strategy places every group on all infrastructure nodes.
-    fn realm_config(realm: RealmId, nodes: [(NodeId, RealmNodeKind); 2]) -> IoResult {
+    fn realm_config<const N: usize>(
+        realm: RealmId,
+        nodes: [(NodeId, RealmNodeKind); N],
+    ) -> IoResult {
         let mut config = RealmConfigDocument::new(realm, Vec::new(), 3);
         let strategy_id = ulid::Ulid::from_bytes([5; 16]);
         config.strategies = vec![PlacementStrategy {
@@ -468,5 +476,40 @@ mod tests {
         };
         assert_eq!(store(device), Err(MetadataReadError::Forbidden));
         assert!(matches!(store(RealmNodeKind::Server), Ok(Next::Call(_))));
+        // A sender the realm does not list is refused as well.
+        let mut unlisted = StoreAppletOperation::new(sender, (holder, realm), Box::new(record));
+        assert!(matches!(unlisted.first(), Ok(Next::Call(_))));
+        let only_holder = realm_config(realm, [(holder, RealmNodeKind::Server)]);
+        assert_eq!(
+            unlisted.next(only_holder),
+            Err(MetadataReadError::Forbidden)
+        );
+    }
+
+    // A device that hosts an applet sends no copy, which every holder would refuse; an
+    // infrastructure host sends one to each other holder.
+    #[test]
+    fn device_host_skips() {
+        let holder = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let realm = RealmId::from_bytes([1; 32]);
+        let record = applet();
+        let host = record.host_node;
+        let replicate = |kind: RealmNodeKind| {
+            let mut operation = ReplicateAppletOperation::new(&record, (host, realm));
+            let read = IoCall::child(GetConfigOperation::new(realm));
+            assert_eq!(operation.first(), Ok(Next::Call(read)));
+            let nodes = [(holder, RealmNodeKind::Server), (host, kind)];
+            operation.next(realm_config(realm, nodes))
+        };
+        let device = RealmNodeKind::User {
+            owner: UserId::nil(realm),
+        };
+        assert_eq!(replicate(device), Ok(Next::Done(0)));
+        let message = MetadataTransportMessage::StoreApplet {
+            applet: Box::new(record.clone()),
+        };
+        let frame = encode_message(&message).unwrap();
+        let send = peer_call(holder, frame, METADATA_IO_TIMEOUT);
+        assert_eq!(replicate(RealmNodeKind::Server), Ok(Next::Call(send)));
     }
 }

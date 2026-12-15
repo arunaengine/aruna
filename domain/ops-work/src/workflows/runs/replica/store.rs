@@ -21,8 +21,8 @@ enum StoreStep {
 }
 
 /// Keeps the copy of a run and its log pages that the run's node `peer` sent. It refuses a
-/// sender that is not the run's node or not in the realm, a node that holds none of the group's
-/// records, and a run this node coordinates itself.
+/// sender that is not the run's node or is not an infrastructure node of the realm, a node that
+/// holds none of the group's records, and a run this node coordinates itself.
 #[derive(Debug, PartialEq)]
 pub struct StoreReplicaOperation {
     peer: NodeId,
