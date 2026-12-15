@@ -290,6 +290,81 @@ impl Default for SmbMetrics {
     }
 }
 
+/// Operation, COMPOUND, session and connection metrics of the NFS server.
+#[derive(Clone, Debug)]
+pub struct NfsMetrics {
+    operations: Family<OperationStatusLabels, Counter>,
+    compound_duration: Histogram,
+    sessions: Family<OutcomeLabels, Counter>,
+    connections: Gauge,
+}
+
+impl NfsMetrics {
+    pub fn new() -> Self {
+        Self {
+            operations: Family::default(),
+            compound_duration: Histogram::new(DURATION_BUCKETS_SECONDS),
+            sessions: Family::default(),
+            connections: Gauge::default(),
+        }
+    }
+
+    pub fn record_operation(&self, operation: &'static str, status: StatusClass) {
+        self.operations
+            .get_or_create(&OperationStatusLabels {
+                operation,
+                status: status.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn record_compound(&self, elapsed: Duration) {
+        self.compound_duration.observe(elapsed.as_secs_f64());
+    }
+
+    pub fn record_session(&self, created: bool) {
+        let outcome = if created { "created" } else { "refused" };
+        self.sessions
+            .get_or_create(&OutcomeLabels { outcome })
+            .inc();
+    }
+
+    /// Counts one open connection until the returned slot is dropped.
+    pub fn open_connection(&self) -> GaugeSlot {
+        GaugeSlot::hold(&self.connections)
+    }
+
+    pub fn register(&self, metrics: &NodeMetrics) {
+        metrics.register(
+            "nfs_operations",
+            "NFS operations by name and status class",
+            self.operations.clone(),
+        );
+        metrics.register_with_unit(
+            "nfs_compound_duration",
+            "NFS COMPOUND request duration",
+            Unit::Seconds,
+            self.compound_duration.clone(),
+        );
+        metrics.register(
+            "nfs_sessions",
+            "NFS CREATE_SESSION operations that created or refused a session",
+            self.sessions.clone(),
+        );
+        metrics.register(
+            "nfs_connections",
+            "Open NFS connections",
+            self.connections.clone(),
+        );
+    }
+}
+
+impl Default for NfsMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// How a file protocol request ended, as one bounded label value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusClass {
@@ -375,6 +450,12 @@ struct CommandLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct OutcomeLabels {
     outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OperationStatusLabels {
+    operation: &'static str,
+    status: &'static str,
 }
 
 fn duration_family<S: Clone + std::hash::Hash + Eq>() -> Family<S, Histogram> {
