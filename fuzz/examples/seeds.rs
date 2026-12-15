@@ -20,6 +20,8 @@ fn main() -> std::io::Result<()> {
     corpora.extend(aruna_fuzz::nfs::seeds());
     #[cfg(feature = "peer")]
     corpora.extend(aruna_fuzz::peer::seeds());
+    #[cfg(feature = "s3")]
+    corpora.extend(aruna_fuzz::s3::seeds());
     #[cfg(feature = "smb")]
     corpora.extend(aruna_fuzz::smb::seeds());
     for (target, encodings) in corpora {

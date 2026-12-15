@@ -27,6 +27,8 @@ Run the commands below from the repository root. They need `cargo install cargo-
 | `peer_dht` | A two-byte length, a DHT request and a response: each accepted one re-encodes no longer and stays fixed; a state machine serves the request and gets the response for its RPCs, and its answers stay within the bounds peers enforce |
 | `peer_frame` | Shard stream frames, a request and then response pages, and ALPN names: accepted ones round trip |
 | `peer_metadata` | Metadata transport frame, read as the inbound reader reads it: an accepted message re-encodes to a frame that decodes to the same message |
+| `s3_checksum` | Request headers and body: an accepted digest has its algorithm's length and is the canonical base64 of its header; headers computed from the body validate |
+| `s3_query` | Request target and headers: the query token guard never refuses a request without a query token and always refuses two or a query and a header token; a request token comes only from a request with exactly one |
 | `smb_frame` | Direct TCP frame: an accepted frame and its compound re-encode to the same bytes; every element is decoded as a header and a request |
 | `smb_header` | SMB2 header bytes: an accepted header re-encodes to the same bytes, reserved bytes zeroed |
 | `smb_ntlm` | NTLM message: answered as a NEGOTIATE and decoded as an AUTHENTICATE, whose names fit the input and which verifies under a required MIC only with a MIC |

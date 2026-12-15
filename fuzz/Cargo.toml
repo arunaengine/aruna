@@ -20,13 +20,15 @@ cargo-fuzz = true
 # One feature per protocol area keeps the kpabe targets cheap to build alone with
 # `--no-default-features`; the workflow builds every area.
 [features]
-default = ["nfs", "peer", "smb"]
+default = ["nfs", "peer", "s3", "smb"]
 nfs = ["dep:aruna-nfs"]
 peer = ["dep:aruna-core", "dep:aruna-p2p", "dep:postcard"]
+s3 = ["dep:aruna-api-s3"]
 smb = ["dep:aruna-smb"]
 
 [dependencies]
 arbitrary = { version = "1.5.0", features = ["derive"] }
+aruna-api-s3 = { path = "../frontends/api-s3", optional = true }
 aruna-core = { path = "../domain/core", optional = true }
 aruna-kpabe = { path = "../domain/kpabe" }
 aruna-nfs = { path = "../frontends/nfs", optional = true }
@@ -139,6 +141,22 @@ test = false
 doc = false
 bench = false
 required-features = ["peer"]
+
+[[bin]]
+name = "s3_checksum"
+path = "fuzz_targets/s3/checksum.rs"
+test = false
+doc = false
+bench = false
+required-features = ["s3"]
+
+[[bin]]
+name = "s3_query"
+path = "fuzz_targets/s3/query.rs"
+test = false
+doc = false
+bench = false
+required-features = ["s3"]
 
 [[bin]]
 name = "smb_frame"
