@@ -18,6 +18,8 @@ mod oidc_registration;
 mod onboarding;
 #[path = "promotion.rs"]
 mod promotion;
+#[path = "secret_replay.rs"]
+mod secret_replay;
 #[path = "self_service.rs"]
 mod self_service;
 #[path = "service_credentials.rs"]
