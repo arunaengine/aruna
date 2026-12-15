@@ -21,7 +21,6 @@ pub use self::wire::{
     TesState, TesTask, TesTaskLog, TesTaskResponse, TesTasksResponse,
 };
 
-use std::collections::BTreeSet;
 use std::path::Path as FilePath;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -32,12 +31,10 @@ use aruna_core::compute::{
 };
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
 use aruna_core::structs::execution::job::input::{
-    ComputeResources, InputMode, InputSelection, InputSource, JobPayload, OutputDestination,
-    OutputSelection,
+    ComputeResources, InputMode, InputSelection, JobPayload, OutputDestination, OutputSelection,
 };
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use aruna_ops_work::jobs::route::JobRouteError;
@@ -394,102 +391,6 @@ fn task_in_group(record: &JobRecord, credential_group: Option<Ulid>) -> bool {
         return false;
     };
     credential_group.is_none_or(|credential_group| credential_group == spec.group_id)
-}
-
-fn map_task_inputs(task: &TesTask, input_mode: InputMode) -> Result<Vec<InputSelection>, TesError> {
-    let mut inputs: Vec<InputSelection> = Vec::with_capacity(task.inputs.len());
-    let mut paths = BTreeSet::new();
-    for input in &task.inputs {
-        let input = map_input(input, input_mode)?;
-        if let Some(path) = input.container_path.clone()
-            && !paths.insert(path)
-        {
-            return Err(TesError::bad_request("duplicate input path"));
-        }
-        inputs.push(input);
-    }
-    // An input below another input's path would be hidden by it.
-    let nested = paths.iter().any(|path| {
-        FilePath::new(path)
-            .ancestors()
-            .skip(1)
-            .filter_map(FilePath::to_str)
-            .any(|ancestor| paths.contains(ancestor))
-    });
-    if nested {
-        return Err(TesError::bad_request("input paths overlap"));
-    }
-    Ok(inputs)
-}
-
-fn map_input(input: &TesInput, mode: InputMode) -> Result<InputSelection, TesError> {
-    if input.content.is_some() {
-        return Err(TesError::bad_request(
-            "inline input content is not supported",
-        ));
-    }
-    let url = input
-        .url
-        .as_deref()
-        .ok_or_else(|| TesError::bad_request("input url is required"))?;
-    let (mut source, source_node_id) = parse_input_url(url)?;
-    validate_path(&input.path, "input path", false)?;
-    // TES 1.1 defines wildcards for outputs only; an input path is one file or directory.
-    if has_wildcard(&input.path) {
-        return Err(TesError::bad_request(
-            "input path must not contain wildcards",
-        ));
-    }
-    // A directory names a key prefix, which admission expands into its objects.
-    let mut dest_key = input.path[1..].to_string();
-    if input.kind == TesFileType::Directory {
-        if let InputSource::S3 {
-            key, version_id, ..
-        } = &mut source
-        {
-            if version_id.is_some() {
-                return Err(TesError::bad_request(
-                    "a directory input names an s3:// prefix, not one version",
-                ));
-            }
-            if !key.ends_with('/') {
-                key.push('/');
-            }
-        }
-        dest_key.push('/');
-    }
-    Ok(InputSelection {
-        source,
-        source_node_id,
-        dest_key,
-        mode,
-        container_path: Some(input.path.clone()),
-        name: input.name.clone(),
-        description: input.description.clone(),
-    })
-}
-
-/// An input url is `s3://bucket/key` on this node, or a versioned object ARN naming the node
-/// that holds the exact version to read.
-fn parse_input_url(url: &str) -> Result<(InputSource, Option<aruna_core::id::NodeId>), TesError> {
-    if !url.starts_with("arn:") {
-        let (bucket, key) = parse_s3_url(url, "input")?;
-        let source = InputSource::S3 {
-            bucket,
-            key,
-            version_id: None,
-        };
-        return Ok((source, None));
-    }
-    let arn = VersionedObjectArn::parse(url).map_err(|_| {
-        TesError::bad_request("an input arn must name a node, bucket, key and version")
-    })?;
-    let source = InputSource::S3 {
-        bucket: arn.bucket,
-        key: arn.key,
-        version_id: Some(arn.version.to_string()),
-    };
-    Ok((source, Some(arn.node_id)))
 }
 
 fn map_task_outputs(
