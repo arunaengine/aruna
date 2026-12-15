@@ -1,4 +1,4 @@
-//! Tests the device listing, revoke, and eviction routes and the callers they refuse.
+//! Tests the device routes, the callers they refuse, and the removal of devices with their owner.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -6,12 +6,22 @@ use super::{UserDeviceResponse, evict_device, list_user_devices, revoke_user_dev
 use crate::auth::UnrestrictedAuth;
 use crate::auth::extract;
 use crate::error::ServerError;
+use crate::routes::access::admin_tokens::revoke_user_tokens;
 use crate::routes::access::users::profile::preferences_from_attributes;
+use crate::routes::access::users::status::{AccountStatusRequest, put_status};
 use crate::server::state::ServerState;
+use aruna_core::effects::{Effect, StorageEffect};
+use aruna_core::events::{Event, StorageEvent};
+use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
+use aruna_core::keyspaces::{DISTRIBUTION_PUBLISHER_KEYSPACE, USER_KEYSPACE};
 use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, NodeCapabilities};
+use aruna_core::structs::identity::group_delete::MembershipFence;
 use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
+use aruna_core::structs::identity::user::User;
+use aruna_core::structs::storage::distribution::publisher_key;
+use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
 use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
@@ -163,6 +173,62 @@ async fn devices(state: &Arc<ServerState>, owner: UserId) -> Vec<UserDeviceRespo
         .await
         .unwrap();
     listed.devices
+}
+
+/// Writes one row as the operations would have left it.
+async fn store(state: &ServerState, (key_space, key, value): (&'static str, Key, Value)) {
+    let write = StorageEffect::Write {
+        key_space,
+        key,
+        value,
+        txn_id: None,
+    };
+    let stored = state
+        .get_ctx()
+        .storage_handle
+        .send_effect(Effect::Storage(write))
+        .await;
+    assert!(matches!(
+        stored,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+}
+
+/// The account record a status change needs, as a registration leaves it.
+async fn store_account(fixture: &Fixture, user_id: UserId) {
+    let actor = Actor {
+        node_id: node(1),
+        user_id,
+        realm_id: user_id.realm_id,
+    };
+    let user = User {
+        user_id,
+        name: "Owner".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: Default::default(),
+    };
+    let row = (
+        USER_KEYSPACE,
+        user_id.to_bytes().into(),
+        user.to_bytes(&actor).unwrap().into(),
+    );
+    store(&fixture.state, row).await;
+}
+
+/// A group deletion in flight freezes the realm membership while `pending` holds.
+async fn store_fence(fixture: &Fixture, pending: bool) {
+    let mut fence = MembershipFence::default();
+    if pending {
+        fence.pending.insert(Ulid::generate());
+    }
+    let realm_id = fixture.state.get_realm_id();
+    store(&fixture.state, fence.entry(realm_id).unwrap()).await;
+}
+
+async fn enrolled(state: &Arc<ServerState>, owner: UserId) -> bool {
+    let listed = devices(state, owner).await;
+    listed.iter().any(|device| device.status == "enrolled")
 }
 
 #[tokio::test]
@@ -381,4 +447,101 @@ fn decodes_dashboard_scope() {
         preferences_from_attributes(&std::collections::HashMap::new()).dashboard_scope,
         None
     );
+}
+
+#[tokio::test]
+async fn deactivation_removes_devices() {
+    // Deactivation removes the owner's device and keeps another owner's; reactivation brings
+    // none back. A pending group deletion answers 409 and a repeat completes the change.
+    let fixture = setup_devices().await;
+    store_account(&fixture, fixture.owner).await;
+    let status = |active: bool| {
+        put_status(
+            State(fixture.state.clone()),
+            UnrestrictedAuth(auth(fixture.admin)),
+            Path(fixture.owner.to_string()),
+            Json(AccountStatusRequest { active }),
+        )
+    };
+    store_fence(&fixture, true).await;
+    assert!(matches!(status(false).await, Err(ServerError::Conflict(_))));
+    assert!(enrolled(&fixture.state, fixture.owner).await);
+
+    store_fence(&fixture, false).await;
+    assert_eq!(status(false).await.unwrap(), StatusCode::NO_CONTENT);
+    assert!(!enrolled(&fixture.state, fixture.owner).await);
+    assert!(enrolled(&fixture.state, fixture.other).await);
+    assert_eq!(status(true).await.unwrap(), StatusCode::NO_CONTENT);
+    assert!(!enrolled(&fixture.state, fixture.owner).await);
+}
+
+#[tokio::test]
+async fn revocation_removes_devices() {
+    // Revoking every token removes the owner's device; a device that publishes distributed
+    // buckets stays and answers 409.
+    let fixture = setup_devices().await;
+    let revoke = |user: UserId| {
+        revoke_user_tokens(
+            State(fixture.state.clone()),
+            UnrestrictedAuth(auth(fixture.admin)),
+            Path(user.to_string()),
+            Default::default(),
+        )
+    };
+    let publisher = publisher_key(&node(3), Ulid::generate());
+    let row = (
+        DISTRIBUTION_PUBLISHER_KEYSPACE,
+        publisher.into(),
+        vec![1u8].into(),
+    );
+    store(&fixture.state, row).await;
+    assert!(matches!(
+        revoke(fixture.other).await,
+        Err(ServerError::Conflict(_))
+    ));
+    assert!(enrolled(&fixture.state, fixture.other).await);
+
+    let response = revoke(fixture.owner).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!enrolled(&fixture.state, fixture.owner).await);
+}
+
+#[tokio::test]
+async fn server_node_relays() {
+    // On a node that is no management node, a device owner's call goes to a management node,
+    // here none is reachable, and a user without devices is served in place.
+    let fixture = setup_devices().await;
+    let capabilities = NodeCapabilities::management_node(generate_signing_key()).unwrap();
+    let state = ServerState::new(
+        fixture.state.get_ctx(),
+        fixture.state.get_realm_id(),
+        node(9),
+        capabilities,
+        false,
+        None,
+        aruna_runner::jobs::runtime::JobsRuntime::new(),
+    );
+    let state = Arc::new(state.await);
+    let revoke = |user: UserId| {
+        revoke_user_tokens(
+            State(state.clone()),
+            UnrestrictedAuth(auth(fixture.admin)),
+            Path(user.to_string()),
+            Default::default(),
+        )
+    };
+    let relayed = revoke(fixture.owner).await.unwrap();
+    assert_eq!(relayed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(enrolled(&fixture.state, fixture.owner).await);
+    let deviceless = UserId::local(Ulid::generate(), fixture.state.get_realm_id());
+    let served = revoke(deviceless).await.unwrap();
+    assert_eq!(served.status(), StatusCode::NO_CONTENT);
+
+    let status = put_status(
+        State(state.clone()),
+        UnrestrictedAuth(auth(fixture.admin)),
+        Path(fixture.owner.to_string()),
+        Json(AccountStatusRequest { active: false }),
+    );
+    assert!(matches!(status.await, Err(ServerError::NoManagementNode)));
 }
