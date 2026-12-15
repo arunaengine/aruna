@@ -834,6 +834,20 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test -p aruna-cli --profile ci-platform --lib --locked
 
+      # The Linux clippy job never compiles the macOS mount helper and its unsafe comments.
+      - name: Install nightly clippy on macOS
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
+        with:
+          toolchain: nightly-2026-12-14
+          components: clippy
+
+      - name: Run clippy on aruna-cli on macOS
+        if: runner.os == 'macOS'
+        run: >-
+          cargo +nightly-2026-12-14 clippy -p aruna-cli --profile ci-platform --lib --tests --locked
+          -- -D warnings
+
   # The node itself must build on Windows; the other platform jobs never compile it there.
   windows-node-check:
     name: Windows node check
@@ -864,6 +878,18 @@ jobs:
       - name: Check and test aruna-cli on Windows
         run: >-
           cargo test -p aruna-cli --profile ci-platform --lib --locked
+
+      # The Linux clippy job never compiles the Windows mount and its unsafe comments.
+      - name: Install nightly clippy
+        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
+        with:
+          toolchain: nightly-2026-12-14
+          components: clippy
+
+      - name: Run clippy on aruna-cli on Windows
+        run: >-
+          cargo +nightly-2026-12-14 clippy -p aruna-cli --profile ci-platform --lib --tests --locked
+          -- -D warnings
 
       # The node check only type-checks about 300 crates, such as the AWS SDK, that the Windows
       # platform tests build, so main builds those tests before it saves the shared cache.
