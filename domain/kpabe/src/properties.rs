@@ -6,14 +6,17 @@ use alloc::{collections::BTreeSet, vec, vec::Vec};
 use core::ops::Range;
 use std::sync::OnceLock;
 
+use aes_gcm_core::{Aes256Gcm, KeyInit, aead::AeadInOut};
 use bls12_381_plus::{G1Projective, G2Projective};
 use proptest::collection::btree_set;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::RngSeed;
 use rand::{SeedableRng, rngs::StdRng};
+use rand_core::{Rng as _, TryCryptoRng, TryRng};
 use zeroize::Zeroizing;
 
+use crate::crypto::{derive_key, fingerprint};
 use crate::encoding::{Reader, encode_key, header};
 use crate::envelope::{Envelope, open, seal};
 use crate::policy::{Attribute, Policy};
@@ -142,7 +145,7 @@ proptest! {
         (policy, facts) in satisfied(),
         seed in any::<[u8; 32]>(),
         context in prop::collection::vec(any::<u8>(), 1..24),
-        fingerprint in any::<[u8; 32]>(),
+        wrong_fingerprint in any::<[u8; 32]>(),
     ) {
         let (parameters, master) = fixture();
         let mut rng = StdRng::from_seed(seed);
@@ -153,16 +156,23 @@ proptest! {
         }
         let bytes = envelope.to_bytes()?;
         let encoded = encode_key(&key)?;
-        for other in foreign() {
+        for (other, other_master) in foreign() {
             prop_assert!(open(other, &key, &envelope, CONTEXT).is_err());
             prop_assert!(decapsulate(other, &key, &envelope.ciphertext).is_err());
             prop_assert!(Envelope::from_bytes(other, &bytes).is_err());
             prop_assert!(import(other, &encoded).is_err());
             prop_assert!(issue(other, master, &policy, &mut rng).is_err());
+            // The foreign key and ciphertext work together, so each mismatch below is the only one.
+            let foreign_key = issue(other, other_master, &policy, &mut rng)?;
+            let (foreign_ciphertext, _) = encapsulate(other, &facts, &mut rng)?;
+            prop_assert!(decapsulate(other, &foreign_key, &foreign_ciphertext).is_ok());
+            prop_assert!(decapsulate(parameters, &foreign_key, &envelope.ciphertext).is_err());
+            prop_assert!(decapsulate(parameters, &key, &foreign_ciphertext).is_err());
         }
         let encoded = parameters.to_bytes();
-        if fingerprint != parameters.fingerprint {
-            prop_assert!(PublicParameters::from_bytes(&encoded, GENERATION, &fingerprint).is_err());
+        if wrong_fingerprint != parameters.fingerprint {
+            let refused = PublicParameters::from_bytes(&encoded, GENERATION, &wrong_fingerprint);
+            prop_assert!(refused.is_err());
         }
         if context != GENERATION {
             let refused = PublicParameters::from_bytes(&encoded, &context, &parameters.fingerprint);
@@ -174,11 +184,17 @@ proptest! {
 proptest! {
     #![proptest_config(config(8))]
 
-    /// The same seed and inputs give the same keys, ciphertexts and envelopes.
+    /// The same seed and inputs give the same keys, ciphertexts, KEM keys and envelopes,
+    /// and another seed with the same inputs changes every one of them.
     #[test]
-    fn seeded_issue_repeats((policy, facts) in satisfied(), seed in any::<[u8; 32]>()) {
+    fn issue_follows_seed(
+        (policy, facts) in satisfied(),
+        seed in any::<[u8; 32]>(),
+        other in any::<[u8; 32]>(),
+    ) {
+        prop_assume!(seed != other);
         let (parameters, master) = fixture();
-        let run = || -> Result<_, Error> {
+        let run = |seed: [u8; 32]| -> Result<_, Error> {
             let mut rng = StdRng::from_seed(seed);
             let key = issue(parameters, master, &policy, &mut rng)?;
             let (ciphertext, shared) = encapsulate(parameters, &facts, &mut rng)?;
@@ -190,7 +206,13 @@ proptest! {
                 envelope.to_bytes()?,
             ))
         };
-        prop_assert_eq!(run()?, run()?);
+        let first = run(seed)?;
+        prop_assert_eq!(&first, &run(seed)?);
+        let changed = run(other)?;
+        prop_assert_ne!(&first.0, &changed.0);
+        prop_assert_ne!(&first.1, &changed.1);
+        prop_assert_ne!(&first.2, &changed.2);
+        prop_assert_ne!(&first.3, &changed.3);
     }
 
     /// Setup repeats for one seed and context, and imports its own encoding.
@@ -215,10 +237,11 @@ proptest! {
 proptest! {
     #![proptest_config(config(256))]
 
-    /// A changed envelope byte never opens to another object key, and opens at all only
-    /// inside the ciphertext attribute labels and rows, which the sealed key does not bind.
+    /// A changed envelope byte never opens to another object key. Only a change in the attribute
+    /// labels or in a row the key does not select may still open, as the sealed key binds
+    /// neither; a change anywhere else, a selected row included, refuses.
     #[test]
-    fn tampering_never_opens(position in any::<Index>(), mask in 1u8..) {
+    fn bound_bytes_refuse(position in any::<Index>(), mask in 1u8..) {
         let (parameters, _) = fixture();
         let sample = sample();
         let mut bytes = sample.encodings[Kind::Envelope as usize - 1].clone();
@@ -226,9 +249,10 @@ proptest! {
         bytes[position] ^= mask;
         let opened = Envelope::from_bytes(parameters, &bytes)
             .and_then(|envelope| open(parameters, &sample.key, &envelope, CONTEXT));
+        let unbound = sample.unbound.iter().any(|range| range.contains(&position));
         if let Ok(object) = opened {
+            prop_assert!(unbound, "a change at byte {} opened", position);
             prop_assert_eq!(object.as_bytes(), &OBJECT);
-            prop_assert!(sample.unbound.iter().any(|range| range.contains(&position)));
         }
     }
 }
@@ -266,9 +290,11 @@ proptest! {
 proptest! {
     #![proptest_config(config(1024))]
 
-    /// Arbitrary bytes, with or without a valid header, never panic and are canonical if accepted.
+    /// Malformed input is refused without a panic: random bytes, with or without a valid header,
+    /// are shorter than a valid encoding or hold no valid group elements. The round-trip and
+    /// mutation properties cover accepted input.
     #[test]
-    fn arbitrary_bytes_canonical(
+    fn malformed_bytes_refused(
         kind in prop::sample::select(&KINDS[..]),
         framed in any::<bool>(),
         raw in prop::collection::vec(any::<u8>(), 0..512),
@@ -278,9 +304,7 @@ proptest! {
             bytes = header(kind as u8, &fixture().0.fingerprint);
         }
         bytes.extend_from_slice(&raw);
-        if let Some(encoded) = decode(kind, &bytes) {
-            prop_assert_eq!(encoded, bytes);
-        }
+        prop_assert!(decode(kind, &bytes).is_none());
     }
 
     /// Field lists with equal concatenations frame apart, and every frame parses back.
@@ -331,12 +355,44 @@ enum Kind {
     Envelope = 4,
 }
 
-/// A key and the encodings that the mutation and tampering properties start from.
+/// A key and the encodings that the mutation and tampering properties start from, with the
+/// envelope ranges that open does not bind, the rows the key selects and the base points.
 struct Sample {
     key: UserKey,
     encodings: [Vec<u8>; 4],
-    unbound: [Range<usize>; 2],
+    unbound: Vec<Range<usize>>,
+    selected: Vec<Range<usize>>,
+    base: Range<usize>,
 }
+
+/// Entropy that refuses the 12-byte nonce request and records the length of every request.
+struct NonceFailure {
+    inner: StdRng,
+    requests: Vec<usize>,
+}
+
+impl TryRng for NonceFailure {
+    type Error = Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Error> {
+        Ok(self.inner.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Error> {
+        Ok(self.inner.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
+        self.requests.push(bytes.len());
+        if bytes.len() == 12 {
+            return Err(Error);
+        }
+        self.inner.fill_bytes(bytes);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for NonceFailure {}
 
 // A fixed seed repeats the same cases in every run; the fuzz targets explore beyond them.
 // Failure persistence would write regression files into the source tree.
@@ -354,17 +410,18 @@ fn fixture() -> &'static (PublicParameters, MasterSecret) {
     FIXTURE.get_or_init(|| setup_from_seed(&[7; 32], GENERATION).unwrap())
 }
 
-fn foreign() -> &'static [PublicParameters; 2] {
-    static FOREIGN: OnceLock<[PublicParameters; 2]> = OnceLock::new();
+fn foreign() -> &'static [(PublicParameters, MasterSecret); 2] {
+    static FOREIGN: OnceLock<[(PublicParameters, MasterSecret); 2]> = OnceLock::new();
     FOREIGN.get_or_init(|| {
         [
-            setup_from_seed(&[8; 32], GENERATION).unwrap().0,
-            setup_from_seed(&[7; 32], b"another generation").unwrap().0,
+            setup_from_seed(&[8; 32], GENERATION).unwrap(),
+            setup_from_seed(&[7; 32], b"another generation").unwrap(),
         ]
     })
 }
 
-// The key admits three scopes but uses only the prefix row, so the other labels stay unbound.
+// The key admits three scopes but selects only the prefix row, so the key and write rows and
+// all labels stay unbound.
 fn sample() -> &'static Sample {
     static SAMPLE: OnceLock<Sample> = OnceLock::new();
     SAMPLE.get_or_init(|| {
@@ -386,20 +443,30 @@ fn sample() -> &'static Sample {
             attribute.encode(&mut labels);
         }
         let start = 37 + 4 + 37 + 2;
-        let unbound = [
-            start..start + labels.len(),
-            start + labels.len() + 288..37 + 4 + ciphertext.len(),
-        ];
+        let base = start + labels.len();
+        let row = |index: usize| base + 288 + 144 * index..base + 288 + 144 * (index + 1);
+        let attributes = envelope.ciphertext.attributes();
+        let chosen: Vec<_> = key.policy.select(attributes).unwrap();
+        let (selected, unselected): (Vec<_>, Vec<_>) = (0..attributes.len())
+            .partition(|index| chosen.iter().any(|(_, attribute)| attribute == index));
+        let mut unbound = vec![start..base];
+        unbound.extend(unselected.into_iter().map(row));
         let encodings = [
             parameters.to_bytes(),
             ciphertext,
             encode_key(&key).unwrap().to_vec(),
             envelope.to_bytes().unwrap(),
         ];
+        // Positive control: the unchanged envelope opens, so each refusal comes from a change.
+        let unchanged = Envelope::from_bytes(parameters, &encodings[3]).unwrap();
+        let opened = open(parameters, &key, &unchanged, CONTEXT).unwrap();
+        assert_eq!(opened.as_bytes(), &OBJECT);
         Sample {
             key,
             encodings,
             unbound,
+            selected: selected.into_iter().map(row).collect(),
+            base: base..base + 288,
         }
     })
 }
@@ -609,6 +676,27 @@ fn blank_key(domain: Vec<u8>, epochs: Vec<u64>, alternatives: Vec<Attribute>) ->
     encode_key(&key).unwrap().to_vec()
 }
 
+/// Seals the object key as `seal` does, but without its context length check.
+fn unchecked_seal(facts: &[Attribute], context: &[u8]) -> Envelope {
+    let (parameters, _) = fixture();
+    let mut rng = StdRng::from_seed([5; 32]);
+    let (ciphertext, shared) = encapsulate(parameters, facts, &mut rng).unwrap();
+    let key = derive_key(&shared.0, context).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(&key[..]).unwrap();
+    let nonce = [0; 12];
+    let mut sealed = [0; 48];
+    sealed[..32].copy_from_slice(&OBJECT);
+    let tag = cipher
+        .encrypt_inout_detached((&nonce).into(), context, sealed[..32].as_mut().into())
+        .unwrap();
+    sealed[32..].copy_from_slice(&tag);
+    Envelope {
+        ciphertext,
+        nonce,
+        sealed,
+    }
+}
+
 fn epochs(count: usize) -> Vec<u64> {
     (1..=count as u64).collect()
 }
@@ -751,13 +839,74 @@ fn context_boundaries() {
     let (_, shared) = encapsulate(parameters, &policy.labels(), &mut rng).unwrap();
     assert!(shared.derive(&full).is_ok());
     assert!(shared.derive(&over).is_err());
-    let envelope = seal(parameters, &policy.labels(), &OBJECT, &full, &mut rng).unwrap();
-    assert_eq!(
-        open(parameters, &key, &envelope, &full).unwrap().as_bytes(),
-        &OBJECT
-    );
-    assert!(open(parameters, &key, &envelope, &over).is_err());
+    assert!(seal(parameters, &policy.labels(), &OBJECT, &full, &mut rng).is_ok());
     assert!(seal(parameters, &policy.labels(), &OBJECT, &over, &mut rng).is_err());
-    let encoded = parameters.to_bytes();
-    assert!(PublicParameters::from_bytes(&encoded, &over, &parameters.fingerprint).is_err());
+    // Each envelope is sealed under its own context, so only the length can refuse.
+    let fits = unchecked_seal(&policy.labels(), &full);
+    let opened = open(parameters, &key, &fits, &full).unwrap();
+    assert_eq!(opened.as_bytes(), &OBJECT);
+    let beyond = unchecked_seal(&policy.labels(), &over);
+    assert!(open(parameters, &key, &beyond, &over).is_err());
+    // Each parameter set carries the fingerprint of its own context, for the same reason.
+    let (limit, _) = setup_from_seed(&[7; 32], &full).unwrap();
+    assert!(PublicParameters::from_bytes(&limit.to_bytes(), &full, &limit.fingerprint).is_ok());
+    let mut longer = limit.clone();
+    longer.fingerprint = fingerprint(&over, &limit.body()).unwrap();
+    let encoded = longer.to_bytes();
+    assert!(PublicParameters::from_bytes(&encoded, &over, &longer.fingerprint).is_err());
+}
+
+#[test]
+fn selected_rows_bind() {
+    let (parameters, _) = fixture();
+    let sample = sample();
+    assert_eq!(sample.selected.len(), 3, "domain, epoch and prefix rows");
+    let rows = sample
+        .selected
+        .iter()
+        .flat_map(|range| range.clone().step_by(48));
+    // A flipped sign bit decodes as the negated point, so open itself must refuse the change.
+    for start in rows.chain(sample.base.clone().step_by(96)) {
+        let mut bytes = sample.encodings[Kind::Envelope as usize - 1].clone();
+        bytes[start] ^= 0x20;
+        let envelope = Envelope::from_bytes(parameters, &bytes).unwrap();
+        let opened = open(parameters, &sample.key, &envelope, CONTEXT);
+        assert!(opened.is_err(), "point at byte {start}");
+    }
+}
+
+#[test]
+fn seed_vectors() {
+    // RFC 5869 cases A.1 and A.2; a 32-byte seed is the first 32 bytes of their output.
+    let cases: [(Vec<u8>, Vec<u8>, Vec<u8>, &str); 2] = [
+        (
+            vec![0x0b; 22],
+            (0x00..0x0d).collect(),
+            (0xf0..0xfa).collect(),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf",
+        ),
+        (
+            (0x00..0x50).collect(),
+            (0x60..0xb0).collect(),
+            (0xb0..=0xff).collect(),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c",
+        ),
+    ];
+    for (ikm, salt, info, expected) in cases {
+        let seed = derive_seed(&ikm, &salt, &info).unwrap();
+        assert_eq!(hex::encode(seed.as_bytes()), expected);
+    }
+}
+
+#[test]
+fn nonce_entropy_fails() {
+    let (parameters, _) = fixture();
+    let mut entropy = NonceFailure {
+        inner: StdRng::from_seed([3; 32]),
+        requests: Vec::new(),
+    };
+    let facts = [Attribute::Domain(b"bucket".to_vec()), Attribute::Epoch(1)];
+    assert!(seal(parameters, &facts, &OBJECT, CONTEXT, &mut entropy).is_err());
+    // Two 64-byte scalar draws show that encapsulation finished before the nonce was refused.
+    assert_eq!(entropy.requests, [64, 64, 12]);
 }
