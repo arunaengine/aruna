@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// Windows offers the replace with backup and the move that refuses a target only as Win32 calls.
+#![allow(unsafe_code)]
+
 use aruna_core::errors::StagingSourceError;
 use aruna_core::events::{LocalFileEvent, LocalFileRefusal};
 use aruna_core::stream::{BackendStream, StreamError};
@@ -692,6 +695,8 @@ fn exchange(left: &Path, right: &Path) -> Result<(), PlaceError> {
 #[cfg(windows)]
 fn replace_file(target: &Path, replacement: &Path, backup: &Path) -> std::io::Result<()> {
     let (target, replacement, backup) = (wide(target), wide(replacement), wide(backup));
+    // SAFETY: the three names are nul-terminated UTF-16 buffers that live past the call, and
+    // both reserved arguments are null, as `ReplaceFileW` requires.
     let result = unsafe {
         windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
             target.as_ptr(),
@@ -812,6 +817,8 @@ fn place_new(source: &Path, target: &Path) -> Result<(), PlaceError> {
 #[cfg(windows)]
 fn place_new(source: &Path, target: &Path) -> Result<(), PlaceError> {
     let (source, target) = (wide(source), wide(target));
+    // SAFETY: both names are nul-terminated UTF-16 buffers that live past the call, and
+    // `MoveFileExW` keeps no pointer to them once it returns.
     let moved = unsafe {
         windows_sys::Win32::Storage::FileSystem::MoveFileExW(source.as_ptr(), target.as_ptr(), 0)
     };
