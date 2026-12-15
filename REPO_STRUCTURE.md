@@ -272,7 +272,9 @@ crates remain forbidden even as dev-dependencies. The current state:
 - Speed is measured on request with
   `cargo run --release -p aruna --example measure`, which prints
   rates for fixed workloads on real backends in temporary folders. Peak memory
-  is read with `/usr/bin/time -v` around the built binary.
+  is read with `/usr/bin/time -v` around the built binary. The workflow
+  `.github/workflows/measure.yml` runs the example every week and keeps the printed
+  rates as an artifact; it asserts no speed.
 - `domain/core/tests/type_sizes.rs` fixes upper limits for the sizes of `Effect`,
   `Event` and `Effects`; a change may lower them.
 - Full local gate: `just lint`, `just check`, `just test` (see
