@@ -502,4 +502,73 @@ mod tests {
         assert_eq!(response.headers()["access-control-expose-headers"], "etag");
         assert_eq!(response.headers()[VARY], "Accept-Encoding, origin");
     }
+
+    proptest::proptest! {
+        #![proptest_config(crate::tests::seeded(512))]
+
+        // An exact allowed origin matches only itself: another case, a trailing dot, a port,
+        // text added at either end or a shorter value never matches.
+        #[test]
+        fn origins_match_exactly(
+            host in "[a-z][a-z0-9-]{0,10}(\\.[a-z]{2,6}){1,2}",
+            change in 0u8..6,
+            extra in "[a-z0-9.:]{1,6}",
+        ) {
+            let allowed = format!("https://{host}");
+            let candidate = match change {
+                0 => allowed.to_ascii_uppercase(),
+                1 => format!("{allowed}."),
+                2 => format!("{allowed}:8443"),
+                3 => format!("{allowed}{extra}"),
+                4 => format!("{extra}{allowed}"),
+                _ => allowed[..allowed.len() - 1].to_string(),
+            };
+            proptest::prop_assert!(pattern_matches(&allowed, &allowed, false));
+            proptest::prop_assert!(!pattern_matches(&allowed, &candidate, false), "{}", candidate);
+        }
+
+        // `https://*.<domain>` admits a subdomain of the domain and nothing else: not the
+        // domain itself, another scheme, a missing dot or a longer suffix.
+        #[test]
+        fn wildcard_subdomains_only(
+            domain in "[a-z]{1,8}\\.[a-z]{2,4}",
+            label in "[a-z0-9]{1,8}(\\.[a-z0-9]{1,8})?",
+            tail in "\\.[a-z]{2,4}[0-9]",
+        ) {
+            let rule = format!("https://*.{domain}");
+            let admitted = format!("https://{label}.{domain}");
+            proptest::prop_assert!(pattern_matches(&rule, &admitted, false));
+            for refused in [
+                format!("https://{domain}"),
+                format!("http://{label}.{domain}"),
+                format!("https://{label}{domain}"),
+                format!("https://{label}.{domain}{tail}"),
+            ] {
+                proptest::prop_assert!(!pattern_matches(&rule, &refused, false), "{}", refused);
+            }
+        }
+
+        // An allowed header name matches in any case, but never a longer or shorter name.
+        #[test]
+        fn header_names_exact(
+            name in "x-[a-z]{1,10}(-[a-z]{1,8}){0,2}",
+            upper in proptest::prelude::any::<u32>(),
+            extra in "[a-z0-9-]{1,4}",
+        ) {
+            let cased: String = name
+                .chars()
+                .enumerate()
+                .map(|(index, character)| {
+                    if upper & (1 << (index % 32)) != 0 {
+                        character.to_ascii_uppercase()
+                    } else {
+                        character
+                    }
+                })
+                .collect();
+            proptest::prop_assert!(pattern_matches(&name, &cased, true));
+            proptest::prop_assert!(!pattern_matches(&name, &format!("{name}{extra}"), true));
+            proptest::prop_assert!(!pattern_matches(&name, &name[..name.len() - 1], true));
+        }
+    }
 }
