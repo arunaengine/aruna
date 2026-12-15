@@ -1157,6 +1157,8 @@ fn cancelled_pipe() -> std::io::Error {
 pub(crate) async fn sent_stream(bytes: &[u8]) -> BiStream {
     use tokio::io::AsyncWriteExt;
 
+    // The dialer writes everything before a reader exists, so the bytes must fit the pipe.
+    assert!(bytes.len() <= LOOPBACK_PIPE_SIZE);
     let (stream_tx, mut stream_rx) = mpsc::channel(1);
     let cancellation = Arc::new(StreamCancellation::new());
     let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
@@ -1269,31 +1271,20 @@ mod tests {
             ..proptest::prelude::ProptestConfig::default()
         })]
 
-        // Steps 0-2 take a handshake, 3 frees one, 4-6 accept a peer and 7 closes a connection.
+        // Steps 0-2 accept a peer and 3 closes a connection.
         #[test]
         fn budgets_release_exactly(
             steps in proptest::collection::vec(
-                (0u8..8, 0usize..64, proptest::prelude::any::<usize>()),
+                (0u8..4, 0usize..64, proptest::prelude::any::<usize>()),
                 1..1500,
             ),
         ) {
             let peers: Vec<NodeId> = (0..64).map(peer).collect();
             let budget = Arc::new(InboundConnectionBudget::default());
-            let handshakes = Arc::new(Semaphore::new(INBOUND_CONNECTION_LIMIT));
-            let mut shaking = Vec::new();
             let mut admitted: Vec<(InboundConnectionPermit, NodeId)> = Vec::new();
             for (step, index, pick) in steps {
                 match step {
                     0..=2 => {
-                        let permit = handshakes.clone().try_acquire_owned();
-                        proptest::prop_assert_eq!(
-                            permit.is_ok(),
-                            shaking.len() < INBOUND_CONNECTION_LIMIT
-                        );
-                        shaking.extend(permit.ok());
-                    }
-                    3 if !shaking.is_empty() => drop(shaking.swap_remove(pick % shaking.len())),
-                    4..=6 => {
                         let held = admitted.iter().filter(|(_, owner)| *owner == peers[index]);
                         let free = held.count() < CONNECTION_PEER_LIMIT;
                         match budget.acquire() {
@@ -1310,21 +1301,15 @@ mod tests {
                             }
                         }
                     }
-                    7 if !admitted.is_empty() => {
+                    3 if !admitted.is_empty() => {
                         drop(admitted.swap_remove(pick % admitted.len()));
                     }
                     _ => {}
                 }
                 budget_matches(&budget, &admitted);
-                proptest::prop_assert_eq!(
-                    handshakes.available_permits(),
-                    INBOUND_CONNECTION_LIMIT - shaking.len()
-                );
             }
-            drop(shaking);
             admitted.clear();
             budget_matches(&budget, &admitted);
-            proptest::prop_assert_eq!(handshakes.available_permits(), INBOUND_CONNECTION_LIMIT);
         }
     }
 

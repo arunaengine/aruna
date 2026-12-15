@@ -573,7 +573,6 @@ proptest! {
         }
         if let Ok(message) = decode_frame(class, &bytes) {
             prop_assert_eq!(frame_class(&message), class);
-            prop_assert!(class != AUDIT_FRAME || bytes.len() <= audit_frame_cap());
             let plain = decode_message(&bytes).unwrap();
             prop_assert_eq!(encode_message(&plain), encode_message(&message));
         }

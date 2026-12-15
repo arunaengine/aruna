@@ -201,9 +201,18 @@ mod tests {
                     .prop_map(|(variant, rest)| [vec![variant], rest].concat()),
             ],
         ) {
-            // `read_message` decodes the frame body with exactly this call. One decode makes the
-            // encoding canonical, so a second round keeps the bytes.
-            if let Ok(message) = postcard::from_bytes::<NotificationTransportMessage>(&bytes) {
+            // One decode makes the encoding canonical, so a second round keeps the bytes.
+            let length = (bytes.len() as u32).to_be_bytes();
+            let framed = [&length[..], &bytes[..]].concat();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime builds");
+            let read = runtime.block_on(async {
+                let mut stream = sent_stream(&framed).await;
+                read_message(&mut stream).await
+            });
+            if let Ok(message) = read {
                 let encoded = postcard::to_allocvec(&message).unwrap();
                 let decoded = postcard::from_bytes::<NotificationTransportMessage>(&encoded);
                 prop_assert_eq!(postcard::to_allocvec(&decoded.unwrap()).unwrap(), encoded);

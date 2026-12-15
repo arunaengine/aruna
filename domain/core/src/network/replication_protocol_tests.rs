@@ -252,6 +252,7 @@ proptest::proptest! {
             if let Ok(decoded) = VersionReplicationMessage::from_bytes(&input) {
                 let encoded = decoded.to_bytes().unwrap();
                 let again = VersionReplicationMessage::from_bytes(&encoded).unwrap();
+                // Hash maps encode in any order, so the samples keep at most one entry per map.
                 proptest::prop_assert_eq!(again.to_bytes().unwrap(), encoded);
             }
         }

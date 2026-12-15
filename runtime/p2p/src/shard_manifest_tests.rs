@@ -302,7 +302,7 @@ async fn request_limit_exact() {
         Err("shard frame exceeds maximum size".to_string())
     );
     // A body of the full size is read; its unknown variant then fails to decode.
-    let body: Vec<u8> = [0xff].into_iter().chain(1..limit as u8).collect();
+    let body = vec![0xffu8; MAX_REQUEST_SIZE];
     let mut at = sent_stream(&[&limit.to_be_bytes()[..], &body[..]].concat()).await;
     let error = read_frame::<ShardTransportMessage>(&mut at, MAX_REQUEST_SIZE)
         .await
@@ -343,7 +343,8 @@ proptest::proptest! {
                     pages[at].entry_count = counts[choice];
                 }
                 1 => {
-                    let indexes = [0, page_index, page_index + 1, page_index.wrapping_sub(1)];
+                    let next = page_index.wrapping_add(1);
+                    let indexes = [0, page_index, next, page_index.wrapping_sub(1)];
                     pages[at].page_index = indexes.get(choice).copied().unwrap_or(u32::MAX);
                 }
                 2 => pages[at].last = !pages[at].last,
