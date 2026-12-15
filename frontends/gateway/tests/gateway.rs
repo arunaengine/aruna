@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aruna_gateway::settings::Settings;
-use aruna_gateway::{Gateway, router};
+use aruna_gateway::{Gateway, metrics_router, router};
 use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -592,4 +592,55 @@ async fn malformed_decision_skipped() {
         assert_eq!(page.text().await.expect("body"), PAGE);
     }
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+// The exposition answers only on the metrics router. The public router never serves it, for an
+// applet host, an unknown host or an invalid one, and counts each of those requests instead.
+#[tokio::test]
+async fn metrics_absent_public() {
+    let node = Router::new()
+        .route("/edge/v1/hosts/{host}", get(host))
+        .route("/edge/v1/applets/{id}/versions/{version}/file", get(file));
+    let node = serve(Router::new().nest("/api/v1", node)).await;
+    let settings = Settings {
+        edge_key: KEY.to_string(),
+        upstreams: vec![format!("http://{node}")],
+        listen: "127.0.0.1:0".parse().expect("address"),
+        trusted_proxy: None,
+        host_cache: NonZeroUsize::new(16).expect("non-zero"),
+        metrics: Some("127.0.0.1:0".parse().expect("address")),
+    };
+    let gateway = Gateway::new(settings).expect("gateway");
+    let public = format!("http://{}", serve(router(gateway.clone())).await);
+    let scrape = format!("http://{}/metrics", serve(metrics_router(gateway)).await);
+
+    for host in [
+        "pub.apps.test",
+        "unknown.apps.test",
+        "under_score.apps.test",
+    ] {
+        let response = visit(&public, host, "/metrics", &[]).await;
+        assert_ne!(response.status(), StatusCode::OK, "{host}");
+        let body = response.text().await.expect("body");
+        assert!(
+            !body.contains("aruna_gateway_"),
+            "{host} leaked metrics: {body}"
+        );
+    }
+    let page = visit(&public, "pub.apps.test", "/", &[]).await;
+    assert_eq!(page.status(), StatusCode::OK);
+
+    let response = client().get(&scrape).send().await.expect("scrape answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("body");
+    for line in [
+        "aruna_gateway_requests_total{status=\"2xx\",outcome=\"served\"} 1",
+        "aruna_gateway_requests_total{status=\"4xx\",outcome=\"served\"} 1",
+        "aruna_gateway_requests_total{status=\"4xx\",outcome=\"unknown_host\"} 2",
+    ] {
+        assert!(
+            body.lines().any(|row| row == line),
+            "missing {line} in {body}"
+        );
+    }
 }
