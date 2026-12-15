@@ -976,27 +976,34 @@ dashboard in
 | --- | --- | --- |
 | `ArunaNodeDown` | Prometheus has not scraped the node for 5 minutes. | Container state, node log, port `3002` |
 | `ArunaStartupStalled` | The node has not finished startup after 15 minutes. | Startup lines in the log, `GET /readyz` |
-| `ArunaNodeRestarting` | The node started more than 3 times in 30 minutes. | Node log before each start, exit reason of the container |
+| `ArunaNodeRestarting` | The node restarted more than 3 times in 30 minutes. | Node log before each start, exit reason of the container |
 | `ArunaNodeNotReady` | The node finished startup, but one `/readyz` check (label `check`) failed for 5 minutes. | `GET /readyz`, storage errors in the log |
 | `ArunaStorageWorkerDown` | The storage worker stopped: no reads, no writes, `/healthz` fails. | Storage error in the log, then restart the node |
-| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted. | Free disk space, disk health, storage errors in the log |
+| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted, at more than 2 requests per second. | Free disk space, disk health, storage errors in the log |
 | `ArunaFreeSpaceLow` | The volume that holds the database or the blob content (label `volume`) had less than 10% free space for 15 minutes. | Free space or grow the volume |
 | `ArunaRecoveryStalled` | Remote recovery is not converged and made no progress for 10 minutes. | Peer reachability, `startup.recovery.degraded` events; do not restart only because peers are down |
 | `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
 | `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |
 | `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age" |
 | `ArunaQueueProbeDown` | The queue depth probe fails, so the backlog alerts are blind. | Storage worker, ops listener; panel "Document Sync Outbox Probe" |
-| `ArunaQueueProbeStale` | The queue probe reports success but has not refreshed for 5 minutes. | Queue lag sampler in the log; restart the node if it stopped |
-| `ArunaDeadLettersGrowing` | Materialization jobs parked after repeated failures keep growing for hours. | Materialization errors in the log |
+| `ArunaQueueProbeStale` | The queue probe reports success but has not refreshed for 10 minutes. | Queue lag sampler in the log; restart the node if it stopped |
+| `ArunaDeadLettersGrowing` | The number of materialization jobs parked after repeated failures rose in the last 2 hours and in the 2 hours before, for an hour. One stuck job does not fire it. | Materialization errors in the log |
 | `ArunaServerErrors` | More than 5% of requests on one interface got a 5xx other than 503 for 10 minutes. | Panel "Responses by Interface and Code", request errors in the log |
 | `ArunaS3ReadsSlow` | The 95th percentile of S3 list, head and get requests stayed above 2.5 seconds for 15 minutes. | Panel "p95 Latency by Interface and Operation", storage errors, peer reachability |
 
 `ArunaNodeRestarting` counts only starts that Prometheus scraped, so a node that stops before its
-first scrape is caught by `ArunaNodeDown` instead. `ArunaFreeSpaceLow` reads the local mount that
-holds `DATABASE_DIR` or `CONTENT_DIR`. The node does not list NFS, CIFS or tmpfs mounts, so a
-directory on one of them reports the next local mount above it; watch such a volume with a host
-exporter. Peer connections, certificate expiry, quotas, and SMB, NFS and applet gateway requests
-have no node metric. Watch them through your container platform or a host exporter.
+first scrape is caught by `ArunaNodeDown` instead. Every 10 seconds the node asks the file system
+that holds `DATABASE_DIR` and the one that holds `CONTENT_DIR` for their space, network mounts and
+links included. A path whose space cannot be read has no series, so `ArunaFreeSpaceLow` stays
+silent for it. `CRAQLE_STORAGE_PATH`, `DOCUMENT_SYNC_STORAGE_PATH` and `SPOOL_PATH` may lie on other
+volumes, and `CONTENT_DIR` is reported even when blobs live in another backend; watch those volumes
+with a host exporter.
+
+One fault can raise several alerts. Stuck storage fails the `storage` and `sync` readiness checks
+and the probe of every queue, and two data paths on one volume fire `ArunaFreeSpaceLow` twice.
+Group alerts by `instance` in Alertmanager. Outbound peer connections, certificate expiry, quotas
+and applet gateway requests have no node metric. Watch them through your container platform or a
+host exporter.
 
 Set `LOG_FORMAT=json`
 and `RUST_LOG` (`info` by default) for log shippers, and `OTEL_EXPORTER_OTLP_ENDPOINT` for
