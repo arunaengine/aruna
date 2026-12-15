@@ -23,6 +23,8 @@ pub const CACHED_LIMIT: u32 = 64 * 1024;
 /// Reply cache bytes the sessions of one host may reserve together. A session past it drops
 /// the oldest sessions of its host instead of being refused; their clients create new ones.
 pub const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+/// Client records one host may hold; a host has about one per network namespace that mounts.
+pub const CLIENT_LIMIT: usize = 32;
 /// RFC 8881 `EXCHGID4_FLAG_*` values this server sets.
 pub const CONFIRMED_FLAG: u32 = 0x8000_0000;
 pub const NON_PNFS_FLAG: u32 = 0x0001_0000;
@@ -67,7 +69,8 @@ impl SessionTable {
     }
 
     /// EXCHANGE_ID: finds or records the client of `owner` on the sending host. A changed
-    /// verifier is a client restart and starts a new unconfirmed record.
+    /// verifier is a client restart and starts a new unconfirmed record. A host at
+    /// CLIENT_LIMIT records loses its oldest unconfirmed one, or waits when all are confirmed.
     pub fn exchange(
         &mut self,
         sender: Sender<'_>,
@@ -96,6 +99,9 @@ impl SessionTable {
                 let stale = existing.client_id;
                 self.clients.remove(&stale);
             }
+        }
+        if !self.client_room(sender.host_id) {
+            return Err(NfsStat4::Delay);
         }
         let client_id = self.new_client_id();
         let client = Client {
@@ -225,6 +231,34 @@ impl SessionTable {
             .collect();
         for id in &dropped {
             self.remove_session(id);
+        }
+    }
+
+    /// Whether the host of a new client record has room, after dropping its oldest unconfirmed
+    /// record when it holds CLIENT_LIMIT.
+    fn client_room(&mut self, host_id: Ulid) -> bool {
+        let mut held = 0;
+        let mut oldest: Option<(Instant, u64)> = None;
+        for client in self
+            .clients
+            .values()
+            .filter(|client| client.host_id == host_id)
+        {
+            held += 1;
+            let age = (client.renewed, client.client_id);
+            if !client.confirmed && oldest.is_none_or(|first| age < first) {
+                oldest = Some(age);
+            }
+        }
+        if held < CLIENT_LIMIT {
+            return true;
+        }
+        match oldest {
+            Some((_, client_id)) => {
+                self.drop_client(client_id);
+                true
+            }
+            None => false,
         }
     }
 

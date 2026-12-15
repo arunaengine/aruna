@@ -347,6 +347,49 @@ async fn budget_drops_oldest() {
     }
 }
 
+// A host holds CLIENT_LIMIT client records. One more drops its oldest unconfirmed record, and
+// once every record is confirmed a new owner waits with DELAY while a known one is served.
+#[tokio::test]
+async fn clients_capped() {
+    let now = Instant::now();
+    let mut table = SessionTable::new(1);
+    let caller = principal();
+    let mut records = Vec::new();
+    for number in 0..=CLIENT_LIMIT {
+        let exchange = table
+            .exchange(sender(&caller, 1), owner(number), [1; 8], now)
+            .expect("room for a record");
+        records.push((exchange.client_id, exchange.sequence));
+    }
+    assert!(
+        table.client(records[0].0).is_none(),
+        "the oldest record left"
+    );
+    assert!(table.client(records[1].0).is_some());
+    for (number, &(client_id, sequence)) in records.iter().enumerate().skip(1) {
+        let request = CreateRequest {
+            session_id: session(number),
+            ..create(client_id, sequence)
+        };
+        table
+            .create_session(sender(&caller, 1), request, now)
+            .expect("confirm");
+    }
+    let refused = table.exchange(sender(&caller, 1), owner(CLIENT_LIMIT + 1), [1; 8], now);
+    assert_eq!(refused.unwrap_err(), NfsStat4::Delay);
+    let known = table
+        .exchange(sender(&caller, 1), owner(1), [1; 8], now)
+        .expect("a known record");
+    assert_eq!((known.client_id, known.confirmed), (records[1].0, true));
+    let stranger = Sender {
+        host_id: Ulid::from_parts(9, 2),
+        connection: 5,
+        principal: &caller,
+    };
+    let elsewhere = table.exchange(stranger, owner(0), [1; 8], now);
+    assert!(elsewhere.is_ok(), "another host has its own limit");
+}
+
 fn proposed() -> impl Strategy<Value = ChannelAttributes> {
     let edge = || prop_oneof![0u32..80, (u32::MAX - 8)..=u32::MAX, any::<u32>()];
     (edge(), edge(), edge(), edge(), edge(), edge()).prop_map(
@@ -452,6 +495,30 @@ proptest! {
             clients[client] = (client_id, sequence.wrapping_add(1), Some(session(index)));
             for live in clients.iter().filter_map(|(_, _, live)| *live) {
                 prop_assert_eq!(table.bind(sender(&caller, 1), &live), Ok(()));
+            }
+        }
+    }
+
+    // Fewer than CLIENT_LIMIT clients of one host that confirm each record before their next
+    // EXCHANGE_ID are never refused, restarts with a new verifier included.
+    #[test]
+    fn clients_keep_room(steps in vec((0..CLIENT_LIMIT - 1, any::<bool>()), 1..64)) {
+        let now = Instant::now();
+        let mut table = SessionTable::new(1);
+        let caller = principal();
+        let mut verifiers = vec![0u8; CLIENT_LIMIT - 1];
+        for (index, (number, restart)) in steps.into_iter().enumerate() {
+            verifiers[number] += u8::from(restart);
+            let verifier = [verifiers[number]; 8];
+            let exchange = table.exchange(sender(&caller, 1), owner(number), verifier, now);
+            prop_assert!(exchange.is_ok(), "client {} was refused", number);
+            let exchange = exchange.expect("checked above");
+            if !exchange.confirmed {
+                let request = CreateRequest {
+                    session_id: session(index),
+                    ..create(exchange.client_id, exchange.sequence)
+                };
+                prop_assert!(table.create_session(sender(&caller, 1), request, now).is_ok());
             }
         }
     }
