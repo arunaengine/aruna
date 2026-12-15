@@ -578,8 +578,8 @@ impl VolumeMetrics {
         let Some(paths) = self.paths.get() else {
             return;
         };
-        for (volume, path) in paths {
-            let labels = VolumeLabels { volume: *volume };
+        for &(volume, ref path) in paths {
+            let labels = VolumeLabels { volume };
             match read(path.as_path()) {
                 Some(space) => {
                     self.available
