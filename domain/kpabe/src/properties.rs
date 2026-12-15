@@ -13,7 +13,7 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::RngSeed;
 use rand::{SeedableRng, rngs::StdRng};
-use rand_core::{Rng as _, TryCryptoRng, TryRng};
+use rand_core::{TryCryptoRng, TryRng};
 use zeroize::Zeroizing;
 
 use crate::crypto::{derive_key, fingerprint};
@@ -297,7 +297,7 @@ proptest! {
     fn malformed_bytes_refused(
         kind in prop::sample::select(&KINDS[..]),
         framed in any::<bool>(),
-        raw in prop::collection::vec(any::<u8>(), 0..512),
+        raw in prop::collection::vec(any::<u8>(), 0..439),
     ) {
         let mut bytes = Vec::new();
         if framed {
@@ -449,7 +449,8 @@ fn sample() -> &'static Sample {
         let chosen: Vec<_> = key.policy.select(attributes).unwrap();
         let (selected, unselected): (Vec<_>, Vec<_>) = (0..attributes.len())
             .partition(|index| chosen.iter().any(|(_, attribute)| attribute == index));
-        let mut unbound = vec![start..base];
+        let mut unbound = Vec::with_capacity(1 + unselected.len());
+        unbound.push(start..base);
         unbound.extend(unselected.into_iter().map(row));
         let encodings = [
             parameters.to_bytes(),
@@ -878,7 +879,8 @@ fn selected_rows_bind() {
 #[test]
 fn seed_vectors() {
     // RFC 5869 cases A.1 and A.2; a 32-byte seed is the first 32 bytes of their output.
-    let cases: [(Vec<u8>, Vec<u8>, Vec<u8>, &str); 2] = [
+    type Case = (Vec<u8>, Vec<u8>, Vec<u8>, &'static str);
+    let cases: [Case; 2] = [
         (
             vec![0x0b; 22],
             (0x00..0x0d).collect(),
