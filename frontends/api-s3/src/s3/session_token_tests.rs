@@ -91,6 +91,24 @@ fn presigned_token_refused() {
 }
 
 #[test]
+fn legacy_expiry_capped() {
+    // A Signature Version 2 presigned URL lives at most as long as a Version 4 one may.
+    let now = 1_800_000_000;
+    let cap = u64::from(S3Config::default().presigned_url_max_expires_secs);
+    let query = |expires: u64| {
+        let uri = format!("/bucket/key?AWSAccessKeyId=KEY&Signature=00&Expires={expires}");
+        uri.parse::<Uri>().unwrap()
+    };
+    assert!(expiry_beyond_cap(&query(now + 365 * 24 * 3_600), now));
+    assert!(!expiry_beyond_cap(&query(now + 3_600), now));
+    assert!(!expiry_beyond_cap(&query(now + cap), now));
+    assert!(expiry_beyond_cap(&query(now + cap + 1), now));
+    // A query without a Version 2 signature is left to the other checks.
+    let unsigned = Uri::from_static("/bucket/key?Expires=4000000000");
+    assert!(!expiry_beyond_cap(&unsigned, now));
+}
+
+#[test]
 fn session_tokens_preserved() {
     let plain = Uri::from_static("/bucket/key");
     assert!(!header_token_refused(&headers(SIGNED, &[CANARY]), &plain));

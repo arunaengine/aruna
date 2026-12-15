@@ -271,7 +271,8 @@ async fn withdraw_pid(
     )
     .await?;
     let status = PersistentIdRequest::Status;
-    let existing = pid_request(&ctx, state.get_realm_id(), document_id, status, None)
+    let caller = (None, Some(auth.clone()));
+    let existing = pid_request(&ctx, state.get_realm_id(), document_id, status, caller)
         .await
         .and_then(outcome_status)
         .map_err(ServerError::from)?
@@ -285,7 +286,8 @@ async fn withdraw_pid(
         withdrawn_at_ms: unix_timestamp_millis(),
     };
     let token = forwarded_auth_token(bearer_token)?;
-    let (mapping, _) = pid_request(&ctx, state.get_realm_id(), document_id, request, token)
+    let caller = (token, None);
+    let (mapping, _) = pid_request(&ctx, state.get_realm_id(), document_id, request, caller)
         .await
         .and_then(outcome_mapping)
         .map_err(ServerError::from)?;
@@ -337,7 +339,8 @@ async fn resolve_profile_pid(
     description = r#"Returns the one stored automatic w3id record for a document as a typed list.
 
 **Authentication**: optional bearer token; a public record may be read anonymously, a private one
-needs READ on the document's frozen permission path and answers 404 anonymously.
+needs READ on the document's frozen permission path, or the WRITE on
+`/{realm}/admin/pids/{document_id}` a withdrawal needs, and answers 404 anonymously.
 
 **Behavior**
 - The stored mapping is authoritative for the `requested`, `processing`, `active`, `failed`,
@@ -389,18 +392,18 @@ pub(crate) async fn list_persistent_ids(
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
     let status = PersistentIdRequest::Status;
-    let routed = pid_request(&ctx, state.get_realm_id(), document_id, status, None)
+    let caller = (None, auth.clone());
+    let routed = pid_request(&ctx, state.get_realm_id(), document_id, status, caller)
         .await
         .and_then(outcome_status);
+    // The authority shows a stored mapping only to a caller who may see it; the record decides
+    // whether anyone may learn of a document without one.
     match routed {
-        Ok(Some(mapping)) => {
-            require_status_visibility(&state, auth.as_ref(), Some(&mapping), record.as_ref())
-                .await?;
-            Ok(Json(vec![status_view(&mapping)]))
-        }
+        Ok(Some(mapping)) => Ok(Json(vec![status_view(&mapping)])),
+        Err(MetadataApiError::Forbidden) => Err(ServerError::Forbidden),
         Ok(None) => {
             let record = record.as_ref().ok_or(ServerError::NotFound)?;
-            require_status_visibility(&state, auth.as_ref(), None, Some(record)).await?;
+            require_status_visibility(&state, auth.as_ref(), record).await?;
             Ok(Json(vec![synthetic_status_view(
                 document_id,
                 None,
@@ -409,7 +412,7 @@ pub(crate) async fn list_persistent_ids(
         }
         Err(_) => {
             let record = record.as_ref().ok_or(ServerError::NotFound)?;
-            require_status_visibility(&state, auth.as_ref(), None, Some(record)).await?;
+            require_status_visibility(&state, auth.as_ref(), record).await?;
             Ok(Json(vec![synthetic_status_view(
                 document_id,
                 None,
@@ -698,7 +701,8 @@ async fn document_landing(
     let ctx = state.get_ctx();
     let pid = MetadataRegistryRecord::graph_iri_for(document_id);
     let request = PersistentIdRequest::Resolve { pid };
-    let resolved = pid_request(&ctx, state.get_realm_id(), document_id, request, None)
+    let anonymous = (None, None);
+    let resolved = pid_request(&ctx, state.get_realm_id(), document_id, request, anonymous)
         .await
         .and_then(outcome_resolution);
     if matches!(resolved, Ok(PersistentIdResolution::Redirect)) {
@@ -733,7 +737,7 @@ async fn profile_landing(
         state.get_realm_id(),
         document_id,
         request,
-        None,
+        (None, None),
     )
     .await
     .and_then(outcome_resolution);
@@ -815,25 +819,19 @@ fn validated_withdrawal_reason(request: &WithdrawPersistentRequest) -> ServerRes
     Ok(reason.to_string())
 }
 
+/// Whether the caller may learn that a document without a readable mapping exists.
 async fn require_status_visibility(
     state: &ServerState,
     auth: Option<&AuthContext>,
-    mapping: Option<&PersistentIdMapping>,
-    record: Option<&MetadataRegistryRecord>,
+    record: &MetadataRegistryRecord,
 ) -> ServerResult<()> {
-    let public = record
-        .map(|record| record.public)
-        .or_else(|| mapping.and_then(|mapping| mapping.public));
-    if public == Some(true) {
+    if record.public {
         return Ok(());
     }
     let Some(auth) = auth else {
         return Err(ServerError::NotFound);
     };
-    let path = mapping
-        .and_then(|mapping| mapping.permission_path.clone())
-        .or_else(|| record.map(|record| record.permission_path.clone()))
-        .unwrap_or_else(|| format!("/{}/admin/pids/**", state.get_realm_id()));
+    let path = record.permission_path.clone();
     ensure_permission(state, auth, path, Permission::READ).await
 }
 
@@ -904,16 +902,16 @@ fn synthetic_status_view(
     }
 }
 
-/// Runs one PID request on the document's authority.
+/// Runs one PID request on the document's authority with the caller's token or identity.
 async fn pid_request(
     ctx: &DriverContext,
     realm_id: RealmId,
     document_id: Ulid,
     request: PersistentIdRequest,
-    token: Option<AuthToken>,
+    caller: (Option<AuthToken>, Option<AuthContext>),
 ) -> Result<PersistentIdOutcome, MetadataApiError> {
     let node = (realm_id, ctx.node_and_realm().map(|(node_id, _)| node_id));
-    let route = PidRouteOperation::new(node, document_id, request, (token, None));
+    let route = PidRouteOperation::new(node, document_id, request, caller);
     drive(route, ctx).await
 }
 

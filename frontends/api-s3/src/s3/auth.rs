@@ -55,6 +55,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderMap, Uri};
 use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{S3Auth, SecretKey};
+use s3s::config::S3Config;
 use s3s::path::S3Path;
 use s3s::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
@@ -505,6 +506,27 @@ fn authorization_key(headers: &HeaderMap) -> Option<&str> {
         return None;
     }
     credential.split('/').next()
+}
+
+/// Whether a Signature Version 2 presigned query expires later than a Version 4 one may live;
+/// s3s only checks that a Version 2 query has not expired yet.
+pub(crate) fn legacy_expiry_refused(uri: &Uri) -> bool {
+    expiry_beyond_cap(uri, aruna_clock::unix_timestamp_secs())
+}
+
+fn expiry_beyond_cap(uri: &Uri, now: u64) -> bool {
+    let query: Vec<_> =
+        url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).collect();
+    if !query.iter().any(|(name, _)| name == "Signature") {
+        return false;
+    }
+    // The service runs on the default s3s config, so its Version 4 limit is this one.
+    let cap = u64::from(S3Config::default().presigned_url_max_expires_secs);
+    query
+        .iter()
+        .filter(|(name, _)| name == "Expires")
+        .filter_map(|(_, value)| value.parse::<u64>().ok())
+        .any(|expires| expires > now.saturating_add(cap))
 }
 
 /// Refuses unsupported long-lived token authentication before s3s logs canonical strings.

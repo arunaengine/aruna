@@ -8,7 +8,7 @@ use aruna_core::structs::storage::format::StoredFormat;
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -19,6 +19,8 @@ use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, BlobVersion, BucketInfo};
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
+use aruna_ops_identity::auth::error::ArunaBearerError;
 use ulid::Ulid;
 
 use super::{
@@ -756,6 +758,10 @@ fn device_operation(
     IncomingBaoOperation::new(peer, local_node, test_realm(), Ulid::from(9u128), request)
 }
 
+fn owner_status(answer: Result<bool, ArunaBearerError>) -> IoResult {
+    IoResult::Child(ChildOutcome::new(answer))
+}
+
 // A device is a realm member without internal trust: it is admitted, and the
 // serve is authorized as the owner its realm config names.
 #[test]
@@ -766,12 +772,40 @@ fn serves_device_owner() {
     let mut operation = device_operation(local_node, peer, owner);
 
     operation.first().unwrap();
-    let turn = operation.next(row(Some(device_realm_value(peer, owner))));
+    let asked = operation.next(row(Some(device_realm_value(peer, owner))));
+    let status = IoCall::child(AccountDeactivatedOperation::new(&owner));
+    assert_eq!(asked, Ok(Next::Call(status)));
+    let turn = operation.next(owner_status(Ok(false)));
 
     assert!(matches!(&turn, Ok(Next::Call(IoCall::Read(_)))));
     assert_eq!(operation.request.auth_context.user_id, owner);
     // A device is never a placement destination, so nothing governed lands.
     assert_eq!(operation.peer_placement, None);
+}
+
+// A device reads for its owner only while the account is active; a failed status read is a
+// backend failure, never a denial.
+#[test]
+fn refuses_deactivated_owner() {
+    let local_node = node_from_seed(1);
+    let peer = node_from_seed(2);
+    let owner = UserId::new(Ulid::from(11u128), test_realm());
+    let answers = [
+        (Ok(true), BaoReadRefusal::ReadDenied),
+        (
+            Err(ArunaBearerError::RevocationUnavailable),
+            BaoReadRefusal::BackendFailure,
+        ),
+    ];
+    for (answer, refusal) in answers {
+        let mut operation = device_operation(local_node, peer, owner);
+        operation.first().unwrap();
+        operation
+            .next(row(Some(device_realm_value(peer, owner))))
+            .unwrap();
+        let turn = operation.next(owner_status(answer));
+        assert_eq!(refusal_from(&turn), refusal);
+    }
 }
 
 #[test]
