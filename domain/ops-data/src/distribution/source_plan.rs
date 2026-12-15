@@ -5,7 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, StagingSourceEffect};
-use aruna_core::errors::SourceResolutionError;
+use aruna_core::errors::{ConversionError, SourceResolutionError};
 #[cfg(test)]
 use aruna_core::events::Event;
 use aruna_core::events::{BlobEvent, StagingSourceEvent};
@@ -63,13 +63,15 @@ pub struct Plan {
 }
 
 #[derive(Debug, Error, PartialEq)]
-#[error("the keep plan could not be read: {0}")]
-pub struct PlanError(String);
-
-impl From<IoError> for PlanError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum PlanError {
+    #[error("the keep plan could not be read: {0}")]
+    Io(#[from] IoError),
+    #[error("the keep plan could not be read: {0}")]
+    Conversion(#[from] ConversionError),
+    #[error("the keep plan could not be read: no binding was read")]
+    NoBinding,
+    #[error("the keep plan could not be read: no version was read")]
+    NoVersion,
 }
 
 /// Reads the version and this member's strategy; outputs `None` when nothing is to be kept.
@@ -99,11 +101,7 @@ impl Operation for KeepPlanOperation {
     fn first(&mut self) -> PlanNext {
         let keep = &self.keep;
         let key = VersionKey::new(&keep.bucket, &keep.key, keep.version_id).to_bytes();
-        self.read(
-            PlanState::Version,
-            BLOB_VERSIONS_KEYSPACE,
-            key.map_err(plan_fault)?,
-        )
+        self.read(PlanState::Version, BLOB_VERSIONS_KEYSPACE, key?)
     }
 
     fn next(&mut self, result: IoResult) -> PlanNext {
@@ -134,7 +132,7 @@ impl KeepPlanOperation {
                 let Some(value) = value else {
                     return nothing;
                 };
-                let version = BlobVersion::from_bytes(&value).map_err(plan_fault)?;
+                let version = BlobVersion::from_bytes(&value)?;
                 let BlobVersionState::Reference { source, .. } = &version.state else {
                     return nothing;
                 };
@@ -164,10 +162,9 @@ impl KeepPlanOperation {
                 self.read(PlanState::Encryption, BUCKET_ENCRYPTION_KEYSPACE, bucket)
             }
             PlanState::Encryption => {
-                let encryption =
-                    BucketEncryption::from_row(value.as_deref()).map_err(plan_fault)?;
+                let encryption = BucketEncryption::from_row(value.as_deref())?;
                 let binding = self.binding.as_ref();
-                let set_id = binding.ok_or(plan_fault("no binding was read"))?.set_id;
+                let set_id = binding.ok_or(PlanError::NoBinding)?.set_id;
                 if encryption.active_key().is_some() {
                     return nothing;
                 }
@@ -178,15 +175,9 @@ impl KeepPlanOperation {
                 let Some(value) = value else {
                     return nothing;
                 };
-                let view = DistributionView::from_bytes(&value).map_err(plan_fault)?;
-                let binding = self
-                    .binding
-                    .take()
-                    .ok_or(plan_fault("no binding was read"))?;
-                let version = self
-                    .version
-                    .take()
-                    .ok_or(plan_fault("no version was read"))?;
+                let view = DistributionView::from_bytes(&value)?;
+                let binding = self.binding.take().ok_or(PlanError::NoBinding)?;
+                let version = self.version.take().ok_or(PlanError::NoVersion)?;
                 let (version, identity) = version;
                 Ok(Next::Done(plan(
                     &self.keep, &view, &binding, version, identity,
@@ -355,10 +346,6 @@ impl SpoolSourceOperation {
     }
 }
 
-fn plan_fault(error: impl std::fmt::Display) -> PlanError {
-    PlanError(error.to_string())
-}
-
 /// The plan of a member that keeps what a read through it served, if its strategy keeps it.
 fn plan(
     keep: &SourceKeep,
@@ -435,11 +422,17 @@ mod tests {
     fn failures_fail() {
         let mut operation = KeepPlanOperation::new(keep());
         operation.first().unwrap();
-        assert!(operation.next(IoResult::Done).is_err());
+        assert!(matches!(
+            operation.next(IoResult::Done),
+            Err(PlanError::Io(IoError::Unexpected { .. }))
+        ));
         let mut operation = KeepPlanOperation::new(keep());
         operation.first().unwrap();
         let garbage = IoResult::Values(vec![Some(vec![0xFF].into())]);
-        assert!(operation.next(garbage).is_err());
+        assert!(matches!(
+            operation.next(garbage),
+            Err(PlanError::Conversion(_))
+        ));
     }
 
     fn metadata(length: u64) -> SourceMetadata {
