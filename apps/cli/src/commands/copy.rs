@@ -356,16 +356,24 @@ fn check_targets(
     remote_files: &[RemoteFile],
     local_files: &[sync::LocalFile],
 ) -> Result<(), CliError> {
-    let unsafe_keys: Vec<&str> = remote_files
+    let (devices, unsafe_keys): (Vec<&str>, Vec<&str>) = remote_files
         .iter()
         .map(|file| file.path.as_str())
         .filter(|path| !sync::is_safe_key(path))
-        .collect();
+        .partition(|path| cfg!(windows) && sync::names_device(path));
     if !unsafe_keys.is_empty() {
         return Err(CliError::usage(format!(
             "these keys cannot be saved below {}: {}",
             root.display(),
             unsafe_keys.join(", ")
+        )));
+    }
+    if !devices.is_empty() {
+        return Err(CliError::usage(format!(
+            "these keys cannot be saved below {} because a part names a Windows device such as \
+             CON or NUL: {}",
+            root.display(),
+            devices.join(", ")
         )));
     }
     let paths = remote_files.iter().map(|file| file.path.as_str());
@@ -448,23 +456,29 @@ mod tests {
 
     #[test]
     fn lists_device_targets() {
-        // A sync download names Windows device keys as unsavable there; Unix saves them.
-        let remote_files = [RemoteFile {
-            path: "data/aux.csv".into(),
+        // A sync download names Windows device keys and the reason there; Unix saves them.
+        let file = |path: &str| RemoteFile {
+            path: path.into(),
             size: 1,
             blake3: None,
-        }];
-        let result = check_targets(Path::new("root"), &remote_files, &[]);
+        };
+        let result = check_targets(Path::new("root"), &[file("data/aux.csv")], &[]);
         match cfg!(windows) {
             true => {
                 let error = result.unwrap_err().to_string();
-                assert!(
-                    error.contains("cannot be saved below root: data/aux.csv"),
-                    "{error}"
-                );
+                let reason = "because a part names a Windows device such as CON or NUL";
+                let expected = format!("cannot be saved below root {reason}: data/aux.csv");
+                assert!(error.ends_with(&expected), "{error}");
             }
             false => assert!(result.is_ok()),
         }
+        // Keys that leave the folder keep their message everywhere and are reported first.
+        let mixed = [file("data/aux.csv"), file("../x")];
+        let error = check_targets(Path::new("root"), &mixed, &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "these keys cannot be saved below root: ../x"
+        );
     }
 
     #[test]

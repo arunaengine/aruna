@@ -251,8 +251,10 @@ fn finds_device_names() {
     ] {
         assert!(names_device(key), "{key}");
     }
+    // Microsoft's naming page lists COM1 to COM9 and LPT1 to LPT9 only, so COM0 and LPT0 are valid.
     for key in [
         "COM10",
+        "COM0",
         "LPT0",
         "COM",
         "CONSOLE",
