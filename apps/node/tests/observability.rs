@@ -1253,13 +1253,13 @@ async fn gate_survives_outage() -> TestResult<()> {
         "{scrape}"
     );
 
-    // The real binary sets its start time and reports its volumes; the readiness
-    // gauges follow /readyz within one sampling interval.
+    // The real binary sets its start time and reports its volumes. Only a sample taken
+    // on the ready node sets the startup gauge; storage already passed before.
     let scrape = node
         .wait_body(
             "/metrics",
             StatusCode::OK,
-            "aruna_readiness_check{check=\"storage\"} 1",
+            "aruna_readiness_check{check=\"startup\"} 1",
         )
         .await;
     assert!(
@@ -1267,9 +1267,17 @@ async fn gate_survives_outage() -> TestResult<()> {
         "start time not set: {scrape}"
     );
     assert!(
-        scrape.contains("aruna_readiness_check{check=\"startup\"} 1"),
+        scrape.contains("aruna_readiness_check{check=\"storage\"} 1"),
         "{scrape}"
     );
+    // A volume read sets the database volume before the content volume.
+    let scrape = node
+        .wait_body(
+            "/metrics",
+            StatusCode::OK,
+            "aruna_volume_size_bytes{volume=\"content\"}",
+        )
+        .await;
     for volume in ["database", "content"] {
         assert!(
             gauge_value(
