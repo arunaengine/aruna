@@ -11,6 +11,9 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use parking_lot::Mutex;
+use proptest::prelude::{ProptestConfig, Strategy, any};
+use proptest::sample::Index;
+use proptest::test_runner::RngSeed;
 use tokio::sync::broadcast;
 use ulid::Ulid;
 
@@ -724,5 +727,73 @@ impl NfsBackend for MockBackend {
 
     fn revocations(&self) -> broadcast::Receiver<Revocation> {
         self.events.subscribe()
+    }
+}
+
+/// A proptest configuration with a fixed seed that writes no regression files.
+pub fn seeded(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x5eed_2049),
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(cases)
+    }
+}
+
+/// A runtime for property runs, which drive the async engine from synchronous cases.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+}
+
+/// One change a property case makes to a valid XDR message.
+#[derive(Clone, Debug)]
+pub enum Mutation {
+    /// XORs one byte with a nonzero mask.
+    Flip(Index, u8),
+    /// Drops at least the last byte.
+    Truncate(Index),
+    Extend(Vec<u8>),
+    /// Sets one aligned word, where every XDR length and count sits, to a boundary value.
+    Word(Index, Index),
+}
+
+pub fn mutation() -> impl Strategy<Value = Mutation> {
+    proptest::prop_oneof![
+        (any::<Index>(), 1..=u8::MAX).prop_map(|(at, mask)| Mutation::Flip(at, mask)),
+        any::<Index>().prop_map(Mutation::Truncate),
+        proptest::collection::vec(any::<u8>(), 1..24).prop_map(Mutation::Extend),
+        (any::<Index>(), any::<Index>()).prop_map(|(word, kind)| Mutation::Word(word, kind)),
+    ]
+}
+
+impl Mutation {
+    /// The changed copy of `message`. `Word` sets a word to 0, 1, its value +-1, the number
+    /// of bytes after it, one more, or u32::MAX.
+    pub fn apply(&self, message: &[u8]) -> Bytes {
+        let mut out = message.to_vec();
+        match self {
+            Self::Flip(at, mask) => out[at.index(message.len())] ^= mask,
+            Self::Truncate(at) => out.truncate(at.index(message.len())),
+            Self::Extend(tail) => out.extend_from_slice(tail),
+            Self::Word(word, kind) if message.len() >= 4 => {
+                let at = 4 * word.index(message.len() / 4);
+                let value = u32::from_be_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
+                let rest = (message.len() - at - 4) as u32;
+                let choices = [
+                    0,
+                    1,
+                    value.wrapping_sub(1),
+                    value.wrapping_add(1),
+                    rest,
+                    rest + 1,
+                    u32::MAX,
+                ];
+                out[at..at + 4].copy_from_slice(&choices[kind.index(choices.len())].to_be_bytes());
+            }
+            Self::Word(..) => {}
+        }
+        Bytes::from(out)
     }
 }
