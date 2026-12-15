@@ -2,10 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{
-    DATA_PREFIX, DrsError, ObjectRef, RequestedObjectId, ResolveOutcome, ResolvedObject,
-    resolve_content_hash, resolve_local,
-};
+use super::local::{resolve_content_hash, resolve_local};
+use super::{DATA_PREFIX, DrsError, ObjectRef, RequestedObjectId, ResolveOutcome, ResolvedObject};
 use crate::server::state::{RestInterfaceRuntime, ServerState};
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::bucket_read::GetBucketOperation;
