@@ -1273,6 +1273,7 @@ fn template(harness: &mut Harness, choice: usize, stateid: &Stateid, handle: &[u
         3 => harness
             .ops()
             .putfh(&root)
+            .plain(NfsOp4::Savefh)
             .rename("data", "moved")
             .lookup("moved"),
         4 => harness
@@ -1290,8 +1291,8 @@ fn template(harness: &mut Harness, choice: usize, stateid: &Stateid, handle: &[u
     }
 }
 
-// Before EXCHANGE_ID and CREATE_SESSION, even with another host's session, a COMPOUND fails
-// at its first operation without a backend call, unless it is one EXCHANGE_ID alone.
+// Before EXCHANGE_ID and CREATE_SESSION a COMPOUND fails at its first operation without a
+// backend call: SEQUENCE is BADSESSION, even for another host, a session operation NOT_IN_SESSION.
 #[test]
 fn presession_compound_refused() {
     let runtime = runtime();
@@ -1313,18 +1314,37 @@ fn presession_compound_refused() {
             }
             let alone = ops.count == 1 && operations[0].0 == NfsOp4::ExchangeId.code();
             let body = ops.body();
+            // The first arguments start after the empty tag, the minor version, count and code.
+            let decoded = arguments::decode(operations[0].0, &mut XdrReader::new(body.slice(16..)));
+            let expected = match decoded {
+                _ if borrowed => Some(NfsStat4::BadSession),
+                Err(status) => Some(status),
+                Ok(Operation::Sequence(_)) => Some(NfsStat4::BadSession),
+                Ok(
+                    Operation::ExchangeId(_)
+                    | Operation::CreateSession(_)
+                    | Operation::DestroySession(_)
+                    | Operation::BindConnection { .. }
+                    | Operation::DestroyClientid(_),
+                ) => None,
+                Ok(_) => Some(NfsStat4::NotInSession),
+            };
             let outcome = harness
                 .engine
                 .compound(&stranger(), principal(), body, true, harness.now)
                 .await;
             let result = reply(outcome);
-            if !alone {
-                prop_assert_ne!(result.status, 0);
-                prop_assert_eq!(result.count, 1);
+            match expected {
+                Some(status) => {
+                    prop_assert_eq!((result.status, result.count), (status.code(), 1));
+                }
+                None if !alone => {
+                    prop_assert_ne!(result.status, 0);
+                    prop_assert_eq!(result.count, 1);
+                }
+                None => {}
             }
-            let state = harness.backend.state.lock();
-            let untouched = state.creates == 0 && state.writes == 0 && state.closes == 0;
-            prop_assert!(untouched && state.created.is_empty());
+            prop_assert_eq!(harness.backend.state.lock().calls, 0);
             Ok::<(), TestCaseError>(())
         })
     });

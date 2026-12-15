@@ -61,6 +61,8 @@ pub struct MockState {
     pub writes: usize,
     pub creates: usize,
     pub closes: usize,
+    /// Calls of any backend method, for tests that require none.
+    pub calls: usize,
     /// Closes that still fail with DELAY before one ends its open.
     pub close_failures: usize,
 }
@@ -276,6 +278,7 @@ impl MockBackend {
 
 impl NfsBackend for MockBackend {
     async fn enrolled_host(&self, fingerprint: [u8; 32], peer: IpAddr) -> Option<HostIdentity> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         if state.blocked.contains(&peer) {
             return None;
@@ -284,6 +287,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn loopback_host(&self, _peer: IpAddr) -> Option<HostIdentity> {
+        self.state.lock().calls += 1;
         self.state.lock().loopback
     }
 
@@ -293,6 +297,7 @@ impl NfsBackend for MockBackend {
         _peer: IpAddr,
         mount_id: Ulid,
     ) -> Result<MountExport, NfsStat4> {
+        self.state.lock().calls += 1;
         self.state
             .lock()
             .exports
@@ -303,6 +308,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn recheck_replay(&self, grant: &ReplayGrant) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state.replayed = Some(grant.clone());
         if state.replay_denied {
@@ -312,6 +318,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn resolve(&self, _caller: &Caller, object: ObjectRef) -> HandleStatus {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         if state.stale.contains(&object.object_id) {
             HandleStatus::Stale
@@ -333,6 +340,7 @@ impl NfsBackend for MockBackend {
         directory: ObjectRef,
         name: &str,
     ) -> Result<ObjectRef, NfsStat4> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         let id = Self::child(&state, directory, name).ok_or(NfsStat4::NoEntry)?;
         Ok(ObjectRef {
@@ -342,6 +350,7 @@ impl NfsBackend for MockBackend {
     }
 
     async fn parent(&self, _caller: &Caller, object: ObjectRef) -> Result<ObjectRef, NfsStat4> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         let node = state
             .nodes
@@ -358,6 +367,7 @@ impl NfsBackend for MockBackend {
         _caller: &Caller,
         object: ObjectRef,
     ) -> Result<ObjectAttributes, NfsStat4> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         let node = state
             .nodes
@@ -372,6 +382,7 @@ impl NfsBackend for MockBackend {
         _object: ObjectRef,
         requested: u32,
     ) -> Result<u32, NfsStat4> {
+        self.state.lock().calls += 1;
         Ok(requested)
     }
 
@@ -382,6 +393,7 @@ impl NfsBackend for MockBackend {
         state: &IoState,
         change: &AttributeChange,
     ) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut locked = self.state.lock();
         if change.size.is_some() && Self::denied(&locked, object, state, share::WRITE) {
             return Err(NfsStat4::Locked);
@@ -408,6 +420,7 @@ impl NfsBackend for MockBackend {
         verifier: [u8; 8],
         limit: usize,
     ) -> Result<DirectoryPage, NfsStat4> {
+        self.state.lock().calls += 1;
         if cookie != 0 && verifier != DIRECTORY_VERIFIER {
             return Err(NfsStat4::NotSame);
         }
@@ -452,6 +465,7 @@ impl NfsBackend for MockBackend {
         object: ObjectRef,
         share: &ShareRequest,
     ) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         let node = state
             .nodes
@@ -477,6 +491,7 @@ impl NfsBackend for MockBackend {
         object: ObjectRef,
         owner: &OwnerKey,
     ) -> Result<(), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state.closes += 1;
         if state.close_failures > 0 {
@@ -497,6 +512,7 @@ impl NfsBackend for MockBackend {
         offset: u64,
         count: u32,
     ) -> Result<ReadReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let locked = self.state.lock();
         if Self::denied(&locked, object, state, share::READ) {
             return Err(NfsStat4::Locked);
@@ -532,6 +548,7 @@ impl NfsBackend for MockBackend {
         data: Bytes,
         _stable: StableHow,
     ) -> Result<WriteReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut locked = self.state.lock();
         if Self::denied(&locked, object, state, share::WRITE) {
             return Err(NfsStat4::Locked);
@@ -565,6 +582,7 @@ impl NfsBackend for MockBackend {
         _offset: u64,
         _count: u32,
     ) -> Result<[u8; 8], NfsStat4> {
+        self.state.lock().calls += 1;
         Ok(WRITE_VERIFIER)
     }
 
@@ -577,6 +595,7 @@ impl NfsBackend for MockBackend {
         share: &ShareRequest,
         change: &AttributeChange,
     ) -> Result<CreateReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state.created.push(share.clone());
         if let Some(id) = Self::child(&state, directory, name) {
@@ -634,6 +653,7 @@ impl NfsBackend for MockBackend {
         name: &str,
         _change: &AttributeChange,
     ) -> Result<CreateReply, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         if Self::child(&state, directory, name).is_some() {
             return Err(NfsStat4::Exist);
@@ -652,6 +672,7 @@ impl NfsBackend for MockBackend {
         directory: ObjectRef,
         name: &str,
     ) -> Result<ChangeInfo, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         let id = Self::child(&state, directory, name).ok_or(NfsStat4::NoEntry)?;
         state.nodes.remove(&(directory.mount_id, id));
@@ -666,6 +687,7 @@ impl NfsBackend for MockBackend {
         target: ObjectRef,
         new: &str,
     ) -> Result<(ChangeInfo, ChangeInfo), NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         let id = Self::child(&state, source, old).ok_or(NfsStat4::NoEntry)?;
         if let Some(node) = state.nodes.get_mut(&(source.mount_id, id)) {
@@ -683,6 +705,7 @@ impl NfsBackend for MockBackend {
         kind: LockKind,
         range: LockRange,
     ) -> Result<(), LockError> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         if let Some(denial) = Self::conflict(&state, object, owner, kind, range) {
             return Err(LockError::Denied(denial));
@@ -699,6 +722,7 @@ impl NfsBackend for MockBackend {
         kind: LockKind,
         range: LockRange,
     ) -> Result<(), LockError> {
+        self.state.lock().calls += 1;
         let state = self.state.lock();
         match Self::conflict(&state, object, owner, kind, range) {
             Some(denial) => Err(LockError::Denied(denial)),
@@ -713,6 +737,7 @@ impl NfsBackend for MockBackend {
         owner: &OwnerKey,
         range: LockRange,
     ) -> Result<bool, NfsStat4> {
+        self.state.lock().calls += 1;
         let mut state = self.state.lock();
         state
             .locks
@@ -726,6 +751,7 @@ impl NfsBackend for MockBackend {
     }
 
     fn revocations(&self) -> broadcast::Receiver<Revocation> {
+        self.state.lock().calls += 1;
         self.events.subscribe()
     }
 }
