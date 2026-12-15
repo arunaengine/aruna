@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::view::{TaskDetails, TesView, family_record};
 use super::*;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use std::time::Duration;
@@ -13,7 +14,9 @@ use aruna_core::keyspaces::{
     AUTH_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_TOMBSTONE_KEYSPACE, GROUP_KEYSPACE,
     REALM_CONFIG_KEYSPACE, USER_ACCESS_KEYSPACE,
 };
-use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
+use aruna_core::structs::execution::job::family::{
+    JobFamilyId, PhysicalExecutionResult, ResultMessage, SubmissionId,
+};
 use aruna_core::structs::execution::job::local::{JobError, OutputObject};
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
 use aruna_core::structs::execution::job::record_keys::{alias_key, family_prefix};
