@@ -232,4 +232,55 @@ mod tests {
         }
         drop(held);
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 128,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0xde71_2026),
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn permits_track_holders(
+            concurrent in 1u32..5,
+            steps in proptest::collection::vec(
+                (proptest::prelude::any::<bool>(), 0u8..4, proptest::prelude::any::<usize>()),
+                1..300,
+            ),
+        ) {
+            let limiter = DeviceLimiter::default();
+            limiter.configure(DeviceLimits {
+                requests_per_minute: None,
+                concurrent: Some(concurrent),
+            });
+            let mut held: Vec<(DevicePermit, u8)> = Vec::new();
+            for (admit, seed, pick) in steps {
+                if admit {
+                    let holding = held.iter().filter(|(_, owner)| *owner == seed).count();
+                    match limiter.admit(device(seed)) {
+                        Ok(permit) => {
+                            proptest::prop_assert!(holding < concurrent as usize);
+                            held.push((permit, seed));
+                        }
+                        Err(refusal) => {
+                            proptest::prop_assert_eq!(refusal, DeviceRefusal::Concurrency);
+                            proptest::prop_assert_eq!(holding, concurrent as usize);
+                        }
+                    }
+                } else if !held.is_empty() {
+                    drop(held.swap_remove(pick % held.len()));
+                }
+            }
+            held.clear();
+            for seed in 0..4 {
+                let full: Vec<_> = (0..concurrent).map(|_| limiter.admit(device(seed))).collect();
+                proptest::prop_assert!(full.iter().all(Result::is_ok));
+                proptest::prop_assert_eq!(
+                    limiter.admit(device(seed)).map(|_| ()),
+                    Err(DeviceRefusal::Concurrency)
+                );
+            }
+        }
+    }
 }

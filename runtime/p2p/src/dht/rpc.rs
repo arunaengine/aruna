@@ -424,7 +424,7 @@ mod tests {
     use aruna_core::trace_context::DistributedTraceContext;
 
     use super::*;
-    use crate::dht::constants::{MAX_MESSAGE_SIZE, MAX_STORED_SIZE};
+    use crate::dht::constants::{ENTRIES_PER_KEY, MAX_MESSAGE_SIZE, MAX_STORED_SIZE};
     use crate::dht::kbucket::K;
 
     fn make_node(bytes: [u8; 32]) -> NodeId {
@@ -577,6 +577,46 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn response_counts_exact() {
+        let peers: Vec<NodeId> = (0..=K as u8)
+            .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
+            .collect();
+        let entry = StoredValue {
+            publisher: peers[0],
+            realm_id: RealmId([1; 32]),
+            value: Vec::new(),
+            expires_at: 0,
+            revision: 0,
+            signature: iroh::Signature::from_bytes(&[0; 64]),
+        };
+        let checked = |entries: usize, nodes: &[NodeId]| {
+            validate_response(&DhtResponse::Value {
+                entries: vec![entry.clone(); entries],
+                closer_nodes: nodes.to_vec(),
+            })
+            .map_err(|error| error.to_string())
+        };
+        let too_many = Err("invalid response: too many DHT values or nodes".to_string());
+
+        assert!(
+            validate_response(&DhtResponse::Nodes {
+                nodes: peers[..K].to_vec()
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            validate_response(&DhtResponse::Nodes {
+                nodes: peers.clone()
+            })
+            .map_err(|error| error.to_string()),
+            Err("invalid response: too many DHT nodes".to_string())
+        );
+        assert_eq!(checked(ENTRIES_PER_KEY, &peers[..K]), Ok(()));
+        assert_eq!(checked(ENTRIES_PER_KEY + 1, &[]), too_many);
+        assert_eq!(checked(0, &peers), too_many);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Builds the job ids, report rows, crate documents, admin conflicts, realm records and the
-//! environment guard that tests of several crates share.
+//! Builds the job ids, report rows, crate documents, admin conflicts, realm records, peer byte
+//! edits and the environment guard that tests of several crates share.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -114,6 +114,26 @@ pub fn registry_record(document_path: &str) -> MetadataRegistryRecord {
         establishing_event_id: Ulid::nil(),
         last_event_id: Ulid::nil(),
     }
+}
+
+/// `bytes` with one edit a peer could send: `kind` 0 flips the byte at `at` with `value`, 1 keeps
+/// a strict prefix and 2 appends `value` one to four times.
+pub fn mutated(bytes: &[u8], kind: u8, at: usize, value: u8) -> Vec<u8> {
+    let mut edited = bytes.to_vec();
+    match (kind % 3, bytes.len()) {
+        (0, 0) => edited.push(value),
+        (0, len) => edited[at % len] ^= value.max(1),
+        (1, 0) => {}
+        (1, len) => edited.truncate(at % len),
+        _ => edited.extend(std::iter::repeat_n(value, at % 4 + 1)),
+    }
+    edited
+}
+
+/// `bytes` with the `width` bytes at `at` replaced by `value` as a postcard varint.
+pub fn with_varint(bytes: &[u8], at: usize, width: usize, value: u64) -> Vec<u8> {
+    let varint = postcard::to_allocvec(&value).unwrap_or_default();
+    [&bytes[..at], &varint[..], &bytes[at + width..]].concat()
 }
 
 /// Restores every swapped environment variable on drop, also when the test panics first.

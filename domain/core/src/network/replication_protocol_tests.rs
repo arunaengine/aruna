@@ -27,6 +27,7 @@ use crate::structs::storage::multipart::{
     MultipartChecksumType, MultipartObjectPart, MultipartObjectSummary,
 };
 use crate::structs::storage::replication::{ArunaArn, ReplicationItemKind};
+use crate::testing::mutated;
 use crate::user::id::UserId;
 use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
@@ -209,6 +210,52 @@ fn message_roundtrips() {
         VersionReplicationMessage::from_bytes(&bytes).unwrap(),
         message
     );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 256,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x7e91_2026),
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    // An edited or arbitrary payload fails or decodes to a message whose encoding passes the
+    // bounds again unchanged, so the normalization in `from_bytes` is stable.
+    #[test]
+    fn edited_messages_checked(
+        sample in 0usize..3,
+        edit in proptest::prelude::any::<(u8, usize, u8)>(),
+        tail in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+    ) {
+        let advance = make_advance();
+        let message = match sample {
+            0 => VersionReplicationMessage::VersionManifest(make_manifest()),
+            1 => VersionReplicationMessage::ReferenceAdvance {
+                advance: advance.reference_advance.unwrap(),
+                manifest: advance,
+            },
+            _ => VersionReplicationMessage::BaoReadAccepted {
+                size: 42,
+                blake3: [8u8; 32],
+                etag: Some("etag-1".to_string()),
+                hashes: BTreeMap::from([(HASH_SHA256.to_string(), vec![9u8; 32])]),
+            },
+        };
+        let bytes = message.to_bytes().unwrap();
+        proptest::prop_assert_eq!(
+            VersionReplicationMessage::from_bytes(&bytes).unwrap(),
+            message
+        );
+        let edited = mutated(&bytes, edit.0, edit.1, edit.2);
+        for input in [edited, [&bytes[..4], &tail[..]].concat()] {
+            if let Ok(decoded) = VersionReplicationMessage::from_bytes(&input) {
+                let encoded = decoded.to_bytes().unwrap();
+                let again = VersionReplicationMessage::from_bytes(&encoded).unwrap();
+                proptest::prop_assert_eq!(again.to_bytes().unwrap(), encoded);
+            }
+        }
+    }
 }
 
 #[test]

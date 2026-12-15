@@ -194,8 +194,9 @@ impl NetHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::FrameError;
+    use super::{FrameError, read_frame};
     use crate::NetError;
+    use crate::streams::sent_stream;
 
     #[test]
     fn local_skips_fault() {
@@ -212,5 +213,39 @@ mod tests {
         let stream = FrameError::from_open(NetError::Stream("open_bi timed out".to_string()));
         assert!(!stream.sent);
         assert!(stream.peer_fault);
+    }
+
+    #[tokio::test]
+    async fn answer_cap_exact() {
+        let cap = 100;
+        let payload: Vec<u8> = (0..=100).collect();
+        let framed = |class: u8, length: u32, body: &[u8]| {
+            [&[class][..], &length.to_be_bytes()[..], body].concat()
+        };
+        let read = |bytes: Vec<u8>| async move {
+            let mut stream = sent_stream(&bytes).await;
+            read_frame(&mut stream.1, 1, cap).await
+        };
+
+        assert_eq!(
+            read(framed(1, 100, &payload[..100])).await,
+            Ok(payload[..100].to_vec())
+        );
+        assert_eq!(
+            read(framed(1, 101, &payload)).await,
+            Err("answer frame exceeds its cap".to_string())
+        );
+        assert_eq!(
+            read(framed(1, u32::MAX, &[])).await,
+            Err("answer frame exceeds its cap".to_string())
+        );
+        assert_eq!(
+            read(framed(2, 1, &payload[..1])).await,
+            Err("answer frame class differs from the request's".to_string())
+        );
+        // A frame within the cap that ends early fails on its payload, not on its length.
+        let short = read(framed(1, 100, &payload[..99])).await.unwrap_err();
+        assert_ne!(short, "answer frame exceeds its cap");
+        assert!(read(vec![1, 0, 0]).await.is_err());
     }
 }
