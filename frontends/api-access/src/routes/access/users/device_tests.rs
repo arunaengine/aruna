@@ -441,6 +441,23 @@ fn reports_expired_enrollment() {
     assert_eq!(enrollment_status(true, 100, 101), "claimed");
 }
 
+#[test]
+fn capacity_answers_503() {
+    // A full revocation set is retryable on the status route as on the token route.
+    use aruna_ops_identity::auth::revoke_token::RevokeTokenError;
+    use aruna_ops_identity::users::account_status::AccountStatusError;
+    use aruna_ops_identity::users::revoke_all::RevokeAllError;
+    use aruna_ops_work::eviction::EvictionError;
+    use axum::response::IntoResponse;
+    let full = RevokeTokenError::CapacityReached.to_string();
+    let status = EvictionError::Status(AccountStatusError::Cutoff(full.clone()));
+    let tokens = EvictionError::Revoke(RevokeAllError::Cutoff(full));
+    for error in [status, tokens] {
+        let response = ServerError::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
 #[tokio::test]
 async fn deactivation_removes_devices() {
     // Deactivation removes the owner's device and keeps another owner's; reactivation brings

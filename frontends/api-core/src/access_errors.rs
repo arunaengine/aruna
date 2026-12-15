@@ -276,6 +276,7 @@ impl From<AccountStatusError> for ServerError {
             AccountStatusError::Administrator => ServerError::Conflict(
                 "a realm administrator cannot be deactivated; remove the role first".to_string(),
             ),
+            AccountStatusError::Cutoff(message) => map_revocation(message),
             error => ServerError::InternalError(error.into()),
         }
     }
