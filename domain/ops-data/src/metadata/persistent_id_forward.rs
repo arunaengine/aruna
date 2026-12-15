@@ -45,6 +45,7 @@ use aruna_ops_identity::forward::authorize::write_check;
 use aruna_ops_identity::forward::routing::{ForwardHoldersOperation, HolderWriteError};
 use aruna_ops_identity::forward::transport::reject;
 use aruna_ops_identity::realm::load_config::config_unavailable;
+use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
 
 /// The realm a PID request is for and this node on the network, if it has one.
 pub type PidNode = (RealmId, Option<NodeId>);
@@ -208,6 +209,8 @@ pub struct ServePidOperation {
     document_id: Ulid,
     request: PersistentIdRequest,
     auth_token: Option<AuthToken>,
+    /// Whether the sender is an infrastructure node; a device's internal token is its owner's.
+    infrastructure: bool,
     stage: ServeStage,
 }
 
@@ -296,6 +299,7 @@ impl ServePidOperation {
             document_id,
             request,
             auth_token,
+            infrastructure: false,
             stage: ServeStage::Config,
         })
     }
@@ -327,6 +331,7 @@ impl ServePidOperation {
         if pid_authority_node(&config, realm_id, self.document_id) != Some(node_id) {
             return Next::Done(MetadataTransportMessage::ForwardedWriteUnavailable);
         }
+        self.infrastructure = is_sync_eligible(&config, self.peer);
         // A status read shows a private mapping only to the caller its token names.
         if let (PersistentIdRequest::Status, Some(token)) = (&self.request, &self.auth_token) {
             self.stage = ServeStage::Reader;
@@ -370,7 +375,9 @@ impl ServePidOperation {
         record: Option<MetadataRegistryRecord>,
     ) -> Next<MetadataTransportMessage> {
         let (realm_id, _) = self.node;
-        let internal = matches!(&self.auth_token, Some(AuthToken::Internal(_)));
+        // Only the mint job on an infrastructure node skips the check; a device is checked.
+        let internal =
+            self.infrastructure && matches!(&self.auth_token, Some(AuthToken::Internal(_)));
         let path = match (&self.request, record.as_ref()) {
             (PersistentIdRequest::Fail { .. }, _) if !internal => {
                 return Next::Done(forward_auth_error(ForwardAuthError::Forbidden));
@@ -896,9 +903,10 @@ fn write_denied(error: ForwardAuthError) -> MetadataApiError {
 mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::metadata::protocol::WriteAuthError;
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::identity::realm::RealmNodeKind;
-    use aruna_core::structs::persistent_id::PersistentIdRevision;
+    use aruna_core::structs::persistent_id::{PersistentIdFailure, PersistentIdRevision};
     use aruna_core::structs::placement::record::{
         FIRST_GRANTABLE_HANDLE, HANDLE_RANGE_SIZE, HandleRange, METADATA_HANDLE, PlacementBinding,
         PlacementRef,
@@ -1224,6 +1232,15 @@ mod tests {
 
     /// A `request` the device `node(9)` forwards with `token`, past its first call.
     fn forwarded(token: Option<AuthToken>, request: PersistentIdRequest) -> ServePidOperation {
+        sent_by(node(9), token, request)
+    }
+
+    /// A `request` that `peer` forwards with `token`, past its first call.
+    fn sent_by(
+        peer: NodeId,
+        token: Option<AuthToken>,
+        request: PersistentIdRequest,
+    ) -> ServePidOperation {
         let config_digest = served_config().digest().unwrap();
         let message = MetadataTransportMessage::ForwardPersistentId {
             auth_token: token,
@@ -1231,7 +1248,7 @@ mod tests {
             document_id: document(),
             request,
         };
-        let mut serve = ServePidOperation::new(node(9), (realm(), authority()), message).unwrap();
+        let mut serve = ServePidOperation::new(peer, (realm(), authority()), message).unwrap();
         let config = IoCall::child(GetConfigOperation::new(realm()));
         assert_eq!(serve.first(), Ok(Next::Call(config)));
         serve
@@ -1299,6 +1316,89 @@ mod tests {
             answer,
             forwarded_answer(Err(MetadataReadError::Unauthorized))
         );
+    }
+
+    fn mint_request() -> PersistentIdRequest {
+        let minted_by = caller(2).user_id;
+        PersistentIdRequest::Mint {
+            minted_by,
+            minted_at_ms: 5,
+        }
+    }
+
+    fn fail_request() -> PersistentIdRequest {
+        let failure = PersistentIdFailure {
+            message: "down".to_string(),
+            retryable: true,
+            recorded_at_ms: 5,
+        };
+        PersistentIdRequest::Fail { failure }
+    }
+
+    /// A transition `peer` forwards with the internal token of `caller(2)`, past its row read.
+    fn transition_read(peer: NodeId, request: PersistentIdRequest) -> ServePidOperation {
+        let owner = caller(2);
+        let token = AuthToken::internal(owner.clone());
+        let mut serve = sent_by(peer, Some(token.clone()), request);
+        let resolve = ForwardedCallerOperation::for_token(peer, realm(), Some(token));
+        assert_eq!(
+            serve.next(config_answer()),
+            Ok(Next::Call(IoCall::child(resolve)))
+        );
+        let row_read = IoCall::child(DocumentRecordOperation::new(document()));
+        let resolved = child(Ok::<_, ForwardAuthError>(owner));
+        assert_eq!(serve.next(resolved), Ok(Next::Call(row_read)));
+        serve
+    }
+
+    fn denied_write() -> ServeTurn {
+        Ok(Next::Done(MetadataTransportMessage::ForwardedWriteDenied {
+            error: WriteAuthError::Forbidden,
+        }))
+    }
+
+    /// The transition run on this node, after every check passed.
+    fn applied(request: PersistentIdRequest) -> ServeTurn {
+        let local = LocalPidOperation::new((realm(), Some(authority())), document(), request, None);
+        Ok(Next::Call(IoCall::child(local)))
+    }
+
+    #[test]
+    fn device_fail_refused() {
+        // A device's internal token is its owner's, and no user records a mint failure.
+        let mut serve = transition_read(node(9), fail_request());
+        assert_eq!(serve.next(row(Some(record(false)))), denied_write());
+    }
+
+    #[test]
+    fn device_mint_checked() {
+        // A device mints only with its owner's WRITE on the document, else it gets no mapping.
+        let owner = caller(2);
+        let check = || IoCall::child(write_check(&owner, &permission_path()));
+        let mut refused = transition_read(node(9), mint_request());
+        let asked = refused.next(row(Some(record(false))));
+        assert_eq!(asked, Ok(Next::Call(check())));
+        assert_eq!(refused.next(denied()), denied_write());
+        let mut served = transition_read(node(9), mint_request());
+        let asked = served.next(row(Some(record(false))));
+        assert_eq!(asked, Ok(Next::Call(check())));
+        assert_eq!(served.next(allowed()), applied(mint_request()));
+        let outcome = PersistentIdOutcome::Mapping {
+            mapping: Box::new(mapping(false)),
+            changed: true,
+        };
+        let answer = served.next(child(Ok::<_, MetadataApiError>(outcome.clone())));
+        assert_eq!(answer, forwarded_answer(Ok(outcome)));
+    }
+
+    #[test]
+    fn infrastructure_skips_check() {
+        // The mint job on an infrastructure node records its mint and failure unchecked.
+        for request in [mint_request(), fail_request()] {
+            let mut serve = transition_read(node(1), request.clone());
+            let answer = serve.next(row(Some(record(false))));
+            assert_eq!(answer, applied(request));
+        }
     }
 
     #[test]
