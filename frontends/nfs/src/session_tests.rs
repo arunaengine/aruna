@@ -282,6 +282,15 @@ async fn lease_expiry_listed() {
     assert!(table.client(client_id).is_none());
 }
 
+// Server limits below the 1024-byte floor cap the channel instead of panicking the clamp.
+#[test]
+fn small_limits_capped() {
+    let channel = ChannelAttributes::negotiate(&proposal(), 512, 100);
+    assert_eq!((channel.max_request, channel.max_response), (512, 100));
+    let channel = ChannelAttributes::negotiate(&proposal(), 1024, 1 << 20);
+    assert_eq!((channel.max_request, channel.max_response), (1024, 1 << 20));
+}
+
 fn proposed() -> impl Strategy<Value = ChannelAttributes> {
     let edge = || prop_oneof![0u32..80, (u32::MAX - 8)..=u32::MAX, any::<u32>()];
     (edge(), edge(), edge(), edge(), edge(), edge()).prop_map(
@@ -306,13 +315,13 @@ proptest! {
     #[test]
     fn channels_within_limits(
         proposal in proposed(),
-        max_request in 1024u32..=u32::MAX,
-        max_response in 1024u32..=u32::MAX,
+        max_request in prop_oneof![0u32..2048, any::<u32>()],
+        max_response in prop_oneof![0u32..2048, any::<u32>()],
     ) {
         let channel = ChannelAttributes::negotiate(&proposal, max_request, max_response);
         prop_assert_eq!(channel.header_pad, 0);
-        prop_assert!((1024..=max_request).contains(&channel.max_request));
-        prop_assert!((1024..=max_response).contains(&channel.max_response));
+        prop_assert!((1024.min(max_request)..=max_request).contains(&channel.max_request));
+        prop_assert!((1024.min(max_response)..=max_response).contains(&channel.max_response));
         prop_assert!(channel.max_cached <= CACHED_LIMIT);
         prop_assert!((2..=OPERATION_LIMIT).contains(&channel.max_operations));
         prop_assert!((1..=SLOT_LIMIT).contains(&channel.max_requests));

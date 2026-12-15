@@ -398,8 +398,12 @@ impl ChannelAttributes {
     pub fn negotiate(proposed: &Self, max_request: u32, max_response: u32) -> Self {
         Self {
             header_pad: 0,
-            max_request: proposed.max_request.clamp(1024, max_request),
-            max_response: proposed.max_response.clamp(1024, max_response),
+            max_request: proposed
+                .max_request
+                .clamp(1024.min(max_request), max_request),
+            max_response: proposed
+                .max_response
+                .clamp(1024.min(max_response), max_response),
             max_cached: proposed.max_cached.min(CACHED_LIMIT),
             max_operations: proposed.max_operations.clamp(2, OPERATION_LIMIT),
             max_requests: proposed.max_requests.clamp(1, SLOT_LIMIT),
