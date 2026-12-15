@@ -5,8 +5,8 @@
 use super::*;
 use crate::auth::UnrestrictedAuth;
 use crate::jobs::{
-    JobRequestError, MAX_OUTPUT_PREFIXES, mount_permission_path, native_input, native_outputs,
-    output_buckets, validate_output_prefixes, workspace_request,
+    JobRequestError, MAX_OUTPUT_PREFIXES, job_status_response, mount_permission_path, native_input,
+    native_outputs, output_buckets, validate_output_prefixes, workspace_request,
 };
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::structs::checksum::HASH_BLAKE3;
