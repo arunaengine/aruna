@@ -1260,6 +1260,21 @@ pub(crate) fn connect_body(path: &[u8]) -> Vec<u8> {
     body
 }
 
+/// An FSCTL request body for `control` carrying `input`, on no particular open.
+pub(crate) fn ioctl_body(control: u32, input: &[u8]) -> Vec<u8> {
+    let mut body = vec![57, 0, 0, 0];
+    body.extend_from_slice(&control.to_le_bytes());
+    wire::RELATED_FILE.write(&mut body);
+    body.extend_from_slice(&((HEADER_SIZE + 56) as u32).to_le_bytes());
+    body.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    body.extend_from_slice(&[0u8; 12]);
+    body.extend_from_slice(&65_536u32.to_le_bytes());
+    body.extend_from_slice(&crate::messages::IOCTL_FSCTL.to_le_bytes());
+    body.extend_from_slice(&[0u8; 4]);
+    body.extend_from_slice(input);
+    body
+}
+
 pub(crate) fn close_body(file_id: FileId, flags: u16) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&24u16.to_le_bytes());

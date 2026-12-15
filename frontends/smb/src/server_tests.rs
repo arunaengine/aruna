@@ -843,6 +843,25 @@ async fn tunnel_read_only() {
     handle.wait_until_released().await;
 }
 
+// A session still in its handshake names no usable session: CREATE on it is refused before
+// dispatch, where the handler would answer ACCESS_DENIED for an unfinished session.
+#[tokio::test]
+async fn handshake_session_unusable() {
+    let backend = MockBackend::new();
+    let (mut client, _harness) = start(backend.clone(), SmbConfig::default(), test_limits());
+    client.negotiate().await;
+    let setup = client
+        .plain(Command::SessionSetup, &setup_body(&ntlm_negotiate()))
+        .await;
+    assert_eq!(setup.status(), status::MORE_PROCESSING);
+    client.session_id = setup.header.session_id;
+    let create = create_body("a.txt", GENERIC_WRITE, 2, 0);
+    let refused = client.plain(Command::Create, &create).await;
+    assert_eq!(refused.status(), status::USER_SESSION_DELETED);
+    let state = backend.state.lock();
+    assert!(state.calls.is_empty() && state.handles.is_empty());
+}
+
 /// A body built for `code`: a raw NTLM NEGOTIATE or `noise` for SESSION_SETUP, a valid
 /// request for the commands with a builder and `noise` otherwise.
 fn early_body(code: u16, noise: &[u8]) -> Vec<u8> {

@@ -10,8 +10,8 @@ use proptest::sample::Index;
 use super::*;
 use crate::testing::{
     Mutation, TestClient, close_body, connect_body, create_body, default_contexts, directory_body,
-    flush_body, lock_body, mutation, negotiate_request, query_body, read_body, seeded, set_body,
-    setup_body, write_body,
+    flush_body, ioctl_body, lock_body, mutation, negotiate_request, query_body, read_body, seeded,
+    set_body, setup_body, write_body,
 };
 use crate::wire::{Command, Header, utf16_bytes};
 
@@ -82,23 +82,11 @@ fn create_request(contexts: &[CreateContext]) -> Vec<u8> {
     message
 }
 
-fn ioctl_request(input: &[u8]) -> Vec<u8> {
-    let mut body = vec![57, 0, 0, 0];
-    body.extend_from_slice(&0x0014_0204u32.to_le_bytes());
-    FILE.write(&mut body);
-    body.extend_from_slice(&((HEADER_SIZE + 56) as u32).to_le_bytes());
-    body.extend_from_slice(&(input.len() as u32).to_le_bytes());
-    body.extend_from_slice(&[0u8; 12]);
-    body.extend_from_slice(&65_536u32.to_le_bytes());
-    body.extend_from_slice(&IOCTL_FSCTL.to_le_bytes());
-    body.extend_from_slice(&[0u8; 4]);
-    body.extend_from_slice(input);
-    request(&body)
-}
+/// A valid request with the (offset, width) of its length, count and offset fields.
+type Template = (Command, Vec<u8>, Vec<(usize, usize)>);
 
-/// Valid requests for every decoder with the (offset, width) of their length, count and
-/// offset fields.
-fn templates() -> Vec<(Command, Vec<u8>, Vec<(usize, usize)>)> {
+/// Valid requests for every decoder.
+fn templates() -> Vec<Template> {
     let negotiate = request(&negotiate_request(&[0x0202, 0x0311], &default_contexts()));
     let first = word(&negotiate, HEADER_SIZE + 28);
     let create = create_request(&[
@@ -160,7 +148,7 @@ fn templates() -> Vec<(Command, Vec<u8>, Vec<(usize, usize)>)> {
         ),
         (
             Command::Ioctl,
-            ioctl_request(&[1; 24]),
+            request(&ioctl_body(0x0014_0204, &[1; 24])),
             vec![(88, 4), (92, 4), (108, 4)],
         ),
         (

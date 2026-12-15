@@ -12,8 +12,8 @@ use crate::access::{
 use crate::info::security as parts;
 use crate::info::volume;
 use crate::testing::{
-    Harness, Response, TestClient, directory_body, flush_body, lock_body, logged_in, query_body,
-    read_body, rename_buffer, runtime, seeded, set_body, write_body,
+    Harness, Response, TestClient, directory_body, flush_body, ioctl_body, lock_body, logged_in,
+    query_body, read_body, rename_buffer, runtime, seeded, set_body, write_body,
 };
 use crate::wire::utf16_bytes;
 use proptest::collection::vec;
@@ -868,4 +868,38 @@ fn set_buffers_bounded() {
     if let Err(error) = outcome {
         panic!("{error}");
     }
+}
+
+// FSCTL_VALIDATE_NEGOTIATE_INFO echoes the negotiated values when the client's view of
+// NEGOTIATE matches, and closes the connection without an answer when it differs.
+#[tokio::test]
+async fn validate_negotiate_checked() {
+    let (mut client, _harness, _backend) = logged_in().await;
+    let dialects = [0x0202u16, 0x0210, 0x0300, 0x0302, 0x0311];
+    let mut input = 0x7fu32.to_le_bytes().to_vec();
+    input.extend_from_slice(&[0x11; 16]);
+    input.extend_from_slice(&1u16.to_le_bytes());
+    input.extend_from_slice(&(dialects.len() as u16).to_le_bytes());
+    for dialect in dialects {
+        input.extend_from_slice(&dialect.to_le_bytes());
+    }
+    let body = ioctl_body(VALIDATE_NEGOTIATE, &input);
+    let response = client.call(Command::Ioctl, &body).await;
+    assert_eq!(response.status(), status::SUCCESS);
+    let output = &response.body()[48..72];
+    let capabilities = crate::handshake::SERVER_CAPABILITIES.to_le_bytes();
+    assert_eq!(&output[..4], &capabilities);
+    assert_eq!(
+        &output[20..22],
+        &crate::handshake::SECURITY_MODE.to_le_bytes()
+    );
+    assert_eq!(&output[22..], &crate::handshake::DIALECT.to_le_bytes());
+    input[0] ^= 0x01;
+    let header = client.header(Command::Ioctl, 1);
+    let mismatch = TestClient::message(&header, &ioctl_body(VALIDATE_NEGOTIATE, &input));
+    client.send_sealed(&mismatch).await;
+    assert!(
+        client.receive_raw().await.is_none(),
+        "a different view closes the connection"
+    );
 }

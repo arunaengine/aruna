@@ -297,14 +297,22 @@ proptest! {
     }
 
     // A header-relative buffer is the exact slice inside the message or a WireError, for any
-    // offset and length up to usize::MAX.
+    // offset and length up to usize::MAX; every byte differs, so a shifted slice shows.
     #[test]
-    fn buffer_bounds_hold(size in 0usize..200, offset in edge(), length in edge()) {
-        let message = vec![0x5a; size];
+    fn buffer_bounds_hold(
+        size in 0usize..200,
+        offset in prop_oneof![60usize..200, edge()],
+        length in prop_oneof![0usize..80, edge()],
+    ) {
+        let message: Vec<u8> = (0..size).map(|index| index as u8).collect();
         let inside = offset >= HEADER_SIZE
             && offset.checked_add(length).is_some_and(|end| end <= size);
         match buffer_at(&message, offset, length) {
-            Ok(slice) => prop_assert!(slice.len() == length && (length == 0 || inside)),
+            Ok(slice) if length == 0 => prop_assert!(slice.is_empty()),
+            Ok(slice) => {
+                prop_assert!(inside);
+                prop_assert_eq!(slice, &message[offset..offset + length]);
+            }
             Err(_) => prop_assert!(length > 0 && !inside),
         }
     }

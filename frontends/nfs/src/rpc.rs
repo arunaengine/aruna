@@ -429,7 +429,7 @@ mod tests {
         prop_oneof![
             Just(RpcCred::None),
             Just(RpcCred::Tls),
-            (words.clone(), "[a-z0-9.-]{0,64}", vec(any::<u32>(), 0..=16)).prop_map(
+            (words, "[a-z0-9.-]{0,64}", vec(any::<u32>(), 0..=16)).prop_map(
                 |((stamp, uid, gid, _), machine, groups)| {
                     RpcCred::Sys(AuthSys {
                         stamp,
