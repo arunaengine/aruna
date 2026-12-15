@@ -7,6 +7,9 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
 use crate::backend::HostIdentity;
+use crate::mock::seeded;
+use proptest::collection::vec;
+use proptest::prelude::*;
 
 const LIMITS: ServerLimits = ServerLimits {
     max_request: 1 << 20,
@@ -277,4 +280,80 @@ async fn lease_expiry_listed() {
         vec![client_id]
     );
     assert!(table.client(client_id).is_none());
+}
+
+// Server limits below the 1024-byte floor cap the channel instead of panicking the clamp.
+#[test]
+fn small_limits_capped() {
+    let channel = ChannelAttributes::negotiate(&proposal(), 512, 100);
+    assert_eq!((channel.max_request, channel.max_response), (512, 100));
+    let channel = ChannelAttributes::negotiate(&proposal(), 1024, 1 << 20);
+    assert_eq!((channel.max_request, channel.max_response), (1024, 1 << 20));
+}
+
+fn proposed() -> impl Strategy<Value = ChannelAttributes> {
+    let edge = || prop_oneof![0u32..80, (u32::MAX - 8)..=u32::MAX, any::<u32>()];
+    (edge(), edge(), edge(), edge(), edge(), edge()).prop_map(
+        |(header_pad, max_request, max_response, max_cached, max_operations, max_requests)| {
+            ChannelAttributes {
+                header_pad,
+                max_request,
+                max_response,
+                max_cached,
+                max_operations,
+                max_requests,
+            }
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(seeded(512))]
+
+    // Any proposed channel attributes negotiate inside the server limits, so the slot table
+    // a session allocates never exceeds SLOT_LIMIT.
+    #[test]
+    fn channels_within_limits(
+        proposal in proposed(),
+        max_request in prop_oneof![0u32..2048, any::<u32>()],
+        max_response in prop_oneof![0u32..2048, any::<u32>()],
+    ) {
+        let channel = ChannelAttributes::negotiate(&proposal, max_request, max_response);
+        prop_assert_eq!(channel.header_pad, 0);
+        prop_assert!((1024.min(max_request)..=max_request).contains(&channel.max_request));
+        prop_assert!((1024.min(max_response)..=max_response).contains(&channel.max_response));
+        prop_assert!(channel.max_cached <= CACHED_LIMIT);
+        prop_assert!((2..=OPERATION_LIMIT).contains(&channel.max_operations));
+        prop_assert!((1..=SLOT_LIMIT).contains(&channel.max_requests));
+    }
+
+    // SEQUENCE with any slot, sequence id, highest slot and shape decides without a panic,
+    // and runs a request only inside the slot table and the negotiated shape.
+    #[test]
+    fn sequence_any_slot(
+        requests in vec(
+            (prop_oneof![0u32..6, any::<u32>()], prop_oneof![0u32..4, any::<u32>()], 0u32..6),
+            1..16,
+        ),
+        operations in 0usize..40,
+    ) {
+        let now = Instant::now();
+        let (mut table, _) = opened(now);
+        let caller = principal();
+        for (slot_id, sequence, highest) in requests {
+            let request = SlotRequest {
+                slot: slot_id,
+                sequence,
+                highest,
+                shape: RequestShape { size: 100, operations },
+                ..slot(sequence, 1)
+            };
+            let decision = table.begin(sender(&caller, 1), request, now);
+            if let SlotDecision::Execute { fore, .. } = decision {
+                prop_assert!(slot_id < fore.max_requests && slot_id <= highest);
+                prop_assert!(operations <= fore.max_operations as usize);
+                table.finish(&SESSION, slot_id, SlotReply::Empty);
+            }
+        }
+    }
 }

@@ -297,4 +297,147 @@ mod tests {
         assert_eq!(registry.count(host), 0);
         assert_eq!(registry.count(other), 1);
     }
+
+    /// The malformed certificates of `rejects_malformed_certificates`, as starting points.
+    const MALFORMED: [&[u8]; 3] = [
+        &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff],
+        &[0x30, 0x80, 0x00, 0x00],
+        &[0x30, 0x03, 0x02, 0x01, 0x01],
+    ];
+
+    /// `content` under `tag` with its minimal DER length.
+    fn tagged(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 0x80 {
+            out.push(content.len() as u8);
+        } else {
+            let bytes = (content.len() as u32).to_be_bytes();
+            let skip = bytes.iter().take_while(|byte| **byte == 0).count();
+            out.push(0x80 | (4 - skip) as u8);
+            out.extend_from_slice(&bytes[skip..]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// A certificate-shaped DER value whose SPKI sequence holds `key`, and that SPKI.
+    fn shaped(key: &[u8], versioned: bool, filler: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let spki = tagged(SEQUENCE_TAG, key);
+        let mut tbs = Vec::new();
+        if versioned {
+            tbs.extend(tagged(VERSION_TAG, &tagged(INTEGER_TAG, &[2])));
+        }
+        tbs.extend(tagged(INTEGER_TAG, &[1, 2, 3]));
+        for _ in 0..4 {
+            tbs.extend(tagged(SEQUENCE_TAG, filler));
+        }
+        tbs.extend_from_slice(&spki);
+        tbs.extend(tagged(0xa3, filler));
+        let mut content = tagged(SEQUENCE_TAG, &tbs);
+        content.extend(tagged(SEQUENCE_TAG, filler));
+        content.extend(tagged(0x03, &[0, 1, 2]));
+        (tagged(SEQUENCE_TAG, &content), spki)
+    }
+
+    /// Whether `part` lies inside `whole`, by address.
+    fn inside(part: &[u8], whole: &[u8]) -> bool {
+        let (part, whole) = (part.as_ptr_range(), whole.as_ptr_range());
+        whole.start <= part.start && part.end <= whole.end
+    }
+
+    /// Collects the offset of the first length byte of every element in `der`, nested ones too.
+    fn length_offsets(der: &[u8], base: usize, out: &mut Vec<usize>) {
+        let mut rest = der;
+        while let Some(found) = element(rest) {
+            let at = base + der.len() - rest.len();
+            out.push(at + 1);
+            if found.tag & 0x20 != 0 {
+                let header = found.whole.len() - found.content.len();
+                length_offsets(found.content, at + header, out);
+            }
+            rest = found.rest;
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::mock::seeded(512))]
+
+        // Any bytes, alone or behind a malformed fixture, give no key or a key inside them, and
+        // an element never reaches past its input.
+        #[test]
+        fn decoder_stays_inside(
+            fixture in proptest::sample::select(MALFORMED.to_vec()),
+            tag in proptest::prop_oneof![
+                proptest::strategy::Just(SEQUENCE_TAG),
+                proptest::prelude::any::<u8>(),
+            ],
+            length in proptest::prop_oneof![
+                0u8..0x80,
+                0x80u8..=0x86,
+                proptest::prelude::any::<u8>(),
+            ],
+            tail in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..300),
+            behind in proptest::prelude::any::<bool>(),
+        ) {
+            let mut bytes = if behind { fixture.to_vec() } else { Vec::new() };
+            bytes.push(tag);
+            bytes.push(length);
+            bytes.extend_from_slice(&tail);
+            for input in [&bytes[..], fixture] {
+                if let Some(key) = public_key_info(input) {
+                    proptest::prop_assert!(inside(key, input));
+                }
+                if let Some(found) = element(input) {
+                    proptest::prop_assert_eq!(found.tag, input[0]);
+                    proptest::prop_assert_eq!(found.whole.len() + found.rest.len(), input.len());
+                    proptest::prop_assert!(inside(found.content, found.whole));
+                    let ends = (found.content.as_ptr_range().end, found.whole.as_ptr_range().end);
+                    proptest::prop_assert_eq!(ends.0, ends.1);
+                }
+            }
+        }
+
+        // A certificate-shaped value yields its SPKI, still after appended bytes, nothing after a
+        // cut, and nothing or a slice inside it after a changed length or other byte.
+        #[test]
+        fn certificates_mutated(
+            key in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            filler in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..40),
+            versioned in proptest::prelude::any::<bool>(),
+            kind in 0u8..5,
+            at in proptest::prelude::any::<proptest::sample::Index>(),
+            value in proptest::sample::select(vec![0u8, 1, 0x7f, 0x80, 0x81, 0x84, 0x85, 0xff]),
+            tail in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..16),
+        ) {
+            let (certificate, spki) = shaped(&key, versioned, &filler);
+            proptest::prop_assert_eq!(public_key_info(&certificate), Some(spki.as_slice()));
+            let mut offsets = Vec::new();
+            length_offsets(&certificate, 0, &mut offsets);
+            let mut changed = certificate.clone();
+            match kind {
+                0 => changed[offsets[at.index(offsets.len())]] = value,
+                1 => changed.truncate(at.index(changed.len())),
+                2 => changed.extend_from_slice(&tail),
+                // A nested length one past its content, which may run beyond its parent.
+                3 => {
+                    let offset = offsets[at.index(offsets.len())];
+                    changed[offset] = changed[offset].wrapping_add(1);
+                }
+                _ => {
+                    let index = at.index(changed.len());
+                    changed[index] ^= value | 1;
+                }
+            }
+            let found = public_key_info(&changed);
+            match kind {
+                1 => proptest::prop_assert_eq!(found, None),
+                2 => proptest::prop_assert_eq!(found, Some(spki.as_slice())),
+                _ => {
+                    if let Some(slice) = found {
+                        proptest::prop_assert!(inside(slice, &changed));
+                    }
+                }
+            }
+        }
+    }
 }

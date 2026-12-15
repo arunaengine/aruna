@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{Credential, ObjectKind, Scope, ShareTarget, TreeGrant};
@@ -66,10 +67,12 @@ pub(crate) struct Session {
     pub stage: Stage,
     pub trees: HashMap<u32, Tree>,
     pub next_tree: u32,
+    /// When its setup began, which bounds how long the setup may stay unfinished.
+    pub started: Instant,
 }
 
 impl Session {
-    pub fn new(preauth: PreauthHash) -> Self {
+    pub fn new(preauth: PreauthHash, started: Instant) -> Self {
         Self {
             stage: Stage::Handshake(Handshake {
                 preauth,
@@ -77,6 +80,7 @@ impl Session {
             }),
             trees: HashMap::new(),
             next_tree: 1,
+            started,
         }
     }
 }
@@ -172,13 +176,17 @@ impl CreditWindow {
 
     /// Grants up to `requested` new credits while keeping at least one outstanding.
     pub fn grant(&mut self, requested: u16) -> u16 {
-        let room = self.limit.saturating_sub(self.outstanding());
+        // The span, not the outstanding count, is bounded: a skipped lowest id stalls the
+        // window, so `used` never holds `limit` ids.
+        let room = self.limit.saturating_sub(self.end - self.start);
         let mut granted = u64::from(requested).min(room);
         if granted == 0 && self.outstanding() == 0 {
             granted = 1;
         }
-        self.end = self.end.saturating_add(granted);
-        granted as u16
+        let end = self.end.saturating_add(granted);
+        let advanced = end - self.end;
+        self.end = end;
+        advanced as u16
     }
 }
 
@@ -319,6 +327,9 @@ impl ConnectionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::seeded;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
 
     #[test]
     fn credits_consume_once() {
@@ -353,5 +364,109 @@ mod tests {
         assert!(window.consume(0, 4));
         assert!(!window.consume(3, 1));
         assert!(window.consume(4, 1));
+    }
+
+    // A peer that never sends the lowest granted MessageId stops receiving credits; the span
+    // and the consumed ids stay within the limit until that id arrives.
+    #[test]
+    fn skipped_id_stalls() {
+        let mut window = CreditWindow::new(512);
+        assert!(window.consume(0, 1));
+        let mut next = 2;
+        for _ in 0..200 {
+            window.grant(512);
+            if window.end > next {
+                let charge = u16::try_from(window.end - next).expect("a charge within the limit");
+                assert!(window.consume(next, charge));
+                next = window.end;
+            }
+            assert!(window.end - window.start <= 512);
+            assert!(window.used.len() < 512);
+        }
+        assert_eq!(window.used.len(), 511);
+        assert_eq!(window.grant(512), 0, "a stalled window grants nothing");
+        assert!(window.consume(1, 1));
+        assert!(window.used.is_empty());
+        assert_eq!(
+            window.grant(512),
+            512,
+            "the window reopens once the id arrives"
+        );
+    }
+
+    // Near u64::MAX the window end saturates, and a grant reports only the ids it added.
+    #[test]
+    fn grant_reports_advance() {
+        let mut window = CreditWindow {
+            start: u64::MAX - 2,
+            end: u64::MAX - 2,
+            used: BTreeSet::new(),
+            limit: 8,
+        };
+        assert_eq!(window.grant(8), 2);
+        assert_eq!(window.end, u64::MAX);
+        assert!(window.consume(u64::MAX - 2, 2));
+        assert_eq!(window.grant(8), 0, "no id is left to grant");
+    }
+
+    /// MessageIds near the window start and at the top of the u64 range.
+    fn message_id() -> impl Strategy<Value = u64> {
+        prop_oneof![0u64..96, (u64::MAX - 96)..=u64::MAX]
+    }
+
+    proptest! {
+        #![proptest_config(seeded(256))]
+
+        // Peer MessageIds and charges never wrap the window: an id is consumed at most once,
+        // only inside the granted range, and the span and consumed ids stay within the limit.
+        #[test]
+        fn credits_never_wrap(
+            steps in vec((message_id(), prop_oneof![0u16..4, any::<u16>()], 0u16..80), 1..48),
+        ) {
+            let mut window = CreditWindow::new(32);
+            let mut consumed = BTreeSet::new();
+            for (message_id, charge, requested) in steps {
+                let (start, end) = (window.start, window.end);
+                if window.consume(message_id, charge) {
+                    let last = message_id + u64::from(charge.max(1));
+                    prop_assert!(message_id >= start && last <= end);
+                    for id in message_id..last {
+                        prop_assert!(consumed.insert(id), "MessageId {} reused", id);
+                    }
+                }
+                window.grant(requested);
+                prop_assert!(window.outstanding() <= 32);
+                prop_assert!(window.end - window.start <= 32 && window.used.len() < 32);
+            }
+        }
+
+        // A client that spends its credits in order, counting them from the grants alone, with
+        // any charge and any requested credits, zero included, always holds one and is served.
+        #[test]
+        fn ordered_client_served(
+            steps in vec(
+                (
+                    prop_oneof![Just(0u16), any::<u16>()],
+                    prop_oneof![Just(0u16), 1u16..4, any::<u16>()],
+                ),
+                1..64,
+            ),
+            limit in 0u16..=600,
+        ) {
+            let mut window = CreditWindow::new(limit);
+            // MessageId 0 is granted from the start, for the first NEGOTIATE.
+            let (mut held, mut next) = (1u64, 0u64);
+            for (charge, requested) in steps {
+                prop_assert!(held >= 1, "the client holds a credit");
+                let charge = u64::from(charge) % (held + 1);
+                prop_assert!(window.consume(next, charge as u16), "MessageId {} refused", next);
+                next += charge.max(1);
+                held -= charge.max(1);
+                let granted = window.grant(requested);
+                prop_assert!(granted <= requested.max(1));
+                held += u64::from(granted);
+            }
+            prop_assert!(held >= 1, "the client holds a credit");
+        }
     }
 }

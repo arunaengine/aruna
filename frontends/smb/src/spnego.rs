@@ -280,6 +280,10 @@ pub(crate) fn encode_init(mechanisms: &[&[u8]], token: Option<&[u8]>) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Mutation, mutation, seeded};
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::sample::Index;
 
     #[test]
     fn hint_names_ntlmssp() {
@@ -348,5 +352,97 @@ mod tests {
         fields.extend_from_slice(&encode(0xa0, &encode(TAG_ENUMERATED, &[0])));
         let bytes = encode(0xa1, &encode(TAG_SEQUENCE, &fields));
         assert!(parse_client(&bytes).is_err());
+    }
+
+    /// Collects the offset of each short-form length byte in `token` and in nested elements.
+    fn length_bytes(token: &[u8], base: usize, out: &mut Vec<(usize, usize)>) {
+        let mut at = 0;
+        while let [tag, length, ..] = token[at..] {
+            let end = at + 2 + usize::from(length);
+            if length >= 0x80 || end > token.len() {
+                return;
+            }
+            out.push((base + at + 1, 1));
+            if tag & 0x20 != 0 {
+                length_bytes(&token[at + 2..end], base + at + 2, out);
+            }
+            at = end;
+        }
+    }
+
+    /// Valid client tokens of each kind, short enough for one-byte lengths.
+    fn tokens() -> Vec<Vec<u8>> {
+        vec![
+            server_hint(),
+            encode_init(&[NTLMSSP_OID], Some(&b"NTLMSSP\0token"[..])),
+            encode_response(
+                Some(ACCEPT_INCOMPLETE),
+                true,
+                Some(&b"auth"[..]),
+                Some(&b"mic"[..]),
+            ),
+            encode_response(None, false, Some(&b"auth"[..]), None),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(seeded(256))]
+
+        // Arbitrary bytes, alone or under a token tag, decode to a token or an error.
+        #[test]
+        fn tokens_never_panic(
+            tag in prop::sample::select(vec![TAG_APPLICATION, 0xa0, 0xa1, TAG_SEQUENCE]),
+            bytes in vec(any::<u8>(), 0..96),
+        ) {
+            let _ = parse_client(&bytes);
+            let _ = parse_client(&encode(tag, &bytes));
+        }
+
+        // A valid token with a changed length byte or any other change decodes or fails
+        // without a panic; a cut or extended token is refused.
+        #[test]
+        fn mutated_tokens_bounded(choice in any::<Index>(), change in mutation()) {
+            let tokens = tokens();
+            let token = &tokens[choice.index(tokens.len())];
+            let mut fields = Vec::new();
+            length_bytes(token, 0, &mut fields);
+            let result = parse_client(&change.apply(token, &fields));
+            if let Mutation::Truncate(_) | Mutation::Extend(_) = change {
+                prop_assert!(result.is_err());
+            }
+        }
+
+        // Tokens from the encoders decode to the values they carry, long-form lengths
+        // included.
+        #[test]
+        fn tokens_round_trip(
+            state in proptest::option::of(0u8..=3),
+            mechanism in any::<bool>(),
+            token in proptest::option::of(vec(any::<u8>(), 0..300)),
+            list_mic in proptest::option::of(vec(any::<u8>(), 0..32)),
+            mechanisms in vec(vec(any::<u8>(), 1..12), 1..4),
+        ) {
+            let bytes = encode_response(state, mechanism, token.as_deref(), list_mic.as_deref());
+            let expected = ResponseToken {
+                state,
+                mechanism: mechanism.then(|| NTLMSSP_OID.to_vec()),
+                token: token.clone(),
+                list_mic,
+            };
+            prop_assert_eq!(parse_client(&bytes), Ok(ClientToken::Response(expected)));
+            let listed: Vec<&[u8]> = mechanisms.iter().map(Vec::as_slice).collect();
+            let bytes = encode_init(&listed, token.as_deref());
+            let mut list = Vec::new();
+            for mechanism in &mechanisms {
+                list.extend_from_slice(&encode(TAG_OID, mechanism));
+            }
+            let expected = InitToken {
+                mechanisms,
+                mechanism_list: encode(TAG_SEQUENCE, &list),
+                token,
+                list_mic: None,
+            };
+            prop_assert_eq!(parse_client(&bytes), Ok(ClientToken::Init(expected)));
+        }
     }
 }

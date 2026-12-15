@@ -12,10 +12,14 @@ use crate::access::{
 use crate::info::security as parts;
 use crate::info::volume;
 use crate::testing::{
-    Response, TestClient, directory_body, flush_body, logged_in, query_body, read_body,
-    rename_buffer, set_body, write_body,
+    Harness, Response, TestClient, directory_body, flush_body, ioctl_body, lock_body, logged_in,
+    query_body, read_body, rename_buffer, runtime, seeded, set_body, write_body,
 };
 use crate::wire::utf16_bytes;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestRunner};
+use std::cell::RefCell;
 
 const OPEN: u32 = 1;
 const CREATE: u32 = 2;
@@ -749,4 +753,159 @@ async fn close_failure_retains() {
     assert_eq!(disc.status(), status::SUCCESS);
     assert_eq!(backend.state.lock().adopted.len(), 1);
     let _ = second;
+}
+
+/// Offsets and lengths around zero, i64::MAX and u64::MAX.
+fn edge_u64() -> impl Strategy<Value = u64> {
+    let signed = i64::MAX as u64;
+    prop_oneof![
+        0u64..64,
+        (signed - 64)..=(signed + 64),
+        (u64::MAX - 64)..=u64::MAX,
+        any::<u64>(),
+    ]
+}
+
+/// A logged-in client holding a ten-byte file opened with `desired`, for property runs.
+fn opened(
+    runtime: &tokio::runtime::Runtime,
+    desired: u32,
+) -> (RefCell<TestClient>, Harness, FileId) {
+    let (mut client, harness, backend) = runtime.block_on(logged_in());
+    backend.put("p.bin", ObjectKind::File, b"0123456789");
+    let file = runtime.block_on(open(&mut client, "p.bin", desired));
+    (RefCell::new(client), harness, file)
+}
+
+// READ, LOCK and WRITE ranges are refused exactly when they wrap or end past i64::MAX, for
+// any offset and length a peer sends.
+#[test]
+fn ranges_never_wrap() {
+    let runtime = runtime();
+    let (client, _harness, file) = opened(&runtime, FILE_READ_DATA | FILE_WRITE_DATA);
+    let read = (edge_u64(), 0u32..=LIMIT);
+    let lock = (edge_u64(), edge_u64());
+    let write_range = (0u8..4, 0u64..64, vec(any::<u8>(), 0..16));
+    let mut runner = TestRunner::new(seeded(64));
+    let outcome = runner.run(&(read, lock, write_range), |(read, lock, write_range)| {
+        let mut client = client.borrow_mut();
+        runtime.block_on(async {
+            let signed = i64::MAX as u64;
+            let (offset, length) = read;
+            let response = client
+                .call(Command::Read, &read_body(file, offset, length))
+                .await;
+            let fits = offset
+                .checked_add(u64::from(length))
+                .is_some_and(|end| end <= signed);
+            prop_assert_eq!(response.status() == status::INVALID_PARAMETER, !fits);
+            let (start, span) = lock;
+            let wraps = span > 0 && start.checked_add(span - 1).is_none();
+            let range = [(start, span, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+            let response = client.call(Command::Lock, &lock_body(file, &range)).await;
+            prop_assert_eq!(response.status() == status::INVALID_LOCK_RANGE, wraps);
+            if response.status() == status::SUCCESS {
+                let range = [(start, span, LOCK_UNLOCK)];
+                let response = client.call(Command::Lock, &lock_body(file, &range)).await;
+                prop_assert_eq!(response.status(), status::SUCCESS);
+            }
+            // The in-memory backend grows the file to the offset, so accepted writes stay small.
+            let (kind, small, data) = write_range;
+            let length = data.len() as u64;
+            let offset = match kind {
+                0 => small,
+                1 => (signed - length).saturating_add(small % 16 + 1),
+                2 => u64::MAX - small,
+                _ => signed + 1 + small,
+            };
+            let fits =
+                offset == END_OFFSET || offset.checked_add(length).is_some_and(|end| end <= signed);
+            let response = write(&mut client, file, offset, &data).await;
+            prop_assert_eq!(response.status() == status::INVALID_PARAMETER, !fits);
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
+// SET_INFO buffers of any length answer a status; one shorter than its class needs is
+// INFO_LENGTH_MISMATCH.
+#[test]
+fn set_buffers_bounded() {
+    let runtime = runtime();
+    let desired = FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE;
+    let (client, _harness, file) = opened(&runtime, desired);
+    let minimums = vec![
+        (class::BASIC, 36),
+        (class::END_OF_FILE, 8),
+        (class::ALLOCATION, 8),
+        (class::DISPOSITION, 1),
+        (class::DISPOSITION_EX, 4),
+    ];
+    let cases = (
+        prop::sample::select(minimums),
+        vec(any::<u8>(), 0..48),
+        any::<bool>(),
+    );
+    let mut runner = TestRunner::new(seeded(64));
+    let outcome = runner.run(&cases, |((file_class, minimum), mut buffer, small)| {
+        // The in-memory backend resizes the file to a new end, so only small or refused ends run.
+        if matches!(file_class, class::END_OF_FILE | class::ALLOCATION) && buffer.len() >= 8 {
+            let low = u64::from(buffer[0]);
+            let end = if small { low } else { u64::MAX - low };
+            buffer[..8].copy_from_slice(&end.to_le_bytes());
+        }
+        let mut client = client.borrow_mut();
+        runtime.block_on(async {
+            let response = set(&mut client, file_class, file, &buffer).await;
+            let short = buffer.len() < minimum;
+            prop_assert_eq!(response.status() == status::INFO_LENGTH_MISMATCH, short);
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
+// FSCTL_VALIDATE_NEGOTIATE_INFO echoes the negotiated values when the client's view of
+// NEGOTIATE matches, and closes the connection without an answer when it differs.
+#[tokio::test]
+async fn validate_negotiate_checked() {
+    let (mut client, harness, _backend) = logged_in().await;
+    let dialects = [0x0202u16, 0x0210, 0x0300, 0x0302, 0x0311];
+    let mut input = 0x7fu32.to_le_bytes().to_vec();
+    input.extend_from_slice(&[0x11; 16]);
+    input.extend_from_slice(&1u16.to_le_bytes());
+    input.extend_from_slice(&(dialects.len() as u16).to_le_bytes());
+    for dialect in dialects {
+        input.extend_from_slice(&dialect.to_le_bytes());
+    }
+    let body = ioctl_body(VALIDATE_NEGOTIATE, &input);
+    let response = client.call(Command::Ioctl, &body).await;
+    assert_eq!(response.status(), status::SUCCESS);
+    let output = &response.body()[48..72];
+    let capabilities = crate::handshake::SERVER_CAPABILITIES.to_le_bytes();
+    assert_eq!(&output[..4], &capabilities);
+    assert_eq!(
+        &output[20..22],
+        &crate::handshake::SECURITY_MODE.to_le_bytes()
+    );
+    assert_eq!(&output[22..], &crate::handshake::DIALECT.to_le_bytes());
+    input[0] ^= 0x01;
+    let header = client.header(Command::Ioctl, 1);
+    let mismatch = TestClient::message(&header, &ioctl_body(VALIDATE_NEGOTIATE, &input));
+    client.send_sealed(&mismatch).await;
+    let end = crate::wire::read_frame(&mut client.stream, crate::wire::TRANSPORT_LIMIT).await;
+    assert_eq!(
+        end,
+        Ok(None),
+        "a different view closes the connection cleanly"
+    );
+    harness
+        .task
+        .await
+        .expect("the connection task ends without a panic");
 }
