@@ -8,7 +8,8 @@ libFuzzer targets for decoders of untrusted input, built with `cargo fuzz` on th
 toolchain. This crate is a workspace of its own with its own lockfile. The `Fuzz` workflow runs
 every target for five minutes each week and on manual dispatch.
 
-Run the commands below from the repository root. They need `cargo install cargo-fuzz --locked`.
+Run the commands below from the repository root. They need the cargo-fuzz version of the
+workflow: `cargo install cargo-fuzz --version 0.13.2 --locked`.
 
 ## Targets
 
@@ -68,6 +69,8 @@ checks. They come from the fixed fixtures; regenerate them after an encoding cha
 ```bash
 cargo run --manifest-path fuzz/Cargo.toml --example seeds
 ```
+
+Pull requests fail when the committed kpabe seeds differ from what this writes.
 
 ## Add a target
 
