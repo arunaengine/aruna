@@ -112,7 +112,7 @@ const REPARSE_SYMLINK: u32 = 0xA000_000C;
 const REPARSE_MOUNT: u32 = 0xA000_0003;
 
 // SAFETY: the declaration matches the ntdll export `NTSTATUS RtlGetVersion(PRTL_OSVERSIONINFOW)`,
-// which only writes the struct it is given.
+// which reads the size field of the struct it is given and writes only that struct.
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> NTSTATUS;
@@ -4589,14 +4589,16 @@ unsafe fn decode_identity(info: &CF_CALLBACK_INFO) -> Result<FileIdentity, CliEr
 
 // SAFETY: callers pass the `info` of a running callback, as `decode_identity` and `full_path` need.
 unsafe fn relative_dir(state: &ProviderState, info: &CF_CALLBACK_INFO) -> String {
-    // SAFETY: the caller's contract on `info` is the one `decode_identity` needs.
+    // SAFETY: `info` is the live info of a running callback, so its identity bytes stay valid
+    // for the whole callback.
     if let Ok(id) = unsafe { decode_identity(info) } {
         let base = state.backend.prefix();
         if let Some(rest) = id.key.strip_prefix(base) {
             return rest.trim_matches('/').to_string();
         }
     }
-    // SAFETY: the caller's contract on `info` is the one `full_path` needs.
+    // SAFETY: `info` is the live info of a running callback, so its NUL-terminated path
+    // strings stay valid for the whole callback.
     let path = unsafe { full_path(info) };
     relative_to_root(&state.sync_root, &path).unwrap_or_default()
 }
@@ -4665,7 +4667,8 @@ unsafe fn complete_placeholders(
             },
         },
     };
-    // SAFETY: `header`, `parameters` and `entries` with its buffers outlive this synchronous call.
+    // SAFETY: the TRANSFER_PLACEHOLDERS type, member and ParamSize agree, and `entries` with its
+    // name and identity buffers outlives this synchronous call.
     if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
         eprintln!("warning: CfExecute(TRANSFER_PLACEHOLDERS) failed: {error}");
         return false;
@@ -4698,7 +4701,8 @@ unsafe fn transfer_chunk(
             },
         },
     };
-    // SAFETY: `header`, `parameters` and the borrowed `data` live until CfExecute returns.
+    // SAFETY: the TRANSFER_DATA type, member and ParamSize agree; on success `data` holds `length`
+    // bytes (the fetch arm checks it) and outlives this synchronous call.
     if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
         eprintln!("warning: CfExecute(TRANSFER_DATA) failed: {error}");
         return false;
@@ -4737,7 +4741,8 @@ unsafe fn ack_operation(info: &CF_CALLBACK_INFO, kind: AckKind, status: NTSTATUS
         ParamSize: size,
         Anonymous: anonymous,
     };
-    // SAFETY: `header` and `parameters` are locals that live until CfExecute returns.
+    // SAFETY: each `kind` arm pairs its ACK type with its own union member and ParamSize, and
+    // both locals outlive this synchronous call.
     if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
         eprintln!("warning: CfExecute({label}) failed: {error}");
         return false;
@@ -4747,13 +4752,13 @@ unsafe fn ack_operation(info: &CF_CALLBACK_INFO, kind: AckKind, status: NTSTATUS
 
 // SAFETY: callers pass the `info` of a running NOTIFY_DELETE callback.
 unsafe fn ack_delete(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
-    // SAFETY: the caller's contract is the one `ack_operation` needs for a delete.
+    // SAFETY: `info` belongs to a live NOTIFY_DELETE request that waits for this ACK_DELETE.
     unsafe { ack_operation(info, AckKind::Delete, status) }
 }
 
 // SAFETY: callers pass the `info` of a running NOTIFY_RENAME callback.
 unsafe fn ack_rename(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
-    // SAFETY: the caller's contract is the one `ack_operation` needs for a rename.
+    // SAFETY: `info` belongs to a live NOTIFY_RENAME request that waits for this ACK_RENAME.
     unsafe { ack_operation(info, AckKind::Rename, status) }
 }
 

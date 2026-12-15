@@ -657,8 +657,8 @@ mod macos_netfs {
     const SINT32_KIND: CfIndex = 3;
     const MNT_RDONLY: i32 = 0x0000_0001;
 
-    // SAFETY: each declaration matches its CoreFoundation C prototype, and the statics are
-    // immutable values that the framework exports.
+    // SAFETY: the functions match their C prototypes; the two callback statics are `u8` stand-ins
+    // for exported structures, and only their addresses reach CoreFoundation.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         #[link_name = "kCFAllocatorDefault"]
@@ -835,7 +835,8 @@ mod macos_netfs {
             )
         };
         if !mountpoints.is_null() {
-            // SAFETY: NetFS hands `mountpoints` to the caller, and it is released once here.
+            // SAFETY: assumes NetFS hands any non-null `mountpoints` to the caller, also when the
+            // mount fails; it is released once here.
             unsafe { cf_release(mountpoints) };
         }
         if status != 0 {
