@@ -5,18 +5,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FilePath;
 
-use aruna_core::compute::has_wildcard;
-use aruna_core::structs::execution::job::input::{
-    ExecutionSpec, InputMode, InputSelection, InputSource,
+use aruna_core::compute::{
+    directory_pattern, has_wildcard, literal_prefix, output_glob, output_suffix, paths_overlap,
 };
+use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
+use aruna_core::structs::execution::job::input::{
+    ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, OutputDestination,
+    OutputSelection,
+};
+use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use axum::http::StatusCode;
 use ulid::Ulid;
 
-use super::wire::{TesExecutor, TesFileType, TesInput, TesTask};
+use super::wire::{TesExecutor, TesFileType, TesInput, TesOutput, TesTask};
 use super::{
     BACKEND_TAG_KEY, DERIVED_TAG_KEYS, EXECUTOR_TAG_KEY, GROUP_TAG_KEY, IDEMPOTENCY_TAG_KEY,
-    TesError, map_task_outputs, map_task_resources, parse_s3_url, target_modes, validate_path,
+    TesError,
 };
 use crate::routes::execution::jobs::ExecutionTarget;
 
@@ -255,4 +260,227 @@ pub(super) fn parse_input_url(
         version_id: Some(arn.version.to_string()),
     };
     Ok((source, Some(arn.node_id)))
+}
+
+fn map_task_outputs(
+    task: &TesTask,
+    inputs: &[InputSelection],
+) -> Result<Vec<OutputSelection>, TesError> {
+    if task.outputs.len() > MAX_EXECUTION_OUTPUTS {
+        return Err(TesError::bad_request("too many task outputs"));
+    }
+    let mut file_outputs: Vec<OutputSelection> = Vec::with_capacity(task.outputs.len());
+    for output in task.outputs.iter().chain(&nextflow_output(task)) {
+        let output = map_output(output)?;
+        if file_outputs
+            .iter()
+            .any(|existing| existing.container_path == output.container_path)
+        {
+            return Err(TesError::bad_request("duplicate output path"));
+        }
+        // Globs share their url, the directory each match is written below; a literal never does.
+        if file_outputs.iter().any(|existing| {
+            existing.destination == output.destination
+                && (existing.path_prefix.is_none() || output.path_prefix.is_none())
+        }) {
+            return Err(TesError::bad_request("duplicate output destination"));
+        }
+        file_outputs.push(output);
+    }
+    for output in &file_outputs {
+        // A pattern is captured under its literal prefix, which is the directory
+        // the container must be able to write.
+        let parent = if has_wildcard(&output.container_path) {
+            literal_prefix(&output.container_path)
+                .map_err(|_| TesError::bad_request("invalid output parent path"))?
+        } else {
+            FilePath::new(&output.container_path)
+                .parent()
+                .ok_or_else(|| TesError::bad_request("invalid output parent path"))?
+                .to_path_buf()
+        };
+        let parent = parent
+            .to_str()
+            .ok_or_else(|| TesError::bad_request("invalid output parent path"))?;
+        if parent == "/" {
+            return Err(TesError::bad_request("root output parent is forbidden"));
+        }
+        // A glob may match a staged input; capture skips it, as Nextflow globs its work dir.
+        for input in inputs {
+            if let Some(path) = input.container_path.as_deref()
+                && (path == output.container_path
+                    || paths_overlap(path, parent)
+                        .map_err(|_| TesError::bad_request("invalid input or output path"))?)
+            {
+                return Err(TesError::bad_request("input and output paths overlap"));
+            }
+        }
+    }
+
+    Ok(file_outputs)
+}
+
+/// Nextflow keeps eval and env outputs in `.command.env` and metrics in `.command.trace`, which
+/// its TES plugin never declares; a Nextflow task gets them as one optional glob.
+fn nextflow_output(task: &TesTask) -> Option<TesOutput> {
+    let exitcode = task
+        .outputs
+        .iter()
+        .find(|output| output.path == "/work/.exitcode");
+    let wrapper = task
+        .inputs
+        .iter()
+        .find(|input| input.path == "/work/.command.run");
+    let url = exitcode.and_then(|output| output.url.as_deref());
+    let (directory, _) = url
+        .or_else(|| wrapper.and_then(|input| input.url.as_deref()))?
+        .rsplit_once('/')?;
+    // The one-letter classes make it a pattern, so a file the task never wrote is no error.
+    Some(TesOutput {
+        url: Some(directory.to_string()),
+        path: "/work/.command.{en[v],trac[e]}".to_string(),
+        path_prefix: Some("/work".to_string()),
+        ..Default::default()
+    })
+}
+
+fn map_output(output: &TesOutput) -> Result<OutputSelection, TesError> {
+    validate_path(&output.path, "output path", false)?;
+    let mut path_prefix = output_prefix(output)?;
+    let mut container_path = output.path.clone();
+    // A literal directory is captured as every file below it, keyed under its url.
+    if output.kind == TesFileType::Directory && path_prefix.is_none() {
+        container_path = directory_pattern(&output.path);
+        path_prefix = Some(output.path.clone());
+    }
+    let url = output
+        .url
+        .as_deref()
+        .ok_or_else(|| TesError::bad_request("output url is required"))?;
+    let (bucket, key) = parse_s3_url(url, "output")?;
+    Ok(OutputSelection {
+        container_path,
+        path_prefix,
+        destination_node_id: None,
+        destination: OutputDestination::S3 { bucket, key },
+        name: output.name.clone(),
+        description: output.description.clone(),
+    })
+}
+
+/// TES 1.1 makes `path_prefix` required when `path` carries POSIX wildcards and
+/// ignored otherwise, so a wildcard-free output drops any prefix it was sent.
+fn output_prefix(output: &TesOutput) -> Result<Option<String>, TesError> {
+    if !has_wildcard(&output.path) {
+        return Ok(None);
+    }
+    output_glob(&output.path).map_err(|error| {
+        TesError::bad_request(format!(
+            "output path `{}` is not a valid pattern: {error}",
+            output.path
+        ))
+    })?;
+    let prefix = output.path_prefix.as_deref().ok_or_else(|| {
+        TesError::bad_request(format!(
+            "output path `{}` contains wildcards and requires path_prefix",
+            output.path
+        ))
+    })?;
+    validate_path(prefix, "output path_prefix", false)?;
+    if has_wildcard(prefix) || output_suffix(&output.path, prefix).is_none() {
+        return Err(TesError::bad_request(format!(
+            "output path_prefix `{prefix}` must be a literal ancestor of `{}`",
+            output.path
+        )));
+    }
+    Ok(Some(prefix.to_string()))
+}
+
+fn validate_path(value: &str, role: &str, allow_root: bool) -> Result<(), TesError> {
+    let invalid = !value.starts_with('/')
+        || value.contains('\0')
+        || (!allow_root && value == "/")
+        || (value != "/"
+            && value
+                .split('/')
+                .skip(1)
+                .any(|component| component.is_empty() || component == "." || component == ".."));
+    if invalid {
+        return Err(TesError::bad_request(format!(
+            "{role} must be an absolute canonical path"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_s3_url(url: &str, role: &str) -> Result<(String, String), TesError> {
+    let rest = url
+        .strip_prefix("s3://")
+        .ok_or_else(|| TesError::bad_request(format!("only s3:// {role} urls are supported")))?;
+    let (bucket, key) = rest
+        .split_once('/')
+        .ok_or_else(|| TesError::bad_request(format!("s3 {role} url must be s3://bucket/key")))?;
+    if bucket.is_empty() || key.is_empty() {
+        return Err(TesError::bad_request(format!(
+            "s3 {role} url must be s3://bucket/key"
+        )));
+    }
+    Ok((bucket.to_string(), key.to_string()))
+}
+
+fn map_task_resources(task: &TesTask) -> Result<ComputeResources, TesError> {
+    let cpu_cores = task.resources.as_ref().and_then(|r| r.cpu_cores);
+    if cpu_cores == Some(0) {
+        return Err(TesError::bad_request("invalid cpu_cores"));
+    }
+    if task
+        .resources
+        .as_ref()
+        .is_some_and(|resources| !resources.zones.is_empty())
+    {
+        return Err(TesError::bad_request("resource zones are not supported"));
+    }
+
+    let ram_bytes = task
+        .resources
+        .as_ref()
+        .and_then(|r| r.ram_gb)
+        .map(|gb| gb_to_bytes(gb, "ram_gb"))
+        .transpose()?;
+    let disk_bytes = task
+        .resources
+        .as_ref()
+        .and_then(|r| r.disk_gb)
+        .map(|gb| gb_to_bytes(gb, "disk_gb"))
+        .transpose()?;
+    Ok(ComputeResources {
+        cpu_cores,
+        ram_bytes,
+        disk_bytes,
+        max_walltime_ms: None,
+        preemptible: task
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.preemptible)
+            .unwrap_or(false),
+        gpus: None,
+    })
+}
+
+fn gb_to_bytes(gb: f64, field: &str) -> Result<u64, TesError> {
+    let bytes = (gb * 1_000_000_000.0) as u64;
+    if !gb.is_finite() || gb <= 0.0 || bytes == 0 || bytes > i64::MAX as u64 {
+        return Err(TesError::bad_request(format!("invalid {field}")));
+    }
+    Ok(bytes)
+}
+
+/// How a task reads its inputs. No run owns a bucket: a realm run reads the
+/// buckets its inputs live in, and a device refuses mounts, so a local run
+/// stages the same objects as files.
+pub(super) fn target_modes(target: ExecutionTarget) -> (InputMode, WorkspaceMode) {
+    match target {
+        ExecutionTarget::Realm => (InputMode::Mount, WorkspaceMode::None),
+        ExecutionTarget::Local => (InputMode::Snapshot, WorkspaceMode::None),
+    }
 }

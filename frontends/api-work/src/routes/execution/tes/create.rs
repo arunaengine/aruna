@@ -18,11 +18,10 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use ulid::Ulid;
 
-use super::spec::{map_execution_spec, resolve_task_group};
+use super::spec::{map_execution_spec, resolve_task_group, target_modes};
 use super::wire::{TesTask, TesTaskResponse};
 use super::{
-    TARGET_TAG_KEY, TesCaller, TesError, TesErrorPayload, authenticate_tes, target_modes,
-    tes_json_response,
+    TARGET_TAG_KEY, TesCaller, TesError, TesErrorPayload, authenticate_tes, tes_json_response,
 };
 use crate::auth::ValidatedBearer;
 use crate::auth::require_owner;
