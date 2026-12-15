@@ -348,13 +348,13 @@ fn listed_hash_revoked() {
 
 #[test]
 fn foreign_link_refused() {
-    // Only the realm this node serves can resolve a linked login.
+    // Only the realm this node serves opens a federated session, so its link is never read.
     let minted = linked_token();
     let mut operation = decoding(&minted, RevocationCheck::Skipped);
     operation.checks.linked_realm = None;
     assert!(matches!(
         operation.first(),
-        Err(ArunaBearerError::TokenRevoked)
+        Err(ArunaBearerError::RealmNotTrusted)
     ));
 }
 
