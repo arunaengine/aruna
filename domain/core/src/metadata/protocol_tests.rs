@@ -576,11 +576,16 @@ proptest! {
             let plain = decode_message(&bytes).unwrap();
             prop_assert_eq!(encode_message(&plain), encode_message(&message));
         }
-        if let Ok(answer) = decode_answer(&bytes)
-            && !matches!(answer, MetadataTransportMessage::ExportAnswer { .. })
-        {
+        if let Ok(answer) = decode_answer(&bytes) {
             let plain = decode_message(&bytes).unwrap();
-            prop_assert_eq!(encode_message(&plain), encode_message(&answer));
+            match answer {
+                // Only an export header followed by its body becomes an export answer.
+                MetadataTransportMessage::ExportAnswer { .. } => prop_assert!(matches!(
+                    plain,
+                    MetadataTransportMessage::ForwardedExport { .. }
+                )),
+                answer => prop_assert_eq!(encode_message(&plain), encode_message(&answer)),
+            }
         }
     }
 
@@ -613,6 +618,9 @@ proptest! {
         let prefix = &payload[..variant_prefix(payload, length)];
         prop_assert_eq!(check_variant(prefix, length), Ok(()));
         prop_assert_eq!(decode_frame(class, payload), Ok(message.clone()));
+        if !matches!(message, MetadataTransportMessage::ForwardedExport { .. }) {
+            prop_assert_eq!(decode_answer(payload), Ok(message.clone()));
+        }
         prop_assert_eq!(
             decode_frame(class ^ 1, payload),
             Err("metadata frame class does not match message".to_string())
@@ -676,6 +684,42 @@ fn export_body_bounds() {
         Ok(MetadataTransportMessage::ExportAnswer {
             result: Err(MetadataReadError::NotFound),
         })
+    );
+}
+
+#[test]
+fn export_answer_refused() {
+    // A peer sends an export header and its body; only this node reads them into an answer.
+    let asked = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let reply = |message: MetadataTransportMessage| {
+        let answer = crate::events::MetadataAnswer {
+            peer: asked,
+            elapsed: Duration::ZERO,
+            result: Ok(encode_message(&message).unwrap()),
+        };
+        let event = Event::Net(NetEvent::MetadataAnswer(Box::new(answer)));
+        peer_reply(asked, IoResult::Event(Box::new(event))).unwrap()
+    };
+
+    assert_eq!(
+        reply(MetadataTransportMessage::ForwardedExport {
+            result: Err(MetadataReadError::NotFound),
+        }),
+        Ok(MetadataTransportMessage::ExportAnswer {
+            result: Err(MetadataReadError::NotFound),
+        })
+    );
+    assert_eq!(
+        reply(MetadataTransportMessage::ExportAnswer {
+            result: Err(MetadataReadError::NotFound),
+        }),
+        Err(PeerRequestError::Failed(MetadataError::Backend(
+            "metadata export answer is not a wire message".to_string()
+        )))
+    );
+    assert_eq!(
+        reply(MetadataTransportMessage::SyncMirrorCreated),
+        Ok(MetadataTransportMessage::SyncMirrorCreated)
     );
 }
 
