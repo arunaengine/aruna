@@ -354,4 +354,37 @@ mod tests {
         };
         assert_eq!(entry.blake3(), Some("abc"));
     }
+
+    #[test]
+    fn refuses_local_paths() {
+        // Windows paths, a bare scheme and names with spaces are not buckets; keys stay as given.
+        for raw in [
+            r"C:\data\a.txt",
+            r"data\a.txt",
+            "s3://",
+            "",
+            "my data/a.txt",
+        ] {
+            assert!(RemotePath::parse(raw).is_err(), "{raw}");
+        }
+        let path = RemotePath::parse("s3://data/run 1/\u{e4} b.txt").unwrap();
+        assert_eq!(
+            (path.bucket.as_str(), path.key.as_str()),
+            ("data", "run 1/\u{e4} b.txt")
+        );
+        assert!(is_explicit("s3://data") && !is_explicit("data/x"));
+    }
+
+    #[test]
+    fn refuses_mixed_sets() {
+        // Copies in different distributed sets are ambiguous unless the local node holds one.
+        let sets = page(vec![hit("a", Some("s1")), hit("b", Some("s2"))]);
+        assert!(choose_node("data", &sets, None, None).is_err());
+        assert_eq!(
+            choose_node("data", &sets, Some("b"), None).unwrap().node_id,
+            "b"
+        );
+        let mixed = page(vec![hit("a", Some("s1")), hit("b", None)]);
+        assert!(choose_node("data", &mixed, Some("c"), None).is_err());
+    }
 }
