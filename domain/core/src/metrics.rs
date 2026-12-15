@@ -13,6 +13,7 @@ use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::{Metric, Registry, Unit};
 use std::sync::{PoisonError, RwLock};
+use std::time::Duration;
 
 /// Exponential request-duration buckets in seconds, spanning ~1 ms to 60 s.
 const DURATION_BUCKETS_SECONDS: [f64; 15] = [
@@ -216,6 +217,123 @@ impl WatchMetricReason {
     }
 }
 
+/// Request, session and connection metrics of the SMB server.
+#[derive(Clone, Debug)]
+pub struct SmbMetrics {
+    requests: Family<CommandStatusLabels, Counter>,
+    request_duration: Family<CommandLabels, Histogram>,
+    sessions: Family<OutcomeLabels, Counter>,
+    connections: Gauge,
+}
+
+impl SmbMetrics {
+    pub fn new() -> Self {
+        Self {
+            requests: Family::default(),
+            request_duration: duration_family(),
+            sessions: Family::default(),
+            connections: Gauge::default(),
+        }
+    }
+
+    pub fn record_request(&self, command: &'static str, status: StatusClass, elapsed: Duration) {
+        self.requests
+            .get_or_create(&CommandStatusLabels {
+                command,
+                status: status.as_str(),
+            })
+            .inc();
+        self.request_duration
+            .get_or_create(&CommandLabels { command })
+            .observe(elapsed.as_secs_f64());
+    }
+
+    pub fn record_session(&self, outcome: &'static str) {
+        self.sessions
+            .get_or_create(&OutcomeLabels { outcome })
+            .inc();
+    }
+
+    /// Counts one open connection until the returned slot is dropped.
+    pub fn open_connection(&self) -> GaugeSlot {
+        GaugeSlot::hold(&self.connections)
+    }
+
+    pub fn register(&self, metrics: &NodeMetrics) {
+        metrics.register(
+            "smb_requests",
+            "SMB requests by command and status class",
+            self.requests.clone(),
+        );
+        metrics.register_with_unit(
+            "smb_request_duration",
+            "SMB request duration by command",
+            Unit::Seconds,
+            self.request_duration.clone(),
+        );
+        metrics.register(
+            "smb_sessions",
+            "SMB session setups that opened or refused a session",
+            self.sessions.clone(),
+        );
+        metrics.register(
+            "smb_connections",
+            "Open SMB connections",
+            self.connections.clone(),
+        );
+    }
+}
+
+impl Default for SmbMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How a file protocol request ended, as one bounded label value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusClass {
+    Success,
+    ClientError,
+    AccessDenied,
+    ServerError,
+    /// No answer was sent: the client cancelled it or the connection closed first.
+    Cancelled,
+}
+
+impl StatusClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::ClientError => "client_error",
+            Self::AccessDenied => "access_denied",
+            Self::ServerError => "server_error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// One count held in a gauge and given back when the slot is dropped.
+#[derive(Debug)]
+pub struct GaugeSlot {
+    gauge: Gauge,
+}
+
+impl GaugeSlot {
+    fn hold(gauge: &Gauge) -> Self {
+        gauge.inc();
+        Self {
+            gauge: gauge.clone(),
+        }
+    }
+}
+
+impl Drop for GaugeSlot {
+    fn drop(&mut self) {
+        self.gauge.dec();
+    }
+}
+
 /// Collapses nonstandard request methods to `other` so arbitrary extension
 /// tokens cannot mint unbounded label values.
 pub fn method_label(method: &str) -> &'static str {
@@ -241,6 +359,26 @@ struct WatchAuthorizationLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct BuildInfoLabels {
     version: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CommandStatusLabels {
+    command: &'static str,
+    status: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CommandLabels {
+    command: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OutcomeLabels {
+    outcome: &'static str,
+}
+
+fn duration_family<S: Clone + std::hash::Hash + Eq>() -> Family<S, Histogram> {
+    Family::<S, Histogram>::new_with_constructor(|| Histogram::new(DURATION_BUCKETS_SECONDS))
 }
 
 #[cfg(test)]

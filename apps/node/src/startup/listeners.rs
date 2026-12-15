@@ -332,6 +332,7 @@ impl StartedListeners {
             }),
         );
         let file_driver_ctx = driver_ctx.clone();
+        let file_metrics = metrics.clone();
         let mut smb_backend = None;
         let mut smb_tunnel = None;
         if vfs.smb_listen_addr.is_some() || vfs.smb_tunnel {
@@ -347,7 +348,8 @@ impl StartedListeners {
                 },
             ));
             let smb_server =
-                SmbServer::new(backend.clone(), shared_limits.clone(), SmbConfig::default())?;
+                SmbServer::new(backend.clone(), shared_limits.clone(), SmbConfig::default())?
+                    .with_metrics(&file_metrics);
             let (tunnel, handle) = match vfs.smb_listen_addr {
                 Some(address) => {
                     let listener = TcpListener::bind(address).await?;
