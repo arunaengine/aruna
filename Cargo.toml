@@ -123,11 +123,11 @@ async_zip = { package = "astral_async_zip", version = "0.0.24", features = [
     "tokio",
     "deflate",
 ] }
-aws-config = { version = "1.14.0", default-features = false, features = [
+aws-config = { version = "1.15.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
-aws-sdk-s3 = { version = "1.165.0", default-features = false, features = [
+aws-sdk-s3 = { version = "1.166.0", default-features = false, features = [
     "default-https-client",
     "http-1x",
     "rt-tokio",
@@ -139,7 +139,7 @@ aws-smithy-runtime-api = { version = "1.23.0", features = ["client"] }
 axum = "0.8.9"
 bao-tree = "0.17.0"
 base64 = "0.23.1"
-blake3 = { version = "=1.8.7", features = ["serde"] }
+blake3 = { version = "=1.8.9", features = ["serde"] }
 bls12_381_plus = { version = "=0.10.1", default-features = false, features = ["groups", "pairings", "alloc"] }
 bollard = "0.22.0"
 byteview = "0.10.2"
@@ -152,8 +152,8 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
-# Pinned to craqle 0.3.2 main (data entity removal) and Irokle 0.3.2; resolves the irokle below.
-craqle = { git = "https://github.com/arunaengine/craqle", rev = "a002de3335dbcca23160164e3eb868f2da4a0358", features = [
+# Pinned to craqle 0.3.2 main (dependency updates) and Irokle 0.3.2; resolves the irokle below.
+craqle = { git = "https://github.com/arunaengine/craqle", rev = "1654f4979f4e92becca6e900f5eba567df458cd0", features = [
     "iroh",
     "shacl-core",
 ] }
@@ -207,7 +207,7 @@ iceberg-datafusion = "0.11.0"
 ipnet = "2.12.3"
 iroh = "1.7.0"
 # Pinned to the exact revision craqle uses so one irokle crate is resolved.
-irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "063d8be559f6f181257b22cca2d4cbde7d046969", features = [
+irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "96ac409cd6eaef5aa0952a1aef685ab463502d70", features = [
     "fjall",
     "iroh",
 ] }
@@ -260,7 +260,7 @@ parking_lot = "0.13.0"
 parquet = "58.4.2"
 pbkdf2 = "0.13.0"
 percent-encoding = "2.3.2"
-pithos_lib = { git = "https://github.com/arunaengine/pithos", rev = "2996df4269dd93fff3421e516fdd11f1a47c3be7", default-features = false, features = ["async"] }
+pithos_lib = { git = "https://github.com/arunaengine/pithos", rev = "96b079f579232457ad947834a53b4235ce8252a1", default-features = false, features = ["async"] }
 postcard = { version = "1.2.0", features = ["alloc"] }
 prometheus-client = "0.26.0"
 proptest = "1.12.0"
@@ -320,10 +320,10 @@ toml = "1.2.3"
 tokio-util = { version = "0.7.20", features = ["compat", "io-util", "rt"] }
 tower = { version = "0.5.3", features = ["limit"] }
 tower-http = { version = "0.7.1", features = ["compression-br", "compression-gzip", "cors", "fs", "timeout"] }
-tracing = "0.1.44"
+tracing = "0.1.45"
 tracing-core = "0.1.37"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
-tracing-subscriber = { version = "0.3.23", features = [
+tracing-subscriber = { version = "0.3.24", features = [
     "env-filter",
     "time",
     "fmt",

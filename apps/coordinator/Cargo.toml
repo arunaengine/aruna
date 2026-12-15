@@ -35,8 +35,8 @@ sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
