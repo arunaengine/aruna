@@ -374,9 +374,7 @@ async fn read_current_user(state: &ServerState, user_id: UserId) -> ServerResult
         .map_err(ServerError::from)
 }
 
-pub(super) fn preferences_from_attributes(
-    attributes: &HashMap<String, String>,
-) -> UserPreferencesResponse {
+fn preferences_from_attributes(attributes: &HashMap<String, String>) -> UserPreferencesResponse {
     UserPreferencesResponse {
         preferred_profile_path: attributes.get("ui.preferred_profile_path").cloned(),
         favourite_metadata_ids: attributes
@@ -477,4 +475,28 @@ fn collect_group_roles(
         .filter(|(_, role)| role.assigned_users.contains(&user_id))
         .map(|(role_id, role)| map_user_role(role_id, role))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preferences_from_attributes;
+
+    #[test]
+    fn decodes_dashboard_scope() {
+        // Only the two documented values decode; anything else reads as unset.
+        let scope = |value: &str| {
+            preferences_from_attributes(&std::collections::HashMap::from([(
+                "ui.dashboard_scope".to_string(),
+                value.to_string(),
+            )]))
+            .dashboard_scope
+        };
+        assert_eq!(scope("personal").as_deref(), Some("personal"));
+        assert_eq!(scope(" realm ").as_deref(), Some("realm"));
+        assert_eq!(scope("everything"), None);
+        assert_eq!(
+            preferences_from_attributes(&std::collections::HashMap::new()).dashboard_scope,
+            None
+        );
+    }
 }

@@ -273,7 +273,7 @@ async fn secrets_where(
 /// What an outstanding enrollment reads as. An unclaimed secret past its expiry
 /// is dead whether or not a later request has pruned it, so it must never be
 /// reported as an enrollment still in flight.
-pub(super) fn enrollment_status(claimed: bool, expires_at: u64, now: u64) -> &'static str {
+fn enrollment_status(claimed: bool, expires_at: u64, now: u64) -> &'static str {
     match (claimed, expires_at <= now) {
         (true, _) => "claimed",
         (false, true) => "expired",

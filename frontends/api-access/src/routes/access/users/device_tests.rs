@@ -2,12 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{UserDeviceResponse, evict_device, list_user_devices, revoke_user_device};
+use super::{
+    UserDeviceResponse, enrollment_status, evict_device, list_user_devices, revoke_user_device,
+};
 use crate::auth::UnrestrictedAuth;
 use crate::auth::extract;
 use crate::error::ServerError;
 use crate::routes::access::admin_tokens::revoke_user_tokens;
-use crate::routes::access::users::profile::preferences_from_attributes;
 use crate::routes::access::users::status::{AccountStatusRequest, put_status};
 use crate::server::state::ServerState;
 use aruna_core::effects::{Effect, StorageEffect};
@@ -430,23 +431,14 @@ async fn admin_spares_management() {
     ));
 }
 
+// An unclaimed enrollment past its expiry is dead: reporting it as pending
+// would show an enrollment in flight that can never complete.
 #[test]
-fn decodes_dashboard_scope() {
-    // Only the two documented values decode; anything else reads as unset.
-    let scope = |value: &str| {
-        preferences_from_attributes(&std::collections::HashMap::from([(
-            "ui.dashboard_scope".to_string(),
-            value.to_string(),
-        )]))
-        .dashboard_scope
-    };
-    assert_eq!(scope("personal").as_deref(), Some("personal"));
-    assert_eq!(scope(" realm ").as_deref(), Some("realm"));
-    assert_eq!(scope("everything"), None);
-    assert_eq!(
-        preferences_from_attributes(&std::collections::HashMap::new()).dashboard_scope,
-        None
-    );
+fn reports_expired_enrollment() {
+    assert_eq!(enrollment_status(false, 100, 99), "pending");
+    assert_eq!(enrollment_status(false, 100, 100), "expired");
+    assert_eq!(enrollment_status(false, 100, 101), "expired");
+    assert_eq!(enrollment_status(true, 100, 101), "claimed");
 }
 
 #[tokio::test]

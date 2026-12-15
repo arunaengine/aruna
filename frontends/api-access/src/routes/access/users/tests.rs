@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::device::enrollment_status;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, SessionKind};
 use aruna_core::structs::identity::realm::RealmId;
@@ -13,16 +12,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use std::sync::Arc;
 use ulid::Ulid;
-
-// An unclaimed enrollment past its expiry is dead: reporting it as pending
-// would show an enrollment in flight that can never complete.
-#[test]
-fn reports_expired_enrollment() {
-    assert_eq!(enrollment_status(false, 100, 99), "pending");
-    assert_eq!(enrollment_status(false, 100, 100), "expired");
-    assert_eq!(enrollment_status(false, 100, 101), "expired");
-    assert_eq!(enrollment_status(true, 100, 101), "claimed");
-}
 
 #[tokio::test]
 async fn federated_profile_synthesized() {
