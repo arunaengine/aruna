@@ -407,6 +407,11 @@ impl Collector for StorageCollector {
                 "Total storage transaction conflicts observed",
                 snapshot.conflicts_total,
             ),
+            (
+                "storage_failures",
+                "Total storage effect errors that ended a request, transaction conflicts excluded",
+                snapshot.failed_total,
+            ),
         ] {
             let counter = ConstCounter::new(value);
             let metric_encoder =

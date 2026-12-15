@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_core::effects::StorageEffect;
+use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_ops_identity::shard::recovery::RecoveryError;
 use aruna_storage::storage::handle::StorageHandle;
@@ -544,8 +545,55 @@ async fn metrics_expose_storage() {
         body.contains("aruna_queue_probe_up{queue=\"document_sync_outbox\"}"),
         "{body}"
     );
+    assert!(body.contains("aruna_storage_failures_total "), "{body}");
     assert!(
         body.contains("aruna_readiness_check{check=\"storage\"} "),
         "{body}"
     );
+}
+
+// A conflict counts as an error but not as a failure, because callers retry it.
+#[tokio::test]
+async fn storage_failures_exported() {
+    let (storage, receivers) = StorageHandle::new();
+    let receiver = receivers.foreground;
+    let responder = std::thread::spawn(move || {
+        for error in [
+            StorageError::TransactionNotFound,
+            StorageError::TransactionConflict,
+        ] {
+            let (_effect, response_tx, _span, _enqueued_at, _in_flight) =
+                receiver.recv().expect("storage effect should arrive");
+            assert!(response_tx.send(StorageEvent::Error { error }));
+        }
+    });
+    for _ in 0..2 {
+        let event = storage
+            .send_storage_effect(StorageEffect::StartTransaction { read: false })
+            .await;
+        assert!(matches!(event, Event::Storage(StorageEvent::Error { .. })));
+    }
+    responder.join().unwrap();
+
+    let metrics = NodeMetrics::new();
+    metrics.register_collector(StorageCollector {
+        ctx: ctx_with_storage(storage),
+    });
+    let body = metrics.render();
+    let expected = concat!(
+        "# HELP aruna_storage_requests Total storage effect requests dispatched\n",
+        "# TYPE aruna_storage_requests counter\n",
+        "aruna_storage_requests_total 2\n",
+        "# HELP aruna_storage_errors Total storage effect errors observed\n",
+        "# TYPE aruna_storage_errors counter\n",
+        "aruna_storage_errors_total 2\n",
+        "# HELP aruna_storage_conflicts Total storage transaction conflicts observed\n",
+        "# TYPE aruna_storage_conflicts counter\n",
+        "aruna_storage_conflicts_total 1\n",
+        "# HELP aruna_storage_failures Total storage effect errors that ended a request, ",
+        "transaction conflicts excluded\n",
+        "# TYPE aruna_storage_failures counter\n",
+        "aruna_storage_failures_total 1\n",
+    );
+    assert!(body.contains(expected), "{body}");
 }
