@@ -358,6 +358,89 @@ fn foreign_link_refused() {
     ));
 }
 
+fn realm_of(seed: u8) -> RealmId {
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    RealmId::from_bytes(key.verifying_key().to_bytes())
+}
+
+/// A token the realm of `seed` signed for `user_id`, with a session of `kind` when given.
+fn realm_token(seed: u8, user_id: UserId, kind: Option<SessionKind>) -> String {
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let session = kind.map(|kind| SessionRef {
+        sid: ulid::Ulid::from_bytes([3; 16]).to_string(),
+        kind,
+        name: None,
+        via: None,
+    });
+    let config = CreateTokenConfig {
+        time: FIXED_NOW,
+        expiry: Some(FIXED_NOW + 600),
+        user_id,
+        realm_id: realm_of(seed),
+        node_capabilities: NodeCapabilities::management_node(key).unwrap(),
+        session,
+        restrictions: None,
+    };
+    mint_token(&config, ulid::Ulid::from_bytes([4; 16])).unwrap()
+}
+
+/// Decodes `token` on a node of `local` that trusts `local` and `other`.
+fn decode_on(token: &str, local: RealmId, other: RealmId) -> DecodeTokenOperation {
+    let checks = TokenChecks {
+        trust: IssuerTrust::Listed(HashSet::from([local, other])),
+        revocation: RevocationCheck::Realm,
+        linked_realm: Some(local),
+        keys: IssuerKeys::Uncached,
+    };
+    let mut operation = DecodeTokenOperation::new(token, checks);
+    operation.stamp(FIXED_NOW * 1000);
+    operation
+}
+
+#[test]
+fn foreign_federation_refused() {
+    // A second trusted realm may not open a federated session for a user of this realm.
+    let (local, other) = (realm_of(13), realm_of(15));
+    let user = UserId::local(ulid::Ulid::from_bytes([1; 16]), local);
+    let token = realm_token(15, user, Some(SessionKind::Federated));
+    let mut operation = decode_on(&token, local, other);
+    assert_eq!(operation.first(), Err(ArunaBearerError::RealmNotTrusted));
+}
+
+#[test]
+fn local_federation_decodes() {
+    // This realm's own federated session of a foreign user still passes its revocation check.
+    let (local, other) = (realm_of(13), realm_of(15));
+    let foreign = UserId::new(ulid::Ulid::from_bytes([1; 16]), other);
+    let token = realm_token(13, foreign, Some(SessionKind::Federated));
+    let mut operation = decode_on(&token, local, other);
+    assert_eq!(operation.first(), Ok(Next::Call(config_call(local))));
+    let config = RealmConfigDocument::new(local, Vec::new(), 2);
+    let Ok(Next::Done(claims)) = operation.next(config_row(&config)) else {
+        panic!("expected the claims");
+    };
+    assert_eq!(claims.sub, foreign.to_string());
+    assert_eq!(claims.session_kind, Some(SessionKind::Federated));
+}
+
+#[test]
+fn foreign_token_accepted() {
+    // An ordinary token of a second trusted realm is judged by that realm's config as before.
+    let (local, other) = (realm_of(13), realm_of(15));
+    let user = UserId::local(ulid::Ulid::from_bytes([1; 16]), other);
+    for kind in [None, Some(SessionKind::Portal)] {
+        let token = realm_token(15, user, kind);
+        let mut operation = decode_on(&token, local, other);
+        assert_eq!(operation.first(), Ok(Next::Call(config_call(other))));
+        let config = RealmConfigDocument::new(other, Vec::new(), 2);
+        let Ok(Next::Done(claims)) = operation.next(config_row(&config)) else {
+            panic!("expected the claims");
+        };
+        assert_eq!(claims.sub, user.to_string());
+        assert_eq!(claims.session_kind, kind);
+    }
+}
+
 #[test]
 fn untrusted_skips_net() {
     // An untrusted issuer never reaches the net handle's key cache.
