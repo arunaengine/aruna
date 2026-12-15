@@ -12,7 +12,7 @@ use aruna_core::operation::Operation;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
-use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::distribution::delegation::SignedDelegation;
 use aruna_core::structs::storage::read_grant::{
@@ -41,7 +41,8 @@ use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::types::Key;
-use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
+use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
+use aruna_ops_identity::auth::error::{ArunaBearerError, AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
@@ -75,6 +76,8 @@ pub struct PrepareReferenceOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrepareStep {
     Relationship,
+    RelationshipConfig,
+    OwnerStatus,
     RelationshipRead,
     Denied,
     Config,
@@ -130,17 +133,18 @@ impl Operation for PrepareReferenceOperation {
                 let relationship = relationship.map_err(map_relationship_error)?;
                 let ids = self.ids()?;
                 validate_relationship(ids, self.peer, &relationship, &self.request)?;
-                let auth = AuthContext {
-                    user_id: relationship.created_by,
-                    realm_id: relationship.source.realm_id,
-                    path_restrictions: None,
-                    session: None,
-                };
-                let call = self.read_call(auth, relationship.source.node_id);
                 self.relationship = Some(relationship);
-                self.step = PrepareStep::RelationshipRead;
-                Ok(Next::Call(call))
+                self.step = PrepareStep::RelationshipConfig;
+                Ok(Next::Call(IoCall::child(GetConfigOperation::new(ids.1))))
             }
+            PrepareStep::RelationshipConfig => {
+                self.peer_checked(result.child::<RealmConfigDocument, GetConfigError>()?)
+            }
+            PrepareStep::OwnerStatus => match result.child::<bool, ArunaBearerError>()? {
+                Ok(false) => self.relationship_read(),
+                Ok(true) => Err(Reject::AccessDenied),
+                Err(_) => Err(Reject::Unavailable("owner status unavailable".to_string())),
+            },
             PrepareStep::RelationshipRead => match result.child::<PreparedReference, Reject>()? {
                 Err(Reject::AccessDenied) => {
                     let relationship = self.relationship.take().ok_or(IoError::Unfinished)?;
@@ -208,6 +212,40 @@ impl PrepareReferenceOperation {
 
     fn read_call(&self, auth: AuthContext, node_id: NodeId) -> IoCall {
         IoCall::child(ReadExactOperation::new(auth, node_id, self.request.clone()))
+    }
+
+    // A device reads only for its owner and only while that owner is active: a relationship
+    // carries no credential that the owner's cutoff could judge.
+    fn peer_checked(&mut self, config: Result<RealmConfigDocument, GetConfigError>) -> PrepareTurn {
+        let config =
+            config.map_err(|_| Reject::Unavailable("realm config unavailable".to_string()))?;
+        let creator = self
+            .relationship
+            .as_ref()
+            .ok_or(IoError::Unfinished)?
+            .created_by;
+        let Some(owner) = config.node_kind(&self.peer).and_then(RealmNodeKind::owner) else {
+            return self.relationship_read();
+        };
+        if owner != creator {
+            return Err(Reject::AccessDenied);
+        }
+        self.step = PrepareStep::OwnerStatus;
+        let status = AccountDeactivatedOperation::new(&owner);
+        Ok(Next::Call(IoCall::child(status)))
+    }
+
+    fn relationship_read(&mut self) -> PrepareTurn {
+        let relationship = self.relationship.as_ref().ok_or(IoError::Unfinished)?;
+        let auth = AuthContext {
+            user_id: relationship.created_by,
+            realm_id: relationship.source.realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let call = self.read_call(auth, relationship.source.node_id);
+        self.step = PrepareStep::RelationshipRead;
+        Ok(Next::Call(call))
     }
 
     fn vouched(&mut self, vouched: VouchedRead) -> PrepareTurn {
@@ -741,6 +779,7 @@ mod tests {
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::storage::replication::ArunaArn;
     use aruna_core::structs::sync_relationship::{ReferenceHandling, SyncMode, SyncStatusSnapshot};
+    use aruna_core::user::id::UserId;
     use aruna_runner::driver::{DriverContext, drive};
     use aruna_storage::storage::memory::MemoryStorage;
 
@@ -832,6 +871,95 @@ mod tests {
             SyncRelationshipError::NotFound,
         )));
         assert_eq!(answer, Err(Reject::AccessDenied));
+    }
+
+    // A device reads under a relationship only for its owner, and only while that owner is
+    // active; a refusal leaves the relationship as it is.
+    #[test]
+    fn device_reads_owner() {
+        let device = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let owner = user(6);
+        let config = || {
+            let mut config = RealmConfigDocument::default_for_realm(ids().1, Vec::new());
+            config.ensure_node(device, RealmNodeKind::User { owner });
+            child(Ok::<_, GetConfigError>(config))
+        };
+        let status = || IoCall::child(AccountDeactivatedOperation::new(&owner));
+        let mut stranger = relationship_checked(device, user(7));
+        assert_eq!(stranger.next(config()), Err(Reject::AccessDenied));
+        let mut deactivated = relationship_checked(device, owner);
+        assert_eq!(deactivated.next(config()), Ok(Next::Call(status())));
+        let refused = deactivated.next(child(Ok::<_, ArunaBearerError>(true)));
+        assert_eq!(refused, Err(Reject::AccessDenied));
+        let mut failed = relationship_checked(device, owner);
+        assert_eq!(failed.next(config()), Ok(Next::Call(status())));
+        let unknown = failed.next(child(Err::<bool, _>(
+            ArunaBearerError::RevocationUnavailable,
+        )));
+        assert!(matches!(unknown, Err(Reject::Unavailable(_))));
+        let mut active = relationship_checked(device, owner);
+        assert_eq!(active.next(config()), Ok(Next::Call(status())));
+        let read = active.next(child(Ok::<_, ArunaBearerError>(false)));
+        assert_eq!(read, Ok(Next::Call(creator_read(owner))));
+    }
+
+    // An infrastructure peer reads as the relationship's creator without an owner check.
+    #[test]
+    fn server_reads_creator() {
+        let server = iroh::SecretKey::from_bytes(&[8; 32]).public();
+        let creator = user(7);
+        let mut config = RealmConfigDocument::default_for_realm(ids().1, Vec::new());
+        config.ensure_node(server, RealmNodeKind::Server);
+        let mut prepare = relationship_checked(server, creator);
+        let read = prepare.next(child(Ok::<_, GetConfigError>(config)));
+        assert_eq!(read, Ok(Next::Call(creator_read(creator))));
+        let mut unknown = relationship_checked(server, creator);
+        let missing = unknown.next(child(Err::<RealmConfigDocument, _>(
+            GetConfigError::DocumentNotFound,
+        )));
+        assert!(matches!(missing, Err(Reject::Unavailable(_))));
+    }
+
+    fn user(seed: u8) -> UserId {
+        UserId::local(Ulid::from_bytes([seed; 16]), ids().1)
+    }
+
+    /// A read `peer` asks under a relationship of `creator`, past its relationship lookup.
+    fn relationship_checked(peer: NodeId, creator: UserId) -> PrepareReferenceOperation {
+        let (node, realm_id) = ids();
+        let relationship = SyncRelationship {
+            id: Ulid::from_bytes([4; 16]),
+            source: ArunaArn::s3_bucket(realm_id, node, "source").unwrap(),
+            target: ArunaArn::s3_bucket(realm_id, peer, "target").unwrap(),
+            mode: SyncMode::Continuous,
+            reference_handling: ReferenceHandling::Preserve,
+            reference_serving: true,
+            replicate_deletes: true,
+            created_by: creator,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            state: SyncState::Enabled,
+            status: SyncStatusSnapshot::default(),
+        };
+        let request = read_request(NativeAuthority::Relationship(relationship.id));
+        let mut prepare = PrepareReferenceOperation::new(Some(ids()), peer, request);
+        prepare.first().unwrap();
+        let config = IoCall::child(GetConfigOperation::new(realm_id));
+        let found = prepare.next(child(Ok::<_, SyncRelationshipError>(relationship)));
+        assert_eq!(found, Ok(Next::Call(config)));
+        prepare
+    }
+
+    /// The exact read of this node's object as `creator`.
+    fn creator_read(creator: UserId) -> IoCall {
+        let auth = AuthContext {
+            user_id: creator,
+            realm_id: ids().1,
+            path_restrictions: None,
+            session: None,
+        };
+        let authority = NativeAuthority::Relationship(Ulid::from_bytes([4; 16]));
+        let read = ReadExactOperation::new(auth, ids().0, read_request(authority));
+        IoCall::child(read)
     }
 
     // A missing bucket answers not found before any permission is checked.
