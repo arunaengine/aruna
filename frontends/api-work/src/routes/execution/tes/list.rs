@@ -5,18 +5,22 @@
 use std::sync::Arc;
 
 use crate::job_service::list_owned_jobs;
+use crate::jobs::family_report;
+use aruna_core::structs::execution::job::input::{JobPayload, WORKFLOW_RUN_TAG};
+use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_ops_work::jobs::route::JobRouteError;
 use axum::Extension;
 use axum::extract::{ConnectInfo, Query, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use super::view::{TesView, project_task};
-use super::wire::TesTasksResponse;
+use super::view::{TaskDetails, TesView, family_record, project_tags, project_task, tes_state};
+use super::wire::{TesState, TesTasksResponse};
 use super::{
-    TaskFilters, TesError, TesErrorPayload, authenticate_tes, decode_page_token, list_derived,
-    task_in_group, task_record, tes_json_response,
+    DERIVED_TAG_KEYS, TesCaller, TesError, TesErrorPayload, authenticate_tes, task_in_group,
+    tes_json_response,
 };
 use crate::forwarded::{DirectOrigin, external_base_url};
 use crate::server::state::ServerState;
@@ -185,4 +189,163 @@ pub async fn list_tasks(
             next_page_token: next_cursor.map(aruna_core::cursor::encode),
         },
     )
+}
+
+pub(super) struct TaskFilters {
+    state: Option<TesState>,
+    name_prefix: Option<String>,
+    tags: Vec<(String, String)>,
+}
+
+impl TaskFilters {
+    pub(super) fn from_query(
+        query: &ListTasksQuery,
+        raw_query: Option<&str>,
+    ) -> Result<Self, TesError> {
+        Ok(Self {
+            state: query.state.as_deref().map(TesState::parse).transpose()?,
+            name_prefix: query
+                .name_prefix
+                .clone()
+                .filter(|prefix| !prefix.is_empty()),
+            tags: parse_tag_filters(raw_query),
+        })
+    }
+
+    /// Whether the query asks for the child tasks of workflow runs, which are left out unless
+    /// it names their tag.
+    fn names_run(&self) -> bool {
+        self.tags.iter().any(|(key, _)| key == WORKFLOW_RUN_TAG)
+    }
+
+    pub(super) fn matches(&self, record: &JobRecord) -> bool {
+        self.matches_base(record)
+    }
+
+    pub(super) fn has_derived(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|(key, _)| DERIVED_TAG_KEYS.contains(&key.as_str()))
+    }
+
+    pub(super) fn matches_base(&self, record: &JobRecord) -> bool {
+        let JobPayload::Execution(spec) = &record.payload else {
+            return false;
+        };
+        let tags = project_tags(spec);
+        (self.names_run() || !tags.contains_key(WORKFLOW_RUN_TAG))
+            && self.name_prefix.as_deref().is_none_or(|prefix| {
+                spec.name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            && self
+                .tags
+                .iter()
+                .filter(|(key, _)| !DERIVED_TAG_KEYS.contains(&key.as_str()))
+                .all(|(key, value)| {
+                    tags.get(key)
+                        .is_some_and(|stored| value.is_empty() || stored == value)
+                })
+    }
+
+    pub(super) fn matches_details(&self, record: &JobRecord, details: &TaskDetails) -> bool {
+        if !self.matches_base(record) || self.state.is_some_and(|state| tes_state(record) != state)
+        {
+            return false;
+        }
+        let JobPayload::Execution(spec) = &record.payload else {
+            return false;
+        };
+        let mut tags = project_tags(spec);
+        details.stamp(record, &mut tags);
+        self.tags
+            .iter()
+            .filter(|(key, _)| DERIVED_TAG_KEYS.contains(&key.as_str()))
+            .all(|(key, value)| {
+                tags.get(key)
+                    .is_some_and(|stored| value.is_empty() || stored == value)
+            })
+    }
+}
+
+fn decode_page_token(token: Option<&str>) -> Result<Option<Vec<u8>>, TesError> {
+    match token {
+        Some(token) => {
+            let bytes = aruna_core::cursor::decode(token)
+                .map_err(|_| TesError::bad_request("invalid page_token"))?;
+            if bytes.len() != 24 {
+                return Err(TesError::bad_request("invalid page_token"));
+            }
+            Ok(Some(bytes))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn list_derived(
+    state: &ServerState,
+    caller: &TesCaller,
+    filters: &TaskFilters,
+    mut cursor: Option<Vec<u8>>,
+    limit: usize,
+) -> Result<(Vec<(JobRecord, TaskDetails)>, Option<Vec<u8>>), TesError> {
+    let mut selected = Vec::with_capacity(limit);
+    let mut page_cursor = None;
+    loop {
+        let (mut records, next_cursor) =
+            list_owned_jobs(&state.get_ctx(), caller.auth.user_id, cursor, 1, |record| {
+                filters.matches_base(record) && task_in_group(record, caller.credential_group)
+            })
+            .await
+            .map_err(TesError::internal)?;
+        let Some(record) = records.pop() else {
+            return Ok((selected, None));
+        };
+        let task = task_record(state, &caller.auth, record).await?;
+        if let Some(task) = task.filter(|task| filters.matches_details(&task.0, &task.1)) {
+            if selected.len() == limit {
+                return Ok((selected, page_cursor));
+            }
+            page_cursor = next_cursor.clone();
+            selected.push(task);
+        }
+        let Some(next_cursor) = next_cursor else {
+            return Ok((selected, None));
+        };
+        cursor = Some(next_cursor);
+    }
+}
+
+/// One listed task; `None` when its family was pruned after the run list was read.
+async fn task_record(
+    state: &ServerState,
+    auth: &AuthContext,
+    record: JobRecord,
+) -> Result<Option<(JobRecord, TaskDetails)>, TesError> {
+    match family_report(&state.get_ctx(), auth, record.job_id).await {
+        Some(Ok(report)) => Ok(Some((
+            family_record(&report),
+            TaskDetails::from_report(&report),
+        ))),
+        Some(Err(JobRouteError::Pruned | JobRouteError::NotFound)) => Ok(None),
+        Some(Err(error)) => Err(TesError::from_job_route(error)),
+        None => Ok(Some((record, TaskDetails::default()))),
+    }
+}
+
+fn parse_tag_filters(raw_query: Option<&str>) -> Vec<(String, String)> {
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for (field, value) in url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
+        match field.as_ref() {
+            "tag_key" => keys.push(value.into_owned()),
+            "tag_value" => values.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    keys.into_iter()
+        .enumerate()
+        .map(|(index, key)| (key, values.get(index).cloned().unwrap_or_default()))
+        .collect()
 }
