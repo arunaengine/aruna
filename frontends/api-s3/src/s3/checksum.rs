@@ -801,7 +801,8 @@ mod tests {
             headers.insert(name, STANDARD.encode(&digest).parse().unwrap());
             let result = validate_delete_checksum(&headers, &body);
             if wrong {
-                proptest::prop_assert_eq!(result.unwrap_err().code().as_str(), "BadDigest");
+                let error = result.unwrap_err();
+                proptest::prop_assert_eq!(error.code().as_str(), "BadDigest");
             } else {
                 proptest::prop_assert!(result.is_ok());
             }
@@ -820,8 +821,8 @@ mod tests {
             other[0] ^= 0x01;
             let (first, second) = if right_first { (right, other) } else { (other, right) };
             let mut headers = HeaderMap::new();
-            headers.append(name, STANDARD.encode(&first).parse().unwrap());
-            headers.append(name, STANDARD.encode(&second).parse().unwrap());
+            headers.append(name, STANDARD.encode(first).parse().unwrap());
+            headers.append(name, STANDARD.encode(second).parse().unwrap());
             let error = validate_delete_checksum(&headers, &body).unwrap_err();
             proptest::prop_assert_eq!(error.code().as_str(), "InvalidRequest");
         }
@@ -945,7 +946,8 @@ mod tests {
             if declared == other {
                 proptest::prop_assert!(alone.is_ok());
             } else {
-                proptest::prop_assert_eq!(alone.unwrap_err().code().as_str(), "InvalidRequest");
+                let error = alone.unwrap_err();
+                proptest::prop_assert_eq!(error.code().as_str(), "InvalidRequest");
                 let mut digest = digest_of(&body, declared_algorithm);
                 if wrong {
                     digest[0] ^= 0x01;
@@ -954,7 +956,8 @@ mod tests {
                 let result =
                     validate_trailer_headers(declared_algorithm, false, &trailers, &hashes);
                 if wrong {
-                    proptest::prop_assert_eq!(result.unwrap_err().code().as_str(), "BadDigest");
+                    let error = result.unwrap_err();
+                    proptest::prop_assert_eq!(error.code().as_str(), "BadDigest");
                 } else {
                     proptest::prop_assert!(result.is_ok());
                 }
@@ -965,7 +968,7 @@ mod tests {
         // an empty or overflowing count is InvalidDigest.
         #[test]
         fn part_counts_bounded(
-            digest in "[A-Za-z0-9+/=]{0,12}",
+            digest in "[A-Za-z0-9+/=-]{0,12}",
             count in "[0-9]{0,24}",
             raw in ".{0,24}",
         ) {
@@ -979,7 +982,8 @@ mod tests {
                     proptest::prop_assert_eq!(parsed, Some(expected));
                 }
                 Err(_) => {
-                    proptest::prop_assert_eq!(split.unwrap_err().code().as_str(), "InvalidDigest");
+                    let error = split.unwrap_err();
+                    proptest::prop_assert_eq!(error.code().as_str(), "InvalidDigest");
                 }
             }
         }

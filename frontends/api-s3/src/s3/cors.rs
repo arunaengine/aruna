@@ -567,7 +567,8 @@ mod tests {
                 })
                 .collect();
             proptest::prop_assert!(pattern_matches(&name, &cased, true));
-            proptest::prop_assert!(!pattern_matches(&name, &format!("{name}{extra}"), true));
+            let longer = format!("{name}{extra}");
+            proptest::prop_assert!(!pattern_matches(&name, &longer, true));
             proptest::prop_assert!(!pattern_matches(&name, &name[..name.len() - 1], true));
         }
     }

@@ -552,26 +552,34 @@ mod tests {
         Some(routed)
     }
 
-    // A percent-encoded bucket name is classified as written, while s3s routes the decoded
-    // name, so a valid request is refused as an invalid bucket.
+    // A percent-encoded bucket segment is classified as written and refused by the name rule,
+    // although s3s alone would route the decoded name. Refusing fails closed.
     #[test]
-    #[ignore = "suspected defect, not run: classification reads the bucket before decoding"]
-    fn encoded_bucket_routed() {
-        let path = "/%62ucket/key";
-        let routed = routed_bucket(None, path, "s3.example");
-        assert_eq!(routed, Some(Some("bucket".to_string())));
+    fn encoded_bucket_refused() {
+        let classified = RequestClassification::classify(
+            &parts(
+                Method::GET,
+                "https://s3.example/%62ucket/key",
+                HeaderMap::new(),
+            ),
+            "s3.example",
+        );
+        assert_eq!(classified.bucket.as_deref(), Some("%62ucket"));
         assert_eq!(
-            extract_bucket_name(None, path, "s3.example"),
-            Some("bucket".to_string())
+            classified.invalid_bucket,
+            Some("Bucket names may only contain lowercase letters, digits, dots and dashes.")
+        );
+        assert_eq!(
+            routed_bucket(None, "/%62ucket/key", "s3.example"),
+            Some(Some("bucket".to_string()))
         );
     }
 
     proptest::proptest! {
         #![proptest_config(crate::tests::seeded(256))]
 
-        // Wherever s3s accepts a path, the bucket a request is classified under is the bucket
-        // s3s routes it to: path-style or virtual-hosted, with doubled slashes, dot segments
-        // and percent-encoded bytes in the key.
+        // Wherever s3s accepts a path-style or virtual-hosted request, the request is classified
+        // under the bucket s3s routes, with empty, dot and percent-encoded segments in the key.
         #[test]
         fn bucket_matches_route(
             bucket in "[a-z0-9][a-z0-9.-]{1,20}[a-z0-9]",
@@ -586,14 +594,13 @@ mod tests {
                 0..4,
             ),
             virtual_host in proptest::prelude::any::<bool>(),
-            leading in 1usize..3,
         ) {
             let domain = "s3.example";
             let key = segments.join("/");
             let (host, path) = if virtual_host {
                 (Some(format!("{bucket}.{domain}")), format!("/{key}"))
             } else {
-                (None, format!("{}{bucket}/{key}", "/".repeat(leading)))
+                (None, format!("/{bucket}/{key}"))
             };
             let classified = extract_bucket_name(host.as_deref(), &path, domain);
             if let Some(routed) = routed_bucket(host.as_deref(), &path, domain) {

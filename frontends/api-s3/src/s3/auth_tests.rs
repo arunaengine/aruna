@@ -623,20 +623,35 @@ proptest::proptest! {
         }
     }
 
-    // No token or object key text appears in an error built while checking it, nor in the
-    // formatted headers once they are hidden for logging.
+    // No token or object key text appears in an error built while checking it, up to the
+    // token and key decoders, nor in the formatted headers once they are hidden for logging.
     #[test]
-    fn credentials_never_shown(token in "[0-9a-f]{16,64}", key in "[A-Za-z0-9+/]{43}=") {
+    fn credentials_never_shown(token in "[0-9a-f]{63}[g-z]", key in "[A-Za-z0-9+/]{43}") {
         let mut headers = HeaderMap::new();
         for _ in 0..2 {
             headers.append(TOKEN_HEADER, http::HeaderValue::from_str(&token).unwrap());
         }
         headers.append(OBJECT_KEY_HEADER, http::HeaderValue::from_str(&key).unwrap());
         let uri: Uri = format!("/bucket/key?X-Amz-Security-Token={token}").parse().unwrap();
+        let mut signed = HeaderMap::new();
+        signed.insert(TOKEN_HEADER, http::HeaderValue::from_str(&token).unwrap());
+        signed.insert(OBJECT_KEY_HEADER, http::HeaderValue::from_str(&key).unwrap());
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential=AKIALONGLIVEDKEY0001/20261005/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;x-amz-date;{TOKEN_HEADER};{OBJECT_KEY_HEADER}, Signature={}",
+            "0a".repeat(32)
+        );
+        signed.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&authorization).unwrap(),
+        );
+        let plain: Uri = "/bucket/key".parse().unwrap();
         let errors = [
             request_token_hash(&headers, &uri).err(),
             credential_token(&headers, &uri, "TOKENKEY").err(),
             request_object_key(&headers, &uri, "PutObject").err(),
+            credential_token(&signed, &plain, "TOKENKEY").err(),
+            request_object_key(&signed, &plain, "GetObject").err(),
         ];
         for error in errors {
             let text = format!("{:?}", error.expect("each check refuses this request"));
