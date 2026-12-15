@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::auth::{TokenAuth, UnrestrictedAuth};
+use crate::auth::UnrestrictedAuth;
 use crate::auth::{
     ValidatedBearer, ensure_permission, permission_granted, require_unrestricted_auth,
 };
@@ -1350,7 +1350,7 @@ administrative path for the user being added, so authority can be granted per me
             })
         ),
         (status = 400, description = "Malformed ids, a user id standing for everyone, or no default `user` role to fall back on", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted, or the caller lacks WRITE on the group's administrative path for this member", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller lacks WRITE on the group's administrative path for this member", body = ErrorResponse),
         (status = 404, description = "No such group on this node, or one of the requested roles does not exist", body = ErrorResponse),
         (status = 409, description = "This node is a device; group changes are made through the realm", body = ErrorResponse)
     ),
@@ -1358,11 +1358,10 @@ administrative path for the user being added, so authority can be granted per me
 )]
 pub async fn add_group_member(
     State(state): State<Arc<ServerState>>,
-    TokenAuth(auth): TokenAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
     Json(request): Json<AddMemberRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupRolesResponse>)> {
-    let auth = require_unrestricted(auth)?;
     let group_id = parse_group_id(&group_id)?;
     let user_id = parse_member_id(&request.user_id)?;
     refuse_group_edit(&state).await?;
@@ -1456,18 +1455,17 @@ permission; removing anyone else requires WRITE on the group's administrative pa
     responses(
         (status = 204, description = "The membership or role assignment is gone"),
         (status = 400, description = "Malformed group, user or role id, or a user id standing for everyone", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted, or the caller lacks WRITE on the group's administrative path for this member", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller lacks WRITE on the group's administrative path for this member", body = ErrorResponse),
         (status = 409, description = "The removal would leave the group without an administrator, or this node is a device where group changes are made through the realm", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn remove_group_member(
     State(state): State<Arc<ServerState>>,
-    TokenAuth(auth): TokenAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, user_id)): Path<(String, String)>,
     Query(query): Query<RemoveMemberQuery>,
 ) -> ServerResult<StatusCode> {
-    let auth = require_unrestricted(auth)?;
     let group_id = parse_group_id(&group_id)?;
     let user_id = parse_member_id(&user_id)?;
     let role_ids = query
@@ -1531,17 +1529,16 @@ because the caller is the only user affected.
     responses(
         (status = 204, description = "The caller no longer holds any role in the group"),
         (status = 400, description = "The group id is not a ULID", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or belongs to another realm", body = ErrorResponse),
         (status = 409, description = "The caller is the group's last administrator, or this node is a device where group changes are made through the realm", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn leave_group(
     State(state): State<Arc<ServerState>>,
-    TokenAuth(auth): TokenAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
 ) -> ServerResult<StatusCode> {
-    let auth = require_unrestricted(auth)?;
     let group_id = parse_group_id(&group_id)?;
     refuse_group_edit(&state).await?;
 
@@ -1622,7 +1619,7 @@ administrative path.
             })
         ),
         (status = 400, description = "Reserved or empty name, an unknown grant value, a permission path outside the group, a malformed assigned user, or a public role asking for more than `READ`", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted, or the caller lacks WRITE on the group's administrative path", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller lacks WRITE on the group's administrative path", body = ErrorResponse),
         (status = 404, description = "No such group on this node", body = ErrorResponse),
         (status = 409, description = "This node is a device; group changes are made through the realm", body = ErrorResponse)
     ),
@@ -1630,11 +1627,10 @@ administrative path.
 )]
 pub async fn create_group_role(
     State(state): State<Arc<ServerState>>,
-    TokenAuth(auth): TokenAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
     Json(request): Json<CreateRoleRequest>,
 ) -> ServerResult<(StatusCode, Json<CreatedRoleResponse>)> {
-    let auth = require_unrestricted(auth)?;
     let group_id = parse_group_id(&group_id)?;
     let realm_id = state.get_realm_id();
     refuse_group_edit(&state).await?;
@@ -1754,7 +1750,7 @@ administrative path.
     responses(
         (status = 204, description = "The role and all of its assignments are gone"),
         (status = 400, description = "Malformed group or role id", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted, or the caller lacks WRITE on the group's administrative path", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller lacks WRITE on the group's administrative path", body = ErrorResponse),
         (status = 404, description = "No such role in this group, or the group is not present on this node", body = ErrorResponse),
         (status = 409, description = "The built-in `admin` role cannot be deleted, or this node is a device where group changes are made through the realm", body = ErrorResponse)
     ),
@@ -1762,10 +1758,9 @@ administrative path.
 )]
 pub async fn delete_group_role(
     State(state): State<Arc<ServerState>>,
-    TokenAuth(auth): TokenAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((group_id, role_id)): Path<(String, String)>,
 ) -> ServerResult<StatusCode> {
-    let auth = require_unrestricted(auth)?;
     let group_id = parse_group_id(&group_id)?;
     let role_id = parse_role_id(&role_id)?;
     refuse_group_edit(&state).await?;
@@ -2270,15 +2265,6 @@ async fn resolve_member_names(
             HashMap::new()
         }
     }
-}
-
-/// Write endpoints mint their permission checks from the caller identity, so
-/// path-restricted (delegated) tokens must not reach them.
-fn require_unrestricted(auth: AuthContext) -> ServerResult<AuthContext> {
-    if auth.path_restrictions.is_some() {
-        return Err(ServerError::Forbidden);
-    }
-    Ok(auth)
 }
 
 fn parse_member_id(user_id: &str) -> ServerResult<UserId> {

@@ -8,9 +8,9 @@ use super::{
     list_group_members, member_page, run_get_group, run_group_members, run_group_usage,
     update_group,
 };
+use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
 use crate::auth::extract;
-use crate::auth::{TokenAuth, UnrestrictedAuth};
 use crate::error::{ServerError, ServerResult};
 use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
@@ -290,7 +290,7 @@ async fn device_refuses_add() {
 
     let error = add_group_member(
         State(state.clone()),
-        TokenAuth(member_auth(admin)),
+        UnrestrictedAuth(member_auth(admin)),
         Path(Ulid::generate().to_string()),
         Json(AddMemberRequest {
             user_id: admin.to_string(),
@@ -619,6 +619,33 @@ async fn directory_requires_realm() {
                 "group route leaked to {auth:?}"
             );
         }
+    }
+}
+
+/// A token of another realm is refused on every member and role edit before the request is read,
+/// so even a malformed id answers 403.
+#[tokio::test]
+async fn edits_require_realm() {
+    use crate::tests::routes::send_json;
+    let (state, _tempdir) = setup_state().await;
+    let member = r#"{"user_id":"x"}"#;
+    let role = r#"{"name":"readers","permissions":{}}"#;
+    let requests = [
+        ("POST", "/access/groups/x/members", member),
+        ("DELETE", "/access/groups/x/members/x", ""),
+        ("POST", "/access/groups/x/leave", ""),
+        ("POST", "/access/groups/x/roles", role),
+        ("DELETE", "/access/groups/x/roles/x", ""),
+    ];
+    for request in requests {
+        let status = send_json(
+            super::router(),
+            state.clone(),
+            Some(foreign_auth()),
+            request,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{} {}", request.0, request.1);
     }
 }
 
@@ -1430,7 +1457,7 @@ async fn policy_denies_role() {
 
     let result = super::create_group_role(
         State(state.clone()),
-        TokenAuth(member_auth(owner)),
+        UnrestrictedAuth(member_auth(owner)),
         Path(group_id.to_string()),
         Json(super::CreateRoleRequest {
             name: "readers".to_string(),
