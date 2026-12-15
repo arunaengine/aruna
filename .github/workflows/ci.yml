@@ -1299,6 +1299,18 @@ jobs:
           cargo +nightly-2026-12-14 fmt --manifest-path apps/coordinator/Cargo.toml -- --check
           cargo +nightly-2026-12-14 fmt --manifest-path fuzz/Cargo.toml -- --check
 
+      # The fuzz targets call entry points that only `--cfg fuzzing` builds, as cargo fuzz does.
+      # The kpabe seeds must equal what the fixture writes, so the envelope keeps known answers.
+      - name: Check the fuzz crate and its seeds
+        if: ${{ !cancelled() }}
+        run: |
+          RUSTFLAGS="--cfg fuzzing" cargo +nightly-2026-12-14 check \
+            --manifest-path fuzz/Cargo.toml --locked --all-targets
+          cargo +nightly-2026-12-14 run --manifest-path fuzz/Cargo.toml --locked \
+            --no-default-features --example seeds
+          git diff --exit-code -- fuzz/seeds
+          test -z "$(git status --porcelain -- fuzz/seeds)"
+
       - name: Run the checker self-tests
         if: ${{ !cancelled() }}
         run: python3 scripts/dev/check_style_tests.py
