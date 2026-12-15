@@ -12,6 +12,8 @@ mod serve;
 mod session;
 pub mod settings;
 mod signin;
+#[cfg(test)]
+mod tests;
 mod upstream;
 mod visit;
 

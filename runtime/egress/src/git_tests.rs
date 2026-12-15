@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -10,13 +11,16 @@ use std::time::Duration;
 
 use aruna_core::egress::EgressPolicy;
 use aruna_core::outbound::{GitFetchError, GitFetchRequest};
+use proptest::prelude::{TestCaseError, prop_assert, prop_assert_eq, proptest};
+use proptest::sample::select;
 use rcgen::{CertificateParams, KeyPair, SanType};
 use rustls::pki_types::PrivateKeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use super::fetch_git;
+use super::{check_url, fetch_git, screen_url};
+use crate::connection::tests::{decision, ip_address, seeded};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -554,4 +558,49 @@ async fn pins_sha256_denials() {
         matches!(failed, GitFetchError::Unavailable(_)),
         "{failed:?}"
     );
+}
+
+proptest! {
+    #![proptest_config(seeded(512))]
+
+    // A redirect target is screened like a first request: HTTPS only, no credentials, and every
+    // relative spelling that leads to a forbidden address is refused.
+    #[test]
+    fn hops_screened_alike(
+        address in ip_address(),
+        user in select(vec!["", "user@", "user:secret@", ":secret@"]),
+    ) {
+        let policy = EgressPolicy::strict();
+        let base = "https://example.org/repo.git/info/refs?service=git-upload-pack";
+        let base = reqwest::Url::parse(base)
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        let host = match address {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        let judged = decision(address);
+        prop_assert!(judged.is_some(), "{} is not judged", address);
+        let verdict = (judged.unwrap_or(Ok(())))
+            .map_err(|error| GitFetchError::Blocked(error.to_string()));
+        let https = match user {
+            "" => verdict,
+            _ => Err(GitFetchError::Invalid("the Git URL must not embed credentials".into())),
+        };
+        let plain = Err(GitFetchError::Invalid("the Git URL must use https".into()));
+        let hops = [
+            (format!("https://{user}{host}/x.git"), https.clone()),
+            (format!("//{user}{host}/x.git"), https.clone()),
+            (format!("\\\\{user}{host}/x.git"), https.clone()),
+            (format!("/\\{user}{host}/x.git"), https),
+            (format!("http://{host}/x.git"), plain),
+            ("../../other.git".to_string(), Ok(())),
+        ];
+        for (location, expected) in hops {
+            let next = (base.join(&location))
+                .map_err(|error| TestCaseError::fail(format!("{location}: {error}")))?;
+            let hop = screen_url(&next, &policy);
+            prop_assert_eq!(&hop, &expected, "{}", location);
+            prop_assert_eq!(check_url(next.as_str(), &policy), hop.map(|()| next.clone()));
+        }
+    }
 }
