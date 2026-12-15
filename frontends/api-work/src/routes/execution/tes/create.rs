@@ -2,11 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::jobs::{submission_scope, submit_external_job};
-use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities};
 use aruna_core::structs::identity::features::Feature;
+use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
 use aruna_ops_work::jobs::local_run::LocalExecutionConfig;
 use aruna_runner::driver::drive;
@@ -14,13 +16,15 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use ulid::Ulid;
 
 use super::wire::{TesTask, TesTaskResponse};
 use super::{
-    TesError, TesErrorPayload, authenticate_tes, ensure_group_write, local_owner,
-    map_execution_spec, resolve_task_group, target_modes, task_target, tes_json_response,
+    TARGET_TAG_KEY, TesCaller, TesError, TesErrorPayload, authenticate_tes, map_execution_spec,
+    resolve_task_group, target_modes, tes_json_response,
 };
 use crate::auth::ValidatedBearer;
+use crate::auth::require_owner;
 use crate::error::ServerError;
 use crate::routes::execution::jobs::ExecutionTarget;
 use crate::server::state::ServerState;
@@ -268,4 +272,57 @@ pub async fn create_task(
         ),
         Err(error) => TesError::from_submit(error).into_response(),
     }
+}
+
+/// Where the task runs, from its tag. An unknown value is refused rather than
+/// silently sent to the realm.
+pub(super) fn task_target(tags: &BTreeMap<String, String>) -> Result<ExecutionTarget, TesError> {
+    match tags.get(TARGET_TAG_KEY).map(String::as_str) {
+        None | Some("realm") => Ok(ExecutionTarget::Realm),
+        Some("local") => Ok(ExecutionTarget::Local),
+        Some(other) => Err(TesError::bad_request(format!(
+            "unknown `{TARGET_TAG_KEY}` value `{other}`"
+        ))),
+    }
+}
+
+/// Binds a local task to the owner this device is enrolled for. A node that
+/// serves no device plane refuses the target itself, not the caller.
+async fn local_owner(
+    state: &ServerState,
+    caller: TesCaller,
+    target: ExecutionTarget,
+) -> Result<TesCaller, TesError> {
+    if target == ExecutionTarget::Realm {
+        return Ok(caller);
+    }
+    if !matches!(state.node_capabilities(), NodeCapabilities::User { .. }) {
+        return Err(TesError::bad_request(format!(
+            "`{TARGET_TAG_KEY}` `local` is served by a user device only"
+        )));
+    }
+    let auth = require_owner(state, Some(caller.auth))
+        .await
+        .map_err(TesError::from_server)?;
+    Ok(TesCaller { auth, ..caller })
+}
+
+async fn ensure_group_write(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+) -> Result<(), TesError> {
+    crate::auth::ensure_permission(
+        state,
+        auth,
+        group_permission_path(state.get_realm_id(), group_id, state.get_node_id()),
+        aruna_core::structs::identity::auth::Permission::WRITE,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::error::ServerError::InternalError(message) => {
+            TesError::internal(message.to_string())
+        }
+        _ => TesError::forbidden("no write access to group"),
+    })
 }

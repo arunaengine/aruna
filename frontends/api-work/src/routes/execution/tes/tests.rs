@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::create::task_target;
 use super::list::TaskFilters;
 use super::view::{
     TaskDetails, TesView, build_task_log, family_record, project_tags, project_task, tes_state,

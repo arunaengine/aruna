@@ -35,8 +35,7 @@ use aruna_core::structs::execution::job::input::{
     OutputDestination, OutputSelection,
 };
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
-use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities};
-use aruna_core::structs::storage::blob::group_permission_path;
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
@@ -52,7 +51,6 @@ use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::require_owner;
 use crate::auth::{require_realm_auth, require_unrestricted_auth};
 use crate::error::ServerError;
 use crate::routes::execution::jobs::ExecutionTarget;
@@ -395,59 +393,6 @@ fn task_in_group(record: &JobRecord, credential_group: Option<Ulid>) -> bool {
         return false;
     };
     credential_group.is_none_or(|credential_group| credential_group == spec.group_id)
-}
-
-/// Where the task runs, from its tag. An unknown value is refused rather than
-/// silently sent to the realm.
-fn task_target(tags: &BTreeMap<String, String>) -> Result<ExecutionTarget, TesError> {
-    match tags.get(TARGET_TAG_KEY).map(String::as_str) {
-        None | Some("realm") => Ok(ExecutionTarget::Realm),
-        Some("local") => Ok(ExecutionTarget::Local),
-        Some(other) => Err(TesError::bad_request(format!(
-            "unknown `{TARGET_TAG_KEY}` value `{other}`"
-        ))),
-    }
-}
-
-/// Binds a local task to the owner this device is enrolled for. A node that
-/// serves no device plane refuses the target itself, not the caller.
-async fn local_owner(
-    state: &ServerState,
-    caller: TesCaller,
-    target: ExecutionTarget,
-) -> Result<TesCaller, TesError> {
-    if target == ExecutionTarget::Realm {
-        return Ok(caller);
-    }
-    if !matches!(state.node_capabilities(), NodeCapabilities::User { .. }) {
-        return Err(TesError::bad_request(format!(
-            "`{TARGET_TAG_KEY}` `local` is served by a user device only"
-        )));
-    }
-    let auth = require_owner(state, Some(caller.auth))
-        .await
-        .map_err(TesError::from_server)?;
-    Ok(TesCaller { auth, ..caller })
-}
-
-async fn ensure_group_write(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-) -> Result<(), TesError> {
-    crate::auth::ensure_permission(
-        state,
-        auth,
-        group_permission_path(state.get_realm_id(), group_id, state.get_node_id()),
-        aruna_core::structs::identity::auth::Permission::WRITE,
-    )
-    .await
-    .map_err(|error| match error {
-        crate::error::ServerError::InternalError(message) => {
-            TesError::internal(message.to_string())
-        }
-        _ => TesError::forbidden("no write access to group"),
-    })
 }
 
 /// Map a TES task onto the internal execution plan and optional dedup key.
