@@ -102,3 +102,7 @@ impl ScreenedSender {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "connection_tests.rs"]
+pub(crate) mod tests;
