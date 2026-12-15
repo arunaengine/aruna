@@ -53,6 +53,8 @@ See [REPO_STRUCTURE.md](REPO_STRUCTURE.md) for the full map.
 - While working locally, run focused checks for the behavior you changed, then run `just lint`.
 - Avoid running the general test suite on every edit or commit.
 - Documentation-only changes need only reference and formatting checks.
+- Every crate inherits the lint levels in `[workspace.lints]` of the root `Cargo.toml`; the
+  unsafe code rules are in [STYLE.md](STYLE.md) section 12.
 
 ## Run selected tests
 
