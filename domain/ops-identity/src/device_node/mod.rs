@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub mod evict_owner;
 pub mod realm_documents;
 pub mod remove_node;
 pub mod scan_rows;
