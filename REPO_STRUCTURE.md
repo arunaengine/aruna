@@ -37,6 +37,7 @@ They start an operation in the same way as an HTTP request does.
 | `runtime/` | async I/O execution, OS interfaces and effect backends |
 | `plugins/` | plugin SDKs, the shared WIT contract, examples, fixture and templates |
 | `testing/` | test helpers that only dev-dependencies use |
+| `fuzz/` | cargo-fuzz targets for decoders of untrusted input; a Cargo workspace of its own with its own lockfile |
 
 ## Crates by layer
 
@@ -259,6 +260,9 @@ crates remain forbidden even as dev-dependencies. The current state:
 
 - `just test-fast` runs the library tests of `aruna-core` and the three
   `aruna-ops-*` crates with the `fast` nextest profile.
+- The property tests of `domain/kpabe` run with a fixed seed in the normal test jobs. The
+  fuzz targets in `fuzz/` explore beyond them: `.github/workflows/fuzz.yml` runs each one
+  weekly, and `fuzz/README.md` has the commands to run and replay them.
 - Most operation tests in `domain/ops-*` and route tests in `frontends/api*` run on
   `MemoryStorage::open()` (`runtime/storage/src/storage/memory.rs`), with no disk.
   Tests of durability, reopen, readiness, backup, filesystem and blob fixtures, and
