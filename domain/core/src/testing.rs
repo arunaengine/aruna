@@ -126,14 +126,15 @@ pub struct EnvGuard {
 
 impl EnvGuard {
     /// Sets each variable with a value and removes each without one.
+    /// Callers hold their crate's environment lock for the life of the guard.
     pub fn swap(entries: &[(&str, Option<String>)]) -> Self {
         let previous = entries
             .iter()
             .map(|(key, value)| {
                 let previous = std::env::var(key).ok();
                 match value {
-                    // SAFETY: test builds only; callers hold their crate's environment lock and
-                    // nextest gives each test a process, so no other test touches the variables.
+                    // SAFETY: test builds only; callers hold their crate's environment lock, so no
+                    // other test touches the variables.
                     Some(value) => unsafe { std::env::set_var(key, value) },
                     // SAFETY: the caller's environment lock keeps other tests out, as above.
                     None => unsafe { std::env::remove_var(key) },
