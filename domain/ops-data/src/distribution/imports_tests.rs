@@ -63,6 +63,17 @@ fn lists_kept_jobs() {
     assert_eq!(fenced.next(no_open()), Ok(Next::Done(vec![job(1)])));
 }
 
+// A kept job list that does not decode fails with the decoding error.
+#[test]
+fn keeps_decoding_error() {
+    let mut fenced = FencedImportsOperation::new("spire", transfer());
+    fenced.first().unwrap();
+    assert!(matches!(
+        fenced.next(row(vec![0xff])),
+        Err(ImportError::Encoding(_))
+    ));
+}
+
 // A job the former coordinator no longer knows is not served by anything else.
 #[test]
 fn unknown_job_missing() {
