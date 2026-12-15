@@ -224,3 +224,68 @@ fn refuses_invalid_names() {
     let error = walk_local(dir.path()).unwrap_err();
     assert!(error.to_string().contains("not valid UTF-8"), "{error}");
 }
+
+#[test]
+fn finds_device_names() {
+    // Windows opens a device for these parts in any folder, with any extension, case or spacing.
+    for key in [
+        "CON",
+        "prn",
+        "Aux",
+        "nul.txt",
+        "NUL.tar.gz",
+        "con .txt",
+        "CON  ",
+        "conin$",
+        "CONOUT$.log",
+        "COM1",
+        "com9.txt",
+        "Lpt5",
+        "lpt1 .x",
+        "COM\u{b9}",
+        "LPT\u{b2}.txt",
+        "com\u{b3}",
+        "data/CON/a.txt",
+        "a/b/aux",
+        "data/lpt3.csv",
+    ] {
+        assert!(names_device(key), "{key}");
+    }
+    for key in [
+        "COM10",
+        "LPT0",
+        "COM",
+        "CONSOLE",
+        "CONIN",
+        "NULL",
+        "AUXILIARY",
+        "a.CON",
+        " CON",
+        "COM\u{b4}",
+        "LPT\u{2079}",
+        "CON_1",
+        "",
+        ".",
+        "data/console/a.txt",
+        "con-1/x",
+    ] {
+        assert!(!names_device(key), "{key}");
+    }
+}
+
+#[test]
+fn refuses_device_keys() {
+    // Windows refuses device keys with a clear reason; Unix keeps saving them as plain files.
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["CON", "data/nul.txt/x", "data/Com1.log"] {
+        assert_eq!(is_safe_key(key), !cfg!(windows), "{key}");
+        let result = local_path(dir.path(), key);
+        match cfg!(windows) {
+            true => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("names a Windows device"), "{error}");
+            }
+            false => assert_eq!(result.unwrap(), dir.path().join(key)),
+        }
+    }
+}

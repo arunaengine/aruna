@@ -447,6 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn lists_device_targets() {
+        // A sync download names Windows device keys as unsavable there; Unix saves them.
+        let remote_files = [RemoteFile {
+            path: "data/aux.csv".into(),
+            size: 1,
+            blake3: None,
+        }];
+        let result = check_targets(Path::new("root"), &remote_files, &[]);
+        match cfg!(windows) {
+            true => {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("cannot be saved below root: data/aux.csv"),
+                    "{error}"
+                );
+            }
+            false => assert!(result.is_ok()),
+        }
+    }
+
+    #[test]
     fn decides_direction() {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().to_string_lossy().to_string();
