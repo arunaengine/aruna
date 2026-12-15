@@ -89,6 +89,16 @@ impl Operation for PidRouteOperation {
             RouteStage::Forward => Ok(Next::Done(self.forwarded(result)?)),
         }
     }
+
+    // A hidden or refused status is an ordinary answer of a public route, not a node fault.
+    fn expected_error(error: &MetadataApiError) -> bool {
+        matches!(
+            error,
+            MetadataApiError::NotFound
+                | MetadataApiError::Forbidden
+                | MetadataApiError::Unauthorized
+        )
+    }
 }
 
 impl PidRouteOperation {
@@ -1212,6 +1222,25 @@ mod tests {
         let missing = child(Ok::<Option<PersistentIdMapping>, PersistentIdError>(None));
         let answer = local.next(missing);
         assert_eq!(answer, Ok(Next::Done(PersistentIdOutcome::Status(None))));
+    }
+
+    #[test]
+    fn refusals_are_expected() {
+        let refusals = [
+            MetadataApiError::NotFound,
+            MetadataApiError::Forbidden,
+            MetadataApiError::Unauthorized,
+        ];
+        for error in refusals {
+            assert!(PidRouteOperation::expected_error(&error), "{error:?}");
+        }
+        let faults = [
+            MetadataApiError::ServiceUnavailable,
+            MetadataApiError::Internal("down".to_string()),
+        ];
+        for error in faults {
+            assert!(!PidRouteOperation::expected_error(&error), "{error:?}");
+        }
     }
 
     /// Four servers and the device `node(9)` of the user `caller(2)`.
