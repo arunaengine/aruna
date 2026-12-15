@@ -19,8 +19,23 @@ Run the commands below from the repository root. They need `cargo install cargo-
 | `kpabe_parameters` | Public parameter bytes: an accepted one re-encodes to the same bytes |
 | `kpabe_policy` | Structured policy and attribute set: admission matches a model of the policy rules; small keys decapsulate a set built from their own labels and exactly the satisfying input sets |
 | `kpabe_user_key` | Plain user key bytes: an accepted one re-encodes to the same bytes and opens only to the fixed object key |
+| `smb_frame` | Direct TCP frame: an accepted frame and its compound re-encode to the same bytes; every element is decoded as a header and a request |
+| `smb_header` | SMB2 header bytes: an accepted header re-encodes to the same bytes, reserved bytes zeroed |
+| `smb_ntlm` | NTLM message: answered as a NEGOTIATE and decoded as an AUTHENTICATE, whose names fit the input and which verifies under a required MIC only with a MIC |
+| `smb_request` | SMB2 request: the parser of its header command; buffers fit the message, names re-encode as UTF-16 and paths join back |
+| `smb_spnego` | Client security token: decoded fields fit the input; a NegTokenResp re-encodes no longer and decodes to the same token |
+| `smb_transform` | Transform packet: its header re-encodes, it is opened with fixed keys, and any message seals, opens, signs and verifies |
 
-`src/` holds the fixtures shared by the targets of one area, such as `src/kpabe.rs`.
+`src/` holds the fixtures and seed builders of one area each, such as `src/kpabe.rs`. The
+protocol targets call the entry points of the crate they fuzz, `aruna_smb::fuzzing` for
+example: a module that only exists when cargo fuzz builds with `--cfg fuzzing`.
+
+Each protocol area is a feature of this crate, and all of them are on by default. Build the
+kpabe targets alone, without the protocol crates, with `--no-default-features`:
+
+```bash
+cargo +nightly-2026-12-14 fuzz run --no-default-features --debug-assertions kpabe_envelope
+```
 
 ## List and run
 
@@ -46,10 +61,11 @@ cargo run --manifest-path fuzz/Cargo.toml --example seeds
 
 ## Add a target
 
-1. Write `fuzz_targets/<area>/<name>.rs` with `#![no_main]` and one `fuzz_target!`.
+1. Write `fuzz_targets/<area>/<name>.rs` with `#![no_main]` and one `fuzz_target!`. A decoder
+   that is private to its crate gets an entry function in that crate's `src/fuzzing.rs`.
 2. Add a `[[bin]]` entry named `<area>_<name>` to `Cargo.toml` with `test = false`, `doc = false`
-   and `bench = false`.
-3. Put fixtures that several targets share in `src/<area>.rs`.
+   and `bench = false`, and `required-features` naming the area's feature.
+3. Put fixtures and seed builders that several targets share in `src/<area>.rs`.
 4. Add seeds under `seeds/<area>_<name>/` when valid inputs are hard to reach from scratch.
 
 ## Reproduce a crash

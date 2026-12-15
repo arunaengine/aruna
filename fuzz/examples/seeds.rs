@@ -1,4 +1,4 @@
-//! Writes the committed seed corpus of the fuzz targets from their fixed fixtures.
+//! Writes the committed seed corpus of the fuzz targets from their fixed fixtures and encoders.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -10,12 +10,14 @@ use aruna_fuzz::kpabe::fixture;
 fn main() -> std::io::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
     let kpabe = fixture();
-    let corpora = [
+    let mut corpora = vec![
         ("kpabe_parameters", vec![kpabe.parameters.to_bytes()]),
         ("kpabe_ciphertext", kpabe.ciphertexts.clone()),
         ("kpabe_envelope", kpabe.envelopes.clone()),
         ("kpabe_user_key", kpabe.keys.clone()),
     ];
+    #[cfg(feature = "smb")]
+    corpora.extend(aruna_fuzz::smb::seeds());
     for (target, encodings) in corpora {
         let folder = root.join(target);
         fs::create_dir_all(&folder)?;

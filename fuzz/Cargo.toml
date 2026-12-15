@@ -17,9 +17,16 @@ cargo-fuzz = true
 # must not reach the node's workspace or its lockfile.
 [workspace]
 
+# One feature per protocol area keeps the kpabe targets cheap to build alone with
+# `--no-default-features`; the workflow builds every area.
+[features]
+default = ["smb"]
+smb = ["dep:aruna-smb"]
+
 [dependencies]
 arbitrary = { version = "1.5.0", features = ["derive"] }
 aruna-kpabe = { path = "../domain/kpabe" }
+aruna-smb = { path = "../frontends/smb", optional = true }
 libfuzzer-sys = "0.4.13"
 rand = "0.10.5"
 zeroize = "1.9.2"
@@ -62,3 +69,51 @@ path = "fuzz_targets/kpabe/user_key.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "smb_frame"
+path = "fuzz_targets/smb/frame.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_header"
+path = "fuzz_targets/smb/header.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_ntlm"
+path = "fuzz_targets/smb/ntlm.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_request"
+path = "fuzz_targets/smb/request.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_spnego"
+path = "fuzz_targets/smb/spnego.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_transform"
+path = "fuzz_targets/smb/transform.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
