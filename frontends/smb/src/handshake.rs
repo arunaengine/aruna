@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use subtle::ConstantTimeEq;
@@ -32,9 +33,10 @@ const SIGNING_CONTEXT: u16 = 0x0008;
 const SESSION_ENCRYPT: u16 = 0x0004;
 const SESSION_BINDING: u8 = 0x01;
 const SALT_SIZE: usize = 32;
-/// Unfinished session setups one connection may hold. A client runs one or two at a time, and
-/// each holds up to 64 KiB of peer bytes until it completes, fails or expires.
-pub(crate) const HANDSHAKE_LIMIT: usize = 4;
+/// Unfinished session setups one connection may hold. A host with many users sets up all their
+/// sessions over one connection, and each setup holds up to 128 KiB of peer bytes (a mechanism
+/// list and an NTLM NEGOTIATE) until it completes, fails or expires.
+pub(crate) const HANDSHAKE_LIMIT: usize = 16;
 /// How long a session setup may stay unfinished; NTLM needs two round trips well inside it.
 pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -171,12 +173,13 @@ impl<B: SmbBackend> Connection<B> {
         if request.flags & SESSION_BINDING != 0 {
             return Ok(Reply::fail(status::REQUEST_NOT_ACCEPTED));
         }
-        self.expire_handshakes();
         let session_id = if element.header.session_id == 0 {
             self.shared
                 .limits
                 .check_handshake(self.peer)
                 .map_err(|_| Fatal("handshake rate limit"))?;
+            // Only a new setup needs a slot, so a slow setup on a quiet connection survives.
+            self.expire_handshakes();
             let Some(session_id) = self.new_session()? else {
                 return Ok(Reply::fail(status::INSUFFICIENT_RESOURCES));
             };
@@ -442,6 +445,7 @@ impl<B: SmbBackend> Connection<B> {
                 expired: false,
             }));
         }
+        self.logged_in.store(true, Ordering::Release);
         let security = match mechanism {
             Some(Mechanism::Spnego { .. }) => spnego::encode_response(
                 Some(spnego::ACCEPT_COMPLETED),

@@ -251,6 +251,31 @@ async fn write_charge_checked() {
     assert_eq!(written(&charged), 70_000);
 }
 
+// The first login lifts the frame limit of the connection: a WRITE of the largest size the
+// server offers arrives in one frame and is written whole.
+#[tokio::test]
+async fn full_write_admitted() {
+    // A long interim delay keeps a slow machine from answering STATUS_PENDING first.
+    let config = crate::server::SmbConfig {
+        interim_delay: std::time::Duration::from_secs(600),
+        ..crate::server::SmbConfig::default()
+    };
+    let size = config.max_write;
+    let backend = crate::testing::MockBackend::new();
+    let (mut client, _harness) =
+        crate::testing::start(backend.clone(), config, crate::testing::test_limits());
+    client.login().await;
+    backend.put("big.bin", ObjectKind::File, b"");
+    let writer = open(&mut client, "big.bin", FILE_WRITE_DATA).await;
+    let charge = u16::try_from(size.div_ceil(LIMIT)).expect("a charge fits");
+    let payload = vec![7u8; size as usize];
+    let response = client
+        .call_charged(Command::Write, charge, &write_body(writer, 0, &payload))
+        .await;
+    assert_eq!(response.status(), status::SUCCESS);
+    assert_eq!(written(&response), size);
+}
+
 #[tokio::test]
 async fn flush_needs_write() {
     let (mut client, _harness, backend) = logged_in().await;

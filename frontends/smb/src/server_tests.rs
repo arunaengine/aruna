@@ -1027,8 +1027,8 @@ async fn handshakes_capped() {
     );
 }
 
-// An unfinished session setup expires after HANDSHAKE_DEADLINE: its slot frees, and a later
-// leg on it finds no session.
+// An unfinished session setup outlives HANDSHAKE_DEADLINE on a quiet connection and expires once
+// a new setup needs a slot: the slot frees, and a later leg on it finds no session.
 #[tokio::test(start_paused = true)]
 async fn handshakes_expire() {
     let (mut client, _harness) = start(MockBackend::new(), SmbConfig::default(), test_limits());
@@ -1043,12 +1043,32 @@ async fn handshakes_expire() {
     let refused = client.plain(Command::SessionSetup, &first_leg).await;
     assert_eq!(refused.status(), status::INSUFFICIENT_RESOURCES);
     tokio::time::advance(crate::handshake::HANDSHAKE_DEADLINE).await;
-    client.session_id = unfinished[0];
-    let late = client.plain(Command::SessionSetup, &first_leg).await;
-    assert_eq!(late.status(), status::USER_SESSION_DELETED);
+    // The setup still exists, so a NEGOTIATE where AUTHENTICATE belongs is a failed logon.
+    client.session_id = unfinished[1];
+    let slow = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(slow.status(), status::LOGON_FAILURE);
     client.session_id = 0;
     let fresh = client.plain(Command::SessionSetup, &first_leg).await;
     assert_eq!(fresh.status(), status::MORE_PROCESSING);
+    client.session_id = unfinished[0];
+    let late = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(late.status(), status::USER_SESSION_DELETED);
+}
+
+// Before its first login a connection takes frames of PRELOGIN_FRAME bytes at most: a padded
+// first leg of exactly that size is answered, and one byte more closes the connection.
+#[tokio::test]
+async fn prelogin_frames_bounded() {
+    let (mut client, _harness) = start(MockBackend::new(), SmbConfig::default(), test_limits());
+    client.negotiate().await;
+    let mut body = setup_body(&ntlm_negotiate());
+    body.resize(PRELOGIN_FRAME - HEADER_SIZE, 0);
+    let at = client.plain(Command::SessionSetup, &body).await;
+    assert_eq!(at.status(), status::MORE_PROCESSING);
+    body.push(0);
+    let header = client.header(Command::SessionSetup, 1);
+    client.send_raw(&TestClient::message(&header, &body)).await;
+    assert_closed(&mut client).await;
 }
 
 /// One step of a client that runs session setups on one connection.
@@ -1064,24 +1084,26 @@ enum Leg {
 }
 
 // Over any order of setup legs a first leg is admitted only below HANDSHAKE_LIMIT unfinished
-// setups, and a client that runs one setup at a time is never refused.
+// setups, and a client that runs one setup at a time is never refused. Abandoned setups are
+// weighted and sequences long, so most mixed cases reach the refusal.
 #[test]
 fn handshake_slots_bounded() {
     let runtime = runtime();
     let any_leg = prop_oneof![
-        Just(Leg::Abandon),
-        Just(Leg::Fail),
-        Just(Leg::Login),
-        Just(Leg::Logoff),
+        6 => Just(Leg::Abandon),
+        1 => Just(Leg::Fail),
+        1 => Just(Leg::Login),
+        1 => Just(Leg::Logoff),
     ];
     let behaved = prop_oneof![Just(Leg::Login), Just(Leg::Logoff)];
-    let sequences = prop_oneof![vec(any_leg, 1..10), vec(behaved, 1..10)];
+    let sequences = prop_oneof![vec(any_leg, 32..64), vec(behaved, 1..10)];
     let mut runner = TestRunner::new(seeded(24));
     let outcome = runner.run(&sequences, |legs| {
         runtime.block_on(async {
             let limit = crate::handshake::HANDSHAKE_LIMIT;
+            // Up to 64 first legs are charged, above the default handshake burst.
             let (mut client, _harness) =
-                start(MockBackend::new(), SmbConfig::default(), test_limits());
+                start(MockBackend::new(), SmbConfig::default(), tight_limits(128));
             client.negotiate().await;
             let first_leg = setup_body(&ntlm_negotiate());
             let mut unfinished = Vec::new();

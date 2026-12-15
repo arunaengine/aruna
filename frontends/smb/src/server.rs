@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aruna_admission::RateLimits;
@@ -33,6 +34,9 @@ use crate::wire::{
 const OUTGOING_DEPTH: usize = 64;
 /// Slack above the largest READ, WRITE or transaction for headers and the transform.
 const FRAME_SLACK: usize = 64 * 1024;
+/// The largest frame before a connection's first login. Only NEGOTIATE and SESSION_SETUP come
+/// first, and a security buffer holds at most 65,535 bytes, so this leaves clear headroom.
+pub(crate) const PRELOGIN_FRAME: usize = 128 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// One client connection and everything it owns.
@@ -42,6 +46,8 @@ pub(crate) struct Connection<B> {
     pub peer: IpAddr,
     pub force_read_only: bool,
     pub state: Mutex<ConnectionState>,
+    /// Set at the first login; until then the frame reader takes only PRELOGIN_FRAME bytes.
+    pub logged_in: Arc<AtomicBool>,
     outgoing: mpsc::Sender<Vec<u8>>,
     tasks: TaskTracker,
     closing: CancellationToken,
@@ -913,10 +919,20 @@ pub(crate) async fn serve_stream<B, S>(
         let _ = writer.shutdown().await;
     });
     let limit = shared.frame_limit();
+    let logged_in = Arc::new(AtomicBool::new(false));
+    let first_login = logged_in.clone();
     let (frame_sender, mut frames) = mpsc::channel::<Vec<u8>>(1);
     let reader_task = tokio::spawn(async move {
+        // Asked once a length has arrived: a frame read ahead of the login answer still counts.
+        let allowed = || {
+            if first_login.load(Ordering::Acquire) {
+                limit
+            } else {
+                limit.min(PRELOGIN_FRAME)
+            }
+        };
         loop {
-            match wire::read_frame(&mut reader, limit).await {
+            match wire::read_frame_with(&mut reader, allowed).await {
                 Ok(Some(message)) => {
                     if frame_sender.send(message).await.is_err() {
                         break;
@@ -937,6 +953,7 @@ pub(crate) async fn serve_stream<B, S>(
         peer,
         force_read_only,
         state: Mutex::new(ConnectionState::new(credit_limit)),
+        logged_in,
         outgoing,
         tasks: TaskTracker::new(),
         closing: CancellationToken::new(),
