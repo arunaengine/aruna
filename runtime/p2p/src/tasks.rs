@@ -10,6 +10,7 @@ use aruna_core::alpn::Alpn;
 use aruna_core::effects::NetEffect;
 use aruna_core::events::NetEvent;
 use aruna_core::id::NodeId;
+use aruna_core::metrics::{PeerMetrics, StreamOutcome};
 use crossfire::TrySendError;
 use iroh::Endpoint;
 use iroh::endpoint::{RecvStream, SendStream};
@@ -120,15 +121,20 @@ pub(crate) fn spawn_effect_dispatch<E: EffectExecutor>(
 pub(crate) fn spawn_dht_forwarder(
     mut dht_rx: mpsc::Receiver<(SendStream, RecvStream, NodeId)>,
     dht_inbound_tx: InboundSender,
+    metrics: PeerMetrics,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some((send, recv, peer_id)) = dht_rx.recv().await {
             match dht_inbound_tx.try_send((send, recv, peer_id)) {
-                Ok(()) => {}
+                Ok(()) => metrics.record_stream(Alpn::Dht, StreamOutcome::Admitted),
                 Err(TrySendError::Full(_)) => {
                     warn!(node_id = %peer_id, "Dropping inbound DHT stream: queue full");
+                    metrics.record_stream(Alpn::Dht, StreamOutcome::RefusedBudget);
                 }
-                Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Disconnected(_)) => {
+                    metrics.record_stream(Alpn::Dht, StreamOutcome::Dropped);
+                    break;
+                }
             }
         }
     })
@@ -155,6 +161,7 @@ pub(crate) fn spawn_stream_dispatch(
                 );
             }
             let handler = inbound_handler.read().clone();
+            let metrics = inbound_admission.metrics();
             if let Some(handler) = handler {
                 let Ok(permit) = inbound_stream_handlers.clone().try_acquire_owned() else {
                     warn!(
@@ -162,6 +169,7 @@ pub(crate) fn spawn_stream_dispatch(
                         alpn = %alpn,
                         "Dropping inbound stream: handler limit reached"
                     );
+                    metrics.record_stream(alpn, StreamOutcome::RefusedBudget);
                     continue;
                 };
                 // A user device is bounded by the realm's published limits
@@ -175,9 +183,11 @@ pub(crate) fn spawn_stream_dispatch(
                             refusal = ?refusal,
                             "Dropping inbound stream: device is over its realm limit"
                         );
+                        metrics.record_stream(alpn, StreamOutcome::RefusedDevice);
                         continue;
                     }
                 };
+                metrics.record_stream(alpn, StreamOutcome::Admitted);
                 inbound_tasks.spawn(async move {
                     let _permit = permit;
                     let _device_permit = device_permit;
@@ -185,6 +195,7 @@ pub(crate) fn spawn_stream_dispatch(
                 });
             } else {
                 warn!(node_id = %peer_id, "Dropping inbound stream without registered handler");
+                metrics.record_stream(alpn, StreamOutcome::Dropped);
             }
         }
     })

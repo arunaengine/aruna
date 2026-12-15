@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::alpn::Alpn;
+use crate::structs::identity::realm::RealmNodeKind;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::encoding::text::encode;
@@ -365,6 +367,76 @@ impl Default for NfsMetrics {
     }
 }
 
+/// Inbound stream, handshake and connected peer metrics of the peer transport.
+#[derive(Clone, Debug, Default)]
+pub struct PeerMetrics {
+    inbound_streams: Family<StreamLabels, Counter>,
+    handshake_failures: Family<ReasonLabels, Counter>,
+    connected: Family<KindLabels, Gauge>,
+}
+
+impl PeerMetrics {
+    /// A refused connection counts as one refused stream, as no stream can open on it.
+    pub fn record_stream(&self, alpn: Alpn, outcome: StreamOutcome) {
+        self.inbound_streams
+            .get_or_create(&StreamLabels {
+                protocol: protocol_label(alpn),
+                outcome: outcome.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn record_handshake(&self, failure: HandshakeFailure) {
+        self.handshake_failures
+            .get_or_create(&ReasonLabels {
+                reason: failure.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn peer_connected(&self, kind: PeerKind) {
+        self.connected
+            .get_or_create(&KindLabels {
+                kind: kind.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn peer_disconnected(&self, kind: PeerKind) {
+        self.connected
+            .get_or_create(&KindLabels {
+                kind: kind.as_str(),
+            })
+            .dec();
+    }
+
+    pub fn register(&self, metrics: &NodeMetrics) {
+        // Both kinds show from the start; adding zero keeps peers counted before registration.
+        for kind in [PeerKind::Infrastructure, PeerKind::Device] {
+            self.connected
+                .get_or_create(&KindLabels {
+                    kind: kind.as_str(),
+                })
+                .inc_by(0);
+        }
+        metrics.register(
+            "peer_inbound_streams",
+            "Inbound peer streams by protocol and outcome",
+            self.inbound_streams.clone(),
+        );
+        metrics.register(
+            "peer_handshake_failures",
+            "Inbound peer connections that failed before their protocol was known",
+            self.handshake_failures.clone(),
+        );
+        metrics.register(
+            "peer_inbound_connected",
+            "Peers with an open inbound connection by node kind",
+            self.connected.clone(),
+        );
+    }
+}
+
 /// How a file protocol request ended, as one bounded label value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusClass {
@@ -384,6 +456,78 @@ impl StatusClass {
             Self::AccessDenied => "access_denied",
             Self::ServerError => "server_error",
             Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// What happened to an inbound peer stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamOutcome {
+    Admitted,
+    /// A connection or stream queue budget was full.
+    RefusedBudget,
+    /// The user device is over its realm limit.
+    RefusedDevice,
+    /// The peer is no admitted member, its kind may not use the protocol, or it stayed
+    /// unknown until the wait ended.
+    RefusedUntrusted,
+    /// The node stopped or the peer left before the stream was served.
+    Dropped,
+}
+
+impl StreamOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::RefusedBudget => "refused_budget",
+            Self::RefusedDevice => "refused_device",
+            Self::RefusedUntrusted => "refused_untrusted",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+/// Why an inbound peer connection failed before its protocol was known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeFailure {
+    /// Every handshake slot was taken.
+    Limit,
+    Error,
+    Timeout,
+    UnknownProtocol,
+}
+
+impl HandshakeFailure {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Limit => "limit",
+            Self::Error => "error",
+            Self::Timeout => "timeout",
+            Self::UnknownProtocol => "unknown_protocol",
+        }
+    }
+}
+
+/// The node kind of a connected peer as a metric label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerKind {
+    Infrastructure,
+    Device,
+}
+
+impl PeerKind {
+    /// A user device is a device; realm nodes and keys of unknown kind are infrastructure.
+    pub fn of(kind: Option<&RealmNodeKind>) -> Self {
+        match kind {
+            Some(kind) if !kind.is_sync_eligible() => Self::Device,
+            _ => Self::Infrastructure,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Infrastructure => "infrastructure",
+            Self::Device => "device",
         }
     }
 }
@@ -458,8 +602,39 @@ struct OperationStatusLabels {
     status: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StreamLabels {
+    protocol: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ReasonLabels {
+    reason: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct KindLabels {
+    kind: &'static str,
+}
+
 fn duration_family<S: Clone + std::hash::Hash + Eq>() -> Family<S, Histogram> {
     Family::<S, Histogram>::new_with_constructor(|| Histogram::new(DURATION_BUCKETS_SECONDS))
+}
+
+/// The ALPN set is fixed, so each protocol has one short label.
+fn protocol_label(alpn: Alpn) -> &'static str {
+    match alpn {
+        Alpn::Dht => "dht",
+        Alpn::Bao => "bao",
+        Alpn::DocumentSync => "document_sync",
+        Alpn::Metadata => "metadata",
+        Alpn::NativeReference => "native_reference",
+        Alpn::Notification => "notification",
+        Alpn::Shard => "shard",
+        Alpn::JobControl => "job_control",
+        Alpn::Heartbeat => "heartbeat",
+    }
 }
 
 #[cfg(test)]
@@ -545,5 +720,40 @@ mod tests {
         assert!(body.contains(
             "aruna_notification_watch_delivery_suppressions_total{reason=\"token_restricted\"} 1"
         ));
+    }
+
+    #[test]
+    fn peer_metrics_labels() {
+        let metrics = NodeMetrics::new();
+        let peers = PeerMetrics::default();
+        peers.peer_connected(PeerKind::Infrastructure);
+        peers.register(&metrics);
+        peers.record_stream(Alpn::JobControl, StreamOutcome::Admitted);
+        peers.record_stream(Alpn::Bao, StreamOutcome::RefusedDevice);
+        peers.record_stream(Alpn::Bao, StreamOutcome::RefusedDevice);
+        peers.record_handshake(HandshakeFailure::UnknownProtocol);
+
+        let body = metrics.render();
+        for line in [
+            "aruna_peer_inbound_streams_total{protocol=\"job_control\",outcome=\"admitted\"} 1",
+            "aruna_peer_inbound_streams_total{protocol=\"bao\",outcome=\"refused_device\"} 2",
+            "aruna_peer_handshake_failures_total{reason=\"unknown_protocol\"} 1",
+            "aruna_peer_inbound_connected{kind=\"infrastructure\"} 1",
+            "aruna_peer_inbound_connected{kind=\"device\"} 0",
+        ] {
+            assert!(
+                body.lines().any(|row| row == line),
+                "missing {line} in {body}"
+            );
+        }
+        let realm = crate::structs::identity::realm::RealmId::from_bytes([7; 32]);
+        let owner = crate::user::id::UserId::nil(realm);
+        let device = RealmNodeKind::User { owner };
+        assert_eq!(PeerKind::of(Some(&device)), PeerKind::Device);
+        assert_eq!(
+            PeerKind::of(Some(&RealmNodeKind::Server)),
+            PeerKind::Infrastructure
+        );
+        assert_eq!(PeerKind::of(None), PeerKind::Infrastructure);
     }
 }

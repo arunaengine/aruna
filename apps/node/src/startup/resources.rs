@@ -578,6 +578,9 @@ async fn fill(
         acquired.recovery.clone(),
     );
     acquired.monitoring = Some(ops_state.clone());
+    if let Some(net_handle) = driver_ctx.net_handle.as_ref() {
+        net_handle.peer_metrics().register(&acquired.metrics);
+    }
     let ops_listener = TcpListener::bind(config.ops_socket_addr).await?;
     let bound = ops_listener.local_addr()?;
     let ops_handle = tokio::spawn(async move {
