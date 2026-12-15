@@ -25,8 +25,9 @@ jobs:
   fuzz:
     name: Fuzz targets
     runs-on: ubuntu-24.04
-    # Hang cap for the fuzz build and five five-minute target runs, not a performance budget.
-    timeout-minutes: 60
+    # Hang cap for the fuzz build of every area and one five-minute run per target, 21 targets;
+    # not a performance budget.
+    timeout-minutes: 180
     env:
       # The cache keys and cleans by the active compiler, which must be the nightly cargo fuzz uses.
       RUSTUP_TOOLCHAIN: nightly-2026-12-14
