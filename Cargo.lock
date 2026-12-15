@@ -1438,6 +1438,7 @@ dependencies = [
  "bls12_381_plus",
  "hash2curve",
  "hex",
+ "proptest",
  "rand 0.10.5",
  "rand_core 0.10.1",
  "serde_json",

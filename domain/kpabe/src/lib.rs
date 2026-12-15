@@ -23,6 +23,8 @@ mod adversarial;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]
+mod properties;
+#[cfg(test)]
 mod vectors;
 
 use scheme::SecretKey;
