@@ -10,7 +10,7 @@ Thanks for your interest in contributing to Aruna. Please follow our
 ## Report issues and ideas
 
 Open a [GitHub issue](https://github.com/arunaengine/aruna/issues) to report bugs or propose
-features.
+features. Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
 
 ## Before you start
 
@@ -27,7 +27,7 @@ features.
 | Behavior | Location |
 | --- | --- |
 | Bucket, object, multipart and access operations | `domain/ops-data/src/s3/<family>/` |
-| Routes | `frontends/api/src/routes/{execution,access,storage}/` |
+| Routes | `frontends/api-{access,storage,metadata,work}/src/routes/` |
 | Records | `domain/core/src/structs/{placement,identity,storage,execution}/` |
 | Effect adapters | `runtime/runner/src/effect_adapters/` |
 
