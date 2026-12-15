@@ -196,22 +196,20 @@ tests:
                 node; without one, read the storage error in the node log and
                 restart the node.
 
-  # Without conflicts node A fails 1.1% of its storage requests and node B 0.9%, although
-  # node B's error total, conflicts included, is 1.9%.
+  # Node A fails 1.1% of its storage requests and node B 0.9%, although node B's error
+  # total, conflicts included, is 1.9%.
   - interval: 1m
     input_series:
       - series: 'aruna_storage_requests_total{instance="node-a:3002"}'
         values: "0+1000x30"
-      - series: 'aruna_storage_errors_total{instance="node-a:3002"}'
-        values: "0+21x30"
-      - series: 'aruna_storage_conflicts_total{instance="node-a:3002"}'
-        values: "0+10x30"
+      - series: 'aruna_storage_failures_total{instance="node-a:3002"}'
+        values: "0+11x30"
       - series: 'aruna_storage_requests_total{instance="node-b:3002"}'
         values: "0+1000x30"
+      - series: 'aruna_storage_failures_total{instance="node-b:3002"}'
+        values: "0+9x30"
       - series: 'aruna_storage_errors_total{instance="node-b:3002"}'
         values: "0+19x30"
-      - series: 'aruna_storage_conflicts_total{instance="node-b:3002"}'
-        values: "0+10x30"
     alert_rule_test:
       - eval_time: 5m
         alertname: ArunaStorageErrors
@@ -400,3 +398,98 @@ tests:
                 2.5 seconds for fifteen minutes. Check the "p95 Latency by Interface
                 and Operation" dashboard panel, the storage errors and, for objects
                 held on other nodes, peer reachability.
+
+  # Node A restarts every five minutes; node B restarts once, as in a rolling update.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_node_start_time_seconds{instance="node-a:3002"}'
+        values: "1000+0x4 1300+0x4 1600+0x4 1900+0x4 2200+0x9"
+      - series: 'aruna_node_start_time_seconds{instance="node-b:3002"}'
+        values: "1000+0x9 1600+0x19"
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: ArunaNodeRestarting
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: ArunaNodeRestarting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna node restarted more than 3 times in 30 minutes
+              description: >-
+                The node start time changed more than three times in thirty
+                minutes, so the node keeps stopping and starting again. Read the
+                node log before each start and the exit reason of the container.
+
+  # Node A's storage check fails from minute 2 on, node B's only for three minutes.
+  # Node C has not finished startup, which ArunaStartupStalled covers.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_node_started{instance="node-a:3002"}'
+        values: "1+0x20"
+      - series: 'aruna_readiness_check{instance="node-a:3002",check="startup"}'
+        values: "1+0x20"
+      - series: 'aruna_readiness_check{instance="node-a:3002",check="storage"}'
+        values: "1+0x1 0+0x18"
+      - series: 'aruna_node_started{instance="node-b:3002"}'
+        values: "1+0x20"
+      - series: 'aruna_readiness_check{instance="node-b:3002",check="storage"}'
+        values: "1+0x1 0+0x3 1+0x14"
+      - series: 'aruna_node_started{instance="node-c:3002"}'
+        values: "0+0x20"
+      - series: 'aruna_readiness_check{instance="node-c:3002",check="startup"}'
+        values: "0+0x20"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArunaNodeNotReady
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ArunaNodeNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+              check: storage
+            exp_annotations:
+              summary: Aruna node is started but not ready
+              description: >-
+                The node finished startup, but its storage readiness
+                check has failed for five minutes, so /readyz answers 503 and load
+                balancers send it no traffic. Check the checks that /readyz reports
+                on port 3002 and the storage errors in the node log.
+
+  # Node A's content volume has 5% free and its database volume 50%. Node B has 15% free.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_volume_available_bytes{instance="node-a:3002",volume="content"}'
+        values: "50+0x30"
+      - series: 'aruna_volume_size_bytes{instance="node-a:3002",volume="content"}'
+        values: "1000+0x30"
+      - series: 'aruna_volume_available_bytes{instance="node-a:3002",volume="database"}'
+        values: "500+0x30"
+      - series: 'aruna_volume_size_bytes{instance="node-a:3002",volume="database"}'
+        values: "1000+0x30"
+      - series: 'aruna_volume_available_bytes{instance="node-b:3002",volume="database"}'
+        values: "150+0x30"
+      - series: 'aruna_volume_size_bytes{instance="node-b:3002",volume="database"}'
+        values: "1000+0x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ArunaFreeSpaceLow
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ArunaFreeSpaceLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+              volume: content
+            exp_annotations:
+              summary: Aruna volume has less than 10% free space
+              description: >-
+                The volume that holds the node's content data has had
+                less than 10% of its space free for fifteen minutes. Writes and
+                database compaction fail when it fills. Free space or grow the
+                volume.

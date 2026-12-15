@@ -34,6 +34,37 @@ groups:
             phase, so it serves no traffic. Check the startup lines in the node
             log and the checks that /readyz reports on port 3002.
 
+      # Every start sets a new start time; a node that dies before its first scrape is not
+      # counted. A rolling update restarts a node once, so more than 3 in 30 minutes is a loop.
+      - alert: ArunaNodeRestarting
+        expr: max by (instance) (changes(aruna_node_start_time_seconds[30m])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna node restarted more than 3 times in 30 minutes
+          description: >-
+            The node start time changed more than three times in thirty
+            minutes, so the node keeps stopping and starting again. Read the
+            node log before each start and the exit reason of the container.
+
+      # The checks are sampled every 10 seconds. Five minutes rides out a short storage
+      # stall and the drain at a normal shutdown, which also fails every check.
+      - alert: ArunaNodeNotReady
+        expr: |
+          min by (instance, check) (aruna_readiness_check) == 0
+          and on (instance)
+          max by (instance) (aruna_node_started) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna node is started but not ready
+          description: >-
+            The node finished startup, but its {{ $labels.check }} readiness
+            check has failed for five minutes, so /readyz answers 503 and load
+            balancers send it no traffic. Check the checks that /readyz reports
+            on port 3002 and the storage errors in the node log.
+
   - name: aruna-storage
     rules:
       # The flag latches when the storage worker stops, and /healthz fails with it.
@@ -51,14 +82,11 @@ groups:
             node; without one, read the storage error in the node log and
             restart the node.
 
-      # Conflicts count in both totals and callers retry them, so they are subtracted.
-      # A sustained 1% of failed requests points at disk, capacity or timeout trouble.
+      # Failures leave out transaction conflicts, which callers retry. A sustained 1% of
+      # failed requests points at disk, capacity or timeout trouble.
       - alert: ArunaStorageErrors
         expr: |
-          (
-            sum by (instance) (rate(aruna_storage_errors_total[5m]))
-            - sum by (instance) (rate(aruna_storage_conflicts_total[5m]))
-          )
+          sum by (instance) (rate(aruna_storage_failures_total[5m]))
           / sum by (instance) (rate(aruna_storage_requests_total[5m]))
           > 0.01
         for: 10m
@@ -70,6 +98,22 @@ groups:
             More than 1% of storage requests ended in an error other than a
             transaction conflict for ten minutes. Check free disk space and disk
             health, then the storage errors in the node log.
+
+      # The database and the content share one volume by default, so both may fire together.
+      # 10% is a conservative default that leaves room for database compaction.
+      - alert: ArunaFreeSpaceLow
+        expr: |
+          min by (instance, volume) (aruna_volume_available_bytes / aruna_volume_size_bytes) < 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Aruna volume has less than 10% free space
+          description: >-
+            The volume that holds the node's {{ $labels.volume }} data has had
+            less than 10% of its space free for fifteen minutes. Writes and
+            database compaction fail when it fills. Free space or grow the
+            volume.
 
   - name: aruna-recovery
     rules:
