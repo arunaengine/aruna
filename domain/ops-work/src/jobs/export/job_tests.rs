@@ -265,7 +265,7 @@ fn unlinked_job_ends() {
     assert_eq!(job.next(answer), ended(JobRunOutcome::Interrupted));
 }
 
-// A run that lost a conflict ends the job with that conflict, so the runner retries it.
+// A run that lost a conflict ends the job with that conflict, and `is_conflict` still sees it.
 #[test]
 fn keeps_run_conflict() {
     let mut job = ExportJobOperation::new(export_scope());
