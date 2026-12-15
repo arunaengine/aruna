@@ -264,3 +264,15 @@ fn unlinked_job_ends() {
     let answer = child(Ok::<_, ExportJobError>(JobRunOutcome::Interrupted));
     assert_eq!(job.next(answer), ended(JobRunOutcome::Interrupted));
 }
+
+// A run that lost a conflict ends the job with that conflict, so the runner retries it.
+#[test]
+fn keeps_run_conflict() {
+    let mut job = ExportJobOperation::new(export_scope());
+    job.first().unwrap();
+    let conflict = ExportJobError::Io(IoError::Conflict);
+    let failed = child(Err::<JobRunOutcome, _>(conflict));
+    let error = job.next(failed).unwrap_err();
+    assert_eq!(error, ExportJobError::Io(IoError::Conflict));
+    assert!(ExportJobOperation::is_conflict(&error));
+}
