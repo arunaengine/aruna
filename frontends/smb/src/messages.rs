@@ -70,7 +70,8 @@ pub fn parse_negotiate(message: &[u8]) -> Result<NegotiateRequest, WireError> {
     if dialect_count == 0 {
         return Err(WireError::Malformed("no dialects"));
     }
-    let mut dialects = Vec::with_capacity(dialect_count as usize);
+    // Each dialect takes two bytes, so the input left bounds what a peer count can reserve.
+    let mut dialects = Vec::with_capacity(usize::from(dialect_count).min(reader.remaining() / 2));
     for _ in 0..dialect_count {
         dialects.push(reader.u16()?);
     }
@@ -520,7 +521,8 @@ pub fn parse_lock(message: &[u8]) -> Result<LockRequest, WireError> {
     if count == 0 {
         return Err(WireError::Malformed("no lock elements"));
     }
-    let mut locks = Vec::with_capacity(count as usize);
+    // Each lock element takes 24 bytes, so the input left bounds what a peer count can reserve.
+    let mut locks = Vec::with_capacity(usize::from(count).min(reader.remaining() / 24));
     for _ in 0..count {
         let offset = reader.u64()?;
         let length = reader.u64()?;
