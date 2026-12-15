@@ -203,3 +203,25 @@ fn finds_sigma_clashes() {
     let clashes = case_clashes(remote.into_iter().chain(local));
     assert_eq!(clashes, vec!["\u{3c2}.txt", "\u{3c3}.txt"]);
 }
+
+#[test]
+fn refuses_invalid_names() {
+    // A name that is not valid Unicode stops the walk instead of syncing under a lossy key.
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b"bad\xff.txt").to_os_string()
+    };
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0x62, 0xD800, 0x2E, 0x74])
+    };
+    // APFS refuses such names itself, so macOS has nothing to walk.
+    if std::fs::write(dir.path().join(&name), b"x").is_err() {
+        return;
+    }
+    let error = walk_local(dir.path()).unwrap_err();
+    assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+}

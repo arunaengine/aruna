@@ -961,4 +961,84 @@ mod tests {
         save_refreshes(&ref_store, &HashMap::new()).unwrap();
         assert!(!ref_store.exists());
     }
+
+    #[test]
+    fn refuses_unsafe_segments() {
+        // Mount paths drop empty and `.` parts but never accept `..` or a NUL byte.
+        assert_eq!(
+            object_key("/raw//", r".\run1/./sub\\a.csv").unwrap(),
+            "raw/run1/sub/a.csv"
+        );
+        assert_eq!(dir_prefix("raw", "./").unwrap(), "raw/");
+        assert!(dir_prefix("raw/", "sub/../..").is_err());
+        assert!(dir_prefix("raw/../other", "").is_err());
+        assert!(object_key("raw/", "a\0b.csv").is_err());
+        assert!(object_key("raw/", r".\./").is_err());
+    }
+
+    #[test]
+    fn maps_mixed_roots() {
+        // Roots match whole parts of drive, POSIX and UNC paths, with either separator.
+        let map = |root: &str, full: &str| relative_to_root(root, full);
+        assert_eq!(
+            map("/home/u/Aruna", "/home/u/Aruna/a/b.txt").as_deref(),
+            Some(r"a\b.txt")
+        );
+        assert_eq!(
+            map(r"C:\Aruna", "c:/aruna/sub/x.csv").as_deref(),
+            Some(r"sub\x.csv")
+        );
+        assert_eq!(
+            map(r"\\server\share", "//SERVER/share/x").as_deref(),
+            Some("x")
+        );
+        assert_eq!(map(r"C:\", r"C:\x").as_deref(), Some("x"));
+        assert_eq!(map("/", "/etc/passwd"), None);
+        assert_eq!(map(r"C:\Aruna\sub", r"C:\Aruna"), None);
+        assert_eq!(map(r"D:\Aruna", r"C:\Aruna\x"), None);
+        // Callers strip the verbatim prefix first; a verbatim root never matches a plain path.
+        assert_eq!(map(r"\\?\C:\Aruna", r"C:\Aruna\x"), None);
+    }
+
+    #[test]
+    fn clamps_filetime_range() {
+        // Times outside the FILETIME range clamp instead of wrapping into a wrong date.
+        assert_eq!(unix_to_filetime(i64::MIN), 0);
+        assert_eq!(unix_to_filetime(-WINDOWS_EPOCH_OFFSET - 1), 0);
+        assert_eq!(unix_to_filetime(i64::MAX), i64::MAX);
+        assert_eq!(unix_to_filetime(1), 116_444_736_010_000_000);
+    }
+
+    #[test]
+    fn rejects_corrupt_journal() {
+        // A damaged journal stops the mount and names its kind; an empty map removes the file.
+        let dir = tempfile::tempdir().unwrap();
+        let store = delete_store_path(dir.path(), b"root");
+        std::fs::write(&store, b"{not json").unwrap();
+        let error = load_deletes(&store).unwrap_err();
+        assert!(error.to_string().contains("delete store"), "{error}");
+        save_deletes(&store, &HashMap::new()).unwrap();
+        assert!(!store.exists());
+        save_deletes(&store, &HashMap::new()).unwrap();
+    }
+
+    #[test]
+    fn separates_stage_files() {
+        // Each journal and staged file gets its own name, so no kind overwrites another.
+        let dir = Path::new("state");
+        let root = b"root".as_slice();
+        let paths = [
+            rebind_store_path(dir, root),
+            delete_store_path(dir, root),
+            upload_store_path(dir, root),
+            refresh_store_path(dir, root),
+            refresh_stage_path(dir, root, "k"),
+            upload_stage_path(dir, root, "k"),
+            upload_stage_path(dir, root, "K"),
+            upload_stage_path(dir, b"other", "k"),
+        ];
+        let unique: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len());
+        assert!(paths.iter().all(|path| path.parent() == Some(dir)));
+    }
 }
