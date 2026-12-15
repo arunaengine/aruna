@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 // Windows offers the move that refuses an existing target only as a Win32 call.
-#![allow(unsafe_code)]
+#![cfg_attr(windows, allow(unsafe_code))]
 
 use crate::PortalArtifactConfig;
 use aruna_wire::info::PortalStatus;

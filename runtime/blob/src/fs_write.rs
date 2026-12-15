@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 // Windows offers the replace with backup and the move that refuses a target only as Win32 calls.
-#![allow(unsafe_code)]
+#![cfg_attr(windows, allow(unsafe_code))]
 
 use aruna_core::errors::StagingSourceError;
 use aruna_core::events::{LocalFileEvent, LocalFileRefusal};
