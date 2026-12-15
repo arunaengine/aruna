@@ -992,6 +992,16 @@ dashboard in
 | `ArunaDeadLettersGrowing` | The number of materialization jobs parked after repeated failures rose in the last 2 hours and in the 2 hours before, for an hour. One stuck job does not fire it. | Materialization errors in the log |
 | `ArunaServerErrors` | More than 5% of requests on one interface got a 5xx other than 503 for 10 minutes. | Panel "Responses by Interface and Code", request errors in the log |
 | `ArunaS3ReadsSlow` | The 95th percentile of S3 list, head and get requests stayed above 2.5 seconds for 15 minutes. | Panel "p95 Latency by Interface and Operation", storage errors, peer reachability |
+| `ArunaSmbServerErrors` | More than 5% of SMB requests ended in an internal error or a full disk for 10 minutes, at more than 0.1 requests per second. | Free space, storage errors, SMB lines in the log |
+| `ArunaNfsServerErrors` | More than 5% of NFS COMPOUND requests ended in a server fault, an I/O error or a full volume for 10 minutes, at more than 0.1 per second. | Free space, storage errors, NFS lines in the log |
+| `ArunaSmbLogonFailures` | More than 0.2 SMB session setups per second failed on bad credentials or were closed, mostly by the handshake rate limit, for 10 minutes. | SMB lines in the log; a client that guesses or retries a stale password |
+| `ArunaSmbRequestsSlow` | The 99th percentile of SMB read, write or create requests (label `command`) stayed above 5 seconds for 15 minutes. | Storage errors, free space, peer reachability |
+| `ArunaNfsRequestsSlow` | The 99th percentile of NFS COMPOUND requests stayed above 5 seconds for 15 minutes. | Storage errors, free space, peer reachability |
+| `ArunaNfsSessionsRefused` | More than 0.1 NFS CREATE_SESSION requests per second were refused for 15 minutes. | NFS lines in the log, mount options of the client |
+| `ArunaPeerUntrusted` | More than 0.2 inbound peer streams per second were refused for 15 minutes, because the peer is no admitted realm member or its kind may not use the protocol. | The peer in the node log; a node removed from the realm may still run |
+| `ArunaDeviceRefused` | More than 1 inbound stream per second from user devices over their realm limit was refused for 30 minutes. | The device in the node log and its client |
+| `ArunaPeerHandshakeLimit` | Inbound peer connections found all handshake slots taken in every 5-minute window for 10 minutes. | Node load; a peer that keeps dialing in the log |
+| `ArunaPeerHandshakeTimeouts` | More than 0.5 inbound peer handshakes per second timed out for 10 minutes. | Node load, network path to the peers, peer lines in the log |
 
 `ArunaNodeRestarting` counts only starts that Prometheus scraped, so a node that stops before its
 first scrape is caught by `ArunaNodeDown` instead. Every 10 seconds the node asks the file system
@@ -1003,7 +1013,12 @@ with a host exporter.
 
 One fault can raise several alerts. Stuck storage fails the `storage` and `sync` readiness checks
 and the probe of every queue, and two data paths on one volume fire `ArunaFreeSpaceLow` twice.
-Group alerts by `instance` in Alertmanager. Outbound peer connections, certificate expiry, quotas
+Group alerts by `instance` in Alertmanager.
+
+No shipped rule reads `refused_budget`, because a full stream queue in a burst is normal
+back-pressure, or `aruna_peer_inbound_connected`, because a single node has no peers. In a realm
+with several nodes, add a rule for `aruna_peer_inbound_connected{kind="infrastructure"}` at 0 while
+`aruna_node_started` is 1. Outbound peer connections, certificate expiry, quotas
 and applet gateway requests have no node metric. Watch them through your container platform or a
 host exporter.
 
