@@ -580,10 +580,11 @@ proptest! {
             let plain = decode_message(&bytes).unwrap();
             match answer {
                 // Only an export header followed by its body becomes an export answer.
-                MetadataTransportMessage::ExportAnswer { .. } => prop_assert!(matches!(
-                    plain,
-                    MetadataTransportMessage::ForwardedExport { .. }
-                )),
+                MetadataTransportMessage::ExportAnswer { .. } => {
+                    let forwarded =
+                        matches!(plain, MetadataTransportMessage::ForwardedExport { .. });
+                    prop_assert!(forwarded);
+                }
                 answer => prop_assert_eq!(encode_message(&plain), encode_message(&answer)),
             }
         }

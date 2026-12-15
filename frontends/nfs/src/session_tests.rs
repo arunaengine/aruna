@@ -506,7 +506,7 @@ proptest! {
         let now = Instant::now();
         let mut table = SessionTable::new(1);
         let caller = principal();
-        let mut verifiers = vec![0u8; CLIENT_LIMIT - 1];
+        let mut verifiers = [0u8; CLIENT_LIMIT - 1];
         for (index, (number, restart)) in steps.into_iter().enumerate() {
             verifiers[number] += u8::from(restart);
             let verifier = [verifiers[number]; 8];
