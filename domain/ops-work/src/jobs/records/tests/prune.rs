@@ -13,7 +13,7 @@ use aruna_core::keyspaces::{
 use aruna_core::structs::execution::job::family::{
     JobFamilyRecord, JobRecordEnvelope, PhysicalExecutionState,
 };
-use aruna_core::structs::execution::job::identity::RETENTION_MS;
+use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::local::{job_record_key, owner_index_key};
 use aruna_core::structs::execution::job::pages::{InputPage, PageEntries, PageManifest};
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
@@ -179,29 +179,39 @@ async fn prunes_in_steps() {
 
 #[tokio::test]
 async fn unlists_pruned_job() {
-    // The entry step deletes the job row and owner list entry admission wrote, so no run list
-    // shows a pruned job.
+    // The entry step deletes the job row and owner list entry admission wrote for every spec,
+    // also when two holders each admitted the request, so no run list shows a pruned job.
     let family = Family::new([93u8; 32]);
     let (_dir, ctx) = context(&family.config, family.holder.public()).await;
-    let records = family.stopped_run();
-    let JobFamilyRecord::Spec(spec) = &records[0].record else {
+    let other = family.spec_for(JobId::from_bytes([3u8; 16]), family.holder.public());
+    let mut records = family.stopped_run();
+    let claim = JobFamilyRecord::Claim(family.claim(&other));
+    records.push(family.sign(
+        &family.holder,
+        JobFamilyRecord::Spec(Box::new(other.clone())),
+    ));
+    records.push(family.sign(&family.holder, claim));
+    let JobFamilyRecord::Spec(mine) = &records[0].record else {
         panic!("the run fixture starts with its spec");
     };
-    let job = job_record_key(spec.job_id);
-    let listed = owner_index_key(spec.created_by, spec.created_at_ms, spec.job_id);
+    let listed: Vec<_> = [mine.as_ref(), &other]
+        .into_iter()
+        .flat_map(|spec| {
+            let index = owner_index_key(spec.created_by, spec.created_at_ms, spec.job_id);
+            [
+                (JOB_KEYSPACE, job_record_key(spec.job_id)),
+                (JOB_INDEX_KEYSPACE, index),
+            ]
+        })
+        .collect();
     seed(&ctx, &family, &records, 2_000).await;
-    write(
-        &ctx,
-        vec![
-            (JOB_KEYSPACE, job.clone(), Value::from(&b"job"[..])),
-            (JOB_INDEX_KEYSPACE, listed.clone(), Value::from(&[][..])),
-        ],
-    )
-    .await;
+    let rows =
+        (listed.iter()).map(|(key_space, key)| (*key_space, key.clone(), Value::from(&[][..])));
+    write(&ctx, rows.collect()).await;
 
     pass(&ctx).await;
     assert!(tombstone(&ctx, &family).await.is_some());
-    for (key_space, key) in [(JOB_KEYSPACE, job), (JOB_INDEX_KEYSPACE, listed)] {
+    for (key_space, key) in listed {
         let row = read_row(&ctx, key_space, key.to_vec()).await;
         assert_eq!(row.expect("row read"), None, "{key_space} row kept");
     }

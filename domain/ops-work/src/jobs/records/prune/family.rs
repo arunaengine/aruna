@@ -424,12 +424,13 @@ impl PruneFamilyOperation {
     /// job's list rows, in one transaction. From then on readers answer "pruned", no witness round
     /// plans it and the owner's run lists no longer show it.
     fn enter(&mut self, deadline: Option<Value>) -> FamilyNext {
-        let spec = (self.records.iter()).find_map(|envelope| match &envelope.record {
+        // Holders that each admitted the request listed their own alias, so every spec goes.
+        let specs = (self.records.iter()).filter_map(|envelope| match &envelope.record {
             JobFamilyRecord::Spec(spec) => Some(spec.as_ref()),
             _ => None,
         });
-        let created_by = spec.map(|spec| spec.created_by);
-        let listed: JobDeletes = spec.into_iter().flat_map(listed_rows).collect();
+        let created_by = specs.clone().next().map(|spec| spec.created_by);
+        let listed: JobDeletes = specs.flat_map(listed_rows).collect();
         // The replaced tombstone's aliases stay, so expiry deletes every incarnation's alias rows.
         let claimed = (self.records.iter()).filter_map(|envelope| match &envelope.record {
             JobFamilyRecord::Claim(claim) => Some(claim.job_id),
