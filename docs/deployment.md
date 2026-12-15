@@ -947,19 +947,21 @@ Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 - `GET /metrics` for Prometheus scraping
 
 The SMB and NFS servers and the peer transport add these metric families. Every label value comes
-from a fixed set, never from a user, share, path, host or peer id.
+from a fixed set, never from a user, share, path, host or peer id. The status `retry_later` marks an
+answer that asks the client to try again, such as a principal over its work limit, so
+`server_error` holds real faults only.
 
 | Family | Type | Labels | Counts |
 | --- | --- | --- | --- |
-| `aruna_smb_requests_total` | counter | `command`, `status` | SMB requests; `status` is `success`, `client_error`, `access_denied`, `server_error` or `cancelled` |
+| `aruna_smb_requests_total` | counter | `command`, `status` | SMB requests that reached dispatch; `status` is `success`, `client_error`, `access_denied`, `server_error`, `retry_later` or `cancelled` |
 | `aruna_smb_request_duration_seconds` | histogram | `command` | Time from an SMB request to its answer |
-| `aruna_smb_sessions_total` | counter | `outcome` | Session setups: `opened`, or refused as `bad_credentials`, `invalid_request`, `unsupported`, `unknown_session`, `server_error` or `closed` (mostly the handshake rate limit) |
+| `aruna_smb_sessions_total` | counter | `outcome` | Session setups: `opened`, or refused as `bad_credentials`, `invalid_request`, `unsupported`, `unknown_session`, `retry_later`, `server_error` or `closed` (mostly the handshake rate limit) |
 | `aruna_smb_connections` | gauge | none | Open SMB connections over TCP and the tunnel |
-| `aruna_nfs_operations_total` | counter | `operation`, `status` | NFS operations by their RFC 8881 name, with the SMB `status` values |
+| `aruna_nfs_operations_total` | counter | `operation`, `status` | NFS operations by their RFC 8881 name; `status` as for SMB but without `cancelled` |
 | `aruna_nfs_compound_duration_seconds` | histogram | none | Time to run one COMPOUND |
 | `aruna_nfs_sessions_total` | counter | `outcome` | CREATE_SESSION results: `created` or `refused` |
 | `aruna_nfs_connections` | gauge | none | Open NFS connections, counted from before TLS admission |
-| `aruna_peer_inbound_streams_total` | counter | `protocol`, `outcome` | Inbound peer streams: `admitted`, `refused_budget`, `refused_device`, `refused_untrusted` or `dropped`; a refused connection counts as one stream |
+| `aruna_peer_inbound_streams_total` | counter | `protocol`, `outcome` | Inbound peer streams: `admitted`, `refused_budget`, `refused_device`, `refused_untrusted` or `dropped`; a refused connection counts as one stream, and a stream of the node to itself counts as admitted |
 | `aruna_peer_handshake_failures_total` | counter | `reason` | Inbound connections lost before their protocol was known: `limit`, `error`, `timeout` or `unknown_protocol` |
 | `aruna_peer_inbound_connected` | gauge | `kind` | Peers with an open inbound connection: `infrastructure` or `device` |
 
