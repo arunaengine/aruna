@@ -8,7 +8,9 @@ mod view;
 mod wire;
 
 pub use self::list::{ListTasksQuery, list_tasks};
-pub use self::task::{ViewQuery, get_task};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use self::task::cancel_response;
+pub use self::task::{ViewQuery, cancel_task, get_task};
 pub use self::wire::{
     TesExecutor, TesExecutorLog, TesFileLog, TesFileType, TesInput, TesOutput, TesResources,
     TesState, TesTask, TesTaskLog, TesTaskResponse, TesTasksResponse,
@@ -16,18 +18,15 @@ pub use self::wire::{
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FilePath;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::job_service::{cancel_job_routed, read_record_routed};
-use crate::jobs::{family_report, submission_scope, submit_external_job};
+use crate::jobs::{submission_scope, submit_external_job};
 use crate::routes::routes_at;
 use aruna_core::compute::{
     directory_pattern, has_wildcard, literal_prefix, output_glob, output_suffix, paths_overlap,
 };
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
-use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
     ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, JobPayload,
     OutputDestination, OutputSelection,
@@ -39,12 +38,11 @@ use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
-use aruna_ops_work::jobs::job::cancel::RoutedCancelOutcome;
 use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
 use aruna_ops_work::jobs::local_run::LocalExecutionConfig;
 use aruna_ops_work::jobs::route::JobRouteError;
 use aruna_runner::driver::drive;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -56,7 +54,6 @@ use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use self::view::family_record;
 use crate::auth::require_owner;
 use crate::auth::{ValidatedBearer, require_realm_auth, require_unrestricted_auth};
 use crate::error::ServerError;
@@ -127,7 +124,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
             .routes(routes!(task::get_task)),
         // The `:cancel` action suffix is parsed out of `{id}` by the handler.
         "/ga4gh/tes/v1/tasks/{id}",
-        routes!(cancel_task),
+        routes!(task::cancel_task),
     )
 }
 
@@ -488,111 +485,6 @@ pub async fn create_task(
         Err(error) => TesError::from_submit(error).into_response(),
     }
 }
-
-#[utoipa::path(
-    post,
-    path = "/ga4gh/tes/v1/tasks/{id}:cancel",
-    tag = "tes",
-    summary = "Cancel a TES task",
-    description = r#"Requests cancellation of a task the calling user created.
-
-**Authentication**: realm bearer token, or HTTP Basic with an access key and secret issued by this
-node; a path-restricted credential is refused. Self scoped exactly like the read: another user's
-task, a task outside the group of the basic credential and an id that does not parse all answer
-404.
-
-**Behavior**
-- TES addresses this as a POST whose final path segment is the task id followed by the literal
-  `:cancel` action suffix; a POST that omits the suffix is refused.
-- The request is carried out on the node that owns the task.
-- A 200 records only that cancellation was requested, or that the task had already reached a
-  terminal state; the executor may still be winding down, so poll the task until it reports
-  `CANCELED`."#,
-    params(("id" = String, Path, description = "TES task id (the JobId) followed by the `:cancel` suffix, for example `01JABCDEF0123456789ABCDEFG:cancel`")),
-    responses(
-        (
-            status = 200,
-            description = "Cancellation requested, or the task was already terminal; the body is an empty JSON object and the task may still be stopping",
-            body = Object,
-            content_type = "application/json",
-            example = json!({})
-        ),
-        (status = 400, description = "The final path segment lacks the `:cancel` action suffix", body = TesErrorPayload),
-        (status = 401, description = "Missing or invalid bearer token or basic credential", body = TesErrorPayload),
-        (status = 404, description = "No such task for this caller; also returned for another user's task, a task outside the credential's group and an unparsable id", body = TesErrorPayload),
-        (status = 503, description = "The node owning the task is unreachable, so the cancellation was not delivered anywhere; the caller may retry", body = TesErrorPayload)
-    ),
-    security(("bearer_auth" = []), ("basic_auth" = []))
-)]
-pub async fn cancel_task(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let caller = match authenticate_tes(&state, auth, &headers, false).await {
-        Ok(caller) => caller,
-        Err(error) => return error.into_response(),
-    };
-    // TES addresses cancellation as `POST /tasks/{id}:cancel`; the `:cancel` action
-    // suffix rides on the final path segment, so strip it here.
-    let Some(raw_id) = id.strip_suffix(":cancel") else {
-        return TesError::bad_request("cancel requires the :cancel action suffix").into_response();
-    };
-    let job_id = match JobId::from_str(raw_id) {
-        Ok(job_id) => job_id,
-        Err(_) => return TesError::not_found("TES task not found").into_response(),
-    };
-    let forwarded = match crate::jobs::forwarded_job_auth(bearer) {
-        Ok(token) => token.or_else(|| {
-            Some(aruna_core::metadata::AuthToken::internal(
-                caller.auth.clone(),
-            ))
-        }),
-        Err(error) => return TesError::from_server(error).into_response(),
-    };
-    let record = match family_report(&state.get_ctx(), &caller.auth, job_id).await {
-        Some(Ok(report)) => family_record(&report),
-        Some(Err(error)) => return TesError::from_job_route(error).into_response(),
-        None => match read_record_routed(
-            &state.get_ctx(),
-            caller.auth.user_id,
-            job_id,
-            forwarded.clone(),
-        )
-        .await
-        {
-            Ok(Some(record)) => record,
-            Ok(None) => return TesError::not_found("TES task not found").into_response(),
-            Err(error) => return TesError::from_job_route(error).into_response(),
-        },
-    };
-    if !task_in_group(&record, caller.credential_group) {
-        return TesError::not_found("TES task not found").into_response();
-    }
-
-    match cancel_job_routed(
-        &state.get_ctx(),
-        &state.jobs_runtime(),
-        caller.auth.user_id,
-        job_id,
-        forwarded,
-    )
-    .await
-    {
-        Ok(RoutedCancelOutcome::NotFound) => {
-            TesError::not_found("TES task not found").into_response()
-        }
-        Ok(RoutedCancelOutcome::AlreadyTerminal(_) | RoutedCancelOutcome::Requested(_)) => {
-            tes_json_response(StatusCode::OK, TesCancelResponse {})
-        }
-        Err(error) => TesError::from_job_route(error).into_response(),
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct TesCancelResponse {}
 
 #[derive(Debug)]
 struct TesCaller {
@@ -1362,11 +1254,6 @@ fn target_modes(target: ExecutionTarget) -> (InputMode, WorkspaceMode) {
         ExecutionTarget::Realm => (InputMode::Mount, WorkspaceMode::None),
         ExecutionTarget::Local => (InputMode::Snapshot, WorkspaceMode::None),
     }
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn cancel_response() -> Response {
-    tes_json_response(StatusCode::OK, TesCancelResponse {})
 }
 
 #[cfg(test)]

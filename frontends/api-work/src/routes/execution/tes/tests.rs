@@ -7,10 +7,11 @@ use super::view::{
     TaskDetails, TesView, build_task_log, family_record, project_tags, project_task, tes_state,
 };
 use super::*;
+use crate::jobs::family_report;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
-use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::WORKFLOW_RUN_TAG;
-use axum::extract::{Query, RawQuery};
+use axum::extract::{Path, Query, RawQuery};
 use std::time::Duration;
 
 use axum::body::to_bytes;
