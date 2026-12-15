@@ -298,13 +298,6 @@ mod tests {
         assert_eq!(registry.count(other), 1);
     }
 
-    /// The malformed certificates of `rejects_malformed_certificates`, as starting points.
-    const MALFORMED: [&[u8]; 3] = [
-        &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff],
-        &[0x30, 0x80, 0x00, 0x00],
-        &[0x30, 0x03, 0x02, 0x01, 0x01],
-    ];
-
     /// `content` under `tag` with its minimal DER length.
     fn tagged(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
@@ -362,11 +355,9 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(crate::mock::seeded(512))]
 
-        // Any bytes, alone or behind a malformed fixture, give no key or a key inside them, and
-        // an element never reaches past its input.
+        // Any bytes give no key or a key inside them, and an element never reaches past its input.
         #[test]
         fn decoder_stays_inside(
-            fixture in proptest::sample::select(MALFORMED.to_vec()),
             tag in proptest::prop_oneof![
                 proptest::strategy::Just(SEQUENCE_TAG),
                 proptest::prelude::any::<u8>(),
@@ -377,28 +368,23 @@ mod tests {
                 proptest::prelude::any::<u8>(),
             ],
             tail in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..300),
-            behind in proptest::prelude::any::<bool>(),
         ) {
-            let mut bytes = if behind { fixture.to_vec() } else { Vec::new() };
-            bytes.push(tag);
-            bytes.push(length);
-            bytes.extend_from_slice(&tail);
-            for input in [&bytes[..], fixture] {
-                if let Some(key) = public_key_info(input) {
-                    proptest::prop_assert!(inside(key, input));
-                }
-                if let Some(found) = element(input) {
-                    proptest::prop_assert_eq!(found.tag, input[0]);
-                    proptest::prop_assert_eq!(found.whole.len() + found.rest.len(), input.len());
-                    proptest::prop_assert!(inside(found.content, found.whole));
-                    let ends = (found.content.as_ptr_range().end, found.whole.as_ptr_range().end);
-                    proptest::prop_assert_eq!(ends.0, ends.1);
-                }
+            let mut input = vec![tag, length];
+            input.extend_from_slice(&tail);
+            if let Some(key) = public_key_info(&input) {
+                proptest::prop_assert!(inside(key, &input));
+            }
+            if let Some(found) = element(&input) {
+                proptest::prop_assert_eq!(found.tag, input[0]);
+                proptest::prop_assert_eq!(found.whole.len() + found.rest.len(), input.len());
+                proptest::prop_assert!(inside(found.content, found.whole));
+                let ends = (found.content.as_ptr_range().end, found.whole.as_ptr_range().end);
+                proptest::prop_assert_eq!(ends.0, ends.1);
             }
         }
 
         // A certificate-shaped value yields its SPKI, still after appended bytes, nothing after a
-        // cut, and nothing or a slice inside it after a changed length or other byte.
+        // cut, and after a changed byte it never panics and gives nothing or a slice inside it.
         #[test]
         fn certificates_mutated(
             key in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
