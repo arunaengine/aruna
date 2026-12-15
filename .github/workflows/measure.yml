@@ -1,0 +1,82 @@
+# Measurement workflow: runs the speed measurement example every week and keeps its printed rates.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+name: Measurements
+
+on:
+  # Mondays at 03:17 UTC; GitHub delays scheduled runs most at the start of each hour.
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure speed
+    # A fixed image keeps the weekly series comparable when ubuntu-latest moves on.
+    runs-on: ubuntu-24.04
+    # Hang cap for one release build and the measurement run, not a performance budget.
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        uses: ./.github/actions/free-disk
+
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
+      # A weekly cache expires after seven days without use, so this job saves none and
+      # leaves the cache space to CI.
+      - name: Set up Rust
+        uses: ./.github/actions/rust-setup
+        with:
+          shared-key: measure-u24
+          save: "false"
+
+      - name: Build the measurement example
+        run: cargo build --release -p aruna --example measure --locked
+
+      # Shared runners make the numbers of one run noisy; the weekly series is what counts.
+      # No step compares the rates or asserts a speed.
+      - name: Run the measurements
+        id: measure
+        run: |
+          set -euo pipefail
+          name="measure-$(date -u +%Y-%m-%d)-${GITHUB_SHA}"
+          {
+            echo "# commit ${GITHUB_SHA}"
+            echo "# date $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "# cpu $(lscpu | sed -n 's/^Model name: *//p')"
+            echo "# cores $(nproc)"
+          } > "$name.txt"
+          cargo run --release -p aruna --example measure --locked | tee -a "$name.txt"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Write the rates to the job summary
+        env:
+          RATES_FILE: ${{ steps.measure.outputs.name }}.txt
+        run: |
+          set -euo pipefail
+          {
+            echo "## Measured rates"
+            echo
+            echo '```text'
+            cat "$RATES_FILE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the rates
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.measure.outputs.name }}
+          path: ${{ steps.measure.outputs.name }}.txt
+          if-no-files-found: error
+          retention-days: 90
