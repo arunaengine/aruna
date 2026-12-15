@@ -68,15 +68,15 @@ use windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY, FileDispositionInfo, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY, FileDispositionInfo, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW,
     GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadDirectoryChangesW,
     SetFileAttributesW, SetFileInformationByHandle, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Ioctl::{FSCTL_READ_FILE_USN_DATA, USN_RECORD_V2};
+use windows::Win32::System::Ioctl::FSCTL_READ_FILE_USN_DATA;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
@@ -89,9 +89,10 @@ use crate::mount::placeholder::{
     CloudEntry, FileIdentity, HYDRATION_CHUNK, MAX_IDENTITY_BYTES, PendingDelete, PendingRebind,
     PendingRefresh, PendingUpload, PreparedPlaceholder, RenamePhase, UploadPhase, binding_matches,
     cloud_root_id, delete_store_path, load_deletes, load_rebinds, load_refreshes, load_uploads,
-    object_key, plan_chunks, prepare_placeholders, rebind_store_path, refresh_stage_path,
-    refresh_store_path, relative_to_root as relative_path, save_deletes, save_rebinds,
-    save_refreshes, save_uploads, unix_to_filetime, upload_stage_path, upload_store_path,
+    object_key, parse_notify, plan_chunks, prepare_placeholders, rebind_store_path, record_usn,
+    refresh_stage_path, refresh_store_path, relative_to_root as relative_path, save_deletes,
+    save_rebinds, save_refreshes, save_uploads, unix_to_filetime, upload_stage_path,
+    upload_store_path, written_span,
 };
 use crate::mount::s3_store::{
     CloudBackend, CopyOutcome, DeleteMatch, DirState, ObjectHead, ObjectMeta, PutPrecondition,
@@ -1055,43 +1056,16 @@ fn watch_dir_loop(
 }
 
 fn parse_dir_events(root: &Path, bytes: &[u8]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut offset = 0usize;
-    let name_field = offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-    while offset.saturating_add(size_of::<FILE_NOTIFY_INFORMATION>()) <= bytes.len() {
-        // SAFETY: the loop condition keeps a whole FILE_NOTIFY_INFORMATION inside `bytes`;
-        // read_unaligned needs no alignment.
-        let info = unsafe {
-            std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<FILE_NOTIFY_INFORMATION>())
-        };
-        let name_bytes = info.FileNameLength as usize;
-        let name_start = offset.saturating_add(name_field);
-        let name_end = name_start.saturating_add(name_bytes);
-        if name_bytes > 0 && name_bytes % 2 == 0 && name_end <= bytes.len() {
-            let changed = info.Action == FILE_ACTION_ADDED
-                || info.Action == FILE_ACTION_MODIFIED
-                || info.Action == FILE_ACTION_RENAMED_NEW_NAME;
-            if changed {
-                let mut units = Vec::with_capacity(name_bytes / 2);
-                for pair in bytes[name_start..name_end].chunks_exact(2) {
-                    units.push(u16::from_le_bytes([pair[0], pair[1]]));
-                }
-                let rel = OsString::from_wide(&units);
-                paths.push(root.join(rel));
-            }
-        }
-        if info.NextEntryOffset == 0 {
-            break;
-        }
-        let Some(next) = offset.checked_add(info.NextEntryOffset as usize) else {
-            break;
-        };
-        if next <= offset {
-            break;
-        }
-        offset = next;
-    }
-    paths
+    let changed = [
+        FILE_ACTION_ADDED,
+        FILE_ACTION_MODIFIED,
+        FILE_ACTION_RENAMED_NEW_NAME,
+    ];
+    parse_notify(bytes)
+        .into_iter()
+        .filter(|event| changed.iter().any(|action| action.0 == event.action))
+        .map(|event| root.join(OsString::from_wide(&event.name)))
+        .collect()
 }
 
 fn record_populated_dirs(state: &ProviderState, dirs: impl IntoIterator<Item = PathBuf>) {
@@ -4530,7 +4504,7 @@ fn read_file_id(handle: HANDLE) -> Option<i64> {
 }
 
 fn read_file_usn(handle: HANDLE) -> i64 {
-    let mut buffer = [0u64; 128];
+    let mut buffer = [0u8; 1024];
     let mut returned = 0u32;
     // SAFETY: the output pointer and length describe `buffer`, which outlives this synchronous
     // call, and no input buffer is passed.
@@ -4541,18 +4515,16 @@ fn read_file_usn(handle: HANDLE) -> i64 {
             None,
             0,
             Some(buffer.as_mut_ptr().cast()),
-            (buffer.len() * size_of::<u64>()) as u32,
+            buffer.len() as u32,
             Some(&mut returned),
             None,
         )
     };
-    if ok.is_err() || (returned as usize) < size_of::<USN_RECORD_V2>() {
+    if ok.is_err() {
         return 0;
     }
-    // SAFETY: the u64 buffer is 8-byte aligned and larger than USN_RECORD_V2, and the call wrote at
-    // least that many bytes.
-    let record = unsafe { &*(buffer.as_ptr().cast::<USN_RECORD_V2>()) };
-    record.Usn
+    let written = buffer.get(..returned as usize).unwrap_or_default();
+    record_usn(written).unwrap_or(0)
 }
 
 // SAFETY: callers pass the `info` of a running callback, and the reference must not outlive it.
@@ -4891,18 +4863,28 @@ fn probe_placeholder_handle(handle: HANDLE) -> Result<(PlaceholderKind, bool), s
     }
     let id_offset = offset_of!(CF_PLACEHOLDER_STANDARD_INFO, FileIdentity);
     let returned = (returned as usize).min(capacity);
+    if written_span(returned, id_offset, 0).is_none() {
+        return Err(std::io::Error::other(
+            "CfGetPlaceholderInfo returned a truncated placeholder header",
+        ));
+    }
     // SAFETY: `buffer` is 8-byte aligned, longer than the struct and zero where unwritten, and
     // every field of the struct accepts any bit pattern.
     let info = unsafe { &*(buffer.as_ptr().cast::<CF_PLACEHOLDER_STANDARD_INFO>()) };
     let id_len = info.FileIdentityLength as usize;
-    let identity = if returned >= id_offset.saturating_add(id_len) && id_len > 0 {
-        // SAFETY: `id_offset + id_len` is within `returned`, which is clamped to the buffer size.
+    let Some(span) = written_span(returned, id_offset, id_len) else {
+        return Err(std::io::Error::other(
+            "CfGetPlaceholderInfo returned a truncated placeholder identity",
+        ));
+    };
+    let identity = if span.is_empty() {
+        None
+    } else {
+        // SAFETY: `span` lies within `returned`, which is clamped to the buffer size.
         let raw = unsafe {
-            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(id_offset), id_len)
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(span.start), span.len())
         };
         FileIdentity::decode(raw).ok()
-    } else {
-        None
     };
     // SAFETY: BY_HANDLE_FILE_INFORMATION holds only integers and FILETIMEs; zero is valid.
     let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };

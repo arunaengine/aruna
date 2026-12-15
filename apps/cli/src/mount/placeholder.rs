@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,10 @@ pub const HYDRATION_CHUNK: u64 = 1024 * 1024;
 const WINDOWS_EPOCH_OFFSET: i64 = 11_644_473_600;
 /// 100-nanosecond FILETIME ticks per second.
 const TICKS_PER_SECOND: i64 = 10_000_000;
+/// Bytes before the name of a `FILE_NOTIFY_INFORMATION` record: next offset, action, name length.
+const NOTIFY_HEADER: usize = 12;
+/// Byte offset of the name in a `USN_RECORD_V2`, where its fixed fields end.
+const USN_NAME_OFFSET: usize = 60;
 
 /// Metadata identity embedded inside each Cloud Files placeholder on NTFS.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +259,63 @@ pub fn relative_to_root(sync_root: &str, full: &str) -> Option<String> {
         }
     }
     Some(full_parts[root_parts.len()..].join("\\"))
+}
+
+/// One record of a `ReadDirectoryChangesW` buffer: its action code and its UTF-16 name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEvent {
+    pub action: u32,
+    pub name: Vec<u16>,
+}
+
+/// Parses the little-endian `FILE_NOTIFY_INFORMATION` records of a filled buffer field by field,
+/// so a final record shorter than the padded struct still counts. A record whose name leaves the
+/// buffer is skipped; a zero or out-of-buffer link ends the walk.
+pub fn parse_notify(bytes: &[u8]) -> Vec<DirEvent> {
+    let mut events = Vec::new();
+    let mut offset = 0usize;
+    while let Some(header) = offset
+        .checked_add(NOTIFY_HEADER)
+        .and_then(|end| bytes.get(offset..end))
+    {
+        let &[next, action, length] = header.as_chunks::<4>().0 else {
+            break;
+        };
+        let [next, length] = [next, length].map(|word| u32::from_le_bytes(word) as usize);
+        let start = offset + NOTIFY_HEADER;
+        let name = start
+            .checked_add(length)
+            .and_then(|end| bytes.get(start..end));
+        if let Some(name) = name.filter(|name| !name.is_empty() && name.len().is_multiple_of(2)) {
+            let units = name.as_chunks::<2>().0.iter();
+            events.push(DirEvent {
+                action: u32::from_le_bytes(action),
+                name: units.map(|pair| u16::from_le_bytes(*pair)).collect(),
+            });
+        }
+        match offset.checked_add(next) {
+            Some(after) if next > 0 => offset = after,
+            _ => break,
+        }
+    }
+    events
+}
+
+/// The USN of the `USN_RECORD_V2` at the start of `bytes`, or `None` for another major version or
+/// a declared length that is shorter than the fixed fields or longer than the bytes.
+pub fn record_usn(bytes: &[u8]) -> Option<i64> {
+    let length = u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize;
+    let major = u16::from_le_bytes(*bytes.get(4..)?.first_chunk::<2>()?);
+    let usn = i64::from_le_bytes(*bytes.get(24..)?.first_chunk::<8>()?);
+    let fits = (USN_NAME_OFFSET..=bytes.len()).contains(&length);
+    (major == 2 && fits).then_some(usn)
+}
+
+/// The range `offset..offset + length` of a Cloud Files info answer when the `returned` bytes
+/// cover it; a header check passes a zero length.
+pub fn written_span(returned: usize, offset: usize, length: usize) -> Option<Range<usize>> {
+    let end = offset.checked_add(length)?;
+    (end <= returned).then_some(offset..end)
 }
 
 /// Matches a filename against a Windows `FetchPlaceholders` wildcard pattern (`*` and `?`).
@@ -1040,5 +1102,79 @@ mod tests {
         let unique: std::collections::HashSet<&PathBuf> = paths.iter().collect();
         assert_eq!(unique.len(), paths.len());
         assert!(paths.iter().all(|path| path.parent() == Some(dir)));
+    }
+
+    fn notify_record(next: u32, action: u32, name: &str) -> Vec<u8> {
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut record = [next, action, units.len() as u32]
+            .map(u32::to_le_bytes)
+            .concat();
+        record.extend(units);
+        record
+    }
+
+    fn event(action: u32, name: &str) -> DirEvent {
+        DirEvent {
+            action,
+            name: name.encode_utf16().collect(),
+        }
+    }
+
+    #[test]
+    fn parses_short_record() {
+        // A last record of 14 bytes, shorter than the padded 16-byte struct, is still read.
+        let mut bytes = notify_record(16, 1, "ab");
+        bytes.extend(notify_record(0, 3, "\u{e4}"));
+        assert_eq!(bytes.len(), 30);
+        assert_eq!(
+            parse_notify(&bytes),
+            vec![event(1, "ab"), event(3, "\u{e4}")]
+        );
+        assert_eq!(parse_notify(&bytes[..11]), Vec::new());
+        assert_eq!(parse_notify(&[]), Vec::new());
+    }
+
+    #[test]
+    fn skips_broken_records() {
+        // Names that leave the buffer or have an odd length are skipped; bad links end the walk.
+        let mut long_name = notify_record(16, 1, "ab");
+        long_name[8..12].copy_from_slice(&100u32.to_le_bytes());
+        let mut odd_name = notify_record(20, 1, "abcd");
+        odd_name[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let bytes = [long_name, odd_name, notify_record(0, 5, "ok")].concat();
+        assert_eq!(parse_notify(&bytes), vec![event(5, "ok")]);
+        let beyond = [notify_record(u32::MAX, 1, "a"), notify_record(0, 1, "b")].concat();
+        assert_eq!(parse_notify(&beyond), vec![event(1, "a")]);
+        let ended = [notify_record(0, 1, "a"), notify_record(0, 1, "b")].concat();
+        assert_eq!(parse_notify(&ended), vec![event(1, "a")]);
+    }
+
+    #[test]
+    fn reads_usn_record() {
+        // Only a V2 record whose length covers the fixed fields and fits the bytes gives a USN.
+        let record = |length: u32, major: u16| {
+            let mut bytes = vec![0u8; 64];
+            bytes[..4].copy_from_slice(&length.to_le_bytes());
+            bytes[4..6].copy_from_slice(&major.to_le_bytes());
+            bytes[24..32].copy_from_slice(&42i64.to_le_bytes());
+            bytes
+        };
+        assert_eq!(record_usn(&record(64, 2)), Some(42));
+        assert_eq!(record_usn(&record(60, 2)), Some(42));
+        assert_eq!(record_usn(&record(64, 3)), None);
+        assert_eq!(record_usn(&record(65, 2)), None);
+        assert_eq!(record_usn(&record(59, 2)), None);
+        assert_eq!(record_usn(&record(64, 2)[..32]), None);
+        assert_eq!(record_usn(&[]), None);
+    }
+
+    #[test]
+    fn checks_written_spans() {
+        // A header or identity counts only when the returned bytes cover all of it.
+        assert_eq!(written_span(100, 80, 20), Some(80..100));
+        assert_eq!(written_span(100, 80, 21), None);
+        assert_eq!(written_span(80, 80, 0), Some(80..80));
+        assert_eq!(written_span(79, 80, 0), None);
+        assert_eq!(written_span(usize::MAX, 1, usize::MAX), None);
     }
 }
