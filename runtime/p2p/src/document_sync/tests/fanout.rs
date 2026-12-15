@@ -490,6 +490,18 @@ fn drop_releases_reservation() {
     assert!(budget.reserve_bytes(peer(1), INBOUND_PEER_BYTES));
 }
 
+#[test]
+fn empty_frame_released() {
+    let budget = Arc::new(InboundSyncBudget::default());
+    {
+        let mut reservation = InboundByteReservation::new(budget.clone(), peer(1));
+        reservation.reserve(0).expect("nothing always fits");
+    }
+    let state = budget.state.lock();
+    assert_eq!(state.global_bytes, 0);
+    assert!(state.per_peer_bytes.is_empty());
+}
+
 #[tokio::test]
 async fn removed_peer_denied() {
     // A startup peer admits during bootstrap, then loses admission once
