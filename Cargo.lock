@@ -681,6 +681,7 @@ version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-core",
  "governor",
+ "proptest",
  "tokio",
  "ulid 3.0.0",
 ]
@@ -966,6 +967,7 @@ dependencies = [
  "mime",
  "percent-encoding",
  "postcard",
+ "proptest",
  "rand 0.10.5",
  "reqwest 0.13.5",
  "s3s",
@@ -1396,6 +1398,7 @@ dependencies = [
  "http",
  "iroh",
  "lettre",
+ "proptest",
  "rcgen",
  "reqwest 0.13.5",
  "rustix",
@@ -1420,6 +1423,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "lru 0.19.2",
+ "proptest",
  "rand 0.10.5",
  "reqwest 0.13.5",
  "serde",
