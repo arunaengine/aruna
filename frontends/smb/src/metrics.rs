@@ -10,6 +10,10 @@ use crate::server::Fatal;
 use crate::status;
 use crate::wire::Command;
 
+/// `STATUS_TOO_MANY_OPENED_FILES`, the answer at the open limit of a connection. The shared
+/// status table does not hold it yet, so it stays private here.
+const TOO_MANY_FILES: u32 = 0xC000_011F;
+
 /// Records one request when dropped, so a request whose future is dropped before an
 /// answer still counts once, as cancelled.
 pub(crate) struct RequestTimer<'a> {
@@ -109,8 +113,11 @@ fn status_class(code: u32) -> StatusClass {
         | status::PRIVILEGE_NOT_HELD
         | status::NETWORK_SESSION_EXPIRED => StatusClass::AccessDenied,
         status::INTERNAL_ERROR | status::DISK_FULL => StatusClass::ServerError,
-        // The principal has no work slot or the backend is busy; the client tries again.
-        status::INSUFFICIENT_RESOURCES => StatusClass::RetryLater,
+        // A work slot, the backend or an open, tree or session limit is full; the client tries
+        // again. Session binding, which the server does not offer, also gets REQUEST_NOT_ACCEPTED.
+        status::INSUFFICIENT_RESOURCES | status::REQUEST_NOT_ACCEPTED | TOO_MANY_FILES => {
+            StatusClass::RetryLater
+        }
         // The middle leg of a session setup asks for more processing by design.
         status::MORE_PROCESSING => StatusClass::Success,
         other if status::is_error(other) => StatusClass::ClientError,
@@ -168,6 +175,23 @@ mod tests {
         ] {
             assert!(has_line(&body, line), "missing {line} in {body}");
         }
+    }
+
+    // Every limit answer asks the client to retry; only real faults are server errors.
+    #[test]
+    fn limits_retry_later() {
+        for code in [
+            status::INSUFFICIENT_RESOURCES,
+            status::REQUEST_NOT_ACCEPTED,
+            TOO_MANY_FILES,
+        ] {
+            assert_eq!(status_class(code), StatusClass::RetryLater, "{code:#x}");
+        }
+        assert_eq!(
+            status_class(status::INTERNAL_ERROR),
+            StatusClass::ServerError
+        );
+        assert_eq!(status_class(status::DISK_FULL), StatusClass::ServerError);
     }
 
     #[test]
