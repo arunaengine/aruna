@@ -1795,5 +1795,4 @@ fn ascii_filename(filename: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "jobs_tests.rs"]
 mod tests;
