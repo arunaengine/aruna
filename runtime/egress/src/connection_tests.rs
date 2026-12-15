@@ -120,8 +120,7 @@ pub(crate) fn seeded(cases: u32) -> ProptestConfig {
     }
 }
 
-/// Any address of either family, weighted toward forbidden ranges and their bounds. Every
-/// address it yields is one [`decision`] judges.
+/// Any address of either family, weighted toward forbidden ranges and their bounds.
 pub(crate) fn ip_address() -> impl Strategy<Value = IpAddr> {
     prop_oneof![
         v4_address().prop_map(IpAddr::V4),
@@ -129,17 +128,16 @@ pub(crate) fn ip_address() -> impl Strategy<Value = IpAddr> {
     ]
 }
 
-/// What the strict screen must answer for `address`; `None` for unassigned IPv6 space outside
-/// `2000::/3`, which the registry does not judge.
-pub(crate) fn decision(address: IpAddr) -> Option<Result<(), EgressError>> {
+/// What the strict screen must answer for `address`.
+pub(crate) fn decision(address: IpAddr) -> Result<(), EgressError> {
     let blocked = match address {
         IpAddr::V4(address) => blocked_v4(address),
-        IpAddr::V6(address) => blocked_v6(address)?,
+        IpAddr::V6(address) => blocked_v6(address),
     };
-    Some(match blocked {
+    match blocked {
         Some(blocked) => Err(EgressError::BlockedAddress(blocked)),
         None => Ok(()),
-    })
+    }
 }
 
 proptest! {
@@ -150,8 +148,6 @@ proptest! {
     #[test]
     fn addresses_follow_registry(address in ip_address()) {
         let expected = decision(address);
-        prop_assert!(expected.is_some(), "{} is not judged", address);
-        let expected = expected.unwrap_or(Ok(()));
         let policy = EgressPolicy::strict();
         prop_assert_eq!(policy.check(address), expected.clone());
         let literal = match address {
@@ -162,12 +158,12 @@ proptest! {
     }
 
     // Mapped and NAT64 forms take the decision of the IPv4 address they carry; compatible,
-    // 6to4, Teredo and local NAT64 forms are refused whatever they carry.
+    // translated, 6to4, Teredo and local NAT64 forms are refused whatever they carry.
     #[test]
     fn embeddings_keep_decision(address in v4_address(), noise in any::<u128>()) {
         let policy = EgressPolicy::strict();
         let value = u32::from(address);
-        let expected = decision(IpAddr::V4(address)).unwrap_or(Ok(()));
+        let expected = decision(IpAddr::V4(address));
         for prefix in [MAPPED.0, NAT64.0] {
             let carried = Ipv6Addr::from(u128::from(prefix) | u128::from(value));
             prop_assert_eq!(policy.check(IpAddr::V6(carried)), expected.clone());
@@ -177,6 +173,7 @@ proptest! {
         let local = u128::from(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0)) | low(80);
         for refused in [
             u128::from(value),
+            (0xffffu128 << 48) | u128::from(value),
             (0x2002u128 << 112) | (u128::from(value) << 80) | low(80),
             (0x2001_0000u128 << 96) | teredo,
             local,
@@ -242,9 +239,7 @@ fn spellings_carry_address() {
             let read = (url.host_str())
                 .map(|host| host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>());
             prop_assert_eq!(read, Some(Ok(carried)), "{}", text);
-            let expected = decision(carried);
-            prop_assert!(expected.is_some(), "{} is not judged", carried);
-            prop_assert_eq!(screen(&http, url), expected.unwrap_or(Ok(())), "{}", text);
+            prop_assert_eq!(screen(&http, url), decision(carried), "{}", text);
         }
         if let IpAddr::V6(v6) = address {
             for zone in ["%25eth0", "%eth0", "%251"] {
@@ -270,9 +265,7 @@ fn names_stay_names() {
         let host = url.host_str().unwrap_or_default().to_string();
         match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
             Ok(address) => {
-                let expected = decision(address);
-                prop_assert!(expected.is_some(), "{} is not judged", address);
-                prop_assert_eq!(screen(&http, url), expected.unwrap_or(Ok(())));
+                prop_assert_eq!(screen(&http, url), decision(address));
             }
             Err(_) => {
                 prop_assert!(!numeric_host(&host), "{} from {} reads as an address", host, name);
@@ -305,7 +298,8 @@ fn v6_address() -> impl Strategy<Value = Ipv6Addr> {
     let embedded = (select(vec![MAPPED.0, NAT64.0]), v4_address())
         .prop_map(|(prefix, v4)| Ipv6Addr::from(u128::from(prefix) | u128::from(u32::from(v4))));
     let global = any::<u128>().prop_map(|noise| Ipv6Addr::from((1u128 << 125) | (noise >> 3)));
-    prop_oneof![inside, embedded, global, select(v6_edges())]
+    let anywhere = any::<u128>().prop_map(Ipv6Addr::from);
+    prop_oneof![inside, embedded, global, anywhere, select(v6_edges())]
 }
 
 /// The first and last address of each range and the addresses just outside it.
@@ -325,7 +319,7 @@ fn v4_edges() -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// The same for IPv6, without neighbours that fall into space the registry does not judge.
+/// The same for IPv6.
 fn v6_edges() -> Vec<Ipv6Addr> {
     let ranges = [&V6_RANGES[..], &V6_REACHABLE[..], &[MAPPED, NAT64][..]].concat();
     (ranges.into_iter())
@@ -340,7 +334,6 @@ fn v6_edges() -> Vec<Ipv6Addr> {
         })
         .flatten()
         .map(Ipv6Addr::from)
-        .filter(|address| blocked_v6(*address).is_some())
         .collect()
 }
 
@@ -370,23 +363,21 @@ fn blocked_v4(address: Ipv4Addr) -> Option<IpAddr> {
     inside.then_some(IpAddr::V4(address))
 }
 
-/// Like [`blocked_v4`]; the outer `None` marks space the registry does not judge.
-fn blocked_v6(address: Ipv6Addr) -> Option<Option<IpAddr>> {
+/// Like [`blocked_v4`]; space outside global unicast `2000::/3` is refused.
+fn blocked_v6(address: Ipv6Addr) -> Option<IpAddr> {
     let value = u128::from(address);
     let within = |range: &(Ipv6Addr, u8)| {
         let (first, last) = span_v6(*range);
         (first..=last).contains(&value)
     };
     if within(&MAPPED) || within(&NAT64) {
-        return Some(blocked_v4(Ipv4Addr::from(value as u32)));
+        return blocked_v4(Ipv4Addr::from(value as u32));
     }
     if V6_REACHABLE.iter().any(within) {
-        return Some(None);
+        return None;
     }
-    if V6_RANGES.iter().any(within) {
-        return Some(Some(IpAddr::V6(address)));
-    }
-    (value >> 125 == 1).then_some(None)
+    let global = value >> 125 == 1;
+    (!global || V6_RANGES.iter().any(within)).then_some(IpAddr::V6(address))
 }
 
 /// Host spellings of `address` a URL parser reads, each with the address it must carry.

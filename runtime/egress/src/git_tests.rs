@@ -578,10 +578,8 @@ proptest! {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => format!("[{v6}]"),
         };
-        let judged = decision(address);
-        prop_assert!(judged.is_some(), "{} is not judged", address);
-        let verdict = (judged.unwrap_or(Ok(())))
-            .map_err(|error| GitFetchError::Blocked(error.to_string()));
+        let verdict =
+            decision(address).map_err(|error| GitFetchError::Blocked(error.to_string()));
         let https = match user {
             "" => verdict,
             _ => Err(GitFetchError::Invalid("the Git URL must not embed credentials".into())),
