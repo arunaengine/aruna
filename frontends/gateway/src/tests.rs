@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{COOKIE, HOST};
+use axum::http::header::{COOKIE, HOST, HeaderValue};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use proptest::collection::vec;
@@ -117,9 +117,10 @@ proptest! {
         };
         let mut builder = Request::builder().uri(uri);
         for (text, _) in &hosts {
-            builder = builder.header(HOST, text.as_str());
+            // Raw bytes, so a non-ASCII host reaches the gateway as a client can send it.
+            let value = HeaderValue::from_bytes(text.as_bytes()).expect("no control byte");
+            builder = builder.header(HOST, value);
         }
-        // A value no client can send as a header never reaches the gateway.
         let Ok(request) = builder.body(Body::empty()) else {
             return Ok(());
         };
@@ -187,10 +188,15 @@ proptest! {
     }
 
     // No text makes a parser panic. A routed host is a lowercase DNS name that routes to itself,
-    // a return path stays on the host, an origin cannot widen a policy, and no text opens a cookie.
+    // a return path stays on the host, an origin is one printable token with a web scheme and
+    // no path, and no text opens a cookie.
     #[test]
     fn parsers_stay_total(
-        text in prop_oneof![any::<String>(), "[a-zA-Z0-9.:@%/?#_ \\[\\]\\\\-]{0,40}"],
+        text in prop_oneof![
+            any::<String>(),
+            "[a-zA-Z0-9.:@%/?#_ \\[\\]\\\\-]{0,40}",
+            "(https?|HTTP|ftp)://[a-z0-9.;,'\"-]{1,12}(:[0-9]{1,5})?/?",
+        ],
         bytes in vec(any::<u8>(), 0..96),
     ) {
         if let Some(host) = normalize(&text) {
@@ -214,9 +220,10 @@ proptest! {
         });
         prop_assert!(!reserved, "{}", path);
         if let Some(origin) = policy::origin(&text) {
-            let rest = origin.split_once("://").map(|(_, rest)| rest).unwrap_or_default();
-            prop_assert!(origin.starts_with("https://") || origin.starts_with("http://"));
-            prop_assert!(!rest.contains(['/', ';', ',', ' ', '\'', '"']), "{}", origin);
+            let rest = (origin.strip_prefix("https://")).or_else(|| origin.strip_prefix("http://"));
+            let bare = rest.is_some_and(|rest| !rest.contains(['/', '?', '#', '@', '\\']));
+            prop_assert!(bare, "{}", origin);
+            prop_assert!(origin.bytes().all(|byte| byte.is_ascii_graphic()), "{}", origin);
         }
         let sealer = Sealer::new("edge-secret");
         let forged = URL_SAFE_NO_PAD.encode(bytes);
