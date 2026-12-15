@@ -111,6 +111,10 @@ const MAX_ROOT_IDENTITY: usize = 64 * 1024;
 const REPARSE_SYMLINK: u32 = 0xA000_000C;
 /// Windows NTFS reparse tag for directory junction mount points.
 const REPARSE_MOUNT: u32 = 0xA000_0003;
+/// Poll interval while teardown waits for running callbacks to drop their state references.
+const DRAIN_POLL: Duration = Duration::from_millis(50);
+/// Longest teardown wait; a callback stuck past it keeps the state alive on its own reference.
+const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
 // SAFETY: the declaration matches the ntdll export `NTSTATUS RtlGetVersion(PRTL_OSVERSIONINFOW)`,
 // which reads the size field of the struct it is given and writes only that struct.
@@ -388,24 +392,22 @@ pub async fn run_sync_root(
         },
     ];
 
-    let callback_ctx = Arc::into_raw(Arc::clone(&state));
+    let gate = CallbackGate::open(&state);
     // SAFETY: `root_wide` and the callback table, which ends with a NONE entry, outlive the call;
-    // `callback_ctx` stays valid until a successful disconnect reclaims it.
+    // the context is the leaked `gate`, which is never freed.
     let connection = unsafe {
         CfConnectSyncRoot(
             PCWSTR(root_wide.as_ptr()),
             callbacks.as_ptr(),
-            Some(callback_ctx.cast::<c_void>()),
+            Some(std::ptr::from_ref(gate).cast::<c_void>()),
             CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH | CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
         )
     };
     let connection = match connection {
         Ok(key) => key,
         Err(error) => {
-            // SAFETY: connect failed, so no callback holds `callback_ctx`; this is its one release.
-            unsafe {
-                drop(Arc::from_raw(callback_ctx));
-            }
+            // Without a connection no callback runs, so the gate releases the state here once.
+            gate.close();
             if !already_registered {
                 // SAFETY: `root_wide` is a NUL-terminated path that outlives the call,
                 // and this run registered the root.
@@ -425,7 +427,7 @@ pub async fn run_sync_root(
 
     let guard = SyncRootGuard {
         connection: Some(connection),
-        context: Some(callback_ctx),
+        gate,
     };
     if already_registered {
         replay_pending_refreshes(&state).await;
@@ -481,6 +483,7 @@ pub async fn run_sync_root(
     let pending_deletes = pending_delete_count(&state);
     let pending_uploads = pending_upload_count(&state);
     let pending_refreshes = pending_refresh_count(&state);
+    drain_callbacks(&state).await;
     if let Ok(inner) = Arc::try_unwrap(state) {
         inner.backend.close().await;
     }
@@ -680,13 +683,44 @@ impl Drop for DirWatcher {
     }
 }
 
+/// The callback context. It is leaked because Microsoft does not document that running callbacks
+/// have returned when `CfDisconnectSyncRoot` returns, so a late one must never read freed memory.
+struct CallbackGate {
+    state: Mutex<Option<Arc<ProviderState>>>,
+}
+
+impl CallbackGate {
+    fn open(state: &Arc<ProviderState>) -> &'static Self {
+        Box::leak(Box::new(Self {
+            state: Mutex::new(Some(Arc::clone(state))),
+        }))
+    }
+
+    /// A strong reference that one callback holds until it returns; `None` once the gate closed.
+    fn enter(&self) -> Option<Arc<ProviderState>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Stops handing out the state; callbacks that hold a reference keep it until they return.
+    fn close(&self) {
+        let _ = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+}
+
 struct SyncRootGuard {
     connection: Option<CF_CONNECTION_KEY>,
-    context: Option<*const ProviderState>,
+    gate: &'static CallbackGate,
 }
 
 impl SyncRootGuard {
-    /// Disconnects callbacks explicitly and reclaims `ProviderState` only if disconnect succeeds.
+    /// Disconnects callbacks explicitly and closes the gate only if disconnect succeeds.
     fn disconnect(mut self) -> Result<(), CliError> {
         let Some(connection) = self.connection.take() else {
             return Ok(());
@@ -695,22 +729,13 @@ impl SyncRootGuard {
         let result = unsafe { CfDisconnectSyncRoot(connection) };
         match result {
             Ok(()) => {
-                if let Some(raw) = self.context.take() {
-                    // SAFETY: `raw` is from `Arc::into_raw`, the disconnect stopped
-                    // its callbacks, and `take` makes this the only release.
-                    unsafe {
-                        drop(Arc::from_raw(raw));
-                    }
-                }
+                self.gate.close();
                 Ok(())
             }
-            Err(error) => {
-                // Keep the callback context Arc alive until process exit if disconnect fails.
-                self.context.take();
-                Err(CliError::Io(std::io::Error::other(format!(
-                    "CfDisconnectSyncRoot failed: {error}"
-                ))))
-            }
+            // The gate stays open: a connection that failed to close may still deliver callbacks.
+            Err(error) => Err(CliError::Io(std::io::Error::other(format!(
+                "CfDisconnectSyncRoot failed: {error}"
+            )))),
         }
     }
 }
@@ -719,15 +744,8 @@ impl Drop for SyncRootGuard {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.take() {
             // SAFETY: `take` ensures one disconnect of the key that CfConnectSyncRoot returned.
-            let disconnected = unsafe { CfDisconnectSyncRoot(connection) }.is_ok();
-            if let Some(raw) = self.context.take()
-                && disconnected
-            {
-                // SAFETY: `raw` is from `Arc::into_raw`, the disconnect stopped its
-                // callbacks, and `take` makes this the only release.
-                unsafe {
-                    drop(Arc::from_raw(raw));
-                }
+            if unsafe { CfDisconnectSyncRoot(connection) }.is_ok() {
+                self.gate.close();
             }
         }
     }
@@ -796,6 +814,15 @@ enum AckKind {
     Rename,
 }
 
+/// A request callback that Cloud Files waits for until the provider answers it.
+#[derive(Clone, Copy)]
+enum Request {
+    Placeholders,
+    Data,
+    Delete,
+    Rename,
+}
+
 async fn run_retry_loop(
     state: Arc<ProviderState>,
     receiver: &mut mpsc::UnboundedReceiver<PathBuf>,
@@ -852,6 +879,17 @@ async fn run_periodic_sync(state: &ProviderState, pending: &mut HashSet<PathBuf>
         pending.extend(dirty);
     }
     refresh_populated_dirs(state).await;
+}
+
+/// Waits until callbacks that entered before the gate closed drop their state references, so the
+/// backend can be closed; a callback stuck past `DRAIN_LIMIT` keeps the state alive itself.
+async fn drain_callbacks(state: &Arc<ProviderState>) {
+    let drained = async {
+        while Arc::strong_count(state) > 1 {
+            tokio::time::sleep(DRAIN_POLL).await;
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_LIMIT, drained).await;
 }
 
 fn start_dir_watcher(root: PathBuf, sender: mpsc::UnboundedSender<PathBuf>) -> Option<DirWatcher> {
@@ -2175,18 +2213,22 @@ fn build_placeholder_info(
     }
 }
 
-// SAFETY: only Cloud Files calls this, with `info` valid for the call and the context
-// pointer that `SyncRootGuard` keeps alive until a successful disconnect.
+// SAFETY: only Cloud Files calls this, with `info` valid for the call and the leaked
+// `CallbackGate` as its context.
 unsafe extern "system" fn on_fetch_placeholders(
     info: *const CF_CALLBACK_INFO,
-    _params: *const CF_CALLBACK_PARAMETERS,
+    params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    // SAFETY: `info` is valid for this callback, and its context `ProviderState` is only shared and
-    // stays alive until a successful disconnect.
-    let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
-            return;
-        };
+    // SAFETY: Cloud Files passes a valid `info` whose context is the leaked `CallbackGate`.
+    let Some(entered) = (unsafe { callback_state(info) }) else {
+        // SAFETY: `info` and `params` belong to this running FETCH_PLACEHOLDERS request.
+        unsafe { fail_request(info, params, Request::Placeholders) };
+        return;
+    };
+    // SAFETY: `info` is valid for this callback and `entered` is its own reference; a panic
+    // only drops it, so asserting unwind safety is sound.
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let state: &ProviderState = &entered;
         let info_ref = &*info;
         let dir_path = full_path(info_ref);
         let relative_folder = relative_dir(state, info_ref);
@@ -2221,20 +2263,29 @@ unsafe extern "system" fn on_fetch_placeholders(
         if complete_placeholders(info_ref, &mut placeholders, STATUS_SUCCESS) {
             record_populated_dirs(state, std::iter::once(dir_path));
         }
-    });
+    }));
+    if served.is_err() {
+        // SAFETY: `info` and `params` belong to this running FETCH_PLACEHOLDERS request.
+        unsafe { fail_request(info, params, Request::Placeholders) };
+    }
 }
 
-// SAFETY: only Cloud Files calls this, with `info` and the FETCH_DATA `params` valid for the call.
+// SAFETY: only Cloud Files calls this, with `info` and FETCH_DATA `params` valid for the
+// call and the leaked `CallbackGate` as its context.
 unsafe extern "system" fn on_fetch_data(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: Cloud Files passes a valid `info` whose context is the leaked `CallbackGate`.
+    let Some(entered) = (unsafe { callback_state(info) }) else {
+        // SAFETY: `info` and `params` belong to this running FETCH_DATA request.
+        unsafe { fail_request(info, params, Request::Data) };
+        return;
+    };
     // SAFETY: `info` and `params` are valid for this callback, `params` holds the FetchData
-    // variant, and the shared context stays alive until a successful disconnect.
-    let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
-            return;
-        };
+    // member, and `entered` is its own reference; a panic only drops it.
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let state: &ProviderState = &entered;
         let info_ref = &*info;
         let fetch = (*params).Anonymous.FetchData;
         let offset = fetch.RequiredFileOffset.max(0) as u64;
@@ -2342,36 +2393,48 @@ unsafe extern "system" fn on_fetch_data(
                 CfReportProviderProgress(info_ref.ConnectionKey, transfer_key, total, completed);
         }
         clear_cancelled(state, transfer_key);
-    });
+    }));
+    if served.is_err() {
+        // SAFETY: `info` and `params` belong to this running FETCH_DATA request.
+        unsafe { fail_request(info, params, Request::Data) };
+    }
 }
 
-// SAFETY: only Cloud Files calls this, with `info` valid for the call.
+// SAFETY: only Cloud Files calls this, with `info` valid for the call and the leaked
+// `CallbackGate` as its context.
 unsafe extern "system" fn on_cancel_fetch(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    // SAFETY: `info` is valid for this callback and its shared context lives until disconnect.
+    // SAFETY: `info` is valid for this callback, and the state is the callback's own
+    // reference from the gate.
     let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
+        let Some(entered) = callback_state(info) else {
             return;
         };
+        let state: &ProviderState = &entered;
         if let Ok(mut guard) = state.cancelled.lock() {
             guard.insert((*info).TransferKey);
         }
     });
 }
 
-// SAFETY: only Cloud Files calls this, with `info` and NOTIFY_DELETE `params` valid for the call.
+// SAFETY: only Cloud Files calls this, with `info` and NOTIFY_DELETE `params` valid for the
+// call and the leaked `CallbackGate` as its context.
 unsafe extern "system" fn on_notify_delete(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: Cloud Files passes a valid `info` whose context is the leaked `CallbackGate`.
+    let Some(entered) = (unsafe { callback_state(info) }) else {
+        // SAFETY: `info` and `params` belong to this running NOTIFY_DELETE request.
+        unsafe { fail_request(info, params, Request::Delete) };
+        return;
+    };
     // SAFETY: `info` and `params` are valid for this callback, `params` holds the Delete
-    // variant, and the shared context stays alive until a successful disconnect.
-    let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
-            return;
-        };
+    // member, and `entered` is its own reference; a panic only drops it.
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let state: &ProviderState = &entered;
         let info_ref = &*info;
         let is_internal = state
             .internal_deletes
@@ -2531,19 +2594,26 @@ unsafe extern "system" fn on_notify_delete(
             let _ = mark_delete_complete(state, info_ref.FileId);
             let _ = state.retry_sender.send(local_path);
         }
-    });
+    }));
+    if served.is_err() {
+        // SAFETY: `info` and `params` belong to this running NOTIFY_DELETE request.
+        unsafe { fail_request(info, params, Request::Delete) };
+    }
 }
 
-// SAFETY: only Cloud Files calls this, with `info` valid for the call.
+// SAFETY: only Cloud Files calls this, with `info` valid for the call and the leaked
+// `CallbackGate` as its context.
 unsafe extern "system" fn on_delete_complete(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    // SAFETY: `info` is valid for this callback and its shared context lives until disconnect.
+    // SAFETY: `info` is valid for this callback, and the state is the callback's own
+    // reference from the gate.
     let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
+        let Some(entered) = callback_state(info) else {
             return;
         };
+        let state: &ProviderState = &entered;
         let info_ref = &*info;
         let Some((delete_key, path)) = mark_delete_complete(state, info_ref.FileId) else {
             return;
@@ -2751,17 +2821,22 @@ async fn reconcile_delete(state: &ProviderState, key: &str) -> bool {
     }
 }
 
-// SAFETY: only Cloud Files calls this, with `info` and NOTIFY_RENAME `params` valid for the call.
+// SAFETY: only Cloud Files calls this, with `info` and NOTIFY_RENAME `params` valid for the
+// call and the leaked `CallbackGate` as its context.
 unsafe extern "system" fn on_notify_rename(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: Cloud Files passes a valid `info` whose context is the leaked `CallbackGate`.
+    let Some(entered) = (unsafe { callback_state(info) }) else {
+        // SAFETY: `info` and `params` belong to this running NOTIFY_RENAME request.
+        unsafe { fail_request(info, params, Request::Rename) };
+        return;
+    };
     // SAFETY: `info` and `params` are valid for this callback, `params` holds the Rename
-    // variant, and the shared context stays alive until a successful disconnect.
-    let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
-            return;
-        };
+    // member, and `entered` is its own reference; a panic only drops it.
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let state: &ProviderState = &entered;
         let info_ref = &*info;
         if state.backend.is_read_only() {
             let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_READ_ONLY_VOLUME);
@@ -3045,19 +3120,26 @@ unsafe extern "system" fn on_notify_rename(
             let _ = mark_rebind_complete(state, info_ref.FileId);
             let _ = state.retry_sender.send(target_full);
         }
-    });
+    }));
+    if served.is_err() {
+        // SAFETY: `info` and `params` belong to this running NOTIFY_RENAME request.
+        unsafe { fail_request(info, params, Request::Rename) };
+    }
 }
 
-// SAFETY: only Cloud Files calls this, with `info` valid for the call.
+// SAFETY: only Cloud Files calls this, with `info` valid for the call and the leaked
+// `CallbackGate` as its context.
 unsafe extern "system" fn on_rename_complete(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    // SAFETY: `info` is valid for this callback and its shared context lives until disconnect.
+    // SAFETY: `info` is valid for this callback, and the state is the callback's own
+    // reference from the gate.
     let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
+        let Some(entered) = callback_state(info) else {
             return;
         };
+        let state: &ProviderState = &entered;
         let info_ref = &*info;
         let Some((rebind_key, source_path, target_path)) =
             mark_rebind_complete(state, info_ref.FileId)
@@ -3705,17 +3787,19 @@ async fn reconcile_source(state: &ProviderState, key: &str, rebind: &PendingRebi
     }
 }
 
-// SAFETY: only Cloud Files calls it, with `info` and CLOSE_COMPLETION `params` valid for the call.
+// SAFETY: only Cloud Files calls this, with `info` and CLOSE_COMPLETION `params` valid for the
+// call and the leaked `CallbackGate` as its context.
 unsafe extern "system" fn on_close_file(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
     // SAFETY: `info` and `params` are valid for this callback, `params` holds the CloseCompletion
-    // variant, and the shared context stays alive until a successful disconnect.
+    // member, and the state is the callback's own reference from the gate.
     let _ = std::panic::catch_unwind(|| unsafe {
-        let Some(state) = callback_state(info) else {
+        let Some(entered) = callback_state(info) else {
             return;
         };
+        let state: &ProviderState = &entered;
         let info_ref = &*info;
         if state.backend.is_read_only() {
             return;
@@ -4527,19 +4611,18 @@ fn read_file_usn(handle: HANDLE) -> i64 {
     record_usn(written).unwrap_or(0)
 }
 
-// SAFETY: callers pass the `info` of a running callback, and the reference must not outlive it.
-unsafe fn callback_state<'a>(info: *const CF_CALLBACK_INFO) -> Option<&'a ProviderState> {
+// SAFETY: callers pass the `info` of a running callback.
+unsafe fn callback_state(info: *const CF_CALLBACK_INFO) -> Option<Arc<ProviderState>> {
     if info.is_null() {
         return None;
     }
     // SAFETY: `info` is non-null, and the caller guarantees it points to a live CF_CALLBACK_INFO.
-    let ptr = unsafe { (*info).CallbackContext } as *const ProviderState;
+    let ptr = unsafe { (*info).CallbackContext } as *const CallbackGate;
     if ptr.is_null() {
         None
     } else {
-        // SAFETY: the context is the `Arc::into_raw` pointer of a `ProviderState` that lives
-        // until a successful disconnect and is only ever shared.
-        Some(unsafe { &*ptr })
+        // SAFETY: the context is the leaked `CallbackGate`, never freed or mutably borrowed.
+        unsafe { &*ptr }.enter()
     }
 }
 
@@ -4732,6 +4815,38 @@ unsafe fn ack_delete(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
 unsafe fn ack_rename(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
     // SAFETY: `info` belongs to a live NOTIFY_RENAME request that waits for this ACK_RENAME.
     unsafe { ack_operation(info, AckKind::Rename, status) }
+}
+
+// SAFETY: callers pass the `info` and `params` that Cloud Files gave a running callback of the
+// request type `kind`; an extra answer after an earlier one is expected to fail and is only logged.
+unsafe fn fail_request(
+    info: *const CF_CALLBACK_INFO,
+    params: *const CF_CALLBACK_PARAMETERS,
+    kind: Request,
+) {
+    if info.is_null() {
+        return;
+    }
+    // SAFETY: `info` is non-null and valid for the running callback.
+    let info = unsafe { &*info };
+    let failed = STATUS_CLOUD_FILE_UNSUCCESSFUL;
+    let _ = match kind {
+        // SAFETY: `info` is a running FETCH_PLACEHOLDERS request and the empty list has no buffers.
+        Request::Placeholders => unsafe { complete_placeholders(info, &mut [], failed) },
+        Request::Data if params.is_null() => false,
+        Request::Data => {
+            // SAFETY: `params` is non-null and holds the FetchData member of this request.
+            let fetch = unsafe { (*params).Anonymous.FetchData };
+            let offset = fetch.RequiredFileOffset.max(0) as u64;
+            let length = fetch.RequiredLength.max(0) as u64;
+            // SAFETY: `info` is a running FETCH_DATA request and a failure carries no buffer.
+            unsafe { transfer_chunk(info, &[], offset, length, failed) }
+        }
+        // SAFETY: `info` belongs to a live NOTIFY_DELETE request that waits for an ACK_DELETE.
+        Request::Delete => unsafe { ack_delete(info, failed) },
+        // SAFETY: `info` belongs to a live NOTIFY_RENAME request that waits for an ACK_RENAME.
+        Request::Rename => unsafe { ack_rename(info, failed) },
+    };
 }
 
 fn probe_sync_root(root_wide: &[u16], expected: &[u8]) -> Result<RootProbe, CliError> {
