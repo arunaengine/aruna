@@ -3,19 +3,23 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    BULK_PROBE_CONCURRENCY, DRS_ROUTED_TIMEOUT, DrsBulk, DrsBulkBody, DrsBulkItem, DrsError,
-    DrsErrorPayload, MAX_OBJECT_IDS, ResolveOutcome, build_object_response, drs_auth,
-    drs_denied_error, drs_json_response, pin_holder, resolve_object,
+    ACCESS_ID_HTTPS, BULK_PROBE_CONCURRENCY, DATA_PREFIX, DRS_ROUTED_TIMEOUT, DrsAccessMethod,
+    DrsAccessUrl, DrsBulk, DrsBulkBody, DrsBulkItem, DrsChecksum, DrsError, DrsErrorPayload,
+    DrsObjectResponse, DrsPartOf, MAX_OBJECT_IDS, ResolveOutcome, ResolvedObject, drs_auth,
+    drs_denied_error, drs_json_response, encode_component, pin_holder, resolve_object,
+    routed_deadline,
 };
 use crate::forwarded::{DirectOrigin, external_base_url};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
-use axum::extract::{ConnectInfo, State};
+use aruna_runner::driver::drive;
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use futures_util::StreamExt;
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -163,4 +167,228 @@ pub async fn post_objects(
         .collect()
         .await;
     drs_json_response(StatusCode::OK, DrsBulk { objects })
+}
+
+#[utoipa::path(
+    get,
+    path = "/ga4gh/drs/v1/objects/{object_id}",
+    tag = "drs",
+    summary = "Resolve a DRS object by identifier",
+    description = r#"Resolves one DRS identifier to the object's metadata and access method.
+
+**Authentication**: optional, and it changes the result. A request without a bearer token, or with
+one this node cannot validate, is treated as anonymous rather than rejected, and READ is then
+evaluated for the Everyone principal, so an anonymous caller resolves only publicly readable
+objects.
+
+**Behavior**
+- An identifier naming another realm answers 404 without any lookup.
+- A versioned identifier naming another node of this realm is probed at that node, which alone
+  establishes absence: within one bounded probe budget the answer is its own 404, 403 or the
+  object's metadata.
+- Only the owning node serves the bytes, so a routed answer's access method is a download URL on
+  the owner's published API URL; an owner that published none is unavailable (503).
+- A distributed bucket's version is named by its global id (URL or short path
+  `/{realm-id}/{version-id}`), resolved on any realm node through the set records: this node's
+  member answers when it keeps the bytes, otherwise a chosen holder answers for the caller. The
+  access URL is the pinned download URL (`here=true`) of the holder chosen by free download slots.
+  A node ARN of a distributed bucket's object is answered only from this node's member and its
+  canonical id is the global id.
+- A content-hash identifier resolves against every object on this node carrying that content and
+  returns the first one the caller may read, so the same digest can resolve differently for
+  different callers.
+- A content-hash W3ID that no object on this node carries is looked up in the content indexes of
+  distributed buckets (at most 16 versions, bounded probes) and answers under the global id of
+  the first readable version. A search that could not ask every range answers 503 instead of 404.
+- A content hash carried by more objects on this node than one lookup reads answers 409; use
+  the global id or a versioned ARN.
+- The response carries the requested identifier in `id`, the canonical W3ID in `aliases` when the
+  request used a different form, and the stored checksums in a stable order.
+- For an object held here it carries a single `https` access method whose `access_url.url` is a
+  direct download URL on this node; no redirect is issued and no signed or time-limited URL is
+  minted, so the caller must send its own bearer token to that URL.
+- `contents` is always null because bundles are not served.
+- For an object held here, `is_part_of` names the w3ids of at most ten datasets whose linked
+  parts contain it, as the caller may read them, with `more` and `complete` flags. It is
+  absent when no metadata node answered.
+
+**Limits**
+- The identifier is an Aruna data W3ID, a content-hash `ch` ARN or a versioned `s3` ARN:
+  `https://w3id.org/aruna/data/{blake3-hex}`, `https://w3id.org/aruna/data/{versioned-s3-arn}`,
+  `arn:aruna:{realm_id}:{node_id}:ch/{blake3-hex}` with 64 lowercase hex characters, or
+  `arn:aruna:{realm_id}:{node_id}:s3/{bucket}/{key}@{version-ulid}` whose key is percent-encoded
+  except for the separating slashes, or a global id `https://w3id.org/aruna/data/{realm-id}/{version-id}`
+  or `/{realm-id}/{version-id}`. Bucket and prefix global ids name no object (400)."#,
+    params(("object_id" = String, Path, description = "Aruna data W3ID, content-hash `ch` ARN, or versioned `s3` ARN locator; the whole remainder of the path is taken as the identifier")),
+    responses(
+        (status = 200, description = "The resolved DRS object, as visible to this caller", body = DrsObjectResponse, example = json!({
+            "id": "https://w3id.org/aruna/data/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "self_uri": "https://node.example.test/api/v1/ga4gh/drs/v1/objects/https%3A%2F%2Fw3id.org%2Faruna%2Fdata%2F000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "name": "content-000102030405",
+            "description": null,
+            "size": 10485760,
+            "checksums": [
+                {
+                    "type": "blake3",
+                    "checksum": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                },
+                {
+                    "type": "sha256",
+                    "checksum": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                }
+            ],
+            "mime_type": "application/octet-stream",
+            "aliases": [],
+            "access_methods": [
+                {
+                    "access_id": "https",
+                    "type": "https",
+                    "region": null,
+                    "access_url": {
+                        "url": "https://node.example.test/api/v1/ga4gh/drs/v1/download?object_id=https%3A%2F%2Fw3id.org%2Faruna%2Fdata%2F000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                        "headers": {}
+                    }
+                }
+            ],
+            "contents": null
+        })),
+        (status = 400, description = "The identifier is not one of the accepted forms, or its content hash, key encoding or version is malformed", body = DrsErrorPayload),
+        (status = 403, description = "The caller presented a token but may not read the object, or the token belongs to another realm", body = DrsErrorPayload),
+        (status = 404, description = "No such object here or, for an identifier another node owns, on that node; or an anonymous caller may not read it, which is deliberately indistinguishable", body = DrsErrorPayload),
+        (status = 409, description = "More than one distributed bucket holds the version id, a node ARN names a distributed bucket's version this node's member does not hold, or a content hash names more objects than one lookup reads; use the global id", body = DrsErrorPayload),
+        (status = 503, description = "The node owning the identifier could not answer within the request's probe budget, or has published no API URL to download from; the caller may retry", body = DrsErrorPayload)
+    ),
+    security((), ("bearer_auth" = []))
+)]
+pub async fn get_object(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer): Extension<Option<crate::auth::ValidatedBearer>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    direct: Option<Extension<DirectOrigin>>,
+    headers: HeaderMap,
+    Path(object_id): Path<String>,
+) -> Response {
+    let base_url = external_base_url(
+        state.trusted_proxies(),
+        peer.ip(),
+        &headers,
+        direct.as_deref(),
+    );
+    let anonymous = auth.is_none();
+    let auth = match drs_auth(state.as_ref(), auth) {
+        Ok(auth) => auth,
+        Err(error) => return error.into_response(),
+    };
+
+    match resolve_object(state.as_ref(), &auth, &object_id, routed_deadline()).await {
+        Ok(ResolveOutcome::Found(mut resolved)) => {
+            pin_holder(state.as_ref(), &mut resolved).await;
+            let mut object = build_object_response(&base_url, &resolved);
+            if resolved.location.is_some() {
+                let caller = (!anonymous).then_some(auth);
+                let bearer = crate::metadata::bearer_token_string(bearer);
+                object.is_part_of = drs_part_of(state.as_ref(), caller, bearer, &resolved).await;
+            }
+            drs_json_response(StatusCode::OK, object)
+        }
+        Ok(ResolveOutcome::Denied) => drs_denied_error(anonymous).into_response(),
+        Ok(ResolveOutcome::NotFound) => DrsError::not_found("DRS object not found").into_response(),
+        Ok(ResolveOutcome::Unavailable) => DrsError::unavailable().into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// The datasets whose linked parts contain a local object; `None` when no metadata node
+/// could answer, so the object itself is still served.
+async fn drs_part_of(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+    bearer: Option<String>,
+    resolved: &ResolvedObject,
+) -> Option<DrsPartOf> {
+    let found = aruna_ops_data::metadata::api::links::part_of(
+        (state.get_realm_id(), state.get_node_id()),
+        (auth, bearer),
+        &resolved.bucket,
+        &resolved.key,
+    );
+    let found = drive(found, state.get_ctx().as_ref()).await.ok()?;
+    Some(DrsPartOf {
+        datasets: found
+            .datasets
+            .into_iter()
+            .map(|document| document.graph_iri)
+            .collect(),
+        more: found.more,
+        complete: found.complete,
+    })
+}
+
+pub(super) fn build_object_response(
+    base_url: &str,
+    resolved: &ResolvedObject,
+) -> DrsObjectResponse {
+    let self_uri = format!(
+        "{base_url}/api/v1/ga4gh/drs/v1/objects/{}",
+        encode_component(&resolved.requested_id)
+    );
+    let hash = resolved
+        .canonical_w3id
+        .strip_prefix(DATA_PREFIX)
+        .unwrap_or_default();
+    let name = format!("content-{}", &hash[..hash.len().min(12)]);
+    let checksums = resolved
+        .hashes
+        .iter()
+        .map(|(kind, value)| DrsChecksum {
+            kind: kind.clone(),
+            checksum: hex::encode(value),
+        })
+        .collect();
+    let aliases = if resolved.requested_id == resolved.canonical_w3id {
+        Vec::new()
+    } else {
+        vec![resolved.canonical_w3id.clone()]
+    };
+    // A chosen holder serves at its pinned URL; otherwise the node with the bytes serves.
+    let origin = match (&resolved.pinned, &resolved.location) {
+        (Some(pinned), _) => Some((pinned.as_str(), "&here=true")),
+        // This holder chose itself, so its URL is pinned here as well.
+        (None, Some(_)) if !resolved.holders.is_empty() => Some((base_url, "&here=true")),
+        (None, Some(_)) => Some((base_url, "")),
+        (None, None) => resolved.origin.as_deref().map(|origin| (origin, "")),
+    };
+    let access_methods = origin
+        .into_iter()
+        .map(|(origin, pin)| DrsAccessMethod {
+            access_id: ACCESS_ID_HTTPS.to_string(),
+            kind: "https".to_string(),
+            region: None,
+            access_url: Some(DrsAccessUrl {
+                url: format!(
+                    "{origin}/api/v1/ga4gh/drs/v1/download?object_id={}{pin}",
+                    encode_component(&resolved.requested_id)
+                ),
+                headers: HashMap::new(),
+            }),
+        })
+        .collect();
+
+    DrsObjectResponse {
+        id: resolved.requested_id.clone(),
+        self_uri,
+        name,
+        description: None,
+        size: Some(resolved.size),
+        checksums,
+        mime_type: resolved
+            .source_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.content_type.clone()),
+        aliases,
+        access_methods,
+        contents: None,
+        is_part_of: None,
+    }
 }
