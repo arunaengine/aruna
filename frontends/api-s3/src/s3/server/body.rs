@@ -687,4 +687,47 @@ mod tests {
         assert_eq!(local_limit.available_permits(), 1);
         assert_eq!(activity.active_requests(), 0);
     }
+
+    /// Byte `index` of every body the capture property sends is `index % 251`.
+    fn pattern() -> &'static [u8] {
+        static PATTERN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        PATTERN.get_or_init(|| {
+            (0..DELETE_MAX_BODY + 512)
+                .map(|index| (index % 251) as u8)
+                .collect()
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::tests::seeded(48))]
+
+        // The DeleteObjects capture keeps exactly the first 2 MiB of any frame sequence, reports
+        // how much of each frame it kept, and is exceeded once one byte passes the limit.
+        #[test]
+        fn capture_keeps_prefix(
+            sizes in proptest::collection::vec(
+                proptest::prop_oneof![
+                    0usize..64,
+                    0usize..=DELETE_MAX_BODY,
+                    proptest::strategy::Just(DELETE_MAX_BODY),
+                    proptest::strategy::Just(DELETE_MAX_BODY + 1),
+                ],
+                0..6,
+            ),
+        ) {
+            let body = DeleteObjectsBody::default();
+            let mut sent = 0usize;
+            for size in sizes {
+                let start = sent % 251;
+                let copied = body.append(&pattern()[start..start + size]);
+                let kept = sent.min(DELETE_MAX_BODY);
+                proptest::prop_assert_eq!(copied, size.min(DELETE_MAX_BODY - kept));
+                sent += size;
+            }
+            proptest::prop_assert_eq!(body.exceeded(), sent > DELETE_MAX_BODY);
+            let bytes = body.take_bytes();
+            proptest::prop_assert_eq!(bytes.len(), sent.min(DELETE_MAX_BODY));
+            proptest::prop_assert!(bytes[..] == pattern()[..bytes.len()]);
+        }
+    }
 }
