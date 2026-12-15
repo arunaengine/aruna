@@ -76,6 +76,24 @@ fn probes_full_member() {
     );
 }
 
+// An index row that does not decode fails with the decoding error.
+#[test]
+fn keeps_decoding_error() {
+    use super::{ResolveError, indexed_key};
+    use aruna_core::calls::IoResult;
+    use aruna_core::operation::Operation;
+    use aruna_core::types::Value;
+    use ulid::Ulid;
+
+    let mut read = indexed_key(Ulid::from_bytes([9; 16]), Ulid::from_bytes([5; 16]));
+    read.first().unwrap();
+    let broken = IoResult::Values(vec![Some(Value::from(vec![0xff_u8]))]);
+    assert!(matches!(
+        read.next(broken),
+        Err(ResolveError::Conversion(_))
+    ));
+}
+
 #[tokio::test]
 async fn content_page_bounded() {
     use super::content_versions;

@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     CONTENT_INDEX_KEYSPACE, DISTRIBUTION_KEYSPACE, VERSION_INDEX_KEYSPACE,
@@ -49,18 +50,12 @@ pub const RESOLVE_BUDGET: Duration = Duration::from_secs(5);
 const SET_PAGE: usize = 256;
 
 /// Why an index of this node could not answer.
-#[derive(Clone, Debug, Error, PartialEq)]
-#[error("{0}")]
-pub struct ResolveError(String);
-
-impl From<IoError> for ResolveError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
-}
-
-fn failed(error: impl std::fmt::Display) -> ResolveError {
-    ResolveError(error.to_string())
+#[derive(Debug, Error, PartialEq)]
+pub enum ResolveError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    Conversion(#[from] ConversionError),
 }
 
 /// Where one global version id lives.
@@ -300,8 +295,8 @@ impl Operation for IndexedKeyOperation {
         let Some(stored) = result.value()? else {
             return Ok(Next::Done(None));
         };
-        let entry = IndexEntry::from_bytes(&stored).map_err(failed)?;
-        let position = Position::decode(&entry.position).map_err(failed)?;
+        let entry = IndexEntry::from_bytes(&stored)?;
+        let position = Position::decode(&entry.position)?;
         Ok(Next::Done(Some(position.key)))
     }
 }
