@@ -947,7 +947,34 @@ Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 - `GET /metrics` for Prometheus scraping
 
 Example Prometheus scrape and alert rules are in [`scripts/observability/prometheus.yml`](../scripts/observability/prometheus.yml)
-and [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml). Set `LOG_FORMAT=json`
+and [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml). `ArunaNodeDown`
+expects the scrape job name `aruna` from `prometheus.yml`. Two alerts have severity `critical`
+because the node cannot serve: `ArunaNodeDown` and `ArunaStorageWorkerDown`. All other alerts are
+`warning`. The thresholds are conservative defaults. Tune them to your traffic and test a change
+with `promtool test rules scripts/observability/alerts.test.yml`. Panel names refer to the Grafana
+dashboard in
+[`aruna-observability.json`](../scripts/observability/grafana/dashboards/aruna-observability.json).
+
+| Alert | Meaning | Check first |
+| --- | --- | --- |
+| `ArunaNodeDown` | Prometheus has not scraped the node for 5 minutes. | Container state, node log, port `3002` |
+| `ArunaStartupStalled` | The node has not finished startup after 15 minutes. | Startup lines in the log, `GET /readyz` |
+| `ArunaStorageWorkerDown` | The storage worker stopped: no reads, no writes, `/healthz` fails. | Storage error in the log, then restart the node |
+| `ArunaStorageErrors` | More than 1% of storage requests failed for 10 minutes, conflicts not counted. | Free disk space, disk health, storage errors in the log |
+| `ArunaRecoveryStalled` | Remote recovery is not converged and made no progress for 10 minutes. | Peer reachability, `startup.recovery.degraded` events; do not restart only because peers are down |
+| `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
+| `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |
+| `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age" |
+| `ArunaQueueProbeDown` | The queue depth probe fails, so the backlog alerts are blind. | Storage worker, ops listener; panel "Document Sync Outbox Probe" |
+| `ArunaQueueProbeStale` | The queue probe reports success but has not refreshed for 5 minutes. | Queue lag sampler in the log; restart the node if it stopped |
+| `ArunaDeadLettersGrowing` | Materialization jobs parked after repeated failures keep growing for hours. | Materialization errors in the log |
+| `ArunaServerErrors` | More than 5% of requests on one interface got a 5xx other than 503 for 10 minutes. | Panel "Responses by Interface and Code", request errors in the log |
+| `ArunaS3ReadsSlow` | The 95th percentile of S3 list, head and get requests stayed above 2.5 seconds for 15 minutes. | Panel "p95 Latency by Interface and Operation", storage errors, peer reachability |
+
+Restart loops, disk usage, peer connections, and the storage and sync checks of `/readyz` have no
+node metric. Watch them through your container platform, a host exporter, or a probe of `/readyz`.
+
+Set `LOG_FORMAT=json`
 and `RUST_LOG` (`info` by default) for log shippers, and `OTEL_EXPORTER_OTLP_ENDPOINT` for
 OpenTelemetry traces. Run `/run/aruna-doctor info` (pass `--token` or `ARUNA_TOKEN` to inspect realm
 topology) on a live node, or `/run/aruna-doctor report --database-path /data` when stopped.
