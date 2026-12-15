@@ -20,16 +20,20 @@ cargo-fuzz = true
 # One feature per protocol area keeps the kpabe targets cheap to build alone with
 # `--no-default-features`; the workflow builds every area.
 [features]
-default = ["nfs", "smb"]
+default = ["nfs", "peer", "smb"]
 nfs = ["dep:aruna-nfs"]
+peer = ["dep:aruna-core", "dep:aruna-p2p", "dep:postcard"]
 smb = ["dep:aruna-smb"]
 
 [dependencies]
 arbitrary = { version = "1.5.0", features = ["derive"] }
+aruna-core = { path = "../domain/core", optional = true }
 aruna-kpabe = { path = "../domain/kpabe" }
 aruna-nfs = { path = "../frontends/nfs", optional = true }
+aruna-p2p = { path = "../runtime/p2p", optional = true }
 aruna-smb = { path = "../frontends/smb", optional = true }
 libfuzzer-sys = "0.4.13"
+postcard = { version = "1.2.0", features = ["alloc"], optional = true }
 rand = "0.10.5"
 zeroize = "1.9.2"
 
@@ -111,6 +115,30 @@ test = false
 doc = false
 bench = false
 required-features = ["nfs"]
+
+[[bin]]
+name = "peer_dht"
+path = "fuzz_targets/peer/dht.rs"
+test = false
+doc = false
+bench = false
+required-features = ["peer"]
+
+[[bin]]
+name = "peer_frame"
+path = "fuzz_targets/peer/frame.rs"
+test = false
+doc = false
+bench = false
+required-features = ["peer"]
+
+[[bin]]
+name = "peer_metadata"
+path = "fuzz_targets/peer/metadata.rs"
+test = false
+doc = false
+bench = false
+required-features = ["peer"]
 
 [[bin]]
 name = "smb_frame"

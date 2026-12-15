@@ -19,6 +19,8 @@ mod effect_handlers;
 pub mod error;
 mod eviction;
 pub mod frames;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 pub mod heartbeat;
 pub mod issuer_keys;
 pub mod job_control;

@@ -18,6 +18,8 @@ fn main() -> std::io::Result<()> {
     ];
     #[cfg(feature = "nfs")]
     corpora.extend(aruna_fuzz::nfs::seeds());
+    #[cfg(feature = "peer")]
+    corpora.extend(aruna_fuzz::peer::seeds());
     #[cfg(feature = "smb")]
     corpora.extend(aruna_fuzz::smb::seeds());
     for (target, encodings) in corpora {

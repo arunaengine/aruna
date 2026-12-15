@@ -24,6 +24,9 @@ Run the commands below from the repository root. They need `cargo install cargo-
 | `nfs_compound` | COMPOUND body on the engine with the in-memory backend: without a session at most one operation runs and the backend stays unchanged; behind a new session's SEQUENCE a retry returns the cached reply or an error |
 | `nfs_filehandle` | Filehandle bytes: an accepted handle seals back to the same bytes; a handle built from the input seals and opens to itself |
 | `nfs_record` | Record marking: an accepted record re-frames and reads back to the same record; one fragment re-frames to the same bytes |
+| `peer_dht` | A two-byte length, a DHT request and a response: each accepted one re-encodes no longer and stays fixed; a state machine serves the request and gets the response for its RPCs, and its answers stay within the bounds peers enforce |
+| `peer_frame` | Shard stream frames, a request and then response pages, and ALPN names: accepted ones round trip |
+| `peer_metadata` | Metadata transport frame, read as the inbound reader reads it: an accepted message re-encodes to a frame that decodes to the same message |
 | `smb_frame` | Direct TCP frame: an accepted frame and its compound re-encode to the same bytes; every element is decoded as a header and a request |
 | `smb_header` | SMB2 header bytes: an accepted header re-encodes to the same bytes, reserved bytes zeroed |
 | `smb_ntlm` | NTLM message: answered as a NEGOTIATE and decoded as an AUTHENTICATE, whose names fit the input and which verifies under a required MIC only with a MIC |

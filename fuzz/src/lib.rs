@@ -5,5 +5,7 @@
 pub mod kpabe;
 #[cfg(feature = "nfs")]
 pub mod nfs;
+#[cfg(feature = "peer")]
+pub mod peer;
 #[cfg(feature = "smb")]
 pub mod smb;
