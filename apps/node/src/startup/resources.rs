@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::inbound::initialize_net_holder;
 use crate::tasks::incoming::TaskQueues;
 use crate::tasks::incoming::restore::install_with_retention;
-use aruna_api::monitoring::{MonitoringState, Readiness, serve_ops};
+use aruna_api::monitoring::{MonitoringState, Readiness, register_volumes, serve_ops};
 use aruna_blob::blob::registry::BackendRegistry;
 use aruna_blob::blob::{BlobHandle, BlobHandler};
 use aruna_core::egress::EgressPolicy;
@@ -581,6 +581,11 @@ async fn fill(
         acquired.recovery.clone(),
     );
     acquired.monitoring = Some(ops_state.clone());
+    register_volumes(
+        &acquired.metrics,
+        config.storage_path.clone().into(),
+        config.blob_root.clone().into(),
+    );
     let ops_listener = TcpListener::bind(config.ops_socket_addr).await?;
     let bound = ops_listener.local_addr()?;
     let ops_handle = tokio::spawn(async move {

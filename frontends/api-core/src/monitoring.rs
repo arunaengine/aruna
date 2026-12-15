@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -27,6 +28,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Unit;
 use serde::Serialize;
+use sysinfo::{DiskRefreshKind, Disks};
 use tokio::time::MissedTickBehavior;
 use tower::ServiceBuilder;
 use tower::limit::GlobalConcurrencyLimitLayer;
@@ -188,6 +190,14 @@ pub async fn serve_ops(
     state: Arc<MonitoringState>,
 ) -> std::io::Result<()> {
     axum::serve(listener, router(state).into_make_service()).await
+}
+
+/// Registers the free space gauges of the volumes that hold the database and the blob content.
+pub fn register_volumes(metrics: &NodeMetrics, database: PathBuf, content: PathBuf) {
+    metrics.register_collector(VolumeCollector {
+        volumes: [("database", database), ("content", content)],
+        read_mounts: local_mounts,
+    });
 }
 
 /// Liveness: fails only on the latched, unrecoverable storage-worker death so
@@ -452,6 +462,11 @@ struct CheckLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct VolumeLabels {
+    volume: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct RecoveryStateLabels {
     state: &'static str,
 }
@@ -525,6 +540,83 @@ impl Collector for RecoveryCollector {
 
         Ok(())
     }
+}
+
+/// Scrape-time view of the space on the node's volumes. sysinfo lists no NFS, CIFS
+/// or autofs mount, so a hung network mount cannot stall a scrape.
+#[derive(Debug)]
+struct VolumeCollector {
+    volumes: [(&'static str, PathBuf); 2],
+    read_mounts: fn() -> Vec<Mount>,
+}
+
+impl Collector for VolumeCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let mounts = (self.read_mounts)();
+        let available = Family::<VolumeLabels, Gauge>::default();
+        let size = Family::<VolumeLabels, Gauge>::default();
+        for (volume, path) in &self.volumes {
+            let Some(mount) = mount_for(&mounts, path) else {
+                continue;
+            };
+            let labels = VolumeLabels { volume: *volume };
+            available
+                .get_or_create(&labels)
+                .set(i64::try_from(mount.available).unwrap_or(i64::MAX));
+            size.get_or_create(&labels)
+                .set(i64::try_from(mount.size).unwrap_or(i64::MAX));
+        }
+        for (name, help, family) in [
+            (
+                "volume_available_bytes",
+                "Bytes the node may still write on the volume that holds this data",
+                &available,
+            ),
+            (
+                "volume_size_bytes",
+                "Total bytes of the volume that holds this data",
+                &size,
+            ),
+        ] {
+            let metric_encoder =
+                encoder.encode_descriptor(name, help, None, family.metric_type())?;
+            family.encode(metric_encoder)?;
+        }
+        Ok(())
+    }
+}
+
+/// One local mount and its space in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mount {
+    point: PathBuf,
+    available: u64,
+    size: u64,
+}
+
+fn local_mounts() -> Vec<Mount> {
+    let refresh = DiskRefreshKind::nothing().with_storage();
+    let Ok(disks) = Disks::new_with_refreshed_list_specifics(refresh) else {
+        return Vec::new();
+    };
+    disks
+        .iter()
+        .map(|disk| Mount {
+            point: disk.mount_point().to_path_buf(),
+            available: disk.available_space(),
+            size: disk.total_space(),
+        })
+        .collect()
+}
+
+/// The mount that holds `path`: the deepest mount point above it. A relative path is
+/// resolved against the working directory, as the node opens it.
+fn mount_for<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point))
+        .max_by_key(|mount| mount.point.components().count())
 }
 
 /// Background-updated depth and oldest-record age gauges for durable work
