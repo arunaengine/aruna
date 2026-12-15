@@ -40,6 +40,7 @@ use aruna_core::keyspaces::{
     AUTH_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_TOMBSTONE_KEYSPACE, GROUP_KEYSPACE,
     REALM_CONFIG_KEYSPACE, USER_ACCESS_KEYSPACE,
 };
+use aruna_core::request_policy::{PolicyKind, RequestPolicy};
 use aruna_core::structs::execution::job::family::{
     JobFamilyId, MAX_EXECUTION_OUTPUTS, PhysicalExecutionResult, ResultMessage, SubmissionId,
 };
@@ -1802,6 +1803,9 @@ async fn creates_tagless_basic() {
     let access = issued_access(&state, group);
     write_credential(&state, &access).await;
     write_auth(&state, group, access.user_identity).await;
+    let context = state.get_ctx();
+    aruna_runner::testing::seed_bucket(&context, "dest", group, access.user_identity, Vec::new())
+        .await;
     let mut task = sample_task(group);
     task.tags.remove(GROUP_TAG_KEY);
 
@@ -1834,6 +1838,9 @@ async fn maps_target_modes() {
     let access = issued_access(&state, group);
     write_credential(&state, &access).await;
     write_auth(&state, group, access.user_identity).await;
+    let context = state.get_ctx();
+    aruna_runner::testing::seed_bucket(&context, "dest", group, access.user_identity, Vec::new())
+        .await;
 
     let (spec, _) = map_execution_spec(&sample_task(group), None, ExecutionTarget::Realm).unwrap();
     assert_eq!(spec.inputs[0].mode, InputMode::Mount);
@@ -1859,6 +1866,95 @@ async fn maps_target_modes() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The owner of `group` with the buckets `dest` and `open`, under the given DENY grant and realm
+/// request policies.
+async fn output_owner(
+    state: &ServerState,
+    group: Ulid,
+    (denied, policies): (&str, Vec<RequestPolicy>),
+) -> AuthContext {
+    let context = state.get_ctx();
+    let scope = (realm(), group, state.get_node_id());
+    let owner =
+        aruna_runner::testing::seed_open_access(&context, scope, denied, None, policies).await;
+    for bucket in ["dest", "open"] {
+        aruna_runner::testing::seed_bucket(&context, bucket, group, owner.user_id, Vec::new())
+            .await;
+    }
+    owner
+}
+
+/// A realm request policy that refuses every write into the bucket `dest`.
+fn dest_policy() -> RequestPolicy {
+    RequestPolicy {
+        policy_id: Ulid::from_parts(3, 3),
+        name: "no-dest-writes".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "permission == 'write' && path.endsWith('/dest')".to_string(),
+        enabled: true,
+    }
+}
+
+// A caller kept from writing into an output bucket, by a DENY grant or by a request policy, gets
+// the 403 that the shared bucket gate of REST and MCP admission gives.
+#[tokio::test]
+async fn refuses_unwritable_output() {
+    use crate::jobs::{JobRequestError, validate_owned_bucket};
+    use aruna_core::request_policy::PolicyRequestExtras;
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+
+    let group = Ulid::from_bytes([5u8; 16]);
+    let denied = bucket_permission_path(realm(), group, node_id(), "dest");
+    for refusal in [
+        (denied.as_str(), Vec::new()),
+        ("none/**", vec![dest_policy()]),
+    ] {
+        let (_dir, state) = build_state().await;
+        let owner = output_owner(&state, group, refusal).await;
+        let extras = PolicyRequestExtras::rest();
+        let gate = validate_owned_bucket(&state, &owner, group, "dest", extras).await;
+        assert!(matches!(gate, Err(JobRequestError::Forbidden)), "{gate:?}");
+
+        let response = create_task(
+            State(state.clone()),
+            Extension(Some(owner)),
+            Extension(None),
+            HeaderMap::new(),
+            Json(sample_task(group)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["status_code"], 403);
+    }
+}
+
+// The same owner names a bucket it may write, and the task reaches admission, where this
+// holder-free fixture answers 503.
+#[tokio::test]
+async fn accepts_writable_output() {
+    let (_dir, state) = build_state().await;
+    let group = Ulid::from_bytes([5u8; 16]);
+    let owner = output_owner(&state, group, ("none/**", vec![dest_policy()])).await;
+    let mut task = sample_task(group);
+    task.outputs[0].url = Some("s3://open/out/report.txt".to_string());
+
+    let response = create_task(
+        State(state.clone()),
+        Extension(Some(owner)),
+        Extension(None),
+        HeaderMap::new(),
+        Json(task),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["msg"], "job_placement_unavailable");
 }
 
 #[tokio::test]

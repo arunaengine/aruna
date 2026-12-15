@@ -1,4 +1,4 @@
-//! Accepts a TES task after checking its target, the local owner and group write access.
+//! Accepts a TES task after checking its target, the local owner and group and bucket writes.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -37,9 +37,9 @@ use crate::server::state::ServerState;
     description = r#"Accepts a task for asynchronous execution and returns the id to poll.
 
 **Authentication**: realm bearer token, or HTTP Basic with an access key and secret issued by this
-node. The caller needs WRITE on the target group. Basic authentication takes the group from the
-credential and refuses an `aruna-engine.org/group` tag naming a different one; a bearer token
-requires that tag.
+node. The caller needs WRITE on the target group and on every bucket an output names, which must
+belong to that group. Basic authentication takes the group from the credential and refuses an
+`aruna-engine.org/group` tag naming a different one; a bearer token requires that tag.
 
 **Behavior**
 - A path-restricted credential must name the group's data path on this node exactly and may use
@@ -155,9 +155,9 @@ requires that tag.
                 "id": "01JABCDEF0123456789ABCDEFG"
             })
         ),
-        (status = 400, description = "Malformed task, an unsupported TES feature, an input that is not a readable object, more outputs than a task may declare, a reserved tag, an unknown target tag value, or the local target on a node that serves no device plane", body = TesErrorPayload),
+        (status = 400, description = "Malformed task, an unsupported TES feature, an input that is not a readable object, an output bucket that does not exist or belongs to another group, more outputs than a task may declare, a reserved tag, an unknown target tag value, or the local target on a node that serves no device plane", body = TesErrorPayload),
         (status = 401, description = "Missing or invalid bearer token or basic credential", body = TesErrorPayload),
-        (status = 403, description = "No WRITE permission on the target group, a group tag contradicting the credential, a path restricted credential, a routed authority refusing the submission, or a local task from someone other than this device's owner", body = TesErrorPayload),
+        (status = 403, description = "No WRITE permission on the target group or on a bucket an output names, a group tag contradicting the credential, a path restricted credential, a routed authority refusing the submission, or a local task from someone other than this device's owner", body = TesErrorPayload),
         (status = 409, description = "The idempotency key tag is already bound to a different task, the composition conflicts on a staged key, or this device's compute plane is paused, absent or at its run ceiling. The group's standing compute quota also refuses this admission when its demand view understates the group, exactly as an exceeded cap does", body = TesErrorPayload),
         (status = 503, description = "Retryable admission failure, and the caller may create the task again with the same idempotency key: an unreachable family holder, a demand view that could not be read or did not settle, admission losing three transactions in a row to concurrent submissions of the same group, or an unhealthy id clock. A task forwarded from a device whose referenced inputs sit on no holder of its family answers the same 503 and retrying does not clear it; submit from a node that holds the inputs, or replicate them first", body = TesErrorPayload)
     ),
@@ -202,6 +202,17 @@ pub async fn create_task(
         Err(error) => return error.into_response(),
     };
     let workspace_mode = target_modes(target).1;
+
+    // The bucket gate of REST and MCP admission. The write at the end of the run checks role
+    // permissions only, so a request policy on an output bucket is decided here.
+    for bucket in crate::jobs::output_buckets(None, &spec.file_outputs) {
+        let extras = aruna_core::request_policy::PolicyRequestExtras::rest();
+        let owned =
+            crate::jobs::validate_owned_bucket(&state, &caller.auth, group_id, &bucket, extras);
+        if let Err(error) = owned.await {
+            return TesError::from_server(ServerError::from(error)).into_response();
+        }
+    }
 
     if caller.auth.path_restrictions.is_some()
         && let Err(error) = crate::jobs::restricted_scope(
