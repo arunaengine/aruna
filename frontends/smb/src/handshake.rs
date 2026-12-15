@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use subtle::ConstantTimeEq;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::backend::{Credential, SmbBackend};
@@ -30,6 +32,11 @@ const SIGNING_CONTEXT: u16 = 0x0008;
 const SESSION_ENCRYPT: u16 = 0x0004;
 const SESSION_BINDING: u8 = 0x01;
 const SALT_SIZE: usize = 32;
+/// Unfinished session setups one connection may hold. A client runs one or two at a time, and
+/// each holds up to 64 KiB of peer bytes until it completes, fails or expires.
+pub(crate) const HANDSHAKE_LIMIT: usize = 4;
+/// How long a session setup may stay unfinished; NTLM needs two round trips well inside it.
+pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The algorithm list of a negotiate context; preauthentication lists follow a salt length.
 fn algorithm_list(data: &[u8], salted: bool) -> Option<Vec<u16>> {
@@ -164,12 +171,16 @@ impl<B: SmbBackend> Connection<B> {
         if request.flags & SESSION_BINDING != 0 {
             return Ok(Reply::fail(status::REQUEST_NOT_ACCEPTED));
         }
+        self.expire_handshakes();
         let session_id = if element.header.session_id == 0 {
             self.shared
                 .limits
                 .check_handshake(self.peer)
                 .map_err(|_| Fatal("handshake rate limit"))?;
-            self.new_session()?
+            let Some(session_id) = self.new_session()? else {
+                return Ok(Reply::fail(status::INSUFFICIENT_RESOURCES));
+            };
+            session_id
         } else {
             element.header.session_id
         };
@@ -200,16 +211,35 @@ impl<B: SmbBackend> Connection<B> {
         Ok(reply)
     }
 
-    fn new_session(&self) -> Result<u64, Fatal> {
+    /// A new session in handshake, or `None` while HANDSHAKE_LIMIT setups are unfinished.
+    fn new_session(&self) -> Result<Option<u64>, Fatal> {
+        let started = Instant::now();
         loop {
             let id = u64::from_le_bytes(random_bytes()?);
             let mut state = self.state.lock();
+            let unfinished = state
+                .sessions
+                .values()
+                .filter(|session| matches!(session.stage, Stage::Handshake(_)))
+                .count();
+            if unfinished >= HANDSHAKE_LIMIT {
+                return Ok(None);
+            }
             if id != 0 && id != u64::MAX && !state.sessions.contains_key(&id) {
                 let preauth = state.preauth.clone();
-                state.sessions.insert(id, Session::new(preauth));
-                return Ok(id);
+                state.sessions.insert(id, Session::new(preauth, started));
+                return Ok(Some(id));
             }
         }
+    }
+
+    /// Drops the session setups that stayed unfinished for HANDSHAKE_DEADLINE or longer.
+    fn expire_handshakes(&self) {
+        let now = Instant::now();
+        self.state.lock().sessions.retain(|_, session| {
+            !matches!(session.stage, Stage::Handshake(_))
+                || now.saturating_duration_since(session.started) < HANDSHAKE_DEADLINE
+        });
     }
 
     async fn authenticate(

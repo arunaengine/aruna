@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{Credential, ObjectKind, Scope, ShareTarget, TreeGrant};
@@ -66,10 +67,12 @@ pub(crate) struct Session {
     pub stage: Stage,
     pub trees: HashMap<u32, Tree>,
     pub next_tree: u32,
+    /// When its setup began, which bounds how long the setup may stay unfinished.
+    pub started: Instant,
 }
 
 impl Session {
-    pub fn new(preauth: PreauthHash) -> Self {
+    pub fn new(preauth: PreauthHash, started: Instant) -> Self {
         Self {
             stage: Stage::Handshake(Handshake {
                 preauth,
@@ -77,6 +80,7 @@ impl Session {
             }),
             trees: HashMap::new(),
             next_tree: 1,
+            started,
         }
     }
 }

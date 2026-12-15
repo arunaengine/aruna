@@ -982,3 +982,153 @@ fn negotiate_contexts_answered() {
         panic!("{error}");
     }
 }
+
+// A connection holds at most HANDSHAKE_LIMIT unfinished session setups: one more is refused
+// with INSUFFICIENT_RESOURCES, and a finished or failed setup frees its slot.
+#[tokio::test]
+async fn handshakes_capped() {
+    let (mut client, _harness) = start(MockBackend::new(), SmbConfig::default(), test_limits());
+    client.negotiate().await;
+    let first_leg = setup_body(&ntlm_negotiate());
+    let mut unfinished = Vec::new();
+    for _ in 1..crate::handshake::HANDSHAKE_LIMIT {
+        let response = client.plain(Command::SessionSetup, &first_leg).await;
+        assert_eq!(response.status(), status::MORE_PROCESSING);
+        unfinished.push(response.header.session_id);
+    }
+    client.session_id = 0;
+    let login = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+    assert_eq!(
+        login.status(),
+        status::SUCCESS,
+        "the last free slot logs in"
+    );
+    client.session_id = 0;
+    let last = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(
+        last.status(),
+        status::MORE_PROCESSING,
+        "a login frees its slot"
+    );
+    unfinished.push(last.header.session_id);
+    let refused = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(refused.status(), status::INSUFFICIENT_RESOURCES);
+    client.session_id = unfinished[0];
+    let failed = client
+        .plain(Command::SessionSetup, &setup_body(b"not a token"))
+        .await;
+    assert_eq!(failed.status(), status::LOGON_FAILURE);
+    client.session_id = 0;
+    let freed = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(
+        freed.status(),
+        status::MORE_PROCESSING,
+        "a failed setup frees its slot"
+    );
+}
+
+// An unfinished session setup expires after HANDSHAKE_DEADLINE: its slot frees, and a later
+// leg on it finds no session.
+#[tokio::test(start_paused = true)]
+async fn handshakes_expire() {
+    let (mut client, _harness) = start(MockBackend::new(), SmbConfig::default(), test_limits());
+    client.negotiate().await;
+    let first_leg = setup_body(&ntlm_negotiate());
+    let mut unfinished = Vec::new();
+    for _ in 0..crate::handshake::HANDSHAKE_LIMIT {
+        let response = client.plain(Command::SessionSetup, &first_leg).await;
+        assert_eq!(response.status(), status::MORE_PROCESSING);
+        unfinished.push(response.header.session_id);
+    }
+    let refused = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(refused.status(), status::INSUFFICIENT_RESOURCES);
+    tokio::time::advance(crate::handshake::HANDSHAKE_DEADLINE).await;
+    client.session_id = unfinished[0];
+    let late = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(late.status(), status::USER_SESSION_DELETED);
+    client.session_id = 0;
+    let fresh = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(fresh.status(), status::MORE_PROCESSING);
+}
+
+/// One step of a client that runs session setups on one connection.
+#[derive(Clone, Debug)]
+enum Leg {
+    /// A first leg whose setup is then left unfinished.
+    Abandon,
+    /// A failing second leg for the oldest unfinished setup.
+    Fail,
+    Login,
+    /// LOGOFF of the session the client logged in last.
+    Logoff,
+}
+
+// Over any order of setup legs a first leg is admitted only below HANDSHAKE_LIMIT unfinished
+// setups, and a client that runs one setup at a time is never refused.
+#[test]
+fn handshake_slots_bounded() {
+    let runtime = runtime();
+    let any_leg = prop_oneof![
+        Just(Leg::Abandon),
+        Just(Leg::Fail),
+        Just(Leg::Login),
+        Just(Leg::Logoff),
+    ];
+    let behaved = prop_oneof![Just(Leg::Login), Just(Leg::Logoff)];
+    let sequences = prop_oneof![vec(any_leg, 1..10), vec(behaved, 1..10)];
+    let mut runner = TestRunner::new(seeded(24));
+    let outcome = runner.run(&sequences, |legs| {
+        runtime.block_on(async {
+            let limit = crate::handshake::HANDSHAKE_LIMIT;
+            let (mut client, _harness) =
+                start(MockBackend::new(), SmbConfig::default(), test_limits());
+            client.negotiate().await;
+            let first_leg = setup_body(&ntlm_negotiate());
+            let mut unfinished = Vec::new();
+            let mut current = None;
+            for leg in legs {
+                match leg {
+                    Leg::Abandon => {
+                        client.session_id = 0;
+                        let answer = client.plain(Command::SessionSetup, &first_leg).await;
+                        if unfinished.len() < limit {
+                            prop_assert_eq!(answer.status(), status::MORE_PROCESSING);
+                            unfinished.push(answer.header.session_id);
+                        } else {
+                            prop_assert_eq!(answer.status(), status::INSUFFICIENT_RESOURCES);
+                        }
+                    }
+                    Leg::Fail if !unfinished.is_empty() => {
+                        client.session_id = unfinished.remove(0);
+                        let wrong = setup_body(b"wrong");
+                        let answer = client.plain(Command::SessionSetup, &wrong).await;
+                        prop_assert_eq!(answer.status(), status::LOGON_FAILURE);
+                    }
+                    Leg::Login => {
+                        client.session_id = 0;
+                        let answer = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+                        if unfinished.len() < limit {
+                            prop_assert_eq!(answer.status(), status::SUCCESS);
+                            current = Some(client.session_id);
+                        } else {
+                            prop_assert_eq!(answer.status(), status::INSUFFICIENT_RESOURCES);
+                        }
+                    }
+                    Leg::Logoff => {
+                        if let Some(session_id) = current.take() {
+                            client.session_id = session_id;
+                            let empty = crate::messages::empty_body();
+                            let answer = client.call(Command::Logoff, &empty).await;
+                            prop_assert_eq!(answer.status(), status::SUCCESS);
+                        }
+                    }
+                    Leg::Fail => {}
+                }
+            }
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
