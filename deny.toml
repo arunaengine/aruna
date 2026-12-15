@@ -10,13 +10,11 @@ yanked = "deny"
 # Pre-existing transitive advisories acknowledged for deliberate follow-up
 # updates; new advisories beyond this set still fail the gate.
 ignore = [
-    "RUSTSEC-2023-0071", # rsa Marvin timing sidechannel, no fixed release
-    "RUSTSEC-2026-0387", # crypto-bigint 0.5 via elliptic-curve 0.13 (jsonwebtoken, bls12_381_plus), no 0.5 fix
     "RUSTSEC-2023-0089", # atomic-polyfill unmaintained (transitive)
     "RUSTSEC-2024-0370", # proc-macro-error unmaintained (transitive)
     "RUSTSEC-2024-0436", # paste unmaintained (transitive)
-    "RUSTSEC-2026-0194", # quick-xml quadratic parse via RDF stack (upstream craqle)
-    "RUSTSEC-2026-0195", # quick-xml namespace allocation via RDF stack (upstream craqle)
+    "RUSTSEC-2026-0194", # quick-xml 0.39 quadratic parse via object_store 0.13 (held with DataFusion 54)
+    "RUSTSEC-2026-0195", # quick-xml 0.39 namespace allocation via object_store 0.13 (held with DataFusion 54)
     "RUSTSEC-2026-0173", # proc-macro-error2 unmaintained via rudof_rdf/tabled (upstream craqle)
     "RUSTSEC-2026-0543", # chrono unmaintained, no fixed release; also via craqle, s3s, rmcp, schemars
     "RUSTSEC-2026-0542", # humantime unmaintained (chrono#1768), required by object_store 0.13

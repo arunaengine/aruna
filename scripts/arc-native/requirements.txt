@@ -1,2 +1,2 @@
 -r ../../runtime/blob/arc-requirements.txt
-boto3==1.43.126
+boto3==1.44.23

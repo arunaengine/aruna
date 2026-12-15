@@ -781,12 +781,14 @@ fn applets_domain_isolated() {
     assert!(
         hosting
             .protected_hosts
-            .contains(&"portal.example.org".to_string())
+            .iter()
+            .any(|item| item == "portal.example.org")
     );
     assert!(
         hosting
             .protected_hosts
-            .contains(&"id.example.org".to_string())
+            .iter()
+            .any(|item| item == "id.example.org")
     );
     for clash in [
         ("APPLETS_DOMAIN", "apps.example.org"),

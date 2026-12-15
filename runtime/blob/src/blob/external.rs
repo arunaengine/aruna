@@ -78,7 +78,7 @@ impl BlobHandler {
         let operator = self
             .registry
             .bucket_operator(backend, bucket, &self.egress)?;
-        let ordered = operator.info().capability().list_with_start_after;
+        let ordered = crate::opendal::lists_in_order(&operator);
         let mut request = operator.lister_with(prefix).recursive(true);
         if ordered && let Some(start_after) = start_after {
             request = request.start_after(start_after);
@@ -275,8 +275,8 @@ impl BlobHandler {
         let reader = operator.reader_with(&storage_path);
         let capability = operator.info().capability();
         let opened = match (&version, &etag) {
-            (Some(version), _) if capability.read_with_version => reader.version(version),
-            (None, Some(etag)) if capability.read_with_if_match => reader.if_match(etag),
+            (Some(version), _) if capability.read_with_version() => reader.version(version),
+            (None, Some(etag)) if capability.read_with_if_match() => reader.if_match(etag),
             _ => reader,
         };
         let reader = timeout(self.io_timeout(), opened)

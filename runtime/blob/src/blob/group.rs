@@ -562,7 +562,7 @@ async fn check_folder(
         };
         return Err(BlobError::ReadError(message));
     }
-    if !operator.info().capability().write {
+    if !operator.info().capability().write() {
         return Ok(());
     }
     probe(operator, backend_id, "folder", folder).await?;

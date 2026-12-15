@@ -17,6 +17,8 @@ use tracing::warn;
 /// runtime exists, so a helper exit never starts the node.
 fn main() {
     // Both ring and aws-lc-rs are in the graph; rustls needs one picked before any TLS init.
+    // rustls deprecates ring only for lacking post-quantum key exchange; Aruna keeps ring.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("install rustls ring crypto provider");

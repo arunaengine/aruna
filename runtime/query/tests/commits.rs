@@ -32,7 +32,11 @@ async fn transaction_commits_apply() {
             .collect()
     };
     let requirements = names("requirements", "type");
-    assert!(requirements.contains(&"assert-ref-snapshot-id".to_string()));
+    assert!(
+        requirements
+            .iter()
+            .any(|item| item == "assert-ref-snapshot-id")
+    );
     assert_eq!(
         names("updates", "action"),
         ["add-snapshot", "set-snapshot-ref"]

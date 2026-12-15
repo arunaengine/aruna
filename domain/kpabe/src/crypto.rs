@@ -4,7 +4,8 @@
 
 use alloc::vec::Vec;
 
-use bls12_381_plus::{G1Projective, Gt, Scalar, elliptic_curve_013::hash2curve::ExpandMsgXmd};
+use bls12_381_plus::{G1Projective, Gt, Scalar};
+use hash2curve::ExpandMsgXmd;
 use rand_core::TryCryptoRng;
 use sha2::{
     Digest, Sha256,
@@ -153,7 +154,7 @@ pub(crate) fn oracle(
         &encoded,
         &[(coordinate + 1) as u8, (component + 1) as u8],
     ])?;
-    let point = G1Projective::hash::<ExpandMsgXmd<sha2_010::Sha256>>(
+    let point = G1Projective::hash::<ExpandMsgXmd<Sha256>>(
         &message,
         b"ARUNA_KPABE_FAME_G1_XMD:SHA-256_SSWU_RO_V1",
     );

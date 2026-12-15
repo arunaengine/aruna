@@ -933,11 +933,11 @@ fn watch_dir_loop(
         };
         if let Err(error) = submit {
             let code = error.code();
-            if code != HRESULT::from_win32(ERROR_IO_PENDING.0) {
-                if code == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) {
+            if code != ERROR_IO_PENDING.to_hresult() {
+                if code == ERROR_OPERATION_ABORTED.to_hresult() {
                     break;
                 }
-                if code == HRESULT::from_win32(ERROR_NOTIFY_ENUM_DIR.0) {
+                if code == ERROR_NOTIFY_ENUM_DIR.to_hresult() {
                     let (dirty, _, _) = scan_dirty_files(&root);
                     for path in dirty {
                         let _ = sender.send(path);
@@ -988,10 +988,10 @@ fn watch_dir_loop(
             }
             Err(error) => {
                 let code = error.code();
-                if code == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) {
+                if code == ERROR_OPERATION_ABORTED.to_hresult() {
                     break;
                 }
-                if code == HRESULT::from_win32(ERROR_NOTIFY_ENUM_DIR.0) {
+                if code == ERROR_NOTIFY_ENUM_DIR.to_hresult() {
                     let (dirty, _, _) = scan_dirty_files(&root);
                     for path in dirty {
                         let _ = sender.send(path);
@@ -1813,7 +1813,9 @@ fn remove_stale_entry(state: &ProviderState, path: &Path, expect_dir: bool) -> b
     if !owned {
         return false;
     }
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(true),
+    };
     unsafe {
         SetFileInformationByHandle(
             handle,
@@ -2034,9 +2036,9 @@ fn enumerate_on_disk(dir: &Path) -> Result<DiskListing, std::io::Error> {
         Ok(handle) => handle,
         Err(error) => {
             let code = error.code();
-            if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
-                || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
-                || code == HRESULT::from_win32(ERROR_NO_MORE_FILES.0)
+            if code == ERROR_FILE_NOT_FOUND.to_hresult()
+                || code == ERROR_PATH_NOT_FOUND.to_hresult()
+                || code == ERROR_NO_MORE_FILES.to_hresult()
             {
                 return Ok(DiskListing {
                     children: Vec::new(),
@@ -2086,7 +2088,7 @@ fn enumerate_on_disk(dir: &Path) -> Result<DiskListing, std::io::Error> {
         }
         match unsafe { FindNextFileW(handle, &mut data) } {
             Ok(()) => {}
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => break,
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
             Err(error) => return Err(std::io::Error::other(error.to_string())),
         }
     }
@@ -3117,8 +3119,8 @@ fn probe_entry_id(path: &Path) -> Result<Option<i64>, std::io::Error> {
         Ok(handle) => handle,
         Err(error) => {
             let code = error.code();
-            if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
-                || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+            if code == ERROR_FILE_NOT_FOUND.to_hresult()
+                || code == ERROR_PATH_NOT_FOUND.to_hresult()
             {
                 return Ok(None);
             }
@@ -4647,16 +4649,16 @@ fn probe_sync_root(root_wide: &[u16], expected: &[u8]) -> Result<RootProbe, CliE
     };
     if let Err(error) = status {
         let code = error.code();
-        if code == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
-            || code == HRESULT::from_win32(ERROR_NOT_A_CLOUD_FILE.0)
-            || code == HRESULT::from_nt(STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
-            || code == HRESULT::from_nt(STATUS_NOT_A_CLOUD_FILE.0)
+        if code == ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult()
+            || code == ERROR_NOT_A_CLOUD_FILE.to_hresult()
+            || code == STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult()
+            || code == STATUS_NOT_A_CLOUD_FILE.to_hresult()
         {
             return Ok(RootProbe::Unregistered);
         }
-        if code == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
-            || code == HRESULT::from_win32(ERROR_MORE_DATA.0)
-            || code == HRESULT::from_nt(STATUS_BUFFER_TOO_SMALL.0)
+        if code == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+            || code == ERROR_MORE_DATA.to_hresult()
+            || code == STATUS_BUFFER_TOO_SMALL.to_hresult()
         {
             return Ok(RootProbe::Foreign);
         }
@@ -4708,8 +4710,8 @@ fn inspect_placeholder_state(path: &Path) -> Result<(PlaceholderKind, bool), std
         Ok(handle) => handle,
         Err(error) => {
             let code = error.code();
-            if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
-                || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+            if code == ERROR_FILE_NOT_FOUND.to_hresult()
+                || code == ERROR_PATH_NOT_FOUND.to_hresult()
             {
                 return Ok((PlaceholderKind::Missing, false));
             }
@@ -4741,10 +4743,10 @@ fn probe_placeholder_handle(handle: HANDLE) -> Result<(PlaceholderKind, bool), s
     };
     if let Err(error) = status {
         let code = error.code();
-        if code == HRESULT::from_win32(ERROR_NOT_A_CLOUD_FILE.0)
-            || code == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
-            || code == HRESULT::from_nt(STATUS_NOT_A_CLOUD_FILE.0)
-            || code == HRESULT::from_nt(STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
+        if code == ERROR_NOT_A_CLOUD_FILE.to_hresult()
+            || code == ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult()
+            || code == STATUS_NOT_A_CLOUD_FILE.to_hresult()
+            || code == STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult()
         {
             return Ok((PlaceholderKind::Regular, false));
         }

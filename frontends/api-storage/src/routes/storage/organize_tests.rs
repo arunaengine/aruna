@@ -279,7 +279,7 @@ async fn hides_unmapped_failures() {
     let pending = file_keys(&context, (&rule, &[], &[]), "raw/a.faa.gz")
         .await
         .unwrap();
-    assert!(pending.contains(&"secret/a.faa.gz".to_string()));
+    assert!(pending.iter().any(|item| item == "secret/a.faa.gz"));
 }
 
 #[tokio::test]

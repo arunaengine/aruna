@@ -234,7 +234,7 @@ pub(crate) async fn read_staging_source(
     let capability = operator.info().capability();
     if let Some(expected) = expected
         && let Some(etag) = strong_etag(expected.etag.as_deref())
-        && capability.read_with_if_match
+        && capability.read_with_if_match()
     {
         return read_bound(&operator, path, version, range, expected, etag).await;
     }
@@ -247,9 +247,9 @@ pub(crate) async fn read_staging_source(
         .filter(|version| !version.is_empty());
     let strong_etag = strong_etag(metadata.etag.as_deref());
     let mut unpinned = false;
-    if let Some(version) = pinned_version.filter(|_| capability.read_with_version) {
+    if let Some(version) = pinned_version.filter(|_| capability.read_with_version()) {
         reader = reader.version(version);
-    } else if let Some(etag) = strong_etag.filter(|_| capability.read_with_if_match) {
+    } else if let Some(etag) = strong_etag.filter(|_| capability.read_with_if_match()) {
         reader = reader.if_match(etag);
     } else {
         unpinned = true;
@@ -322,7 +322,7 @@ async fn read_bound(
     StagingSourceError,
 > {
     let mut reader = operator.reader_with(path).if_match(etag);
-    if let Some(version) = version.filter(|_| operator.info().capability().read_with_version) {
+    if let Some(version) = version.filter(|_| operator.info().capability().read_with_version()) {
         reader = reader.version(version);
     }
     let reader = reader.await.map_err(|error| bound_read_error(&error))?;
@@ -405,7 +405,7 @@ async fn list_operator(
     request: &ListRequest,
 ) -> Result<(Vec<SourceEntry>, Option<ListCursor>), StagingSourceError> {
     let capability = operator.info().capability();
-    if !(capability.list_with_start_after && capability.list_with_recursive) {
+    if !(lists_in_order(operator) && capability.list_with_recursive()) {
         let walk = Walk::new(path, walk_after(request, path)?, request.recursive);
         let listed = list_walking(operator, walk, request, MAX_FALLBACK_EXAMINED).await?;
         return Ok(walk_page(listed.0, listed.1));
@@ -525,6 +525,13 @@ async fn list_operator(
 
 /// Provider requests one browse page may spend seeking past directories.
 const MAX_PAGE_SEEKS: usize = 32;
+
+/// Whether a listing returns keys in order, so a page can resume after a key. The OpenDAL fs
+/// service sorts only after a `start_after` key, so its first page comes in folder order.
+pub(crate) fn lists_in_order(operator: &Operator) -> bool {
+    let info = operator.info();
+    info.capability().list_with_start_after() && info.scheme() != services::FS_SCHEME
+}
 
 /// The smallest key after every descendant of `directory`: its trailing `/` becomes `0`.
 fn subtree_successor(directory: &str) -> String {

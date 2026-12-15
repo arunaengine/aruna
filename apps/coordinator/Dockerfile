@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT or Apache-2.0
 
 # The build context is the repository root, which holds the contract crate and its workspace.
-FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 WORKDIR /build
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # mold and clang back `.cargo/config.toml`, which only applies to the gnu target.
@@ -16,7 +16,7 @@ RUN cargo build --release --locked --manifest-path apps/coordinator/Cargo.toml \
     && mkdir -p /opt/aruna \
     && ln -s /run/aruna-coordinator /opt/aruna/session-helper
 
-FROM gcr.io/distroless/cc-debian13@sha256:ed7c407fd64eb0af9dddb9456b94cee188a40a7f53cf38c9836e1e9ae14fca02
+FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
 WORKDIR /run
 COPY --from=builder /build/apps/coordinator/target/release/aruna-coordinator .
 COPY --from=builder /opt/aruna /opt/aruna

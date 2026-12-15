@@ -8,7 +8,9 @@ use opendal::raw::{
     OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service, ServiceInfo, Servicer,
     new_task_join_error, oio,
 };
-use opendal::{BytesRange, Capability, Error, ErrorKind, Metadata, OperationContext, Result};
+use opendal::{
+    BytesRange, Capability, Error, ErrorKind, Hints, Metadata, OperationContext, Result,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,6 +45,10 @@ impl Service for SyncedFs {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(

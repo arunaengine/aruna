@@ -213,9 +213,15 @@ async fn validate_reports_unknowns() {
     assert!(
         result
             .unknown_variables
-            .contains(&"unknown_var".to_string())
+            .iter()
+            .any(|item| item == "unknown_var")
     );
-    assert!(result.unknown_functions.contains(&"mystery".to_string()));
+    assert!(
+        result
+            .unknown_functions
+            .iter()
+            .any(|item| item == "mystery")
+    );
 }
 
 #[tokio::test]

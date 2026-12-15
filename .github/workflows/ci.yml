@@ -36,7 +36,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free disk space
         uses: ./.github/actions/free-disk
@@ -81,7 +81,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free disk space
         uses: ./.github/actions/free-disk
@@ -97,9 +97,9 @@ jobs:
           save: "false"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.140
+          tool: cargo-nextest@0.9.152
 
       # Peak memory was never measured; the log shows it when a build fails.
       - name: Sample memory use
@@ -139,7 +139,7 @@ jobs:
           --all-features --locked --doc
 
       - name: Upload the test archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-crates
           path: nextest-crates.tar.zst
@@ -149,7 +149,7 @@ jobs:
           retention-days: 1
 
       - name: Upload the plugin test archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-plugins
           path: nextest-plugins.tar.zst
@@ -159,7 +159,7 @@ jobs:
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-build-crates
           path: memory.log
@@ -175,7 +175,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free disk space
         uses: ./.github/actions/free-disk
@@ -190,9 +190,9 @@ jobs:
           save: "false"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.140
+          tool: cargo-nextest@0.9.152
 
       - name: Sample memory use
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
@@ -218,7 +218,7 @@ jobs:
           --all-features --locked --doc
 
       - name: Upload the test archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-api
           path: nextest-api.tar.zst
@@ -240,7 +240,7 @@ jobs:
           -E 'package(aruna-api) & test(=openapi::tests::serializes_api_doc)'
 
       - name: Upload the OpenAPI document
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openapi
           path: target/openapi.json
@@ -248,7 +248,7 @@ jobs:
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-build-api
           path: memory.log
@@ -266,7 +266,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free disk space
         uses: ./.github/actions/free-disk
@@ -281,9 +281,9 @@ jobs:
           save: "false"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.140
+          tool: cargo-nextest@0.9.152
 
       - name: Sample memory use
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
@@ -305,7 +305,7 @@ jobs:
         run: cargo test -p aruna -p aruna-doctor --all-features --locked --doc
 
       - name: Upload the test archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-node
           path: nextest-node.tar.zst
@@ -327,7 +327,7 @@ jobs:
 
       - name: Upload the node binaries
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: node-binaries
           path: node-binaries.tar
@@ -337,7 +337,7 @@ jobs:
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-build-node
           path: memory.log
@@ -369,29 +369,29 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install LLVM tools
         # rust-toolchain.toml supplies the channel, so the tools match the compiler.
         run: rustup component add llvm-tools-preview
 
       - name: Install coverage tools
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: grcov@0.10.7,cargo-nextest@0.9.140
+          tool: grcov@0.10.9,cargo-nextest@0.9.152
 
-      # Start MinIO detached before the main suite so it boots while tests run.
-      - name: Start MinIO
+      # Start RustFS detached before the main suite so it boots while tests run.
+      - name: Start RustFS
         if: matrix.shard == 1
         run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=aruna-test \
-            -e MINIO_ROOT_PASSWORD=aruna-test-secret \
-            cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1 \
-            server /data
+          docker run -d --name rustfs -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=aruna-test \
+            -e RUSTFS_SECRET_KEY=aruna-test-secret \
+            rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c \
+            /data
 
       - name: Download the test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-crates
 
@@ -413,15 +413,15 @@ jobs:
           set -euo pipefail
           ready=0
           for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+            if curl -sf http://127.0.0.1:9000/health > /dev/null; then
               ready=1
               break
             fi
             sleep 2
           done
           if [ "$ready" -ne 1 ]; then
-            echo "MinIO did not become ready" >&2
-            docker logs minio >&2 || true
+            echo "RustFS did not become ready" >&2
+            docker logs rustfs >&2 || true
             exit 1
           fi
           cargo-nextest nextest run \
@@ -433,7 +433,7 @@ jobs:
 
       - name: Download the coordinator binary
         if: matrix.shard == 1
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coordinator-binary
           path: ${{ runner.temp }}
@@ -475,7 +475,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
@@ -496,7 +496,7 @@ jobs:
           fi
 
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lcov-crates-${{ matrix.shard }}
           path: |
@@ -507,7 +507,7 @@ jobs:
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-crates-${{ matrix.shard }}
           path: memory.log
@@ -516,7 +516,7 @@ jobs:
 
       - name: Upload JUnit report
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-crates-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
@@ -546,18 +546,18 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
 
       - name: Install coverage tools
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: grcov@0.10.7,cargo-nextest@0.9.140
+          tool: grcov@0.10.9,cargo-nextest@0.9.152
 
       - name: Download the test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-api
 
@@ -572,7 +572,7 @@ jobs:
 
       - name: Download the coordinator binary
         if: matrix.shard == 1
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coordinator-binary
           path: ${{ runner.temp }}
@@ -600,7 +600,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
@@ -619,7 +619,7 @@ jobs:
           fi
 
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lcov-api-${{ matrix.shard }}
           path: |
@@ -630,7 +630,7 @@ jobs:
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-api-${{ matrix.shard }}
           path: memory.log
@@ -639,7 +639,7 @@ jobs:
 
       - name: Upload JUnit report
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-api-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
@@ -668,27 +668,27 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
 
       - name: Install coverage tools
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: grcov@0.10.7,cargo-nextest@0.9.140
+          tool: grcov@0.10.9,cargo-nextest@0.9.152
 
-      - name: Start MinIO
+      - name: Start RustFS
         if: matrix.shard == 1
         run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=aruna-test \
-            -e MINIO_ROOT_PASSWORD=aruna-test-secret \
-            cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1 \
-            server /data
+          docker run -d --name rustfs -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=aruna-test \
+            -e RUSTFS_SECRET_KEY=aruna-test-secret \
+            rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c \
+            /data
 
       - name: Download the test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-node
 
@@ -709,15 +709,15 @@ jobs:
           set -euo pipefail
           ready=0
           for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+            if curl -sf http://127.0.0.1:9000/health > /dev/null; then
               ready=1
               break
             fi
             sleep 2
           done
           if [ "$ready" -ne 1 ]; then
-            echo "MinIO did not become ready" >&2
-            docker logs minio >&2 || true
+            echo "RustFS did not become ready" >&2
+            docker logs rustfs >&2 || true
             exit 1
           fi
           cargo-nextest nextest run \
@@ -746,7 +746,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
@@ -765,7 +765,7 @@ jobs:
           fi
 
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lcov-node-${{ matrix.shard }}
           path: |
@@ -776,7 +776,7 @@ jobs:
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-node-${{ matrix.shard }}
           path: memory.log
@@ -785,7 +785,7 @@ jobs:
 
       - name: Upload JUnit report
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-node-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
@@ -808,7 +808,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Real-time scanning of every build file slows Windows compiles.
       - name: Exclude workspace from Windows Defender
@@ -841,7 +841,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -878,18 +878,18 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
 
       - name: Install coverage tools, cargo-nextest and uv
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: grcov@0.10.7,cargo-nextest@0.9.140,uv@0.11.28
+          tool: grcov@0.10.9,cargo-nextest@0.9.152,uv@0.13.15
 
       - name: Download the test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-node
 
@@ -915,7 +915,7 @@ jobs:
         run: |
           grcov . \
             --threads 4 \
-            --binary-path ./target/debug/deps/ \
+            --binary-path ./target/debug/build/ \
             --source-dir . \
             --output-type lcov \
             --output-path coverage.lcov \
@@ -934,7 +934,7 @@ jobs:
           fi
 
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lcov-git
           path: |
@@ -945,7 +945,7 @@ jobs:
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-git
           path: memory.log
@@ -954,7 +954,7 @@ jobs:
 
       - name: Upload JUnit report
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-git
           path: target/nextest/ci/junit.xml
@@ -974,10 +974,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download coverage artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lcov-*
           path: coverage-parts
@@ -1003,7 +1003,7 @@ jobs:
           echo "COVERAGE_FILES=$files" >> "$GITHUB_ENV"
 
       - name: Upload coverage report
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ${{ env.COVERAGE_FILES }}
@@ -1020,7 +1020,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The coordinator is a workspace of its own, so the cache needs its target directory.
       - name: Set up Rust
@@ -1043,7 +1043,7 @@ jobs:
           tar -cf coordinator-binary.tar -C apps/coordinator/target/debug aruna-coordinator
 
       - name: Upload the coordinator binary
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coordinator-binary
           path: coordinator-binary.tar
@@ -1058,12 +1058,12 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: uv@0.11.28
+          tool: uv@0.13.15
 
       # unittest exits with 5 when discovery finds no tests, so an empty run fails the job.
       - name: Run the Python tests
@@ -1085,14 +1085,14 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The tests key each built example by its inputs; an older entry still serves the examples
       # whose inputs did not change. Each shard keeps its own examples and the pinned build tools.
       # The key also covers the tests, which decide each shard's examples.
       - name: Restore the built examples
         id: examples
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target/plugin-example-cache
@@ -1116,12 +1116,12 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
 
       - name: Install cargo-nextest and uv
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.140,uv@0.11.28
+          tool: cargo-nextest@0.9.152,uv@0.13.15
 
       - name: Download the test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-plugins
 
@@ -1147,7 +1147,7 @@ jobs:
 
       - name: Save the built examples
         if: github.ref == 'refs/heads/main' && steps.examples.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target/plugin-example-cache
@@ -1164,15 +1164,15 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.140
+          tool: cargo-nextest@0.9.152
 
       - name: Download the test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-node
 
@@ -1217,7 +1217,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # One cache for every leg; only the writer leg saves it, so the legs never race on main.
       - name: Set up Rust
@@ -1257,7 +1257,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The plugin examples read this cache for their own WASM builds.
       - name: Set up Rust
@@ -1283,20 +1283,20 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install nightly rustfmt
         if: ${{ !cancelled() }}
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
         with:
-          toolchain: nightly-2026-09-14
+          toolchain: nightly-2026-12-14
           components: rustfmt
 
       - name: Check formatting
         if: ${{ !cancelled() }}
         run: |
-          cargo +nightly-2026-09-14 fmt --all -- --check
-          cargo +nightly-2026-09-14 fmt --manifest-path apps/coordinator/Cargo.toml -- --check
+          cargo +nightly-2026-12-14 fmt --all -- --check
+          cargo +nightly-2026-12-14 fmt --manifest-path apps/coordinator/Cargo.toml -- --check
 
       - name: Run the checker self-tests
         if: ${{ !cancelled() }}
@@ -1320,9 +1320,9 @@ jobs:
       # limited pulls time out on hosted runners; install the binaries instead.
       - name: Install cargo-deny and just
         if: ${{ !cancelled() }}
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-deny@0.20.2,just@1.58.0
+          tool: cargo-deny@0.22.3,just@1.59.0
 
       - name: Run cargo-deny
         if: ${{ !cancelled() }}
@@ -1354,7 +1354,7 @@ jobs:
       - name: Validate and test alert rules
         if: ${{ !cancelled() }}
         env:
-          PROMETHEUS_IMAGE: prom/prometheus:v3.5.3@sha256:ddc2493835a1509976d5e4e0c94199c4f843ce1f42dd6bcfc8231ba734a93ff7
+          PROMETHEUS_IMAGE: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
         run: |
           set -euo pipefail
           for file in alerts.yml alerts.test.yml; do
@@ -1384,14 +1384,14 @@ jobs:
     timeout-minutes: 60
     env:
       # The cache keys and cleans by the active compiler, which must be the nightly Clippy uses.
-      RUSTUP_TOOLCHAIN: nightly-2026-09-14
+      RUSTUP_TOOLCHAIN: nightly-2026-12-14
       # Clippy skips code generation, with which one API crate build peaked at 3.8 GB, so four
       # jobs fit 15.7 GB plus 8 GB of swap. The memory log below records the real peak.
       CARGO_BUILD_JOBS: "4"
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free disk space
         uses: ./.github/actions/free-disk
@@ -1402,7 +1402,7 @@ jobs:
       - name: Install nightly clippy
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
         with:
-          toolchain: nightly-2026-09-14
+          toolchain: nightly-2026-12-14
           components: clippy
 
       - name: Set up Rust
@@ -1412,11 +1412,11 @@ jobs:
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
       - name: Run clippy
-        run: cargo +nightly-2026-09-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo +nightly-2026-12-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-clippy
           path: memory.log
@@ -1439,7 +1439,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
@@ -1453,7 +1453,7 @@ jobs:
           tar -cf release-binaries.tar -C target/release aruna aruna-doctor
 
       - name: Upload the release binaries
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-binaries
           path: release-binaries.tar
@@ -1477,15 +1477,15 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install just
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: just@1.58.0
+          tool: just@1.59.0
 
       - name: Download the binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ env.BINARIES }}
 
@@ -1728,15 +1728,15 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install just
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: just@1.58.0
+          tool: just@1.59.0
 
       - name: Download the binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ env.BINARIES }}
 
@@ -1749,7 +1749,7 @@ jobs:
       # from .prebuilt/ and compiles it only when none is there.
       - name: Restore the iroh-doctor build
         id: iroh-doctor
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .prebuilt/iroh-doctor
           key: iroh-doctor-${{ steps.iroh-stage.outputs.hash }}
@@ -1759,7 +1759,7 @@ jobs:
 
       # The gha cache backend reads the Actions runtime token, which run steps lack by default.
       - name: Expose the Actions runtime
-        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
 
       # The prebuilt stage sends BuildKit the .prebuilt/ binaries, not the source tree. Only main
       # writes the Docker cache, as in rust-setup; mode=min skips the Rust base and tool layers.
@@ -1787,7 +1787,7 @@ jobs:
 
       - name: Save the iroh-doctor build
         if: github.ref == 'refs/heads/main' && steps.iroh-doctor.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .prebuilt/iroh-doctor
           key: ${{ steps.iroh-doctor.outputs.cache-primary-key }}

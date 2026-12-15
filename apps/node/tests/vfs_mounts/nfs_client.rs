@@ -194,6 +194,8 @@ pub(crate) async fn plain(address: SocketAddr) -> TestResult<NfsClient<TcpStream
 fn tls_config(authority: &CertificateDer<'static>, host: &HostKey) -> TestResult<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(authority.clone())?;
+    // rustls deprecates ring only for lacking post-quantum key exchange; Aruna keeps ring.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(host.key.serialize_der()));
     let certificate = host.certificate.der().clone();

@@ -223,7 +223,7 @@ impl AsyncSliceReader for FrameReader {
 /// Source of a bao transfer: the stored bytes of a raw copy, decoded frames, or the plaintext
 /// of a sealed copy under a read lease.
 pub(super) enum SliceReader {
-    Raw(OpenDalReader),
+    Raw(Box<OpenDalReader>),
     Framed(FrameReader),
     Sealed(super::pithos::SealedReader),
     /// A folder object, whose key ends in `/`, holds no bytes.
@@ -402,11 +402,11 @@ impl BlobHandler {
         let reader = reader_at(&operator, &path, version.as_deref())
             .await
             .map_err(failed)?;
-        Ok(SliceReader::Raw(OpenDalReader {
+        Ok(SliceReader::Raw(Box::new(OpenDalReader {
             stream: reader.into_futures_async_read(..).await.map_err(failed)?,
             blob_size: location.blob_size,
             idle_timeout: self.transfer_idle_timeout(),
-        }))
+        })))
     }
 }
 

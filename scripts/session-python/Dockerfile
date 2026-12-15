@@ -2,13 +2,13 @@
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
-FROM condaforge/miniforge3:25.3.1-0
+FROM condaforge/miniforge3:26.9.4-2
 
 RUN pip install --no-cache-dir \
-      ipykernel==6.30.1 \
-      jupyter-client==8.6.3 \
-      fsspec==2025.7.0 \
-      s3fs==2025.7.0
+      ipykernel==7.4.0 \
+      jupyter-client==8.10.0 \
+      fsspec==2026.9.0 \
+      s3fs==2026.9.0
 
 COPY scripts/session-helper/session-helper /opt/aruna/session-helper
 COPY scripts/session-helper/session-start /opt/aruna/session-start

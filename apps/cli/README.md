@@ -8,7 +8,7 @@ Command line client for an Aruna realm's REST and S3 APIs.
 
 ## Install
 
-Install with Rust 1.99.1 or newer, either from a local checkout or directly from Git:
+Install with Rust 1.100.1 or newer, either from a local checkout or directly from Git:
 
 ```bash
 cargo install --locked --path apps/cli

@@ -67,7 +67,7 @@ mod failing_close {
         RpPresign, RpRename, RpStat, Service, ServiceInfo,
     };
     use opendal::{
-        Buffer, Builder, Capability, Error, ErrorKind, Metadata, OperationContext, Operator,
+        Buffer, Builder, Capability, Error, ErrorKind, Hints, Metadata, OperationContext, Operator,
     };
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
@@ -108,13 +108,15 @@ mod failing_close {
         }
 
         fn capability(&self) -> Capability {
-            Capability {
-                write: true,
-                write_can_empty: true,
-                write_can_multi: true,
-                write_multi_min_size: Some(5 * 1024 * 1024),
-                ..Default::default()
-            }
+            Capability::new()
+                .with_write(true)
+                .with_write_can_empty(true)
+                .with_write_can_multi(true)
+                .with_write_multi_min_size(Some(5 * 1024 * 1024))
+        }
+
+        fn hints(&self) -> Hints {
+            Hints::new()
         }
 
         fn write(
@@ -232,7 +234,7 @@ mod failing_cleanup {
         RpPresign, RpRename, RpStat, Service, ServiceInfo,
     };
     use opendal::{
-        Buffer, Builder, Capability, Error, ErrorKind, Metadata, OperationContext, Operator,
+        Buffer, Builder, Capability, Error, ErrorKind, Hints, Metadata, OperationContext, Operator,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -273,11 +275,11 @@ mod failing_cleanup {
         }
 
         fn capability(&self) -> Capability {
-            Capability {
-                write: true,
-                delete: true,
-                ..Default::default()
-            }
+            Capability::new().with_write(true).with_delete(true)
+        }
+
+        fn hints(&self) -> Hints {
+            Hints::new()
         }
 
         fn write(
@@ -4315,7 +4317,7 @@ async fn needs_paired_secret() {
 #[tokio::test]
 #[ignore = "requires a real S3 endpoint (ARUNA_TEST_S3_* variables)"]
 async fn s3_group_backend() {
-    // The tenant endpoint path: MinIO stands in for a group-owned store.
+    // The tenant endpoint path: the test S3 server stands in for a group-owned store.
     let env = s3_env();
     let context = setup_s3_mixed(&env).await;
     let bucket = unique_name("tenant-");

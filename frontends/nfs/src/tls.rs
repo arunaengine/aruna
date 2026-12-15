@@ -61,6 +61,8 @@ pub fn server_config(config: &NfsTlsConfig) -> Result<Arc<ServerConfig>, TlsSetu
     }
     let key = PrivateKeyDer::from_pem_slice(&config.key_pem)
         .map_err(|error| TlsSetupError::Key(error.to_string()))?;
+    // rustls deprecates ring only for lacking post-quantum key exchange; Aruna keeps ring.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(HostCertVerifier {
         algorithms: provider.signature_verification_algorithms,

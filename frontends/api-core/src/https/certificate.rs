@@ -189,6 +189,8 @@ pub fn check_pair(
         .map(|pem| certificates(pem, "CA"))
         .transpose()?
         .unwrap_or_default();
+    // rustls deprecates ring only for lacking post-quantum key exchange; Aruna keeps ring.
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let pair = CertifiedKey::from_der(chain.clone(), key, &provider)
         .map_err(|error| CertificateError::Key(error.to_string()))?;

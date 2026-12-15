@@ -337,7 +337,12 @@ async fn dht_fallback_inner() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     let status = wait_for_connection(&handle_a, node_b).await?;
-    assert!(status.discovery_methods.contains(&"dht_signed".to_string()));
+    assert!(
+        status
+            .discovery_methods
+            .iter()
+            .any(|item| item == "dht_signed")
+    );
     assert!(status.requests.total > 0);
     assert!(peer_connected(&status, node_b));
 

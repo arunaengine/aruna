@@ -881,7 +881,7 @@ async fn captures_without_workspace() {
     }
 
     let buckets = list_buckets(&harness).await;
-    assert!(buckets.contains(&RESULTS.to_string()), "{buckets:?}");
+    assert!(buckets.iter().any(|item| item == RESULTS), "{buckets:?}");
     assert!(
         buckets.iter().all(|bucket| !bucket.starts_with("ws-")),
         "{buckets:?}"
