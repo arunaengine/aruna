@@ -224,8 +224,7 @@ impl WatchMetricReason {
 pub struct SmbMetrics {
     requests: Family<CommandStatusLabels, Counter>,
     request_duration: Family<CommandLabels, Histogram>,
-    sessions: Family<OutcomeLabels, Counter>,
-    connections: Gauge,
+    server: ServerMetrics,
 }
 
 impl SmbMetrics {
@@ -233,8 +232,7 @@ impl SmbMetrics {
         Self {
             requests: Family::default(),
             request_duration: duration_family(),
-            sessions: Family::default(),
-            connections: Gauge::default(),
+            server: ServerMetrics::default(),
         }
     }
 
@@ -251,14 +249,12 @@ impl SmbMetrics {
     }
 
     pub fn record_session(&self, outcome: &'static str) {
-        self.sessions
-            .get_or_create(&OutcomeLabels { outcome })
-            .inc();
+        self.server.record_session(outcome);
     }
 
     /// Counts one open connection until the returned slot is dropped.
     pub fn open_connection(&self) -> GaugeSlot {
-        GaugeSlot::hold(&self.connections)
+        self.server.open_connection()
     }
 
     pub fn register(&self, metrics: &NodeMetrics) {
@@ -273,16 +269,7 @@ impl SmbMetrics {
             Unit::Seconds,
             self.request_duration.clone(),
         );
-        metrics.register(
-            "smb_sessions",
-            "SMB session setups that opened or refused a session",
-            self.sessions.clone(),
-        );
-        metrics.register(
-            "smb_connections",
-            "Open SMB connections",
-            self.connections.clone(),
-        );
+        self.server.register(metrics, "smb");
     }
 }
 
@@ -297,8 +284,7 @@ impl Default for SmbMetrics {
 pub struct NfsMetrics {
     operations: Family<OperationStatusLabels, Counter>,
     compound_duration: Histogram,
-    sessions: Family<OutcomeLabels, Counter>,
-    connections: Gauge,
+    server: ServerMetrics,
 }
 
 impl NfsMetrics {
@@ -306,8 +292,7 @@ impl NfsMetrics {
         Self {
             operations: Family::default(),
             compound_duration: Histogram::new(DURATION_BUCKETS_SECONDS),
-            sessions: Family::default(),
-            connections: Gauge::default(),
+            server: ServerMetrics::default(),
         }
     }
 
@@ -326,14 +311,12 @@ impl NfsMetrics {
 
     pub fn record_session(&self, created: bool) {
         let outcome = if created { "created" } else { "refused" };
-        self.sessions
-            .get_or_create(&OutcomeLabels { outcome })
-            .inc();
+        self.server.record_session(outcome);
     }
 
     /// Counts one open connection until the returned slot is dropped.
     pub fn open_connection(&self) -> GaugeSlot {
-        GaugeSlot::hold(&self.connections)
+        self.server.open_connection()
     }
 
     pub fn register(&self, metrics: &NodeMetrics) {
@@ -348,16 +331,7 @@ impl NfsMetrics {
             Unit::Seconds,
             self.compound_duration.clone(),
         );
-        metrics.register(
-            "nfs_sessions",
-            "NFS CREATE_SESSION operations that created or refused a session",
-            self.sessions.clone(),
-        );
-        metrics.register(
-            "nfs_connections",
-            "Open NFS connections",
-            self.connections.clone(),
-        );
+        self.server.register(metrics, "nfs");
     }
 }
 
@@ -578,6 +552,40 @@ struct WatchAuthorizationLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct BuildInfoLabels {
     version: String,
+}
+
+/// Sessions by outcome and open connections, which both file protocol servers report.
+#[derive(Clone, Debug, Default)]
+struct ServerMetrics {
+    sessions: Family<OutcomeLabels, Counter>,
+    connections: Gauge,
+}
+
+impl ServerMetrics {
+    fn record_session(&self, outcome: &'static str) {
+        self.sessions
+            .get_or_create(&OutcomeLabels { outcome })
+            .inc();
+    }
+
+    fn open_connection(&self) -> GaugeSlot {
+        GaugeSlot::hold(&self.connections)
+    }
+
+    /// Registers `<protocol>_sessions` and `<protocol>_connections`.
+    fn register(&self, metrics: &NodeMetrics, protocol: &str) {
+        let upper = protocol.to_ascii_uppercase();
+        metrics.register(
+            &format!("{protocol}_sessions"),
+            &format!("{upper} session setups by outcome"),
+            self.sessions.clone(),
+        );
+        metrics.register(
+            &format!("{protocol}_connections"),
+            &format!("Open {upper} connections"),
+            self.connections.clone(),
+        );
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
