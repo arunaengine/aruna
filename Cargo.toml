@@ -67,6 +67,8 @@ rust-version = "1.100.1"
 [workspace.lints.rust]
 # Unsafe code is opt-in: a module that needs it allows it at its top and states the reason.
 unsafe_code = "deny"
+# cargo fuzz passes `--cfg fuzzing` to every crate it builds, so that cfg is expected.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 # A SAFETY comment names the invariant that makes each unsafe block and unsafe impl sound.
