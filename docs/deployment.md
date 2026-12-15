@@ -965,6 +965,17 @@ answer that asks the client to try again, such as a principal over its work limi
 | `aruna_peer_handshake_failures_total` | counter | `reason` | Inbound connections lost before their protocol was known: `limit`, `error`, `timeout` or `unknown_protocol` |
 | `aruna_peer_inbound_connected` | gauge | `kind` | Peers with an open inbound connection: `infrastructure` or `device` |
 
+The applet gateway (`aruna applet-gateway`) runs apart from the node and keeps its own metrics. Set
+`ARUNA_GATEWAY_METRICS` to a loopback address and port, such as `127.0.0.1:8091`, and the gateway
+serves `GET /metrics` there without authentication; any other address fails its start. The public
+applet listener never serves it. The gateway counts each applet request once, `/_edge/` routes
+excluded, and times it until its response headers are ready.
+
+| Family | Type | Labels | Counts |
+| --- | --- | --- | --- |
+| `aruna_gateway_requests_total` | counter | `status`, `outcome` | Applet requests; `status` is the class `1xx` to `5xx`, and `outcome` is `served`, `unknown_host` (no valid host, or no applet serves it), `refused` (a service worker script) or `unavailable` (no node answered) |
+| `aruna_gateway_request_duration_seconds` | histogram | `outcome` | Time from an applet request to its response headers |
+
 Example Prometheus scrape and alert rules are in [`scripts/observability/prometheus.yml`](../scripts/observability/prometheus.yml)
 and [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml). `ArunaNodeDown`
 expects the scrape job name `aruna` from `prometheus.yml`. Two alerts have severity `critical`
@@ -1018,9 +1029,8 @@ Group alerts by `instance` in Alertmanager.
 No shipped rule reads `refused_budget`, because a full stream queue in a burst is normal
 back-pressure, or `aruna_peer_inbound_connected`, because a single node has no peers. In a realm
 with several nodes, add a rule for `aruna_peer_inbound_connected{kind="infrastructure"}` at 0 while
-`aruna_node_started` is 1. Outbound peer connections, certificate expiry, quotas
-and applet gateway requests have no node metric. Watch them through your container platform or a
-host exporter.
+`aruna_node_started` is 1. Outbound peer connections, certificate expiry and quotas have
+no metric. Watch them through your container platform or a host exporter.
 
 Set `LOG_FORMAT=json`
 and `RUST_LOG` (`info` by default) for log shippers, and `OTEL_EXPORTER_OTLP_ENDPOINT` for
