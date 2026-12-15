@@ -82,6 +82,34 @@ fn snapshot_checks_size() {
     );
 }
 
+// Identifiers the caller may not see are none, and an outage is retried.
+#[test]
+fn hidden_identifiers_skipped() {
+    let identifiers = |answer: Result<Option<PersistentIdMapping>, MetadataApiError>| {
+        let spec = Arc::new(op_spec());
+        let mut snapshot = SnapshotOperation::new(spec, None, ExportCheckpoint::default());
+        snapshot.read = Some(ReadSnapshot {
+            jsonld: "{}".to_string(),
+            event_id: Ulid::from_parts(1, 1),
+            context_digest: [1; 32],
+            dataset_digest: [2; 32],
+            document: JsonValue::Null,
+            entities: Vec::new(),
+        });
+        snapshot.next(child(answer))
+    };
+    let unread = identifiers(Ok(None));
+    assert!(matches!(unread, Ok(Next::Done(_))));
+    assert_eq!(identifiers(Err(MetadataApiError::Forbidden)), unread);
+    assert_eq!(identifiers(Err(MetadataApiError::NotFound)), unread);
+    assert_eq!(
+        identifiers(Err(MetadataApiError::ServiceUnavailable)),
+        Err(ExportFailure::Retryable(
+            "reading identifiers failed: service unavailable".to_string()
+        ))
+    );
+}
+
 // No mapping means no identifiers.
 #[test]
 fn empty_identity() {
