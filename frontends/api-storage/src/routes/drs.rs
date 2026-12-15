@@ -16,21 +16,15 @@ pub use self::service::{get_authorizations, get_service_info};
 use super::routes_at;
 use crate::auth::{ensure_permission, require_realm_auth};
 use crate::error::ServerError;
-use crate::server::state::{RestInterfaceRuntime, ServerState};
+use crate::server::state::ServerState;
 use aruna_core::blob_paths::{ResolvePathsError, ResolvePathsOperation};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
-use aruna_core::node::state::ReadInfoOperation;
-use aruna_core::replication_protocol::{LocationSummary, LocationSummaryRequest};
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BackendLocation, object_permission_path};
-use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
-use aruna_ops_data::replication::locations::LocationSummaryError;
-use aruna_ops_data::replication::locations::remote::RemoteLocationOperation;
 use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObjectOperation};
-use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_runner::driver::{drive, drive_until};
+use aruna_runner::driver::drive;
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -360,178 +354,6 @@ fn routed_deadline() -> Instant {
     Instant::now() + DRS_ROUTED_TIMEOUT
 }
 
-async fn resolve_versioned(
-    state: &ServerState,
-    auth: &AuthContext,
-    requested_id: &str,
-    arn: &VersionedObjectArn,
-    deadline: Instant,
-) -> Result<ResolveOutcome, DrsError> {
-    // This node serves exactly one realm, so a foreign realm is definitive absence.
-    if arn.realm_id != state.get_realm_id() {
-        return Ok(ResolveOutcome::NotFound);
-    }
-    if arn.node_id != state.get_node_id() {
-        return resolve_routed(state, auth, requested_id, arn, deadline).await;
-    }
-    // A member bucket of a distributed bucket is named by the global id, never by a node ARN.
-    let member = drive(
-        GetBucketOperation::new(arn.bucket.clone()),
-        &state.get_ctx(),
-    )
-    .await
-    .is_ok_and(|info| info.distribution.is_some());
-    let canonical = match member {
-        true => GlobalId::Version {
-            realm_id: arn.realm_id,
-            version_id: arn.version,
-        }
-        .to_url(),
-        false => arn.to_w3id(),
-    };
-    let object = ObjectRef {
-        bucket: &arn.bucket,
-        key: &arn.key,
-        version_id: arn.version,
-        canonical_w3id: &canonical,
-    };
-    match resolve_local(state, auth, requested_id, &object).await? {
-        // Only this node's current binding was asked, which proves no absence.
-        ResolveOutcome::NotFound if member => Err(DrsError::conflict(
-            "not resolvable as a node ARN of a distributed bucket; use the global id",
-        )),
-        outcome => Ok(outcome),
-    }
-}
-
-/// Resolve a versioned ARN owned by another node in this realm. Only the owner
-/// establishes absence; anything short of its answer is `Unavailable`.
-async fn resolve_routed(
-    state: &ServerState,
-    auth: &AuthContext,
-    requested_id: &str,
-    arn: &VersionedObjectArn,
-    deadline: Instant,
-) -> Result<ResolveOutcome, DrsError> {
-    let context = state.get_ctx();
-    let config = match drive(GetConfigOperation::new(arn.realm_id), &context).await {
-        Ok(config) => config,
-        Err(_) => return Ok(ResolveOutcome::Unavailable),
-    };
-    // A stale config cannot prove a node is not a member, so absence is not 404.
-    if !config.has_node(arn.node_id) {
-        return Ok(ResolveOutcome::Unavailable);
-    }
-    let canonical = arn.to_w3id();
-    let object = ObjectRef {
-        bucket: &arn.bucket,
-        key: &arn.key,
-        version_id: arn.version,
-        canonical_w3id: &canonical,
-    };
-    resolve_at(state, auth, requested_id, arn.node_id, &object, deadline).await
-}
-
-/// Asks `node_id` about one version for the caller; only its answer establishes absence.
-async fn resolve_at(
-    state: &ServerState,
-    auth: &AuthContext,
-    requested_id: &str,
-    node_id: aruna_core::id::NodeId,
-    object: &ObjectRef<'_>,
-    deadline: Instant,
-) -> Result<ResolveOutcome, DrsError> {
-    let summary = drive_until(
-        RemoteLocationOperation::new(node_id, location_request(state, auth, object)),
-        &state.get_ctx(),
-        deadline,
-    )
-    .await;
-    let summary = match summary {
-        Ok(summary) => summary,
-        Err(LocationSummaryError::Denied) => return Ok(ResolveOutcome::Denied),
-        Err(LocationSummaryError::BucketNotFound) => return Ok(ResolveOutcome::NotFound),
-        Err(_) => return Ok(ResolveOutcome::Unavailable),
-    };
-    if summary.version_id != Some(object.version_id) || !summary.materialized {
-        return Ok(ResolveOutcome::NotFound);
-    }
-    if summary.group_id.is_none() || summary.blob_size.is_none() {
-        return Ok(ResolveOutcome::Unavailable);
-    }
-    let Some(origin) = owner_origin(state, node_id).await? else {
-        return Ok(ResolveOutcome::Unavailable);
-    };
-    let held = held_object(requested_id, object, node_id, &summary, origin);
-    Ok(held.map_or(ResolveOutcome::Unavailable, ResolveOutcome::Found))
-}
-
-/// The request that asks a node where it keeps `object`, for the caller's authorization.
-fn location_request(
-    state: &ServerState,
-    auth: &AuthContext,
-    object: &ObjectRef<'_>,
-) -> LocationSummaryRequest {
-    LocationSummaryRequest {
-        realm_id: state.get_realm_id(),
-        bucket: object.bucket.to_string(),
-        key: object.key.to_string(),
-        version_id: Some(object.version_id),
-        auth_context: auth.clone(),
-    }
-}
-
-/// The object `node_id` answered for, served from `origin`; `None` without its group or size.
-fn held_object(
-    requested_id: &str,
-    object: &ObjectRef<'_>,
-    node_id: aruna_core::id::NodeId,
-    summary: &LocationSummary,
-    origin: String,
-) -> Option<ResolvedObject> {
-    let (Some(group_id), Some(size)) = (summary.group_id, summary.blob_size) else {
-        return None;
-    };
-    Some(ResolvedObject {
-        bucket: object.bucket.to_string(),
-        key: object.key.to_string(),
-        group_id,
-        version_id: object.version_id,
-        canonical_w3id: object.canonical_w3id.to_string(),
-        requested_id: requested_id.to_string(),
-        size,
-        hashes: summary.hashes.clone().into_iter().collect(),
-        source_metadata: None,
-        location: None,
-        origin: Some(origin),
-        holders: Vec::new(),
-        pinned: None,
-        answered_by: Some(node_id),
-    })
-}
-
-/// The owner's published base URL, or `None` when it has not published one.
-async fn owner_origin(
-    state: &ServerState,
-    node_id: aruna_core::id::NodeId,
-) -> Result<Option<String>, DrsError> {
-    let documents = drive(
-        ReadInfoOperation::new(vec![node_id]),
-        state.get_ctx().as_ref(),
-    )
-    .await
-    .map_err(|error| DrsError::internal(error.to_string()))?;
-    let published = documents.get(&node_id).and_then(|doc| doc.urls.api.clone());
-    Ok(published.map(|published| origin_url(&published)))
-}
-
-/// The base URL of a node's published API.
-fn origin_url(published: &str) -> String {
-    // The published url is absolute, so no bind address is used.
-    let unused = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
-    RestInterfaceRuntime::from_bind_address(unused, Some(published)).base_url
-}
-
 /// Resolves one version of a bucket on this node, checked on this node's own path.
 async fn resolve_local(
     state: &ServerState,
@@ -718,14 +540,6 @@ async fn can_read_path(
         Err(ServerError::Forbidden) => Ok(false),
         Err(error) => Err(DrsError::internal(error.to_string())),
     }
-}
-
-fn decode_blake3_hex(hash_hex: &str) -> Result<[u8; 32], DrsError> {
-    let bytes =
-        hex::decode(hash_hex).map_err(|_| DrsError::bad_request("content hash is invalid"))?;
-    bytes
-        .try_into()
-        .map_err(|_| DrsError::bad_request("content hash is invalid"))
 }
 
 fn encode_component(value: &str) -> String {

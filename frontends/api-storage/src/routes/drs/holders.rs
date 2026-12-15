@@ -2,7 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{DrsError, ResolvedObject, drs_error, encode_component, owner_origin};
+use super::resolve::owner_origin;
+use super::{DrsError, ResolvedObject, drs_error, encode_component};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::structs::storage::distribution::ticket::{SignedTicket, TICKET_QUERY};
