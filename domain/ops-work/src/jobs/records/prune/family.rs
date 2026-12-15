@@ -10,7 +10,8 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DEADLINE_INDEX_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_OUTBOX_KEYSPACE,
     FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE, FAMILY_PRUNE_KEYSPACE,
-    FAMILY_TOMBSTONE_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
+    FAMILY_TOMBSTONE_KEYSPACE, JOB_INDEX_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE,
+    WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{
@@ -18,7 +19,7 @@ use aruna_core::structs::execution::job::family::{
     LogicalJobState,
 };
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
-use aruna_core::structs::execution::job::local::job_record_key;
+use aruna_core::structs::execution::job::local::{job_record_key, owner_index_key};
 use aruna_core::structs::execution::job::membership::NotRun;
 use aruna_core::structs::execution::job::prune::{
     FamilyTombstone, HoldReason, PruneInput, PruneVerdict, TOMBSTONE_RETENTION_MS, last_record_ms,
@@ -30,7 +31,7 @@ use aruna_core::structs::execution::job::record_keys::{
 use aruna_core::structs::execution::job::record_rows::{PendingRecord, from_bytes, to_bytes};
 use aruna_core::structs::execution::job::rows::{JobDeletes, JobWrites};
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -419,13 +420,16 @@ impl PruneFamilyOperation {
         }
     }
 
-    /// Step 2: the tombstone, the projection, the witness deadline and the index row due now, in
-    /// one transaction. From then on readers answer "pruned" and no witness round plans it.
+    /// Step 2: the tombstone, the projection, the witness deadline, the index row due now and the
+    /// job's list rows, in one transaction. From then on readers answer "pruned", no witness round
+    /// plans it and the owner's run lists no longer show it.
     fn enter(&mut self, deadline: Option<Value>) -> FamilyNext {
-        let created_by = (self.records.iter()).find_map(|envelope| match &envelope.record {
-            JobFamilyRecord::Spec(spec) => Some(spec.created_by),
+        let spec = (self.records.iter()).find_map(|envelope| match &envelope.record {
+            JobFamilyRecord::Spec(spec) => Some(spec.as_ref()),
             _ => None,
         });
+        let created_by = spec.map(|spec| spec.created_by);
+        let listed: JobDeletes = spec.into_iter().flat_map(listed_rows).collect();
         // The replaced tombstone's aliases stay, so expiry deletes every incarnation's alias rows.
         let claimed = (self.records.iter()).filter_map(|envelope| match &envelope.record {
             JobFamilyRecord::Claim(claim) => Some(claim.job_id),
@@ -442,6 +446,7 @@ impl PruneFamilyOperation {
         };
         let prefix = family_prefix(&self.family);
         let mut deletes = std::mem::take(&mut self.expired);
+        deletes.extend(listed);
         deletes.push((FAMILY_PROJECTION_KEYSPACE, prefix.clone()));
         deletes.push((
             FAMILY_PRUNE_KEYSPACE,
@@ -459,6 +464,15 @@ impl PruneFamilyOperation {
         writes.push((FAMILY_TOMBSTONE_KEYSPACE, prefix, value));
         self.commit(PruneStep::Paged, true, (deletes, writes))
     }
+}
+
+/// The job row and owner list entry admission wrote for `spec`; only its admitting node has them.
+fn listed_rows(spec: &LogicalJobSpec) -> [(KeySpace, Key); 2] {
+    let listed = owner_index_key(spec.created_by, spec.created_at_ms, spec.job_id);
+    [
+        (JOB_KEYSPACE, job_record_key(spec.job_id)),
+        (JOB_INDEX_KEYSPACE, listed),
+    ]
 }
 
 /// The rows an expired tombstone leaves: the tombstone and the aliases it kept answering.

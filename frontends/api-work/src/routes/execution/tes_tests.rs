@@ -2065,7 +2065,7 @@ async fn lists_state_pages() {
 
 #[tokio::test]
 async fn lists_skips_pruned() {
-    // The owner index keeps a pruned job; its tombstone must not fail the whole page.
+    // A job pruned after the run list was read must not fail the whole page with its tombstone.
     let (_dir, state) = build_state().await;
     let owner = user(2);
     let group = Ulid::from_bytes([5u8; 16]);

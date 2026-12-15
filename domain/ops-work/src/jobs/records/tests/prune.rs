@@ -7,12 +7,14 @@ use aruna_core::effects::{JobRecordFrame, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     FAMILY_ALIAS_KEYSPACE, FAMILY_PROJECTION_KEYSPACE, FAMILY_PRUNE_KEYSPACE,
-    FAMILY_RECORD_KEYSPACE, FAMILY_TOMBSTONE_KEYSPACE, INPUT_PAGE_KEYSPACE,
+    FAMILY_RECORD_KEYSPACE, FAMILY_TOMBSTONE_KEYSPACE, INPUT_PAGE_KEYSPACE, JOB_INDEX_KEYSPACE,
+    JOB_KEYSPACE,
 };
 use aruna_core::structs::execution::job::family::{
     JobFamilyRecord, JobRecordEnvelope, PhysicalExecutionState,
 };
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
+use aruna_core::structs::execution::job::local::{job_record_key, owner_index_key};
 use aruna_core::structs::execution::job::pages::{InputPage, PageEntries, PageManifest};
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
 use aruna_core::structs::execution::job::record_keys::{
@@ -173,6 +175,36 @@ async fn prunes_in_steps() {
         projected(&ctx, &family, user()).await,
         Err(JobRouteError::Pruned)
     );
+}
+
+#[tokio::test]
+async fn unlists_pruned_job() {
+    // The entry step deletes the job row and owner list entry admission wrote, so no run list
+    // shows a pruned job.
+    let family = Family::new([93u8; 32]);
+    let (_dir, ctx) = context(&family.config, family.holder.public()).await;
+    let records = family.stopped_run();
+    let JobFamilyRecord::Spec(spec) = &records[0].record else {
+        panic!("the run fixture starts with its spec");
+    };
+    let job = job_record_key(spec.job_id);
+    let listed = owner_index_key(spec.created_by, spec.created_at_ms, spec.job_id);
+    seed(&ctx, &family, &records, 2_000).await;
+    write(
+        &ctx,
+        vec![
+            (JOB_KEYSPACE, job.clone(), Value::from(&b"job"[..])),
+            (JOB_INDEX_KEYSPACE, listed.clone(), Value::from(&[][..])),
+        ],
+    )
+    .await;
+
+    pass(&ctx).await;
+    assert!(tombstone(&ctx, &family).await.is_some());
+    for (key_space, key) in [(JOB_KEYSPACE, job), (JOB_INDEX_KEYSPACE, listed)] {
+        let row = read_row(&ctx, key_space, key.to_vec()).await;
+        assert_eq!(row.expect("row read"), None, "{key_space} row kept");
+    }
 }
 
 #[tokio::test]

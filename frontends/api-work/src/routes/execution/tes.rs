@@ -1590,7 +1590,7 @@ fn task_in_group(record: &JobRecord, credential_group: Option<Ulid>) -> bool {
     credential_group.is_none_or(|credential_group| credential_group == spec.group_id)
 }
 
-/// One listed task; `None` when its family was pruned, which the owner index still lists.
+/// One listed task; `None` when its family was pruned after the run list was read.
 async fn task_record(
     state: &ServerState,
     auth: &AuthContext,
