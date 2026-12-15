@@ -1,4 +1,6 @@
 //! Object envelopes: a KEM ciphertext plus an authenticated, sealed object private key.
+//! Known limit: the seal binds only the caller's context, so the ciphertext's attribute labels
+//! and the rows a key does not select are not authenticated. It cannot widen access.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
