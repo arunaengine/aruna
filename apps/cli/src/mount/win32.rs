@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsString, c_void};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -109,6 +111,8 @@ const REPARSE_SYMLINK: u32 = 0xA000_000C;
 /// Windows NTFS reparse tag for directory junction mount points.
 const REPARSE_MOUNT: u32 = 0xA000_0003;
 
+// SAFETY: the declaration matches the ntdll export `NTSTATUS RtlGetVersion(PRTL_OSVERSIONINFOW)`,
+// which only writes the struct it is given.
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> NTSTATUS;
@@ -116,8 +120,10 @@ unsafe extern "system" {
 
 /// Queries the real Windows build number via `RtlGetVersion`, unaffected by app manifests.
 pub fn windows_build() -> u32 {
+    // SAFETY: OSVERSIONINFOW holds only integers and a u16 array, so all-zero bytes are valid.
     let mut info: OSVERSIONINFOW = unsafe { zeroed() };
     info.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+    // SAFETY: `info` is a live, writable OSVERSIONINFOW whose size field is set as required.
     let status = unsafe { RtlGetVersion(&mut info) };
     if status == STATUS_SUCCESS {
         info.dwBuildNumber
@@ -295,6 +301,8 @@ pub async fn run_sync_root(
     } else {
         CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
     };
+    // SAFETY: `root_wide`, `registration`, `policies` and the strings and identities they point
+    // to are locals that outlive this synchronous call.
     let register_result = unsafe {
         CfRegisterSyncRoot(
             PCWSTR(root_wide.as_ptr()),
@@ -380,6 +388,8 @@ pub async fn run_sync_root(
     ];
 
     let callback_ctx = Arc::into_raw(Arc::clone(&state));
+    // SAFETY: `root_wide` and the callback table, which ends with a NONE entry, outlive the call;
+    // `callback_ctx` stays valid until a successful disconnect reclaims it.
     let connection = unsafe {
         CfConnectSyncRoot(
             PCWSTR(root_wide.as_ptr()),
@@ -391,10 +401,13 @@ pub async fn run_sync_root(
     let connection = match connection {
         Ok(key) => key,
         Err(error) => {
+            // SAFETY: connect failed, so no callback holds `callback_ctx`; this is its one release.
             unsafe {
                 drop(Arc::from_raw(callback_ctx));
             }
             if !already_registered {
+                // SAFETY: `root_wide` is a NUL-terminated path that outlives the call,
+                // and this run registered the root.
                 unsafe {
                     let _ = CfUnregisterSyncRoot(PCWSTR(root_wide.as_ptr()));
                 }
@@ -541,11 +554,13 @@ struct WritableAttrGuard {
 impl WritableAttrGuard {
     fn clear_readonly(path: &Path) -> Self {
         let wide = encode_wide(path.as_os_str());
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that lives until the call returns.
         let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
         let had_readonly =
             attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
         if had_readonly {
             let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+            // SAFETY: `wide` is a NUL-terminated UTF-16 path that lives until the call returns.
             let _ = unsafe {
                 SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared))
             };
@@ -632,6 +647,7 @@ impl DirWatcher {
 
     fn shutdown_inner(&mut self) {
         if self.stop_event != 0 {
+            // SAFETY: the watcher owns `stop_event`, which stays open until the close loop below.
             unsafe {
                 let _ = SetEvent(HANDLE(self.stop_event as *mut c_void));
             }
@@ -647,6 +663,8 @@ impl DirWatcher {
             if *slot != 0 {
                 let handle = HANDLE(*slot as *mut c_void);
                 *slot = 0;
+                // SAFETY: the thread has joined and the slot is zeroed first,
+                // so each owned handle is closed exactly once.
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
@@ -672,10 +690,13 @@ impl SyncRootGuard {
         let Some(connection) = self.connection.take() else {
             return Ok(());
         };
+        // SAFETY: `take` ensures one disconnect of the key that CfConnectSyncRoot returned.
         let result = unsafe { CfDisconnectSyncRoot(connection) };
         match result {
             Ok(()) => {
                 if let Some(raw) = self.context.take() {
+                    // SAFETY: `raw` is from `Arc::into_raw`, the disconnect stopped
+                    // its callbacks, and `take` makes this the only release.
                     unsafe {
                         drop(Arc::from_raw(raw));
                     }
@@ -696,10 +717,13 @@ impl SyncRootGuard {
 impl Drop for SyncRootGuard {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.take() {
+            // SAFETY: `take` ensures one disconnect of the key that CfConnectSyncRoot returned.
             let disconnected = unsafe { CfDisconnectSyncRoot(connection) }.is_ok();
             if let Some(raw) = self.context.take()
                 && disconnected
             {
+                // SAFETY: `raw` is from `Arc::into_raw`, the disconnect stopped its
+                // callbacks, and `take` makes this the only release.
                 unsafe {
                     drop(Arc::from_raw(raw));
                 }
@@ -712,6 +736,7 @@ struct HandleGuard(HANDLE);
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
+        // SAFETY: the guard owns this open handle and drops once, so the handle is closed once.
         unsafe {
             let _ = CloseHandle(self.0);
         }
@@ -741,6 +766,7 @@ struct FindGuard(HANDLE);
 
 impl Drop for FindGuard {
     fn drop(&mut self) {
+        // SAFETY: the guard owns this FindFirstFileExW search handle and closes it once on drop.
         unsafe {
             let _ = FindClose(self.0);
         }
@@ -829,6 +855,7 @@ async fn run_periodic_sync(state: &ProviderState, pending: &mut HashSet<PathBuf>
 
 fn start_dir_watcher(root: PathBuf, sender: mpsc::UnboundedSender<PathBuf>) -> Option<DirWatcher> {
     let wide = encode_wide(root.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call, and the result is checked.
     let handle = match unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -849,20 +876,24 @@ fn start_dir_watcher(root: PathBuf, sender: mpsc::UnboundedSender<PathBuf>) -> O
             return None;
         }
     };
+    // SAFETY: the API accepts null security attributes and a null name; the result is checked.
     let stop_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
         Ok(event) => event,
         Err(error) => {
             eprintln!("warning: Cloud Files watcher stop event failed: {error}");
+            // SAFETY: `handle` was opened above and is owned only here, so it is closed once.
             unsafe {
                 let _ = CloseHandle(handle);
             }
             return None;
         }
     };
+    // SAFETY: the API accepts null security attributes and a null name; the result is checked.
     let io_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
         Ok(event) => event,
         Err(error) => {
             eprintln!("warning: Cloud Files watcher I/O event failed: {error}");
+            // SAFETY: both handles were opened above and are owned only here, so each closes once.
             unsafe {
                 let _ = CloseHandle(stop_event);
                 let _ = CloseHandle(handle);
@@ -885,6 +916,7 @@ fn start_dir_watcher(root: PathBuf, sender: mpsc::UnboundedSender<PathBuf>) -> O
         }),
         Err(error) => {
             eprintln!("warning: failed to spawn Cloud Files directory watcher: {error}");
+            // SAFETY: the spawn failed, so no thread holds these handles and each closes once here.
             unsafe {
                 let _ = CloseHandle(io_event);
                 let _ = CloseHandle(stop_event);
@@ -913,12 +945,17 @@ fn watch_dir_loop(
         | FILE_NOTIFY_CHANGE_CREATION;
     let mut buffer = vec![0u32; WATCH_BUFFER_WORDS];
     loop {
+        // SAFETY: `DirWatcher` closes these handles only after this thread has joined.
         if unsafe { WaitForMultipleObjects(&[stop_event], false, 0) } == WAIT_OBJECT_0 {
             break;
         }
+        // SAFETY: `DirWatcher` closes these handles only after this thread has joined.
         let _ = unsafe { ResetEvent(io_event) };
+        // SAFETY: OVERLAPPED holds integers, a union and a handle; zero is a valid value of each.
         let mut overlapped: OVERLAPPED = unsafe { zeroed() };
         overlapped.hEvent = io_event;
+        // SAFETY: `buffer` and `overlapped` outlive the request: each path below waits for it to
+        // complete, or cancels it and waits, before they are reused or dropped.
         let submit = unsafe {
             ReadDirectoryChangesW(
                 handle,
@@ -945,15 +982,19 @@ fn watch_dir_loop(
                     continue;
                 }
                 eprintln!("warning: Cloud Files directory watch error: {error}");
+                // SAFETY: `DirWatcher` closes `stop_event` only after this thread joins.
                 if unsafe { WaitForMultipleObjects(&[stop_event], false, 500) } == WAIT_OBJECT_0 {
                     break;
                 }
                 continue;
             }
         }
+        // SAFETY: `DirWatcher` closes these handles only after this thread has joined.
         let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
         if wait == WAIT_OBJECT_0 {
             let mut drained = 0u32;
+            // SAFETY: waiting on the cancelled request keeps `buffer` and
+            // `overlapped` alive until the kernel stops using them.
             unsafe {
                 let _ = CancelIoEx(handle, Some(&overlapped));
                 let _ = GetOverlappedResult(handle, &overlapped, &mut drained, true);
@@ -962,6 +1003,8 @@ fn watch_dir_loop(
         }
         if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
             let mut drained = 0u32;
+            // SAFETY: waiting on the cancelled request keeps `buffer` and
+            // `overlapped` alive until the kernel stops using them.
             unsafe {
                 let _ = CancelIoEx(handle, Some(&overlapped));
                 let _ = GetOverlappedResult(handle, &overlapped, &mut drained, true);
@@ -969,6 +1012,7 @@ fn watch_dir_loop(
             break;
         }
         let mut returned = 0u32;
+        // SAFETY: the event fired, so the request on `overlapped` is done and its result is ready.
         let completed = unsafe { GetOverlappedResult(handle, &overlapped, &mut returned, false) };
         match completed {
             Ok(()) => {
@@ -980,6 +1024,8 @@ fn watch_dir_loop(
                     continue;
                 }
                 let byte_len = (returned as usize).min(buffer.len() * size_of::<u32>());
+                // SAFETY: `byte_len` is clamped to the byte size of `buffer`,
+                // which the completed read filled.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
                 for path in parse_dir_events(&root, bytes) {
@@ -999,6 +1045,7 @@ fn watch_dir_loop(
                     continue;
                 }
                 eprintln!("warning: Cloud Files directory watch completion error: {error}");
+                // SAFETY: `DirWatcher` closes `stop_event` only after this thread joins.
                 if unsafe { WaitForMultipleObjects(&[stop_event], false, 500) } == WAIT_OBJECT_0 {
                     break;
                 }
@@ -1012,6 +1059,8 @@ fn parse_dir_events(root: &Path, bytes: &[u8]) -> Vec<PathBuf> {
     let mut offset = 0usize;
     let name_field = offset_of!(FILE_NOTIFY_INFORMATION, FileName);
     while offset.saturating_add(size_of::<FILE_NOTIFY_INFORMATION>()) <= bytes.len() {
+        // SAFETY: the loop condition keeps a whole FILE_NOTIFY_INFORMATION inside `bytes`;
+        // read_unaligned needs no alignment.
         let info = unsafe {
             std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<FILE_NOTIFY_INFORMATION>())
         };
@@ -1189,6 +1238,8 @@ fn create_one_placeholder(
 ) {
     let wide_name = encode_wide(item.entry.name.as_ref());
     let mut info = [build_placeholder_info(item, &wide_name, read_only)];
+    // SAFETY: `dir_wide` is NUL-terminated, and `info` points into `wide_name` and `item.identity`,
+    // which outlive this synchronous call.
     if let Err(error) = unsafe {
         CfCreatePlaceholders(
             PCWSTR(dir_wide.as_ptr()),
@@ -1251,6 +1302,8 @@ async fn update_remote_placeholder(state: &ProviderState, path: &Path, item: &Pr
         return;
     }
     let fs_meta = placeholder_fs_metadata(&item.entry, state.backend.is_read_only());
+    // SAFETY: `file` keeps `handle` open across the call, and `fs_meta` and the identity are
+    // borrowed locals.
     if let Err(error) = unsafe {
         CfUpdatePlaceholder(
             handle,
@@ -1409,6 +1462,7 @@ fn finalize_pinned_meta(
     };
     let mut fs_meta = placeholder_fs_metadata(&meta_entry, read_only);
     fs_meta.BasicInfo.FileAttributes |= FILE_ATTRIBUTE_PINNED.0;
+    // SAFETY: the caller keeps `handle` open, and `fs_meta` and `identity` outlive the call.
     if let Err(error) = unsafe {
         CfUpdatePlaceholder(
             handle,
@@ -1779,6 +1833,7 @@ fn remove_stale_entry(state: &ProviderState, path: &Path, expect_dir: bool) -> b
     } else {
         FILE_FLAG_OPEN_REPARSE_POINT
     };
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call, and the result is checked.
     let Ok(handle) = (unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -1793,6 +1848,7 @@ fn remove_stale_entry(state: &ProviderState, path: &Path, expect_dir: bool) -> b
         return false;
     };
     let Some(file_id) = read_file_id(handle) else {
+        // SAFETY: `handle` was opened above and no guard owns it yet, so this is its only close.
         unsafe {
             let _ = CloseHandle(handle);
         }
@@ -1816,6 +1872,7 @@ fn remove_stale_entry(state: &ProviderState, path: &Path, expect_dir: bool) -> b
     let info = FILE_DISPOSITION_INFO {
         DeleteFile: u8::from(true),
     };
+    // SAFETY: `_guard` keeps `handle` open, and the pointer and size describe the local `info`.
     unsafe {
         SetFileInformationByHandle(
             handle,
@@ -2021,7 +2078,10 @@ fn scan_dirty_files(root: &Path) -> (HashSet<PathBuf>, Vec<PathBuf>, bool) {
 fn enumerate_on_disk(dir: &Path) -> Result<DiskListing, std::io::Error> {
     let pattern = dir.join("*");
     let wide = encode_wide(pattern.as_os_str());
+    // SAFETY: WIN32_FIND_DATAW holds only integers, FILETIMEs and u16 arrays; zero is valid.
     let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
+    // SAFETY: `wide` is a NUL-terminated pattern and `data` is the WIN32_FIND_DATAW that
+    // FindExInfoBasic fills; both outlive the call.
     let handle = unsafe {
         FindFirstFileExW(
             PCWSTR(wide.as_ptr()),
@@ -2066,6 +2126,7 @@ fn enumerate_on_disk(dir: &Path) -> Result<DiskListing, std::io::Error> {
             } else {
                 let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
                 let (populated_dir, is_regular_dir) = if is_dir {
+                    // SAFETY: the call only reads the two integers it is passed.
                     let ph_state = unsafe {
                         CfGetPlaceholderStateFromAttributeTag(
                             data.dwFileAttributes,
@@ -2086,6 +2147,7 @@ fn enumerate_on_disk(dir: &Path) -> Result<DiskListing, std::io::Error> {
                 });
             }
         }
+        // SAFETY: `_guard` keeps the search handle open and `data` is a live WIN32_FIND_DATAW.
         match unsafe { FindNextFileW(handle, &mut data) } {
             Ok(()) => {}
             Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
@@ -2139,10 +2201,14 @@ fn build_placeholder_info(
     }
 }
 
+// SAFETY: only Cloud Files calls this, with `info` valid for the call and the context
+// pointer that `SyncRootGuard` keeps alive until a successful disconnect.
 unsafe extern "system" fn on_fetch_placeholders(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` is valid for this callback, and its context `ProviderState` is only shared and
+    // stays alive until a successful disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -2184,10 +2250,13 @@ unsafe extern "system" fn on_fetch_placeholders(
     });
 }
 
+// SAFETY: only Cloud Files calls this, with `info` and the FETCH_DATA `params` valid for the call.
 unsafe extern "system" fn on_fetch_data(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` and `params` are valid for this callback, `params` holds the FetchData
+    // variant, and the shared context stays alive until a successful disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -2302,10 +2371,12 @@ unsafe extern "system" fn on_fetch_data(
     });
 }
 
+// SAFETY: only Cloud Files calls this, with `info` valid for the call.
 unsafe extern "system" fn on_cancel_fetch(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` is valid for this callback and its shared context lives until disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -2316,10 +2387,13 @@ unsafe extern "system" fn on_cancel_fetch(
     });
 }
 
+// SAFETY: only Cloud Files calls this, with `info` and NOTIFY_DELETE `params` valid for the call.
 unsafe extern "system" fn on_notify_delete(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` and `params` are valid for this callback, `params` holds the Delete
+    // variant, and the shared context stays alive until a successful disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -2486,10 +2560,12 @@ unsafe extern "system" fn on_notify_delete(
     });
 }
 
+// SAFETY: only Cloud Files calls this, with `info` valid for the call.
 unsafe extern "system" fn on_delete_complete(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` is valid for this callback and its shared context lives until disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -2701,10 +2777,13 @@ async fn reconcile_delete(state: &ProviderState, key: &str) -> bool {
     }
 }
 
+// SAFETY: only Cloud Files calls this, with `info` and NOTIFY_RENAME `params` valid for the call.
 unsafe extern "system" fn on_notify_rename(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` and `params` are valid for this callback, `params` holds the Rename
+    // variant, and the shared context stays alive until a successful disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -2995,10 +3074,12 @@ unsafe extern "system" fn on_notify_rename(
     });
 }
 
+// SAFETY: only Cloud Files calls this, with `info` valid for the call.
 unsafe extern "system" fn on_rename_complete(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` is valid for this callback and its shared context lives until disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -3105,6 +3186,7 @@ fn probe_file_id(path: &Path) -> Result<Option<i64>, std::io::Error> {
 
 fn probe_entry_id(path: &Path) -> Result<Option<i64>, std::io::Error> {
     let wide = encode_wide(path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call, and the result is checked.
     let handle = match unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -3649,10 +3731,13 @@ async fn reconcile_source(state: &ProviderState, key: &str, rebind: &PendingRebi
     }
 }
 
+// SAFETY: only Cloud Files calls it, with `info` and CLOSE_COMPLETION `params` valid for the call.
 unsafe extern "system" fn on_close_file(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
+    // SAFETY: `info` and `params` are valid for this callback, `params` holds the CloseCompletion
+    // variant, and the shared context stays alive until a successful disconnect.
     let _ = std::panic::catch_unwind(|| unsafe {
         let Some(state) = callback_state(info) else {
             return;
@@ -4293,6 +4378,7 @@ fn advance_dirty_tag(
     already_placeholder: bool,
 ) -> bool {
     let wide = encode_wide(local_path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call, and the result is checked.
     let Ok(handle) = (unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -4311,6 +4397,7 @@ fn advance_dirty_tag(
         return false;
     }
     let result = if already_placeholder {
+        // SAFETY: `_guard` keeps `handle` open across the call and `identity` is a borrowed slice.
         unsafe {
             CfUpdatePlaceholder(
                 handle,
@@ -4324,6 +4411,7 @@ fn advance_dirty_tag(
             )
         }
     } else {
+        // SAFETY: `_guard` keeps `handle` open across the call and `identity` is a borrowed slice.
         unsafe {
             CfConvertToPlaceholder(
                 handle,
@@ -4375,6 +4463,8 @@ fn mark_synced_unchanged(
     let mut expected_usn = snapshot.usn;
     let usn_guard = (snapshot.usn != 0).then_some(&mut expected_usn as *mut i64);
     let result = if already_placeholder {
+        // SAFETY: `file` keeps `handle` open, and `identity` and the `expected_usn` that
+        // `usn_guard` points to outlive the call.
         unsafe {
             CfUpdatePlaceholder(
                 handle,
@@ -4388,6 +4478,8 @@ fn mark_synced_unchanged(
             )
         }
     } else {
+        // SAFETY: `file` keeps `handle` open, and `identity` and the `expected_usn` that
+        // `usn_guard` points to outlive the call.
         unsafe {
             CfConvertToPlaceholder(
                 handle,
@@ -4412,6 +4504,7 @@ fn update_handle_identity(
     } else {
         CF_UPDATE_FLAG_NONE
     };
+    // SAFETY: the caller keeps `handle` open across the call and `identity` is a borrowed slice.
     unsafe {
         CfUpdatePlaceholder(
             handle,
@@ -4428,7 +4521,9 @@ fn update_handle_identity(
 }
 
 fn read_file_id(handle: HANDLE) -> Option<i64> {
+    // SAFETY: BY_HANDLE_FILE_INFORMATION holds only integers and FILETIMEs; zero is valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // SAFETY: the caller keeps `handle` open and `info` is a live, writable struct of this type.
     let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
     ok.ok()
         .map(|()| ((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)) as i64)
@@ -4437,6 +4532,8 @@ fn read_file_id(handle: HANDLE) -> Option<i64> {
 fn read_file_usn(handle: HANDLE) -> i64 {
     let mut buffer = [0u64; 128];
     let mut returned = 0u32;
+    // SAFETY: the output pointer and length describe `buffer`, which outlives this synchronous
+    // call, and no input buffer is passed.
     let ok = unsafe {
         DeviceIoControl(
             handle,
@@ -4452,26 +4549,35 @@ fn read_file_usn(handle: HANDLE) -> i64 {
     if ok.is_err() || (returned as usize) < size_of::<USN_RECORD_V2>() {
         return 0;
     }
+    // SAFETY: the u64 buffer is 8-byte aligned and larger than USN_RECORD_V2, and the call wrote at
+    // least that many bytes.
     let record = unsafe { &*(buffer.as_ptr().cast::<USN_RECORD_V2>()) };
     record.Usn
 }
 
+// SAFETY: callers pass the `info` of a running callback, and the reference must not outlive it.
 unsafe fn callback_state<'a>(info: *const CF_CALLBACK_INFO) -> Option<&'a ProviderState> {
     if info.is_null() {
         return None;
     }
+    // SAFETY: `info` is non-null, and the caller guarantees it points to a live CF_CALLBACK_INFO.
     let ptr = unsafe { (*info).CallbackContext } as *const ProviderState;
     if ptr.is_null() {
         None
     } else {
+        // SAFETY: the context is the `Arc::into_raw` pointer of a `ProviderState` that lives
+        // until a successful disconnect and is only ever shared.
         Some(unsafe { &*ptr })
     }
 }
 
+// SAFETY: callers pass the `info` of a running callback, whose identity buffer lives until return.
 unsafe fn decode_identity(info: &CF_CALLBACK_INFO) -> Result<FileIdentity, CliError> {
     if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
         return Err(CliError::usage("empty Cloud Files identity"));
     }
+    // SAFETY: Cloud Files keeps `FileIdentityLength` bytes at the non-null `FileIdentity` valid
+    // for the whole callback.
     let slice = unsafe {
         std::slice::from_raw_parts(
             info.FileIdentity.cast::<u8>(),
@@ -4481,27 +4587,35 @@ unsafe fn decode_identity(info: &CF_CALLBACK_INFO) -> Result<FileIdentity, CliEr
     FileIdentity::decode(slice)
 }
 
+// SAFETY: callers pass the `info` of a running callback, as `decode_identity` and `full_path` need.
 unsafe fn relative_dir(state: &ProviderState, info: &CF_CALLBACK_INFO) -> String {
+    // SAFETY: the caller's contract on `info` is the one `decode_identity` needs.
     if let Ok(id) = unsafe { decode_identity(info) } {
         let base = state.backend.prefix();
         if let Some(rest) = id.key.strip_prefix(base) {
             return rest.trim_matches('/').to_string();
         }
     }
+    // SAFETY: the caller's contract on `info` is the one `full_path` needs.
     let path = unsafe { full_path(info) };
     relative_to_root(&state.sync_root, &path).unwrap_or_default()
 }
 
+// SAFETY: callers pass the `info` of a running callback, whose path strings live until return.
 unsafe fn full_path(info: &CF_CALLBACK_INFO) -> PathBuf {
+    // SAFETY: `VolumeDosName` is null or a NUL-terminated string that lives for the callback.
     let volume = unsafe { read_pcwstr(info.VolumeDosName) };
+    // SAFETY: `NormalizedPath` is null or a NUL-terminated string that lives for the callback.
     let normalized = unsafe { read_pcwstr(info.NormalizedPath) };
     PathBuf::from(format!("{volume}{normalized}"))
 }
 
+// SAFETY: callers pass null or a NUL-terminated UTF-16 string that lives across the call.
 unsafe fn read_pcwstr(ptr: PCWSTR) -> String {
     if ptr.0.is_null() {
         return String::new();
     }
+    // SAFETY: `ptr` is non-null, and the caller guarantees it is NUL-terminated and alive.
     unsafe { ptr.to_string() }.unwrap_or_default()
 }
 
@@ -4521,6 +4635,8 @@ fn param_size<T>() -> u32 {
     (offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + size_of::<T>()) as u32
 }
 
+// SAFETY: callers pass the `info` of a running FETCH_PLACEHOLDERS callback and entries whose
+// name and identity buffers outlive the call.
 unsafe fn complete_placeholders(
     info: &CF_CALLBACK_INFO,
     entries: &mut [CF_PLACEHOLDER_CREATE_INFO],
@@ -4549,6 +4665,7 @@ unsafe fn complete_placeholders(
             },
         },
     };
+    // SAFETY: `header`, `parameters` and `entries` with its buffers outlive this synchronous call.
     if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
         eprintln!("warning: CfExecute(TRANSFER_PLACEHOLDERS) failed: {error}");
         return false;
@@ -4556,6 +4673,7 @@ unsafe fn complete_placeholders(
     status == STATUS_SUCCESS
 }
 
+// SAFETY: callers pass the `info` of a running FETCH_DATA callback.
 unsafe fn transfer_chunk(
     info: &CF_CALLBACK_INFO,
     data: &[u8],
@@ -4580,6 +4698,7 @@ unsafe fn transfer_chunk(
             },
         },
     };
+    // SAFETY: `header`, `parameters` and the borrowed `data` live until CfExecute returns.
     if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
         eprintln!("warning: CfExecute(TRANSFER_DATA) failed: {error}");
         return false;
@@ -4587,6 +4706,7 @@ unsafe fn transfer_chunk(
     true
 }
 
+// SAFETY: callers pass the `info` of a running callback of the kind that `kind` acknowledges.
 unsafe fn ack_operation(info: &CF_CALLBACK_INFO, kind: AckKind, status: NTSTATUS) -> bool {
     let (op_type, size, anonymous, label) = match kind {
         AckKind::Delete => (
@@ -4617,6 +4737,7 @@ unsafe fn ack_operation(info: &CF_CALLBACK_INFO, kind: AckKind, status: NTSTATUS
         ParamSize: size,
         Anonymous: anonymous,
     };
+    // SAFETY: `header` and `parameters` are locals that live until CfExecute returns.
     if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
         eprintln!("warning: CfExecute({label}) failed: {error}");
         return false;
@@ -4624,11 +4745,15 @@ unsafe fn ack_operation(info: &CF_CALLBACK_INFO, kind: AckKind, status: NTSTATUS
     true
 }
 
+// SAFETY: callers pass the `info` of a running NOTIFY_DELETE callback.
 unsafe fn ack_delete(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
+    // SAFETY: the caller's contract is the one `ack_operation` needs for a delete.
     unsafe { ack_operation(info, AckKind::Delete, status) }
 }
 
+// SAFETY: callers pass the `info` of a running NOTIFY_RENAME callback.
 unsafe fn ack_rename(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
+    // SAFETY: the caller's contract is the one `ack_operation` needs for a rename.
     unsafe { ack_operation(info, AckKind::Rename, status) }
 }
 
@@ -4638,6 +4763,8 @@ fn probe_sync_root(root_wide: &[u16], expected: &[u8]) -> Result<RootProbe, CliE
     let mut buffer = vec![0u64; words];
     let capacity = buffer.len() * size_of::<u64>();
     let mut returned = 0u32;
+    // SAFETY: `root_wide` is NUL-terminated, and the pointer and capacity describe `buffer`, which
+    // outlives the call.
     let status = unsafe {
         CfGetSyncRootInfoByPath(
             PCWSTR(root_wide.as_ptr()),
@@ -4673,6 +4800,8 @@ fn probe_sync_root(root_wide: &[u16], expected: &[u8]) -> Result<RootProbe, CliE
             "CfGetSyncRootInfoByPath returned a truncated sync root header",
         )));
     }
+    // SAFETY: `buffer` is 8-byte aligned, longer than the struct and zero where unwritten, and
+    // every field of the struct accepts any bit pattern.
     let info = unsafe { &*(buffer.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>()) };
     let id_len = info.SyncRootIdentityLength as usize;
     if id_offset.saturating_add(id_len) > returned {
@@ -4680,6 +4809,7 @@ fn probe_sync_root(root_wide: &[u16], expected: &[u8]) -> Result<RootProbe, CliE
             "CfGetSyncRootInfoByPath returned a truncated sync root identity",
         )));
     }
+    // SAFETY: `id_offset + id_len` is within `returned`, which is clamped to the buffer size.
     let raw =
         unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(id_offset), id_len) };
     if raw == expected {
@@ -4695,6 +4825,7 @@ fn inspect_placeholder(path: &Path) -> Result<PlaceholderKind, std::io::Error> {
 
 fn inspect_placeholder_state(path: &Path) -> Result<(PlaceholderKind, bool), std::io::Error> {
     let wide = encode_wide(path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call, and the result is checked.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -4732,6 +4863,7 @@ fn probe_placeholder_handle(handle: HANDLE) -> Result<(PlaceholderKind, bool), s
     let mut buffer = vec![0u64; words];
     let capacity = buffer.len() * size_of::<u64>();
     let mut returned = 0u32;
+    // SAFETY: the caller keeps `handle` open, and the pointer and capacity describe `buffer`.
     let status = unsafe {
         CfGetPlaceholderInfo(
             handle,
@@ -4754,9 +4886,12 @@ fn probe_placeholder_handle(handle: HANDLE) -> Result<(PlaceholderKind, bool), s
     }
     let id_offset = offset_of!(CF_PLACEHOLDER_STANDARD_INFO, FileIdentity);
     let returned = (returned as usize).min(capacity);
+    // SAFETY: `buffer` is 8-byte aligned, longer than the struct and zero where unwritten, and
+    // every field of the struct accepts any bit pattern.
     let info = unsafe { &*(buffer.as_ptr().cast::<CF_PLACEHOLDER_STANDARD_INFO>()) };
     let id_len = info.FileIdentityLength as usize;
     let identity = if returned >= id_offset.saturating_add(id_len) && id_len > 0 {
+        // SAFETY: `id_offset + id_len` is within `returned`, which is clamped to the buffer size.
         let raw = unsafe {
             std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(id_offset), id_len)
         };
@@ -4764,7 +4899,9 @@ fn probe_placeholder_handle(handle: HANDLE) -> Result<(PlaceholderKind, bool), s
     } else {
         None
     };
+    // SAFETY: BY_HANDLE_FILE_INFORMATION holds only integers and FILETIMEs; zero is valid.
     let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // SAFETY: the caller keeps `handle` open and `file_info` is a live struct of this type.
     let attr_pinned = unsafe { GetFileInformationByHandle(handle, &mut file_info) }.is_ok()
         && (file_info.dwFileAttributes & FILE_ATTRIBUTE_PINNED.0) != 0;
     let pinned = info.PinState == CF_PIN_STATE_PINNED || attr_pinned;
@@ -4817,6 +4954,7 @@ fn provider_guid(remote_id: &str, sync_root: &Path) -> GUID {
 }
 
 fn set_readonly_wide(wide: &[u16], read_only: bool) {
+    // SAFETY: every caller passes `wide` from `encode_wide`, so it is a NUL-terminated path.
     let current = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if current == INVALID_FILE_ATTRIBUTES || (current & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
         return;
@@ -4830,6 +4968,7 @@ fn set_readonly_wide(wide: &[u16], read_only: bool) {
     } else {
         current & !FILE_ATTRIBUTE_READONLY.0
     };
+    // SAFETY: every caller passes `wide` from `encode_wide`, so it is a NUL-terminated path.
     let _ = unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(next)) };
 }
 
