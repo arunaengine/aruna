@@ -1,0 +1,64 @@
+# Manifest of aruna-fuzz: libFuzzer targets for untrusted decoders, run with cargo fuzz.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+[package]
+name = "aruna-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/arunaengine/aruna"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: cargo fuzz builds it with nightly sanitizer flags, and libFuzzer
+# must not reach the node's workspace or its lockfile.
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1.5.0", features = ["derive"] }
+aruna-kpabe = { path = "../domain/kpabe" }
+libfuzzer-sys = "0.4.13"
+rand = "0.10.5"
+zeroize = "1.9.2"
+
+# Line tables give crash reports file and line numbers.
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "kpabe_ciphertext"
+path = "fuzz_targets/kpabe/ciphertext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kpabe_envelope"
+path = "fuzz_targets/kpabe/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kpabe_parameters"
+path = "fuzz_targets/kpabe/parameters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kpabe_policy"
+path = "fuzz_targets/kpabe/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kpabe_user_key"
+path = "fuzz_targets/kpabe/user_key.rs"
+test = false
+doc = false
+bench = false
