@@ -13,6 +13,15 @@ publish = false
 # One test binary: each one links all of uwe.
 autotests = false
 
+# The root workspace lints, written out because this crate cannot inherit them.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
 # A workspace of its own: uwe-rs turns on `serde_json/preserve_order` and needs Unix, which
 # must not reach the node's workspace.
 [workspace]

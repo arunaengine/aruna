@@ -12,6 +12,9 @@ rust-version.workspace = true
 # Integration tests build as one binary; declare each new tests/ file in tests/main.rs.
 autotests = false
 
+[lints]
+workspace = true
+
 [features]
 # Exposes the shared metadata test fixtures to the node crate's route tests.
 test-hooks = ["aruna-api-metadata/test-hooks", "aruna-api-s3/test-hooks"]
