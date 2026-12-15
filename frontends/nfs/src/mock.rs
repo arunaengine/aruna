@@ -770,6 +770,7 @@ pub fn seeded(cases: u32) -> ProptestConfig {
 }
 
 /// A runtime for property runs, which drive the async engine from synchronous cases.
+#[cfg(test)]
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
