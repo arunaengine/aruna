@@ -546,3 +546,357 @@ tests:
                 less than 10% of its space free for fifteen minutes. Writes and
                 database compaction fail when it fills. Free space or grow the
                 volume.
+
+  # Node A answers 5.2% of its SMB requests with server errors and node B 4.8%. Node C asks
+  # half of its clients to retry later, and node D fails every request at 5 per minute.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_smb_requests_total{instance="node-a:3002",command="read",status="success"}'
+        values: "0+569x30"
+      - series: 'aruna_smb_requests_total{instance="node-a:3002",command="read",status="server_error"}'
+        values: "0+31x30"
+      - series: 'aruna_smb_requests_total{instance="node-b:3002",command="read",status="success"}'
+        values: "0+571x30"
+      - series: 'aruna_smb_requests_total{instance="node-b:3002",command="write",status="server_error"}'
+        values: "0+29x30"
+      - series: 'aruna_smb_requests_total{instance="node-c:3002",command="read",status="success"}'
+        values: "0+300x30"
+      - series: 'aruna_smb_requests_total{instance="node-c:3002",command="read",status="retry_later"}'
+        values: "0+300x30"
+      - series: 'aruna_smb_requests_total{instance="node-d:3002",command="read",status="server_error"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArunaSmbServerErrors
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ArunaSmbServerErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna answers more than 5% of SMB requests with server errors
+              description: >-
+                For ten minutes more than 5% of SMB requests ended in an internal
+                error or a full disk. Check free space, the storage errors and the
+                SMB lines in the node log.
+
+  # Node A fails 5.2% of its COMPOUNDs, although only 1.0% of its operations, and node B
+  # 4.8%. Node C asks half of its clients to retry later, and node D fails 5 per minute.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_nfs_compound_duration_seconds_count{instance="node-a:3002"}'
+        values: "0+600x30"
+      - series: 'aruna_nfs_operations_total{instance="node-a:3002",operation="sequence",status="success"}'
+        values: "0+600x30"
+      - series: 'aruna_nfs_operations_total{instance="node-a:3002",operation="putfh",status="success"}'
+        values: "0+600x30"
+      - series: 'aruna_nfs_operations_total{instance="node-a:3002",operation="getattr",status="success"}'
+        values: "0+1769x30"
+      - series: 'aruna_nfs_operations_total{instance="node-a:3002",operation="write",status="server_error"}'
+        values: "0+31x30"
+      - series: 'aruna_nfs_compound_duration_seconds_count{instance="node-b:3002"}'
+        values: "0+600x30"
+      - series: 'aruna_nfs_operations_total{instance="node-b:3002",operation="write",status="server_error"}'
+        values: "0+29x30"
+      - series: 'aruna_nfs_compound_duration_seconds_count{instance="node-c:3002"}'
+        values: "0+600x30"
+      - series: 'aruna_nfs_operations_total{instance="node-c:3002",operation="sequence",status="retry_later"}'
+        values: "0+300x30"
+      - series: 'aruna_nfs_compound_duration_seconds_count{instance="node-d:3002"}'
+        values: "0+5x30"
+      - series: 'aruna_nfs_operations_total{instance="node-d:3002",operation="write",status="server_error"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArunaNfsServerErrors
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ArunaNfsServerErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna answers more than 5% of NFS requests with server errors
+              description: >-
+                For ten minutes more than 5% of NFS COMPOUND requests ended in a
+                server fault, an I/O error, a full volume or exhausted resources.
+                Check free space, the storage errors and the NFS lines in the node
+                log.
+
+  # Node A fails 13 SMB logons a minute, 7 on bad credentials and 6 closed; node B fails 11.
+  # A rate that starts at zero reaches its full value at 5m, so the alert fires at 15m.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_smb_sessions_total{instance="node-a:3002",outcome="bad_credentials"}'
+        values: "0+7x30"
+      - series: 'aruna_smb_sessions_total{instance="node-a:3002",outcome="closed"}'
+        values: "0+6x30"
+      - series: 'aruna_smb_sessions_total{instance="node-b:3002",outcome="bad_credentials"}'
+        values: "0+6x30"
+      - series: 'aruna_smb_sessions_total{instance="node-b:3002",outcome="closed"}'
+        values: "0+5x30"
+      - series: 'aruna_smb_sessions_total{instance="node-b:3002",outcome="opened"}'
+        values: "0+100x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ArunaSmbLogonFailures
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ArunaSmbLogonFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna keeps refusing SMB logons
+              description: >-
+                For ten minutes more than 0.2 SMB session setups per second failed on
+                bad credentials or were closed, mostly by the handshake rate limit.
+                A client guesses passwords or retries a stale one. Check the SMB
+                lines in the node log.
+
+  # Node A answers 2% of SMB reads in 5 to 10 seconds (p99 7.5 s, p95 4.9 s) and node B all
+  # within 5 seconds (p99 4.98 s). Node C is slow on lock, which is left out, and node D on
+  # write at 5 requests per minute, below the floor.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-a:3002",command="read",le="2.5"}'
+        values: "0+0x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-a:3002",command="read",le="5.0"}'
+        values: "0+98x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-a:3002",command="read",le="10.0"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-a:3002",command="read",le="+Inf"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_count{instance="node-a:3002",command="read"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-b:3002",command="read",le="2.5"}'
+        values: "0+0x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-b:3002",command="read",le="5.0"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-b:3002",command="read",le="10.0"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-b:3002",command="read",le="+Inf"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_count{instance="node-b:3002",command="read"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-c:3002",command="lock",le="5.0"}'
+        values: "0+0x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-c:3002",command="lock",le="10.0"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-c:3002",command="lock",le="+Inf"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_count{instance="node-c:3002",command="lock"}'
+        values: "0+100x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-d:3002",command="write",le="5.0"}'
+        values: "0+0x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-d:3002",command="write",le="10.0"}'
+        values: "0+5x30"
+      - series: 'aruna_smb_request_duration_seconds_bucket{instance="node-d:3002",command="write",le="+Inf"}'
+        values: "0+5x30"
+      - series: 'aruna_smb_request_duration_seconds_count{instance="node-d:3002",command="write"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArunaSmbRequestsSlow
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: ArunaSmbRequestsSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+              command: read
+            exp_annotations:
+              summary: Aruna SMB requests are slow
+              description: >-
+                The 99th percentile of SMB read requests stayed
+                above 5 seconds for fifteen minutes. Check the storage errors, free
+                space and, for files held on other nodes, peer reachability.
+
+  # Node A answers 2% of its COMPOUNDs in 5 to 10 seconds (p99 7.5 s) and node B all within
+  # 5 seconds (p99 4.98 s). Node C is slow at 5 COMPOUNDs per minute, below the floor.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-a:3002",le="2.5"}'
+        values: "0+0x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-a:3002",le="5.0"}'
+        values: "0+98x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-a:3002",le="10.0"}'
+        values: "0+100x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-a:3002",le="+Inf"}'
+        values: "0+100x30"
+      - series: 'aruna_nfs_compound_duration_seconds_count{instance="node-a:3002"}'
+        values: "0+100x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-b:3002",le="2.5"}'
+        values: "0+0x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-b:3002",le="5.0"}'
+        values: "0+100x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-b:3002",le="10.0"}'
+        values: "0+100x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-b:3002",le="+Inf"}'
+        values: "0+100x30"
+      - series: 'aruna_nfs_compound_duration_seconds_count{instance="node-b:3002"}'
+        values: "0+100x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-c:3002",le="5.0"}'
+        values: "0+0x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-c:3002",le="10.0"}'
+        values: "0+5x30"
+      - series: 'aruna_nfs_compound_duration_seconds_bucket{instance="node-c:3002",le="+Inf"}'
+        values: "0+5x30"
+      - series: 'aruna_nfs_compound_duration_seconds_count{instance="node-c:3002"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArunaNfsRequestsSlow
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: ArunaNfsRequestsSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna NFS requests are slow
+              description: >-
+                The 99th percentile of NFS COMPOUND requests stayed above 5 seconds
+                for fifteen minutes. Check the storage errors, free space and, for
+                files held on other nodes, peer reachability.
+
+  # Node A refuses 7 NFS sessions a minute and node B 5; the full rate shows from 5m.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_nfs_sessions_total{instance="node-a:3002",outcome="refused"}'
+        values: "0+7x30"
+      - series: 'aruna_nfs_sessions_total{instance="node-b:3002",outcome="refused"}'
+        values: "0+5x30"
+      - series: 'aruna_nfs_sessions_total{instance="node-b:3002",outcome="created"}'
+        values: "0+100x30"
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: ArunaNfsSessionsRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: ArunaNfsSessionsRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna keeps refusing NFS sessions
+              description: >-
+                For fifteen minutes more than 0.1 NFS CREATE_SESSION requests per
+                second were refused, so a client keeps failing to open a session.
+                Check the NFS lines in the node log and the mount options of the
+                client.
+
+  # Node A refuses 13 untrusted peer streams a minute over two protocols and node B 11; the
+  # full rate shows from 5m.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_peer_inbound_streams_total{instance="node-a:3002",protocol="metadata",outcome="refused_untrusted"}'
+        values: "0+7x30"
+      - series: 'aruna_peer_inbound_streams_total{instance="node-a:3002",protocol="job_control",outcome="refused_untrusted"}'
+        values: "0+6x30"
+      - series: 'aruna_peer_inbound_streams_total{instance="node-b:3002",protocol="metadata",outcome="refused_untrusted"}'
+        values: "0+11x30"
+      - series: 'aruna_peer_inbound_streams_total{instance="node-b:3002",protocol="metadata",outcome="admitted"}'
+        values: "0+1000x30"
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: ArunaPeerUntrusted
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: ArunaPeerUntrusted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna keeps refusing streams of untrusted peers
+              description: >-
+                For fifteen minutes more than 0.2 inbound peer streams per second
+                were refused because the peer is no admitted realm member or its kind
+                may not use the protocol. A node removed from the realm may still
+                run. Find the peer in the node log.
+
+  # Node A refuses 61 device streams a minute over two protocols and node B 59; the full
+  # rate shows from 5m.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_peer_inbound_streams_total{instance="node-a:3002",protocol="bao",outcome="refused_device"}'
+        values: "0+31x40"
+      - series: 'aruna_peer_inbound_streams_total{instance="node-a:3002",protocol="metadata",outcome="refused_device"}'
+        values: "0+30x40"
+      - series: 'aruna_peer_inbound_streams_total{instance="node-b:3002",protocol="bao",outcome="refused_device"}'
+        values: "0+59x40"
+    alert_rule_test:
+      - eval_time: 34m
+        alertname: ArunaDeviceRefused
+        exp_alerts: []
+      - eval_time: 36m
+        alertname: ArunaDeviceRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna keeps refusing a user device over its limit
+              description: >-
+                For thirty minutes more than one inbound stream per second from user
+                devices was refused because a device is over its realm limit. Find
+                the device in the node log and check its client.
+
+  # Node A finds its handshake slots full once a minute. Node B does so five times in one
+  # minute only, and node C only times out.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_peer_handshake_failures_total{instance="node-a:3002",reason="limit"}'
+        values: "0+1x30"
+      - series: 'aruna_peer_handshake_failures_total{instance="node-b:3002",reason="limit"}'
+        values: "0 0 5+0x28"
+      - series: 'aruna_peer_handshake_failures_total{instance="node-c:3002",reason="timeout"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArunaPeerHandshakeLimit
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ArunaPeerHandshakeLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna peer handshake slots are full
+              description: >-
+                For ten minutes inbound peer connections were refused because all
+                handshake slots were taken. Check the node load and the peer lines in
+                the node log for a peer that keeps dialing.
+
+  # Node A times out 31 peer handshakes a minute and node B 29; the full rate shows from 5m.
+  - interval: 1m
+    input_series:
+      - series: 'aruna_peer_handshake_failures_total{instance="node-a:3002",reason="timeout"}'
+        values: "0+31x30"
+      - series: 'aruna_peer_handshake_failures_total{instance="node-b:3002",reason="timeout"}'
+        values: "0+29x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ArunaPeerHandshakeTimeouts
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ArunaPeerHandshakeTimeouts
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node-a:3002
+            exp_annotations:
+              summary: Aruna peer handshakes keep timing out
+              description: >-
+                For ten minutes more than 0.5 inbound peer connections per second
+                timed out before their protocol was known. Check the node load, the
+                network path to the peers and the peer lines in the node log.
