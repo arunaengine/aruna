@@ -434,7 +434,10 @@ fn decode_digest(algorithm: ChecksumAlgorithm, value: &str) -> S3Result<Vec<u8>>
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a str>> {
     // `get` reads only the first value, so a repeated header would leave the others unchecked.
     if headers.get_all(name).iter().nth(1).is_some() {
-        return Err(s3_error!(InvalidRequest, "Repeated checksum header"));
+        return Err(s3_error!(
+            InvalidRequest,
+            "Repeated checksum header: {name}"
+        ));
     }
     headers
         .get(name)
