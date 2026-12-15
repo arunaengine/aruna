@@ -112,6 +112,7 @@ async fn gateway(upstreams: Vec<String>) -> String {
         listen: "127.0.0.1:0".parse().expect("address"),
         trusted_proxy: None,
         host_cache: NonZeroUsize::new(16).expect("non-zero"),
+        metrics: None,
     };
     let gateway = Gateway::new(settings).expect("gateway");
     format!("http://{}", serve(router(gateway)).await)
