@@ -40,3 +40,7 @@ aruna-storage = { workspace = true, features = ["test-hooks"] }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+# cargo fuzz builds every crate with `--cfg fuzzing`, which compiles the `fuzzing` module.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
