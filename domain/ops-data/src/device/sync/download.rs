@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::SYNC_BASE_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
@@ -36,13 +37,15 @@ type DownloadTurn = Result<Next<usize>, IoError>;
 
 /// Why a remote version could not be read; the text is shown on the entry.
 #[derive(Debug, Error, PartialEq)]
-#[error("{0}")]
-pub struct FetchError(String);
-
-impl From<IoError> for FetchError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum FetchError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    Conversion(#[from] ConversionError),
+    #[error(transparent)]
+    Read(#[from] BaoReadError),
+    #[error("the remote version returned no bytes")]
+    NoBytes,
 }
 
 /// Fetches every planned remote version and writes it under its guard. Answers how many
@@ -190,8 +193,7 @@ impl Operation for FetchRemoteOperation {
             self.bucket.clone(),
             self.key.clone(),
             self.version,
-        )
-        .map_err(|error| FetchError(error.to_string()))?;
+        )?;
         let request = BaoReadRequest {
             auth_context: AuthContext {
                 user_id: self.owner,
@@ -216,9 +218,9 @@ impl Operation for FetchRemoteOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Blob>, FetchError> {
         match result.child::<BaoReadOutput, BaoReadError>()? {
             Ok(BaoReadOutput::Stream { blob, .. }) => Ok(Next::Done(blob)),
-            Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => Err(FetchError(
-                "the remote version returned no bytes".to_string(),
-            )),
+            Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
+                Err(FetchError::NoBytes)
+            }
             Err(BaoReadError::Refused(BaoReadRefusal::HeldBy { holder, set_id }))
                 if !self.redirected =>
             {
@@ -236,7 +238,7 @@ impl Operation for FetchRemoteOperation {
             }
             Err(error) => {
                 debug!(key = %self.key, %error, "Could not read the remote version");
-                Err(FetchError(error.to_string()))
+                Err(FetchError::Read(error))
             }
         }
     }
