@@ -15,12 +15,13 @@ use super::screened;
 
 /// IPv4 ranges no tenant may reach, written from the IANA special-purpose registry: this
 /// network, private, shared, loopback, link-local, protocol, documentation, relay, benchmark,
-/// multicast, reserved and broadcast.
-const V4_RANGES: [([u8; 4], u8); 16] = [
+/// multicast, reserved and broadcast, and the Azure platform address.
+const V4_RANGES: [([u8; 4], u8); 17] = [
     ([0, 0, 0, 0], 8),
     ([10, 0, 0, 0], 8),
     ([100, 64, 0, 0], 10),
     ([127, 0, 0, 0], 8),
+    ([168, 63, 129, 16], 32),
     ([169, 254, 0, 0], 16),
     ([172, 16, 0, 0], 12),
     ([192, 0, 0, 0], 24),

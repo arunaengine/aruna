@@ -112,6 +112,9 @@ const DENIED_V4: &[Ipv4Net] = &[
     Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
     Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10),
     Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8),
+    // Public space, but inside every Azure machine it reaches the platform's own agent, DNS
+    // and health service, which a tenant URL must not reach through the node.
+    Ipv4Net::new_assert(Ipv4Addr::new(168, 63, 129, 16), 32),
     Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
     Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
     Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 0, 0), 24),
@@ -188,11 +191,12 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
-    const V4_ROWS: [&str; 16] = [
+    const V4_ROWS: [&str; 17] = [
         "0.0.0.0/8",
         "10.0.0.0/8",
         "100.64.0.0/10",
         "127.0.0.0/8",
+        "168.63.129.16/32",
         "169.254.0.0/16",
         "172.16.0.0/12",
         "192.0.0.0/24",
