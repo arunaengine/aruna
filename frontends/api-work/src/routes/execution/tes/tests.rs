@@ -4,6 +4,7 @@
 
 use super::create::task_target;
 use super::list::TaskFilters;
+use super::spec::{map_execution_spec, resolve_task_group};
 use super::view::{
     TaskDetails, TesView, build_task_log, family_record, project_tags, project_task, tes_state,
 };
@@ -11,9 +12,10 @@ use super::*;
 use crate::jobs::family_report;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
-use aruna_core::structs::execution::job::input::WORKFLOW_RUN_TAG;
+use aruna_core::structs::execution::job::input::{ExecutionSpec, WORKFLOW_RUN_TAG};
 use axum::extract::{ConnectInfo, Path, Query, RawQuery, State};
 use axum::{Extension, Json};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::body::to_bytes;
