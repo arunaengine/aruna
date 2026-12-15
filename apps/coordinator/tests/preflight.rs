@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The offline check sets an environment variable, which edition 2024 makes unsafe.
+#![allow(unsafe_code)]
+
 use aruna_workflow_contract::preflight::{
     NodeKind, Severity, SuggestDirection, WorkflowLanguage, WorkflowSource,
 };
