@@ -829,6 +829,11 @@ jobs:
           cargo test -p aruna-blob -p aruna-config --profile ci-platform --lib --locked
           -- local_fs fs_write::tests portal::tests
 
+      # Windows tests the CLI in the Windows node check; this is the only macOS CLI run.
+      - name: Run the aruna-cli tests on macOS
+        if: runner.os == 'macOS'
+        run: cargo test -p aruna-cli --profile ci-platform --lib --locked
+
   # The node itself must build on Windows; the other platform jobs never compile it there.
   windows-node-check:
     name: Windows node check
