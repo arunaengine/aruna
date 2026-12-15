@@ -2,6 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The Cloud Files API is reachable only through FFI, so this module opts in to unsafe code and
+// keeps a SAFETY comment on every site.
+#![allow(unsafe_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsString, c_void};
 use std::io::{Read, Seek, SeekFrom, Write};

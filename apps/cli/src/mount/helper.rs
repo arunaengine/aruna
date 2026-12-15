@@ -2,6 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The macOS NetFS and Windows WNet calls are reachable only through FFI, so this module opts in
+// to unsafe code and keeps a SAFETY comment on every site.
+#![allow(unsafe_code)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
