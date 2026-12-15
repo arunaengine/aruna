@@ -2449,5 +2449,4 @@ pub fn cancel_response() -> Response {
 }
 
 #[cfg(test)]
-#[path = "tes_tests.rs"]
 mod tests;
