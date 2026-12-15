@@ -637,7 +637,7 @@ fn unframe(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(fields)
 }
 
-/// Encodes a ciphertext with generator base points and identity rows, without the size check.
+/// Encodes a ciphertext with generator base points and rows, without the size check.
 fn blank_ciphertext(attributes: &[Attribute]) -> Vec<u8> {
     let mut bytes = header(Kind::Ciphertext as u8, &fixture().0.fingerprint);
     bytes.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
@@ -648,7 +648,7 @@ fn blank_ciphertext(attributes: &[Attribute]) -> Vec<u8> {
         bytes.extend_from_slice(&G2Projective::GENERATOR.to_compressed());
     }
     for _ in 0..3 * attributes.len() {
-        bytes.extend_from_slice(&G1Projective::IDENTITY.to_compressed());
+        bytes.extend_from_slice(&G1Projective::GENERATOR.to_compressed());
     }
     bytes
 }
@@ -661,7 +661,7 @@ fn blank_envelope(ciphertext: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Encodes a key of this policy shape, unchecked, with generator base points and identity rows.
+/// Encodes a key of this policy shape, unchecked, with generator base points and rows.
 fn blank_key(domain: Vec<u8>, epochs: Vec<u64>, alternatives: Vec<Attribute>) -> Vec<u8> {
     let rows = 1 + epochs.len() + alternatives.len();
     let key = UserKey {
@@ -671,7 +671,7 @@ fn blank_key(domain: Vec<u8>, epochs: Vec<u64>, alternatives: Vec<Attribute>) ->
             alternatives,
         },
         base: Zeroizing::new([G2Projective::GENERATOR; 3]),
-        rows: Zeroizing::new(vec![[G1Projective::IDENTITY; 3]; rows]),
+        rows: Zeroizing::new(vec![[G1Projective::GENERATOR; 3]; rows]),
         fingerprint: fixture().0.fingerprint,
     };
     encode_key(&key).unwrap().to_vec()
@@ -902,6 +902,28 @@ fn selected_rows_bind() {
         let opened = open(parameters, &sample.key, &envelope, CONTEXT);
         assert!(opened.is_err(), "point at byte {start}");
     }
+}
+
+#[test]
+fn full_key_opens() {
+    // A key at the row limit selects its last epoch, `u64::MAX`, and its last scope.
+    let (parameters, master) = fixture();
+    let mut rng = StdRng::from_seed([4; 32]);
+    let mut admitted = epochs(MAX_EPOCHS - 1);
+    admitted.push(u64::MAX);
+    let scopes = writes(MAX_ROWS - 1 - MAX_EPOCHS);
+    let policy = Policy::new(b"bucket", &admitted, &scopes).unwrap();
+    let key = issue(parameters, master, &policy, &mut rng).unwrap();
+    assert_eq!(key.rows.len(), MAX_ROWS);
+    let last = scopes.last().unwrap().clone();
+    let facts = [
+        Attribute::Domain(b"bucket".to_vec()),
+        Attribute::Epoch(u64::MAX),
+        last,
+    ];
+    let envelope = seal(parameters, &facts, &OBJECT, CONTEXT, &mut rng).unwrap();
+    let opened = open(parameters, &key, &envelope, CONTEXT).unwrap();
+    assert_eq!(opened.as_bytes(), &OBJECT);
 }
 
 #[test]
