@@ -92,7 +92,8 @@ fn presigned_token_refused() {
 
 #[test]
 fn legacy_expiry_capped() {
-    // A Signature Version 2 presigned URL lives at most as long as a Version 4 one may.
+    // A Signature Version 2 presigned URL is accepted only within the Version 4 maximum before
+    // it expires.
     let now = 1_800_000_000;
     let cap = u64::from(S3Config::default().presigned_url_max_expires_secs);
     let query = |expires: u64| {
