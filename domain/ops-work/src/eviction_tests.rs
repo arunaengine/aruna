@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_core::calls::ChildOutcome;
+use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
 use ulid::Ulid;
 
@@ -78,6 +79,11 @@ fn check_call(here: NodeId) -> IoCall {
 
 fn evict_call() -> IoCall {
     IoCall::child(EvictOwnerOperation::new(actor(node(1)), user(2)))
+}
+
+/// The retirement of user 2's secrets on node `here`, which removes no device.
+fn retire_call(here: NodeId) -> IoCall {
+    IoCall::child(EvictOwnerOperation::new(actor(here), user(2)).secrets_only())
 }
 
 /// Runs the deactivation of user 2 up to its eviction call.
@@ -195,7 +201,7 @@ fn reactivation_evicts_nothing() {
 #[test]
 fn service_account_anywhere() {
     // An account without devices, such as a service account, changes in one unchanged run on a
-    // server node, without the eviction grant.
+    // server node, without the eviction grant; then only its secrets there are retired.
     let config = status_config(node(5), false);
     let mut operation = StatusEvictOperation::new(config.clone());
     assert_eq!(operation.first(), Ok(Next::Call(check_call(node(5)))));
@@ -203,7 +209,9 @@ fn service_account_anywhere() {
     let turn = operation.next(answer(Ok::<_, EvictionError>(false)));
     assert_eq!(turn, Ok(Next::Call(IoCall::child(whole))));
     let turn = operation.next(answer(Ok::<_, AccountStatusError>(())));
-    assert_eq!(turn, Ok(Next::Done(())));
+    assert_eq!(turn, Ok(Next::Call(retire_call(node(5)))));
+    let retired = answer(Ok::<_, EvictOwnerError>(Vec::new()));
+    assert_eq!(operation.next(retired), Ok(Next::Done(())));
 }
 
 #[test]
@@ -222,16 +230,27 @@ fn revocation_evicts_devices() {
 }
 
 #[test]
-fn deviceless_revocation_unchanged() {
-    // A user without devices loses the tokens on a server node and nothing else happens.
+fn deviceless_revocation_retires() {
+    // A user without devices loses the tokens on a server node, then only its secrets there are
+    // retired; a failed retirement is reported after the cutoff.
     let config = revoke_config(node(5));
     let mut operation = RevokeEvictOperation::new(config.clone());
     assert_eq!(operation.first(), Ok(Next::Call(check_call(node(5)))));
-    let revoke = IoCall::child(RevokeAllOperation::new(config));
+    let revoke = IoCall::child(RevokeAllOperation::new(config.clone()));
     let turn = operation.next(answer(Ok::<_, EvictionError>(false)));
     assert_eq!(turn, Ok(Next::Call(revoke)));
     let turn = operation.next(answer(Ok::<_, RevokeAllError>(())));
-    assert_eq!(turn, Ok(Next::Done(())));
+    assert_eq!(turn, Ok(Next::Call(retire_call(node(5)))));
+    let retired = answer(Ok::<_, EvictOwnerError>(Vec::new()));
+    assert_eq!(operation.next(retired), Ok(Next::Done(())));
+
+    let mut failed = RevokeEvictOperation::new(config);
+    failed.first().unwrap();
+    failed.next(answer(Ok::<_, EvictionError>(false))).unwrap();
+    failed.next(answer(Ok::<_, RevokeAllError>(()))).unwrap();
+    let conflict = || EvictOwnerError::StorageError(StorageError::TransactionConflict);
+    let turn = failed.next(answer(Err::<Vec<NodeId>, _>(conflict())));
+    assert_eq!(turn, Err(EvictionError::Evict(conflict())));
 }
 
 #[test]

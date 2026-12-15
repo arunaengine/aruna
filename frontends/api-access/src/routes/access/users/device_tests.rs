@@ -229,22 +229,26 @@ async fn store_fence(fixture: &Fixture, pending: bool) {
     store(&fixture.state, fence.entry(realm_id).unwrap()).await;
 }
 
-/// A secret of the owner that `device` redeemed, as its enrollment leaves it.
-async fn redeemed_secret(fixture: &Fixture, device: aruna_core::id::NodeId) -> Ulid {
+/// An unused device secret of `owner`, as a mint leaves it.
+async fn mint_secret(state: &Arc<ServerState>, owner: UserId) -> Ulid {
     let enrollment_id = Ulid::generate();
-    let context = fixture.state.get_ctx();
     let record = OnboardingSecretRecord {
         enrollment_id,
         secret_hash: "hash".to_string(),
-        mode: OnboardingMode::User {
-            owner: fixture.owner,
-        },
+        mode: OnboardingMode::User { owner },
         purpose: OnboardingPurpose::NodeEnrollment,
         expires_at: u64::MAX,
         claimed_node_id: None,
     };
     let create = CreateSecretOperation::new(CreateSecretInput { record });
-    drive(create, &context).await.unwrap();
+    drive(create, &state.get_ctx()).await.unwrap();
+    enrollment_id
+}
+
+/// A secret of the owner that `device` redeemed, as its enrollment leaves it.
+async fn redeemed_secret(fixture: &Fixture, device: aruna_core::id::NodeId) -> Ulid {
+    let enrollment_id = mint_secret(&fixture.state, fixture.owner).await;
+    let context = fixture.state.get_ctx();
     let consume = ConsumeSecretOperation::new(ConsumeSecretInput {
         enrollment_id,
         secret_hash: "hash".to_string(),
@@ -263,6 +267,11 @@ async fn secret_stored(state: &Arc<ServerState>, enrollment_id: Ulid) -> bool {
 async fn enrolled(state: &Arc<ServerState>, owner: UserId) -> bool {
     let listed = devices(state, owner).await;
     listed.iter().any(|device| device.status == "enrolled")
+}
+
+async fn pending(state: &Arc<ServerState>, owner: UserId) -> bool {
+    let listed = devices(state, owner).await;
+    listed.iter().any(|device| device.status == "pending")
 }
 
 #[tokio::test]
@@ -514,8 +523,9 @@ fn capacity_answers_503() {
 
 #[tokio::test]
 async fn deactivation_removes_devices() {
-    // Deactivation removes the owner's device and keeps another owner's; reactivation brings
-    // none back. A pending group deletion answers 409 and a repeat completes the change.
+    // Deactivation removes the owner's device and unused secret and keeps another owner's;
+    // reactivation brings none back. A pending group deletion answers 409 with both kept, and a
+    // repeat completes the change.
     let fixture = setup_devices().await;
     store_account(&fixture, fixture.owner).await;
     let status = |active: bool| {
@@ -529,19 +539,21 @@ async fn deactivation_removes_devices() {
     store_fence(&fixture, true).await;
     assert!(matches!(status(false).await, Err(ServerError::Conflict(_))));
     assert!(enrolled(&fixture.state, fixture.owner).await);
+    assert!(pending(&fixture.state, fixture.owner).await);
 
     store_fence(&fixture, false).await;
     assert_eq!(status(false).await.unwrap(), StatusCode::NO_CONTENT);
-    assert!(!enrolled(&fixture.state, fixture.owner).await);
+    assert!(devices(&fixture.state, fixture.owner).await.is_empty());
     assert!(enrolled(&fixture.state, fixture.other).await);
+    assert!(pending(&fixture.state, fixture.other).await);
     assert_eq!(status(true).await.unwrap(), StatusCode::NO_CONTENT);
     assert!(!enrolled(&fixture.state, fixture.owner).await);
 }
 
 #[tokio::test]
 async fn revocation_removes_devices() {
-    // Revoking every token removes the owner's device; a device that publishes distributed
-    // buckets stays and answers 409.
+    // Revoking every token removes the owner's device and unused secret; a device that
+    // publishes distributed buckets stays with its owner's secret and answers 409.
     let fixture = setup_devices().await;
     let revoke = |user: UserId| {
         revoke_user_tokens(
@@ -563,10 +575,45 @@ async fn revocation_removes_devices() {
         Err(ServerError::Conflict(_))
     ));
     assert!(enrolled(&fixture.state, fixture.other).await);
+    assert!(pending(&fixture.state, fixture.other).await);
 
     let response = revoke(fixture.owner).await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert!(!enrolled(&fixture.state, fixture.owner).await);
+    assert!(devices(&fixture.state, fixture.owner).await.is_empty());
+    assert!(pending(&fixture.state, fixture.other).await);
+}
+
+#[tokio::test]
+async fn deviceless_secret_retired() {
+    // A user who holds only an unused enrollment secret loses it on the revocation of every
+    // token and on deactivation, so it enrolls no device afterwards.
+    let fixture = setup_devices().await;
+    let realm_id = fixture.state.get_realm_id();
+    let revoked = UserId::local(Ulid::generate(), realm_id);
+    mint_secret(&fixture.state, revoked).await;
+    let response = revoke_user_tokens(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(auth(fixture.admin)),
+        Path(revoked.to_string()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!pending(&fixture.state, revoked).await);
+
+    let deactivated = UserId::local(Ulid::generate(), realm_id);
+    store_account(&fixture, deactivated).await;
+    mint_secret(&fixture.state, deactivated).await;
+    let status = put_status(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(auth(fixture.admin)),
+        Path(deactivated.to_string()),
+        Json(AccountStatusRequest { active: false }),
+    );
+    assert_eq!(status.await.unwrap(), StatusCode::NO_CONTENT);
+    assert!(!pending(&fixture.state, deactivated).await);
+    assert!(pending(&fixture.state, fixture.owner).await);
 }
 
 #[tokio::test]

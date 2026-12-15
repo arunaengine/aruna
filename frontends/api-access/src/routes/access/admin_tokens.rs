@@ -281,6 +281,9 @@ the caller also needs WRITE on `/{realm}/admin/onboarding`, the grant of
   reaches the other nodes with the realm configuration.
 - Every enrolled device of the user is then removed from the realm, and the enrollment secrets
   they redeemed are retired. The user must enroll each device again.
+- Every other enrollment secret of the user that the serving node holds is retired too, so none
+  of them enrolls a device afterwards. Secrets that another management node minted stay until
+  they expire.
 - The node called serves a user without devices. A user's devices are removed by a management
   node, so for such a user every other node relays the call to one.
 - The account stays active: the user can sign in again and gets new tokens.

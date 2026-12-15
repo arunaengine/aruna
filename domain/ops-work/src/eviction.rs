@@ -1,4 +1,5 @@
-//! Deactivates an account or ends all its tokens, and evicts the devices the user owns.
+//! Deactivates an account or ends all its tokens, evicts the devices the user owns and retires the
+//! user's enrollment secrets on this node.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -45,7 +46,7 @@ type Turn = Result<Next<()>, EvictionError>;
 
 /// Deactivates an account and evicts the devices it owns: the grants, then the cutoff, the
 /// eviction and the status, so a failure leaves an active account that is cut off and a repeat
-/// completes it. An account without devices changes as [`AccountStatusOperation`] alone does.
+/// completes it. An account without devices changes in one run, then loses its secrets here.
 #[derive(Debug, PartialEq)]
 pub struct StatusEvictOperation {
     config: AccountStatusConfig,
@@ -60,6 +61,8 @@ enum StatusStage {
     Cutoff,
     Evict,
     Mark,
+    /// Retires the secrets of a deactivated account without devices.
+    Retire,
 }
 
 impl Operation for StatusEvictOperation {
@@ -79,8 +82,17 @@ impl Operation for StatusEvictOperation {
     fn next(&mut self, result: IoResult) -> Turn {
         match self.stage {
             StatusStage::Check => self.checked(result),
+            StatusStage::Change if !self.config.active => {
+                result.child::<(), AccountStatusError>()??;
+                self.stage = StatusStage::Retire;
+                Ok(retiring(&self.config.actor, self.config.target))
+            }
             StatusStage::Change | StatusStage::Mark => {
                 result.child::<(), AccountStatusError>()??;
+                Ok(Next::Done(()))
+            }
+            StatusStage::Retire => {
+                result.child::<Vec<NodeId>, EvictOwnerError>()??;
                 Ok(Next::Done(()))
             }
             StatusStage::Cutoff => {
@@ -124,8 +136,9 @@ impl StatusEvictOperation {
     }
 }
 
-/// Ends every token of a user, then evicts the devices the user owns. A user without devices
-/// loses the tokens as through [`RevokeAllOperation`] alone, on any node.
+/// Ends every token of a user, then evicts the devices the user owns and retires the user's
+/// enrollment secrets on this node. A user without devices loses the tokens as through
+/// [`RevokeAllOperation`] alone, on any node, and then only has those secrets retired.
 #[derive(Debug, PartialEq)]
 pub struct RevokeEvictOperation {
     config: RevokeAllConfig,
@@ -139,6 +152,7 @@ enum RevokeStage {
     Cutoff {
         evict: bool,
     },
+    /// Evicts the devices, or only retires the secrets of a user without devices.
     Evict,
 }
 
@@ -161,11 +175,12 @@ impl Operation for RevokeEvictOperation {
             }
             RevokeStage::Cutoff { evict } => {
                 result.child::<(), RevokeAllError>()??;
-                if !evict {
-                    return Ok(Next::Done(()));
-                }
                 self.stage = RevokeStage::Evict;
-                Ok(evicting(&self.config.actor, self.config.target))
+                let (actor, target) = (&self.config.actor, self.config.target);
+                Ok(match evict {
+                    true => evicting(actor, target),
+                    false => retiring(actor, target),
+                })
             }
             RevokeStage::Evict => {
                 result.child::<Vec<NodeId>, EvictOwnerError>()??;
@@ -286,6 +301,12 @@ fn evicting(actor: &Actor, owner: UserId) -> Next<()> {
         actor.clone(),
         owner,
     )))
+}
+
+/// The retirement of the enrollment secrets of `owner`, who holds no devices.
+fn retiring(actor: &Actor, owner: UserId) -> Next<()> {
+    let retire = EvictOwnerOperation::new(actor.clone(), owner).secrets_only();
+    Next::Call(IoCall::child(retire))
 }
 
 #[cfg(test)]

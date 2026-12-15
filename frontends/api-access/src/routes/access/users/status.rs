@@ -48,6 +48,9 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
   issued up to five minutes after the change, and no new token is issued while it lasts.
 - Deactivation also removes every enrolled device of the user from the realm and retires the
   enrollment secrets they redeemed. The user must enroll each device again.
+- Deactivation also retires every other enrollment secret of the user that this management node
+  holds, so none of them enrolls a device afterwards. Secrets another management node minted stay
+  until they expire.
 - Reactivation lets the account sign in again. Tokens and credentials cut off by the deactivation
   stay invalid, including those issued in the five minutes after it, and removed devices stay
   removed.

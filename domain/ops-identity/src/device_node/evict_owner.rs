@@ -1,4 +1,5 @@
-//! Evicts every enrolled device of one owner, each removal with the secrets that device redeemed.
+//! Evicts every enrolled device of one owner with the secrets it redeemed, then retires the owner's
+//! other enrollment secrets on this node.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -6,6 +7,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
+use aruna_core::onboarding::OnboardingSecretRecord;
 use aruna_core::operation::Operation;
 use aruna_core::rows::values;
 use aruna_core::structs::identity::auth::Actor;
@@ -17,7 +19,9 @@ use ulid::Ulid;
 use crate::device_node::remove_node::{
     DeviceEvictionScope, RemoveNodeConfig, RemoveNodeError, RemoveNodeOperation,
 };
-use crate::onboarding::delete_secret::DeleteSecretError;
+use crate::onboarding::delete_secret::{
+    DeleteSecretError, DeleteSecretInput, DeleteSecretOperation,
+};
 use crate::onboarding::list_secrets::{ListSecretsError, ListSecretsOperation, SecretPage};
 use crate::realm::mutate_placement::is_management;
 
@@ -49,9 +53,9 @@ impl From<IoError> for EvictOwnerError {
 
 type Turn = Result<Next<Vec<NodeId>>, EvictOwnerError>;
 
-/// Removes every device of `owner` as a realm administrator removes one, in node id order, and
-/// answers them. Each removal deletes the secrets its device redeemed and commits on its own, so a
-/// retry finds only what is left. The caller authorizes the eviction.
+/// Removes every device of `owner` in node id order, each with the secrets it redeemed, then
+/// retires the owner's other secrets on this node and answers the devices. Every step commits on
+/// its own, so a retry finds only what is left. The caller authorizes the eviction.
 #[derive(Debug, PartialEq)]
 pub struct EvictOwnerOperation {
     actor: Actor,
@@ -60,6 +64,8 @@ pub struct EvictOwnerOperation {
     devices: Vec<NodeId>,
     /// Enrollments this node holds whose secrets the devices redeemed, by redeeming device.
     secrets: Vec<(String, Ulid)>,
+    /// This node's other enrollments that would enroll a device for the owner.
+    unused: Vec<Ulid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +75,8 @@ enum EvictStage {
     Scan,
     /// Waits for the removal of the device at this index.
     Remove(usize),
+    /// Waits for the retirement of the unused secret at this index.
+    Retire(usize),
 }
 
 impl Operation for EvictOwnerOperation {
@@ -76,6 +84,9 @@ impl Operation for EvictOwnerOperation {
     type Error = EvictOwnerError;
 
     fn first(&mut self) -> Turn {
+        if self.stage == EvictStage::Scan {
+            return Ok(Next::Call(IoCall::child(ListSecretsOperation::new(None))));
+        }
         let config = DocumentTarget::RealmConfig {
             realm_id: self.actor.realm_id,
         };
@@ -90,6 +101,7 @@ impl Operation for EvictOwnerOperation {
             EvictStage::Config => self.config_read(result),
             EvictStage::Scan => self.page_read(result),
             EvictStage::Remove(index) => self.removed(result, index),
+            EvictStage::Retire(index) => self.retired(result, index),
         }
     }
 }
@@ -102,10 +114,19 @@ impl EvictOwnerOperation {
             stage: EvictStage::Config,
             devices: Vec::new(),
             secrets: Vec::new(),
+            unused: Vec::new(),
         }
     }
 
-    /// An owner without devices is done on any node; a removal needs a management node.
+    /// Retires the owner's secrets and removes no device, for an owner the caller found without
+    /// devices, so no device is removed without the eviction grant.
+    pub fn secrets_only(mut self) -> Self {
+        self.stage = EvictStage::Scan;
+        self
+    }
+
+    /// An owner without devices only has secrets retired, on any node; a removal needs a
+    /// management node.
     fn config_read(&mut self, result: IoResult) -> Turn {
         let [value] = values::<1>(result)?;
         let bytes = value.ok_or(EvictOwnerError::ConfigMissing)?;
@@ -117,11 +138,8 @@ impl EvictOwnerOperation {
                 self.devices.push(node_id);
             }
         }
-        if self.devices.is_empty() {
-            return Ok(Next::Done(Vec::new()));
-        }
         // Peers admit a removal only from a management origin, so refuse before any removal.
-        if !is_management(&config, self.actor.node_id) {
+        if !self.devices.is_empty() && !is_management(&config, self.actor.node_id) {
             return Err(EvictOwnerError::NotManagementNode);
         }
         self.devices.sort();
@@ -133,12 +151,13 @@ impl EvictOwnerOperation {
         let page = result.child::<SecretPage, ListSecretsError>()??;
         let names: Vec<String> = self.devices.iter().map(ToString::to_string).collect();
         for entry in page.entries {
-            let Some(node) = entry.state.claimed_node_id() else {
-                continue;
-            };
-            if names.iter().any(|name| name == node) {
-                let redeemed = (node.to_string(), entry.record.enrollment_id);
-                self.secrets.push(redeemed);
+            let enrollment_id = entry.record.enrollment_id;
+            let claimed = entry.state.claimed_node_id();
+            if let Some(node) = claimed.filter(|node| names.iter().any(|name| name == node)) {
+                self.secrets.push((node.to_string(), enrollment_id));
+            } else if entry.record.mode.owner() == Some(self.owner) {
+                // A secret minted for another purpose never enrolls a device for the owner.
+                self.unused.push(enrollment_id);
             }
         }
         let Some(after) = page.next else {
@@ -149,11 +168,11 @@ impl EvictOwnerOperation {
         )))))
     }
 
-    /// Removes the device at `index` with the secrets it redeemed, or answers the devices once
+    /// Removes the device at `index` with the secrets it redeemed, or starts the retirements once
     /// every one is gone.
     fn remove(&mut self, index: usize) -> Turn {
         let Some(node_id) = self.devices.get(index).copied() else {
-            return Ok(Next::Done(std::mem::take(&mut self.devices)));
+            return self.retire(0);
         };
         self.stage = EvictStage::Remove(index);
         let name = node_id.to_string();
@@ -178,6 +197,24 @@ impl EvictOwnerOperation {
             Err(error) => Err(error.into()),
         }
     }
+
+    /// Retires the unused secret at `index`, or answers the devices once every one is retired.
+    fn retire(&mut self, index: usize) -> Turn {
+        let Some(enrollment_id) = self.unused.get(index).copied() else {
+            return Ok(Next::Done(std::mem::take(&mut self.devices)));
+        };
+        self.stage = EvictStage::Retire(index);
+        let delete = DeleteSecretOperation::new(DeleteSecretInput { enrollment_id });
+        Ok(Next::Call(IoCall::child(delete)))
+    }
+
+    fn retired(&mut self, result: IoResult, index: usize) -> Turn {
+        match result.child::<OnboardingSecretRecord, DeleteSecretError>()? {
+            // A prune or a revocation may have removed it since the scan.
+            Ok(_) | Err(DeleteSecretError::NotFound) => self.retire(index + 1),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -185,9 +222,7 @@ mod tests {
     use super::*;
     use crate::onboarding::list_secrets::OnboardingSecretEntry;
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::onboarding::{
-        OnboardingMode, OnboardingPurpose, OnboardingSecretRecord, OnboardingSecretState,
-    };
+    use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretState};
     use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
     use byteview::ByteView;
 
@@ -251,10 +286,30 @@ mod tests {
         }
     }
 
+    /// A secret of `seed` that `mode` binds, such as another user's or an administrator's.
+    fn minted(
+        seed: u8,
+        mode: OnboardingMode,
+        state: OnboardingSecretState,
+    ) -> OnboardingSecretEntry {
+        let record = OnboardingSecretRecord {
+            mode,
+            ..record(seed)
+        };
+        OnboardingSecretEntry { record, state }
+    }
+
     fn consumed(device: NodeId) -> OnboardingSecretState {
         OnboardingSecretState::Consumed {
             node_id: device.to_string(),
         }
+    }
+
+    fn delete(seed: u8) -> IoCall {
+        let enrollment_id = Ulid::from_bytes([seed; 16]);
+        IoCall::child(DeleteSecretOperation::new(DeleteSecretInput {
+            enrollment_id,
+        }))
     }
 
     /// The removal of `device` with the secrets of `seeds` it redeemed.
@@ -291,8 +346,9 @@ mod tests {
 
     #[test]
     fn evicts_owned_devices() {
-        // Only user 2's devices lose their membership, each with the secrets it redeemed; user
-        // 3's device and its secret and the server node are never named.
+        // Only user 2's devices lose their membership, each with the secrets it redeemed, and
+        // then user 2's unused secret is retired; user 3's device and secrets, the server node
+        // and an administrator's secret are never named.
         let config = realm();
         let mut operation = EvictOwnerOperation::new(actor(node(1)), user(2));
         let target = DocumentTarget::RealmConfig {
@@ -307,7 +363,11 @@ mod tests {
         let page = SecretPage {
             entries: vec![
                 entry(10, consumed(node(2))),
-                entry(11, consumed(node(4))),
+                minted(
+                    11,
+                    OnboardingMode::User { owner: user(3) },
+                    consumed(node(4)),
+                ),
                 entry(12, OnboardingSecretState::Available),
             ],
             next: Some(after.clone()),
@@ -319,8 +379,13 @@ mod tests {
             node_id: node(3).to_string(),
             expires_at: 0,
         };
+        let available = OnboardingSecretState::Available;
         let page = SecretPage {
-            entries: vec![entry(13, reserved)],
+            entries: vec![
+                entry(13, reserved),
+                minted(14, OnboardingMode::Server, available.clone()),
+                minted(15, OnboardingMode::User { owner: user(3) }, available),
+            ],
             next: None,
         };
         let devices = sorted(vec![node(2), node(3)]);
@@ -333,21 +398,66 @@ mod tests {
         let turn = operation.next(answer(Ok::<_, RemoveNodeError>(config.clone())));
         assert_eq!(turn, Ok(Next::Call(redeemed(devices[1]))));
         let turn = operation.next(answer(Ok::<_, RemoveNodeError>(config)));
+        assert_eq!(turn, Ok(Next::Call(delete(12))));
+        let turn = operation.next(answer(Ok::<_, DeleteSecretError>(record(12))));
         assert_eq!(turn, Ok(Next::Done(devices)));
     }
 
     #[test]
+    fn retires_unused_secrets() {
+        // Without devices only the owner's secrets are retired: unused or redeemed by a node that
+        // is no member. Another user's and an administrator's secret stay; one already gone is
+        // no error and a failed retirement stops the run.
+        let mut operation = EvictOwnerOperation::new(actor(node(5)), user(2)).secrets_only();
+        let scan = IoCall::child(ListSecretsOperation::new(None));
+        assert_eq!(operation.first(), Ok(Next::Call(scan)));
+        let available = OnboardingSecretState::Available;
+        let page = SecretPage {
+            entries: vec![
+                entry(12, available.clone()),
+                minted(14, OnboardingMode::Server, available.clone()),
+                minted(15, OnboardingMode::User { owner: user(3) }, available),
+                entry(16, consumed(node(9))),
+            ],
+            next: None,
+        };
+        let turn = operation.next(answer(Ok::<_, ListSecretsError>(page)));
+        assert_eq!(turn, Ok(Next::Call(delete(12))));
+        let gone = Err::<OnboardingSecretRecord, _>(DeleteSecretError::NotFound);
+        assert_eq!(operation.next(answer(gone)), Ok(Next::Call(delete(16))));
+        let turn = operation.next(answer(Ok::<_, DeleteSecretError>(record(16))));
+        assert_eq!(turn, Ok(Next::Done(Vec::new())));
+
+        let mut failed = EvictOwnerOperation::new(actor(node(5)), user(2)).secrets_only();
+        failed.first().unwrap();
+        let page = SecretPage {
+            entries: vec![entry(12, OnboardingSecretState::Available)],
+            next: None,
+        };
+        failed
+            .next(answer(Ok::<_, ListSecretsError>(page)))
+            .unwrap();
+        let broken = || DeleteSecretError::StorageError(StorageError::TransactionConflict);
+        let turn = failed.next(answer(Err::<OnboardingSecretRecord, _>(broken())));
+        assert_eq!(turn, Err(EvictOwnerError::Retire(broken())));
+    }
+
+    #[test]
     fn deviceless_owner_done() {
-        // An owner without devices is done at once, also on a server node, so a service
-        // account passes anywhere.
+        // An owner without devices only has its secrets retired, also on a server node, so a
+        // service account passes anywhere.
         let mut config = realm();
         config.ensure_node(node(1), RealmNodeKind::Server);
         let mut operation = EvictOwnerOperation::new(actor(node(1)), user(4));
         operation.first().unwrap();
-        assert_eq!(
-            operation.next(config_row(&config)),
-            Ok(Next::Done(Vec::new()))
-        );
+        let scan = IoCall::child(ListSecretsOperation::new(None));
+        assert_eq!(operation.next(config_row(&config)), Ok(Next::Call(scan)));
+        let page = SecretPage {
+            entries: Vec::new(),
+            next: None,
+        };
+        let turn = operation.next(answer(Ok::<_, ListSecretsError>(page)));
+        assert_eq!(turn, Ok(Next::Done(Vec::new())));
     }
 
     #[test]
