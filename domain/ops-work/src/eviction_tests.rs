@@ -210,7 +210,7 @@ fn service_account_anywhere() {
     assert_eq!(turn, Ok(Next::Call(IoCall::child(whole))));
     let turn = operation.next(answer(Ok::<_, AccountStatusError>(())));
     assert_eq!(turn, Ok(Next::Call(retire_call(node(5)))));
-    let retired = answer(Ok::<_, EvictOwnerError>(Vec::new()));
+    let retired = answer(Ok::<_, EvictOwnerError>(Vec::<NodeId>::new()));
     assert_eq!(operation.next(retired), Ok(Next::Done(())));
 }
 
@@ -241,7 +241,7 @@ fn deviceless_revocation_retires() {
     assert_eq!(turn, Ok(Next::Call(revoke)));
     let turn = operation.next(answer(Ok::<_, RevokeAllError>(())));
     assert_eq!(turn, Ok(Next::Call(retire_call(node(5)))));
-    let retired = answer(Ok::<_, EvictOwnerError>(Vec::new()));
+    let retired = answer(Ok::<_, EvictOwnerError>(Vec::<NodeId>::new()));
     assert_eq!(operation.next(retired), Ok(Next::Done(())));
 
     let mut failed = RevokeEvictOperation::new(config);
