@@ -6,7 +6,10 @@ mod blob;
 mod jobs;
 mod references;
 
-pub use self::blob::{StageRequest, StageResponse, StageTargetRequest, stage_blob};
+pub use self::blob::{
+    StageRequest, StageResponse, StageTargetRequest, queue_live_replication, stage_blob,
+};
+use self::blob::{reference_blob, snapshot_blob};
 pub use self::jobs::{
     StagingErrorResponse, StagingJobQuery, StagingJobResponse, StagingListResponse,
     StagingProgressResponse, get_staging_job, list_staging_jobs,
@@ -27,7 +30,6 @@ use crate::routes::storage::connectors::{CreateConnectorRequest, SourceConnector
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::job_request::SubmitJobError;
-use aruna_core::live_version::LiveVersionInput;
 use aruna_core::structs::execution::job::input::{
     StagingJobItem, StagingJobPrefix, StagingJobSpec,
 };
@@ -39,16 +41,10 @@ use aruna_core::structs::execution::table::{
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_ops_data::connectors::get_connector::{GetSourceOperation, GetSourceResult};
 use aruna_ops_data::distribution::routing::bound_view;
-use aruna_ops_data::replication::live_queue::QueueLiveOperation;
-use aruna_ops_data::s3::object::reference::{
-    MaterializeReferenceInput, MaterializeReferenceOperation,
-};
 use aruna_ops_data::staging::list_source::{
     ListStagingError, ListStagingInput, ListStagingOperation,
 };
-use aruna_ops_data::staging::snapshot::{MaterializeSnapshotInput, stage_snapshot_blob};
-use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_runner::driver::{drive, node_routing};
+use aruna_runner::driver::drive;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -56,7 +52,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path as FsPath};
 use std::str::FromStr;
 use std::sync::Arc;
-use tracing::warn;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -842,148 +837,6 @@ fn map_prefix_entries(
         .collect()
 }
 
-async fn snapshot_blob(
-    state: Arc<ServerState>,
-    auth: AuthContext,
-    request: StageTargetRequest,
-) -> ServerResult<(StatusCode, Json<StageResponse>)> {
-    let group_id = parse_group_id(&request.group_id)?;
-    let connector_id = parse_connector_id(&request.connector_id)?;
-    let bucket_info = bucket_info(&state, &request.bucket).await?;
-    if bucket_info.group_id != group_id {
-        return Err(ServerError::NotFound);
-    }
-
-    ensure_permission(
-        &state,
-        &auth,
-        blob_permission_path(&state, group_id, &request.bucket, &request.key),
-        Permission::WRITE,
-    )
-    .await?;
-    ensure_source_permission(&state, &auth, group_id, connector_id, &request.source_path).await?;
-
-    let quota_ceiling = resolve_quota_ceiling(&state, group_id).await?;
-
-    let result = drive(
-        stage_snapshot_blob(
-            &node_routing(&state.get_ctx()),
-            MaterializeSnapshotInput {
-                job_id: None,
-                group_id,
-                user_id: auth.user_id,
-                realm_id: state.get_realm_id(),
-                node_id: state.get_node_id(),
-                connector_id,
-                source_path: request.source_path,
-                bucket: request.bucket.clone(),
-                key: request.key.clone(),
-                quota_ceiling,
-                retry_key: None,
-                expected_bucket: bucket_info,
-                restrictions: auth.path_restrictions.clone(),
-                expected_checksums: Vec::new(),
-            },
-        ),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-
-    queue_live_replication(
-        &state,
-        auth,
-        request.bucket.clone(),
-        request.key.clone(),
-        result.version_id,
-        false,
-    )
-    .await;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(StageResponse {
-            strategy: ApiStagingStrategy::Snapshot,
-            bucket: request.bucket,
-            key: request.key,
-            version_id: result.version_id.to_string(),
-            size: result.location.blob_size,
-            content_type: result.source_metadata.content_type,
-            etag: result.source_metadata.etag,
-            last_modified: result.source_metadata.last_modified.map(format_system_time),
-        }),
-    ))
-}
-
-async fn reference_blob(
-    state: Arc<ServerState>,
-    auth: AuthContext,
-    request: StageTargetRequest,
-) -> ServerResult<(StatusCode, Json<StageResponse>)> {
-    let group_id = parse_group_id(&request.group_id)?;
-    let connector_id = parse_connector_id(&request.connector_id)?;
-    let bucket_info = bucket_info(&state, &request.bucket).await?;
-    if bucket_info.group_id != group_id {
-        return Err(ServerError::NotFound);
-    }
-
-    ensure_permission(
-        &state,
-        &auth,
-        blob_permission_path(&state, group_id, &request.bucket, &request.key),
-        Permission::WRITE,
-    )
-    .await?;
-    ensure_source_permission(&state, &auth, group_id, connector_id, &request.source_path).await?;
-
-    let materialize = MaterializeReferenceOperation::new(
-        MaterializeReferenceInput {
-            job_id: None,
-            group_id,
-            user_id: auth.user_id,
-            realm_id: state.get_realm_id(),
-            node_id: state.get_node_id(),
-            connector_id,
-            source_path: request.source_path,
-            bucket: request.bucket.clone(),
-            key: request.key.clone(),
-            expected_bucket: bucket_info,
-            inherited_policies: Vec::new(),
-            restrictions: auth.path_restrictions.clone(),
-            mirrors: Vec::new(),
-        },
-        std::time::SystemTime::now(),
-        ulid::Ulid::generate(),
-    );
-    let result = drive(materialize, &state.get_ctx())
-        .await
-        .map_err(ServerError::from)?;
-
-    queue_live_replication(
-        &state,
-        auth,
-        request.bucket.clone(),
-        request.key.clone(),
-        result.version_id,
-        false,
-    )
-    .await;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(StageResponse {
-            strategy: ApiStagingStrategy::Reference,
-            bucket: request.bucket,
-            key: request.key,
-            version_id: result.version_id.to_string(),
-            size: result.source_metadata.content_length,
-            content_type: result.source_metadata.content_type,
-            etag: result.source_metadata.etag,
-            last_modified: result.source_metadata.last_modified.map(format_system_time),
-        }),
-    ))
-}
-
 /// The job's connector as this node stores it; a coordinator imports only with its own copy.
 async fn local_connector(
     state: &ServerState,
@@ -1090,22 +943,6 @@ async fn coordinator_jobs(
     Ok((coordinates, jobs))
 }
 
-/// Resolves the hard byte ceiling for a group's realm-wide `logical_bytes` from
-/// the realm quota config, mirroring the S3 surface's `resolve_quota_ceiling`.
-/// `None` means the group is unlimited.
-async fn resolve_quota_ceiling(
-    state: &ServerState,
-    group_id: ulid::Ulid,
-) -> ServerResult<Option<u64>> {
-    let config = drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| ServerError::InternalError(err.into()))?;
-    Ok(config.quota.effective_group_ceiling(&group_id))
-}
-
 /// Checks a table descriptor, READ on the table and WRITE on the destination bucket; the rows
 /// are authorized by the job, row by row.
 async fn check_table(
@@ -1210,42 +1047,6 @@ fn validate_source_path(source_path: &str) -> ServerResult<()> {
     has_normal_component
         .then_some(())
         .ok_or(ServerError::BadRequest)
-}
-
-pub async fn queue_live_replication(
-    state: &ServerState,
-    auth_context: AuthContext,
-    bucket: String,
-    key: String,
-    version_id: ulid::Ulid,
-    delete_marker: bool,
-) {
-    if let Err(error) = drive(
-        QueueLiveOperation::new(LiveVersionInput {
-            local_node_id: state.get_node_id(),
-            auth_context,
-            bucket: bucket.clone(),
-            key: key.clone(),
-            version_id,
-            delete_marker,
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        warn!(
-            error = %error,
-            bucket,
-            key,
-            version_id = %version_id,
-            delete_marker,
-            "Failed to queue live replication after committed staging snapshot; durable obligation remains for repair"
-        );
-    }
-}
-
-fn format_system_time(value: std::time::SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339()
 }
 
 #[cfg(test)]
