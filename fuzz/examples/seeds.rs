@@ -16,6 +16,8 @@ fn main() -> std::io::Result<()> {
         ("kpabe_envelope", kpabe.envelopes.clone()),
         ("kpabe_user_key", kpabe.keys.clone()),
     ];
+    #[cfg(feature = "nfs")]
+    corpora.extend(aruna_fuzz::nfs::seeds());
     #[cfg(feature = "smb")]
     corpora.extend(aruna_fuzz::smb::seeds());
     for (target, encodings) in corpora {

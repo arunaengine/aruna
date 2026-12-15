@@ -20,12 +20,14 @@ cargo-fuzz = true
 # One feature per protocol area keeps the kpabe targets cheap to build alone with
 # `--no-default-features`; the workflow builds every area.
 [features]
-default = ["smb"]
+default = ["nfs", "smb"]
+nfs = ["dep:aruna-nfs"]
 smb = ["dep:aruna-smb"]
 
 [dependencies]
 arbitrary = { version = "1.5.0", features = ["derive"] }
 aruna-kpabe = { path = "../domain/kpabe" }
+aruna-nfs = { path = "../frontends/nfs", optional = true }
 aruna-smb = { path = "../frontends/smb", optional = true }
 libfuzzer-sys = "0.4.13"
 rand = "0.10.5"
@@ -69,6 +71,46 @@ path = "fuzz_targets/kpabe/user_key.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "nfs_arguments"
+path = "fuzz_targets/nfs/arguments.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_call"
+path = "fuzz_targets/nfs/call.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_compound"
+path = "fuzz_targets/nfs/compound.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_filehandle"
+path = "fuzz_targets/nfs/filehandle.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_record"
+path = "fuzz_targets/nfs/record.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
 
 [[bin]]
 name = "smb_frame"

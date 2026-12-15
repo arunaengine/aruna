@@ -3,5 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod kpabe;
+#[cfg(feature = "nfs")]
+pub mod nfs;
 #[cfg(feature = "smb")]
 pub mod smb;

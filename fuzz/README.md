@@ -19,6 +19,11 @@ Run the commands below from the repository root. They need `cargo install cargo-
 | `kpabe_parameters` | Public parameter bytes: an accepted one re-encodes to the same bytes |
 | `kpabe_policy` | Structured policy and attribute set: admission matches a model of the policy rules; small keys decapsulate a set built from their own labels and exactly the satisfying input sets |
 | `kpabe_user_key` | Plain user key bytes: an accepted one re-encodes to the same bytes and opens only to the fixed object key |
+| `nfs_arguments` | One operation number byte and its arguments: an accepted operation holds no more variable bytes than it read; attribute values go through decoding |
+| `nfs_call` | RPC call record: the canonical form of an accepted call, credential re-encoded and verifier body dropped, is no longer and parses to the same call |
+| `nfs_compound` | COMPOUND body on the engine with the in-memory backend: without a session at most one operation runs and the backend stays unchanged; behind a new session's SEQUENCE a retry returns the cached reply or an error |
+| `nfs_filehandle` | Filehandle bytes: an accepted handle seals back to the same bytes; a handle built from the input seals and opens to itself |
+| `nfs_record` | Record marking: an accepted record re-frames and reads back to the same record; one fragment re-frames to the same bytes |
 | `smb_frame` | Direct TCP frame: an accepted frame and its compound re-encode to the same bytes; every element is decoded as a header and a request |
 | `smb_header` | SMB2 header bytes: an accepted header re-encodes to the same bytes, reserved bytes zeroed |
 | `smb_ntlm` | NTLM message: answered as a NEGOTIATE and decoded as an AUTHENTICATE, whose names fit the input and which verifies under a required MIC only with a MIC |
