@@ -7,7 +7,7 @@ use core::ops::Range;
 use std::sync::OnceLock;
 
 use aes_gcm_core::{Aes256Gcm, KeyInit, aead::AeadInOut};
-use bls12_381_plus::{G1Projective, G2Projective};
+use bls12_381_plus::{G1Projective, G2Projective, Scalar};
 use proptest::collection::btree_set;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -16,7 +16,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use rand_core::{TryCryptoRng, TryRng};
 use zeroize::Zeroizing;
 
-use crate::crypto::{derive_key, fingerprint};
+use crate::crypto::{derive_key, fingerprint, oracle};
 use crate::encoding::{Reader, encode_key, header};
 use crate::envelope::{Envelope, open, seal};
 use crate::policy::{Attribute, Policy};
@@ -794,6 +794,34 @@ fn decoder_boundaries() {
 }
 
 #[test]
+fn noncanonical_keys_refused() {
+    let bucket = || b"bucket".to_vec();
+    let prefix = Attribute::Prefix(b"a".to_vec());
+    let key = Attribute::Key(b"a".to_vec());
+    // Positive control: the canonical form of the same shape imports.
+    let canonical = blank_key(bucket(), vec![1, 2], vec![prefix.clone(), key.clone()]);
+    assert!(decode(Kind::Key, &canonical).is_some());
+    let cases = [
+        (bucket(), vec![2, 1], vec![prefix.clone()]),
+        (bucket(), vec![1, 1], vec![prefix.clone()]),
+        (bucket(), vec![0], vec![prefix.clone()]),
+        (bucket(), vec![1], vec![key, prefix.clone()]),
+        (bucket(), vec![1], vec![prefix.clone(), prefix.clone()]),
+        (
+            bucket(),
+            vec![1],
+            vec![Attribute::Domain(b"other".to_vec())],
+        ),
+        (bucket(), vec![1], vec![Attribute::Epoch(2)]),
+        (Vec::new(), vec![1], vec![prefix]),
+    ];
+    for (index, (domain, epochs, scopes)) in cases.into_iter().enumerate() {
+        let bytes = blank_key(domain, epochs, scopes);
+        assert!(decode(Kind::Key, &bytes).is_none(), "case {index}");
+    }
+}
+
+#[test]
 fn size_boundaries() {
     let (parameters, _) = fixture();
     // Sixteen key attributes: fifteen of the full attribute size and one that fills the rest.
@@ -874,6 +902,86 @@ fn selected_rows_bind() {
         let opened = open(parameters, &sample.key, &envelope, CONTEXT);
         assert!(opened.is_err(), "point at byte {start}");
     }
+}
+
+#[test]
+fn row_scalars_fresh() {
+    // Rows with equal matrix rows differ only by their own blinding scalar in the third point.
+    let (parameters, master) = fixture();
+    let scopes = [
+        Attribute::Prefix(b"a".to_vec()),
+        Attribute::Key(b"a".to_vec()),
+    ];
+    let policy = Policy::new(b"bucket", &[1, 2], &scopes).unwrap();
+    let key = issue(parameters, master, &policy, &mut StdRng::from_seed([4; 32])).unwrap();
+    assert_ne!(key.rows[1][2], key.rows[2][2], "epoch rows");
+    assert_ne!(key.rows[3][2], key.rows[4][2], "scope rows");
+}
+
+#[test]
+fn scalar_pairs_differ() {
+    // Without the master scalars, each base pair is the generator times its two random scalars.
+    let (parameters, master) = fixture();
+    let mut rng = StdRng::from_seed([4; 32]);
+    let policy = Policy::new(b"bucket", &[1], &[]).unwrap();
+    let key = issue(parameters, master, &policy, &mut rng).unwrap();
+    let (ciphertext, _) = encapsulate(parameters, &policy.labels(), &mut rng).unwrap();
+    let inverse = |index: usize| Option::<Scalar>::from(master.scalars[index].invert()).unwrap();
+    assert_ne!(key.base[0] * inverse(2), key.base[1] * inverse(3), "issue");
+    assert_ne!(
+        ciphertext.base[0] * inverse(0),
+        ciphertext.base[1] * inverse(1),
+        "encapsulate"
+    );
+}
+
+#[test]
+fn oracle_separates_inputs() {
+    // Each input changes the point: fingerprint, label or column, label type, coordinate and
+    // component.
+    let prefix = Attribute::Prefix(b"x".to_vec());
+    let key = Attribute::Key(b"x".to_vec());
+    let inputs = [(Some(&prefix), 0), (Some(&key), 0), (None, 2), (None, 3)];
+    let mut points = BTreeSet::new();
+    for setup in [&fixture().0, &foreign()[0].0] {
+        for (label, column) in inputs {
+            for coordinate in 0..3 {
+                for component in 0..2 {
+                    let point = oracle(&setup.fingerprint, label, column, coordinate, component);
+                    points.insert(point.unwrap().to_compressed());
+                }
+            }
+        }
+    }
+    assert_eq!(points.len(), 2 * 4 * 6);
+}
+
+#[test]
+fn relabeled_scope_refused() {
+    // Rows issued for `Prefix(x)` and relabelled `Key(x)` do not open an envelope for `Key(x)`.
+    let (parameters, master) = fixture();
+    let mut rng = StdRng::from_seed([4; 32]);
+    let name = b"x".to_vec();
+    let scoped = |scope: Attribute| Policy::new(b"bucket", &[1], &[scope]).unwrap();
+    let prefix = scoped(Attribute::Prefix(name.clone()));
+    let issued = issue(parameters, master, &prefix, &mut rng).unwrap();
+    let relabeled = UserKey {
+        policy: scoped(Attribute::Key(name.clone())),
+        base: Zeroizing::new(*issued.base),
+        rows: Zeroizing::new(issued.rows.to_vec()),
+        fingerprint: issued.fingerprint,
+    };
+    let honest = issue(parameters, master, &relabeled.policy, &mut rng).unwrap();
+    let facts = [
+        Attribute::Domain(b"bucket".to_vec()),
+        Attribute::Epoch(1),
+        Attribute::Key(name),
+    ];
+    let envelope = seal(parameters, &facts, &OBJECT, CONTEXT, &mut rng).unwrap();
+    assert!(open(parameters, &relabeled, &envelope, CONTEXT).is_err());
+    // Positive control: an honest key for `Key(x)` opens the same envelope.
+    let opened = open(parameters, &honest, &envelope, CONTEXT).unwrap();
+    assert_eq!(opened.as_bytes(), &OBJECT);
 }
 
 #[test]
