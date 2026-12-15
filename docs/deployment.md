@@ -719,6 +719,12 @@ migrated, and a binary from before layout numbers does not check at all. Never s
 binary on migrated data. Restore the pre-upgrade backup into a new folder instead (see "Restoring
 from backup") and start the older release on it.
 
+CI runs steps 4 and 5 from the last release on every pull request and every push to `main`.
+`scripts/upgrade_check.sh` starts the floating `v3` tag on a fresh data directory, writes a group,
+an S3 credential, a user session and a bucket with several objects, stops the node, runs
+`aruna-doctor migrate /data` of the new build, starts the new build on the same data directory and
+checks that everything reads back unchanged. It covers only the records this workload writes.
+
 ## Storage backends, external S3, and encryption
 
 ### Node storage backends (`backends.toml`)
