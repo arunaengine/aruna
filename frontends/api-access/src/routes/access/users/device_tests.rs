@@ -24,7 +24,9 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::distribution::publisher_key;
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::onboarding::consume_secret::{ConsumeSecretInput, ConsumeSecretOperation};
 use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
+use aruna_ops_identity::onboarding::read_secret::ReadSecretOperation;
 use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
 use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
 use aruna_ops_identity::realm::ensure_config::{EnsureConfigOperation, EnsureConfigParams};
@@ -227,6 +229,37 @@ async fn store_fence(fixture: &Fixture, pending: bool) {
     store(&fixture.state, fence.entry(realm_id).unwrap()).await;
 }
 
+/// A secret of the owner that `device` redeemed, as its enrollment leaves it.
+async fn redeemed_secret(fixture: &Fixture, device: aruna_core::id::NodeId) -> Ulid {
+    let enrollment_id = Ulid::generate();
+    let context = fixture.state.get_ctx();
+    let record = OnboardingSecretRecord {
+        enrollment_id,
+        secret_hash: "hash".to_string(),
+        mode: OnboardingMode::User {
+            owner: fixture.owner,
+        },
+        purpose: OnboardingPurpose::NodeEnrollment,
+        expires_at: u64::MAX,
+        claimed_node_id: None,
+    };
+    let create = CreateSecretOperation::new(CreateSecretInput { record });
+    drive(create, &context).await.unwrap();
+    let consume = ConsumeSecretOperation::new(ConsumeSecretInput {
+        enrollment_id,
+        secret_hash: "hash".to_string(),
+        node_id: device.to_string(),
+        now: 0,
+    });
+    drive(consume, &context).await.unwrap();
+    enrollment_id
+}
+
+async fn secret_stored(state: &Arc<ServerState>, enrollment_id: Ulid) -> bool {
+    let read = ReadSecretOperation::new(enrollment_id);
+    drive(read, &state.get_ctx()).await.unwrap().is_some()
+}
+
 async fn enrolled(state: &Arc<ServerState>, owner: UserId) -> bool {
     let listed = devices(state, owner).await;
     listed.iter().any(|device| device.status == "enrolled")
@@ -380,6 +413,27 @@ async fn admin_evicts_device() {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn eviction_retires_secret() {
+    // The secret the device redeemed stays while its removal is refused and goes with it.
+    let fixture = setup_devices().await;
+    let enrollment_id = redeemed_secret(&fixture, node(2)).await;
+    let evict = || {
+        evict_device(
+            State(fixture.state.clone()),
+            Extension(Some(auth(fixture.admin))),
+            Path(node(2).to_string()),
+        )
+    };
+    store_fence(&fixture, true).await;
+    assert!(matches!(evict().await, Err(ServerError::Conflict(_))));
+    assert!(secret_stored(&fixture.state, enrollment_id).await);
+
+    store_fence(&fixture, false).await;
+    assert_eq!(evict().await.unwrap(), StatusCode::NO_CONTENT);
+    assert!(!secret_stored(&fixture.state, enrollment_id).await);
 }
 
 #[tokio::test]

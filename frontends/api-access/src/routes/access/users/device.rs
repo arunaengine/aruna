@@ -294,18 +294,15 @@ async fn delete_enrollment(state: &Arc<ServerState>, enrollment_id: Ulid) -> Ser
     Ok(())
 }
 
-/// Retires the redeemed secret and drops the device from the membership. The
-/// secret goes first: it would otherwise resurface as an in-flight enrollment
-/// once the device is no longer listed as a member.
+/// Drops the device from the membership and retires the secret it redeemed in one
+/// transaction, so a refused removal keeps the secret and a removed device cannot replay it.
 async fn evict_node(
     state: &Arc<ServerState>,
     auth: &AuthContext,
     node_id: aruna_core::id::NodeId,
     scope: DeviceEvictionScope,
 ) -> ServerResult<()> {
-    if let Some(enrollment_id) = claimed_enrollment(state, &node_id.to_string()).await? {
-        delete_enrollment(state, enrollment_id).await?;
-    }
+    let enrollments = claimed_enrollment(state, &node_id.to_string()).await?;
     drive(
         RemoveNodeOperation::new(RemoveNodeConfig {
             actor: Actor {
@@ -315,6 +312,7 @@ async fn evict_node(
             },
             node_id,
             scope,
+            enrollments: enrollments.into_iter().collect(),
         }),
         &state.get_ctx(),
     )
