@@ -464,8 +464,10 @@ credential additionally sees only tasks of that credential's group.
   the realm are omitted rather than fetched from it.
 - Paging is cursor based and forward only: read `next_page_token` from a page and send it back as
   `page_token`, and treat its absence as the end of the listing.
-- State, name and tag filters are applied before a page is filled, so a short page means the
-  listing is exhausted, not that everything was filtered away.
+- State, name and tag filters are applied before a page is filled, so they never leave a page
+  short.
+- A task pruned after its retention is left out; a page that skipped one may be short and still
+  carry `next_page_token`.
 - `view` projects every task in the page: `MINIMAL` (the default) returns only `id` and `state`,
   `BASIC` adds the task definition, tags, timing and captured output files, and `FULL` adds executor
   stdout and stderr and the system logs.
@@ -572,7 +574,8 @@ pub async fn list_tasks(
         let mut tasks = Vec::with_capacity(records.len());
         for record in records {
             match task_record(&state, &caller.auth, record).await {
-                Ok(task) => tasks.push(task),
+                Ok(Some(task)) => tasks.push(task),
+                Ok(None) => {}
                 Err(error) => return error.into_response(),
             }
         }
@@ -1566,7 +1569,7 @@ async fn list_derived(
             return Ok((selected, None));
         };
         let task = task_record(state, &caller.auth, record).await?;
-        if filters.matches_details(&task.0, &task.1) {
+        if let Some(task) = task.filter(|task| filters.matches_details(&task.0, &task.1)) {
             if selected.len() == limit {
                 return Ok((selected, page_cursor));
             }
@@ -1587,15 +1590,20 @@ fn task_in_group(record: &JobRecord, credential_group: Option<Ulid>) -> bool {
     credential_group.is_none_or(|credential_group| credential_group == spec.group_id)
 }
 
+/// One listed task; `None` when its family was pruned after the run list was read.
 async fn task_record(
     state: &ServerState,
     auth: &AuthContext,
     record: JobRecord,
-) -> Result<(JobRecord, TaskDetails), TesError> {
+) -> Result<Option<(JobRecord, TaskDetails)>, TesError> {
     match family_report(&state.get_ctx(), auth, record.job_id).await {
-        Some(Ok(report)) => Ok((family_record(&report), TaskDetails::from_report(&report))),
+        Some(Ok(report)) => Ok(Some((
+            family_record(&report),
+            TaskDetails::from_report(&report),
+        ))),
+        Some(Err(JobRouteError::Pruned | JobRouteError::NotFound)) => Ok(None),
         Some(Err(error)) => Err(TesError::from_job_route(error)),
-        None => Ok((record, TaskDetails::default())),
+        None => Ok(Some((record, TaskDetails::default()))),
     }
 }
 
