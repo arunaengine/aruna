@@ -50,21 +50,29 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
 
+      # cargo fuzz turns on overflow checks unless -O is given; the flag keeps them if that changes.
+      # Run takes the same flag, so it reuses this build.
       - name: Build the fuzz targets
-        run: cargo +nightly-2026-12-14 fuzz build
+        run: cargo +nightly-2026-12-14 fuzz build --debug-assertions
 
       # Every target runs even after another one fails; the step then fails at the end.
+      # A failing or empty target list fails the step instead of running nothing.
       - name: Run the fuzz targets
         run: |
+          targets=$(cargo +nightly-2026-12-14 fuzz list)
+          if [ -z "$targets" ]; then
+            echo "::error::cargo fuzz list found no targets"
+            exit 1
+          fi
           failed=0
-          for target in $(cargo +nightly-2026-12-14 fuzz list); do
+          for target in $targets; do
             mkdir -p "fuzz/corpus/$target"
             seeds=()
             if [ -d "fuzz/seeds/$target" ]; then
               seeds=("fuzz/seeds/$target")
             fi
-            cargo +nightly-2026-12-14 fuzz run "$target" "fuzz/corpus/$target" "${seeds[@]}" \
-              -- -max_total_time=300 || failed=1
+            cargo +nightly-2026-12-14 fuzz run --debug-assertions "$target" \
+              "fuzz/corpus/$target" "${seeds[@]}" -- -max_total_time=300 || failed=1
           done
           exit "$failed"
 

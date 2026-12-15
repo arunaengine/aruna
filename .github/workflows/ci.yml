@@ -1297,6 +1297,7 @@ jobs:
         run: |
           cargo +nightly-2026-12-14 fmt --all -- --check
           cargo +nightly-2026-12-14 fmt --manifest-path apps/coordinator/Cargo.toml -- --check
+          cargo +nightly-2026-12-14 fmt --manifest-path fuzz/Cargo.toml -- --check
 
       - name: Run the checker self-tests
         if: ${{ !cancelled() }}
