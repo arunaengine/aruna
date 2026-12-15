@@ -13,23 +13,21 @@ mod vault;
 
 pub use self::directory::{
     ListUsersQuery, ListUsersResponse, ResolveUserResult, ResolveUsersRequest, SearchUserResult,
-    SearchUsersQuery, SearchUsersResponse, list_users,
+    SearchUsersQuery, SearchUsersResponse, get_user, list_users, update_user,
 };
 pub use self::profile::{
     MergedUserResponse, UserGroupResponse, UserInfoResponse, UserPreferencesResponse,
     UserRealmResponse, UserRoleResponse,
 };
 pub use self::token::{TOKEN_EXPIRY_SECONDS, TokenQuery, ensure_active};
+use crate::auth::OidcIdentity;
 use crate::auth::UnrestrictedAuth;
 pub use crate::auth::{MIN_QUERY_CHARS, authorize_directory};
-use crate::auth::{OidcIdentity, ensure_permission};
-use crate::auth::{RealmAuth, TokenAuth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::onboarding::authorize_onboarding_admin;
 use crate::server::state::ServerState;
-use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::user::User;
-use aruna_core::user::id::UserId;
 use aruna_ops_identity::device_node::remove_node::{
     DeviceEvictionScope, RemoveNodeConfig, RemoveNodeError, RemoveNodeOperation,
 };
@@ -38,9 +36,6 @@ use aruna_ops_identity::onboarding::delete_secret::{
     DeleteSecretError, DeleteSecretInput, DeleteSecretOperation,
 };
 use aruna_ops_identity::onboarding::list_secrets::{ListSecretsOperation, OnboardingSecretEntry};
-use aruna_ops_identity::users::get_user::{GetUserInput, GetUserOperation};
-use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
-use aruna_ops_identity::users::update_user::{UpdateUserInput, UpdateUserOperation};
 use aruna_runner::driver::drive;
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
@@ -62,7 +57,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(directory::list_users))
         .routes(routes!(directory::search_users))
         .routes(routes!(directory::resolve_users))
-        .routes(routes!(get_user, update_user))
+        .routes(routes!(directory::get_user, directory::update_user))
         .routes(routes!(list_user_devices))
         .routes(routes!(revoke_user_device))
         .routes(routes!(evict_device))
@@ -121,223 +116,6 @@ pub struct UpdateUserRequest {
 }
 
 pub type PatchUserRequest = UpdateUserRequest;
-
-#[utoipa::path(
-    get,
-    path = "/access/users/{id}",
-    tag = "access/users",
-    summary = "Get a user of this realm by id",
-    description = r#"Returns one user document of this realm as held by the responding node.
-
-**Authentication**: realm bearer token. An unrestricted caller can read public profile fields.
-The caller's own profile is complete; READ on the user's administration path also returns the
-complete document. Realm request policies may deny either read.
-
-**Behavior**
-- This is a node-local read of a replicated document, so a user registered on another node appears
-  once it arrives here.
-- The response is the full user document including its attributes."#,
-    params(("id" = String, Path, description = "User id in the form `<ulid>@<realm>`, as returned by the listing and search operations")),
-    responses(
-        (
-            status = 200,
-            description = "The user document held by this node",
-            body = GetUserResponse,
-            example = json!({
-                "user_id": "01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA",
-                "name": "Alice Example",
-                "subject_ids": ["YXJ1bmEtZXhhbXBsZS1vaWRjLXN1YmplY3QtMDAwMDA"],
-                "attributes": {
-                    "email": "user@example.test",
-                    "orcid": "0000-0002-1825-0097"
-                }
-            })
-        ),
-        (status = 400, description = "Malformed user id", body = ErrorResponse),
-        (status = 403, description = "Path-restricted token without a matching grant, or realm policy denies the read", body = ErrorResponse),
-        (status = 404, description = "This node holds no user with that id, and the caller is allowed to know that", body = ErrorResponse),
-        (status = 501, description = "The token was issued by another trusted realm; forwarding the read to the owning realm is not implemented", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn get_user(
-    State(state): State<Arc<ServerState>>,
-    TokenAuth(auth): TokenAuth,
-    Path(user_id): Path<String>,
-) -> ServerResult<(StatusCode, Json<GetUserResponse>)> {
-    let realm_id = state.get_realm_id();
-    if auth.realm_id != realm_id {
-        // Forwarding to the token's realm is cross-realm work, parked with multi-realm support.
-        return Err(ServerError::Unimplemented);
-    }
-    let target = UserId::from_string(&user_id).map_err(|_| ServerError::BadRequest)?;
-    if target.realm_id != realm_id {
-        return Err(ServerError::NotFound);
-    }
-    let privileged = crate::auth::permission_granted(
-        &state,
-        &auth,
-        format!("/{realm_id}/admin/u/{user_id}"),
-        Permission::READ,
-    )
-    .await?;
-    if !privileged {
-        authorize_directory(&state, &auth, Some(&user_id)).await?;
-        let user = drive(ReadUserOperation::new(target), &state.get_ctx())
-            .await
-            .map_err(|error| match error {
-                ReadUserError::NotFound => ServerError::NotFound,
-                other => ServerError::InternalError(other.into()),
-            })?;
-        let response = if auth.user_id == target {
-            user.into()
-        } else {
-            GetUserResponse {
-                user_id: user.user_id.to_string(),
-                name: user.public_name(),
-                subject_ids: Vec::new(),
-                attributes: user.public_attributes(),
-            }
-        };
-        return Ok((StatusCode::OK, Json(response)));
-    }
-
-    let user = drive(
-        GetUserOperation::new(GetUserInput {
-            auth_context: auth,
-            self_realm_id: realm_id,
-            user_id,
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| match err {
-        aruna_ops_identity::users::get_user::GetUserError::Unauthorized => ServerError::Forbidden,
-        aruna_ops_identity::users::get_user::GetUserError::UserNotFound => ServerError::NotFound,
-        other => ServerError::InternalError(other.into()),
-    })?;
-
-    Ok((StatusCode::OK, Json(user.into())))
-}
-
-#[utoipa::path(
-    patch,
-    path = "/access/users/{id}",
-    tag = "access/users",
-    summary = "Update a user of this realm by id",
-    description = r#"Updates one user's display name and attributes and returns the updated document.
-
-**Authentication**: realm bearer token. Updating the caller's own user needs no further grant but
-refuses a path-restricted token; updating anybody else requires WRITE on that user's administration
-path and additionally passes the realm request policies.
-
-**Behavior**
-- Fields left out change nothing, and removals are applied before sets, so a key named in both ends
-  up set to the new value.
-- The write is durable here and reaches the other realm nodes through document sync.
-
-**Limits** (the same as for the self-service profile update)
-- The name is trimmed and must be 1 to 256 characters.
-- An attribute key is ASCII letters, digits, dot, underscore, hyphen or colon of at most 128 bytes.
-- Keys starting with `aruna-engine.org/` hold the account status and are rejected here.
-- An attribute value is at most 4096 bytes and carries no control characters.
-- A user holds at most 128 attributes."#,
-    params(("id" = String, Path, description = "User id in the form `<ulid>@<realm>` of the user to update; the caller's own id for a self-service update")),
-    request_body(
-        content = UpdateUserRequest,
-        description = "Optional new display name, attributes to set and attribute keys to remove. Send only what changes.",
-        example = json!({
-            "name": "Alice Example",
-            "set_attributes": {
-                "affiliation": "Example University"
-            },
-            "remove_attributes": ["department"]
-        })
-    ),
-    responses(
-        (
-            status = 200,
-            description = "The user document after the update",
-            body = GetUserResponse,
-            example = json!({
-                "user_id": "01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA",
-                "name": "Alice Example",
-                "subject_ids": ["YXJ1bmEtZXhhbXBsZS1vaWRjLXN1YmplY3QtMDAwMDA"],
-                "attributes": {
-                    "email": "user@example.test",
-                    "affiliation": "Example University"
-                }
-            })
-        ),
-        (status = 400, description = "The id is not a user id, the name is out of range, or an attribute key or value is rejected", body = ErrorResponse),
-        (status = 403, description = "Token belongs to another realm, a path-restricted token attempted a self-update, or the caller lacks WRITE on that user's administration path", body = ErrorResponse),
-        (status = 404, description = "This node holds no user with that id", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn update_user(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Path(user_id): Path<String>,
-    Json(request): Json<UpdateUserRequest>,
-) -> ServerResult<(StatusCode, Json<GetUserResponse>)> {
-    let realm_id = state.get_realm_id();
-
-    // A non-self update is a privileged write; run the realm policy and RBAC
-    // boundary at the route before the operation repeats it as defense in depth.
-    let target_user_id = UserId::from_string(&user_id).map_err(|_| ServerError::BadRequest)?;
-    if auth.user_id != target_user_id {
-        ensure_permission(
-            &state,
-            &auth,
-            format!("/{realm_id}/admin/u/{target_user_id}"),
-            Permission::WRITE,
-        )
-        .await?;
-    }
-
-    let user = drive(
-        UpdateUserOperation::new(UpdateUserInput {
-            actor: Actor {
-                node_id: state.get_node_id(),
-                user_id: auth.user_id,
-                realm_id,
-            },
-            auth_context: auth,
-            self_realm_id: realm_id,
-            user_id,
-            name: request.name,
-            set_attributes: request.set_attributes,
-            remove_attributes: request.remove_attributes,
-            system: false,
-            alias: None,
-            subject: None,
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| match err {
-        aruna_ops_identity::users::update_user::UpdateUserError::Unauthorized => {
-            ServerError::Forbidden
-        }
-        aruna_ops_identity::users::update_user::UpdateUserError::UserNotFound => {
-            ServerError::NotFound
-        }
-        aruna_ops_identity::users::update_user::UpdateUserError::InvalidUserName
-        | aruna_ops_identity::users::update_user::UpdateUserError::InvalidAttributeKey(_)
-        | aruna_ops_identity::users::update_user::UpdateUserError::InvalidAttributeValue(_)
-        | aruna_ops_identity::users::update_user::UpdateUserError::TooManyAttributes
-        | aruna_ops_identity::users::update_user::UpdateUserError::ConversionError(_) => {
-            ServerError::BadRequest
-        }
-        aruna_ops_identity::users::update_user::UpdateUserError::AuthorizationError(_) => {
-            ServerError::Forbidden
-        }
-        other => ServerError::InternalError(other.into()),
-    })?;
-
-    Ok((StatusCode::OK, Json(user.into())))
-}
 
 #[utoipa::path(
     get,
