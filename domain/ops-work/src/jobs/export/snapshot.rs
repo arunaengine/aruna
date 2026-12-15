@@ -188,8 +188,8 @@ impl Operation for SnapshotOperation {
             let read = result.child::<CrateRead, ExportFailure>()??;
             self.read = Some(self.validated(read)?);
             let spec = &self.spec;
-            let realm_id = spec.auth_context.realm_id;
-            let pid = ReadPidOperation::new(self.local_node, realm_id, spec.document_id);
+            let caller = spec.auth_context.clone();
+            let pid = ReadPidOperation::new(self.local_node, caller, spec.document_id);
             return Ok(Next::Call(IoCall::child(pid)));
         };
         let mapping = (result.child::<Option<PersistentIdMapping>, MetadataApiError>()?).map_err(

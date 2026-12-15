@@ -3555,7 +3555,7 @@ async fn lookup_hides_private() {
         user_id: aruna_core::user::id::UserId::local(Ulid::generate(), test.auth.realm_id),
         ..test.auth.clone()
     };
-    for auth in [None, Some(stranger)] {
+    for auth in [None, Some(stranger.clone())] {
         let hidden = lookup(auth, "doi:10.5281/zenodo.42").await;
         assert!(matches!(hidden, Err(ServerError::NotFound)));
     }
@@ -3578,6 +3578,16 @@ async fn lookup_hides_private() {
                 "origin": "published"}
         ])
     );
+    // The private status stays hidden from an anonymous caller and refused to a stranger.
+    let list = |auth| {
+        let path = Path(document_id.to_string());
+        list_persistent_ids(State(test.state.clone()), Extension(auth), path)
+    };
+    assert!(matches!(list(None).await, Err(ServerError::NotFound)));
+    assert!(matches!(
+        list(Some(stranger)).await,
+        Err(ServerError::Forbidden)
+    ));
 }
 
 // Matches found while another node failed come back with `incomplete`; without matches the
