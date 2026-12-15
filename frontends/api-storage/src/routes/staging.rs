@@ -7,11 +7,14 @@ mod blob;
 mod jobs;
 mod references;
 
-pub use self::batch::stage_batch;
+use self::batch::normalize_prefix;
+pub use self::batch::{
+    StageBatchItem, StageBatchPrefix, StageBatchRequest, StageBatchResponse, StageBatchResult,
+    StageBatchStatus, stage_batch,
+};
 pub use self::blob::{
     StageRequest, StageResponse, StageTargetRequest, queue_live_replication, stage_blob,
 };
-use self::blob::{reference_blob, snapshot_blob};
 pub use self::jobs::{
     StagingErrorResponse, StagingJobQuery, StagingJobResponse, StagingListResponse,
     StagingProgressResponse, get_staging_job, list_staging_jobs,
@@ -35,17 +38,13 @@ use aruna_core::job_request::SubmitJobError;
 use aruna_core::structs::execution::job::input::{
     StagingJobItem, StagingJobPrefix, StagingJobSpec,
 };
-use aruna_core::structs::execution::source_access::{ListRequest, SourceEntry, SourceEntryKind};
-use aruna_core::structs::execution::staging::{SourceMapping, StagingStrategy};
+use aruna_core::structs::execution::staging::StagingStrategy;
 use aruna_core::structs::execution::table::{
     TableImport, TableSource, source_path as table_source_path,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_ops_data::connectors::get_connector::{GetSourceOperation, GetSourceResult};
 use aruna_ops_data::distribution::routing::bound_view;
-use aruna_ops_data::staging::list_source::{
-    ListStagingError, ListStagingInput, ListStagingOperation,
-};
 use aruna_runner::driver::drive;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -76,68 +75,6 @@ pub enum ApiStagingStrategy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct StageBatchItem {
-    pub source_path: String,
-    pub target_key: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct StageBatchPrefix {
-    pub source_prefix: String,
-    pub target_prefix: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct StageBatchRequest {
-    pub group_id: String,
-    #[serde(default)]
-    pub node_id: Option<String>,
-    /// The connector every staged file is read through; an uploaded table list needs none itself.
-    #[serde(default)]
-    pub connector_id: String,
-    pub bucket: String,
-    pub strategy: ApiStagingStrategy,
-    #[serde(default)]
-    pub items: Option<Vec<StageBatchItem>>,
-    #[serde(default)]
-    pub prefixes: Option<Vec<StageBatchPrefix>>,
-    /// Name of an `md5sum` or `sha256sum` manifest below each prefix; jobs only.
-    #[serde(default)]
-    pub checksum_manifest: Option<String>,
-    /// A CSV or TSV list whose rows name the files or folders to import; jobs only.
-    #[serde(default)]
-    #[schema(value_type = Option<Object>)]
-    pub table: Option<TableImport>,
-    /// Further sources of each imported file, equal to the first: `{connector_id, from, to}`
-    /// adds the file's source path with `from` replaced by `to`, read through that connector
-    /// of the group. Jobs only, not for distributed buckets.
-    #[serde(default)]
-    #[schema(value_type = Vec<Object>)]
-    pub mirrors: Vec<SourceMapping>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum StageBatchStatus {
-    Ok,
-    Error,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct StageBatchResult {
-    pub source_path: String,
-    pub target_key: String,
-    pub status: StageBatchStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub struct StageBatchResponse {
-    pub results: Vec<StageBatchResult>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[schema(as = SubmitStagingJobResponse)]
 pub struct SubmitStagingResponse {
     /// This node's job, or the first coordinator's when this node coordinates no range of a
@@ -156,48 +93,6 @@ pub struct CoordinatorJobResponse {
     pub job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-}
-
-/// Listing pages one batch request may examine across its prefixes; more belongs in a job.
-const BATCH_LIST_PAGES: usize = 8;
-
-/// Lists the files below a prefix page by page, stopping once more than `remaining` are found.
-/// Each page spends one of `pages_left`; `None` once the request's pages are spent.
-async fn list_prefix(
-    state: &ServerState,
-    (group_id, connector_id): (aruna_core::types::GroupId, ulid::Ulid),
-    source_prefix: &str,
-    remaining: usize,
-    pages_left: &mut usize,
-) -> Result<Option<Vec<SourceEntry>>, ListStagingError> {
-    let mut entries = Vec::new();
-    let mut cursor = None;
-    while *pages_left > 0 {
-        *pages_left -= 1;
-        let page = drive(
-            ListStagingOperation::new(ListStagingInput {
-                group_id,
-                connector_id,
-                source_path: source_prefix.to_string(),
-                // One spare entry tells a listing that fits from one that does not.
-                request: ListRequest {
-                    cursor,
-                    limit: remaining + 1 - entries.len(),
-                    recursive: true,
-                    files_only: true,
-                    ..Default::default()
-                },
-            }),
-            &state.get_ctx(),
-        )
-        .await?;
-        entries.extend(page.entries);
-        match page.next_cursor {
-            Some(next) if entries.len() <= remaining => cursor = Some(next),
-            _ => return Ok(Some(entries)),
-        }
-    }
-    Ok(None)
 }
 
 #[utoipa::path(
@@ -541,109 +436,6 @@ pub async fn submit_staging(
             coordinator_jobs,
         }),
     ))
-}
-
-async fn stage_item(
-    state: Arc<ServerState>,
-    auth: AuthContext,
-    group_id: ulid::Ulid,
-    connector_id: ulid::Ulid,
-    bucket: &str,
-    strategy: ApiStagingStrategy,
-    item: &StageBatchItem,
-) -> ServerResult<()> {
-    let target = StageTargetRequest {
-        group_id: group_id.to_string(),
-        connector_id: connector_id.to_string(),
-        source_path: item.source_path.clone(),
-        bucket: bucket.to_string(),
-        key: item.target_key.clone(),
-    };
-    let _ = match strategy {
-        ApiStagingStrategy::Snapshot => snapshot_blob(state, auth, target).await?,
-        ApiStagingStrategy::Reference => reference_blob(state, auth, target).await?,
-        ApiStagingStrategy::Sync => return Err(ServerError::Unimplemented),
-    };
-    Ok(())
-}
-
-fn stage_result(item: StageBatchItem, result: ServerResult<()>) -> StageBatchResult {
-    match result {
-        Ok(()) => StageBatchResult {
-            source_path: item.source_path,
-            target_key: item.target_key,
-            status: StageBatchStatus::Ok,
-            error: None,
-        },
-        Err(error) => StageBatchResult {
-            source_path: item.source_path,
-            target_key: item.target_key,
-            status: StageBatchStatus::Error,
-            error: Some(batch_error_message(&error)),
-        },
-    }
-}
-
-fn batch_error_message(error: &ServerError) -> String {
-    match error {
-        ServerError::InternalError(_) => "Internal server error".to_string(),
-        ServerError::BadGateway | ServerError::BadGatewayReason(_) => "Bad gateway".to_string(),
-        _ => error.to_string(),
-    }
-}
-
-fn ensure_batch_capacity(current: usize, additional: usize, limit: usize) -> ServerResult<()> {
-    if current
-        .checked_add(additional)
-        .is_none_or(|total| total > limit)
-    {
-        return Err(ServerError::BadRequestReason(format!(
-            "batch expands beyond {limit} items"
-        )));
-    }
-    Ok(())
-}
-
-fn normalize_prefix(prefix: &str) -> ServerResult<String> {
-    let mut prefix = prefix.trim();
-    while let Some(stripped) = prefix.strip_prefix("./") {
-        prefix = stripped;
-    }
-    if prefix.is_empty() || prefix == "." {
-        return Ok(String::new());
-    }
-    validate_source_path(prefix)?;
-    Ok(format!("{}/", prefix.trim().trim_end_matches('/')))
-}
-
-fn map_prefix_entries(
-    entries: Vec<SourceEntry>,
-    source_prefix: &str,
-    target_prefix: &str,
-) -> Vec<StageBatchItem> {
-    entries
-        .into_iter()
-        .filter(|entry| entry.kind == SourceEntryKind::File)
-        .map(|entry| {
-            let relative = entry
-                .path
-                .strip_prefix(source_prefix)
-                .unwrap_or(&entry.path)
-                .trim_start_matches('/');
-            let target_prefix = target_prefix.trim_matches('/');
-            let target_key = if target_prefix.is_empty() {
-                relative.to_string()
-            } else if relative.is_empty() {
-                target_prefix.to_string()
-            } else {
-                format!("{target_prefix}/{relative}")
-            };
-            StageBatchItem {
-                source_path: entry.path,
-                target_key,
-            }
-        })
-        .collect()
 }
 
 /// The job's connector as this node stores it; a coordinator imports only with its own copy.
