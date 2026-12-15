@@ -433,7 +433,9 @@ pub enum StatusClass {
     ClientError,
     AccessDenied,
     ServerError,
-    /// No answer was sent: the client cancelled it or the connection closed first.
+    /// The server asks the client to try again later, for example over its work limit.
+    RetryLater,
+    /// The client cancelled it or the connection closed before an answer.
     Cancelled,
 }
 
@@ -444,6 +446,7 @@ impl StatusClass {
             Self::ClientError => "client_error",
             Self::AccessDenied => "access_denied",
             Self::ServerError => "server_error",
+            Self::RetryLater => "retry_later",
             Self::Cancelled => "cancelled",
         }
     }
@@ -523,6 +526,7 @@ impl PeerKind {
 
 /// One count held in a gauge and given back when the slot is dropped.
 #[derive(Debug)]
+#[must_use = "the count is given back as soon as the slot is dropped"]
 pub struct GaugeSlot {
     gauge: Gauge,
 }

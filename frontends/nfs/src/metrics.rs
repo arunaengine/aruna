@@ -23,7 +23,8 @@ pub(crate) fn result_class(result: &OpResult) -> StatusClass {
     }
 }
 
-/// DELAY counts as a server error: the server is busy or the principal has no work slot.
+/// DELAY asks the client to try again: the principal has no work slot, or a step such as the
+/// publication of a closed file is still pending.
 fn status_class(status: NfsStat4) -> StatusClass {
     match status {
         NfsStat4::Ok => StatusClass::Success,
@@ -31,11 +32,10 @@ fn status_class(status: NfsStat4) -> StatusClass {
         | NfsStat4::NotOwner
         | NfsStat4::WrongSecurity
         | NfsStat4::WrongCredential => StatusClass::AccessDenied,
-        NfsStat4::ServerFault
-        | NfsStat4::Io
-        | NfsStat4::NoSpace
-        | NfsStat4::Resource
-        | NfsStat4::Delay => StatusClass::ServerError,
+        NfsStat4::ServerFault | NfsStat4::Io | NfsStat4::NoSpace | NfsStat4::Resource => {
+            StatusClass::ServerError
+        }
+        NfsStat4::Delay => StatusClass::RetryLater,
         _ => StatusClass::ClientError,
     }
 }
@@ -118,7 +118,8 @@ mod tests {
         assert_eq!(result_class(&Ok(())), StatusClass::Success);
         let class = |status: NfsStat4| result_class(&Err(status.into()));
         assert_eq!(class(NfsStat4::Access), StatusClass::AccessDenied);
-        assert_eq!(class(NfsStat4::Delay), StatusClass::ServerError);
+        assert_eq!(class(NfsStat4::Delay), StatusClass::RetryLater);
+        assert_eq!(class(NfsStat4::ServerFault), StatusClass::ServerError);
         assert_eq!(class(NfsStat4::NoEntry), StatusClass::ClientError);
         assert_eq!(
             operation_label(NfsOp4::BindConnection),

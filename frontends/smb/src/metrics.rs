@@ -35,7 +35,8 @@ impl<'a> RequestTimer<'a> {
         reply
     }
 
-    /// Like `finish`; a refusal that closes the connection counts as a client error.
+    /// Like `finish`; a refusal that closes the connection counts as a client error, the rare
+    /// failed random source of the server included.
     pub(crate) fn settle(mut self, result: Result<Reply, Fatal>) -> Result<Reply, Fatal> {
         self.class = match &result {
             Ok(reply) => status_class(reply.status),
@@ -64,6 +65,7 @@ pub(crate) fn record_session(metrics: &SmbMetrics, setup: &Result<Reply, Fatal>)
             status::INVALID_PARAMETER => "invalid_request",
             status::NOT_SUPPORTED | status::REQUEST_NOT_ACCEPTED => "unsupported",
             status::USER_SESSION_DELETED => "unknown_session",
+            status::INSUFFICIENT_RESOURCES => "retry_later",
             _ => "server_error",
         },
         Err(_) => "closed",
@@ -106,9 +108,9 @@ fn status_class(code: u32) -> StatusClass {
         | status::LOGON_FAILURE
         | status::PRIVILEGE_NOT_HELD
         | status::NETWORK_SESSION_EXPIRED => StatusClass::AccessDenied,
-        status::INTERNAL_ERROR | status::INSUFFICIENT_RESOURCES | status::DISK_FULL => {
-            StatusClass::ServerError
-        }
+        status::INTERNAL_ERROR | status::DISK_FULL => StatusClass::ServerError,
+        // The principal has no work slot or the backend is busy; the client tries again.
+        status::INSUFFICIENT_RESOURCES => StatusClass::RetryLater,
         // The middle leg of a session setup asks for more processing by design.
         status::MORE_PROCESSING => StatusClass::Success,
         other if status::is_error(other) => StatusClass::ClientError,
@@ -146,6 +148,8 @@ mod tests {
         timer.finish(Reply::fail(status::ACCESS_DENIED));
         drop(RequestTimer::start(&metrics, Command::Create.code()));
         RequestTimer::start(&metrics, 0x99).finish(Reply::fail(status::INVALID_PARAMETER));
+        RequestTimer::start(&metrics, Command::Write.code())
+            .finish(Reply::fail(status::INSUFFICIENT_RESOURCES));
         let negotiate = RequestTimer::start(&metrics, Command::Negotiate.code());
         assert!(negotiate.settle(Err(Fatal("second NEGOTIATE"))).is_err());
 
@@ -156,6 +160,7 @@ mod tests {
             "aruna_smb_requests_total{command=\"create\",status=\"cancelled\"} 1",
             "aruna_smb_requests_total{command=\"unknown\",status=\"client_error\"} 1",
             "aruna_smb_requests_total{command=\"negotiate\",status=\"client_error\"} 1",
+            "aruna_smb_requests_total{command=\"write\",status=\"retry_later\"} 1",
             "aruna_smb_request_duration_seconds_sum{command=\"read\"} 0.75",
             "aruna_smb_request_duration_seconds_count{command=\"read\"} 2",
             "aruna_smb_request_duration_seconds_bucket{le=\"0.25\",command=\"read\"} 1",
@@ -173,6 +178,7 @@ mod tests {
         record_session(&metrics, &Ok(Reply::ok(Vec::new())));
         record_session(&metrics, &Ok(Reply::fail(status::LOGON_FAILURE)));
         record_session(&metrics, &Err(Fatal("handshake rate limit")));
+        record_session(&metrics, &Ok(Reply::fail(status::INSUFFICIENT_RESOURCES)));
 
         let body = node.render();
         let mut sessions: Vec<&str> = body
@@ -186,6 +192,7 @@ mod tests {
                 "aruna_smb_sessions_total{outcome=\"bad_credentials\"} 1",
                 "aruna_smb_sessions_total{outcome=\"closed\"} 1",
                 "aruna_smb_sessions_total{outcome=\"opened\"} 1",
+                "aruna_smb_sessions_total{outcome=\"retry_later\"} 1",
             ]
         );
     }
