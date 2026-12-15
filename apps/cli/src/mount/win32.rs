@@ -717,6 +717,12 @@ impl CallbackGate {
     }
 }
 
+// Cloud Files threads reach the gate through a raw pointer, so the compiler checks sharing here.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<CallbackGate>();
+};
+
 struct SyncRootGuard {
     connection: Option<CF_CONNECTION_KEY>,
     gate: &'static CallbackGate,
@@ -826,6 +832,10 @@ enum Request {
     Rename,
 }
 
+/// Output storage for `FSCTL_READ_FILE_USN_DATA`, aligned like the `USN_RECORD_V2` it receives.
+#[repr(C, align(8))]
+struct UsnBuffer([u8; 1024]);
+
 async fn run_retry_loop(
     state: Arc<ProviderState>,
     receiver: &mut mpsc::UnboundedReceiver<PathBuf>,
@@ -892,7 +902,13 @@ async fn drain_callbacks(state: &Arc<ProviderState>) {
             tokio::time::sleep(DRAIN_POLL).await;
         }
     };
-    let _ = tokio::time::timeout(DRAIN_LIMIT, drained).await;
+    if tokio::time::timeout(DRAIN_LIMIT, drained).await.is_err() {
+        eprintln!(
+            "warning: Cloud Files callbacks still ran after {} s; the node S3 session stays open \
+             until it expires",
+            DRAIN_LIMIT.as_secs()
+        );
+    }
 }
 
 fn start_dir_watcher(root: PathBuf, sender: mpsc::UnboundedSender<PathBuf>) -> Option<DirWatcher> {
@@ -2230,7 +2246,7 @@ unsafe extern "system" fn on_fetch_placeholders(
     };
     // SAFETY: `info` is valid for this callback and `entered` is its own reference; a panic
     // only drops it, so asserting unwind safety is sound.
-    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || unsafe {
         let state: &ProviderState = &entered;
         let info_ref = &*info;
         let dir_path = full_path(info_ref);
@@ -2287,7 +2303,7 @@ unsafe extern "system" fn on_fetch_data(
     };
     // SAFETY: `info` and `params` are valid for this callback, `params` holds the FetchData
     // member, and `entered` is its own reference; a panic only drops it.
-    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || unsafe {
         let state: &ProviderState = &entered;
         let info_ref = &*info;
         let fetch = (*params).Anonymous.FetchData;
@@ -2436,7 +2452,7 @@ unsafe extern "system" fn on_notify_delete(
     };
     // SAFETY: `info` and `params` are valid for this callback, `params` holds the Delete
     // member, and `entered` is its own reference; a panic only drops it.
-    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || unsafe {
         let state: &ProviderState = &entered;
         let info_ref = &*info;
         let is_internal = state
@@ -2838,7 +2854,7 @@ unsafe extern "system" fn on_notify_rename(
     };
     // SAFETY: `info` and `params` are valid for this callback, `params` holds the Rename
     // member, and `entered` is its own reference; a panic only drops it.
-    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || unsafe {
         let state: &ProviderState = &entered;
         let info_ref = &*info;
         if state.backend.is_read_only() {
@@ -4591,18 +4607,18 @@ fn read_file_id(handle: HANDLE) -> Option<i64> {
 }
 
 fn read_file_usn(handle: HANDLE) -> i64 {
-    let mut buffer = [0u8; 1024];
+    let mut buffer = UsnBuffer([0; 1024]);
     let mut returned = 0u32;
-    // SAFETY: the output pointer and length describe `buffer`, which outlives this synchronous
-    // call, and no input buffer is passed.
+    // SAFETY: the pointer and length describe `buffer`, which outlives this synchronous call; it is
+    // 8-byte aligned because this METHOD_NEITHER code hands the pointer to NTFS without a copy.
     let ok = unsafe {
         DeviceIoControl(
             handle,
             FSCTL_READ_FILE_USN_DATA,
             None,
             0,
-            Some(buffer.as_mut_ptr().cast()),
-            buffer.len() as u32,
+            Some(buffer.0.as_mut_ptr().cast()),
+            buffer.0.len() as u32,
             Some(&mut returned),
             None,
         )
@@ -4610,7 +4626,7 @@ fn read_file_usn(handle: HANDLE) -> i64 {
     if ok.is_err() {
         return 0;
     }
-    let written = buffer.get(..returned as usize).unwrap_or_default();
+    let written = buffer.0.get(..returned as usize).unwrap_or_default();
     record_usn(written).unwrap_or(0)
 }
 
@@ -4833,7 +4849,8 @@ unsafe fn fail_request(
     // SAFETY: `info` is non-null and valid for the running callback.
     let info = unsafe { &*info };
     let failed = STATUS_CLOUD_FILE_UNSUCCESSFUL;
-    let _ = match kind {
+    // A panic while printing must not leave the extern callback, where Rust aborts the process.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
         // SAFETY: `info` is a running FETCH_PLACEHOLDERS request and the empty list has no buffers.
         Request::Placeholders => unsafe { complete_placeholders(info, &mut [], failed) },
         Request::Data if params.is_null() => false,
@@ -4849,7 +4866,7 @@ unsafe fn fail_request(
         Request::Delete => unsafe { ack_delete(info, failed) },
         // SAFETY: `info` belongs to a live NOTIFY_RENAME request that waits for an ACK_RENAME.
         Request::Rename => unsafe { ack_rename(info, failed) },
-    };
+    }));
 }
 
 fn probe_sync_root(root_wide: &[u16], expected: &[u8]) -> Result<RootProbe, CliError> {
