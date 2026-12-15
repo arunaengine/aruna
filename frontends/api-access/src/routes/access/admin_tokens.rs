@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::access_errors::map_revocation;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{ensure_permission, parse_group_id, permission_granted};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
@@ -10,6 +9,7 @@ use crate::lookup::actor;
 use crate::routes::access::groups::ensure_group_admin;
 use crate::routes::access::sessions::unix_rfc3339;
 use crate::server::state::ServerState;
+use aruna_api_core::routes::management_relay::relay_management;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::NEVER_EXPIRES_SECS;
@@ -20,11 +20,13 @@ use aruna_ops_data::s3::access::tokens::revoke::{
     RevokeTarget, RevokeTokensConfig, RevokeTokensOperation,
 };
 use aruna_ops_data::s3::access::tokens::{GroupToken, TokenKind, TokenStatus};
-use aruna_ops_identity::users::revoke_all::{RevokeAllConfig, RevokeAllError, RevokeAllOperation};
+use aruna_ops_identity::users::revoke_all::RevokeAllConfig;
+use aruna_ops_work::eviction::{EvictionError, RevokeEvictOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -33,6 +35,9 @@ use utoipa_axum::routes;
 
 /// Default and largest page of the token listing.
 pub(crate) const TOKEN_PAGE: (u32, u32) = (100, 1_000);
+
+/// The route that revokes every token of a user, as the relay names it.
+const USER_TOKENS: &str = "/access/users/{id}/tokens";
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
@@ -267,22 +272,33 @@ pub async fn revoke_member_tokens(
     description = r#"Ends every bearer token, S3 credential and S3 session of a user on every node.
 
 **Authentication**: realm bearer token without path restrictions and with WRITE on
-`/{realm}/admin/u/{user}`, which realm administrators hold.
+`/{realm}/admin/u/{user}`, which realm administrators hold. When the user owns enrolled devices,
+the caller also needs WRITE on `/{realm}/admin/onboarding`, the grant of
+`DELETE /access/devices/{node_id}`.
 
 **Behavior**
 - The user's revocation cutoff moves to now, so every token issued up to now is refused, and it
   reaches the other nodes with the realm configuration.
+- Every enrolled device of the user is then removed from the realm, and the enrollment secrets
+  they redeemed are retired. The user must enroll each device again.
+- The node called serves a user without devices. A user's devices are removed by a management
+  node, so for such a user every other node relays the call to one.
 - The account stays active: the user can sign in again and gets new tokens.
 - Revoking one's own tokens also ends the token of this request.
+- If a device is not removed, the tokens stay revoked; repeating the request removes the rest.
 
 **Limits**
-- Accounts of other realms cannot be targeted."#,
+- Accounts of other realms cannot be targeted.
+- No device is removed while a group deletion is pending or while the device publishes distributed
+  buckets. The request then answers 409 after the cutoff."#,
     params(("id" = String, Path, description = "User id in the form `<ulid>@<realm>`")),
     responses(
-        (status = 204, description = "Every token issued so far is revoked"),
+        (status = 204, description = "Every token issued so far is revoked and the user's devices are removed"),
         (status = 400, description = "The id is not a user id", body = ErrorResponse),
-        (status = 403, description = "Token is path-restricted or belongs to another realm, the target is of another realm, or the caller lacks WRITE on the user's administration path", body = ErrorResponse),
-        (status = 503, description = "The revocation set is at capacity; retryable", body = ErrorResponse)
+        (status = 403, description = "Token is path-restricted or belongs to another realm, the target is of another realm, or the caller lacks WRITE on the user's administration path, or on the onboarding administration path when the user owns devices", body = ErrorResponse),
+        (status = 409, description = "The tokens are revoked, but a device of the user is not removed because a group deletion is pending or the device publishes distributed buckets", body = ErrorResponse),
+        (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
+        (status = 503, description = "The revocation set is at capacity (retryable), or the user owns devices and no management node was reachable; code `no_management_node`", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -290,12 +306,13 @@ pub async fn revoke_user_tokens(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(id): Path<String>,
-) -> ServerResult<StatusCode> {
+    request: Request,
+) -> ServerResult<Response> {
     let target = UserId::from_string(&id).map_err(|_| ServerError::BadRequest)?;
     let path = format!("/{}/admin/u/{target}", auth.realm_id);
     ensure_permission(&state, &auth, path, Permission::WRITE).await?;
-    drive(
-        RevokeAllOperation::new(RevokeAllConfig {
+    let revoked = drive(
+        RevokeEvictOperation::new(RevokeAllConfig {
             actor: actor(&state, &auth),
             auth_context: auth,
             target,
@@ -303,13 +320,15 @@ pub async fn revoke_user_tokens(
         }),
         &state.get_ctx(),
     )
-    .await
-    .map_err(|error| match error {
-        RevokeAllError::Refused => ServerError::Forbidden,
-        RevokeAllError::Cutoff(message) => map_revocation(message),
-        error => ServerError::InternalError(error.into()),
-    })?;
-    Ok(StatusCode::NO_CONTENT)
+    .await;
+    match revoked {
+        Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
+        // The user owns devices and only a management node removes them; nothing is written yet.
+        Err(EvictionError::NotManagementNode) => {
+            Ok(relay_management(&state, USER_TOKENS, request).await)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn parse_cursor(cursor: Option<&str>) -> ServerResult<Option<TokenCursor>> {

@@ -98,9 +98,19 @@ pub async fn relay_middleware(
     let Some(route) = relay_route(method, matched, state.is_management_node()) else {
         return next.run(request).await;
     };
-    let urls = management_targets(&state).await;
+    relay_management(&state, route, request).await
+}
+
+/// Relays a call to the management nodes, healthy ones first. A handler that finds its call
+/// needs a management node passes its own request here, as the middleware does for listed routes.
+pub async fn relay_management(
+    state: &Arc<ServerState>,
+    route: &'static str,
+    request: Request,
+) -> Response {
+    let urls = management_targets(state).await;
     let targets = healthy_first(urls, &state.management_url_cache().read().await.failed);
-    relay(&state, route, targets, request).await
+    relay(state, route, targets, request).await
 }
 
 /// The hop header a call came with, empty when it has none or it is no text.

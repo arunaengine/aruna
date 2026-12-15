@@ -934,6 +934,7 @@ async fn policy_denies_admins() {
             State(state.clone()),
             UnrestrictedAuth(member_auth(admin)),
             Path(owner.to_string()),
+            Default::default(),
         )
     };
     assert!(stats(owner).await.is_ok() && tokens(owner).await.is_ok());
