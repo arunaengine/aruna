@@ -179,8 +179,10 @@ impl CreditWindow {
         if granted == 0 && self.outstanding() == 0 {
             granted = 1;
         }
-        self.end = self.end.saturating_add(granted);
-        granted as u16
+        let end = self.end.saturating_add(granted);
+        let advanced = end - self.end;
+        self.end = end;
+        advanced as u16
     }
 }
 
@@ -388,6 +390,21 @@ mod tests {
         );
     }
 
+    // Near u64::MAX the window end saturates, and a grant reports only the ids it added.
+    #[test]
+    fn grant_reports_advance() {
+        let mut window = CreditWindow {
+            start: u64::MAX - 2,
+            end: u64::MAX - 2,
+            used: BTreeSet::new(),
+            limit: 8,
+        };
+        assert_eq!(window.grant(8), 2);
+        assert_eq!(window.end, u64::MAX);
+        assert!(window.consume(u64::MAX - 2, 2));
+        assert_eq!(window.grant(8), 0, "no id is left to grant");
+    }
+
     /// MessageIds near the window start and at the top of the u64 range.
     fn message_id() -> impl Strategy<Value = u64> {
         prop_oneof![0u64..96, (u64::MAX - 96)..=u64::MAX]
@@ -419,24 +436,33 @@ mod tests {
             }
         }
 
-        // A client that consumes its granted ids in order, with any charge it holds credits
-        // for and any requested credits, always holds a credit and is never refused.
+        // A client that spends its credits in order, counting them from the grants alone, with
+        // any charge and any requested credits, zero included, always holds one and is served.
         #[test]
         fn ordered_client_served(
-            steps in vec((any::<u16>(), any::<u16>()), 1..64),
+            steps in vec(
+                (
+                    prop_oneof![Just(0u16), any::<u16>()],
+                    prop_oneof![Just(0u16), 1u16..4, any::<u16>()],
+                ),
+                1..64,
+            ),
             limit in 0u16..=600,
         ) {
             let mut window = CreditWindow::new(limit);
-            let mut next = 0;
+            // MessageId 0 is granted from the start, for the first NEGOTIATE.
+            let (mut held, mut next) = (1u64, 0u64);
             for (charge, requested) in steps {
-                let held = window.end - next;
                 prop_assert!(held >= 1, "the client holds a credit");
                 let charge = u64::from(charge) % (held + 1);
                 prop_assert!(window.consume(next, charge as u16), "MessageId {} refused", next);
                 next += charge.max(1);
-                window.grant(requested);
+                held -= charge.max(1);
+                let granted = window.grant(requested);
+                prop_assert!(granted <= requested.max(1));
+                held += u64::from(granted);
             }
-            prop_assert!(window.end > next, "the client holds a credit");
+            prop_assert!(held >= 1, "the client holds a credit");
         }
     }
 }
