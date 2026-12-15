@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use aruna_core::egress::EgressPolicy;
 use aruna_core::outbound::{GitFetchError, GitFetchRequest};
-use proptest::prelude::{TestCaseError, prop_assert, prop_assert_eq, proptest};
+use proptest::prelude::{TestCaseError, prop_assert_eq, proptest};
 use proptest::sample::select;
 use rcgen::{CertificateParams, KeyPair, SanType};
 use rustls::pki_types::PrivateKeyDer;
