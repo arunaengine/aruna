@@ -73,7 +73,7 @@ async fn federated_profile_synthesized() {
             via: None,
         }),
     };
-    let info = super::build_user_response(&state, auth.clone())
+    let info = super::profile::build_user_response(&state, auth.clone())
         .await
         .unwrap();
     assert_eq!(info.user.user_id, foreign.to_string());
