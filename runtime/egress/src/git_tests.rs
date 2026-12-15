@@ -563,8 +563,8 @@ async fn pins_sha256_denials() {
 proptest! {
     #![proptest_config(seeded(512))]
 
-    // A redirect target is screened like a first request: HTTPS only, no credentials, and every
-    // relative spelling that leads to a forbidden address is refused.
+    // A redirect target URL is screened like a first request: HTTPS only, no credentials, and
+    // every relative spelling that leads to a forbidden address is refused.
     #[test]
     fn hops_screened_alike(
         address in ip_address(),

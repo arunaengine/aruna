@@ -16,7 +16,8 @@ use std::str::FromStr;
 use std::time::Instant;
 use ulid::Ulid;
 
-/// Peer addresses; the third is the IPv4-mapped spelling of the first.
+/// Peer addresses; the third is the IPv4-mapped spelling of the first. The properties pin that
+/// today the two spellings hold separate budgets.
 const ADDRESSES: [IpAddr; 3] = [
     IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
     IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),

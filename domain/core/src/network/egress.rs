@@ -52,7 +52,8 @@ impl EgressPolicy {
     }
 
     /// Screens a literal host. A name passes here and is screened again against its resolved
-    /// addresses when the connection opens.
+    /// addresses when the connection opens. The host must come from a parsed URL, which spells
+    /// every numeric form as an address and refuses a zone identifier.
     pub fn check_host(&self, host: &str) -> Result<(), EgressError> {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         match host.parse::<IpAddr>() {
