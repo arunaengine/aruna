@@ -9,7 +9,7 @@ pub use self::list::{ListJobsQuery, list_jobs};
 pub use self::submit::{
     CollisionPolicyRequest, ExecutionInputRequest, ExecutionOutputRequest, ExecutionTarget,
     InputModeRequest, SessionMountRequest, SubmitExecutionRequest, WorkspaceModeRequest,
-    WorkspaceRequest,
+    WorkspaceRequest, submit_job,
 };
 
 use std::net::SocketAddr;
@@ -25,7 +25,6 @@ use crate::jobs::family_report;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::JobKind;
 use aruna_core::node::state::ReadInfoOperation;
-use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::identity::{JobId, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{ExportReportRow, ImportReportRow};
 use aruna_core::structs::identity::auth::AuthContext;
@@ -55,8 +54,8 @@ use crate::auth::{ValidatedBearer, require_unrestricted_auth};
 use crate::download::{self, AdmissionError};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::jobs::{
-    JobStatusResponse, SubmitJobResponse, admit_execution, bind_output_routes, family_response,
-    forwarded_job_auth, job_urls, job_view_response, map_job_route,
+    JobStatusResponse, bind_output_routes, family_response, forwarded_job_auth, job_urls,
+    job_view_response, map_job_route,
 };
 use crate::rate_limit::LocalKey;
 use crate::server::state::{RestInterfaceRuntime, ServerState};
@@ -65,7 +64,7 @@ const DEFAULT_REPORT_LIMIT: usize = 200;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
-        .routes(routes!(list::list_jobs, submit_job))
+        .routes(routes!(list::list_jobs, submit::submit_job))
         .routes(routes!(get_job, delete_job))
         .routes(routes!(cancel_job))
         .routes(routes!(get_job_report))
@@ -97,226 +96,6 @@ pub struct ReportPendingResponse {
 pub enum ReportUnavailableResponse {
     Pending(ReportPendingResponse),
     NotFound(ErrorResponse),
-}
-
-#[utoipa::path(
-    post,
-    path = "/compute/jobs",
-    tag = "compute/jobs",
-    summary = "Submit a container execution job",
-    description = r#"Accepts a container execution job for asynchronous execution and returns the id to poll.
-
-**Authentication**: realm bearer token with WRITE on the target group's data. An existing
-workspace bucket and every bucket an output names additionally need WRITE on that bucket, which
-must belong to the same group.
-
-**Behavior**
-- A path-restricted (delegated) token must name the group's data path on this node exactly with
-  WRITE. It may use no workspace, output prefixes or `local` target, and every input and output
-  must be an object of the group on this node inside its restrictions: READ for inputs, WRITE for
-  outputs.
-- A 2xx means the request is durably admitted into its replicated submission family and queued,
-  never that it started, finished or produced outputs.
-- The job is not anchored to one node: any node that reduced the family answers for it, and
-  `origin_node_url` is a preferred route rather than an owner.
-- The response carries the opaque `submission_id` of the request itself and the alias this
-  responder currently reduces as canonical; `job_id` stays the caller's stable handle even when a
-  later merge moves the canonical alias.
-- Execution is at-least-once: a partition may admit and run duplicates, whose outputs stay
-  retrievable and auditable while one canonical success supplies the result.
-- `idempotency_key` is scoped to the caller: replaying it with the same plan answers 200 with
-  `created` false and the state this responder currently reduces, so a running or finished request
-  reads `running`, `succeeded`, `failed`, `cancelled` or `indeterminate` rather than `queued`.
-- The group's standing quota is decided against a replicated demand view, but a replay of a key
-  this node already claimed is settled before any quota is read and is never quota-refused.
-- A run never creates a bucket. Omitting `workspace` (or `workspace.mode` `none`) captures the
-  declared outputs to the buckets they name, so every output needs its own `bucket`;
-  `workspace.mode` `existing` runs inside a bucket the caller already owns, which is where an
-  output without a `bucket` and `output_prefixes` resolve their `dest_key`. Where the backend
-  gives sessions S3 access, such a run also gets a credential for that bucket only, with
-  `AWS_ENDPOINT_URL`, `AWS_REGION` and `ARUNA_WORKSPACE_BUCKET` set.
-- Every bucket a run writes into, the workspace and each output destination alike, must exist,
-  belong to the execution group, and grant the caller WRITE.
-- On a user device a `realm` request is always forwarded under the caller's own bearer token: the
-  inputs stay referenced, the outputs land on the admitting realm holder, and the device itself
-  never executes, admits or stores any part of the job.
-- `target` `local` is served by a user device only and runs the job on that machine for the user
-  the device is enrolled for. Nothing about it is forwarded, replicated or offered to the realm,
-  and the response carries no `submission_id`: a local run belongs to no submission family.
-- A local run stages inputs the device holds, each pinned to the version it resolves to at accept
-  time. An input naming `source_node_id` and `version_id` is read at that exact version, so an
-  unreachable holder fails the run rather than the submission.
-- A local run's outputs stay node-local until the owner publishes them with
-  `POST /device/compute/runs/{job_id}/publish`. A mounted input and
-  `workspace.mode` `existing` are both refused: a device stages files, exposes no S3 endpoint a
-  container could reach, and names no workspace bucket.
-
-- A submission tagged `aruna-engine.org/session` with value `notebook` starts an interactive
-  session. It names a `runtime` from the session catalog instead of an image, runs inside an
-  existing workspace bucket, and stays running until the caller ends it, the idle wait passes, the
-  walltime is reached, or it is cancelled. `session_idle_after_ms` asks for a shorter idle wait
-  than the realm's; the executing node clamps it, so a longer request never extends the session.
-  Omitted resource limits default to 2 CPU cores and 4 GB RAM (4,000,000,000 bytes).
-- `session_mount` picks the slice of the workspace bucket the kernel sees as a folder: `prefix`
-  is a folder in the bucket (an empty string is the whole bucket) and `path` a folder below the
-  working directory. Omitted, the `data/` folder appears at `<workdir>/data`. The caller needs
-  write permission on that bucket folder, checked on its own path so a policy can refuse the
-  folder alone (403 otherwise). The folder is served by the executing backend's S3 mount driver;
-  without one the session reaches the bucket over S3 only.
-
-**Limits** (all refused with 400)
-- An empty image without a `runtime`, a `cpu_cores` of 0, or a `ram_bytes` of 0 or above 2^63-1.
-- A `runtime`, `session_idle_after_ms` or `session_mount` without the session tag, an unknown
-  runtime id, a session without an existing workspace bucket, or a session that also names an
-  image, entrypoint or command.
-- A `session_mount.prefix` that is absolute or carries an empty or `..` segment, or a
-  `session_mount.path` that is not a folder below the working directory or lies under `.aruna`.
-- More than 1024 outputs or more than 32 output prefixes.
-- An empty `dest_key`, or a container path that is not absolute and traversal-free.
-- An output without a `bucket` under `workspace.mode` `none`, named in the message.
-- Two inputs sharing a container path, or two outputs sharing a container path or one destination.
-  Two inputs sharing a `dest_key` are instead resolved by `mode` and `collision_policy`."#,
-    request_body(
-        content = SubmitExecutionRequest,
-        description = "Container image, command and the inputs and outputs to stage around it. Without a workspace every output names the bucket it lands in; inside an existing workspace an output may leave `bucket` out and resolve against it.",
-        examples(
-            ("Capture outputs without a workspace" = (
-                summary = "Workspace mode `none`: the run touches no bucket of its own and each output names its destination",
-                value = json!({
-                    "group_id": "01JABCDEF0123456789ABCDEFG",
-                    "image": "registry.example.test/tools/fastqc:0.12.1",
-                    "command": ["fastqc", "--outdir", "/outputs", "/inputs/reads.fastq"],
-                    "env": {
-                        "FASTQC_THREADS": "2"
-                    },
-                    "workdir": "/work",
-                    "cpu_cores": 2,
-                    "ram_bytes": 4294967296_i64,
-                    "max_walltime_ms": 3600000,
-                    "inputs": [
-                        {
-                            "bucket": "project-data",
-                            "key": "raw/reads.fastq",
-                            "dest_key": "reads.fastq"
-                        }
-                    ],
-                    "outputs": [
-                        {
-                            "container_path": "/outputs/reads_fastqc.html",
-                            "dest_key": "reports/reads_fastqc.html",
-                            "bucket": "project-results"
-                        }
-                    ],
-                    "idempotency_key": "fastqc-reads-2026-04-09",
-                    "workspace": {
-                        "mode": "none"
-                    }
-                })
-            )),
-            ("Run inside an existing bucket" = (
-                summary = "Workspace mode `existing`: an output without a `bucket` resolves its `dest_key` in the workspace",
-                value = json!({
-                    "group_id": "01JABCDEF0123456789ABCDEFG",
-                    "image": "registry.example.test/tools/fastqc:0.12.1",
-                    "command": ["fastqc", "--outdir", "/outputs", "/inputs/reads.fastq"],
-                    "tags": {
-                        "aruna-engine.org/label/accelerator": "gpu"
-                    },
-                    "workdir": "/work",
-                    "cpu_cores": 2,
-                    "ram_bytes": 4294967296_i64,
-                    "inputs": [
-                        {
-                            "bucket": "project-data",
-                            "key": "raw/reads.fastq",
-                            "dest_key": "reads.fastq"
-                        }
-                    ],
-                    "outputs": [
-                        {
-                            "container_path": "/outputs/reads_fastqc.html",
-                            "dest_key": "reports/reads_fastqc.html"
-                        }
-                    ],
-                    "idempotency_key": "fastqc-reads-2026-04-09-ws",
-                    "workspace": {
-                        "mode": "existing",
-                        "bucket": "project-data"
-                    }
-                })
-            ))
-        )
-    ),
-    responses(
-        (
-            status = 201,
-            description = "Job durably accepted and queued on the owning node; poll `status_url` for progress",
-            body = SubmitJobResponse,
-            example = json!({
-                "job_id": "01JJRSTVWXYZ0123456789ABCD",
-                "created": true,
-                "submission_id": "6b1f8c9d0e2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4",
-                "canonical_job_id": "01JJRSTVWXYZ0123456789ABCD",
-                "state": "queued",
-                "origin_node_url": "https://node.example.test/api/v1",
-                "status_url": "https://node.example.test/api/v1/compute/jobs/01JJRSTVWXYZ0123456789ABCD"
-            })
-        ),
-        (
-            status = 200,
-            description = "Replay of an idempotency key naming this exact plan; nothing new was admitted and `state` reports what this responder currently reduces",
-            body = SubmitJobResponse,
-            example = json!({
-                "job_id": "01JJRSTVWXYZ0123456789ABCD",
-                "created": false,
-                "submission_id": "6b1f8c9d0e2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4",
-                "canonical_job_id": "01JJRSTVWXYZ0123456789ABCD",
-                "state": "running",
-                "origin_node_url": "https://node.example.test/api/v1",
-                "status_url": "https://node.example.test/api/v1/compute/jobs/01JJRSTVWXYZ0123456789ABCD"
-            })
-        ),
-        (status = 400, description = "Malformed group id, empty image, out-of-range resources, an invalid or duplicated input, output or container path, an output without a `bucket` while `workspace.mode` is `none`, a workspace or output bucket that does not exist or belongs to another group, `target` `local` on a node that serves no device plane, or a local run naming an input this device cannot read", body = ErrorResponse),
-        (status = 409, description = "The idempotency key is bound to a different plan, the composition conflicts on a staged key under `collision_policy` `reject`, the active RO-Crate job limit is reached, or this device's compute plane is paused, absent or already at its run ceiling, which is counted in the admitting transaction so two submissions cannot both pass it. A quota refusal carries the exact scope, dimension and numbers in `quota`; a demand view that understates the group is refused like an exceeded cap, with `observed` at the limit", body = ErrorResponse),
-        (status = 403, description = "A path-restricted token outside its scope (no exact group marker, a workspace, or an input or output outside its restrictions or on another node), the caller lacks WRITE on the group, on the named existing workspace bucket or on a bucket an output writes into, or a local run was requested by someone other than this device's owner", body = ErrorResponse),
-        (status = 503, description = "Retryable, and the caller may submit again with the same idempotency key: no family holder could admit the request, the demand view could not be read or kept moving under three reads, three admission transactions in a row lost to a concurrent submission of the same group, or the id clock is unhealthy. A device submission whose referenced inputs sit on no holder of its family answers the same 503 and retrying does not clear it; submit from a node that holds the inputs, or replicate them first", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn submit_job(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
-    Extension(bearer): Extension<Option<ValidatedBearer>>,
-    Json(request): Json<SubmitExecutionRequest>,
-) -> ServerResult<(StatusCode, Json<SubmitJobResponse>)> {
-    let response = admit_execution(
-        state.as_ref(),
-        auth,
-        bearer,
-        request.into(),
-        PolicyRequestExtras::rest(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    // The transport owns the HTTP status; the application outcome is `created`.
-    let status = if response.created {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    let urls = job_urls(state.as_ref(), response.job_id).await?;
-    Ok((
-        status,
-        Json(SubmitJobResponse {
-            job_id: response.job_id.to_string(),
-            created: response.created,
-            submission_id: response.submission_id,
-            canonical_job_id: response.canonical_job_id.to_string(),
-            state: response.state,
-            origin_node_url: urls.owner_node_url,
-            status_url: urls.status_url,
-        }),
-    ))
 }
 
 #[utoipa::path(
