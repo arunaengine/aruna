@@ -819,12 +819,12 @@ dependencies = [
  "rand 0.10.5",
  "reqwest 0.13.5",
  "rmcp",
+ "rustix",
  "rustls",
  "rustls-webpki",
  "s3s",
  "serde",
  "serde_json",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -840,6 +840,7 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "webpki-roots 1.0.12",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

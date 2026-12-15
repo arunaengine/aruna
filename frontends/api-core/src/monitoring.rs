@@ -2,10 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
@@ -28,7 +30,6 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Unit;
 use serde::Serialize;
-use sysinfo::{DiskRefreshKind, Disks};
 use tokio::time::MissedTickBehavior;
 use tower::ServiceBuilder;
 use tower::limit::GlobalConcurrencyLimitLayer;
@@ -108,6 +109,7 @@ pub struct MonitoringState {
     /// so a caller cancelled mid-wait releases the lock and a later call resumes on
     /// the same owner. The ops HTTP task drains separately.
     queue_refresher: tokio::sync::Mutex<Option<QueueRefresher>>,
+    volumes: Arc<VolumeMetrics>,
 }
 
 impl MonitoringState {
@@ -131,10 +133,12 @@ impl MonitoringState {
         metrics.register_collector(StorageCollector { ctx: ctx.clone() });
         let queue_metrics = register_queue_metrics(&metrics);
         let readiness_metrics = register_readiness_metrics(&metrics, readiness.clone());
+        let volumes = Arc::new(VolumeMetrics::default());
         let queue_refresher = spawn_queue_refresher(
             Arc::downgrade(&ctx),
             queue_metrics,
             readiness_metrics,
+            volumes.clone(),
             tokio_util::sync::CancellationToken::new(),
         );
         metrics.register_collector(RecoveryCollector {
@@ -149,7 +153,17 @@ impl MonitoringState {
             readiness,
             recovery,
             queue_refresher: tokio::sync::Mutex::new(Some(queue_refresher)),
+            volumes,
         })
+    }
+
+    /// Exports the space of the volumes that hold the database and the blob content, read
+    /// on each sampler tick. Only the first call takes effect.
+    pub fn watch_volumes(&self, database: PathBuf, content: PathBuf) {
+        let paths = [("database", database), ("content", content)];
+        if self.volumes.paths.set(paths).is_ok() {
+            self.volumes.register(&self.metrics);
+        }
     }
 
     /// Cancels the queue-lag sampler and awaits its completion; call before the
@@ -190,14 +204,6 @@ pub async fn serve_ops(
     state: Arc<MonitoringState>,
 ) -> std::io::Result<()> {
     axum::serve(listener, router(state).into_make_service()).await
-}
-
-/// Registers the free space gauges of the volumes that hold the database and the blob content.
-pub fn register_volumes(metrics: &NodeMetrics, database: PathBuf, content: PathBuf) {
-    metrics.register_collector(VolumeCollector {
-        volumes: [("database", database), ("content", content)],
-        read_mounts: local_mounts,
-    });
 }
 
 /// Liveness: fails only on the latched, unrecoverable storage-worker death so
@@ -542,81 +548,102 @@ impl Collector for RecoveryCollector {
     }
 }
 
-/// Scrape-time view of the space on the node's volumes. sysinfo lists no NFS, CIFS
-/// or autofs mount, so a hung network mount cannot stall a scrape.
-#[derive(Debug)]
-struct VolumeCollector {
-    volumes: [(&'static str, PathBuf); 2],
-    read_mounts: fn() -> Vec<Mount>,
+/// Background-updated space gauges of the volumes that hold the node's data. A sample asks
+/// only the two data paths, on a blocking thread, so no runtime worker waits on a file system.
+#[derive(Debug, Default)]
+struct VolumeMetrics {
+    paths: OnceLock<[(&'static str, PathBuf); 2]>,
+    available: Family<VolumeLabels, Gauge>,
+    size: Family<VolumeLabels, Gauge>,
+    /// Set while a read runs, so a hung file system holds at most one blocking thread.
+    reading: AtomicBool,
 }
 
-impl Collector for VolumeCollector {
-    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
-        let mounts = (self.read_mounts)();
-        let available = Family::<VolumeLabels, Gauge>::default();
-        let size = Family::<VolumeLabels, Gauge>::default();
-        for (volume, path) in &self.volumes {
-            let Some(mount) = mount_for(&mounts, path) else {
-                continue;
-            };
+impl VolumeMetrics {
+    /// Starts one read of both volumes unless none is watched or the last read still runs.
+    fn refresh(self: &Arc<Self>) {
+        if self.paths.get().is_none() || self.reading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let volumes = self.clone();
+        // Not awaited: the queue and readiness samples go on while a mount hangs.
+        tokio::task::spawn_blocking(move || {
+            volumes.apply(read_space);
+            volumes.reading.store(false, Ordering::Release);
+        });
+    }
+
+    /// Sets the gauges of each watched volume and leaves out one whose space cannot be read.
+    fn apply(&self, read: fn(&Path) -> Option<Space>) {
+        let Some(paths) = self.paths.get() else {
+            return;
+        };
+        for (volume, path) in paths {
             let labels = VolumeLabels { volume: *volume };
-            available
-                .get_or_create(&labels)
-                .set(i64::try_from(mount.available).unwrap_or(i64::MAX));
-            size.get_or_create(&labels)
-                .set(i64::try_from(mount.size).unwrap_or(i64::MAX));
+            match read(path.as_path()) {
+                Some(space) => {
+                    self.available
+                        .get_or_create(&labels)
+                        .set(i64::try_from(space.available).unwrap_or(i64::MAX));
+                    self.size
+                        .get_or_create(&labels)
+                        .set(i64::try_from(space.size).unwrap_or(i64::MAX));
+                }
+                None => {
+                    self.available.remove(&labels);
+                    self.size.remove(&labels);
+                }
+            }
         }
-        for (name, help, family) in [
-            (
-                "volume_available_bytes",
-                "Bytes the node may still write on the volume that holds this data",
-                &available,
-            ),
-            (
-                "volume_size_bytes",
-                "Total bytes of the volume that holds this data",
-                &size,
-            ),
-        ] {
-            let metric_encoder =
-                encoder.encode_descriptor(name, help, None, family.metric_type())?;
-            family.encode(metric_encoder)?;
-        }
-        Ok(())
+    }
+
+    fn register(&self, metrics: &NodeMetrics) {
+        metrics.register(
+            "volume_available_bytes",
+            "Bytes the node may still write on the volume that holds this data",
+            self.available.clone(),
+        );
+        metrics.register(
+            "volume_size_bytes",
+            "Total bytes of the volume that holds this data",
+            self.size.clone(),
+        );
     }
 }
 
-/// One local mount and its space in bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Mount {
-    point: PathBuf,
+/// The space of one file system in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Space {
     available: u64,
     size: u64,
 }
 
-fn local_mounts() -> Vec<Mount> {
-    let refresh = DiskRefreshKind::nothing().with_storage();
-    let Ok(disks) = Disks::new_with_refreshed_list_specifics(refresh) else {
-        return Vec::new();
-    };
-    disks
-        .iter()
-        .map(|disk| Mount {
-            point: disk.mount_point().to_path_buf(),
-            available: disk.available_space(),
-            size: disk.total_space(),
-        })
-        .collect()
+/// Asks the file system that holds `path` itself, so links and network mounts count. A file
+/// system that reports no size is left out.
+#[cfg(not(windows))]
+fn read_space(path: &Path) -> Option<Space> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    let size = stat.f_frsize.saturating_mul(stat.f_blocks);
+    let available = stat.f_frsize.saturating_mul(stat.f_bavail);
+    (size > 0).then_some(Space { available, size })
 }
 
-/// The mount that holds `path`: the deepest mount point above it. A relative path is
-/// resolved against the working directory, as the node opens it.
-fn mount_for<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    mounts
-        .iter()
-        .filter(|mount| path.starts_with(&mount.point))
-        .max_by_key(|mount| mount.point.components().count())
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_space(path: &Path) -> Option<Space> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut available, mut size) = (0_u64, 0_u64);
+    // SAFETY: `wide` is NUL-terminated and outlives the call, both outputs point to live u64
+    // values, and the API accepts a null pointer for the unused free total.
+    let read = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (read != 0 && size > 0).then_some(Space { available, size })
 }
 
 /// Background-updated depth and oldest-record age gauges for durable work
@@ -726,6 +753,7 @@ fn spawn_queue_refresher(
     ctx: Weak<DriverContext>,
     queue_metrics: Arc<QueueMetrics>,
     readiness_metrics: ReadinessMetrics,
+    volumes: Arc<VolumeMetrics>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> QueueRefresher {
     let task_cancel = cancel.clone();
@@ -741,6 +769,7 @@ fn spawn_queue_refresher(
             let Some(ctx) = ctx.upgrade() else {
                 return;
             };
+            volumes.refresh();
             let sample = async {
                 queue_metrics.refresh(ctx.as_ref(), &mut reporter).await;
                 readiness_metrics.refresh(ctx.as_ref()).await;

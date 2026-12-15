@@ -69,6 +69,7 @@ fn state_with_refresher(refresher: QueueRefresher) -> Arc<MonitoringState> {
         readiness: Readiness::new(),
         recovery: RecoveryStatus::new(),
         queue_refresher: tokio::sync::Mutex::new(Some(refresher)),
+        volumes: Arc::default(),
     })
 }
 
@@ -402,6 +403,7 @@ async fn refresher_stop_completes() {
         Weak::new(),
         queue_metrics,
         readiness_metrics,
+        Arc::default(),
         tokio_util::sync::CancellationToken::new(),
     );
 
@@ -598,58 +600,38 @@ async fn storage_failures_exported() {
     assert!(body.contains(expected), "{body}");
 }
 
-/// Two mounts below the working directory, so the paths are absolute on every platform.
-fn fixed_mounts() -> Vec<Mount> {
-    let base = std::env::current_dir().unwrap();
-    vec![
-        Mount {
-            point: base.clone(),
-            available: 400,
-            size: 1_000,
-        },
-        Mount {
-            point: base.join("data"),
-            available: 50,
-            size: 1_000,
-        },
-    ]
+/// The database volume is half free and the content volume has 5% free.
+fn fixed_space(path: &Path) -> Option<Space> {
+    let available = if path.ends_with("database") { 500 } else { 50 };
+    Some(Space {
+        available,
+        size: 1_000,
+    })
 }
 
-#[test]
-fn deepest_mount_wins() {
-    let mounts = fixed_mounts();
-    let base = std::env::current_dir().unwrap();
-    let point = |path: &Path| mount_for(&mounts, path).map(|mount| mount.point.clone());
+#[tokio::test]
+async fn volume_space_exported() {
+    let state = state_with_refresher(controlled_refresher(Arc::default(), Arc::default()));
+    let body = state.metrics.render();
+    assert!(!body.contains("aruna_volume"), "{body}");
+    state.watch_volumes(
+        PathBuf::from("data/database"),
+        PathBuf::from("data/blobstore"),
+    );
+    // A second call neither moves the volumes nor registers them twice.
+    state.watch_volumes(PathBuf::from("other"), PathBuf::from("other"));
+    state.volumes.apply(fixed_space);
 
-    assert_eq!(point(&base.join("data/blobstore")), Some(base.join("data")));
-    // Mount points match whole path components, never a name prefix.
-    assert_eq!(point(&base.join("database")), Some(base.clone()));
-    // A relative path is resolved against the working directory.
-    assert_eq!(point(Path::new("data/blobstore")), Some(base.join("data")));
-    assert_eq!(mount_for(&mounts[1..], &base.join("database")), None);
-}
-
-#[test]
-fn volume_space_exported() {
-    let base = std::env::current_dir().unwrap();
-    let metrics = NodeMetrics::new();
-    metrics.register_collector(VolumeCollector {
-        volumes: [
-            ("database", base.join("database")),
-            ("content", base.join("data/blobstore")),
-        ],
-        read_mounts: fixed_mounts,
-    });
-    let body = metrics.render();
+    let body = state.metrics.render();
     for expected in [
         concat!(
             "# HELP aruna_volume_available_bytes Bytes the node may still write on the volume ",
-            "that holds this data\n# TYPE aruna_volume_available_bytes gauge\n",
+            "that holds this data.\n# TYPE aruna_volume_available_bytes gauge\n",
         ),
-        "\naruna_volume_available_bytes{volume=\"database\"} 400\n",
+        "\naruna_volume_available_bytes{volume=\"database\"} 500\n",
         "\naruna_volume_available_bytes{volume=\"content\"} 50\n",
         concat!(
-            "# HELP aruna_volume_size_bytes Total bytes of the volume that holds this data\n",
+            "# HELP aruna_volume_size_bytes Total bytes of the volume that holds this data.\n",
             "# TYPE aruna_volume_size_bytes gauge\n",
         ),
         "\naruna_volume_size_bytes{volume=\"database\"} 1000\n",
@@ -657,21 +639,46 @@ fn volume_space_exported() {
     ] {
         assert!(body.contains(expected), "missing {expected}: {body}");
     }
+    assert_eq!(body.matches("# TYPE aruna_volume_size_bytes").count(), 1);
 }
 
-// A volume without a listed mount is left out instead of reported as empty.
-#[test]
-fn unlisted_volume_omitted() {
-    let base = std::env::current_dir().unwrap();
-    let metrics = NodeMetrics::new();
-    metrics.register_collector(VolumeCollector {
-        volumes: [
-            ("database", base.join("database")),
-            ("content", base.join("data/blobstore")),
-        ],
-        read_mounts: Vec::new,
-    });
-    let body = metrics.render();
+// A volume whose space cannot be read is left out instead of reported as empty.
+#[tokio::test]
+async fn unreadable_volume_omitted() {
+    let state = state_with_refresher(controlled_refresher(Arc::default(), Arc::default()));
+    state.watch_volumes(
+        PathBuf::from("data/database"),
+        PathBuf::from("data/blobstore"),
+    );
+    state.volumes.apply(fixed_space);
+    state.volumes.apply(|_| None);
+    let body = state.metrics.render();
     assert!(!body.contains("aruna_volume_available_bytes{"), "{body}");
     assert!(!body.contains("aruna_volume_size_bytes{"), "{body}");
+}
+
+#[test]
+fn reads_real_space() {
+    let directory = std::env::current_dir().unwrap();
+    let space = read_space(&directory).expect("the working directory lies on a file system");
+    assert!(space.size > 0, "{space:?}");
+    assert!(space.available <= space.size, "{space:?}");
+}
+
+// The sampler reads the watched volumes without any scrape.
+#[tokio::test]
+async fn refresher_reads_volumes() {
+    let metrics = Arc::new(NodeMetrics::new());
+    let ops = MonitoringState::new(memory_ctx(), metrics.clone(), Readiness::new());
+    let directory = std::env::current_dir().unwrap();
+    ops.watch_volumes(directory.clone(), directory);
+    let expected = "\naruna_volume_size_bytes{volume=\"content\"} ";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !metrics.render().contains(expected) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first refresher tick must read the volumes");
+    ops.stop_queue_refresher().await;
 }
