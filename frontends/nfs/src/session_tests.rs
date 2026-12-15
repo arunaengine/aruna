@@ -105,6 +105,17 @@ fn grant() -> ReplayGrant {
     }
 }
 
+/// A session id that differs for every `number`.
+fn session(number: usize) -> [u8; 16] {
+    let mut id = [1; 16];
+    id[..8].copy_from_slice(&(number as u64).to_be_bytes());
+    id
+}
+
+fn owner(number: usize) -> Bytes {
+    Bytes::from(format!("owner {number}"))
+}
+
 // New, retried, falsely retried, misordered and uncached requests on one slot.
 #[tokio::test]
 async fn slot_sequencing_rules() {
@@ -291,6 +302,51 @@ fn small_limits_capped() {
     assert_eq!((channel.max_request, channel.max_response), (1024, 1 << 20));
 }
 
+// One-slot sessions that reserve 64 KiB each fill CACHE_BUDGET exactly at 1,024 sessions; the
+// next one drops only the oldest session of the host.
+#[tokio::test]
+async fn budget_drops_oldest() {
+    let now = Instant::now();
+    let mut table = SessionTable::new(1);
+    let caller = principal();
+    let exchange = table
+        .exchange(sender(&caller, 1), owner(0), [1; 8], now)
+        .expect("exchange");
+    let charge = 64 * 1024;
+    let fore = ChannelAttributes {
+        max_requests: 1,
+        max_cached: (charge - size_of::<Session>() - size_of::<Slot>()) as u32,
+        ..proposal()
+    };
+    let count = CACHE_BUDGET / charge;
+    for number in 0..=count {
+        let request = CreateRequest {
+            sequence: exchange.sequence + number as u32,
+            session_id: session(number),
+            fore,
+            ..create(exchange.client_id, 0)
+        };
+        let (created, _) = table
+            .create_session(sender(&caller, 1), request, now)
+            .expect("create");
+        assert_eq!(reservation(&created.fore), charge);
+        if number + 1 == count {
+            let oldest = table.bind(sender(&caller, 1), &session(0));
+            assert_eq!(
+                oldest,
+                Ok(()),
+                "a budget filled exactly keeps every session"
+            );
+        }
+    }
+    let oldest = table.bind(sender(&caller, 1), &session(0));
+    assert_eq!(oldest, Err(NfsStat4::BadSession));
+    for number in 1..=count {
+        let kept = table.bind(sender(&caller, 1), &session(number));
+        assert_eq!(kept, Ok(()), "session {number}");
+    }
+}
+
 fn proposed() -> impl Strategy<Value = ChannelAttributes> {
     let edge = || prop_oneof![0u32..80, (u32::MAX - 8)..=u32::MAX, any::<u32>()];
     (edge(), edge(), edge(), edge(), edge(), edge()).prop_map(
@@ -353,6 +409,49 @@ proptest! {
                 prop_assert!(slot_id < fore.max_requests && slot_id <= highest);
                 prop_assert!(operations <= fore.max_operations as usize);
                 table.finish(&SESSION, slot_id, SlotReply::Empty);
+            }
+        }
+    }
+
+    // Up to fifteen clients of one host that keep one session each never lose one to the
+    // budget, whatever channels they propose and however often they replace their session.
+    #[test]
+    fn budget_keeps_clients(steps in vec((0usize..15, proposed()), 1..48)) {
+        let full = ChannelAttributes {
+            max_cached: CACHED_LIMIT,
+            max_requests: SLOT_LIMIT,
+            ..proposal()
+        };
+        prop_assert!(15 * reservation(&full) <= CACHE_BUDGET);
+        let now = Instant::now();
+        let mut table = SessionTable::new(1);
+        let caller = principal();
+        let mut clients: Vec<(u64, u32, Option<[u8; 16]>)> = (0..15)
+            .map(|number| {
+                let exchange = table
+                    .exchange(sender(&caller, 1), owner(number), [1; 8], now)
+                    .expect("exchange");
+                (exchange.client_id, exchange.sequence, None)
+            })
+            .collect();
+        for (index, (client, channel)) in steps.into_iter().enumerate() {
+            let (client_id, sequence, old) = clients[client];
+            if let Some(old) = old {
+                prop_assert_eq!(table.destroy_session(sender(&caller, 1), &old), Ok(()));
+            }
+            let request = CreateRequest {
+                client_id,
+                sequence,
+                session_id: session(index),
+                fore: channel,
+                back: channel,
+                limits: LIMITS,
+            };
+            let created = table.create_session(sender(&caller, 1), request, now);
+            prop_assert!(created.is_ok(), "client {} was refused", client);
+            clients[client] = (client_id, sequence.wrapping_add(1), Some(session(index)));
+            for live in clients.iter().filter_map(|(_, _, live)| *live) {
+                prop_assert_eq!(table.bind(sender(&caller, 1), &live), Ok(()));
             }
         }
     }

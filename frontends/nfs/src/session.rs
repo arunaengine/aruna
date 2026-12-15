@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,6 +20,9 @@ pub const SLOT_LIMIT: u32 = 64;
 pub const OPERATION_LIMIT: u32 = 64;
 /// Largest reply a slot keeps for replay, in bytes.
 pub const CACHED_LIMIT: u32 = 64 * 1024;
+/// Reply cache bytes the sessions of one host may reserve together. A session past it drops
+/// the oldest sessions of its host instead of being refused; their clients create new ones.
+pub const CACHE_BUDGET: usize = 64 * 1024 * 1024;
 /// RFC 8881 `EXCHGID4_FLAG_*` values this server sets.
 pub const CONFIRMED_FLAG: u32 = 0x8000_0000;
 pub const NON_PNFS_FLAG: u32 = 0x0001_0000;
@@ -27,10 +30,15 @@ pub const NON_PNFS_FLAG: u32 = 0x0001_0000;
 pub struct SessionTable {
     boot: u32,
     next_client: u32,
+    next_session: u64,
     clients: HashMap<u64, Client>,
     /// The newest client record of each host and owner; owners never cross hosts.
     owners: HashMap<(Ulid, Bytes), u64>,
     sessions: HashMap<[u8; 16], Session>,
+    /// Sessions by host and creation number, so a host past its budget finds its oldest.
+    created: BTreeMap<(Ulid, u64), [u8; 16]>,
+    /// The reply cache bytes the sessions of each host reserve against CACHE_BUDGET.
+    reserved: HashMap<Ulid, usize>,
 }
 
 impl SessionTable {
@@ -39,9 +47,12 @@ impl SessionTable {
         Self {
             boot,
             next_client: 0,
+            next_session: 0,
             clients: HashMap::new(),
             owners: HashMap::new(),
             sessions: HashMap::new(),
+            created: BTreeMap::new(),
+            reserved: HashMap::new(),
         }
     }
 
@@ -109,7 +120,7 @@ impl SessionTable {
     }
 
     /// CREATE_SESSION. Returns the result and the ids of older records it replaced, whose
-    /// state the caller drops.
+    /// state the caller drops. A session that does not fit CACHE_BUDGET drops older ones.
     pub fn create_session(
         &mut self,
         sender: Sender<'_>,
@@ -157,6 +168,14 @@ impl SessionTable {
         for old in &replaced {
             self.drop_client(*old);
         }
+        self.remove_session(&request.session_id);
+        let reserved = reservation(&fore);
+        self.make_room(sender.host_id, reserved);
+        let number = self.next_session;
+        self.next_session += 1;
+        self.created
+            .insert((sender.host_id, number), request.session_id);
+        *self.reserved.entry(sender.host_id).or_default() += reserved;
         let slot = Slot {
             sequence: 0,
             busy: false,
@@ -170,6 +189,8 @@ impl SessionTable {
                 fore,
                 slots: vec![slot; fore.max_requests as usize],
                 connections: HashSet::from([sender.connection]),
+                number,
+                reserved,
             },
         );
         Ok((created, replaced))
@@ -198,8 +219,41 @@ impl SessionTable {
                 self.owners.remove(&key);
             }
         }
-        self.sessions
-            .retain(|_, session| session.client_id != client_id);
+        let dropped: Vec<[u8; 16]> = (self.sessions.iter())
+            .filter(|(_, session)| session.client_id == client_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &dropped {
+            self.remove_session(id);
+        }
+    }
+
+    /// Drops the oldest sessions of `host_id` until `charge` more bytes fit in CACHE_BUDGET.
+    fn make_room(&mut self, host_id: Ulid, charge: usize) {
+        while (self.reserved.get(&host_id)).is_some_and(|held| held + charge > CACHE_BUDGET) {
+            let first = self
+                .created
+                .range((host_id, 0)..=(host_id, u64::MAX))
+                .next();
+            let Some((&key, &id)) = first else {
+                return;
+            };
+            self.created.remove(&key);
+            self.remove_session(&id);
+        }
+    }
+
+    /// Removes one session with its place in the creation order and its reservation.
+    fn remove_session(&mut self, session_id: &[u8; 16]) {
+        let Some(session) = self.sessions.remove(session_id) else {
+            return;
+        };
+        self.created.remove(&(session.host_id, session.number));
+        let held = self.reserved.remove(&session.host_id).unwrap_or(0);
+        let left = held.saturating_sub(session.reserved);
+        if left > 0 {
+            self.reserved.insert(session.host_id, left);
+        }
     }
 
     /// SEQUENCE: checks the session, its host and limits, then the slot sequence. A session
@@ -291,7 +345,7 @@ impl SessionTable {
     ) -> Result<(), NfsStat4> {
         match self.sessions.get(session) {
             Some(found) if found.host_id == sender.host_id => {
-                self.sessions.remove(session);
+                self.remove_session(session);
                 Ok(())
             }
             _ => Err(NfsStat4::BadSession),
@@ -471,6 +525,10 @@ pub struct Session {
     pub fore: ChannelAttributes,
     pub slots: Vec<Slot>,
     pub connections: HashSet<u64>,
+    /// Its place in the creation order of its host.
+    pub number: u64,
+    /// The bytes it reserves against CACHE_BUDGET.
+    pub reserved: usize,
 }
 
 /// What SEQUENCE decided for one slot.
@@ -538,6 +596,12 @@ pub struct CreateRequest {
 pub struct ServerLimits {
     pub max_request: u32,
     pub max_response: u32,
+}
+
+/// The bytes a session may hold: its slot table with a full cached reply in every slot.
+fn reservation(fore: &ChannelAttributes) -> usize {
+    let slot = size_of::<Slot>() + fore.max_cached as usize;
+    size_of::<Session>() + slot * fore.max_requests as usize
 }
 
 #[cfg(test)]
