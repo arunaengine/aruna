@@ -63,6 +63,19 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/arunaengine/aruna"
 rust-version = "1.100.1"
 
+# Every member inherits these; apps/coordinator, a workspace of its own, repeats them.
+[workspace.lints.rust]
+# Unsafe code is opt-in: a module that needs it allows it at its top and states the reason.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# A SAFETY comment names the invariant that makes each unsafe block and unsafe impl sound.
+undocumented_unsafe_blocks = "deny"
+# Diagnostics go through tracing; `dbg!` writes to standard error and stays out of commits.
+dbg_macro = "deny"
+# `todo!` panics when reached; an unfinished path returns an error instead.
+todo = "deny"
+
 [workspace.dependencies]
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 aruna-kpabe = { path = "domain/kpabe" }
