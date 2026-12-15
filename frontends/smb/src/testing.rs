@@ -1,5 +1,5 @@
-//! Test support: an in-memory `SmbBackend` and an SMB 3.1.1 client with an NTLMv2
-//! initiator that drives the engine over an in-process duplex stream.
+//! Test support: an in-memory `SmbBackend`, an SMB 3.1.1 client with an NTLMv2 initiator over an
+//! in-process duplex stream, and the seed, runtime and mutations of property tests.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

@@ -1291,8 +1291,8 @@ fn template(harness: &mut Harness, choice: usize, stateid: &Stateid, handle: &[u
     }
 }
 
-// Before EXCHANGE_ID and CREATE_SESSION a COMPOUND fails at its first operation without a
-// backend call: SEQUENCE is BADSESSION, even for another host, a session operation NOT_IN_SESSION.
+// Before a session no COMPOUND reaches the backend: SEQUENCE is BADSESSION, also for another host,
+// an operation that needs a session is NOT_IN_SESSION, and only session setup may come first.
 #[test]
 fn presession_compound_refused() {
     let runtime = runtime();

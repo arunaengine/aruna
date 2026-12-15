@@ -468,5 +468,40 @@ mod tests {
             }
             prop_assert!(held >= 1, "the client holds a credit");
         }
+
+        // A client that sends its granted ids in any order, keeping some back for later rounds,
+        // is always served and holds a credit after every grant.
+        #[test]
+        fn shuffled_client_served(
+            rounds in vec(
+                (
+                    0u16..64,
+                    vec(any::<proptest::sample::Index>(), 64),
+                    any::<proptest::sample::Index>(),
+                ),
+                1..32,
+            ),
+            limit in 1u16..=64,
+        ) {
+            let mut window = CreditWindow::new(limit);
+            let mut pending: Vec<u64> = vec![0];
+            for (requested, swaps, keep) in rounds {
+                for (position, swap) in (1..pending.len()).rev().zip(&swaps) {
+                    pending.swap(position, swap.index(position + 1));
+                }
+                let kept = pending.split_off(keep.index(pending.len() + 1));
+                for id in pending {
+                    prop_assert!(window.consume(id, 1), "MessageId {} refused", id);
+                }
+                pending = kept;
+                let end = window.end;
+                window.grant(requested);
+                prop_assert!(window.outstanding() >= 1, "no credit after a grant");
+                pending.extend(end..window.end);
+            }
+            for id in pending {
+                prop_assert!(window.consume(id, 1), "MessageId {} refused", id);
+            }
+        }
     }
 }

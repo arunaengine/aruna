@@ -1,5 +1,5 @@
-//! An in-memory NFS backend for protocol tests: one host and export, a small file tree, share
-//! reservations, byte-range locks, a replay gate and a revocation channel.
+//! An in-memory NFS backend for protocol tests (one host and export, a file tree, reservations,
+//! locks, a replay gate, revocations) and the seed, runtime and mutations of property tests.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

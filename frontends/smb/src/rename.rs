@@ -58,7 +58,6 @@ pub fn parse_rename(buffer: &[u8]) -> Result<RenameTarget, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::path::check_component;
     use crate::testing::{mutation, seeded};
     use crate::wire::utf16_bytes;
     use proptest::prelude::*;
@@ -151,14 +150,17 @@ mod tests {
         #![proptest_config(seeded(256))]
 
         // Any change to a rename buffer, its FileNameLength included, decodes to components
-        // that each pass the path rules, or to a status.
+        // that are not empty, `.` or `..` and hold no separator or control character, or a status.
         #[test]
-        fn rename_never_escapes(name in "[a-z.:/\\\\]{0,12}", change in mutation()) {
+        fn rename_never_escapes(name in "[a-zA-Z .:/\\\\\\x01]{0,12}", change in mutation()) {
             let changed = change.apply(&buffer(0, 0, &name), &[(16, 4)]);
             if let Ok(target) = parse_rename(&changed) {
                 prop_assert!(!target.components.is_empty());
                 for component in &target.components {
-                    prop_assert_eq!(check_component(component), Ok(()));
+                    let relative = component.is_empty() || component == "." || component == "..";
+                    let separator = component.contains(['/', '\\', ':']);
+                    let control = component.chars().any(char::is_control);
+                    prop_assert!(!relative && !separator && !control, "{:?}", component);
                 }
             }
         }

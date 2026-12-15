@@ -204,7 +204,8 @@ proptest! {
         }
     }
 
-    // A LOCK or NEGOTIATE count beyond the elements present is refused.
+    // A LOCK or NEGOTIATE count beyond the elements present is refused. This pins the answer
+    // only; the capacity reserved for the elements is not observable here.
     #[test]
     fn counts_past_end(count in 3u16..=u16::MAX) {
         let shared = [(0, 1, LOCK_SHARED), (5, 1, LOCK_SHARED)];
