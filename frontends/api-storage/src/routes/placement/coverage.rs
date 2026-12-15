@@ -2,11 +2,16 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{PolicyRefBody, coordinators, coverage_here};
+use super::{PolicyRefBody, SCAN_DEFAULT_LIMIT, coordinators, decode_cursor};
 use crate::auth::{RealmAuth, ValidatedBearer};
-use crate::error::{ErrorResponse, ServerResult};
+use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::server::state::ServerState;
+use aruna_core::structs::identity::auth::AuthContext;
+use aruna_ops_data::s3::policy::coverage::{
+    CoverageError, CoverageInput, CoverageScope, PolicyCoverageOperation,
+};
+use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
@@ -157,4 +162,98 @@ pub async fn get_placement_coverage(
         None => coverage_here(&state, auth, &bucket, &query, query.cursor.clone()).await?,
     };
     Ok(Json(answer))
+}
+
+/// One coverage page of this node's own heads; in a distributed bucket of its own ranges.
+async fn coverage_here(
+    state: &ServerState,
+    auth: AuthContext,
+    bucket: &str,
+    query: &CoverageQuery,
+    cursor: Option<String>,
+) -> ServerResult<CoverageResponse> {
+    let bucket = bucket.to_string();
+    let scope = match query.scope.as_deref() {
+        None | Some("current") => CoverageScope::CurrentHeads,
+        Some("historical") => CoverageScope::Historical,
+        Some(_) => return Err(ServerError::BadRequest),
+    };
+    let report = drive(
+        PolicyCoverageOperation::new(CoverageInput {
+            bucket: bucket.clone(),
+            scope,
+            start_after: decode_cursor(cursor)?,
+            limit: query.limit.unwrap_or(SCAN_DEFAULT_LIMIT),
+            auth_context: Some(auth),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| match error {
+        CoverageError::Unauthorized => ServerError::Forbidden,
+        CoverageError::NoSuchBucket => ServerError::NotFound,
+        CoverageError::Distribution(error) => ServerError::from(error),
+        other => ServerError::InternalError(other.into()),
+    })?;
+    Ok(coverage_response(bucket, report))
+}
+
+fn coverage_response(
+    bucket: String,
+    report: aruna_ops_data::s3::policy::coverage::CoverageReport,
+) -> CoverageResponse {
+    use aruna_ops_data::s3::policy::coverage::{AttachmentGap, CopyState, CoverageLimit};
+    CoverageResponse {
+        bucket,
+        scope: match report.scope {
+            CoverageScope::CurrentHeads => "current".to_string(),
+            CoverageScope::Historical => "historical".to_string(),
+        },
+        generation: report.generation,
+        target_policies: report.target_refs.into_iter().map(Into::into).collect(),
+        observed: report.observed,
+        deleted: report.deleted,
+        gaps: report
+            .gaps
+            .into_iter()
+            .map(|gap| CoverageGapBody {
+                key: gap.key,
+                version_id: gap.version_id.to_string(),
+                attachment: match gap.attachment {
+                    AttachmentGap::Missing => "missing".to_string(),
+                    AttachmentGap::Partial => "partial".to_string(),
+                },
+                copy: gap.copy.map(|copy| {
+                    match copy {
+                        CopyState::Registered => "registered",
+                        CopyState::Quarantined => "quarantined",
+                        CopyState::Absent => "absent",
+                        CopyState::ReferenceOnly => "reference_only",
+                    }
+                    .to_string()
+                }),
+            })
+            .collect(),
+        registered: report.copies.registered,
+        quarantined: report.copies.quarantined,
+        absent: report.copies.absent,
+        reference_only: report.copies.reference_only,
+        cursor: report.cursor.map(hex::encode),
+        complete: report.complete,
+        limits: report
+            .limits
+            .into_iter()
+            .map(|limit| {
+                match limit {
+                    CoverageLimit::ResponderLocal => "responder_local",
+                    CoverageLimit::BoundedPage => "bounded_page",
+                    CoverageLimit::HistoricalExcluded => "historical_excluded",
+                    CoverageLimit::ConcurrentWrites => "concurrent_writes",
+                    CoverageLimit::CoordinatedRanges => "coordinated_ranges",
+                }
+                .to_string()
+            })
+            .collect(),
+        unreached: Vec::new(),
+    }
 }
