@@ -90,6 +90,7 @@ mod installs;
 mod jobs;
 mod layouts;
 mod mappings;
+pub(crate) mod node_layout;
 mod onboarding;
 mod pages;
 mod plugin_events;
@@ -113,6 +114,10 @@ mod walk_cursor;
 #[derive(Debug, Serialize)]
 pub struct MigrateOutput {
     pub database_path: String,
+    /// The storage layout number before the run; `None` for data from before layout numbers.
+    pub layout_before: Option<u32>,
+    /// The layout number after the run: this release's, or the old one when rows stayed unknown.
+    pub layout_after: Option<u32>,
     pub records_scanned: usize,
     pub records_rewritten: usize,
     pub pending_scanned: usize,
@@ -294,6 +299,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
+    let layout_before = node_layout::stored_layout(&db)?;
+    node_layout::refuse_newer(layout_before)?;
     let sync_storage = if sync_path.exists() {
         let sync_db = OptimisticTxDatabase::builder(sync_path)
             .cache_size(aruna_core::persistence::CACHE_BYTES)
@@ -855,9 +862,17 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         trailing::IMPORT_INTENTS,
         &mut unknown_rows,
     )?;
+    // Last, and only after a clean run: a run that leaves unknown rows keeps the old number.
+    let layout_after = if unknown_rows.is_empty() {
+        Some(node_layout::write_layout(&db, layout_before)?)
+    } else {
+        layout_before
+    };
 
     Ok(MigrateOutput {
         database_path: database_path.to_string(),
+        layout_before,
+        layout_after,
         records_scanned: records.scanned,
         records_rewritten: records.rows.len(),
         pending_scanned: pending.scanned,
