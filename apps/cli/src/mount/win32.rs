@@ -2,6 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The Cloud Files API is reachable only through FFI, so this module opts in to unsafe code and
+// keeps a SAFETY comment on every site.
+#![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::collections::{HashMap, HashSet};
