@@ -1,0 +1,355 @@
+//! Serves and probes the RO-Crate an export job produced, with single byte ranges.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::download::range_request;
+use crate::job_service::read_artifact_routed;
+use aruna_core::structs::identity::auth::AuthContext;
+use aruna_ops_work::jobs::export::grant::AdmitGrantOperation;
+use aruna_ops_work::jobs::job::artifacts::{ArtifactLookup, OwnedArtifact};
+use aruna_runner::driver::drive;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+use super::coded_response;
+use crate::auth::{ValidatedBearer, require_unrestricted_auth};
+use crate::download::{self, AdmissionError};
+use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::jobs::{forwarded_job_auth, map_job_route};
+use crate::rate_limit::LocalKey;
+use crate::server::state::ServerState;
+
+#[utoipa::path(
+    get,
+    path = "/compute/jobs/{job_id}/artifacts/rocrate",
+    tag = "compute/jobs",
+    summary = "Download a finished export job's RO-Crate",
+    description = r#"Downloads the packaged RO-Crate an export job produced, as a binary `application/zip` body.
+
+**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
+Self-scoped like the status read: a job submitted by somebody else answers 404, and so does a job
+kind that produces no crate.
+
+**Behavior**
+- Without a bearer token, another realm reads an export into it with its signed grant in header
+  `x-aruna-export-grant` (base64url JSON), only at the owning node. Every request rechecks the
+  grant, its revoked flag and the exporting user's current access.
+- A successful answer always carries `Content-Type: application/zip`, `Content-Length`,
+  `Accept-Ranges: bytes`, an `ETag` that is the artifact's quoted hex BLAKE3 digest, and a
+  `Content-Disposition: attachment` naming the crate file with both an ASCII fallback and a UTF-8
+  form; a partial answer adds `Content-Range`.
+- While the export job has not finished the crate is a 404 coded `artifact_pending` with the job's
+  current state, so the caller should poll the status instead of retrying blindly.
+- Downloads are admission-limited, so a saturated node refuses rather than queueing.
+
+**Limits**
+- `Range` accepts one byte range only."#,
+    params(
+        ("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404"),
+        ("Range" = Option<String>, Header, description = "One byte range: `bytes=<first>-<last>`, `bytes=<first>-` or `bytes=-<suffix length>`; absent returns the whole crate")
+    ),
+    responses(
+        (status = 200, description = "The complete RO-Crate as an `application/zip` byte stream, with `Content-Length`, `ETag`, `Accept-Ranges: bytes` and an attachment `Content-Disposition`"),
+        (status = 206, description = "The requested byte range of the crate as `application/zip`, with `Content-Range` and a `Content-Length` covering the range only"),
+        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
+        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
+        (status = 404, description = "No downloadable crate: unknown job, a foreign job, a kind that produces none, or an unfinished export, coded `artifact_pending` with the job's state", body = ErrorResponse),
+        (status = 410, description = "The crate's retention window has passed and it has been deleted; a retry will not bring it back", body = ErrorResponse),
+        (status = 416, description = "The requested range is not a single satisfiable byte range; the answer repeats `Accept-Ranges` and reports the crate size in `Content-Range`", body = ErrorResponse),
+        (status = 503, description = "The node owning this job could not be reached, or this node's download capacity is exhausted; retryable, the caller may repeat the download", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_job_artifact(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    artifact_response(state, auth, bearer, job_id, headers, true).await
+}
+
+#[utoipa::path(
+    head,
+    path = "/compute/jobs/{job_id}/artifacts/rocrate",
+    tag = "compute/jobs",
+    summary = "Probe a finished export job's RO-Crate headers",
+    description = r#"Answers exactly what the download would answer, with the headers but no body.
+
+**Authentication**: realm bearer token; a path-restricted (delegated) token is refused.
+Self-scoped like the status read: a job submitted by somebody else answers 404. An export grant
+in header `x-aruna-export-grant` is accepted as for the download.
+
+**Behavior**
+- Lets a client learn a crate's size, digest and filename before fetching it.
+- The headers describe an `application/zip` crate: `Content-Type`, `Content-Length` for the whole
+  crate or for the requested range, `Accept-Ranges: bytes`, an `ETag` that is the artifact's
+  quoted hex BLAKE3 digest, an attachment `Content-Disposition`, and `Content-Range` when a range
+  was asked for.
+- Readiness behaves as it does for the download: a crate whose export has not finished is a 404
+  coded `artifact_pending` with the job's current state, and one past its retention window is a
+  410.
+- Probing does not consume download capacity.
+
+**Limits**
+- `Range` accepts one byte range only."#,
+    params(
+        ("job_id" = String, Path, description = "Job id as returned by submission: a 26-character ULID; an unparseable id is 404"),
+        ("Range" = Option<String>, Header, description = "One byte range: `bytes=<first>-<last>`, `bytes=<first>-` or `bytes=-<suffix length>`; absent describes the whole crate")
+    ),
+    responses(
+        (status = 200, description = "Headers for the complete `application/zip` crate: `Content-Length`, `ETag`, `Accept-Ranges: bytes` and an attachment `Content-Disposition`. No body is sent"),
+        (status = 206, description = "Headers for the requested byte range, including `Content-Range` and a `Content-Length` covering the range only. No body is sent"),
+        (status = 400, description = "The bearer token cannot be forwarded to the owning node", body = ErrorResponse),
+        (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
+        (status = 404, description = "No crate to describe: unknown job, a foreign job, a kind that produces none, or an unfinished export, coded `artifact_pending` with the job's state", body = ErrorResponse),
+        (status = 410, description = "The crate's retention window has passed and it has been deleted; a retry will not bring it back", body = ErrorResponse),
+        (status = 416, description = "The requested range is not a single satisfiable byte range; the answer repeats `Accept-Ranges` and reports the crate size in `Content-Range`", body = ErrorResponse),
+        (status = 503, description = "The node owning this job could not be reached or is not yet known here; retryable, the caller may repeat the probe", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn head_job_artifact(
+    State(state): State<Arc<ServerState>>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    artifact_response(state, auth, bearer, job_id, headers, false).await
+}
+
+async fn artifact_response(
+    state: Arc<ServerState>,
+    auth: Option<AuthContext>,
+    bearer: Option<ValidatedBearer>,
+    job_id: String,
+    headers: HeaderMap,
+    download: bool,
+) -> ServerResult<Response> {
+    let job_id = crate::jobs::parse_job_id(&job_id).map_err(ServerError::from)?;
+    let now_ms = aruna_clock::unix_timestamp_millis();
+    // A destination realm reads with an export grant, only here on the owner node.
+    let grant = crate::routes::federation::export::grant_header(&headers)?;
+    let (user_id, auth_token) = match (auth, grant) {
+        (None, Some(grant)) => {
+            let context = state.get_ctx();
+            let local = state.get_realm_id();
+            let now = now_ms / 1000;
+            let admit = AdmitGrantOperation::new(local, job_id, grant, now);
+            let record = drive(admit, context.as_ref())
+                .await
+                .map_err(crate::routes::federation::export::grant_refused)?;
+            (record.principal, None)
+        }
+        (auth, _) => {
+            let auth = require_unrestricted_auth(&state, auth)?;
+            (auth.user_id, forwarded_job_auth(bearer)?)
+        }
+    };
+    let owned = match read_artifact_routed(
+        &state.get_ctx(),
+        user_id,
+        job_id,
+        now_ms,
+        None,
+        auth_token.clone(),
+    )
+    .await
+    .map_err(map_job_route)?
+    .0
+    {
+        ArtifactLookup::NotFound => return Err(ServerError::NotFound),
+        ArtifactLookup::Pending(state) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(
+                    ErrorResponse::new("RO-Crate artifact is not ready")
+                        .with_code("artifact_pending")
+                        .with_details(state.name()),
+                ),
+            )
+                .into_response());
+        }
+        ArtifactLookup::Gone => {
+            return Ok(coded_response(
+                StatusCode::GONE,
+                "RO-Crate artifact has expired",
+                "artifact_expired",
+            ));
+        }
+        ArtifactLookup::Ready(owned) => owned,
+    };
+    let range_request = match range_request(&headers) {
+        Ok(range) => range,
+        Err(()) => return Ok(range_error(owned.size)),
+    };
+    let (status, range, content_range) = match range_request {
+        Some(request) => match request.resolve(owned.size) {
+            Ok(resolved) => (
+                StatusCode::PARTIAL_CONTENT,
+                resolved.range,
+                Some(resolved.content_range),
+            ),
+            Err(_) => return Ok(range_error(owned.size)),
+        },
+        None => (
+            StatusCode::OK,
+            Range {
+                start: 0,
+                end: owned.size,
+            },
+            None,
+        ),
+    };
+    let content_length = range.end - range.start;
+    let mut response_headers = artifact_headers(&owned)?;
+    response_headers.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&content_length.to_string())
+            .map_err(|error| ServerError::InternalError(error.into()))?,
+    );
+    if let Some(content_range) = content_range {
+        response_headers.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&content_range)
+                .map_err(|error| ServerError::InternalError(error.into()))?,
+        );
+    }
+    let body = if download && content_length > 0 {
+        let permit = match download::admit(state.as_ref(), LocalKey::User(user_id)) {
+            Ok(permit) => permit,
+            Err(AdmissionError::Total) => {
+                return Err(ServerError::ServiceUnavailableReason(
+                    "download_capacity".to_string(),
+                ));
+            }
+            Err(AdmissionError::User) => {
+                return Ok(coded_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "download capacity exhausted",
+                    "download_capacity",
+                ));
+            }
+        };
+        let (lookup, read) = read_artifact_routed(
+            &state.get_ctx(),
+            user_id,
+            job_id,
+            now_ms,
+            Some(range),
+            auth_token,
+        )
+        .await
+        .map_err(map_job_route)?;
+        let read = match lookup {
+            ArtifactLookup::Ready(current) if owned.same_content(&current) => {
+                read.ok_or_else(|| {
+                    ServerError::InternalError(
+                        "artifact owner omitted the response body"
+                            .to_string()
+                            .into(),
+                    )
+                })?
+            }
+            ArtifactLookup::Ready(_) => {
+                return Err(ServerError::ServiceUnavailableReason(
+                    "job_read_unavailable".to_string(),
+                ));
+            }
+            ArtifactLookup::NotFound => return Err(ServerError::NotFound),
+            ArtifactLookup::Pending(state) => {
+                return Ok((
+                    StatusCode::NOT_FOUND,
+                    Json(
+                        ErrorResponse::new("RO-Crate artifact is not ready")
+                            .with_code("artifact_pending")
+                            .with_details(state.name()),
+                    ),
+                )
+                    .into_response());
+            }
+            ArtifactLookup::Gone => {
+                return Ok(coded_response(
+                    StatusCode::GONE,
+                    "RO-Crate artifact has expired",
+                    "artifact_expired",
+                ));
+            }
+        };
+        if read.stream_size != content_length {
+            return Err(ServerError::InternalError(
+                "artifact reader returned an unexpected range size"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        download::body(read.blob, permit)
+    } else {
+        Body::empty()
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = response_headers;
+    Ok(response)
+}
+
+fn range_error(size: u64) -> Response {
+    let mut response = coded_response(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "requested artifact range is not satisfiable",
+        "invalid_range",
+    );
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+        response.headers_mut().insert(CONTENT_RANGE, value);
+    }
+    response
+}
+
+fn artifact_headers(owned: &OwnedArtifact) -> ServerResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        ETAG,
+        HeaderValue::from_str(&format!("\"{}\"", hex::encode(owned.blake3)))
+            .map_err(|error| ServerError::InternalError(error.into()))?,
+    );
+    let encoded = utf8_percent_encode(&owned.filename, NON_ALPHANUMERIC);
+    let fallback = ascii_filename(&owned.filename);
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!(
+            "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+        ))
+        .map_err(|error| ServerError::InternalError(error.into()))?,
+    );
+    Ok(headers)
+}
+
+fn ascii_filename(filename: &str) -> String {
+    filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}

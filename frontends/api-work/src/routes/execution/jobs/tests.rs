@@ -2,25 +2,30 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::report::{ReportCursor, decode_report_row};
+use super::status::node_url;
 use super::*;
-use crate::auth::UnrestrictedAuth;
+use crate::auth::{UnrestrictedAuth, ValidatedBearer};
+use crate::download::range_request;
+use crate::error::ServerError;
 use crate::jobs::{
-    JobRequestError, MAX_OUTPUT_PREFIXES, mount_permission_path, native_input, native_outputs,
+    JobRequestError, MAX_OUTPUT_PREFIXES, bind_output_routes, family_response, forwarded_job_auth,
+    job_status_response, job_urls, mount_permission_path, native_input, native_outputs,
     output_buckets, validate_output_prefixes, workspace_request,
 };
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::structs::checksum::HASH_BLAKE3;
-use aruna_core::structs::execution::job::identity::JobState;
+use aruna_core::structs::execution::job::identity::{JobId, JobState, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{
     ArtifactRef, CollisionPolicy, ComputeResources, ExecutionSpec, ExportOmissionCounts,
-    ExportRoCrateResult, ExportRoCrateSpec, ImportMetadataTarget, ImportRoCrateResult,
-    ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget, JobPayload, OutputDestination,
-    RoCrateLimits,
+    ExportRoCrateResult, ExportRoCrateSpec, ImportMetadataTarget, ImportReportRow,
+    ImportRoCrateResult, ImportRoCrateSource, ImportRoCrateSpec, ImportRoCrateTarget, JobPayload,
+    OutputDestination, RoCrateLimits,
 };
 use aruna_core::structs::execution::job::local::{
     JobProgress, JobRecord, JobResultPayload, WorkspaceMode,
 };
-use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredFormat;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
@@ -34,10 +39,13 @@ use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_test_harness::jobs::insert_job;
 use aruna_test_harness::jobs::put_job_entry;
 use aruna_test_harness::jobs::{claim_job, complete_job, transition_to_running};
-use axum::http::header::RANGE;
+use axum::Extension;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, ETAG, RANGE};
+use axum::http::{HeaderMap, HeaderValue};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 use ulid::Ulid;
 
