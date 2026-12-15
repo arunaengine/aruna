@@ -16,31 +16,25 @@ use crate::auth::{OidcIdentity, ensure_permission};
 use crate::auth::{RealmAuth, TokenAuth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::onboarding::authorize_onboarding_admin;
-use crate::server::state::{ClaimInitialOutcome, ServerState};
-use aruna_clock::unix_timestamp_secs as now_timestamp;
-use aruna_core::onboarding::{OnboardingPurpose, OnboardingSecret};
+use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role, SessionKind};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
-use aruna_core::user::validation::email_hash;
 use aruna_ops_identity::device_node::remove_node::{
     DeviceEvictionScope, RemoveNodeConfig, RemoveNodeError, RemoveNodeOperation,
 };
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupOperation};
 use aruna_ops_identity::groups::list_groups::ListGroupOperation;
-use aruna_ops_identity::onboarding::consume_secret::{ConsumeSecretInput, ConsumeSecretOperation};
 use aruna_ops_identity::onboarding::delete_secret::{
     DeleteSecretError, DeleteSecretInput, DeleteSecretOperation,
 };
-use aruna_ops_identity::onboarding::inspect_secret::{InspectSecretInput, InspectSecretOperation};
 use aruna_ops_identity::onboarding::list_secrets::{ListSecretsOperation, OnboardingSecretEntry};
 use aruna_ops_identity::realm::read_authorization::ReadAuthorizationOperation;
 use aruna_ops_identity::users::get_user::{GetUserInput, GetUserOperation};
 use aruna_ops_identity::users::list_users::{ListUsersInput, ListUsersOperation};
-use aruna_ops_identity::users::oidc_user::{ResolveOidcInput, ResolveOidcOperation};
 use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
 use aruna_ops_identity::users::resolve_users::{ResolveUsersInput, ResolveUsersOperation};
 use aruna_ops_identity::users::search_users::{SearchUsersInput, SearchUsersOperation};
@@ -53,7 +47,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use tracing::error;
 use ulid::Ulid;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -1145,103 +1138,6 @@ async fn validate_oidc_provider(
         .await
         .map_err(|_| ServerError::Unauthorized)?;
     Ok((provider, oidc_identity))
-}
-
-async fn register_admin(
-    state: &Arc<ServerState>,
-    onboarding_secret: String,
-    oidc_identity: OidcIdentity,
-    user_id: UserId,
-    name: String,
-) -> Result<User, ServerError> {
-    let onboarding_secret =
-        OnboardingSecret::decode(&onboarding_secret).map_err(|_| ServerError::Unauthorized)?;
-    if onboarding_secret.realm_id != state.get_realm_id() {
-        return Err(ServerError::Unauthorized);
-    }
-    let secret_hash = onboarding_secret.secret_hash();
-    let inspected = drive(
-        InspectSecretOperation::new(InspectSecretInput {
-            enrollment_id: onboarding_secret.enrollment_id,
-            secret_hash: secret_hash.clone(),
-            node_id: user_id.to_string(),
-            now: now_timestamp(),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-    if inspected.purpose != OnboardingPurpose::InitialAdministrator {
-        return Err(ServerError::Forbidden);
-    }
-    if let Some(outcome) = state.admin_claim_blocked() {
-        claim_result(outcome)?;
-    }
-
-    drive(
-        ConsumeSecretOperation::new(ConsumeSecretInput {
-            enrollment_id: onboarding_secret.enrollment_id,
-            secret_hash,
-            node_id: user_id.to_string(),
-            now: now_timestamp(),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(ServerError::from)?;
-
-    let user = drive(
-        ResolveOidcOperation::new(ResolveOidcInput {
-            actor: Actor {
-                node_id: state.get_node_id(),
-                user_id,
-                realm_id: state.get_realm_id(),
-            },
-            issuer: oidc_identity.issuer,
-            subject_id: oidc_identity.subject_id,
-            name,
-            user_id,
-            // The claim keeps the verified address but never waits for an account match.
-            email_hash: oidc_identity.verified_email.as_deref().map(email_hash),
-            email: oidc_identity.email,
-            create_new: true,
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| ServerError::InternalError(err.into()))?;
-
-    claim_initial_admin(state, user.user_id).await?;
-    Ok(user)
-}
-
-fn claim_result(outcome: ClaimInitialOutcome) -> Result<(), ServerError> {
-    match outcome {
-        ClaimInitialOutcome::Claimed => Ok(()),
-        ClaimInitialOutcome::AlreadyClaimed => Err(ServerError::Conflict(
-            "initial realm administrator has already been claimed".into(),
-        )),
-        ClaimInitialOutcome::NotClaimable => Err(ServerError::Conflict(
-            "this node cannot claim the initial realm administrator".into(),
-        )),
-    }
-}
-
-async fn claim_initial_admin(state: &Arc<ServerState>, user_id: UserId) -> Result<(), ServerError> {
-    let auth_context = AuthContext {
-        user_id,
-        realm_id: state.get_realm_id(),
-        path_restrictions: None,
-        session: None,
-    };
-    let outcome = state
-        .claim_initial_admin(&auth_context)
-        .await
-        .map_err(|error| {
-            error!(error = %error, "Failed to claim initial realm admin after user registration");
-            ServerError::InternalError(error.into())
-        })?;
-    claim_result(outcome)
 }
 
 async fn validate_oidc_token(

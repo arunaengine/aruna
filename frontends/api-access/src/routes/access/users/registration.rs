@@ -2,13 +2,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{register_admin, validate_oidc_provider};
-use crate::auth::bearer_token;
+use super::validate_oidc_provider;
+use crate::auth::{OidcIdentity, bearer_token};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::server::state::ServerState;
-use aruna_core::structs::identity::auth::Actor;
+use crate::server::state::{ClaimInitialOutcome, ServerState};
+use aruna_clock::unix_timestamp_secs as now_timestamp;
+use aruna_core::onboarding::{OnboardingPurpose, OnboardingSecret};
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::email_hash;
+use aruna_ops_identity::onboarding::consume_secret::{ConsumeSecretInput, ConsumeSecretOperation};
+use aruna_ops_identity::onboarding::inspect_secret::{InspectSecretInput, InspectSecretOperation};
 use aruna_ops_identity::users::oidc_user::{
     ResolveOidcError, ResolveOidcInput, ResolveOidcOperation,
 };
@@ -18,6 +23,7 @@ use axum::Json;
 use axum::extract::State;
 use http::{HeaderMap, StatusCode};
 use std::sync::Arc;
+use tracing::error;
 use ulid::Ulid;
 
 #[utoipa::path(
@@ -168,4 +174,101 @@ pub(super) async fn register_user(
             id: user.user_id.to_string(),
         }),
     ))
+}
+
+pub(super) async fn register_admin(
+    state: &Arc<ServerState>,
+    onboarding_secret: String,
+    oidc_identity: OidcIdentity,
+    user_id: UserId,
+    name: String,
+) -> Result<User, ServerError> {
+    let onboarding_secret =
+        OnboardingSecret::decode(&onboarding_secret).map_err(|_| ServerError::Unauthorized)?;
+    if onboarding_secret.realm_id != state.get_realm_id() {
+        return Err(ServerError::Unauthorized);
+    }
+    let secret_hash = onboarding_secret.secret_hash();
+    let inspected = drive(
+        InspectSecretOperation::new(InspectSecretInput {
+            enrollment_id: onboarding_secret.enrollment_id,
+            secret_hash: secret_hash.clone(),
+            node_id: user_id.to_string(),
+            now: now_timestamp(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+    if inspected.purpose != OnboardingPurpose::InitialAdministrator {
+        return Err(ServerError::Forbidden);
+    }
+    if let Some(outcome) = state.admin_claim_blocked() {
+        claim_result(outcome)?;
+    }
+
+    drive(
+        ConsumeSecretOperation::new(ConsumeSecretInput {
+            enrollment_id: onboarding_secret.enrollment_id,
+            secret_hash,
+            node_id: user_id.to_string(),
+            now: now_timestamp(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(ServerError::from)?;
+
+    let user = drive(
+        ResolveOidcOperation::new(ResolveOidcInput {
+            actor: Actor {
+                node_id: state.get_node_id(),
+                user_id,
+                realm_id: state.get_realm_id(),
+            },
+            issuer: oidc_identity.issuer,
+            subject_id: oidc_identity.subject_id,
+            name,
+            user_id,
+            // The claim keeps the verified address but never waits for an account match.
+            email_hash: oidc_identity.verified_email.as_deref().map(email_hash),
+            email: oidc_identity.email,
+            create_new: true,
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|err| ServerError::InternalError(err.into()))?;
+
+    claim_initial_admin(state, user.user_id).await?;
+    Ok(user)
+}
+
+fn claim_result(outcome: ClaimInitialOutcome) -> Result<(), ServerError> {
+    match outcome {
+        ClaimInitialOutcome::Claimed => Ok(()),
+        ClaimInitialOutcome::AlreadyClaimed => Err(ServerError::Conflict(
+            "initial realm administrator has already been claimed".into(),
+        )),
+        ClaimInitialOutcome::NotClaimable => Err(ServerError::Conflict(
+            "this node cannot claim the initial realm administrator".into(),
+        )),
+    }
+}
+
+async fn claim_initial_admin(state: &Arc<ServerState>, user_id: UserId) -> Result<(), ServerError> {
+    let auth_context = AuthContext {
+        user_id,
+        realm_id: state.get_realm_id(),
+        path_restrictions: None,
+        session: None,
+    };
+    let outcome = state
+        .claim_initial_admin(&auth_context)
+        .await
+        .map_err(|error| {
+            error!(error = %error, "Failed to claim initial realm admin after user registration");
+            ServerError::InternalError(error.into())
+        })?;
+    claim_result(outcome)
 }

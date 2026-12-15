@@ -394,9 +394,10 @@ async fn admin_keeps_email() {
     };
     let user_id = UserId::local(Ulid::generate(), realm_id);
     let encoded = secret.encode().unwrap();
-    let admin = super::register_admin(&state, encoded, identity, user_id, "Ada".to_string())
-        .await
-        .unwrap();
+    let admin =
+        super::registration::register_admin(&state, encoded, identity, user_id, "Ada".to_string())
+            .await
+            .unwrap();
     let auth = AuthContext {
         user_id: admin.user_id,
         realm_id,
