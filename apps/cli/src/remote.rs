@@ -357,7 +357,8 @@ mod tests {
 
     #[test]
     fn refuses_local_paths() {
-        // Windows paths, a bare scheme and names with spaces are not buckets; keys stay as given.
+        // Paths with a backslash, an empty bucket and a bucket with a space are refused; keys stay
+        // as given.
         for raw in [
             r"C:\data\a.txt",
             r"data\a.txt",

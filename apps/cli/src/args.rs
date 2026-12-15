@@ -892,14 +892,14 @@ mod tests {
     #[test]
     fn parses_scope_prefixes() {
         // Only read= and write= in any case set the permission; other text stays in the pattern.
-        let scope = |raw: &str| parse_scope(raw).unwrap();
-        assert_eq!(scope("Read=b/**").permission, "READ");
-        assert_eq!(scope("WRITE=b/**").pattern, "b/**");
-        let other = scope("admin=b/**");
-        assert_eq!(
-            (other.pattern.as_str(), other.permission),
-            ("admin=b/**", "WRITE")
-        );
+        let scope = |raw: &str| {
+            let parsed = parse_scope(raw).unwrap();
+            (parsed.pattern, parsed.permission)
+        };
+        assert_eq!(scope("Read=b/**"), ("b/**".to_string(), "READ"));
+        assert_eq!(scope("wRiTe=b/**"), ("b/**".to_string(), "WRITE"));
+        assert_eq!(scope("admin=b/**"), ("admin=b/**".to_string(), "WRITE"));
+        assert_eq!(scope("b/a=c"), ("b/a=c".to_string(), "WRITE"));
         assert!(parse_scope("").is_err());
         assert!(parse_scope("read=").is_err());
     }

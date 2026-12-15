@@ -165,6 +165,9 @@ mod tests {
             config.load_token(&profile),
             Err(CliError::NotSignedIn)
         ));
+        // A second logout succeeds when the profile and the token are already gone.
+        config.forget(&profile).unwrap();
+        assert!(config.load_profile().unwrap().is_none());
     }
 
     #[test]
@@ -177,17 +180,20 @@ mod tests {
             api: "https://node.example/api/v1/".into(),
             website: "https://node.example".into(),
             node_id: Some("n1".into()),
+            realm_id: Some("r1".into()),
+            user_id: Some("u1".into()),
             user_name: Some("J\u{f6}rg".into()),
+            session_id: Some("s1".into()),
             expires_at: Some("2026-12-31T00:00:00Z".into()),
-            ..Profile::default()
         };
         config.save_profile(&profile).unwrap();
         let loaded = config.load_profile().unwrap().unwrap();
-        assert_eq!(
-            (loaded.api, loaded.node_id, loaded.user_name),
-            (profile.api, profile.node_id, profile.user_name)
-        );
-        assert_eq!(loaded.realm_id, None);
+        let fields = |saved: Profile| {
+            let ids = (saved.node_id, saved.realm_id, saved.user_id);
+            let user = (saved.user_name, saved.session_id, saved.expires_at);
+            (saved.api, saved.website, ids, user)
+        };
+        assert_eq!(fields(loaded), fields(profile));
     }
 
     #[test]
@@ -197,16 +203,6 @@ mod tests {
         std::fs::write(dir.path().join(PROFILE_FILE), b"{\"api\": ").unwrap();
         let config = Config::new(Some(dir.path().to_path_buf())).unwrap();
         assert!(matches!(config.load_profile(), Err(CliError::Json(_))));
-    }
-
-    #[test]
-    fn forgets_missing_profile() {
-        // Logout succeeds when the profile file is already gone.
-        keyring_core::set_default_store(keyring_core::mock::Store::new().unwrap());
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::new(Some(dir.path().to_path_buf())).unwrap();
-        config.forget(&Profile::default()).unwrap();
-        assert!(config.load_profile().unwrap().is_none());
     }
 
     #[cfg(unix)]

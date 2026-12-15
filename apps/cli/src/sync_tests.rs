@@ -204,6 +204,8 @@ fn finds_sigma_clashes() {
     assert_eq!(clashes, vec!["\u{3c2}.txt", "\u{3c3}.txt"]);
 }
 
+// APFS and HFS+ refuse names that are not valid UTF-8, so macOS cannot hold such a file.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn refuses_invalid_names() {
     // A name that is not valid Unicode stops the walk instead of syncing under a lossy key.
@@ -218,10 +220,7 @@ fn refuses_invalid_names() {
         use std::os::windows::ffi::OsStringExt;
         std::ffi::OsString::from_wide(&[0x62, 0xD800, 0x2E, 0x74])
     };
-    // APFS refuses such names itself, so macOS has nothing to walk.
-    if std::fs::write(dir.path().join(&name), b"x").is_err() {
-        return;
-    }
+    std::fs::write(dir.path().join(&name), b"x").unwrap();
     let error = walk_local(dir.path()).unwrap_err();
     assert!(error.to_string().contains("not valid UTF-8"), "{error}");
 }
