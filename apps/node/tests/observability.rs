@@ -120,6 +120,26 @@ async fn metrics_expose_series() -> TestResult<()> {
             gauge_value(&body, "aruna_node_started").is_some(),
             "node_started gauge missing: {body}"
         );
+        // The seed harness builds its metrics by hand and never sets a start time.
+        assert_eq!(
+            gauge_value(&body, "aruna_node_start_time_seconds "),
+            Some(0.0),
+            "start time gauge missing: {body}"
+        );
+        assert!(
+            gauge_value(&body, "aruna_storage_failures_total ").is_some(),
+            "storage failure counter missing: {body}"
+        );
+        for check in ["startup", "storage", "sync"] {
+            assert!(
+                gauge_value(
+                    &body,
+                    &format!("aruna_readiness_check{{check=\"{check}\"}}")
+                )
+                .is_some(),
+                "readiness gauge for {check} missing: {body}"
+            );
+        }
         assert!(
             body.contains("aruna_build_info{version=\""),
             "missing build info: {body}"
@@ -1232,6 +1252,34 @@ async fn gate_survives_outage() -> TestResult<()> {
         scrape.contains("aruna_recovery_state{state=\"degraded\"} 1"),
         "{scrape}"
     );
+
+    // The real binary sets its start time and reports its volumes; the readiness
+    // gauges follow /readyz within one sampling interval.
+    let scrape = node
+        .wait_body(
+            "/metrics",
+            StatusCode::OK,
+            "aruna_readiness_check{check=\"storage\"} 1",
+        )
+        .await;
+    assert!(
+        gauge_value(&scrape, "aruna_node_start_time_seconds ").is_some_and(|start| start > 0.0),
+        "start time not set: {scrape}"
+    );
+    assert!(
+        scrape.contains("aruna_readiness_check{check=\"startup\"} 1"),
+        "{scrape}"
+    );
+    for volume in ["database", "content"] {
+        assert!(
+            gauge_value(
+                &scrape,
+                &format!("aruna_volume_size_bytes{{volume=\"{volume}\"}}")
+            )
+            .is_some_and(|size| size > 0.0),
+            "size of the {volume} volume missing: {scrape}"
+        );
+    }
 
     node.terminate().await;
     Ok(())
