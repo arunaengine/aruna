@@ -1378,6 +1378,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/tests/build_images.sh
 
+      - name: Run upgrade check contract tests
+        if: ${{ !cancelled() }}
+        run: bash scripts/tests/upgrade_check.sh
+
   clippy:
     runs-on: ubuntu-latest
     # Hang cap for one workspace clippy build, not a performance budget.
@@ -1927,3 +1931,72 @@ jobs:
             || die "test containers leaked"
 
           echo "both compose recipes started and stopped cleanly"
+
+  # Writes data with the last release, migrates it with this build's aruna-doctor and reads it back
+  # with this build's node, as the upgrade in docs/deployment.md does. Not yet a required check:
+  # it is meant to become one in the repository settings once it has passed on a real run.
+  upgrade-check:
+    needs: [test-build-node, release-build]
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.test-build-node.result == 'success')
+      || (github.event_name != 'pull_request' && needs.release-build.result == 'success')) }}
+    runs-on: ubuntu-latest
+    # Hang cap for the image build, the release pull, the node starts and the doctor runs, not a
+    # performance budget.
+    timeout-minutes: 60
+    env:
+      BINARIES: ${{ github.event_name == 'pull_request' && 'node-binaries' || 'release-binaries' }}
+      LLVM_PROFILE_FILE: /dev/null
+      # The release workflow moves v3 to the newest published release, so no tag is kept here.
+      OLD_IMAGE: ghcr.io/arunaengine/aruna:v3
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.BINARIES }}
+
+      - name: Hash the iroh-doctor stage
+        id: iroh-stage
+        run: echo "hash=$(sed -n '/ AS iroh$/,/^$/p' Dockerfile | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      # The compose-start job saves this build on main; a miss compiles it in the image build.
+      - name: Restore the iroh-doctor build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .prebuilt/iroh-doctor
+          key: iroh-doctor-${{ steps.iroh-stage.outputs.hash }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The gha cache backend reads the Actions runtime token, which run steps lack by default.
+      - name: Expose the Actions runtime
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
+
+      # Reads the image cache that compose-start writes on main; this job never writes it.
+      - name: Build the node image
+        run: |
+          set -euo pipefail
+          mkdir -p .prebuilt && tar -xf "$BINARIES.tar" -C .prebuilt && rm "$BINARIES.tar"
+          docker buildx build --load -t aruna:upgrade-check --build-arg NODE_BINARIES=prebuilt \
+            --cache-from type=gha,scope=compose-image .
+
+      # Pull request binaries are unoptimized and instrumented; 240 s matches compose-start.
+      - name: Upgrade from the last release
+        env:
+          ARUNA_UPGRADE_READY_TIMEOUT_SECS: 240
+        run: bash scripts/upgrade_check.sh --old-image "$OLD_IMAGE" --new-image aruna:upgrade-check
+
+      # Facts, migrate reports and node logs with secrets redacted; never the data directory.
+      - name: Upload the upgrade evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade-check-evidence
+          path: target/upgrade-check/evidence-*
+          if-no-files-found: warn
+          retention-days: 7

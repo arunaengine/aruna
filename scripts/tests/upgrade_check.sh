@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+# Contract test for scripts/upgrade_check.sh; stub docker and curl binaries stand in for both nodes.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+set -uo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aruna-upgrade-check.XXXXXX")" || exit 1
+FAKE_BIN="$WORK_DIR/bin"
+# The script keeps its runs under <repository>/target, so it runs from a copy in WORK_DIR.
+REPO="$WORK_DIR/repo"
+SCRIPT="$REPO/scripts/upgrade_check.sh"
+STATE="$WORK_DIR/state"
+TRACE="$WORK_DIR/trace.log"
+CALLS="$WORK_DIR/calls.log"
+RUNS="$WORK_DIR/runs.log"
+OLD=registry.test/aruna:old
+NEW=aruna:new
+SECRETS=(stub-bootstrap-secret stub-admin-token stub-session-token stub-s3-secret)
+FAILED=0
+
+cleanup() {
+  local code=$?
+  rm -rf "$WORK_DIR"
+  exit "$code"
+}
+
+trap cleanup EXIT
+
+pass() {
+  printf 'ok   %s\n' "$1"
+}
+
+fail() {
+  printf 'FAIL %s\n' "$1" >&2
+  if (($# > 1)); then
+    printf '     %s\n' "$2" >&2
+  fi
+  FAILED=$((FAILED + 1))
+}
+
+check_has() {
+  if [[ "$2" == *"$3"* ]]; then pass "$1"; else fail "$1" "expected to find: $3"; fi
+}
+
+check_lacks() {
+  if [[ "$2" == *"$3"* ]]; then fail "$1" "expected not to find: $3"; else pass "$1"; fi
+}
+
+check_eq() {
+  if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1" "expected [$2], got [$3]"; fi
+}
+
+write_stubs() {
+  mkdir -p "$FAKE_BIN" "$REPO/scripts"
+  cp "$ROOT_DIR/scripts/upgrade_check.sh" "$SCRIPT"
+  cat >"$FAKE_BIN/docker" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+role() { case "$1" in "$STUB_NEW_IMAGE") echo new ;; *) echo old ;; esac; }
+# Containers are named <run>-<suffix>; the trace and the state files keep the suffix. A node
+# container is up while up-<suffix> exists, and `serving` names the role that answers requests.
+# The node database is the data directory: rows-node holds its rows and `layout` its number.
+last="${*: -1}"
+suffix="${last##*-}"
+case "$1" in
+  pull)
+    echo "pull $last" >>"$TRACE"
+    [[ "$last" != "${STUB_PULL_FAIL:-}" ]]
+    ;;
+  image)
+    if [[ "$3" == "-f" ]]; then echo "sha256:stub"; elif [[ "${STUB_NO_LOCAL:-0}" == "1" ]]; then exit 1; fi
+    ;;
+  ps) cat "$STATE/names" 2>/dev/null || true ;;
+  inspect)
+    if [[ "$3" != *Running* ]]; then
+      cat "$STATE/exit-$suffix"
+    elif [[ -f "$STATE/up-$suffix" ]]; then
+      echo true
+    else
+      echo false
+    fi
+    ;;
+  logs)
+    if [[ "$suffix" == refused ]]; then
+      echo 'ERROR The database at /data has no storage layout number. Run `aruna-doctor migrate /data`'
+    elif [[ -f "$STATE/minted" ]]; then
+      # A node log can hold the admin token only once it exists.
+      printf 'stub %s log with stub-admin-token\n' "$suffix"
+    else
+      printf 'stub %s log\n' "$suffix"
+    fi
+    ;;
+  stop)
+    # Stops take their exit codes from STUB_STOP_CODES in order; a stopped container keeps its code.
+    echo "stop $suffix" >>"$TRACE"
+    read -ra codes <<<"${STUB_STOP_CODES:-0}"
+    count="$(cat "$STATE/stops" 2>/dev/null || echo 0)"
+    echo $((count + 1)) >"$STATE/stops"
+    if [[ -f "$STATE/up-$suffix" ]]; then
+      echo "${codes[count]:-0}" >"$STATE/exit-$suffix"
+      rm -f "$STATE/up-$suffix" "$STATE/serving"
+    fi
+    ;;
+  start)
+    echo "start $suffix" >>"$TRACE"
+    cp "$STATE/role-$suffix" "$STATE/up-$suffix"
+    cp "$STATE/role-$suffix" "$STATE/serving"
+    ;;
+  wait)
+    # A container that still runs never ends the wait; its hang cap gives up with 124.
+    echo "wait $suffix" >>"$TRACE"
+    [[ ! -f "$STATE/up-$suffix" ]] || exit 124
+    cat "$STATE/exit-$suffix"
+    ;;
+  rm) echo "rm $suffix" >>"$TRACE" ;;
+  run)
+    shift
+    detach=0 name="" doctor=0 user="" mounts=() data="" digest=""
+    while [[ "$1" == -* ]]; do
+      case "$1" in
+        -d) detach=1; shift ;;
+        --rm) shift ;;
+        --name) name=$2; shift 2 ;;
+        --entrypoint) doctor=1; shift 2 ;;
+        --user) user=$2; shift 2 ;;
+        -v) mounts+=("$2"); shift 2 ;;
+        --network | -e) shift 2 ;;
+        *) echo "unexpected docker run option $1" >&2; exit 1 ;;
+      esac
+    done
+    for mount in ${mounts[@]+"${mounts[@]}"}; do
+      case "$mount" in
+        *:/data) data="${mount%:/data}" ;;
+        *:/digest) digest="${mount%:/digest}" ;;
+      esac
+    done
+    image=$1
+    shift
+    suffix="${name##*-}"
+    if ((detach)); then
+      echo "run-node $image" >>"$TRACE"
+      echo "node $image user=$user mounts=${mounts[*]}" >>"$RUNS"
+      echo "$name" >>"$STATE/names"
+      role "$image" >"$STATE/role-$suffix"
+      if [[ "$(role "$image")" == old ]]; then
+        # The old release writes its database, a sync store and a blob outside both.
+        mkdir -p "$data/keyspaces" "$data/document-sync" "$data/blobstore"
+        touch "$data/version" "$data/document-sync/version" "$data/0.jnl"
+        [[ -f "$data/blobstore/blob" ]] || echo blob >"$data/blobstore/blob"
+        [[ -f "$STATE/layout" ]] || echo "${STUB_OLD_LAYOUT:-null}" >"$STATE/layout"
+        echo "rows of the old release" >"$STATE/rows-node"
+      elif [[ "$(cat "$STATE/layout")" != 1 && -z "${STUB_NO_REFUSAL:-}" ]]; then
+        # A refused start may rotate Fjall files at the database root, which hold no rows.
+        echo rotated >>"$data/0.jnl"
+        [[ -z "${STUB_REFUSED_WRITES:-}" ]] || echo "row of a refused start" >>"$STATE/rows-node"
+        echo "${STUB_REFUSE_CODE:-81}" >"$STATE/exit-$suffix"
+        exit 0
+      fi
+      cp "$STATE/role-$suffix" "$STATE/up-$suffix"
+      cp "$STATE/role-$suffix" "$STATE/serving"
+      exit 0
+    fi
+    ((doctor)) || exit 1
+    echo "doctor $image $*" >>"$TRACE"
+    echo "doctor $image $1 user=$user mounts=${mounts[*]}" >>"$RUNS"
+    case "$1" in
+      recover-admin) printf 'minted\nstub-bootstrap-secret\n' ;;
+      create-token)
+        [[ "$*" == *"--bootstrap-secret stub-bootstrap-secret"* ]] || exit 1
+        touch "$STATE/minted"
+        echo stub-admin-token
+        ;;
+      info)
+        if [[ "${ARUNA_TOKEN:-}" == stub-admin-token && -f "$STATE/serving" ]]; then
+          echo '{"config": {}, "layout": {"expected": 1, "stored": null, "unread": "running"}, "endpoint_info": {}}'
+          exit 0
+        fi
+        # No node answers: the layout of the mounted data, then the failed request.
+        if [[ -n "$data" && -z "${STUB_INFO_BLIND:-}" ]]; then
+          printf '{"layout": {"expected": 1, "stored": %s}}\n' "$(cat "$STATE/layout")"
+        else
+          echo '{"layout": {"expected": 1, "stored": null, "unread": "no database at /data"}}'
+        fi
+        echo "error: request to http://127.0.0.1/api/v1/system/info failed" >&2
+        exit 1
+        ;;
+      migrate)
+        [[ "$2" == /data && -n "$data" ]] || exit 2
+        before="$(cat "$STATE/layout")"
+        runs="$(cat "$STATE/migrations" 2>/dev/null || echo 0)"
+        echo $((runs + 1)) >"$STATE/migrations"
+        if [[ -n "${STUB_UNKNOWN_ROWS:-}" ]]; then
+          printf '{"layout_before": %s, "layout_after": %s, "unknown_rows": ["audit/00: no shape"]}\n' \
+            "$before" "$before"
+          echo "error: 1 rows match no known shape" >&2
+          exit 1
+        fi
+        if ((runs == 0)); then
+          echo "rows rewritten by migrate" >>"$STATE/rows-node"
+        elif [[ -n "${STUB_REMIGRATE_TOUCH:-}" ]]; then
+          echo changed >>"$data/blobstore/blob"
+        fi
+        echo 1 >"$STATE/layout"
+        printf '{"layout_before": %s, "layout_after": %s, "unknown_rows": []}\n' \
+          "$before" "${STUB_LAYOUT_AFTER:-1}"
+        ;;
+      snapshot)
+        # A counter stands in for the creation time in the 27 byte header, so headers differ.
+        count="$(cat "$STATE/snapshots" 2>/dev/null || echo 0)"
+        echo $((count + 1)) >"$STATE/snapshots"
+        store=node
+        [[ "$2" == /data ]] || store="${2#/data/}"
+        {
+          printf '%027d' "$count"
+          cat "$STATE/rows-$store" 2>/dev/null || true
+          [[ "$store" != node ]] || cat "$STATE/layout"
+        } >"$digest/${3#/digest/}"
+        echo "Snapshot created"
+        ;;
+    esac
+    ;;
+  *) echo "unexpected docker command $*" >&2; exit 1 ;;
+esac
+STUB
+  cat >"$FAKE_BIN/curl" <<'STUB'
+#!/usr/bin/env python3
+import hashlib, json, os, sys, urllib.parse
+
+state = os.environ["STATE"]
+args = sys.argv[1:]
+method, headers, body, dump, out, url, user = "GET", {}, b"", None, None, None, None
+while args:
+    arg = args.pop(0)
+    if arg in ("-X", "-H", "-d", "--data-binary", "-D", "-o", "-m", "--aws-sigv4", "--user"):
+        value = args.pop(0)
+        if arg == "-X": method = value
+        elif arg == "-H":
+            name, _, text = value.partition(":")
+            headers[name.strip().lower()] = text.strip()
+        elif arg == "-d": body = value.encode()
+        elif arg == "--data-binary": body = open(value[1:], "rb").read()
+        elif arg == "-D": dump = value
+        elif arg == "-o": out = value
+        elif arg == "--user": user = value
+    elif arg == "-I": method = "HEAD"
+    elif arg == "--version":
+        print("curl 0.0.0 (stub)")
+        sys.exit(0)
+    elif arg.startswith("-"): pass
+    else: url = arg
+parsed = urllib.parse.urlsplit(url)
+query = dict(urllib.parse.unquote(p).partition("=")[::2] for p in parsed.query.split("&") if p)
+role = open(os.path.join(state, "serving")).read().strip() if os.path.exists(os.path.join(state, "serving")) else None
+with open(os.environ["CALLS"], "a") as log:
+    log.write(f"{method} {url} {role}\n")
+if role is None:
+    sys.exit(7)
+db_path = os.path.join(state, "db.json")
+db = json.load(open(db_path)) if os.path.exists(db_path) else {"groups": [], "sessions": [], "objects": {}, "parts": {}}
+
+def reply(code, payload=b"", head=None):
+    json.dump(db, open(db_path, "w"))
+    if code >= 400:
+        sys.stderr.write(f"curl: (22) The requested URL returned error: {code}\n")
+        sys.exit(22)
+    lines = [f"HTTP/1.1 {code} OK"] + [f"{k}: {v}" for k, v in (head or {}).items()]
+    if dump == "-" or method == "HEAD":
+        sys.stdout.write("\r\n".join(lines) + "\r\n\r\n")
+    data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    if method != "HEAD":
+        if out: open(out, "wb").write(data)
+        else: sys.stdout.buffer.write(data)
+    sys.exit(0)
+
+# The new node may lose one object or change one fact, so each comparison can be shown to fail.
+lost = os.environ.get("STUB_LOSE_KEY") if role == "new" else None
+change = os.environ.get("STUB_CHANGE") if role == "new" else None
+if parsed.path == "/readyz":
+    reply(200)
+if parsed.path.startswith("/api/v1/"):
+    route = parsed.path[len("/api/v1"):]
+    tokens = {"Bearer stub-admin-token": "admin", "Bearer stub-session-token": "session"}
+    if headers.get("authorization") not in tokens:
+        reply(401)
+    if route == "/system/info":
+        reply(200, {"node": {"peer_id": "stub-peer"}})
+    if route == "/access/users/me":
+        groups = [] if change == "member" else [{"group_id": g} for g in db["groups"]]
+        reply(200, {"user": {"user_id": "stub-user"}, "groups": groups})
+    if route == "/access/groups" and method == "POST":
+        db["groups"].append("stub-group")
+        reply(201, {"group_id": "stub-group"})
+    if route == "/access/groups":
+        reply(200, {"groups": [{"group_id": g, "display_name": "upgrade-check", "realm_id": "r"} for g in db["groups"]]})
+    if route == "/access/credentials" and method == "POST":
+        reply(201, {"access_key_id": "stub-access", "access_secret": "stub-s3-secret"})
+    if route == "/access/sessions" and method == "POST":
+        request = json.loads(body)
+        db["sessions"].append({"session_id": "stub-session", "kind": request["kind"], "label": request["label"],
+                               "created_at": "t0", "expires_at": "t1", "revoked": False, "current": False})
+        reply(201, {"session_id": "stub-session", "token": "stub-session-token"})
+    if route == "/access/sessions":
+        sessions = [dict(s, expires_at="t9") if change == "session" else s for s in db["sessions"]]
+        reply(200, {"sessions": sessions})
+    if route == "/metadata" and method == "POST":
+        request = json.loads(body)
+        db["metadata"] = {"document_id": "stub-document", "group_id": request["group_id"],
+                          "document_path": request["path"], "graph_iri": "https://w3id.org/aruna/stub-document",
+                          "public": False, "replicas": 1, "created_at": "t2", "updated_at": "t2",
+                          "revision": "e1", "name": request["name"], "polls": 0}
+        reply(201, {k: v for k, v in db["metadata"].items() if k not in ("name", "polls")})
+    if route == "/metadata/stub-document" and "metadata" in db:
+        summary = {k: v for k, v in db["metadata"].items() if k not in ("name", "polls")}
+        if change == "metadata": summary["updated_at"] = "t3"
+        reply(200, summary)
+    if route == "/metadata/stub-document/rocrate" and query.get("view") == "raw" and "metadata" in db:
+        db["metadata"]["polls"] += 1
+        pending = os.environ.get("STUB_METADATA_PENDING") and db["metadata"]["polls"] < 2
+        projection = "pending" if pending else os.environ.get("STUB_METADATA_STATE", "materialized")
+        entity = {"@id": "./", "@type": "Dataset", "name": "changed" if change == "entity" else db["metadata"]["name"]}
+        reply(200, {"raw": {"@context": "c", "@graph": [{"@id": "ro-crate-metadata.json"}, entity]},
+                    "winning_event_id": "e1", "projection_state": projection,
+                    "context_digest": "c1", "dataset_digest": "d1"})
+    reply(404)
+if user != "stub-access:stub-s3-secret":
+    reply(403)
+bucket, _, key = parsed.path[1:].partition("/")
+objects = db["objects"]
+if not key and method == "PUT":
+    reply(200)
+if not key:
+    listed = sorted(objects.items(), reverse=change == "order")
+    rows = ""
+    for k, o in listed:
+        if k == lost: continue
+        size = o["size"] + 1 if change == "size" and k == "data/sequence.txt" else o["size"]
+        etag = '"changed"' if change == "etag" and k == "notes/readme.txt" else o["etag"]
+        rows += f"<Contents><Key>{k}</Key><Size>{size}</Size><ETag>{etag}</ETag></Contents>"
+    reply(200, f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{rows}</ListBucketResult>'.encode())
+if method == "POST" and "uploads" in query:
+    reply(200, b"<InitiateMultipartUploadResult><UploadId>stub upload+1</UploadId></InitiateMultipartUploadResult>")
+if method == "PUT" and "partNumber" in query:
+    etag = '"%s"' % hashlib.md5(body).hexdigest()
+    open(os.path.join(state, "part-" + query["partNumber"]), "wb").write(body)
+    db["parts"][query["partNumber"]] = [etag, query["uploadId"]]
+    reply(200, head={"ETag": etag})
+blob = os.path.join(state, hashlib.sha256(key.encode()).hexdigest())
+if method == "POST" and "uploadId" in query:
+    joined = b"".join(open(os.path.join(state, "part-" + n), "rb").read()
+                      for n in sorted(db["parts"], key=int)
+                      if db["parts"][n][1] == query["uploadId"] and db["parts"][n][0] in body.decode())
+    open(blob, "wb").write(joined)
+    objects[key] = {"size": len(joined), "etag": '"stub-%d"' % len(db["parts"]), "headers": {}}
+    reply(200, b"<CompleteMultipartUploadResult/>")
+if method == "PUT":
+    open(blob, "wb").write(body)
+    kept = {k: v for k, v in headers.items() if k == "content-type" or k.startswith("x-amz-meta-")}
+    objects[key] = {"size": len(body), "etag": '"%s"' % hashlib.md5(body).hexdigest(), "headers": kept}
+    reply(200)
+if key not in objects or key == lost:
+    reply(404)
+content = open(blob, "rb").read()
+if change == "body" and key == "data/sequence.txt":
+    content += b"x"
+head = dict(objects[key]["headers"])
+if change == "type" and key == "notes/readme.txt":
+    head["content-type"] = "application/octet-stream"
+if change == "meta" and key == "notes/readme.txt":
+    head.pop("x-amz-meta-written-by", None)
+reply(200, content, head)
+STUB
+  chmod +x "$FAKE_BIN/docker" "$FAKE_BIN/curl"
+}
+
+# Runs the script against fresh stub state; extra environment comes before `--`.
+run_check() {
+  rm -rf "$STATE" "$REPO/target"
+  mkdir -p "$STATE"
+  : >"$TRACE"
+  : >"$CALLS"
+  : >"$RUNS"
+  local -a extra=()
+  while (($# > 0)) && [[ "$1" != "--" ]]; do
+    extra+=("$1")
+    shift
+  done
+  shift
+  OUT="$(env PATH="$FAKE_BIN:$PATH" STATE="$STATE" TRACE="$TRACE" CALLS="$CALLS" RUNS="$RUNS" \
+    STUB_NEW_IMAGE="$NEW" ${extra[@]+"${extra[@]}"} bash "$SCRIPT" "$@" 2>&1)"
+  RC=$?
+}
+
+check_no_secrets() {
+  local secret
+  for secret in "${SECRETS[@]}"; do
+    check_lacks "$1 prints no $secret" "$OUT" "$secret"
+  done
+}
+
+# The evidence folder a failed run kept.
+evidence() {
+  find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1 -name 'evidence-*'
+}
+
+write_stubs
+SNAPSHOTS="doctor $NEW snapshot /data /digest/node
+doctor $NEW snapshot /data/document-sync /digest/document-sync"
+DOCTOR_USER="user=$(id -u):$(id -g) "
+
+# Case 1: help and argument errors run nothing.
+run_check -- --help
+check_eq "help exits 0" 0 "$RC"
+check_has "help names the migrate step" "$OUT" "aruna-doctor migrate /data"
+run_check -- --bogus
+check_eq "unknown argument fails" 1 "$RC"
+check_has "unknown argument is named" "$OUT" "unknown argument: --bogus"
+run_check -- --old-image "$OLD"
+check_eq "missing new image fails" 1 "$RC"
+check_has "missing new image is named" "$OUT" "--new-image or ARUNA_UPGRADE_NEW_IMAGE is required"
+check_eq "argument errors run no docker command" "" "$(cat "$TRACE")"
+
+# Case 2: a full upgrade from a release before layout numbers runs every step in order.
+run_check ARUNA_UPGRADE_OLD_IMAGE="$OLD" ARUNA_UPGRADE_NEW_IMAGE="$NEW" --
+check_eq "upgrade passes" 0 "$RC"
+check_has "upgrade prints the pass line" "$OUT" "PASS upgrade check from $OLD to $NEW"
+expected_trace="pull $OLD
+run-node $OLD
+stop old
+doctor $OLD recover-admin
+doctor $OLD create-token --oidc-username upgrade-admin --oidc-password unused --bootstrap-secret stub-bootstrap-secret
+start old
+stop old
+doctor $NEW info
+$SNAPSHOTS
+run-node $NEW
+wait refused
+$SNAPSHOTS
+doctor $NEW migrate /data
+doctor $NEW info
+$SNAPSHOTS
+doctor $NEW migrate /data
+$SNAPSHOTS
+run-node $NEW
+doctor $NEW info
+rm old
+rm refused
+rm new"
+check_eq "steps run in the documented order" "$expected_trace" "$(cat "$TRACE")"
+check_has "the refusal names the layout numbers" "$OUT" "the old data holds layout null; the new image expects layout 1"
+check_has "the refusal is checked" "$OUT" "refused the old data with exit code 81 and changed nothing"
+check_has "the second migrate is checked" "$OUT" "a second run changed nothing"
+check_eq "every write goes to the old node" "" \
+  "$(grep -E '^(PUT|POST) ' "$CALLS" | grep -v ' old$')"
+check_eq "every request goes to the loopback address" "" \
+  "$(grep -v ' http://127\.0\.0\.1:[0-9]*/' "$CALLS")"
+check_has "objects are read from the new node" "$(grep ' new$' "$CALLS")" "/upgrade-check/multipart/parts.bin"
+check_has "metadata is read from the new node" "$(grep ' new$' "$CALLS")" "/metadata/stub-document/rocrate?view=raw"
+check_eq "every doctor run mounts the data directory" "" "$(grep '^doctor ' "$RUNS" | grep -v '/data:/data')"
+check_eq "every doctor run uses the host user" "" "$(grep '^doctor ' "$RUNS" | grep -v "$DOCTOR_USER")"
+check_eq "migrate, info and snapshot run with the new image" "" \
+  "$(grep -E '^doctor [^ ]+ (migrate|info|snapshot) ' "$RUNS" | grep -v "^doctor $NEW ")"
+check_eq "the old doctor mints the admin" "" \
+  "$(grep -E '^doctor [^ ]+ (recover-admin|create-token) ' "$RUNS" | grep -v "^doctor $OLD ")"
+check_eq "migrate and info read the node configuration" "" \
+  "$(grep -E '^doctor [^ ]+ (migrate|info) ' "$RUNS" | grep -v '/run/.env:ro')"
+check_eq "both starts of the new image mount the data directory" "2" \
+  "$(grep -c "^node $NEW ${DOCTOR_USER}mounts=.*/data:/data" "$RUNS")"
+check_eq "the run directory is removed" "" "$(ls "$REPO/target/upgrade-check")"
+check_no_secrets "upgrade"
+script_code="$(sed -n 's/^REFUSED_EXIT_CODE=//p' "$SCRIPT")"
+node_code="$(sed -n 's/^pub const REFUSED_EXIT_CODE: i32 = \([0-9]*\);$/\1/p' \
+  "$ROOT_DIR/domain/core/src/structs/identity/node_layout.rs")"
+check_eq "the refusal exit code is the node's" "$node_code" "$script_code"
+
+# Case 3: flags win over the environment; --keep keeps the stopped containers and the directory.
+run_check ARUNA_UPGRADE_OLD_IMAGE=registry.test/aruna:ignored STUB_NO_LOCAL=1 STUB_METADATA_PENDING=1 -- \
+  --old-image "$OLD" --new-image "$NEW" --keep
+check_eq "kept upgrade passes" 0 "$RC"
+check_has "flags choose the old image" "$(head -n 1 "$TRACE")" "pull $OLD"
+check_has "a missing new image is pulled" "$(cat "$TRACE")" "pull $NEW"
+check_lacks "keep removes no container" "$(cat "$TRACE")" "rm "
+check_eq "keep stops the new node" "stop new" "$(tail -n 1 "$TRACE")"
+kept="$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1)"
+check_has "keep leaves the read-back files" "$(ls "$kept")" "after.txt"
+check_eq "the node listens on loopback only" "" \
+  "$(grep -E '^(SOCKET|P2P_SOCKET|OPS_SOCKET|S3)_ADDRESS=' "$kept/.env" | grep -v '=127\.0\.0\.1:')"
+check_has "the node gets a long drain" "$(cat "$kept/.env")" "ARUNA_SHUTDOWN_GRACE_SECS=60"
+check_eq "both nodes saw the same facts" "$(cat "$kept/before.txt")" "$(cat "$kept/after.txt")"
+check_eq "a pending projection is awaited" "materialized" \
+  "$(sed -n 's/^metadata stub-document projection_state "\(.*\)"$/\1/p' "$kept/before.txt")"
+# Each fact kind of the comparison: dropping one from the snapshot fails here.
+for fact in "node stub-peer" "user stub-user" "member stub-group" 'group stub-group name "upgrade-check"' \
+  'session stub-session kind "api"' 'session stub-session created_at "t0"' \
+  'session stub-session expires_at "t1"' 'session stub-session revoked false' \
+  "session-user stub-user" 'metadata stub-document group_id "stub-group"' \
+  'metadata stub-document document_path "upgrade-check/record"' \
+  'metadata stub-document updated_at "t2"' 'metadata stub-document winning_event_id "e1"' \
+  'metadata stub-document entity {"@id": "./", "@type": "Dataset", "name": "Upgrade check"}' \
+  "listing data/sequence.txt empty.txt multipart/parts.bin notes/readme.txt" \
+  "object data/sequence.txt size 108894" "object data/sequence.txt sha256 " \
+  "object notes/readme.txt etag " "object multipart/parts.bin size 6291457" \
+  "object notes/readme.txt header content-type text/plain" \
+  "object notes/readme.txt header x-amz-meta-purpose upgrade-check" \
+  "object notes/readme.txt header x-amz-meta-written-by old-release"; do
+  check_has "the comparison holds: $fact" "$(cat "$kept/before.txt")" "$fact"
+done
+
+# Case 4: the default old image is the floating tag of the newest release; a kill fails the stop.
+run_check STUB_STOP_CODES=137 -- --new-image "$NEW"
+check_has "the default old image is v3" "$(head -n 1 "$TRACE")" "pull ghcr.io/arunaengine/aruna:v3"
+check_eq "a node killed on stop fails the check" 1 "$RC"
+check_has "the stop failure is named" "$OUT" "exited with code 137 when it was stopped"
+check_has "a failure prints the fail line" "$OUT" "FAIL upgrade check"
+
+# Case 5: the stop before migrate is checked as strictly, and its failure runs no migration.
+run_check STUB_STOP_CODES="0 75" -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a forced exit before migrate fails" 1 "$RC"
+check_has "the forced exit is named" "$OUT" "exited with code 75 when it was stopped"
+check_eq "the forced exit comes from the second stop" 2 "$(grep -c '^stop old$' "$TRACE")"
+check_lacks "a failed stop runs no migration" "$(cat "$TRACE")" "migrate"
+
+# Case 6: the documented incomplete drain (exit code 1) is logged, and the data decides.
+run_check STUB_STOP_CODES="1 1" -- --old-image "$OLD" --new-image "$NEW"
+check_eq "an incomplete drain passes when the data reads back" 0 "$RC"
+check_has "the incomplete drain is logged" "$OUT" "reported an incomplete drain (exit code 1)"
+check_no_secrets "incomplete drain"
+
+# Case 7: an object the new node no longer shows fails the comparison and keeps the evidence.
+run_check STUB_LOSE_KEY=notes/readme.txt -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a lost object fails the check" 1 "$RC"
+check_has "the comparison names the object" "$OUT" "-object notes/readme.txt"
+check_has "the failure prints the fail line" "$OUT" "FAIL upgrade check from $OLD to $NEW"
+check_has "the failure prints the migrate report" "$OUT" '"layout_after": 1'
+check_has "the failure prints the log of the new node" "$OUT" "Last log lines of"
+check_eq "a failed run removes every container" "rm old
+rm refused
+rm new" "$(grep '^rm ' "$TRACE")"
+kept="$(evidence)"
+check_eq "a failed run removes its directory" "$(basename "$kept")" "$(ls "$REPO/target/upgrade-check")"
+for file in before.txt after.txt expected.txt migrate.json migrate-again.json layout-old.json \
+  old.log refused.log new.log; do
+  check_eq "the evidence keeps $file" "yes" "$([[ -s "$kept/$file" ]] && echo yes)"
+done
+for secret in "${SECRETS[@]}"; do
+  check_eq "the evidence holds no $secret" "" "$(grep -rlF "$secret" "$kept")"
+done
+check_has "the evidence redacts the logs" "$(cat "$kept/old.log")" "[redacted]"
+check_eq "the evidence holds no data" "" "$(find "$kept" -mindepth 1 -type d)"
+check_no_secrets "failed upgrade"
+
+# Case 8: a changed fact of any kind on the new node fails the comparison and names the fact.
+for change in "body:-object data/sequence.txt sha256" "size:-object data/sequence.txt size" \
+  "etag:-object notes/readme.txt etag" "type:-object notes/readme.txt header content-type" \
+  "meta:-object notes/readme.txt header x-amz-meta-written-by" "order:-listing data/sequence.txt" \
+  "member:-member stub-group" "session:-session stub-session expires_at" \
+  "metadata:-metadata stub-document updated_at" "entity:-metadata stub-document entity"; do
+  run_check STUB_CHANGE="${change%%:*}" -- --old-image "$OLD" --new-image "$NEW"
+  check_eq "a changed ${change%%:*} fails the check" 1 "$RC"
+  check_has "the comparison names the changed ${change%%:*}" "$OUT" "${change#*:}"
+done
+
+# Case 9: when both images expect one layout number, the new image starts without a refusal.
+run_check STUB_OLD_LAYOUT=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "an upgrade within one layout passes" 0 "$RC"
+check_lacks "no refusal is started" "$(cat "$TRACE")" "wait refused"
+check_has "the shared layout is logged" "$OUT" "both images expect one layout number"
+
+# Case 10: every way the layout gate can break fails the check before the new node serves.
+run_check STUB_NO_REFUSAL=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a new image that starts on old data fails" 1 "$RC"
+check_has "the missing refusal is named" "$OUT" "did not stop on the old data"
+check_lacks "no migration follows a missing refusal" "$(cat "$TRACE")" "migrate"
+run_check STUB_REFUSE_CODE=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a refusal with the crash code fails" 1 "$RC"
+check_has "the wrong code is named" "$OUT" "exited with code 1 on the old data, not with 81"
+run_check STUB_REFUSED_WRITES=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a refused start that writes a row fails" 1 "$RC"
+check_has "the written row is named" "$OUT" "the refused start changed the data directory"
+run_check STUB_INFO_BLIND=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "an unread layout fails" 1 "$RC"
+check_has "the unread layout is named" "$OUT" "could not read the layout: no database at /data"
+run_check STUB_LAYOUT_AFTER=2 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a migrate report with another layout fails" 1 "$RC"
+check_has "the reported layout is named" "$OUT" "layout_after is 2 instead of 1"
+run_check STUB_REMIGRATE_TOUCH=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a second migrate that changes data fails" 1 "$RC"
+check_has "the second migrate change is named" "$OUT" "a second aruna-doctor migrate changed the data"
+
+# Case 11: a migrate that leaves unknown rows fails with its report and keeps it as evidence.
+run_check STUB_UNKNOWN_ROWS=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "unknown rows fail the check" 1 "$RC"
+check_has "the migrate failure is named" "$OUT" "aruna-doctor migrate failed (its report is above)"
+check_has "the unknown rows are printed" "$OUT" "audit/00: no shape"
+check_has "the evidence keeps the migrate report" "$(cat "$(evidence)/migrate.json")" "unknown_rows"
+check_lacks "no node starts on unmigrated data" "$(tail -n 4 "$TRACE")" "run-node $NEW"
+
+# Case 12: a metadata document that fails to materialize stops the workload.
+run_check STUB_METADATA_STATE=failed -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a failed projection fails the check" 1 "$RC"
+check_has "the failed projection is named" "$OUT" "the metadata document stub-document failed to materialize"
+
+if ((FAILED > 0)); then
+  printf '%d test(s) failed\n' "$FAILED" >&2
+  exit 1
+fi

@@ -131,9 +131,9 @@ pub enum Commands {
         #[arg(long)]
         database_path: String,
     },
-    /// Rewrite legacy job, PID mapping and realm rows, rebuild the identifier index, seal
-    /// plain secrets and delete the former node info topics. Writes the database and must run
-    /// while the node is stopped. Current rows stay unchanged, so repeating it is safe.
+    /// Rewrite legacy rows, rebuild the identifier index, seal plain secrets, delete the former
+    /// node info topics, then mark the database with this release's storage layout number. Run
+    /// it while the node is stopped. Current rows stay unchanged, so repeating it is safe.
     Migrate {
         database_path: String,
         /// Document sync store; defaults to `<database_path>/document-sync`.

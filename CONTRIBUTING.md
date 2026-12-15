@@ -21,6 +21,9 @@ features.
 - Read the root [STYLE.md](STYLE.md) for all naming, folder, comment, and fixture rules (the folder
   threshold, shared-prefix exception, term limits, and hoisting). Follow it directly instead of
   keeping a local copy.
+- A change to a stored row shape, a key layout or a keyspace raises the storage layout number and
+  adds its `aruna-doctor migrate` step and test; see "Add a persisted record" in
+  [REPO_STRUCTURE.md](REPO_STRUCTURE.md).
 
 ### Where behavior lives
 

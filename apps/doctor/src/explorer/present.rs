@@ -290,6 +290,10 @@ pub(super) enum DecodedValue {
     NodeState {
         data: JsonPersistedState,
     },
+    /// The storage layout number kept beside the node state.
+    LayoutNumber {
+        data: u32,
+    },
     PendingDocumentPlacement {
         data: JsonPendingPlacement,
     },

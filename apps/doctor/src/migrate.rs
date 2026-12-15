@@ -90,6 +90,7 @@ mod installs;
 mod jobs;
 mod layouts;
 mod mappings;
+pub(crate) mod node_layout;
 mod onboarding;
 mod pages;
 mod plugin_events;
@@ -113,6 +114,13 @@ mod walk_cursor;
 #[derive(Debug, Serialize)]
 pub struct MigrateOutput {
     pub database_path: String,
+    /// The document sync store the run migrated; `None` when none was at its path, so the steps
+    /// of that store did not run. Name it with `--sync-path` when it lies elsewhere.
+    pub sync_path: Option<String>,
+    /// The storage layout number before the run; `None` for data from before layout numbers.
+    pub layout_before: Option<u32>,
+    /// The layout number after the run: this release's, or the old one when rows stayed unknown.
+    pub layout_after: Option<u32>,
     pub records_scanned: usize,
     pub records_rewritten: usize,
     pub pending_scanned: usize,
@@ -280,7 +288,12 @@ pub async fn migrate(database_path: String, sync_path: Option<String>) -> Result
         move || migrate_stores(&database_path, &sync_path)
     })
     .await
-    .map_err(std::io::Error::other)??;
+    .map_err(std::io::Error::other)?
+    .map_err(|error| match error {
+        // A row the run cannot read stops it before the layout number is written.
+        ExplorerError::Decode(_) => CliError::MigrateFailed(error),
+        error => CliError::from(error),
+    })?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
     if !output.unknown_rows.is_empty() {
@@ -294,6 +307,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
+    let layout_before = node_layout::stored_layout(&db)?;
+    node_layout::refuse_newer(layout_before)?;
     let sync_storage = if sync_path.exists() {
         let sync_db = OptimisticTxDatabase::builder(sync_path)
             .cache_size(aruna_core::persistence::CACHE_BYTES)
@@ -302,6 +317,9 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     } else {
         None
     };
+    let found_sync = sync_storage
+        .as_ref()
+        .map(|_| sync_path.display().to_string());
     let record_rows = db.keyspace(FAMILY_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
     let pending_rows = db.keyspace(FAMILY_PENDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let conflict_rows = db.keyspace(FAMILY_CONFLICT_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -855,9 +873,18 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         trailing::IMPORT_INTENTS,
         &mut unknown_rows,
     )?;
+    // Last, and only after a clean run: a run that leaves unknown rows keeps the old number.
+    let layout_after = if unknown_rows.is_empty() {
+        Some(node_layout::write_layout(&db, layout_before)?)
+    } else {
+        layout_before
+    };
 
     Ok(MigrateOutput {
         database_path: database_path.to_string(),
+        sync_path: found_sync,
+        layout_before,
+        layout_after,
         records_scanned: records.scanned,
         records_rewritten: records.rows.len(),
         pending_scanned: pending.scanned,

@@ -7,6 +7,7 @@ use aruna_config::SetupError;
 use aruna_config::portal::PortalArtifactError;
 use aruna_core::onboarding::OnboardingSecretError;
 use aruna_ops_identity::auth::create_token::CreateTokenError;
+use aruna_ops_identity::node_layout::LayoutError;
 use aruna_storage::errors::StorageLibError;
 use aruna_storage::snapshot::SnapshotError;
 use thiserror::Error;
@@ -75,6 +76,21 @@ pub enum CliError {
     },
     #[error("OIDC provider '{0}' is not configured")]
     OidcNotFound(String),
-    #[error("{0} rows match no known shape and were left unchanged; see unknown_rows")]
+    #[error(
+        "{0} rows match no known shape and were left unchanged; see unknown_rows. The layout number \
+         stays unwritten: {MIGRATE_FAILED}"
+    )]
     UnknownRows(usize),
+    #[error("migration failed: {0}. The layout number stays unwritten: {MIGRATE_FAILED}")]
+    MigrateFailed(#[source] ExplorerError),
+    #[error(
+        "the node database cannot be used: {0}. Run `aruna-doctor migrate` of this release on \
+         older data first, and use the newer release for newer data"
+    )]
+    Layout(#[from] LayoutError),
 }
+
+/// The way out of a migration that did not finish, as the upgrade guide describes it.
+const MIGRATE_FAILED: &str = "keep the new release stopped, restore the backup taken before the \
+     upgrade, start the previous release on it and report the rows (docs/deployment.md, \
+     \"Upgrading to a new pinned release\")";
