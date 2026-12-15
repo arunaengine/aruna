@@ -552,6 +552,15 @@ async fn metrics_expose_storage() {
         body.contains("aruna_readiness_check{check=\"storage\"} "),
         "{body}"
     );
+    // The alert rules read these series by name.
+    for series in [
+        "\naruna_storage_channel_closed 0\n",
+        "\naruna_queue_depth{queue=\"metadata_materialization_dead_letters\"} ",
+        "\naruna_queue_depth_capped{queue=\"document_sync_outbox\"} ",
+        "\naruna_queue_probe_last_success_timestamp_seconds{queue=\"document_sync_outbox\"} ",
+    ] {
+        assert!(body.contains(series), "missing {series}: {body}");
+    }
 }
 
 // A conflict counts as an error but not as a failure, because callers retry it.

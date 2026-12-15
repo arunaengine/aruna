@@ -215,6 +215,13 @@ async fn metrics_s3_label() -> TestResult<()> {
             .is_some_and(|count| count >= 1.0),
             "CreateBucket duration count missing: {body}"
         );
+        assert!(
+            body.contains(concat!(
+                "aruna_http_request_duration_seconds_bucket",
+                "{le=\"+Inf\",interface=\"s3\",op=\"CreateBucket\"} "
+            )),
+            "CreateBucket duration buckets missing: {body}"
+        );
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
