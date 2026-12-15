@@ -19,8 +19,8 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
-use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
-use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, TokenClaims};
+use aruna_core::keyspaces::{FEDERATION_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
+use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, SessionKind, TokenClaims};
 use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
 use aruna_core::testing::EnvGuard;
@@ -444,6 +444,13 @@ fn sign_aruna_token(signing_key: &SigningKey, claims: &TokenClaims) -> String {
     .unwrap()
 }
 
+/// A federated session token of `claims`, signed by `signing_key`.
+fn federated_token(signing_key: &SigningKey, mut claims: TokenClaims) -> String {
+    claims.sid = Some(Ulid::generate().to_string());
+    claims.session_kind = Some(SessionKind::Federated);
+    sign_aruna_token(signing_key, &claims)
+}
+
 fn public_key_base64(signing_key: &SigningKey) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes())
 }
@@ -489,8 +496,9 @@ async fn revoked_token_blacklisted() {
     let mut state = DoctorValidationState::default();
     state.trusted_realms.insert(realm_id);
     state.revoked_token_hashes.insert(bearer_token_hash(&token));
+    let context = DriverContext::storage_only(MemoryStorage::open());
 
-    let view = build_token_view(&token, &state).await.unwrap();
+    let view = build_token_view(&token, &state, &context).await.unwrap();
 
     assert_eq!(view.claims.sub, user_id.to_string());
     assert!(view.is_blacklisted);
@@ -512,10 +520,97 @@ async fn delegated_token_valid() {
     let token = sign_aruna_token(&issuer_signing_key, &claims);
     let mut state = DoctorValidationState::default();
     state.trusted_realms.insert(realm_id);
+    let context = DriverContext::storage_only(MemoryStorage::open());
 
-    let view = build_token_view(&token, &state).await.unwrap();
+    let view = build_token_view(&token, &state, &context).await.unwrap();
 
     assert!(!view.is_blacklisted);
+    assert!(matches!(view.valid, Valid::True));
+}
+
+#[tokio::test]
+async fn federated_session_judged() {
+    // As on the node, only the realm this node serves opens a federated session.
+    let (realm_signing_key, realm_id, user_id) = aruna_token_fixture();
+    let (other_signing_key, other_realm, _) = aruna_token_fixture();
+    let mut state = DoctorValidationState::default();
+    state.trusted_realms.extend([realm_id, other_realm]);
+    state.linked_realm = Some(realm_id);
+    let context = DriverContext::storage_only(MemoryStorage::open());
+
+    let local = federated_token(&realm_signing_key, aruna_token_claims(realm_id, user_id));
+    let view = build_token_view(&local, &state, &context).await.unwrap();
+    assert!(matches!(view.valid, Valid::True));
+
+    let foreign = federated_token(&other_signing_key, aruna_token_claims(other_realm, user_id));
+    let view = build_token_view(&foreign, &state, &context).await.unwrap();
+    match view.valid {
+        Valid::False { reason } => assert!(reason.contains("not trusted")),
+        Valid::True => panic!("another realm's federated session should be refused"),
+    }
+}
+
+#[tokio::test]
+async fn linked_login_judged() {
+    // A linked login is valid only while this realm's stored link names the token's user.
+    let (realm_signing_key, realm_id, local) = aruna_token_fixture();
+    let (_, _, via) = aruna_token_fixture();
+    let mut claims = aruna_token_claims(realm_id, local);
+    claims.via = Some(via.to_string());
+    let token = federated_token(&realm_signing_key, claims);
+    let mut state = DoctorValidationState::default();
+    state.trusted_realms.insert(realm_id);
+    state.linked_realm = Some(realm_id);
+    let context = DriverContext::storage_only(MemoryStorage::open());
+
+    let view = build_token_view(&token, &state, &context).await.unwrap();
+    match view.valid {
+        Valid::False { reason } => assert!(reason.contains("revoked")),
+        Valid::True => panic!("a login without a stored link should be invalid"),
+    }
+
+    let user = User {
+        user_id: local,
+        name: "ada".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: [via].into(),
+        attributes: Default::default(),
+    };
+    let actor = Actor {
+        node_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
+        user_id: local,
+        realm_id,
+    };
+    let claims = postcard::to_allocvec(&std::collections::BTreeSet::from([local])).unwrap();
+    let rows = [
+        (
+            USER_KEYSPACE,
+            local.to_bytes(),
+            user.to_bytes(&actor).unwrap(),
+        ),
+        (
+            FEDERATION_KEYSPACE,
+            aruna_core::link::alias_claims_key(&via),
+            claims,
+        ),
+    ];
+    for (key_space, key, value) in rows {
+        let written = context
+            .storage_handle
+            .send_storage_effect(StorageEffect::Write {
+                key_space,
+                key: key.into(),
+                value: value.into(),
+                txn_id: None,
+            })
+            .await;
+        assert!(matches!(
+            written,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+    }
+
+    let view = build_token_view(&token, &state, &context).await.unwrap();
     assert!(matches!(view.valid, Valid::True));
 }
 

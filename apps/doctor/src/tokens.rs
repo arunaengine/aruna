@@ -4,13 +4,10 @@
 
 use crate::error::CliError;
 use crate::storage::load;
-use aruna_clock::unix_timestamp_millis;
 use aruna_core::auth::{REALMS_LIST_KEY, bearer_token_hash};
-use aruna_core::calls::Next;
 use aruna_core::onboarding::{
     OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingSecretRecord,
 };
-use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::{Actor, TokenClaims};
 use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmId};
 use aruna_core::user::id::UserId;
@@ -118,11 +115,11 @@ pub async fn create_oidc_token(
 }
 
 pub async fn view_token(token: String) -> Result<String, CliError> {
-    let (_, storage_handle) = load().await?;
+    let (config, storage_handle) = load().await?;
 
     let driver_ctx = Arc::new(DriverContext::storage_only(storage_handle));
-    let validation_state = DoctorValidationState::load(driver_ctx.as_ref()).await;
-    let token_view = build_token_view(&token, &validation_state).await?;
+    let validation_state = DoctorValidationState::load(driver_ctx.as_ref(), config.realm_id).await;
+    let token_view = build_token_view(&token, &validation_state, driver_ctx.as_ref()).await?;
 
     Ok(serde_json::to_string_pretty(&token_view)?)
 }
@@ -156,10 +153,12 @@ struct OidcTokenResponse {
 struct DoctorValidationState {
     revoked_token_hashes: HashSet<String, ahash::RandomState>,
     trusted_realms: HashSet<RealmId, ahash::RandomState>,
+    /// The realm this node serves, which opens federated sessions and resolves linked logins.
+    linked_realm: Option<RealmId>,
 }
 
 impl DoctorValidationState {
-    async fn load(driver_ctx: &DriverContext) -> Self {
+    async fn load(driver_ctx: &DriverContext, linked_realm: RealmId) -> Self {
         let mut revoked_token_hashes = HashSet::<String, ahash::RandomState>::default();
         let realms =
             LoadStateOperation::<HashSet<RealmId, ahash::RandomState>>::new(REALMS_LIST_KEY);
@@ -185,6 +184,7 @@ impl DoctorValidationState {
         Self {
             revoked_token_hashes,
             trusted_realms,
+            linked_realm: Some(linked_realm),
         }
     }
 
@@ -195,22 +195,22 @@ impl DoctorValidationState {
 }
 
 impl DoctorValidationState {
-    /// Verifies `token` against the loaded realm state. The checks need no further reads.
-    fn decode(&self, token: &str) -> Result<TokenClaims, ArunaBearerError> {
+    /// Verifies `token` against the loaded realm state as the node does; a linked login is
+    /// resolved from the stored link of `driver_ctx`.
+    async fn decode(
+        &self,
+        token: &str,
+        driver_ctx: &DriverContext,
+    ) -> Result<TokenClaims, ArunaBearerError> {
         let checks = TokenChecks {
             trust: IssuerTrust::Listed(self.trusted_realms.iter().copied().collect()),
             revocation: RevocationCheck::Listed(
                 self.revoked_token_hashes.iter().cloned().collect(),
             ),
-            linked_realm: None,
+            linked_realm: self.linked_realm,
             keys: IssuerKeys::Uncached,
         };
-        let mut decode = DecodeTokenOperation::new(token, checks);
-        decode.stamp(unix_timestamp_millis());
-        match decode.first()? {
-            Next::Done(claims) => Ok(claims),
-            _ => Err(ArunaBearerError::RevocationUnavailable),
-        }
+        drive(DecodeTokenOperation::new(token, checks), driver_ctx).await
     }
 }
 
@@ -443,9 +443,10 @@ async fn exchange_bootstrap_token(
 async fn build_token_view(
     token: &str,
     validation_state: &DoctorValidationState,
+    driver_ctx: &DriverContext,
 ) -> Result<TokenView, CliError> {
     let unvalidated_claims = insecure_decode::<TokenClaims>(token)?;
-    let valid = match validation_state.decode(token) {
+    let valid = match validation_state.decode(token, driver_ctx).await {
         Ok(_) => Valid::True,
         Err(err) => Valid::False {
             reason: err.to_string(),
