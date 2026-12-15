@@ -12,6 +12,9 @@ rust-version.workspace = true
 # Integration tests build as one binary; declare each new tests/ file in tests/main.rs.
 autotests = false
 
+[lints]
+workspace = true
+
 [features]
 default = ["build", "runtime"]
 # Builds projects with their toolchain and packages the result, compiled against the host.

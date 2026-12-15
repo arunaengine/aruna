@@ -10,6 +10,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # Pure test fixtures for the tests of other crates; only dev-dependencies enable it.
 test-hooks = [

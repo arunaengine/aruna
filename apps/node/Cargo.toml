@@ -12,6 +12,9 @@ rust-version.workspace = true
 # Integration tests build as seven regime binaries; declare each new tests/ file in its regime root.
 autotests = false
 
+[lints]
+workspace = true
+
 [features]
 default = ["docker", "apptainer", "kubernetes", "query"]
 docker = ["aruna-compute/docker"]

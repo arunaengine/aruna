@@ -315,6 +315,8 @@ Check generated API output and frozen historical fixtures where relevant. A curr
 
 Use the repository formatter. Avoid manual alignment and decorative source formatting that fights it. Run the style check through normal local and CI commands, with small tests for the checker itself.
 
+Lint levels live in `[workspace.lints]` of the root `Cargo.toml`, and each member inherits them with `[lints] workspace = true` directly below `[package]`; `apps/coordinator`, a workspace of its own, repeats them. They deny unsafe code, unsafe blocks without a `// SAFETY:` comment, `dbg!` and `todo!`. A module that needs unsafe code opts in with `#![allow(unsafe_code)]` at its own top and a comment with the reason; a crate root carries it only when it holds the unsafe code itself. Every unsafe block and unsafe impl carries a `// SAFETY:` comment that names the invariant that makes it sound at that site.
+
 The checker must cover every category the policy claims to regulate: names, folder contents including maintained assets, the shared-prefix trigger, comments, file headers, and explicit exceptions. Use token-aware inspection where text matching would confuse strings, macros, or comments with declarations.
 
 ### Apply folder rules in this order

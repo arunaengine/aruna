@@ -10,6 +10,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # Exposes the shared metadata test fixtures to the API crates and the node crate.
 test-hooks = ["aruna-ops-work/test-hooks", "aruna-runner/test-hooks", "dep:aruna-test-harness"]
