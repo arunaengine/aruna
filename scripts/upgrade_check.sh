@@ -10,25 +10,43 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OLD_IMAGE="${ARUNA_UPGRADE_OLD_IMAGE:-ghcr.io/arunaengine/aruna:v3}"
 NEW_IMAGE="${ARUNA_UPGRADE_NEW_IMAGE:-}"
 WORK_DIR=""
+RUN_NAME=""
 KEEP=0
 READY_TIMEOUT_SECS="${ARUNA_UPGRADE_READY_TIMEOUT_SECS:-180}"
-STOP_TIMEOUT_SECS=60
+# The node gets 60 s to drain and its watchdog exits 5 s later; Docker kills it only after this.
+SHUTDOWN_GRACE_SECS=60
+STOP_TIMEOUT_SECS=90
 REQUEST_TIMEOUT_SECS=120
+# Hang caps for one image pull, one aruna-doctor run and the metadata projection, not budgets.
+PULL_TIMEOUT_SECS=900
+DOCTOR_TIMEOUT_SECS=600
+METADATA_TIMEOUT_SECS=180
+# The exit code of a node that refuses data of another storage layout (docs/deployment.md).
+REFUSED_EXIT_CODE=81
 BUCKET="upgrade-check"
 SESSION_LABEL="upgrade-check"
-CONTAINERS=()
+# The node whose log explains a failure: old, refused or new.
+SUSPECT=""
+SECRET=""
+TOKEN=""
+SESSION_TOKEN=""
+SECRET_KEY=""
 
 usage() {
   cat <<'EOF'
 Usage: bash scripts/upgrade_check.sh --new-image IMAGE [--old-image IMAGE] [--keep] [--help]
 
-Upgrades one node on this host with Docker (host network, loopback ports only) the way
+Upgrades one node on this Linux host with Docker (host network, loopback ports only) the way
 docs/deployment.md describes for a new pinned release:
   1. start the old image on a fresh data directory and create the first administrator
-  2. write a fixed workload: a group, an S3 credential, a second user session, and a bucket with
-     an empty, a small, a larger and a multipart object, one of them with object metadata
+  2. write a fixed workload: a group, an S3 credential, a second user session, a metadata
+     document, and a bucket with an empty, a small, a larger and a multipart object, one of them
+     with object metadata
   3. read the workload back from the old node and check it against what was written
-  4. stop the old node cleanly and run `aruna-doctor migrate /data` of the new image
+  4. stop the old node; unless both images expect one storage layout number, check that the new
+     image refuses the old data with exit code 81 and changes nothing; run
+     `aruna-doctor migrate /data` of the new image, check the layout numbers it reports and the
+     one `aruna-doctor info` reads, and check that a second run changes nothing
   5. start the new image on the same data directory, read everything back, compare it exactly
      with step 3, and run `aruna-doctor info`
 
@@ -41,6 +59,8 @@ docs/deployment.md describes for a new pinned release:
                      target/upgrade-check for inspection.
 
 Prints a PASS or FAIL line and exits non-zero at the first failed step or on any difference.
+A failed run keeps its evidence (facts, reports and node logs, never a secret or the data) in
+target/upgrade-check/evidence-*.
 EOF
 }
 
@@ -56,18 +76,19 @@ die() {
 cleanup() {
   local code=$?
   local container
-  if ((code != 0)) && ((${#CONTAINERS[@]} > 0)); then
-    docker logs --tail 40 "${CONTAINERS[${#CONTAINERS[@]} - 1]}" >&2 2>&1 || true
+  set +e
+  if ((code != 0)); then
+    keep_evidence
   fi
-  for container in "${CONTAINERS[@]}"; do
+  while read -r container; do
     if [[ "$KEEP" == "1" ]]; then
-      docker stop -t "$STOP_TIMEOUT_SECS" "$container" >/dev/null 2>&1 || true
+      docker stop -t "$STOP_TIMEOUT_SECS" "$container" >/dev/null 2>&1
     else
-      docker rm -f "$container" >/dev/null 2>&1 || true
+      docker rm -f "$container" >/dev/null 2>&1
     fi
-  done
+  done < <(run_containers)
   if [[ -n "$WORK_DIR" && "$KEEP" == "1" ]]; then
-    log "Kept $WORK_DIR and the containers ${CONTAINERS[*]}"
+    log "Kept $WORK_DIR and the stopped containers named $RUN_NAME-*"
   elif [[ -n "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
   fi
@@ -79,8 +100,61 @@ cleanup() {
   exit "$code"
 }
 
+# Keeps what explains a failure: facts, reports and node logs, with every known secret redacted.
+keep_evidence() {
+  local file name
+  [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]] || return 0
+  EVIDENCE_DIR="$ROOT_DIR/target/upgrade-check/evidence-${WORK_DIR##*-}"
+  mkdir -p "$EVIDENCE_DIR"
+  for file in "$WORK_DIR"/*.txt "$WORK_DIR"/*.json; do
+    if [[ -f "$file" ]]; then
+      redact <"$file" >"$EVIDENCE_DIR/${file##*/}"
+    fi
+  done
+  while read -r name; do
+    docker logs "$name" 2>&1 | redact >"$EVIDENCE_DIR/${name##*-}.log"
+  done < <(run_containers)
+  if [[ -n "$SUSPECT" && -f "$EVIDENCE_DIR/$SUSPECT.log" ]]; then
+    log "Last log lines of $RUN_NAME-$SUSPECT:"
+    tail -n 40 "$EVIDENCE_DIR/$SUSPECT.log" >&2
+  fi
+  log "Kept the evidence of this failure in $EVIDENCE_DIR"
+}
+
+# Lists the containers of this run, doctor runs included, by the unique prefix of their names.
+run_containers() {
+  [[ -n "$RUN_NAME" ]] || return 0
+  docker ps -a --format '{{.Names}}' 2>/dev/null | grep "^$RUN_NAME-" || true
+}
+
+# Prints stdin with every secret this run has seen replaced, so kept files never carry one.
+redact() {
+  REDACT="$SECRET $TOKEN $SESSION_TOKEN $SECRET_KEY" python3 -c '
+import os, sys
+text = sys.stdin.buffer.read().decode("utf-8", "replace")
+for secret in os.environ["REDACT"].split():
+    text = text.replace(secret, "[redacted]")
+sys.stdout.write(text)
+'
+}
+
 free_port() {
   python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+# Fails when another process took a picked port after the old node released it.
+check_ports() {
+  python3 -c '
+import socket, sys
+for port in map(int, sys.argv[1:]):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, kind) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                sys.exit("port %d was taken by another process; run the check again" % port)
+' "$HTTP_PORT" "$P2P_PORT" "$S3_PORT" "$OPS_PORT"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -109,6 +183,10 @@ done
 command -v docker >/dev/null || die "docker is required"
 command -v curl >/dev/null || die "curl is required"
 command -v python3 >/dev/null || die "python3 is required"
+command -v sha256sum >/dev/null || die "sha256sum is required"
+command -v timeout >/dev/null || die "timeout is required"
+# Only the info call below hands a token to aruna-doctor.
+unset ARUNA_TOKEN
 mkdir -p "$ROOT_DIR/target/upgrade-check"
 WORK_DIR="$(mktemp -d "$ROOT_DIR/target/upgrade-check/run-XXXXXX")"
 trap cleanup EXIT
@@ -138,6 +216,7 @@ S3_PUBLIC_URL=$S3
 S3_ADDRESS=127.0.0.1:$S3_PORT
 REALM_DESCRIPTION=Upgrade_Check_Realm
 FEDERATION_REGISTRY_URL=
+ARUNA_SHUTDOWN_GRACE_SECS=$SHUTDOWN_GRACE_SECS
 RUST_LOG=info
 EOF
 
@@ -145,9 +224,9 @@ EOF
 start_node() {
   local name=$1
   local image=$2
+  SUSPECT="${name##*-}"
   docker run -d --name "$name" --network host --user "$USER_ID" \
     -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$image" >/dev/null
-  CONTAINERS+=("$name")
   wait_ready "$name"
 }
 
@@ -164,21 +243,139 @@ wait_ready() {
   done
 }
 
-# A node that drains on SIGTERM exits 0; Docker's kill after the timeout gives 137.
+# Stops running container `$1`. Exit 0 is a complete drain and 1 the documented incomplete one;
+# migrate and the new node then judge its data. A kill (137) or a forced exit (75) fails.
 stop_node() {
   local name=$1
   local code
+  [[ "$(docker inspect -f '{{.State.Running}}' "$name")" == "true" ]] \
+    || die "$name exited before it was stopped (code $(docker inspect -f '{{.State.ExitCode}}' "$name"))"
   docker stop -t "$STOP_TIMEOUT_SECS" "$name" >/dev/null
   code="$(docker inspect -f '{{.State.ExitCode}}' "$name")"
-  [[ "$code" == "0" ]] || die "$name exited with code $code when it was stopped"
+  case "$code" in
+    0) ;;
+    1)
+      log "   warning: $name reported an incomplete drain (exit code 1); its last log lines:"
+      docker logs --tail 20 "$name" 2>&1 | redact >&2
+      ;;
+    *) die "$name exited with code $code when it was stopped" ;;
+  esac
 }
 
-# Runs aruna-doctor of image `$1` on the stopped data directory.
+# Runs aruna-doctor of image `$2` on the stopped data directory as container `<run>-$1`, a name
+# the cleanup finds when the hang cap gave up on the run. Labels hold no dash.
 doctor() {
-  local image=$1
-  shift
-  docker run --rm --network host --user "$USER_ID" -v "$DATA_DIR:/data" \
-    -v "$WORK_DIR/.env:/run/.env:ro" --entrypoint /run/aruna-doctor "$image" "$@"
+  local label=$1
+  local image=$2
+  shift 2
+  timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-$label" \
+    --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
+    -e ARUNA_TOKEN --entrypoint /run/aruna-doctor "$image" "$@"
+}
+
+# Writes what `aruna-doctor info` of the new image shows for the stopped data to file `$1`. No
+# node answers, so the command fails after it printed the layout; only the layout counts.
+read_layout() {
+  doctor layout "$NEW_IMAGE" info >"$1" 2>"$WORK_DIR/info-error.txt" || true
+  python3 -c '
+import json, sys
+layout = json.load(open(sys.argv[1]))["layout"]
+if "unread" in layout:
+    sys.exit("aruna-doctor info could not read the layout: " + layout["unread"])
+' "$1" || die "aruna-doctor info showed no stored layout: $(tail -n 5 "$WORK_DIR/info-error.txt")"
+}
+
+# Prints field `$1` of the layout in file `$2` as JSON, so a missing number prints as null.
+layout_field() {
+  python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[2]))["layout"][sys.argv[1]]))' \
+    "$1" "$2"
+}
+
+# Checks that migrate report `$1` lists no unknown row and moved the layout from `$2` to `$3`.
+check_migrate() {
+  python3 -c '
+import json, sys
+report = json.load(open(sys.argv[1]))
+problems = []
+if report.get("unknown_rows"):
+    problems.append("%d unknown rows" % len(report["unknown_rows"]))
+for field, wanted in (("layout_before", sys.argv[2]), ("layout_after", sys.argv[3])):
+    if json.dumps(report.get(field)) != wanted:
+        problems.append("%s is %s instead of %s" % (field, json.dumps(report.get(field)), wanted))
+if problems:
+    sys.exit("aruna-doctor migrate: " + "; ".join(problems))
+' "$1" "$2" "$3" || die "the migrate report in ${1##*/} does not fit the layout numbers"
+}
+
+# Prints one digest of the stopped data directory. Fjall stores count by their rows, read with
+# the new image's `aruna-doctor snapshot`, since an open that writes no row may rotate files.
+# Callers run it in a command substitution, where errexit is off, so each step checks itself.
+data_digest() {
+  local out="$WORK_DIR/digest"
+  local sum
+  rm -rf "$out"
+  mkdir -p "$out"
+  rows_digest node "$out" >"$out/digests" || return 1
+  rows_digest document-sync "$out" >>"$out/digests" || return 1
+  find "$DATA_DIR" -mindepth 2 -type f ! -path "$DATA_DIR/keyspaces/*" \
+    ! -path "$DATA_DIR/document-sync/*" -print0 | sort -z | xargs -0 -r sha256sum \
+    >>"$out/digests" || return 1
+  sum="$(sha256sum <"$out/digests")" || return 1
+  rm -rf "$out"
+  printf '%s\n' "${sum%% *}"
+}
+
+# Prints the digest of every row of Fjall store `$1` below the data directory, via folder `$2`.
+rows_digest() {
+  local folder="/data"
+  local sum
+  [[ "$1" == "node" ]] || folder="/data/$1"
+  [[ -f "$DATA_DIR${folder#/data}/version" ]] || return 0
+  timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-digest" \
+    --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$2:/digest" \
+    --entrypoint /run/aruna-doctor "$NEW_IMAGE" snapshot "$folder" "/digest/$1" >/dev/null \
+    || die "aruna-doctor snapshot of the $1 store failed"
+  # Skips the 27 byte snapshot header (name, format version, creation time); rows follow in order.
+  sum="$(tail -c +28 "$2/$1" | sha256sum)" || die "cannot read the snapshot of the $1 store"
+  printf '%s %s\n' "$1" "${sum%% *}"
+}
+
+# Starts the new image on the old data before migrate: it must exit with the layout refusal,
+# name `aruna-doctor migrate` and change nothing in the data directory.
+check_refusal() {
+  local name="$RUN_NAME-refused"
+  local before after code
+  before="$(data_digest)"
+  SUSPECT=refused
+  docker run -d --name "$name" --network host --user "$USER_ID" \
+    -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$NEW_IMAGE" >/dev/null
+  code="$(timeout --foreground "$READY_TIMEOUT_SECS" docker wait "$name")" \
+    || die "the new image did not stop on the old data within ${READY_TIMEOUT_SECS}s"
+  [[ "$code" == "$REFUSED_EXIT_CODE" ]] \
+    || die "the new image exited with code $code on the old data, not with $REFUSED_EXIT_CODE"
+  grep -q 'aruna-doctor migrate' < <(docker logs "$name" 2>&1) \
+    || die "the refusal of the new image does not name aruna-doctor migrate"
+  after="$(data_digest)"
+  [[ "$after" == "$before" ]] || die "the refused start changed the data directory"
+  SUSPECT=""
+  log "   the new image refused the old data with exit code $code and changed nothing"
+}
+
+# Waits until the metadata document's graph is materialized; a create is accepted before that.
+wait_metadata() {
+  local deadline=$((SECONDS + METADATA_TIMEOUT_SECS))
+  local state
+  while true; do
+    state="$(api "$API/metadata/$DOCUMENT_ID/rocrate?view=raw" 2>/dev/null \
+      | json_field projection_state 2>/dev/null)" || state=""
+    case "$state" in
+      materialized) return 0 ;;
+      failed) die "the metadata document $DOCUMENT_ID failed to materialize" ;;
+    esac
+    ((SECONDS < deadline)) \
+      || die "the metadata document $DOCUMENT_ID was not materialized after ${METADATA_TIMEOUT_SECS}s"
+    sleep 1
+  done
 }
 
 api() {
@@ -195,13 +392,14 @@ json_field() {
   python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
 }
 
-# Pulls image `$1`, so a stale local copy of a moving release tag is never used; with `local`
-# as `$2` a local image is taken as it is.
+# Pulls image `$1`, so a stale local copy of a moving release tag is never used, and falls back to
+# a local image only when the pull fails. With `local` as `$2` a local image is taken first.
 pull_image() {
-  if [[ "${2:-}" == "local" ]]; then
-    docker image inspect "$1" >/dev/null 2>&1 || docker pull -q "$1" >/dev/null
-  else
-    docker pull -q "$1" >/dev/null
+  if [[ "${2:-}" == "local" ]] && docker image inspect "$1" >/dev/null 2>&1; then
+    :
+  elif ! timeout --foreground "$PULL_TIMEOUT_SECS" docker pull -q "$1" >/dev/null; then
+    docker image inspect "$1" >/dev/null 2>&1 || die "cannot pull $1"
+    log "   $1 could not be pulled; using the local image"
   fi
   log "   $1 is $(docker image inspect -f '{{.Id}} {{join .RepoDigests " "}}' "$1")"
 }
@@ -229,7 +427,8 @@ put_multipart() {
   shift 2
   local upload number etag file
   local parts=""
-  upload="$(s3 -X POST "$S3/$BUCKET/$key?uploads" | xml_text UploadId)"
+  # Queries are written in signing order with explicit values, so curl need not canonicalize them.
+  upload="$(s3 -X POST "$S3/$BUCKET/$key?uploads=" | xml_text UploadId)"
   [[ -n "$upload" ]] || die "no multipart upload id for $key"
   upload="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$upload")"
   number=0
@@ -269,6 +468,9 @@ import json, sys, xml.etree.ElementTree as ET
 kind = sys.argv[1]
 text = sys.stdin.read()
 lines = []
+if not text.strip():
+    sys.exit(1)
+sys.excepthook = lambda _, error, __: sys.stderr.write("unreadable %s answer: %r\n" % (kind, error))
 if kind == "me":
     body = json.loads(text)
     lines.append(sys.argv[2] + " " + body["user"]["user_id"])
@@ -283,6 +485,17 @@ elif kind == "sessions":
     for session in json.loads(text)["sessions"]:
         for field in ("kind", "label", "created_at", "expires_at", "revoked"):
             lines.append("session %s %s %s" % (session["session_id"], field, json.dumps(session[field])))
+elif kind == "metadata":
+    body = json.loads(text)
+    for field in ("group_id", "document_path", "graph_iri", "public", "created_at", "updated_at",
+                  "revision"):
+        lines.append("metadata %s %s %s" % (sys.argv[2], field, json.dumps(body.get(field))))
+elif kind == "crate":
+    body = json.loads(text)
+    for field in ("projection_state", "winning_event_id", "context_digest", "dataset_digest"):
+        lines.append("metadata %s %s %s" % (sys.argv[2], field, json.dumps(body.get(field))))
+    for entity in body["raw"]["@graph"]:
+        lines.append("metadata %s entity %s" % (sys.argv[2], json.dumps(entity, sort_keys=True)))
 elif kind == "listing":
     items = [e for e in ET.fromstring(text).iter() if e.tag.split("}")[-1] == "Contents"]
     print("listing " + " ".join(e.findtext("{*}Key") for e in items))
@@ -308,6 +521,8 @@ snapshot() {
     read_facts groups api_facts /access/groups groups
     read_facts sessions api_facts /access/sessions sessions
     read_facts session-user session_facts
+    read_facts metadata api_facts "/metadata/$DOCUMENT_ID" metadata "$DOCUMENT_ID"
+    read_facts crate api_facts "/metadata/$DOCUMENT_ID/rocrate?view=raw" crate "$DOCUMENT_ID"
     read_facts listing listing_facts
     for key in "${KEYS[@]}"; do
       read_facts "object $key" object_facts "$key"
@@ -349,15 +564,17 @@ object_facts() {
 }
 
 log "Images"
+log "   $(curl --version | head -n 1)"
 pull_image "$OLD_IMAGE"
 pull_image "$NEW_IMAGE" local
 
 log "1. Start the old image on a fresh data directory"
 start_node "$RUN_NAME-old" "$OLD_IMAGE"
 stop_node "$RUN_NAME-old"
-SECRET="$(doctor "$OLD_IMAGE" recover-admin | tail -n 1)"
-TOKEN="$(doctor "$OLD_IMAGE" create-token --oidc-username upgrade-admin --oidc-password unused \
-  --bootstrap-secret "$SECRET" | tail -n 1)"
+SECRET="$(doctor admin "$OLD_IMAGE" recover-admin | tail -n 1)" \
+  || die "aruna-doctor recover-admin failed"
+TOKEN="$(doctor token "$OLD_IMAGE" create-token --oidc-username upgrade-admin --oidc-password unused \
+  --bootstrap-secret "$SECRET" | tail -n 1)" || die "aruna-doctor create-token failed"
 [[ -n "$TOKEN" ]] || die "no admin token"
 docker start "$RUN_NAME-old" >/dev/null
 wait_ready "$RUN_NAME-old"
@@ -381,6 +598,12 @@ unset SESSION
 printf 'session %s kind "api"\nsession %s label "%s"\nsession %s revoked false\n%s\n' \
   "$SESSION_ID" "$SESSION_ID" "$SESSION_LABEL" "$SESSION_ID" \
   "session-user ${USER_ID_LINE#user }" >>"$EXPECTED"
+DOCUMENT="{\"group_id\":\"$GROUP_ID\",\"path\":\"upgrade-check/record\",\"name\":\"Upgrade check\","
+DOCUMENT+="\"description\":\"Written by the old release\",\"date_published\":\"2026-12-15\"}"
+DOCUMENT_ID="$(api -X POST "$API/metadata" -d "$DOCUMENT" | json_field document_id)"
+wait_metadata
+printf 'metadata %s group_id "%s"\nmetadata %s projection_state "materialized"\n' \
+  "$DOCUMENT_ID" "$GROUP_ID" "$DOCUMENT_ID" >>"$EXPECTED"
 
 s3 -X PUT "$S3/$BUCKET" >/dev/null
 : >"$FILES_DIR/empty"
@@ -408,17 +631,39 @@ log "   $(wc -l <"$WORK_DIR/before.txt" | tr -d ' ') facts recorded"
 
 log "4. Stop the old node and migrate its data directory with the new image"
 stop_node "$RUN_NAME-old"
-doctor "$NEW_IMAGE" migrate /data >"$WORK_DIR/migrate.json"
-cat "$WORK_DIR/migrate.json" >&2
+SUSPECT=""
+read_layout "$WORK_DIR/layout-old.json"
+STORED_LAYOUT="$(layout_field stored "$WORK_DIR/layout-old.json")"
+EXPECTED_LAYOUT="$(layout_field expected "$WORK_DIR/layout-old.json")"
+log "   the old data holds layout $STORED_LAYOUT; the new image expects layout $EXPECTED_LAYOUT"
+if [[ "$STORED_LAYOUT" == "$EXPECTED_LAYOUT" ]]; then
+  log "   both images expect one layout number, so the new image starts without a refusal"
+else
+  check_refusal
+fi
+doctor migrate "$NEW_IMAGE" migrate /data | tee "$WORK_DIR/migrate.json" >&2 \
+  || die "aruna-doctor migrate failed (its report is above)"
+check_migrate "$WORK_DIR/migrate.json" "$STORED_LAYOUT" "$EXPECTED_LAYOUT"
+read_layout "$WORK_DIR/layout-migrated.json"
+[[ "$(layout_field stored "$WORK_DIR/layout-migrated.json")" == "$EXPECTED_LAYOUT" ]] \
+  || die "aruna-doctor info does not show layout $EXPECTED_LAYOUT after migrate"
+MIGRATED="$(data_digest)"
+doctor remigrate "$NEW_IMAGE" migrate /data >"$WORK_DIR/migrate-again.json" \
+  || die "a second aruna-doctor migrate failed"
+check_migrate "$WORK_DIR/migrate-again.json" "$EXPECTED_LAYOUT" "$EXPECTED_LAYOUT"
+REMIGRATED="$(data_digest)"
+[[ "$REMIGRATED" == "$MIGRATED" ]] || die "a second aruna-doctor migrate changed the data"
+log "   migrate wrote layout $EXPECTED_LAYOUT, and a second run changed nothing"
 
 log "5. Start the new image on the same data directory and read everything back"
+check_ports
 start_node "$RUN_NAME-new" "$NEW_IMAGE"
+wait_metadata
 snapshot "$WORK_DIR/after.txt"
 diff -u "$WORK_DIR/before.txt" "$WORK_DIR/after.txt" >&2 \
   || die "the upgraded node does not show what the old node showed (diff above)"
-ARUNA_TOKEN="$TOKEN" docker run --rm --network host --user "$USER_ID" -e ARUNA_TOKEN \
-  -v "$WORK_DIR/.env:/run/.env:ro" --entrypoint /run/aruna-doctor "$NEW_IMAGE" info \
-  >"$WORK_DIR/info.json"
+ARUNA_TOKEN="$TOKEN" doctor info "$NEW_IMAGE" info >"$WORK_DIR/info.json" \
+  || die "aruna-doctor info failed"
 python3 -c 'import json, sys; json.load(open(sys.argv[1]))["endpoint_info"]' "$WORK_DIR/info.json" \
   || die "aruna-doctor info printed no endpoint info"
 log "   aruna-doctor info answered"
