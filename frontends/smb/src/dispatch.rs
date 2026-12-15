@@ -254,6 +254,12 @@ impl<B: SmbBackend> Connection<B> {
         if request.flags & TREE_EXTENSION != 0 {
             return Err(status::NOT_SUPPORTED);
         }
+        {
+            // A session at its limit reaches no backend; the insert below checks again.
+            let state = self.state.lock();
+            state.credential(context.session_id)?;
+            state.tree_room(context.session_id)?;
+        }
         let (credential, _authorized) = self.authorize(context.session_id).await?;
         let text = utf16_text(&request.path).ok_or(status::BAD_NETWORK_NAME)?;
         let share = text
@@ -284,6 +290,8 @@ impl<B: SmbBackend> Connection<B> {
         );
         let tree_id = {
             let mut state = self.state.lock();
+            // A connect that ran beside another may find the last place taken.
+            state.tree_room(context.session_id)?;
             let session = state
                 .sessions
                 .get_mut(&context.session_id)
@@ -351,6 +359,12 @@ impl<B: SmbBackend> Connection<B> {
 
     async fn create(self: &Arc<Self>, element: &Element, context: Context) -> Outcome {
         let request = messages::parse_create(&element.bytes).map_err(invalid)?;
+        {
+            // A connection at its limit reaches no backend; the insert below checks again.
+            let state = self.state.lock();
+            state.credential(context.session_id)?;
+            state.open_room()?;
+        }
         let (credential, _authorized) = self.authorize(context.session_id).await?;
         let (scope, grant) = self.scope_of(context, credential)?;
         let disposition =
@@ -442,31 +456,44 @@ impl<B: SmbBackend> Connection<B> {
             )
             .await
             .map_err(backend_status)?;
-        let file_id = {
+        let placed = {
             let mut state = self.state.lock();
-            let volatile = state.next_volatile;
-            state.next_volatile += 1;
-            let file_id = FileId {
-                persistent: volatile ^ 0x5A5A_0000_0000_0000,
-                volatile,
-            };
-            state.opens.insert(
-                volatile,
-                Open {
-                    session_id: context.session_id,
-                    tree_id: context.tree_id,
-                    persistent: file_id.persistent,
-                    handle: opened.handle,
-                    granted,
-                    kind: opened.info.kind,
-                    path,
-                    scope,
-                    read_only: grant.read_only,
-                    write_through: request.options & FILE_WRITE_THROUGH != 0,
-                    listing: None,
-                },
-            );
-            file_id
+            match state.open_room() {
+                Err(code) => Err((code, scope)),
+                Ok(()) => {
+                    let volatile = state.next_volatile;
+                    state.next_volatile += 1;
+                    let file_id = FileId {
+                        persistent: volatile ^ 0x5A5A_0000_0000_0000,
+                        volatile,
+                    };
+                    state.opens.insert(
+                        volatile,
+                        Open {
+                            session_id: context.session_id,
+                            tree_id: context.tree_id,
+                            persistent: file_id.persistent,
+                            handle: opened.handle,
+                            granted,
+                            kind: opened.info.kind,
+                            path,
+                            scope,
+                            read_only: grant.read_only,
+                            write_through: request.options & FILE_WRITE_THROUGH != 0,
+                            listing: None,
+                        },
+                    );
+                    Ok(file_id)
+                }
+            }
+        };
+        let file_id = match placed {
+            Ok(file_id) => file_id,
+            Err((code, scope)) => {
+                // A create that ran beside others found the last place taken after its open.
+                self.close_all(vec![(scope, opened.handle)]).await;
+                return Err(code);
+            }
         };
         let mut contexts = Vec::new();
         if request

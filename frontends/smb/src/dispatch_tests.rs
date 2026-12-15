@@ -18,6 +18,7 @@ use crate::testing::{
 use crate::wire::utf16_bytes;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::Index;
 use proptest::test_runner::{TestCaseError, TestRunner};
 use std::cell::RefCell;
 
@@ -933,4 +934,116 @@ async fn validate_negotiate_checked() {
         .task
         .await
         .expect("the connection task ends without a panic");
+}
+
+// A connection holds OPEN_LIMIT opens: one more is refused before the backend looks it up, and
+// a close makes room again.
+#[tokio::test]
+async fn opens_capped() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    let mut last = None;
+    for _ in 0..crate::session::OPEN_LIMIT {
+        last = Some(open(&mut client, "file", FILE_READ_DATA).await);
+    }
+    let calls = backend.state.lock().calls.len();
+    // The parent is missing, so a backend lookup would answer PATH_NOT_FOUND.
+    let over = client
+        .create("missing\\file", FILE_READ_DATA, OPEN, 0)
+        .await;
+    assert_eq!(over.status(), status::TOO_MANY_FILES);
+    assert_eq!(backend.state.lock().calls.len(), calls, "no backend call");
+    let closed = client.close(last.expect("an open")).await;
+    assert_eq!(closed.status(), status::SUCCESS);
+    open(&mut client, "file", FILE_READ_DATA).await;
+}
+
+// A session holds TREE_LIMIT trees: one more is refused before the backend sees the share, and
+// a disconnect makes room again.
+#[tokio::test]
+async fn trees_capped() {
+    let (mut client, _harness, _backend) = logged_in().await;
+    let home = client.tree_id;
+    let mut trees = Vec::new();
+    for _ in 1..crate::session::TREE_LIMIT {
+        let tree = client.connect(crate::testing::BUCKET).await;
+        assert_eq!(tree.status(), status::SUCCESS);
+        trees.push(tree.header.tree_id);
+    }
+    // The backend would answer BAD_NETWORK_NAME for a bucket that does not exist.
+    let over = client.connect("missing").await;
+    assert_eq!(over.status(), status::REQUEST_NOT_ACCEPTED);
+    client.tree_id = trees[0];
+    let gone = client
+        .call(Command::TreeDisconnect, &messages::empty_body())
+        .await;
+    assert_eq!(gone.status(), status::SUCCESS);
+    client.tree_id = home;
+    let again = client.connect(crate::testing::BUCKET).await;
+    assert_eq!(
+        again.status(),
+        status::SUCCESS,
+        "a disconnect frees its place"
+    );
+}
+
+/// One step of a client that keeps files and trees open the way clients do.
+#[derive(Clone, Debug)]
+enum Usage {
+    Open,
+    Close(Index),
+    Connect,
+    Disconnect(Index),
+}
+
+// A client that opens, closes, connects and disconnects in any order is served on every step
+// while it holds fewer opens and trees than the limits.
+#[test]
+fn opens_trees_served() {
+    let runtime = runtime();
+    let usage = prop_oneof![
+        Just(Usage::Open),
+        any::<Index>().prop_map(Usage::Close),
+        Just(Usage::Connect),
+        any::<Index>().prop_map(Usage::Disconnect),
+    ];
+    let mut runner = TestRunner::new(seeded(16));
+    let outcome = runner.run(&vec(usage, 1..48), |steps| {
+        runtime.block_on(async {
+            let (mut client, _harness, backend) = logged_in().await;
+            backend.put("file", ObjectKind::File, b"data");
+            let home = client.tree_id;
+            let (mut files, mut trees) = (Vec::new(), Vec::new());
+            for step in steps {
+                match step {
+                    Usage::Open => {
+                        let answer = client.create("file", FILE_READ_DATA, OPEN, 0).await;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                        files.push(answer.file_id());
+                    }
+                    Usage::Close(pick) if !files.is_empty() => {
+                        let file = files.swap_remove(pick.index(files.len()));
+                        prop_assert_eq!(client.close(file).await.status(), status::SUCCESS);
+                    }
+                    Usage::Connect => {
+                        let answer = client.connect(crate::testing::BUCKET).await;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                        trees.push(answer.header.tree_id);
+                    }
+                    Usage::Disconnect(pick) if !trees.is_empty() => {
+                        client.tree_id = trees.swap_remove(pick.index(trees.len()));
+                        let empty = messages::empty_body();
+                        let answer = client.call(Command::TreeDisconnect, &empty).await;
+                        client.tree_id = home;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                    }
+                    Usage::Close(_) | Usage::Disconnect(_) => {}
+                }
+            }
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
 }

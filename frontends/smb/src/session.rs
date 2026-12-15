@@ -14,6 +14,11 @@ use crate::ntlm::Challenge;
 use crate::status;
 use crate::wire::FileId;
 
+/// Trees one session may connect; every bucket or job view a client maps is one tree.
+pub(crate) const TREE_LIMIT: usize = 64;
+/// Opens one connection may hold; each keeps a backend handle and its path.
+pub(crate) const OPEN_LIMIT: usize = 16_384;
+
 /// What NEGOTIATE settled for the connection.
 #[derive(Clone, Debug)]
 pub(crate) struct Negotiated {
@@ -236,6 +241,23 @@ impl ConnectionState {
             .get(&tree_id)
             .ok_or(status::NETWORK_NAME_DELETED)?;
         Ok((tree.share.clone(), tree.grant))
+    }
+
+    /// Refuses one more tree in a session that holds TREE_LIMIT, as a share at its use limit.
+    pub fn tree_room(&self, session_id: u64) -> Result<(), u32> {
+        let held = (self.sessions.get(&session_id)).map_or(0, |session| session.trees.len());
+        if held >= TREE_LIMIT {
+            return Err(status::REQUEST_NOT_ACCEPTED);
+        }
+        Ok(())
+    }
+
+    /// Refuses one more open on a connection that holds OPEN_LIMIT.
+    pub fn open_room(&self) -> Result<(), u32> {
+        if self.opens.len() >= OPEN_LIMIT {
+            return Err(status::TOO_MANY_FILES);
+        }
+        Ok(())
     }
 
     /// The open behind `file_id`, which must belong to this session and tree.
