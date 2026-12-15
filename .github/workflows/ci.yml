@@ -1933,14 +1933,16 @@ jobs:
           echo "both compose recipes started and stopped cleanly"
 
   # Writes data with the last release, migrates it with this build's aruna-doctor and reads it back
-  # with this build's node, as the upgrade in docs/deployment.md does.
+  # with this build's node, as the upgrade in docs/deployment.md does. Not yet a required check:
+  # it is meant to become one in the repository settings once it has passed on a real run.
   upgrade-check:
     needs: [test-build-node, release-build]
     if: >-
       ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.test-build-node.result == 'success')
       || (github.event_name != 'pull_request' && needs.release-build.result == 'success')) }}
     runs-on: ubuntu-latest
-    # Hang cap for the image build, the release pull and both node starts, not a performance budget.
+    # Hang cap for the image build, the release pull, the node starts and the doctor runs, not a
+    # performance budget.
     timeout-minutes: 60
     env:
       BINARIES: ${{ github.event_name == 'pull_request' && 'node-binaries' || 'release-binaries' }}
@@ -1988,3 +1990,13 @@ jobs:
         env:
           ARUNA_UPGRADE_READY_TIMEOUT_SECS: 240
         run: bash scripts/upgrade_check.sh --old-image "$OLD_IMAGE" --new-image aruna:upgrade-check
+
+      # Facts, migrate reports and node logs with secrets redacted; never the data directory.
+      - name: Upload the upgrade evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade-check-evidence
+          path: target/upgrade-check/evidence-*
+          if-no-files-found: warn
+          retention-days: 7

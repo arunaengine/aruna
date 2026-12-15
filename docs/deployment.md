@@ -674,6 +674,9 @@ restored `.env`.
 
 ### Upgrading to a new pinned release
 
+Before you upgrade a node whose data you cannot lose, restore its latest backup into a new folder
+on another host and run `migrate` of the new release on that copy, so a failure shows first there.
+
 1. Check the release notes for any new or changed environment variables.
 2. Take a live backup:
 
@@ -690,40 +693,77 @@ restored `.env`.
    docker compose run --rm --no-deps aruna /run/aruna-doctor migrate /data
    ```
 
-   As its last step, `migrate` writes the storage layout number of the new release into the
-   database. Its output shows the number before and after the run (`layout_before`,
-   `layout_after`). A run that fails keeps the old number.
+   If `DOCUMENT_SYNC_STORAGE_PATH` points outside `/data`, add `--sync-path` with that path. The
+   output names the sync store it migrated in `sync_path`; `null` means it found none. As its last
+   step, `migrate` writes the storage layout number of the new release into the database. The
+   output shows the number before and after the run (`layout_before`, `layout_after`). A run that
+   fails or lists `unknown_rows` writes no number; see "A migrate that does not finish" below.
 
 5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
    with the new version.
 
-The node checks the storage layout number of its database before it reads anything else. If the
-number is missing or older than the release expects, the node does not start until `migrate` has
-run. It exits with a message like this one, which a node prints on its first start after the
-upgrade from a release without layout numbers:
+#### Storage layout number
+
+The node checks the storage layout number right after it opens its database, before it loads its
+configuration and before any background work starts. If the number is missing or older than the
+release expects, the node does not start until `migrate` has run. It exits with code 81 and a
+message like this one, which a node prints on its first start after an upgrade from a release
+without layout numbers:
 
 ```text
 The database at /data has no storage layout number: a release from before layout numbers wrote it.
 This release expects layout 1. Run `aruna-doctor migrate /data` with this release, then start the
-node again.
+node again. If migrate fails or lists unknown rows, keep this release stopped, restore the backup
+taken before the upgrade, start the previous release on it and report the listed rows.
 ```
 
 For older data with a number the message names both numbers, for example "holds storage layout 1,
-and this release expects layout 2". A new, empty database gets its number on the first start.
-`aruna-doctor info` shows the number the release expects and, while the node is stopped, the
-number the database holds.
+and this release expects layout 2". A database with a higher number than the release expects is
+refused with the same exit code; start the newer release that wrote it. Exit code 81 means one of
+these two refusals, so a supervisor can tell "run `migrate`" apart from a crash (exit code 1). A
+new, empty database gets its number on the first start.
 
-Rolling back to an older release: an older binary refuses a database that a newer release has
-migrated, and a binary from before layout numbers does not check at all. Never start an older
-binary on migrated data. Restore the pre-upgrade backup into a new folder instead (see "Restoring
-from backup") and start the older release on it.
+`aruna-doctor info` shows the number the release expects. While the node is stopped it also shows
+the number the database holds, and then it ends with an error because no node answers. That error
+is expected. `recover-admin`, `view-token` and `create-token --bootstrap-secret` refuse a database
+of another layout in the same way as the node. `topic purge`, `metadata repair-cursor` and
+`reclaim seed` refuse a database that a newer release wrote.
 
-CI runs steps 4 and 5 from the last release on every pull request and every push to `main`.
-`scripts/upgrade_check.sh` starts the floating `v3` tag on a fresh data directory, writes a group,
-an S3 credential, a user session and a bucket with several objects, stops the node, runs
-`aruna-doctor migrate /data` of the new build, starts the new build on the same data directory and
-checks that everything reads back unchanged. It covers only the records this workload writes.
+#### A migrate that does not finish
+
+`migrate` stops on a record it cannot read. It also fails after its report when records match no
+known shape (`unknown_rows`). In both cases it writes no layout number, so the new release keeps
+refusing to start, and running `migrate` again ends the same way. Then:
+
+1. Keep the new release stopped.
+2. Restore the pre-upgrade backup into a new folder (see "Restoring from backup") and start the
+   previous release on it.
+3. Report the `migrate` output with the listed rows, so a later release can migrate them.
+
+#### Rolling back
+
+Never start an older binary on migrated data. An older binary refuses a database with a higher
+layout number, and a binary from before layout numbers does not check at all: it writes records in
+its old shape while the database keeps the new number. If that happened, run `migrate` of the new
+release again before the new release starts. To roll back, restore the pre-upgrade backup into a
+new folder (see "Restoring from backup") and start the older release on it. That backup holds the
+old layout, so the new release refuses it until `migrate` has run on it.
+
+#### Upgrade check in CI
+
+The `upgrade-check` job runs this upgrade from the last release on every pull request and every
+push to `main`. `scripts/upgrade_check.sh` starts the image of the floating `v3` tag on a fresh data
+directory and writes a group, an S3 credential, a user session, a metadata document and a bucket
+with several objects. After the node stops, the new build must refuse the old data with exit code
+81 and change nothing; this step is skipped when both releases expect the same layout number. The
+check then runs `aruna-doctor migrate /data` of the new build, checks `layout_before`,
+`layout_after` and the number `aruna-doctor info` reads, and runs `migrate` a second time, which
+must change nothing. Last, it starts the new build and checks that everything reads back unchanged.
+It covers only the records this workload writes. A failed run keeps its evidence (facts, `migrate`
+reports and node logs, never a secret or the data) in `target/upgrade-check`, and CI uploads it as
+the `upgrade-check-evidence` artifact. The job is not a required check yet. It is meant to become
+one once it has passed on a real run.
 
 ## Storage backends, external S3, and encryption
 
