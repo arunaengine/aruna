@@ -11,8 +11,11 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use parking_lot::Mutex;
+#[cfg(test)]
 use proptest::prelude::{ProptestConfig, Strategy, any};
+#[cfg(test)]
 use proptest::sample::Index;
+#[cfg(test)]
 use proptest::test_runner::RngSeed;
 use tokio::sync::broadcast;
 use ulid::Ulid;
@@ -757,6 +760,7 @@ impl NfsBackend for MockBackend {
 }
 
 /// A proptest configuration with a fixed seed that writes no regression files.
+#[cfg(test)]
 pub fn seeded(cases: u32) -> ProptestConfig {
     ProptestConfig {
         rng_seed: RngSeed::Fixed(0x5eed_2049),
@@ -774,6 +778,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// One change a property case makes to a valid XDR message.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub enum Mutation {
     /// XORs one byte with a nonzero mask.
@@ -785,6 +790,7 @@ pub enum Mutation {
     Word(Index, Index),
 }
 
+#[cfg(test)]
 pub fn mutation() -> impl Strategy<Value = Mutation> {
     proptest::prop_oneof![
         (any::<Index>(), 1..=u8::MAX).prop_map(|(at, mask)| Mutation::Flip(at, mask)),
@@ -794,6 +800,7 @@ pub fn mutation() -> impl Strategy<Value = Mutation> {
     ]
 }
 
+#[cfg(test)]
 impl Mutation {
     /// The changed copy of `message`. `Word` sets a word to 0, 1, its value +-1, the number
     /// of bytes after it, one more, or u32::MAX.
