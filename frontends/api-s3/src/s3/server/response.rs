@@ -54,6 +54,16 @@ pub(super) fn invalid_token_response() -> Result<HttpResponse, HttpError> {
     .map_err(|error| HttpError::from_std_error(Box::new(error)))
 }
 
+/// A Signature Version 2 presigned URL that would outlive the Version 4 limit.
+pub(super) fn long_expiry_response() -> Result<HttpResponse, HttpError> {
+    s3_error!(
+        AuthorizationQueryParametersError,
+        "Expires lies further ahead than a presigned URL may live"
+    )
+    .to_http_response()
+    .map_err(|error| HttpError::from_std_error(Box::new(error)))
+}
+
 pub(super) fn slow_down_response(retry_after: u64) -> HttpResponse {
     const SLOW_DOWN_BODY: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code><Message>Reduce your request rate.</Message></Error>";
     let mut response = http::Response::builder()

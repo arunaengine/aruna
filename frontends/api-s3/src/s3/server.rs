@@ -21,7 +21,8 @@ use self::classification::RequestClassification;
 use self::keepalive::{HandlerOutcome, await_handler, keepalive_response};
 use self::response::{
     apply_response_cors, connection_error, invalid_bucket_response, invalid_token_response,
-    oversized_delete_response, preflight_response, slow_down_response, stream_timeout_response,
+    long_expiry_response, oversized_delete_response, preflight_response, slow_down_response,
+    stream_timeout_response,
 };
 use super::auth::AuthProvider;
 use super::service::ArunaS3Service;
@@ -757,6 +758,11 @@ impl PreparedRequest {
             return self
                 .trace
                 .respond("invalid_token", invalid_token_response()?);
+        }
+        if super::auth::legacy_expiry_refused(request.uri()) {
+            drop(request);
+            self.finish_request();
+            return self.trace.respond("long_expiry", long_expiry_response()?);
         }
         let token = super::auth::request_token(request.headers(), request.uri());
         let mut handler: BoxFuture<'static, Result<HttpResponse, HttpError>> =
