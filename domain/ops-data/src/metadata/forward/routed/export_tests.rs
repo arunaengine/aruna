@@ -57,11 +57,19 @@ fn forwarded_export(
     peer: NodeId,
     result: Result<Box<ExportMetadataResult>, MetadataReadError>,
 ) -> GroupResult {
-    let message = MetadataTransportMessage::ExportAnswer { result };
+    // A holder answers with the export's length and then its encoding, as its serving side does.
+    let (header, body) = match result {
+        Ok(export) => {
+            let body = postcard::to_allocvec(&*export).unwrap();
+            (Ok(body.len() as u64), body)
+        }
+        Err(error) => (Err(error), Vec::new()),
+    };
+    let message = MetadataTransportMessage::ForwardedExport { result: header };
     let answer = MetadataAnswer {
         peer,
         elapsed: Duration::ZERO,
-        result: Ok(encode_message(&message).unwrap()),
+        result: Ok([encode_message(&message).unwrap(), body].concat()),
     };
     GroupResult::Done(Box::new(Event::Net(NetEvent::MetadataAnswer(Box::new(
         answer,
