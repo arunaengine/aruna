@@ -11,18 +11,27 @@ use super::view::{
 use super::*;
 use crate::jobs::family_report;
 use crate::routes::execution::jobs::ExecutionTarget;
+use crate::server::state::ServerState;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::compute::output_glob;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{
-    ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, OutputDestination,
-    WORKFLOW_RUN_TAG,
+    ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, JobPayload,
+    OutputDestination, WORKFLOW_RUN_TAG,
 };
 use aruna_core::structs::storage::replication::VersionedObjectArn;
+use aruna_ops_work::jobs::route::JobRouteError;
 use axum::extract::{ConnectInfo, Path, Query, RawQuery, State};
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::{Extension, Json};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use ulid::Ulid;
+use utoipa::OpenApi;
 
 use axum::body::to_bytes;
 
@@ -35,12 +44,12 @@ use aruna_core::structs::execution::job::family::{
     JobFamilyId, MAX_EXECUTION_OUTPUTS, PhysicalExecutionResult, ResultMessage, SubmissionId,
 };
 use aruna_core::structs::execution::job::local::{
-    JobError, JobResultPayload, OutputObject, WorkspaceMode,
+    JobError, JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
 };
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
 use aruna_core::structs::execution::job::record_keys::{alias_key, family_prefix};
 use aruna_core::structs::execution::job::record_rows;
-use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId,

@@ -13,6 +13,7 @@ use crate::jobs::{
     job_status_response, job_urls, mount_permission_path, native_input, native_outputs,
     output_buckets, validate_output_prefixes, workspace_request,
 };
+use crate::server::state::ServerState;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::jobs::JobKind;
 use aruna_core::structs::checksum::HASH_BLAKE3;
@@ -40,10 +41,11 @@ use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_test_harness::jobs::insert_job;
 use aruna_test_harness::jobs::put_job_entry;
 use aruna_test_harness::jobs::{claim_job, complete_job, transition_to_running};
-use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, ETAG, RANGE};
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::collections::{BTreeMap, HashMap};
