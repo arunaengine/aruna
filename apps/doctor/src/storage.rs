@@ -5,6 +5,9 @@
 use crate::error::CliError;
 use aruna_config::settings::read_settings;
 use aruna_config::{Config, resolve_config};
+use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
+use aruna_ops_identity::node_layout::CheckLayoutOperation;
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::snapshot::{SnapshotError, SnapshotStats};
 use aruna_storage::snapshot::{SnapshotReader, SnapshotRecord, SnapshotWriter};
 use aruna_storage::storage::handle::StorageHandle;
@@ -28,7 +31,8 @@ pub struct ImportStats {
     pub target_path: PathBuf,
 }
 
-/// Parses the operator settings, opens the node store they name and resolves the configuration.
+/// Parses the operator settings, opens the node store they name, checks its storage layout and
+/// resolves the configuration.
 pub async fn load() -> Result<(Config, StorageHandle), CliError> {
     let settings = read_settings().map_err(Box::new)?;
     let storage = FjallStorage::open_with_cache(
@@ -36,12 +40,21 @@ pub async fn load() -> Result<(Config, StorageHandle), CliError> {
         settings.fjall_persist_policy,
         settings.fjall_cache_bytes,
     )?;
+    check_layout(&storage).await?;
     let stop = tokio_util::sync::CancellationToken::new();
     match resolve_config(settings, storage.clone(), &stop).await {
         Ok(Some(config)) => Ok((config, storage)),
         Ok(None) => Err(std::io::Error::other("configuration resolution stopped").into()),
         Err(error) => Err(Box::new(error).into()),
     }
+}
+
+/// Refuses a store of another layout before a command reads or writes its rows, as the node does.
+/// An empty store passes unmarked, because the node marks it at its first start.
+async fn check_layout(storage: &StorageHandle) -> Result<(), CliError> {
+    let context = DriverContext::storage_only(storage.clone());
+    drive(CheckLayoutOperation::read_only(LAYOUT_NUMBER), &context).await?;
+    Ok(())
 }
 
 pub async fn snapshot(database_path: String, target_path: String) -> Result<(), CliError> {

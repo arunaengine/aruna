@@ -17,11 +17,12 @@ use std::time::Duration;
 pub async fn print_info(token: Option<String>) -> Result<(), CliError> {
     let _ = dotenvy::dotenv();
     let http_socket_addr: SocketAddr = dotenvy::var("SOCKET_ADDRESS")?.parse()?;
-    let layout = LayoutView::read(dotenvy::var("DATABASE_DIR").ok()).await?;
     let endpoint_info = match fetch_info(http_socket_addr, resolve_token(token).as_deref()).await {
         Ok(endpoint_info) => endpoint_info,
         Err(error) => {
-            // A stopped node still shows its layout, for example after it refused to start on it.
+            // Only a node that does not answer leaves its database free to read, for example
+            // after it refused to start on it. The command still fails, since no node answered.
+            let layout = LayoutView::read(dotenvy::var("DATABASE_DIR").ok()).await?;
             let output = serde_json::json!({ "layout": layout });
             println!("{}", serde_json::to_string_pretty(&output)?);
             return Err(error);
@@ -29,7 +30,7 @@ pub async fn print_info(token: Option<String>) -> Result<(), CliError> {
     };
     let output = DoctorInfoOutput {
         config: ConfigView::from_env(http_socket_addr)?,
-        layout,
+        layout: LayoutView::unread(RUNNING_NODE.to_string()),
         endpoint_info,
     };
 
@@ -102,6 +103,10 @@ struct DoctorInfoOutput {
     endpoint_info: InfoResponse,
 }
 
+/// Why a running node's layout number is not read: its database is in use.
+const RUNNING_NODE: &str = "the running node holds the database; a node starts only on the layout number its release \
+     expects";
+
 /// The storage layout number this release expects and the one the node's database holds.
 #[derive(Debug, Serialize)]
 struct LayoutView {
@@ -114,7 +119,7 @@ struct LayoutView {
 }
 
 impl LayoutView {
-    /// Reads the number of the database at `database_path`, which only a stopped node releases.
+    /// Reads the number of the database at `database_path`; call it only when no node answers.
     async fn read(database_path: Option<String>) -> Result<Self, CliError> {
         let Some(database_path) = database_path else {
             return Ok(Self::unread("DATABASE_DIR is not set".to_string()));
@@ -126,11 +131,9 @@ impl LayoutView {
                 stored,
                 unread: None,
             },
-            Err(ExplorerError::Fjall(fjall::Error::Locked)) => Self::unread(
-                "the running node holds the database; a node starts only on the layout number \
-                 its release expects"
-                    .to_string(),
-            ),
+            Err(ExplorerError::Fjall(fjall::Error::Locked)) => {
+                Self::unread(RUNNING_NODE.to_string())
+            }
             Err(error) => Self::unread(error.to_string()),
         })
     }

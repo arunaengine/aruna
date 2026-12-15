@@ -114,6 +114,9 @@ mod walk_cursor;
 #[derive(Debug, Serialize)]
 pub struct MigrateOutput {
     pub database_path: String,
+    /// The document sync store the run migrated; `None` when none was at its path, so the steps
+    /// of that store did not run. Name it with `--sync-path` when it lies elsewhere.
+    pub sync_path: Option<String>,
     /// The storage layout number before the run; `None` for data from before layout numbers.
     pub layout_before: Option<u32>,
     /// The layout number after the run: this release's, or the old one when rows stayed unknown.
@@ -285,7 +288,12 @@ pub async fn migrate(database_path: String, sync_path: Option<String>) -> Result
         move || migrate_stores(&database_path, &sync_path)
     })
     .await
-    .map_err(std::io::Error::other)??;
+    .map_err(std::io::Error::other)?
+    .map_err(|error| match error {
+        // A row the run cannot read stops it before the layout number is written.
+        ExplorerError::Decode(_) => CliError::MigrateFailed(error),
+        error => CliError::from(error),
+    })?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
     if !output.unknown_rows.is_empty() {
@@ -309,6 +317,9 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     } else {
         None
     };
+    let found_sync = sync_storage
+        .as_ref()
+        .map(|_| sync_path.display().to_string());
     let record_rows = db.keyspace(FAMILY_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
     let pending_rows = db.keyspace(FAMILY_PENDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let conflict_rows = db.keyspace(FAMILY_CONFLICT_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -871,6 +882,7 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
 
     Ok(MigrateOutput {
         database_path: database_path.to_string(),
+        sync_path: found_sync,
         layout_before,
         layout_after,
         records_scanned: records.scanned,

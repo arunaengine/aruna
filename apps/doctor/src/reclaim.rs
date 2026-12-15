@@ -4,6 +4,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
+use crate::migrate::node_layout::{refuse_newer, stored_layout};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
 };
@@ -79,6 +80,7 @@ fn parse_backend(backend: &str) -> Result<BackendRef, ExplorerError> {
 fn seed_output(database_path: &str, backend: &str) -> Result<SeedOutput, ExplorerError> {
     let wanted = parse_backend(backend)?;
     let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    refuse_newer(stored_layout(&db)?)?;
     let locations = db.keyspace(BLOB_LOCATIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
     let candidates = db.keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)?;
 
@@ -170,7 +172,11 @@ fn status_output(database_path: &str) -> Result<ReclaimStatusOutput, ExplorerErr
 #[cfg(test)]
 mod tests {
     use super::{seed_output, status_output};
-    use aruna_core::keyspaces::{BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE};
+    use crate::explorer::ExplorerError;
+    use aruna_core::keyspaces::{
+        BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, NODE_STATE_KEYSPACE,
+    };
+    use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
     use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, BlobLocationKey};
     use aruna_core::structs::storage::format::EncodingClass;
     use aruna_core::structs::storage::format::StoredFormat;
@@ -249,6 +255,29 @@ mod tests {
             .keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)
             .unwrap();
         assert_eq!(db.read_tx().iter(&candidates).count(), 1);
+    }
+
+    #[test]
+    fn refuses_newer_layout() {
+        // An older doctor queues no copies of a database a newer release wrote.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        {
+            let db = OptimisticTxDatabase::builder(Path::new(&path))
+                .open()
+                .unwrap();
+            let state = db
+                .keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+                .unwrap();
+            let mut txn = db.write_tx().unwrap();
+            let newer = encode_layout(LAYOUT_NUMBER + 1).to_vec();
+            txn.insert(state.clone(), LAYOUT_ROW, newer);
+            let _ = txn.commit().unwrap();
+        }
+
+        let error = seed_output(path.to_str().unwrap(), "n:default").unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)));
     }
 
     #[test]

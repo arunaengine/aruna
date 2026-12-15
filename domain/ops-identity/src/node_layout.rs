@@ -1,4 +1,4 @@
-//! Checks the stored layout number before a node reads any other row, and marks a fresh store.
+//! Checks the stored layout number before a node reads its rows, and marks a fresh store.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -18,7 +18,8 @@ use byteview::ByteView;
 pub enum LayoutStart {
     /// The database holds the layout this build expects.
     Current,
-    /// The database held no node state and no number; this build wrote and synced its number.
+    /// The database held no node state and no number. A marking check wrote and synced this
+    /// build's number; a read-only check left the store as it was.
     Fresh,
 }
 
@@ -39,10 +40,12 @@ pub enum LayoutError {
 }
 
 /// Reads the layout row and the identity row, then admits or refuses the start. A store with
-/// neither is fresh: it gets the expected number, synced before any identity is written.
+/// neither is fresh: it gets the expected number, synced before any identity is written. Rows
+/// without an identity row also count as fresh; a node writes its identity before any other row.
 #[derive(Debug, PartialEq)]
 pub struct CheckLayoutOperation {
     expected: u32,
+    marks: bool,
     state: State,
 }
 
@@ -94,6 +97,17 @@ impl CheckLayoutOperation {
     pub fn new(expected: u32) -> Self {
         Self {
             expected,
+            marks: true,
+            state: State::Read,
+        }
+    }
+
+    /// The same check without the write, for tools that must not mark a store the node marks at
+    /// its first start: a fresh store passes unmarked.
+    pub fn read_only(expected: u32) -> Self {
+        Self {
+            expected,
+            marks: false,
             state: State::Read,
         }
     }
@@ -122,6 +136,7 @@ impl CheckLayoutOperation {
                 stored: None,
                 expected,
             }),
+            None if !self.marks => Ok(Next::Done(LayoutStart::Fresh)),
             None => {
                 self.state = State::Written;
                 let value = Value::from(encode_layout(expected).to_vec());
@@ -284,6 +299,52 @@ mod tests {
                 expected: "IoResult::Done",
                 got: "IoResult::Values",
             }))
+        );
+        let mut synced = CheckLayoutOperation::new(3);
+        synced.first().unwrap();
+        synced.next(IoResult::Values(vec![None, None])).unwrap();
+        synced.next(IoResult::Done).unwrap();
+        assert_eq!(
+            synced.next(IoResult::Values(vec![None])),
+            Err(LayoutError::Io(IoError::Unexpected {
+                expected: "IoResult::Done",
+                got: "IoResult::Values",
+            }))
+        );
+    }
+
+    #[test]
+    fn read_only_check() {
+        // A fresh store passes unmarked; every other decision is the marking check's.
+        let mut fresh = CheckLayoutOperation::read_only(3);
+        fresh.first().unwrap();
+        assert_eq!(
+            fresh.next(IoResult::Values(vec![None, None])),
+            Ok(Next::Done(LayoutStart::Fresh))
+        );
+        let mut unmarked = CheckLayoutOperation::read_only(3);
+        unmarked.first().unwrap();
+        assert_eq!(
+            unmarked.next(IoResult::Values(vec![None, stored_state()])),
+            Err(LayoutError::NeedsMigrate {
+                stored: None,
+                expected: 3,
+            })
+        );
+        let mut newer = CheckLayoutOperation::read_only(3);
+        newer.first().unwrap();
+        assert_eq!(
+            newer.next(IoResult::Values(vec![number(4), None])),
+            Err(LayoutError::NeedsNewer {
+                stored: 4,
+                expected: 3,
+            })
+        );
+        let mut current = CheckLayoutOperation::read_only(3);
+        current.first().unwrap();
+        assert_eq!(
+            current.next(IoResult::Values(vec![number(3), stored_state()])),
+            Ok(Next::Done(LayoutStart::Current))
         );
     }
 

@@ -25,7 +25,7 @@ pub(crate) fn read_layout(database_path: &str) -> Result<Option<u32>, ExplorerEr
 }
 
 /// The stored layout number, or `None` when the database holds none yet.
-pub(super) fn stored_layout(db: &OptimisticTxDatabase) -> Result<Option<u32>, ExplorerError> {
+pub(crate) fn stored_layout(db: &OptimisticTxDatabase) -> Result<Option<u32>, ExplorerError> {
     // Opening a missing keyspace would create it.
     if !db.keyspace_exists(NODE_STATE_KEYSPACE) {
         return Ok(None);
@@ -40,7 +40,7 @@ pub(super) fn stored_layout(db: &OptimisticTxDatabase) -> Result<Option<u32>, Ex
 }
 
 /// Refuses data a newer release wrote, before the run reads or writes anything else.
-pub(super) fn refuse_newer(stored: Option<u32>) -> Result<(), ExplorerError> {
+pub(crate) fn refuse_newer(stored: Option<u32>) -> Result<(), ExplorerError> {
     match stored {
         Some(stored) if stored > LAYOUT_NUMBER => Err(ExplorerError::Refused(format!(
             "the database holds storage layout {stored}, newer than layout {LAYOUT_NUMBER} of \
@@ -85,6 +85,18 @@ mod tests {
     /// The stored layout row, if the database holds one.
     fn layout_row(path: &Path) -> Option<Vec<u8>> {
         read(path, NODE_STATE_KEYSPACE).remove(LAYOUT_ROW)
+    }
+
+    /// The keyspace names, sorted, so a run that created an empty keyspace shows.
+    fn keyspace_names(path: &Path) -> Vec<String> {
+        let db = OptimisticTxDatabase::builder(path).open().unwrap();
+        let mut names: Vec<String> = db
+            .list_keyspace_names()
+            .into_iter()
+            .map(|name| String::from(&*name))
+            .collect();
+        names.sort();
+        names
     }
 
     /// Every row of every keyspace, so a refused run can be shown to have written nothing.
@@ -152,6 +164,7 @@ mod tests {
         let stored = encode_layout(newer).to_vec();
         write(&path, NODE_STATE_KEYSPACE, vec![(LAYOUT_ROW, stored)]);
         let before = all_rows(&path);
+        let names = keyspace_names(&path);
 
         let error = migrate_output(path.to_str().unwrap()).unwrap_err();
 
@@ -161,6 +174,7 @@ mod tests {
         );
         assert_eq!(error.to_string(), expected);
         assert_eq!(all_rows(&path), before);
+        assert_eq!(keyspace_names(&path), names);
     }
 
     #[test]
@@ -170,6 +184,7 @@ mod tests {
         node_state(&path);
         write(&path, NODE_STATE_KEYSPACE, vec![(LAYOUT_ROW, vec![1])]);
         let before = all_rows(&path);
+        let names = keyspace_names(&path);
 
         let error = migrate_output(path.to_str().unwrap()).unwrap_err();
 
@@ -180,6 +195,7 @@ mod tests {
         );
         assert_eq!(error.to_string(), expected);
         assert_eq!(all_rows(&path), before);
+        assert_eq!(keyspace_names(&path), names);
     }
 
     #[test]
@@ -203,6 +219,39 @@ mod tests {
         assert_eq!(output.unknown_rows.len(), 1);
         assert_eq!((output.layout_before, output.layout_after), (None, None));
         assert_eq!(layout_row(&path), None);
+
+        // A stored lower number stays as it was, and so does the unknown row.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let older = encode_layout(LAYOUT_NUMBER - 1).to_vec();
+        write(
+            &path,
+            NODE_STATE_KEYSPACE,
+            vec![(LAYOUT_ROW, older.clone())],
+        );
+        let broken = vec![(b"broken".as_slice(), vec![0xff; 3])];
+        write(&path, ADMIN_AUDIT_KEYSPACE, broken);
+        let output = migrate_output(path.to_str().unwrap()).unwrap();
+        let older_number = Some(LAYOUT_NUMBER - 1);
+        assert_eq!(output.layout_before, older_number);
+        assert_eq!(output.layout_after, older_number);
+        assert_eq!(layout_row(&path), Some(older));
+        let audit = read(&path, ADMIN_AUDIT_KEYSPACE);
+        assert_eq!(audit[b"broken".as_slice()], vec![0xff; 3]);
+    }
+
+    #[test]
+    fn refuses_running_node() {
+        // A running node holds the database: the read fails on the lock and opens nothing.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        node_state(&path);
+        let _running = OptimisticTxDatabase::builder(&path).open().unwrap();
+
+        let error = read_layout(path.to_str().unwrap()).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Fjall(fjall::Error::Locked)));
     }
 
     #[test]

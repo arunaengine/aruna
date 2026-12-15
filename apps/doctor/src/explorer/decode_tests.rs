@@ -29,6 +29,7 @@ use aruna_core::structs::execution::job::record_rows::{
     ProjectionCache,
 };
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
 };
@@ -655,6 +656,19 @@ fn decodes_node_state() {
     match decoded.value {
         DecodedValue::NodeState { data } => assert_eq!(data.0, state),
         other => panic!("expected node state, got {other:?}"),
+    }
+}
+
+#[test]
+fn decodes_layout_number() {
+    let decoded = decode_entry(NODE_STATE_KEYSPACE, LAYOUT_ROW, &encode_layout(7));
+    assert_eq!(decoded.value, DecodedValue::LayoutNumber { data: 7 });
+
+    // A damaged row stays readable as raw bytes with the reason.
+    let damaged = decode_entry(NODE_STATE_KEYSPACE, LAYOUT_ROW, &[1]);
+    match damaged.value {
+        DecodedValue::Raw { decode_error, .. } => assert!(decode_error.is_some()),
+        other => panic!("expected raw bytes, got {other:?}"),
     }
 }
 
