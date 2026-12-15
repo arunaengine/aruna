@@ -11,7 +11,9 @@ use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{AUTH_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
+use aruna_core::keyspaces::{
+    AUTH_KEYSPACE, ONBOARDING_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::storage_entries::reducer_state_entry;
@@ -657,6 +659,11 @@ fn merge_moves_everything() {
         Some(subject_index_value(b)),
     ]));
     let rows = writes(&staged);
+    // The merge moves the devices and touches no enrollment secret.
+    assert!(
+        rows.iter()
+            .all(|(space, _, _)| *space != ONBOARDING_KEYSPACE)
+    );
 
     let stored = |user_id: UserId| {
         let target = DocumentTarget::User { user_id };
@@ -727,7 +734,17 @@ fn merge_moves_everything() {
     // Stale deletes and the fence read come before the epoch marks of the encrypted buckets.
     let turn = loop {
         turn = match turn {
-            Ok(Next::Call(IoCall::Delete(_) | IoCall::Write(_))) => operation.next(IoResult::Done),
+            Ok(Next::Call(IoCall::Delete(keys))) => {
+                assert!(keys.iter().all(|(space, _)| *space != ONBOARDING_KEYSPACE));
+                operation.next(IoResult::Done)
+            }
+            Ok(Next::Call(IoCall::Write(rows))) => {
+                assert!(
+                    rows.iter()
+                        .all(|(space, _, _)| *space != ONBOARDING_KEYSPACE)
+                );
+                operation.next(IoResult::Done)
+            }
             Ok(Next::Call(IoCall::Read(_))) => operation.next(read(Vec::new())),
             Ok(Next::Call(IoCall::Page { .. })) => operation.next(IoResult::Page {
                 rows: Vec::new(),
