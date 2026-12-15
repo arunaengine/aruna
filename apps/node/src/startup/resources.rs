@@ -297,12 +297,15 @@ impl Acquired {
         task_handle: TaskHandle,
     ) -> Self {
         let jobs_runtime = JobsRuntime::new_paused();
+        // A new start time on every start lets an alert count restarts.
+        let metrics = Arc::new(NodeMetrics::new());
+        metrics.set_start_time(aruna_clock::unix_timestamp_secs());
         Self {
             storage_handle,
             task_handle,
             jobs_runtime,
             shutdown: Shutdown::new(),
-            metrics: Arc::new(NodeMetrics::new()),
+            metrics,
             readiness: Readiness::new(),
             recovery: RecoveryStatus::new(),
             net_handle: None,

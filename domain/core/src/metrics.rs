@@ -25,6 +25,7 @@ pub struct NodeMetrics {
     pub http_requests: Family<RequestLabels, Counter>,
     pub http_request_duration: Family<RouteLabels, Histogram>,
     node_started: Gauge,
+    start_time: Gauge,
 }
 
 impl NodeMetrics {
@@ -55,6 +56,13 @@ impl NodeMetrics {
             node_started.clone(),
         );
 
+        let start_time = Gauge::default();
+        registry.register(
+            "node_start_time_seconds",
+            "Unix timestamp in seconds when the node started; it changes on every restart",
+            start_time.clone(),
+        );
+
         registry.register(
             "build",
             "Build information",
@@ -68,11 +76,18 @@ impl NodeMetrics {
             http_requests,
             http_request_duration,
             node_started,
+            start_time,
         }
     }
 
     pub fn set_node_started(&self, started: bool) {
         self.node_started.set(i64::from(started));
+    }
+
+    /// Records the node start. The caller reads the clock, since core holds none.
+    pub fn set_start_time(&self, unix_seconds: u64) {
+        self.start_time
+            .set(i64::try_from(unix_seconds).unwrap_or(i64::MAX));
     }
 
     /// Late-register a metric into the node registry (used by feature branches).
@@ -296,6 +311,27 @@ mod tests {
         assert!(metrics.render().contains("aruna_node_started 0"));
         metrics.set_node_started(true);
         assert!(metrics.render().contains("aruna_node_started 1"));
+    }
+
+    #[test]
+    fn start_time_rendered() {
+        let metrics = NodeMetrics::new();
+        assert!(
+            metrics
+                .render()
+                .contains("aruna_node_start_time_seconds 0\n")
+        );
+        metrics.set_start_time(1_765_800_000);
+        let body = metrics.render();
+        assert!(
+            body.contains(concat!(
+                "# HELP aruna_node_start_time_seconds Unix timestamp in seconds when the node ",
+                "started; it changes on every restart.\n",
+                "# TYPE aruna_node_start_time_seconds gauge\n",
+                "aruna_node_start_time_seconds 1765800000\n",
+            )),
+            "{body}"
+        );
     }
 
     #[test]
