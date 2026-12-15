@@ -231,3 +231,19 @@ fn floors_vfs_limits() {
     assert!(limits.check_handshake(peer).is_err());
     drop((connection, operation));
 }
+
+#[test]
+fn huge_burst_admits() {
+    // A burst too large for the limiter's nanosecond arithmetic must still admit, not overflow.
+    let limits = RateLimits::new(1, u32::MAX, 1, u32::MAX).with_vfs_limits(VfsLimits {
+        handshake_per_minute: 1,
+        handshake_burst: u32::MAX,
+        ..VfsLimits::default()
+    });
+    let peer = address("203.0.113.30");
+    for _ in 0..64 {
+        assert!(limits.check_ip(peer).is_ok());
+        assert!(limits.check_principal(user(30)).is_ok());
+        assert!(limits.check_handshake(peer).is_ok());
+    }
+}
