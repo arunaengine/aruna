@@ -27,7 +27,7 @@ features.
 | Behavior | Location |
 | --- | --- |
 | Bucket, object, multipart and access operations | `domain/ops-data/src/s3/<family>/` |
-| Routes | `frontends/api/src/routes/{execution,access,storage}/` |
+| Routes | `frontends/api-{access,storage,metadata,work}/src/routes/` |
 | Records | `domain/core/src/structs/{placement,identity,storage,execution}/` |
 | Effect adapters | `runtime/runner/src/effect_adapters/` |
 
