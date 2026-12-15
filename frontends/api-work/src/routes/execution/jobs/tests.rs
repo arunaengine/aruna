@@ -7,6 +7,7 @@ use super::status::node_url;
 use super::*;
 use crate::auth::{UnrestrictedAuth, ValidatedBearer};
 use crate::download::range_request;
+use crate::error::ServerError;
 use crate::jobs::{
     JobRequestError, MAX_OUTPUT_PREFIXES, bind_output_routes, family_response, forwarded_job_auth,
     job_status_response, job_urls, mount_permission_path, native_input, native_outputs,
@@ -40,7 +41,8 @@ use aruna_test_harness::jobs::put_job_entry;
 use aruna_test_harness::jobs::{claim_job, complete_job, transition_to_running};
 use axum::Extension;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_LENGTH, RANGE};
+use axum::http::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, ETAG, RANGE};
+use axum::http::{HeaderMap, HeaderValue};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::collections::{BTreeMap, HashMap};

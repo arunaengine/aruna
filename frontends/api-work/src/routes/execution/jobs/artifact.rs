@@ -9,16 +9,19 @@ use crate::download::range_request;
 use crate::job_service::read_artifact_routed;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_ops_work::jobs::export::grant::AdmitGrantOperation;
-use aruna_ops_work::jobs::job::artifacts::ArtifactLookup;
+use aruna_ops_work::jobs::job::artifacts::{ArtifactLookup, OwnedArtifact};
 use aruna_runner::driver::drive;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_RANGE};
+use axum::http::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
-use super::{artifact_headers, coded_response, range_error};
+use super::coded_response;
 use crate::auth::{ValidatedBearer, require_unrestricted_auth};
 use crate::download::{self, AdmissionError};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
@@ -300,4 +303,53 @@ async fn artifact_response(
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
     Ok(response)
+}
+
+fn range_error(size: u64) -> Response {
+    let mut response = coded_response(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "requested artifact range is not satisfiable",
+        "invalid_range",
+    );
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+        response.headers_mut().insert(CONTENT_RANGE, value);
+    }
+    response
+}
+
+fn artifact_headers(owned: &OwnedArtifact) -> ServerResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        ETAG,
+        HeaderValue::from_str(&format!("\"{}\"", hex::encode(owned.blake3)))
+            .map_err(|error| ServerError::InternalError(error.into()))?,
+    );
+    let encoded = utf8_percent_encode(&owned.filename, NON_ALPHANUMERIC);
+    let fallback = ascii_filename(&owned.filename);
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!(
+            "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+        ))
+        .map_err(|error| ServerError::InternalError(error.into()))?,
+    );
+    Ok(headers)
+}
+
+fn ascii_filename(filename: &str) -> String {
+    filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
