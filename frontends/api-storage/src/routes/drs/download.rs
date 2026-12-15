@@ -3,14 +3,24 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    Caller, DATA_PREFIX, DownloadQuery, DrsError, DrsErrorPayload, ResolveQuery, serve_download,
+    Caller, DATA_PREFIX, DownloadQuery, DrsError, DrsErrorPayload, ResolveOutcome, ResolveQuery,
+    chosen_holder, drs_auth, drs_denied_error, drs_error, holder_hint, holder_redirect,
+    resolve_object, routed_deadline,
 };
+use crate::download::{self, AdmissionError};
 use crate::forwarded::client_ip;
+use crate::rate_limit::LocalKey;
 use crate::server::state::ServerState;
+use aruna_clock::unix_timestamp_millis;
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::storage::distribution::ticket::SignedTicket;
+use aruna_ops_data::distribution::ticket::{RedeemError, TicketInput, redeem_ticket};
+use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
+use aruna_ops_identity::auth::error::token_grant;
+use aruna_runner::driver::drive;
 use axum::Extension;
 use axum::extract::{ConnectInfo, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
@@ -167,4 +177,161 @@ pub async fn resolve_data(
 pub(super) fn raw_id(uri: &http::Uri) -> Option<String> {
     let (_, id) = uri.path().split_once("/resolve/")?;
     Some(id.to_string())
+}
+
+/// Serves or redirects one download of `object_id`; `here` marks a pinned URL.
+async fn serve_download(
+    state: &Arc<ServerState>,
+    caller: Caller,
+    object_id: &str,
+    here: bool,
+    ticket: Option<String>,
+) -> Response {
+    let mut auth = caller.auth;
+    if auth.is_none()
+        && let Some(encoded) = ticket.as_deref()
+    {
+        match redeem(state, encoded, object_id).await {
+            Ok(redeemed) => auth = Some(redeemed),
+            Err(response) => return response,
+        }
+    }
+    let anonymous = auth.is_none();
+    let Ok(auth) = drs_auth(state.as_ref(), auth) else {
+        return drs_error(StatusCode::NOT_FOUND, "DRS object not found");
+    };
+    let resolved = match resolve_object(state.as_ref(), &auth, object_id, routed_deadline()).await {
+        Ok(ResolveOutcome::Found(resolved)) => resolved,
+        Ok(ResolveOutcome::Denied) => return drs_denied_error(anonymous).into_response(),
+        Ok(ResolveOutcome::NotFound) => {
+            return DrsError::not_found("DRS object not found").into_response();
+        }
+        Ok(ResolveOutcome::Unavailable) => return DrsError::unavailable().into_response(),
+        Err(error) => return error.into_response(),
+    };
+    let token = crate::metadata::bearer_token_string(caller.bearer);
+    let grant = token.as_deref().and_then(|token| token_grant(token).ok());
+    // A caller no ticket can name is served here whenever the bytes are here.
+    let ticketable = anonymous || grant.is_some();
+    if !here && (ticketable || resolved.location.is_none()) {
+        let target = match chosen_holder(state.as_ref(), &resolved).await {
+            Some(node_id) => Some(node_id),
+            None if resolved.location.is_none() => resolved.answered_by,
+            None => None,
+        };
+        if let Some(node_id) = target {
+            if !ticketable {
+                return holder_hint(state.as_ref(), node_id, object_id).await;
+            }
+            let ticket = grant.map(|grant| TicketInput {
+                target: node_id,
+                user_id: auth.user_id,
+                grant,
+                restrictions: auth.path_restrictions.clone(),
+                session: auth.session.clone(),
+                object_id: object_id.to_string(),
+            });
+            return holder_redirect(state.as_ref(), node_id, object_id, ticket).await;
+        }
+    }
+    let Some(resolved_location) = resolved.location.clone() else {
+        return drs_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node cannot serve the object now; retry the original URL",
+        );
+    };
+
+    let key = if anonymous {
+        LocalKey::Ip(caller.address)
+    } else {
+        LocalKey::User(auth.user_id)
+    };
+    let permit = match download::admit(state.as_ref(), key) {
+        Ok(permit) => permit,
+        Err(AdmissionError::Total) => {
+            return drs_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "download capacity exhausted",
+            );
+        }
+        Err(AdmissionError::User) => {
+            return drs_error(StatusCode::TOO_MANY_REQUESTS, "download capacity exhausted");
+        }
+    };
+
+    let result = match drive(
+        GetObjectOperation::new(GetObjectInput {
+            bucket: resolved.bucket.clone(),
+            key: resolved.key.clone(),
+            version_id: Some(resolved.version_id),
+            range: None,
+            group_id: resolved.group_id,
+            user_identity: auth.user_id,
+            realm_id: auth.realm_id,
+            node_id: state.get_node_id(),
+        }),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => return download_error(error),
+    };
+
+    let location = result.location.unwrap_or(resolved_location);
+
+    let mut response = Response::new(download::body(result.blob, permit));
+    *response.status_mut() = StatusCode::OK;
+    if let Ok(value) = http::HeaderValue::from_str(&location.blob_size.to_string()) {
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+/// Maps a source read failure onto its DRS status: an observation the source no
+/// longer serves is a 404, transient drift a 503, and an exhausted binding a 409
+/// because only an explicit rebind heals it.
+pub(super) fn download_error(error: GetObjectError) -> Response {
+    match error {
+        GetObjectError::NoSuchKey
+        | GetObjectError::NoSuchVersion
+        | GetObjectError::DeleteMarker => drs_error(StatusCode::NOT_FOUND, "DRS object not found"),
+        GetObjectError::HistoricalReferenceUnavailable => drs_error(
+            StatusCode::NOT_FOUND,
+            "the recorded reference observation is no longer served by the source",
+        ),
+        GetObjectError::ReferenceSourceChanged => drs_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the reference source is changing; retry this download",
+        ),
+        GetObjectError::ReferenceChecksumMismatch => drs_error(
+            StatusCode::PRECONDITION_FAILED,
+            "the reference source no longer matches its recorded checksum",
+        ),
+        GetObjectError::ReferenceAdvanceExhausted => drs_error(
+            StatusCode::CONFLICT,
+            "the reference binding reached its automatic advance limit; rebind it with an explicit write",
+        ),
+        error => DrsError::internal(error.to_string()).into_response(),
+    }
+}
+
+/// Redeems a download ticket for `object_id`; a refusal is the response to send.
+async fn redeem(
+    state: &Arc<ServerState>,
+    encoded: &str,
+    object_id: &str,
+) -> Result<AuthContext, Response> {
+    let refused = || drs_error(StatusCode::FORBIDDEN, "download ticket refused");
+    let signed = SignedTicket::decode(encoded).map_err(|_| refused())?;
+    let now = unix_timestamp_millis() / 1000;
+    let context = state.get_ctx();
+    let redeem = redeem_ticket(context.node_and_realm(), &signed, object_id, now);
+    match drive(redeem, &context).await {
+        Ok(auth) => Ok(auth),
+        Err(RedeemError::Unavailable) => Err(DrsError::unavailable().into_response()),
+        Err(_) => Err(refused()),
+    }
 }
