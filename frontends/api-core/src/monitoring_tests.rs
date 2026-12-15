@@ -293,6 +293,56 @@ async fn readyz_reports_draining() {
     );
 }
 
+#[tokio::test]
+async fn readiness_gauges_sampled() {
+    let metrics = NodeMetrics::new();
+    let readiness = Readiness::new();
+    let readiness_metrics = register_readiness_metrics(&metrics, readiness.clone());
+    let ctx = memory_ctx();
+    let help = concat!(
+        "# HELP aruna_readiness_check 1 when the latest sample of this /readyz check passed.\n",
+        "# TYPE aruna_readiness_check gauge\n",
+    );
+    assert!(metrics.render().contains(help));
+    assert_checks(&metrics, [0, 0, 0]);
+
+    // Without a net handle the sync check fails, as /readyz reports it.
+    readiness.set_ready();
+    readiness_metrics.refresh(ctx.as_ref()).await;
+    assert_checks(&metrics, [1, 1, 0]);
+
+    readiness.begin_drain();
+    readiness_metrics.refresh(ctx.as_ref()).await;
+    assert_checks(&metrics, [0, 0, 0]);
+}
+
+/// Asserts the readiness gauge of each check, in the order of `READINESS_CHECKS`.
+fn assert_checks(metrics: &NodeMetrics, values: [i64; 3]) {
+    let body = metrics.render();
+    for (check, value) in READINESS_CHECKS.into_iter().zip(values) {
+        let line = format!("\naruna_readiness_check{{check=\"{check}\"}} {value}\n");
+        assert!(body.contains(&line), "missing {line}: {body}");
+    }
+}
+
+// The refresher samples the checks without any /readyz request.
+#[tokio::test]
+async fn refresher_samples_readiness() {
+    let metrics = Arc::new(NodeMetrics::new());
+    let readiness = Readiness::new();
+    readiness.set_ready();
+    let ops = MonitoringState::new(memory_ctx(), metrics.clone(), readiness);
+    let expected = "aruna_readiness_check{check=\"storage\"} 1\n";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !metrics.render().contains(expected) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first refresher tick must sample readiness");
+    ops.stop_queue_refresher().await;
+}
+
 #[test]
 fn failure_retains_depth() {
     let queue_metrics = QueueMetrics {
@@ -346,9 +396,11 @@ fn failure_retains_depth() {
 async fn refresher_stop_completes() {
     let metrics = NodeMetrics::new();
     let queue_metrics = register_queue_metrics(&metrics);
+    let readiness_metrics = register_readiness_metrics(&metrics, Readiness::new());
     let mut refresher = spawn_queue_refresher(
         Weak::new(),
         queue_metrics,
+        readiness_metrics,
         tokio_util::sync::CancellationToken::new(),
     );
 
@@ -490,6 +542,10 @@ async fn metrics_expose_storage() {
     assert!(body.contains("aruna_queue_oldest_age_seconds"), "{body}");
     assert!(
         body.contains("aruna_queue_probe_up{queue=\"document_sync_outbox\"}"),
+        "{body}"
+    );
+    assert!(
+        body.contains("aruna_readiness_check{check=\"storage\"} "),
         "{body}"
     );
 }

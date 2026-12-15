@@ -56,6 +56,7 @@ const QUEUE_NAMES: [&str; 5] = [
     BLOB_REPLICATION_QUEUE,
     METADATA_REFRESH_QUEUE,
 ];
+const READINESS_CHECKS: [&str; 3] = ["startup", "storage", "sync"];
 
 /// Startup and drain gate for readiness. `started` flips once the node has
 /// finished bootstrap and its request listeners are bound; `draining` flips on
@@ -101,8 +102,8 @@ pub struct MonitoringState {
     metrics: Arc<NodeMetrics>,
     readiness: Readiness,
     recovery: RecoveryStatus,
-    /// The queue-lag sampler owner. It stays in place while a stop awaits, so a
-    /// caller cancelled mid-wait releases the lock and a later call resumes on
+    /// The queue-lag and readiness sampler owner. It stays in place while a stop awaits,
+    /// so a caller cancelled mid-wait releases the lock and a later call resumes on
     /// the same owner. The ops HTTP task drains separately.
     queue_refresher: tokio::sync::Mutex<Option<QueueRefresher>>,
 }
@@ -127,9 +128,11 @@ impl MonitoringState {
     ) -> Arc<Self> {
         metrics.register_collector(StorageCollector { ctx: ctx.clone() });
         let queue_metrics = register_queue_metrics(&metrics);
+        let readiness_metrics = register_readiness_metrics(&metrics, readiness.clone());
         let queue_refresher = spawn_queue_refresher(
             Arc::downgrade(&ctx),
             queue_metrics,
+            readiness_metrics,
             tokio_util::sync::CancellationToken::new(),
         );
         metrics.register_collector(RecoveryCollector {
@@ -197,36 +200,18 @@ async fn healthz(State(state): State<Arc<MonitoringState>>) -> Response {
 }
 
 async fn readyz(State(state): State<Arc<MonitoringState>>) -> Response {
-    let draining = state.readiness.is_draining();
-    let startup = if !state.readiness.is_started() {
-        CheckOutcome::failed("node has not finished startup")
-    } else if draining {
-        CheckOutcome::failed("node is draining")
-    } else {
-        CheckOutcome::ok()
-    };
-    let (storage, sync) = if draining {
-        (
-            CheckOutcome::failed("not checked while node is draining"),
-            CheckOutcome::failed("not checked while node is draining"),
-        )
-    } else {
-        (
-            check_storage(&state.ctx).await,
-            check_sync(&state.ctx).await,
-        )
-    };
+    let report = check_readiness(&state.ctx, &state.readiness).await;
     // Degraded remote recovery is reported, never a readiness failure: a locally
     // safe node must not leave Service capacity because a peer is down.
-    let ready = startup.ok && storage.ok && sync.ok;
+    let ready = report.startup.ok && report.storage.ok && report.sync.ok;
 
     let recovery = state.recovery.snapshot();
     let body = ReadinessBody {
         ready,
         checks: ReadinessChecks {
-            startup: startup.status,
-            storage: storage.status,
-            sync: sync.status,
+            startup: report.startup.status,
+            storage: report.storage.status,
+            sync: report.sync.status,
         },
         recovery: RecoveryBody {
             state: recovery.state.label(),
@@ -302,6 +287,38 @@ impl CheckOutcome {
             ok: false,
             status: format!("failed: {reason}"),
         }
+    }
+}
+
+/// The outcome of each `/readyz` check, in the order of `READINESS_CHECKS`.
+struct ReadinessReport {
+    startup: CheckOutcome,
+    storage: CheckOutcome,
+    sync: CheckOutcome,
+}
+
+/// Runs the `/readyz` checks. The refresher samples the same checks into gauges.
+async fn check_readiness(ctx: &DriverContext, readiness: &Readiness) -> ReadinessReport {
+    let draining = readiness.is_draining();
+    let startup = if !readiness.is_started() {
+        CheckOutcome::failed("node has not finished startup")
+    } else if draining {
+        CheckOutcome::failed("node is draining")
+    } else {
+        CheckOutcome::ok()
+    };
+    let (storage, sync) = if draining {
+        (
+            CheckOutcome::failed("not checked while node is draining"),
+            CheckOutcome::failed("not checked while node is draining"),
+        )
+    } else {
+        (check_storage(ctx).await, check_sync(ctx).await)
+    };
+    ReadinessReport {
+        startup,
+        storage,
+        sync,
     }
 }
 
@@ -422,6 +439,11 @@ impl Collector for StorageCollector {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct QueueLabels {
     queue: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CheckLabels {
+    check: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -556,6 +578,29 @@ impl QueueMetrics {
     }
 }
 
+/// Background-updated pass or fail gauges for the `/readyz` checks, so a scrape
+/// never waits on a storage probe.
+struct ReadinessMetrics {
+    readiness: Readiness,
+    checks: Family<CheckLabels, Gauge>,
+}
+
+impl ReadinessMetrics {
+    fn apply(&self, report: &ReadinessReport) {
+        let outcomes = [&report.startup, &report.storage, &report.sync];
+        for (check, outcome) in READINESS_CHECKS.into_iter().zip(outcomes) {
+            self.checks
+                .get_or_create(&CheckLabels { check })
+                .set(i64::from(outcome.ok));
+        }
+    }
+
+    async fn refresh(&self, ctx: &DriverContext) {
+        let report = check_readiness(ctx, &self.readiness).await;
+        self.apply(&report);
+    }
+}
+
 /// The queue-lag sampler: its cancellation token, its join handle, and the
 /// observed completion are one owner, so stopping is always "cancel and await
 /// completion" and a stop dropped mid-await cannot lose the handle.
@@ -583,6 +628,7 @@ impl QueueRefresher {
 fn spawn_queue_refresher(
     ctx: Weak<DriverContext>,
     queue_metrics: Arc<QueueMetrics>,
+    readiness_metrics: ReadinessMetrics,
     cancel: tokio_util::sync::CancellationToken,
 ) -> QueueRefresher {
     let task_cancel = cancel.clone();
@@ -598,9 +644,13 @@ fn spawn_queue_refresher(
             let Some(ctx) = ctx.upgrade() else {
                 return;
             };
+            let sample = async {
+                queue_metrics.refresh(ctx.as_ref(), &mut reporter).await;
+                readiness_metrics.refresh(ctx.as_ref()).await;
+            };
             tokio::select! {
                 _ = task_cancel.cancelled() => return,
-                _ = queue_metrics.refresh(ctx.as_ref(), &mut reporter) => {}
+                _ = sample => {}
             }
         }
     });
@@ -649,6 +699,20 @@ fn register_queue_metrics(metrics: &NodeMetrics) -> Arc<QueueMetrics> {
     });
     queue_metrics.seed();
     queue_metrics
+}
+
+fn register_readiness_metrics(metrics: &NodeMetrics, readiness: Readiness) -> ReadinessMetrics {
+    let checks = Family::<CheckLabels, Gauge>::default();
+    metrics.register(
+        "readiness_check",
+        "1 when the latest sample of this /readyz check passed",
+        checks.clone(),
+    );
+    // Failed until the first sample, which runs as soon as the refresher starts.
+    for check in READINESS_CHECKS {
+        checks.get_or_create(&CheckLabels { check }).set(0);
+    }
+    ReadinessMetrics { readiness, checks }
 }
 
 #[cfg(test)]
