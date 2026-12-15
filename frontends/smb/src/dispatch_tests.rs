@@ -874,7 +874,7 @@ fn set_buffers_bounded() {
 // NEGOTIATE matches, and closes the connection without an answer when it differs.
 #[tokio::test]
 async fn validate_negotiate_checked() {
-    let (mut client, _harness, _backend) = logged_in().await;
+    let (mut client, harness, _backend) = logged_in().await;
     let dialects = [0x0202u16, 0x0210, 0x0300, 0x0302, 0x0311];
     let mut input = 0x7fu32.to_le_bytes().to_vec();
     input.extend_from_slice(&[0x11; 16]);
@@ -898,8 +898,14 @@ async fn validate_negotiate_checked() {
     let header = client.header(Command::Ioctl, 1);
     let mismatch = TestClient::message(&header, &ioctl_body(VALIDATE_NEGOTIATE, &input));
     client.send_sealed(&mismatch).await;
-    assert!(
-        client.receive_raw().await.is_none(),
-        "a different view closes the connection"
+    let end = crate::wire::read_frame(&mut client.stream, crate::wire::TRANSPORT_LIMIT).await;
+    assert_eq!(
+        end,
+        Ok(None),
+        "a different view closes the connection cleanly"
     );
+    harness
+        .task
+        .await
+        .expect("the connection task ends without a panic");
 }
