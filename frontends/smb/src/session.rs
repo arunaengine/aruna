@@ -15,7 +15,7 @@ use crate::status;
 use crate::wire::FileId;
 
 /// Trees one session may connect; every bucket or job view a client maps is one tree.
-pub(crate) const TREE_LIMIT: usize = 64;
+pub(crate) const TREE_LIMIT: usize = 256;
 /// Opens one connection may hold; each keeps a backend handle and its path.
 pub(crate) const OPEN_LIMIT: usize = 16_384;
 
