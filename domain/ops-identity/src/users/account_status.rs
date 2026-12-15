@@ -100,6 +100,15 @@ pub struct AccountStatusOperation {
     ids: IdMint,
     /// The id of this run's audit row, minted when the run starts.
     audit_id: ulid::Ulid,
+    writes: Writes,
+}
+
+/// Which writes a run makes, so a caller can run its own step between the cutoff and the status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writes {
+    Both,
+    Cutoff,
+    Status,
 }
 
 impl Operation for AccountStatusOperation {
@@ -152,7 +161,20 @@ impl AccountStatusOperation {
             now_ms: 0,
             ids: IdMint::default(),
             audit_id: ulid::Ulid::nil(),
+            writes: Writes::Both,
         }
+    }
+
+    /// Ends a deactivation after its cutoff; a later [`Self::status_only`] run marks the account.
+    pub fn cutoff_only(mut self) -> Self {
+        self.writes = Writes::Cutoff;
+        self
+    }
+
+    /// Changes only the status, after an earlier [`Self::cutoff_only`] run wrote the cutoff.
+    pub fn status_only(mut self) -> Self {
+        self.writes = Writes::Status;
+        self
     }
 
     fn deactivated_value(&self) -> String {
@@ -227,7 +249,7 @@ impl AccountStatusOperation {
     /// Deactivation cuts credentials off before it marks the account, so a failure between the
     /// two leaves an active account without old credentials, and a retry completes it.
     fn next_write(&mut self) -> Turn {
-        if self.config.active {
+        if self.config.active || self.writes == Writes::Status {
             return self.mark();
         }
         // The grace also cuts off tokens another node mints before the status reaches it.
@@ -309,9 +331,14 @@ impl AccountStatusOperation {
             Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed }) => {
                 self.authorized(allowed)
             }
-            Event::SubOperation(SubOperationEvent::TokenRevoked { result }) => {
+            Event::SubOperation(SubOperationEvent::TokenRevoked { result })
+                if self.writes != Writes::Status =>
+            {
                 result.map_err(AccountStatusError::Cutoff)?;
-                self.mark()
+                match self.writes {
+                    Writes::Cutoff => Ok(Next::Done(())),
+                    Writes::Both | Writes::Status => self.mark(),
+                }
             }
             Event::SubOperation(SubOperationEvent::UserUpdated { result }) => {
                 result.map_err(AccountStatusError::Update)?;
@@ -509,6 +536,41 @@ mod tests {
             (fixture.actor.user_id, fixture.target)
         );
         assert_eq!(record.group_id, None);
+    }
+
+    #[test]
+    fn split_runs_write() {
+        // A cutoff-only run ends after the cutoff; a status-only run refuses a second cutoff
+        // and marks the account.
+        let fixture = fixture();
+        let rows = || {
+            records(
+                user_bytes(&fixture, fixture.target, &[]),
+                None,
+                realm_auth(&fixture, &[fixture.other]),
+            )
+        };
+        let mut cutoff = operation(&fixture, false).cutoff_only();
+        cutoff.first().unwrap();
+        cutoff.next(rows()).unwrap();
+        assert!(is_child(cutoff.next(allowed())));
+        assert_eq!(cutoff.next(revoked()), Ok(Next::Done(())));
+
+        let mut status = operation(&fixture, false).status_only();
+        status.first().unwrap();
+        status.next(rows()).unwrap();
+        assert!(is_child(status.next(allowed())));
+        assert!(matches!(
+            status.next(revoked()),
+            Err(AccountStatusError::UnexpectedEvent { .. })
+        ));
+        let mut status = operation(&fixture, false).status_only();
+        status.first().unwrap();
+        status.next(rows()).unwrap();
+        status.next(allowed()).unwrap();
+        let turn = status.next(updated());
+        let record = committed(&mut status, turn);
+        assert_eq!(record.action, AdminAuditAction::AccountDeactivated);
     }
 
     #[test]
