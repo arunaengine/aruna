@@ -1,4 +1,4 @@
-//! Deactivates or reactivates an account and cuts off the credentials and devices it held.
+//! Deactivates or reactivates an account and cuts off the credentials it held before.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,13 +7,12 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::events::{Event, SubOperationEvent};
-use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::USER_KEYSPACE;
 use aruna_core::operation::{Operation, boxed_suboperation};
 use aruna_core::structs::identity::admin_audit::{AdminAuditAction, AdminAuditRecord};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
-use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
+use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::types::{GroupId, Value};
 use aruna_core::user::id::UserId;
@@ -24,7 +23,6 @@ use thiserror::Error;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::revoke_token::{RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation};
-use crate::device_node::evict_owner::{EvictOwnerError, EvictOwnerOperation};
 use crate::users::update_user::{UpdateUserInput, UpdateUserOperation};
 
 pub const REALM_ADMIN_ROLE: &str = "realm_admin";
@@ -57,8 +55,6 @@ pub enum AccountStatusError {
     Update(String),
     #[error("credential cutoff failed: {0}")]
     Cutoff(String),
-    #[error("device eviction failed: {0}")]
-    Eviction(#[from] EvictOwnerError),
     #[error("account status operation did not finish")]
     NotFinished,
     #[error("unexpected event in state {state}: expected {expected}, got {got}")]
@@ -89,7 +85,7 @@ impl From<IoError> for AccountStatusError {
 type Turn = Result<Next<()>, AccountStatusError>;
 
 /// Account status is a reserved user attribute; deactivation first writes a realm-wide cutoff so
-/// every credential issued before it is denied on every node, then evicts the account's devices.
+/// every credential issued before it is denied on every node.
 #[derive(Debug, PartialEq)]
 pub struct AccountStatusOperation {
     config: AccountStatusConfig,
@@ -100,10 +96,6 @@ pub struct AccountStatusOperation {
     guard: Option<aruna_core::plugin_installs::InstallGuard>,
     /// Marks a deactivation as the plugin install's own, not an administrator's.
     by_install: bool,
-    /// Whether a deactivated local target owns enrolled devices, which it loses.
-    has_devices: bool,
-    /// Whether the grant of the device eviction route was asked for.
-    eviction_checked: bool,
     now_ms: u64,
     ids: IdMint,
     /// The id of this run's audit row, minted when the run starts.
@@ -130,12 +122,10 @@ impl Operation for AccountStatusOperation {
         }
         let realm_id = self.config.actor.realm_id;
         let realm_auth = DocumentTarget::RealmAuthorization { realm_id };
-        let realm_config = DocumentTarget::RealmConfig { realm_id };
         Ok(Next::Call(IoCall::Read(vec![
             Self::user_read(&self.config.target),
             Self::user_read(&self.config.auth_context.user_id),
             (realm_auth.storage_keyspace(), realm_auth.storage_key()),
-            (realm_config.storage_keyspace(), realm_config.storage_key()),
         ])))
     }
 
@@ -143,10 +133,6 @@ impl Operation for AccountStatusOperation {
         match result {
             IoResult::Values(values) if self.administrator.is_none() => self.authorize(values),
             IoResult::Event(event) => self.answered(*event),
-            child @ IoResult::Child(_) if self.has_devices => {
-                child.child::<Vec<NodeId>, EvictOwnerError>()??;
-                self.mark()
-            }
             result => {
                 result.done()?;
                 Ok(Next::Done(()))
@@ -163,8 +149,6 @@ impl AccountStatusOperation {
             owner_group: None,
             guard: None,
             by_install: false,
-            has_devices: false,
-            eviction_checked: false,
             now_ms: 0,
             ids: IdMint::default(),
             audit_id: ulid::Ulid::nil(),
@@ -195,8 +179,8 @@ impl AccountStatusOperation {
     }
 
     fn authorize(&mut self, values: Vec<Option<Value>>) -> Turn {
-        let [target, caller, realm_auth, realm_config] =
-            <[_; 4]>::try_from(values).map_err(|_| AccountStatusError::NotFound)?;
+        let [target, caller, realm_auth] =
+            <[_; 3]>::try_from(values).map_err(|_| AccountStatusError::NotFound)?;
         // A federated user has no record here; only its credentials can be cut off.
         let target = match target.as_deref().map(User::from_bytes) {
             Some(target) => Some(target?),
@@ -212,10 +196,6 @@ impl AccountStatusOperation {
             .map(RealmAuthorizationDocument::from_bytes)
             .transpose()?;
         self.administrator = Some(holds_admin_role(realm_auth.as_ref(), &self.config.target));
-        // Only a local account being deactivated loses its devices.
-        self.has_devices = !self.config.active
-            && !self.foreign()
-            && owns_devices(realm_config.as_deref(), &self.config.target)?;
         let realm_id = self.config.actor.realm_id;
         self.owner_group = target.as_ref().and_then(User::service_group);
         let path = match self.owner_group {
@@ -240,31 +220,6 @@ impl AccountStatusOperation {
         // No deactivation lowers the administrator count, so no count must agree across nodes.
         if self.administrator == Some(true) && !self.config.active {
             return Err(AccountStatusError::Administrator);
-        }
-        if self.has_devices {
-            return self.check_eviction();
-        }
-        self.next_write()
-    }
-
-    /// Evicting the target's devices also needs the grant of the device eviction route, asked
-    /// before anything is written.
-    fn check_eviction(&mut self) -> Turn {
-        self.eviction_checked = true;
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: self.config.auth_context.clone(),
-            path: format!("/{}/admin/onboarding", self.config.actor.realm_id),
-            required_permission: Permission::WRITE,
-        });
-        let child = boxed_suboperation(check, |allowed| {
-            Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed })
-        });
-        Ok(Next::Call(IoCall::Child(child)))
-    }
-
-    fn eviction_allowed(&mut self, allowed: Result<bool, AuthorizationError>) -> Turn {
-        if !allowed? {
-            return Err(AccountStatusError::Unauthorized);
         }
         self.next_write()
     }
@@ -291,16 +246,6 @@ impl AccountStatusOperation {
             })
         });
         Ok(Next::Call(IoCall::Child(child)))
-    }
-
-    /// Removes the deactivated target's devices between its cutoff and its status, so a failure
-    /// leaves an active account without old credentials, and a retry completes it.
-    fn evict(&mut self) -> Turn {
-        if !self.has_devices {
-            return self.mark();
-        }
-        let evict = EvictOwnerOperation::new(self.config.actor.clone(), self.config.target);
-        Ok(Next::Call(IoCall::child(evict)))
     }
 
     /// Updates the local account, or writes only the audit row for a federated one.
@@ -362,14 +307,11 @@ impl AccountStatusOperation {
     fn answered(&mut self, event: Event) -> Turn {
         match event {
             Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed }) => {
-                match self.eviction_checked {
-                    true => self.eviction_allowed(allowed),
-                    false => self.authorized(allowed),
-                }
+                self.authorized(allowed)
             }
             Event::SubOperation(SubOperationEvent::TokenRevoked { result }) => {
                 result.map_err(AccountStatusError::Cutoff)?;
-                self.evict()
+                self.mark()
             }
             Event::SubOperation(SubOperationEvent::UserUpdated { result }) => {
                 result.map_err(AccountStatusError::Update)?;
@@ -384,15 +326,6 @@ impl AccountStatusOperation {
     }
 }
 
-/// Whether the stored realm config lists an enrolled device of `owner`.
-fn owns_devices(config: Option<&[u8]>, owner: &UserId) -> Result<bool, ConversionError> {
-    let Some(bytes) = config else {
-        return Ok(false);
-    };
-    let config = RealmConfigDocument::from_bytes(bytes)?;
-    Ok((config.nodes.iter()).any(|node| node.kind.owner() == Some(*owner)))
-}
-
 fn holds_admin_role(realm_auth: Option<&RealmAuthorizationDocument>, target: &UserId) -> bool {
     realm_auth.is_some_and(|realm_auth| {
         realm_auth
@@ -405,9 +338,8 @@ fn holds_admin_role(realm_auth: Option<&RealmAuthorizationDocument>, target: &Us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::auth::Role;
-    use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
+    use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::user::validation::SERVICE_GROUP_ATTRIBUTE;
     use std::collections::HashSet;
     use ulid::Ulid;
@@ -480,38 +412,7 @@ mod tests {
     }
 
     fn records(target: ByteView, caller: Option<ByteView>, realm_auth: ByteView) -> IoResult {
-        IoResult::Values(vec![Some(target), caller, Some(realm_auth), None])
-    }
-
-    fn device() -> NodeId {
-        iroh::SecretKey::from_bytes(&[8u8; 32]).public()
-    }
-
-    /// The records of a target that holds no administrator role, in a realm whose config lists
-    /// one enrolled device of `owner`.
-    fn device_records(fixture: &Fixture, owner: UserId) -> IoResult {
-        let mut config = RealmConfigDocument::new(fixture.actor.realm_id, Vec::new(), 3);
-        config.ensure_node(fixture.actor.node_id, RealmNodeKind::Management);
-        config.ensure_node(device(), RealmNodeKind::User { owner });
-        let config = ByteView::from(config.to_bytes(&fixture.actor).unwrap());
-        IoResult::Values(vec![
-            Some(user_bytes(fixture, fixture.target, &[])),
-            None,
-            Some(realm_auth(fixture, &[fixture.other])),
-            Some(config),
-        ])
-    }
-
-    fn evicted(result: Result<Vec<NodeId>, EvictOwnerError>) -> IoResult {
-        IoResult::Child(ChildOutcome::new(result))
-    }
-
-    /// The debug form of the child a turn calls, which names its operation and input.
-    fn child_debug(turn: Turn) -> String {
-        match turn {
-            Ok(Next::Call(IoCall::Child(child))) => format!("{child:?}"),
-            other => panic!("expected a child, got {other:?}"),
-        }
+        IoResult::Values(vec![Some(target), caller, Some(realm_auth)])
     }
 
     fn answer(event: SubOperationEvent) -> IoResult {
@@ -680,7 +581,7 @@ mod tests {
         fixture.target = UserId::new(Ulid::from_bytes([2u8; 16]), RealmId::from_bytes([6u8; 32]));
         let mut operation = operation(&fixture, false);
         operation.first().unwrap();
-        let rows = IoResult::Values(vec![None, None, Some(realm_auth(&fixture, &[])), None]);
+        let rows = IoResult::Values(vec![None, None, Some(realm_auth(&fixture, &[]))]);
         operation.next(rows).unwrap();
         assert!(is_child(operation.next(allowed())));
         let turn = operation.next(revoked());
@@ -698,108 +599,11 @@ mod tests {
     }
 
     #[test]
-    fn deactivation_evicts_devices() {
-        // The device grant is asked before the cutoff, and the eviction runs between the cutoff
-        // and the status.
-        let fixture = fixture();
-        let realm_id = fixture.actor.realm_id;
-        let mut deactivation = operation(&fixture, false);
-        deactivation.first().unwrap();
-        let check = child_debug(deactivation.next(device_records(&fixture, fixture.target)));
-        assert!(
-            check.contains(&format!("/{realm_id}/admin/config")),
-            "{check}"
-        );
-        let check = child_debug(deactivation.next(allowed()));
-        assert!(
-            check.contains(&format!("/{realm_id}/admin/onboarding")),
-            "{check}"
-        );
-        let cutoff = child_debug(deactivation.next(allowed()));
-        assert!(cutoff.contains("RevokeTokenOperation"), "{cutoff}");
-        let evict = EvictOwnerOperation::new(fixture.actor.clone(), fixture.target);
-        assert_eq!(
-            deactivation.next(revoked()),
-            Ok(Next::Call(IoCall::child(evict)))
-        );
-        let update = child_debug(deactivation.next(evicted(Ok(vec![device()]))));
-        assert!(update.contains("UpdateUserOperation"), "{update}");
-        let turn = deactivation.next(updated());
-        let record = committed(&mut deactivation, turn);
-        assert_eq!(record.action, AdminAuditAction::AccountDeactivated);
-    }
-
-    #[test]
-    fn eviction_needs_grant() {
-        // Without the device grant nothing is written: the refusal comes before the cutoff.
-        let fixture = fixture();
-        let mut deactivation = operation(&fixture, false);
-        deactivation.first().unwrap();
-        deactivation
-            .next(device_records(&fixture, fixture.target))
-            .unwrap();
-        deactivation.next(allowed()).unwrap();
-        let denied = answer(SubOperationEvent::AuthorizationResult { allowed: Ok(false) });
-        assert_eq!(
-            deactivation.next(denied),
-            Err(AccountStatusError::Unauthorized)
-        );
-    }
-
-    #[test]
-    fn eviction_failure_stops() {
-        // A failed eviction leaves the status unwritten; the cutoff holds and a retry completes.
-        let fixture = fixture();
-        let mut deactivation = operation(&fixture, false);
-        deactivation.first().unwrap();
-        deactivation
-            .next(device_records(&fixture, fixture.target))
-            .unwrap();
-        deactivation.next(allowed()).unwrap();
-        deactivation.next(allowed()).unwrap();
-        deactivation.next(revoked()).unwrap();
-        assert_eq!(
-            deactivation.next(evicted(Err(EvictOwnerError::NotManagementNode))),
-            Err(AccountStatusError::Eviction(
-                EvictOwnerError::NotManagementNode
-            ))
-        );
-    }
-
-    #[test]
-    fn other_devices_kept() {
-        // Another user's device needs no grant and no eviction.
-        let fixture = fixture();
-        let mut deactivation = operation(&fixture, false);
-        deactivation.first().unwrap();
-        deactivation
-            .next(device_records(&fixture, fixture.other))
-            .unwrap();
-        let cutoff = child_debug(deactivation.next(allowed()));
-        assert!(cutoff.contains("RevokeTokenOperation"), "{cutoff}");
-        let update = child_debug(deactivation.next(revoked()));
-        assert!(update.contains("UpdateUserOperation"), "{update}");
-    }
-
-    #[test]
-    fn reactivation_keeps_devices() {
-        // Reactivation restores no device and evicts none; a device enrolls again.
-        let fixture = fixture();
-        let mut reactivation = operation(&fixture, true);
-        reactivation.first().unwrap();
-        reactivation
-            .next(device_records(&fixture, fixture.target))
-            .unwrap();
-        let update = child_debug(reactivation.next(allowed()));
-        assert!(update.contains("UpdateUserOperation"), "{update}");
-    }
-
-    #[test]
     fn missing_target_refused() {
         let fixture = fixture();
         let mut operation = operation(&fixture, false);
         operation.first().unwrap();
-        let missing = operation.next(IoResult::Values(vec![None, None, None, None]));
+        let missing = operation.next(IoResult::Values(vec![None, None, None]));
         assert_eq!(missing, Err(AccountStatusError::NotFound));
     }
 }
