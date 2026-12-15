@@ -2,23 +2,27 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use crate::job_service::read_job_routed;
+use crate::job_service::{read_job_routed, resolve_job_owner};
 use crate::jobs::family_report;
+use aruna_core::id::NodeId;
+use aruna_core::node::state::ReadInfoOperation;
+use aruna_core::structs::execution::job::identity::JobId;
+use aruna_runner::driver::drive;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 
-use super::owner_url;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::jobs::{
-    JobStatusResponse, bind_output_routes, family_response, forwarded_job_auth, job_view_response,
-    map_job_route,
+    JobStatusResponse, bind_output_routes, family_response, forwarded_job_auth, job_urls,
+    job_view_response, map_job_route,
 };
-use crate::server::state::ServerState;
+use crate::server::state::{RestInterfaceRuntime, ServerState};
 
 #[utoipa::path(
     get,
@@ -228,4 +232,38 @@ pub async fn get_job(
     response.run_crate = routed.run_crate;
     response.owner_node_url = owner_url(&state, job_id).await;
     Ok((StatusCode::OK, Json(response)))
+}
+
+/// The `owner_node_url` of `job_urls` on the node that owns `job_id`, if known here.
+async fn owner_url(state: &ServerState, job_id: JobId) -> Option<String> {
+    let ctx = state.get_ctx();
+    // Without a network every routed read is answered by this node.
+    let owner = match ctx.net_handle {
+        Some(_) => resolve_job_owner(&ctx, job_id).await.ok()?,
+        None => state.get_node_id(),
+    };
+    node_url(state, owner, job_id).await
+}
+
+pub(super) async fn node_url(
+    state: &ServerState,
+    node_id: NodeId,
+    job_id: JobId,
+) -> Option<String> {
+    if node_id == state.get_node_id() {
+        return job_urls(state, job_id)
+            .await
+            .ok()
+            .map(|urls| urls.owner_node_url);
+    }
+    let documents = drive(
+        ReadInfoOperation::new(vec![node_id]),
+        state.get_ctx().as_ref(),
+    )
+    .await
+    .ok()?;
+    let published = documents.get(&node_id)?.urls.api.clone()?;
+    // The owner derives its url from this published one, which is absolute, so no address is used.
+    let unused = SocketAddr::from(([0, 0, 0, 0], 0));
+    Some(RestInterfaceRuntime::from_bind_address(unused, Some(&published)).api_base_url)
 }

@@ -2,12 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::status::node_url;
 use super::*;
 use crate::auth::UnrestrictedAuth;
 use crate::jobs::{
     JobRequestError, MAX_OUTPUT_PREFIXES, bind_output_routes, family_response, job_status_response,
-    mount_permission_path, native_input, native_outputs, output_buckets, validate_output_prefixes,
-    workspace_request,
+    job_urls, mount_permission_path, native_input, native_outputs, output_buckets,
+    validate_output_prefixes, workspace_request,
 };
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
 use aruna_core::structs::checksum::HASH_BLAKE3;

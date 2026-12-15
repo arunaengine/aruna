@@ -14,18 +14,14 @@ pub use self::submit::{
     WorkspaceRequest, submit_job,
 };
 
-use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::download::range_request;
 use crate::job_service::{
     cancel_job_routed, delete_owned_run, read_artifact_routed, read_report_routed,
-    resolve_job_owner,
 };
-use aruna_core::id::NodeId;
 use aruna_core::jobs::JobKind;
-use aruna_core::node::state::ReadInfoOperation;
 use aruna_core::structs::execution::job::identity::{JobId, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{ExportReportRow, ImportReportRow};
 use aruna_core::structs::identity::auth::AuthContext;
@@ -54,11 +50,9 @@ use crate::auth::UnrestrictedAuth;
 use crate::auth::{ValidatedBearer, require_unrestricted_auth};
 use crate::download::{self, AdmissionError};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::jobs::{
-    JobStatusResponse, forwarded_job_auth, job_urls, job_view_response, map_job_route,
-};
+use crate::jobs::{JobStatusResponse, forwarded_job_auth, job_view_response, map_job_route};
 use crate::rate_limit::LocalKey;
-use crate::server::state::{RestInterfaceRuntime, ServerState};
+use crate::server::state::ServerState;
 
 const DEFAULT_REPORT_LIMIT: usize = 200;
 
@@ -535,36 +529,6 @@ struct ReportCursor {
     job_id: JobId,
     report_digest: [u8; 32],
     last_key: Vec<u8>,
-}
-
-/// The `owner_node_url` of `job_urls` on the node that owns `job_id`, if known here.
-async fn owner_url(state: &ServerState, job_id: JobId) -> Option<String> {
-    let ctx = state.get_ctx();
-    // Without a network every routed read is answered by this node.
-    let owner = match ctx.net_handle {
-        Some(_) => resolve_job_owner(&ctx, job_id).await.ok()?,
-        None => state.get_node_id(),
-    };
-    node_url(state, owner, job_id).await
-}
-
-async fn node_url(state: &ServerState, node_id: NodeId, job_id: JobId) -> Option<String> {
-    if node_id == state.get_node_id() {
-        return job_urls(state, job_id)
-            .await
-            .ok()
-            .map(|urls| urls.owner_node_url);
-    }
-    let documents = drive(
-        ReadInfoOperation::new(vec![node_id]),
-        state.get_ctx().as_ref(),
-    )
-    .await
-    .ok()?;
-    let published = documents.get(&node_id)?.urls.api.clone()?;
-    // The owner derives its url from this published one, which is absolute, so no address is used.
-    let unused = SocketAddr::from(([0, 0, 0, 0], 0));
-    Some(RestInterfaceRuntime::from_bind_address(unused, Some(&published)).api_base_url)
 }
 
 fn decode_report_cursor(cursor: Option<&str>) -> ServerResult<Option<ReportCursor>> {
