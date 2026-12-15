@@ -7,8 +7,13 @@ use std::net::Ipv4Addr;
 
 use super::*;
 use crate::filehandle::HANDLE_SIZE;
-use crate::mock::{DIRECTORY_VERIFIER, Fixture, MockBackend, ROOT, WRITE_VERIFIER};
+use crate::mock::{
+    DIRECTORY_VERIFIER, Fixture, MockBackend, ROOT, WRITE_VERIFIER, mutation, runtime, seeded,
+};
 use crate::types::{access, attribute, sequence_flag, share};
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestRunner};
 
 const LEASE: Duration = Duration::from_secs(90);
 
@@ -1223,4 +1228,170 @@ async fn cached_read_progresses() {
         assert!(!result.opaque().is_empty(), "a read makes progress");
     }
     assert!(refused_read, "a READ with no room left is refused");
+}
+
+/// An operation number, defined or not, with arguments of small or arbitrary words.
+fn operation() -> impl Strategy<Value = (u32, Vec<u32>)> {
+    let code = prop_oneof![3u32..=58, Just(NfsOp4::Illegal.code()), any::<u32>()];
+    (code, vec(prop_oneof![0u32..8, any::<u32>()], 0..12))
+}
+
+/// A connection of an enrolled host that has run neither EXCHANGE_ID nor CREATE_SESSION.
+fn stranger() -> ConnectionInfo {
+    ConnectionInfo {
+        id: 9,
+        host: HostIdentity {
+            host_id: Ulid::from_parts(8, 8),
+            owner: crate::mock::user(),
+            fingerprint: Some([8; 32]),
+        },
+        peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
+/// One valid compound of a session holding the open `stateid` of the file `handle`.
+fn template(harness: &mut Harness, choice: usize, stateid: &Stateid, handle: &[u8]) -> Ops {
+    let root = harness.root();
+    let attributes = [attribute::TYPE, attribute::SIZE, attribute::FILEID];
+    match choice {
+        0 => harness
+            .ops()
+            .plain(NfsOp4::Putrootfh)
+            .lookup("m")
+            .plain(NfsOp4::Getfh)
+            .getattr(&attributes),
+        1 => harness
+            .ops()
+            .putfh(&root)
+            .readdir(0, [0; 8], 4096)
+            .access(access::READ | access::LOOKUP),
+        2 => harness
+            .ops()
+            .putfh(&root)
+            .open(b"owner", "other", unchecked)
+            .plain(NfsOp4::Getfh),
+        3 => harness
+            .ops()
+            .putfh(&root)
+            .rename("data", "moved")
+            .lookup("moved"),
+        4 => harness
+            .ops()
+            .putfh(handle)
+            .read(stateid, 64)
+            .lockt(0, b"owner")
+            .commit(),
+        5 => harness
+            .ops()
+            .test_stateids(&[*stateid, Stateid::INVALID])
+            .free_stateid(stateid),
+        6 => Ops::new().exchange_id(b"other"),
+        _ => Ops::new().create_session(1, 1, 512),
+    }
+}
+
+// Before EXCHANGE_ID and CREATE_SESSION, even with another host's session, a COMPOUND fails
+// at its first operation without a backend call, unless it is one EXCHANGE_ID alone.
+#[test]
+fn presession_compound_refused() {
+    let runtime = runtime();
+    let mut runner = TestRunner::new(seeded(256));
+    let cases = (vec(operation(), 1..6), any::<bool>());
+    let outcome = runner.run(&cases, |(operations, borrowed)| {
+        runtime.block_on(async {
+            let harness = Harness::new().await;
+            let mut ops = Ops::new();
+            if borrowed {
+                ops = ops.sequence(harness.session, 1, false);
+            }
+            for (code, words) in &operations {
+                ops.writer.put_u32(*code);
+                for word in words {
+                    ops.writer.put_u32(*word);
+                }
+                ops.count += 1;
+            }
+            let alone = ops.count == 1 && operations[0].0 == NfsOp4::ExchangeId.code();
+            let body = ops.body();
+            let outcome = harness
+                .engine
+                .compound(&stranger(), principal(), body, true, harness.now)
+                .await;
+            let result = reply(outcome);
+            if !alone {
+                prop_assert_ne!(result.status, 0);
+                prop_assert_eq!(result.count, 1);
+            }
+            let state = harness.backend.state.lock();
+            let untouched = state.creates == 0 && state.writes == 0 && state.closes == 0;
+            prop_assert!(untouched && state.created.is_empty());
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
+// A COMPOUND declaring more operations than its session allows fails at SEQUENCE with
+// TOO_MANY_OPS; a count past the operations present is GARBAGE_ARGS.
+#[test]
+fn operation_count_bounded() {
+    let runtime = runtime();
+    let mut runner = TestRunner::new(seeded(64));
+    let cases = (prop_oneof![0u32..40, any::<u32>()], 0u32..40);
+    let outcome = runner.run(&cases, |(declared, present)| {
+        runtime.block_on(async {
+            let mut harness = Harness::new().await;
+            let mut ops = harness.ops();
+            for _ in 0..present {
+                ops = ops.plain(NfsOp4::Putrootfh);
+            }
+            let mut body = ops.body().to_vec();
+            body[8..12].copy_from_slice(&declared.to_be_bytes());
+            let outcome = harness.call(Bytes::from(body)).await;
+            if declared > present + 1 && declared <= 16 {
+                prop_assert_eq!(outcome, CompoundOutcome::Garbage);
+                return Ok(());
+            }
+            let expected = match declared {
+                0 => (0, 0),
+                1..=16 => (0, declared),
+                _ => (NfsStat4::TooManyOperations.code(), 1),
+            };
+            let result = reply(outcome);
+            prop_assert_eq!((result.status, result.count), expected);
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
+// A valid COMPOUND with one change, its lengths and counts included, gets a reply or
+// GARBAGE_ARGS without a panic.
+#[test]
+fn mutated_compounds_bounded() {
+    let runtime = runtime();
+    let mut runner = TestRunner::new(seeded(128));
+    let outcome = runner.run(&(0usize..8, mutation()), |(choice, change)| {
+        runtime.block_on(async {
+            let mut harness = Harness::new().await;
+            let stateid = harness.open("data").await;
+            let file = harness.backend.state.lock().next_object - 1;
+            let handle = harness.handle(&harness.fixture.export, file);
+            let body = template(&mut harness, choice, &stateid, &handle).body();
+            let outcome = harness.call(change.apply(&body)).await;
+            prop_assert!(!matches!(outcome, CompoundOutcome::Denied(_)));
+            if let CompoundOutcome::Reply(bytes) = outcome {
+                let mut reader = XdrReader::new(bytes);
+                prop_assert!(reader.u32().is_ok() && reader.opaque(OPAQUE_LIMIT).is_ok());
+            }
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
 }
