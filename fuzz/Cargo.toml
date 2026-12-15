@@ -17,10 +17,25 @@ cargo-fuzz = true
 # must not reach the node's workspace or its lockfile.
 [workspace]
 
+# One feature per protocol area keeps the kpabe targets cheap to build alone with
+# `--no-default-features`; the workflow builds every area.
+[features]
+default = ["nfs", "peer", "s3", "smb"]
+nfs = ["dep:aruna-nfs"]
+peer = ["dep:aruna-core", "dep:aruna-p2p", "dep:postcard"]
+s3 = ["dep:aruna-api-s3"]
+smb = ["dep:aruna-smb"]
+
 [dependencies]
 arbitrary = { version = "1.5.0", features = ["derive"] }
+aruna-api-s3 = { path = "../frontends/api-s3", optional = true }
+aruna-core = { path = "../domain/core", optional = true }
 aruna-kpabe = { path = "../domain/kpabe" }
+aruna-nfs = { path = "../frontends/nfs", optional = true }
+aruna-p2p = { path = "../runtime/p2p", optional = true }
+aruna-smb = { path = "../frontends/smb", optional = true }
 libfuzzer-sys = "0.4.13"
+postcard = { version = "1.2.0", features = ["alloc"], optional = true }
 rand = "0.10.5"
 zeroize = "1.9.2"
 
@@ -62,3 +77,131 @@ path = "fuzz_targets/kpabe/user_key.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "nfs_arguments"
+path = "fuzz_targets/nfs/arguments.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_call"
+path = "fuzz_targets/nfs/call.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_compound"
+path = "fuzz_targets/nfs/compound.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_filehandle"
+path = "fuzz_targets/nfs/filehandle.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "nfs_record"
+path = "fuzz_targets/nfs/record.rs"
+test = false
+doc = false
+bench = false
+required-features = ["nfs"]
+
+[[bin]]
+name = "peer_dht"
+path = "fuzz_targets/peer/dht.rs"
+test = false
+doc = false
+bench = false
+required-features = ["peer"]
+
+[[bin]]
+name = "peer_frame"
+path = "fuzz_targets/peer/frame.rs"
+test = false
+doc = false
+bench = false
+required-features = ["peer"]
+
+[[bin]]
+name = "peer_metadata"
+path = "fuzz_targets/peer/metadata.rs"
+test = false
+doc = false
+bench = false
+required-features = ["peer"]
+
+[[bin]]
+name = "s3_checksum"
+path = "fuzz_targets/s3/checksum.rs"
+test = false
+doc = false
+bench = false
+required-features = ["s3"]
+
+[[bin]]
+name = "s3_query"
+path = "fuzz_targets/s3/query.rs"
+test = false
+doc = false
+bench = false
+required-features = ["s3"]
+
+[[bin]]
+name = "smb_frame"
+path = "fuzz_targets/smb/frame.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_header"
+path = "fuzz_targets/smb/header.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_ntlm"
+path = "fuzz_targets/smb/ntlm.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_request"
+path = "fuzz_targets/smb/request.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_spnego"
+path = "fuzz_targets/smb/spnego.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]
+
+[[bin]]
+name = "smb_transform"
+path = "fuzz_targets/smb/transform.rs"
+test = false
+doc = false
+bench = false
+required-features = ["smb"]

@@ -69,3 +69,7 @@ reqwest = { workspace = true }
 byteview = { workspace = true }
 utoipa-axum = { workspace = true }
 tower = { workspace = true }
+
+# cargo fuzz builds every crate with `--cfg fuzzing`, which compiles the `fuzzing` module.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

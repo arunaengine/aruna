@@ -10,6 +10,8 @@ pub mod aruna;
 pub mod backend;
 pub mod crypto;
 mod dispatch;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 mod handshake;
 pub mod info;
 pub mod messages;

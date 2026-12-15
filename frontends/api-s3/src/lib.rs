@@ -14,6 +14,8 @@ use aruna_api_core::{
 #[cfg(test)]
 use aruna_api_core::{auth, server};
 
+#[cfg(fuzzing)]
+pub mod fuzzing;
 pub mod s3;
 
 /// The storage routes the S3 service shares operations with.
