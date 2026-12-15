@@ -1,0 +1,58 @@
+//! The storage layout number a node keeps beside its identity, and the fixed bytes of its row.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+/// The layout of the rows, keys and keyspaces this build reads and writes. Raise it in the change
+/// that alters a stored row shape, a key layout or a keyspace, with its `migrate` step and test.
+pub const LAYOUT_NUMBER: u32 = 1;
+
+/// The row of the node state keyspace that holds the layout number. No sync path reads it.
+pub const LAYOUT_ROW: &[u8] = b"layout_number";
+
+/// The stored bytes of a layout number.
+pub fn encode_layout(number: u32) -> [u8; 4] {
+    // Four big-endian bytes instead of a postcard row: a fixed width with no fields, so this
+    // row never needs a migration of its own.
+    number.to_be_bytes()
+}
+
+/// Reads stored layout bytes; anything but exactly four bytes is unreadable.
+pub fn decode_layout(bytes: &[u8]) -> Result<u32, UnreadableLayout> {
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| UnreadableLayout {
+        length: bytes.len(),
+    })?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+/// A stored layout number that is not four bytes long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the stored layout number has {length} bytes instead of 4")]
+pub struct UnreadableLayout {
+    pub length: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_round_trips() {
+        assert_eq!(encode_layout(1), [0, 0, 0, 1]);
+        assert_eq!(encode_layout(0x0102_0304), [1, 2, 3, 4]);
+        assert_eq!(
+            decode_layout(&encode_layout(LAYOUT_NUMBER)),
+            Ok(LAYOUT_NUMBER)
+        );
+        assert_eq!(decode_layout(&[0, 0, 1, 0]), Ok(256));
+    }
+
+    #[test]
+    fn rejects_other_lengths() {
+        assert_eq!(decode_layout(&[]), Err(UnreadableLayout { length: 0 }));
+        assert_eq!(decode_layout(&[1]), Err(UnreadableLayout { length: 1 }));
+        assert_eq!(
+            decode_layout(&[0, 0, 0, 0, 1]),
+            Err(UnreadableLayout { length: 5 })
+        );
+    }
+}
