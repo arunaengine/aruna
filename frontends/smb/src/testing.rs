@@ -12,6 +12,9 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
 use parking_lot::Mutex;
+use proptest::prelude::{ProptestConfig, Strategy, any};
+use proptest::sample::Index;
+use proptest::test_runner::RngSeed;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
@@ -577,6 +580,79 @@ pub(crate) fn tight_limits(burst: u32) -> Arc<RateLimits> {
             handshake_burst: burst,
         }),
     )
+}
+
+/// A runtime for property runs, which drive async harnesses from synchronous cases.
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+}
+
+/// A proptest configuration with a fixed seed that writes no regression files.
+pub(crate) fn seeded(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x5eed_0511),
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(cases)
+    }
+}
+
+/// One change a property case makes to a valid message.
+#[derive(Clone, Debug)]
+pub(crate) enum Mutation {
+    /// XORs one byte with a nonzero mask.
+    Flip(Index, u8),
+    /// Drops at least the last byte.
+    Truncate(Index),
+    Extend(Vec<u8>),
+    /// Sets one listed little-endian field to a boundary value.
+    Field(Index, Index),
+}
+
+pub(crate) fn mutation() -> impl Strategy<Value = Mutation> {
+    proptest::prop_oneof![
+        (any::<Index>(), 1..=u8::MAX).prop_map(|(at, mask)| Mutation::Flip(at, mask)),
+        any::<Index>().prop_map(Mutation::Truncate),
+        proptest::collection::vec(any::<u8>(), 1..24).prop_map(Mutation::Extend),
+        (any::<Index>(), any::<Index>()).prop_map(|(field, kind)| Mutation::Field(field, kind)),
+    ]
+}
+
+impl Mutation {
+    /// The changed copy of `message`. `fields` holds the (offset, width) of its length, count
+    /// and offset fields; `Field` sets one to 0, 1, its value +-1, len - 1, len, len + 1 or MAX.
+    pub fn apply(&self, message: &[u8], fields: &[(usize, usize)]) -> Vec<u8> {
+        let mut out = message.to_vec();
+        match self {
+            Self::Flip(at, mask) => out[at.index(message.len())] ^= mask,
+            Self::Truncate(at) => out.truncate(at.index(message.len())),
+            Self::Extend(tail) => out.extend_from_slice(tail),
+            Self::Field(field, kind) if !fields.is_empty() => {
+                let (offset, width) = fields[field.index(fields.len())];
+                let mut current = [0u8; 8];
+                current[..width].copy_from_slice(&message[offset..offset + width]);
+                let value = u64::from_le_bytes(current);
+                let length = message.len() as u64;
+                let maximum = u64::MAX >> (64 - 8 * width);
+                let choices = [
+                    0,
+                    1,
+                    value.wrapping_sub(1),
+                    value.wrapping_add(1),
+                    length - 1,
+                    length,
+                    length + 1,
+                    maximum,
+                ];
+                let chosen = choices[kind.index(choices.len())].min(maximum);
+                out[offset..offset + width].copy_from_slice(&chosen.to_le_bytes()[..width]);
+            }
+            Self::Field(..) => {}
+        }
+        out
+    }
 }
 
 /// One running in-process connection and the tokens that stop it.
@@ -1162,6 +1238,25 @@ pub(crate) fn create_body(name: &str, desired: u32, disposition: u32, options: u
     } else {
         body.extend_from_slice(&name);
     }
+    body
+}
+
+/// A SESSION_SETUP request body carrying `security`.
+pub(crate) fn setup_body(security: &[u8]) -> Vec<u8> {
+    let mut body = vec![25, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    body.extend_from_slice(&((HEADER_SIZE + 24) as u16).to_le_bytes());
+    body.extend_from_slice(&(security.len() as u16).to_le_bytes());
+    body.extend_from_slice(&7u64.to_le_bytes());
+    body.extend_from_slice(security);
+    body
+}
+
+/// A TREE_CONNECT request body for the UTF-16LE `path`.
+pub(crate) fn connect_body(path: &[u8]) -> Vec<u8> {
+    let mut body = vec![9, 0, 0, 0];
+    body.extend_from_slice(&((HEADER_SIZE + 8) as u16).to_le_bytes());
+    body.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    body.extend_from_slice(path);
     body
 }
 

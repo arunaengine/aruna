@@ -704,3 +704,7 @@ pub fn parse_set(message: &[u8]) -> Result<SetRequest, WireError> {
 pub fn set_body() -> Vec<u8> {
     2u16.to_le_bytes().to_vec()
 }
+
+#[cfg(test)]
+#[path = "messages_tests.rs"]
+mod tests;
