@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 #![warn(missing_debug_implementations, rust_2018_idioms)]
-#![deny(unsafe_code)]
 #![recursion_limit = "256"]
 
 pub mod config;
