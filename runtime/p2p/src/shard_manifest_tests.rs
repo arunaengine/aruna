@@ -310,6 +310,36 @@ async fn request_limit_exact() {
     assert_ne!(error, "shard frame exceeds maximum size");
 }
 
+#[tokio::test]
+async fn manifest_ceiling_exact() {
+    let manifest = numbered_manifest(3);
+    let wire = manifest_wire(&manifest);
+    let (holder, placement) = (manifest.holder, manifest.placement);
+    // Three frames fill the ceiling exactly; one byte less refuses the last frame's length.
+    let ceiling = wire.len() - 1;
+    let mut over = sent_stream(&wire).await;
+    assert_eq!(
+        receive_manifest(&mut over, holder, placement, ceiling).await,
+        Err(format!("shard manifest exceeded {ceiling} bytes"))
+    );
+    let mut at = sent_stream(&wire).await;
+    assert_eq!(
+        receive_manifest(&mut at, holder, placement, wire.len()).await,
+        Ok(manifest)
+    );
+}
+
+#[tokio::test]
+async fn normal_manifest_assembles() {
+    let manifest = numbered_manifest(5);
+    let mut stream = sent_stream(&manifest_wire(&manifest)).await;
+    let (holder, placement) = (manifest.holder, manifest.placement);
+    assert_eq!(
+        receive_manifest(&mut stream, holder, placement, SHARD_MANIFEST_BYTES).await,
+        Ok(manifest)
+    );
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig {
         cases: 128,
@@ -446,6 +476,21 @@ fn encoded_page_size(page: &ShardManifestPage) -> Result<usize, String> {
     )))
     .map(|bytes| bytes.len())
     .map_err(|error| error.to_string())
+}
+
+/// `manifest` as a co-holder sends it: one entry per page, each frame behind its length.
+fn manifest_wire(manifest: &ShardManifest) -> Vec<u8> {
+    let entry_digest = manifest_entry_digest(&manifest.entries);
+    let declared = manifest.entries.len() as u64;
+    let one_entry = vec![manifest.entries[0].clone()];
+    let first = manifest_page(manifest, declared, entry_digest, 0, false, one_entry);
+    let plan = plan_manifest_pages(manifest, encoded_page_size(&first).unwrap()).unwrap();
+    page_frames(manifest, &plan)
+        .flat_map(|frame| {
+            let frame = frame.unwrap();
+            [&(frame.len() as u32).to_be_bytes()[..], &frame[..]].concat()
+        })
+        .collect()
 }
 
 #[tokio::test]

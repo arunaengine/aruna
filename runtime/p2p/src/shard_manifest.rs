@@ -35,6 +35,10 @@ pub const MAX_REQUEST_SIZE: usize = 128;
 /// bounds a large response while still refusing a hostile oversized frame.
 pub const MAX_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
 
+/// The page frames of one fetch together, as the sync stream bounds the same documents; the
+/// deadline alone would let a co-holder fill the fetching node with pages.
+const SHARD_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ShardManifestPage {
     pub placement: PlacementRef,
@@ -81,34 +85,10 @@ impl NetHandle {
             .map_err(|_| "timed out writing shard message".to_string())??;
         stream.0.finish().map_err(|error| error.to_string())?;
 
-        let deadline = Instant::now() + SHARD_IO_TIMEOUT;
-        let mut assembler = ManifestAssembler::new(node_id, placement);
-        loop {
-            let response = match read_response_before(&mut stream, deadline).await {
-                Ok(response) => response,
-                Err(error) => {
-                    close_shard_stream(&mut stream).await;
-                    return Err(error);
-                }
-            };
-            match response {
-                ShardTransportResponse::ManifestPage(page) => match assembler.push(*page) {
-                    Ok(Some(manifest)) => {
-                        close_shard_stream(&mut stream).await;
-                        return validate_manifest_response(manifest, node_id, placement);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        close_shard_stream(&mut stream).await;
-                        return Err(error);
-                    }
-                },
-                ShardTransportResponse::Reject(reason) => {
-                    close_shard_stream(&mut stream).await;
-                    return Err(reason);
-                }
-            }
-        }
+        let ceiling = SHARD_MANIFEST_BYTES;
+        let manifest = receive_manifest(&mut stream, node_id, placement, ceiling).await;
+        close_shard_stream(&mut stream).await;
+        manifest
     }
 
     /// The shard topic's fingerprint and encoded clock. Irokle returns empty facts for a
@@ -341,6 +321,29 @@ fn root_hasher(genesis: &irokle::OpId, positions: u64) -> blake3::Hasher {
     hasher
 }
 
+/// Reads pages up to the final one and assembles them. The page frames together may hold at
+/// most `ceiling` bytes; past it the fetch fails and keeps none of its pages.
+async fn receive_manifest(
+    stream: &mut BiStream,
+    node_id: NodeId,
+    placement: PlacementRef,
+    ceiling: usize,
+) -> Result<ShardManifest, String> {
+    let deadline = Instant::now() + SHARD_IO_TIMEOUT;
+    let mut assembler = ManifestAssembler::new(node_id, placement);
+    let mut received = 0usize;
+    loop {
+        match read_response_before(stream, deadline, &mut received, ceiling).await? {
+            ShardTransportResponse::ManifestPage(page) => {
+                if let Some(manifest) = assembler.push(*page)? {
+                    return validate_manifest_response(manifest, node_id, placement);
+                }
+            }
+            ShardTransportResponse::Reject(reason) => return Err(reason),
+        }
+    }
+}
+
 fn validate_manifest_response(
     manifest: ShardManifest,
     node_id: NodeId,
@@ -361,12 +364,24 @@ fn validate_manifest_response(
     Ok(manifest)
 }
 
+/// Reads one response frame; its length prefix and body count toward `ceiling` before the body
+/// is read.
 async fn read_response_before(
     stream: &mut BiStream,
     deadline: Instant,
+    received: &mut usize,
+    ceiling: usize,
 ) -> Result<ShardTransportResponse, String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    timeout(remaining, read_frame(stream, MAX_RESPONSE_SIZE))
+    let read = async {
+        let len = read_length(stream, MAX_RESPONSE_SIZE).await?;
+        *received = received.saturating_add(4).saturating_add(len);
+        if *received > ceiling {
+            return Err(format!("shard manifest exceeded {ceiling} bytes"));
+        }
+        read_body(stream, len).await
+    };
+    timeout(remaining, read)
         .await
         .map_err(|_| "timed out waiting for shard response".to_string())?
 }
@@ -571,6 +586,12 @@ async fn read_frame<T: DeserializeOwned>(
     stream: &mut BiStream,
     max_size: usize,
 ) -> Result<T, String> {
+    let len = read_length(stream, max_size).await?;
+    read_body(stream, len).await
+}
+
+/// Reads a frame's length and refuses one above `max_size` before its body is read.
+async fn read_length(stream: &mut BiStream, max_size: usize) -> Result<usize, String> {
     let mut len_buf = [0u8; 4];
     stream
         .1
@@ -581,6 +602,10 @@ async fn read_frame<T: DeserializeOwned>(
     if len > max_size {
         return Err("shard frame exceeds maximum size".to_string());
     }
+    Ok(len)
+}
+
+async fn read_body<T: DeserializeOwned>(stream: &mut BiStream, len: usize) -> Result<T, String> {
     let mut bytes = vec![0u8; len];
     stream
         .1
