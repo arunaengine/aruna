@@ -349,7 +349,7 @@ pub(super) async fn read_stream_request(
 
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_MESSAGE_SIZE {
-        return Err(DhtIoError::invalid_response("request too large"));
+        return Err(DhtIoError::invalid_request("request too large"));
     }
 
     let mut req_bytes = vec![0u8; len];
@@ -360,12 +360,12 @@ pub(super) async fn read_stream_request(
     match recv.read_chunk(1).await {
         Ok(None) => {}
         Ok(Some(_)) => {
-            return Err(DhtIoError::invalid_response("request framing mismatch"));
+            return Err(DhtIoError::invalid_request("request framing mismatch"));
         }
         Err(err) => return Err(DhtIoError::network(err)),
     }
 
-    Ok(decode_traced_request(&req_bytes)?)
+    decode_traced_request(&req_bytes).map_err(DhtIoError::invalid_request)
 }
 
 pub(super) async fn write_stream_response(
