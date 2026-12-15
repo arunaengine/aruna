@@ -7,8 +7,10 @@ pub(crate) mod fixtures {
     use aruna_api::server::state::ServerState;
     use aruna_blob::blob::{BlobHandle, BlobHandler};
     use aruna_config::Config;
+    use aruna_config::settings::read_settings;
     use aruna_core::stream::BackendStream;
     use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
     use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
     use aruna_core::structs::storage::format::Compression;
     use aruna_core::user::id::UserId;
@@ -19,12 +21,14 @@ pub(crate) mod fixtures {
     use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
     use aruna_ops_identity::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
     use aruna_ops_identity::groups::routing::{BucketRules, SnapshotOperation};
+    use aruna_ops_identity::node_layout::CheckLayoutOperation;
     use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
     use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
     use aruna_p2p::NetHandle;
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
     use aruna_runner::driver::{DriverContext, drive, node_routing};
     use aruna_scheduler::TaskHandle;
+    use aruna_storage::storage::worker::FjallStorage;
     use std::path::Path;
     use std::sync::{Arc, OnceLock};
     use std::time::SystemTime;
@@ -80,6 +84,16 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) async fn start_node() -> TestNode {
+        // A node marks a fresh store with its layout number before it writes an identity, and the
+        // doctor never marks one, so the fixture runs the node's check before `load` runs.
+        let settings = read_settings().unwrap();
+        let storage = FjallStorage::open(&settings.storage_path).unwrap();
+        let context = DriverContext::storage_only(storage.clone());
+        drive(CheckLayoutOperation::new(LAYOUT_NUMBER), &context)
+            .await
+            .unwrap();
+        drop(context);
+        storage.close().await;
         let (config, storage_handle) = load().await.unwrap();
         let task = TaskHandle::new();
         let net = NetHandle::new(
