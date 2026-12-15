@@ -37,6 +37,9 @@ const SALT_SIZE: usize = 32;
 /// sessions over one connection, and each setup holds up to 128 KiB of peer bytes (a mechanism
 /// list and an NTLM NEGOTIATE) until it completes, fails or expires.
 pub(crate) const HANDSHAKE_LIMIT: usize = 16;
+/// Sessions one connection may hold, ready or in setup. A multiuser mount or a terminal server
+/// sets up one per user over one connection, which stays far below this.
+pub(crate) const SESSION_LIMIT: usize = 1_024;
 /// How long a session setup may stay unfinished; NTLM needs two round trips well inside it.
 pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -214,7 +217,8 @@ impl<B: SmbBackend> Connection<B> {
         Ok(reply)
     }
 
-    /// A new session in handshake, or `None` while HANDSHAKE_LIMIT setups are unfinished.
+    /// A new session in handshake, or `None` while HANDSHAKE_LIMIT setups are unfinished or the
+    /// connection holds SESSION_LIMIT sessions.
     fn new_session(&self) -> Result<Option<u64>, Fatal> {
         let started = Instant::now();
         loop {
@@ -225,7 +229,7 @@ impl<B: SmbBackend> Connection<B> {
                 .values()
                 .filter(|session| matches!(session.stage, Stage::Handshake(_)))
                 .count();
-            if unfinished >= HANDSHAKE_LIMIT {
+            if unfinished >= HANDSHAKE_LIMIT || state.sessions.len() >= SESSION_LIMIT {
                 return Ok(None);
             }
             if id != 0 && id != u64::MAX && !state.sessions.contains_key(&id) {

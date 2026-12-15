@@ -1027,6 +1027,73 @@ async fn handshakes_capped() {
     );
 }
 
+// A connection holds SESSION_LIMIT sessions: one more setup is refused with
+// INSUFFICIENT_RESOURCES, and a LOGOFF makes room again.
+#[tokio::test]
+async fn sessions_capped() {
+    let limit = crate::handshake::SESSION_LIMIT;
+    // Every login charges one handshake, far above the default burst.
+    let limits = tight_limits(2 * limit as u32);
+    let (mut client, _harness) = start(MockBackend::new(), SmbConfig::default(), limits);
+    client.negotiate().await;
+    for _ in 0..limit {
+        client.session_id = 0;
+        let login = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+        assert_eq!(login.status(), status::SUCCESS);
+    }
+    let last = client.session_id;
+    client.session_id = 0;
+    let refused = client
+        .plain(Command::SessionSetup, &setup_body(&ntlm_negotiate()))
+        .await;
+    assert_eq!(refused.status(), status::INSUFFICIENT_RESOURCES);
+    client.session_id = last;
+    let empty = crate::messages::empty_body();
+    let logoff = client.call(Command::Logoff, &empty).await;
+    assert_eq!(logoff.status(), status::SUCCESS);
+    client.session_id = 0;
+    let login = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS, "a logoff frees its place");
+}
+
+// A client that sets up sessions and logs them off in any order, as a multiuser mount does for
+// its users, is served on every step while it holds fewer than SESSION_LIMIT sessions.
+#[test]
+fn setups_served() {
+    let runtime = runtime();
+    let mut runner = TestRunner::new(seeded(8));
+    let outcome = runner.run(&vec(any::<Option<Index>>(), 1..24), |steps| {
+        runtime.block_on(async {
+            let (mut client, _harness) =
+                start(MockBackend::new(), SmbConfig::default(), tight_limits(64));
+            client.negotiate().await;
+            let mut held = Vec::new();
+            for step in steps {
+                match step {
+                    Some(pick) if !held.is_empty() => {
+                        let (session_id, keys) = held.swap_remove(pick.index(held.len()));
+                        client.session_id = session_id;
+                        client.keys = keys;
+                        let empty = crate::messages::empty_body();
+                        let answer = client.call(Command::Logoff, &empty).await;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                    }
+                    _ => {
+                        client.session_id = 0;
+                        let answer = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+                        prop_assert_eq!(answer.status(), status::SUCCESS);
+                        held.push((client.session_id, client.keys.take()));
+                    }
+                }
+            }
+            Ok::<(), TestCaseError>(())
+        })
+    });
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
 // An unfinished session setup outlives HANDSHAKE_DEADLINE on a quiet connection and expires once
 // a new setup needs a slot: the slot frees, and a later leg on it finds no session.
 #[tokio::test(start_paused = true)]
