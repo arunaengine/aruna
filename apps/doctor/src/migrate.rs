@@ -119,7 +119,8 @@ pub struct MigrateOutput {
     pub sync_path: Option<String>,
     /// The storage layout number before the run; `None` for data from before layout numbers.
     pub layout_before: Option<u32>,
-    /// The layout number after the run: this release's, or the old one when rows stayed unknown.
+    /// The layout number after the run: this release's, or the old one when rows stayed unknown
+    /// or secrets stayed unopened.
     pub layout_after: Option<u32>,
     pub records_scanned: usize,
     pub records_rewritten: usize,
@@ -154,6 +155,7 @@ pub struct MigrateOutput {
     pub secrets_scanned: usize,
     pub secrets_sealed: usize,
     /// Secret rows left unchanged because they could not be read, as `keyspace/key: reason`.
+    /// Any such row makes the command fail after it prints this output.
     pub secrets_skipped: Vec<String>,
     /// Source connector and group backend secrets moved into the node vault.
     pub vault_scanned: usize,
@@ -296,8 +298,16 @@ pub async fn migrate(database_path: String, sync_path: Option<String>) -> Result
     })?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
+    check_output(&output)
+}
+
+/// Fails a run that left rows of no known shape or secrets it could not open.
+fn check_output(output: &MigrateOutput) -> Result<(), CliError> {
     if !output.unknown_rows.is_empty() {
         return Err(CliError::UnknownRows(output.unknown_rows.len()));
+    }
+    if !output.secrets_skipped.is_empty() {
+        return Err(CliError::SkippedSecrets(output.secrets_skipped.len()));
     }
     Ok(())
 }
@@ -873,8 +883,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         trailing::IMPORT_INTENTS,
         &mut unknown_rows,
     )?;
-    // Last, and only after a clean run: a run that leaves unknown rows keeps the old number.
-    let layout_after = if unknown_rows.is_empty() {
+    // Last, and only after a clean run: unknown rows or unopened secrets keep the old number.
+    let layout_after = if unknown_rows.is_empty() && secrets_skipped.is_empty() {
         Some(node_layout::write_layout(&db, layout_before)?)
     } else {
         layout_before
@@ -1396,8 +1406,9 @@ fn migrate_output(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
 mod tests {
     use super::{
         LegacyConflict, LegacyEnvelope, LegacyFamilyRecord, LegacyPending, LegacyResult,
-        LegacyUpdate, migrate_output,
+        LegacyUpdate, check_output, migrate_output,
     };
+    use crate::error::CliError;
     use aruna_core::keyspaces::{CONNECTOR_SECRET_KEYSPACE, NODE_VAULT_KEYSPACE};
     use aruna_core::keyspaces::{
         FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
@@ -1724,7 +1735,9 @@ mod tests {
     #[test]
     fn seals_plain_secrets() {
         use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes};
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
         use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
+        use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
         use std::collections::HashMap;
 
         let temp = tempdir().unwrap();
@@ -1759,15 +1772,30 @@ mod tests {
         let key = CredentialEncryptionKey::derive(&[11u8; 32]);
         let aad = aruna_storage::storage::sealing::row_aad(CONNECTOR_SECRET_KEYSPACE, b"row");
         assert_eq!(open_bytes(&key, sealed, &aad).unwrap(), plain);
+        // The unopened secret keeps the old layout number and fails the command.
+        assert_eq!(output.layout_after, None);
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+        assert!(matches!(
+            check_output(&output),
+            Err(CliError::SkippedSecrets(1))
+        ));
         let again = migrate_output(path.to_str().unwrap()).unwrap();
         assert_eq!((again.secrets_sealed, again.secrets_skipped.len()), (0, 1));
+        assert_eq!(again.layout_after, None);
+        assert!(matches!(
+            check_output(&again),
+            Err(CliError::SkippedSecrets(1))
+        ));
     }
 
     #[test]
     fn moves_vault_secrets() {
         use aruna_core::credential_encryption::{CredentialEncryptionKey, seal_bytes};
-        use aruna_core::keyspaces::{BACKEND_SECRET_KEYSPACE, SOURCE_SECRET_KEYSPACE};
+        use aruna_core::keyspaces::{
+            BACKEND_SECRET_KEYSPACE, NODE_STATE_KEYSPACE, SOURCE_SECRET_KEYSPACE,
+        };
         use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
+        use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
         use aruna_core::structs::storage::group_backend::GroupStorageSecret;
         use std::collections::HashMap;
 
@@ -1801,11 +1829,24 @@ mod tests {
         ];
         write(&path, SOURCE_SECRET_KEYSPACE, source_rows);
         write(&path, BACKEND_SECRET_KEYSPACE, vec![(&backend_key, sealed)]);
+        let older = encode_layout(LAYOUT_NUMBER - 1).to_vec();
+        write(
+            &path,
+            NODE_STATE_KEYSPACE,
+            vec![(LAYOUT_ROW, older.clone())],
+        );
 
         let output = migrate_output(path.to_str().unwrap()).unwrap();
 
         assert_eq!((output.vault_scanned, output.vault_moved), (3, 2));
         assert_eq!(output.secrets_skipped.len(), 1);
+        // The unopened secret keeps the older layout number and fails the command.
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER - 1));
+        assert_eq!(read(&path, NODE_STATE_KEYSPACE)[LAYOUT_ROW], older);
+        assert!(matches!(
+            check_output(&output),
+            Err(CliError::SkippedSecrets(1))
+        ));
         assert_eq!(read(&path, SOURCE_SECRET_KEYSPACE).len(), 1);
         assert!(read(&path, BACKEND_SECRET_KEYSPACE).is_empty());
         let vault = read(&path, NODE_VAULT_KEYSPACE);

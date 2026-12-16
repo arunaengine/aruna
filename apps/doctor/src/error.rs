@@ -81,6 +81,11 @@ pub enum CliError {
          stays unwritten: {MIGRATE_FAILED}"
     )]
     UnknownRows(usize),
+    #[error(
+        "{0} secrets could not be opened and were left unchanged; see secrets_skipped. The layout \
+         number stays unwritten: {MIGRATE_FAILED}"
+    )]
+    SkippedSecrets(usize),
     #[error("migration failed: {0}. The layout number stays unwritten: {MIGRATE_FAILED}")]
     MigrateFailed(#[source] ExplorerError),
     #[error(

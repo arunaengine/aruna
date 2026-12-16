@@ -697,7 +697,8 @@ on another host and run `migrate` of the new release on that copy, so a failure 
    output names the sync store it migrated in `sync_path`; `null` means it found none. As its last
    step, `migrate` writes the storage layout number of the new release into the database. The
    output shows the number before and after the run (`layout_before`, `layout_after`). A run that
-   fails or lists `unknown_rows` writes no number; see "A migrate that does not finish" below.
+   fails or lists `unknown_rows` or `secrets_skipped` writes no number; see "A migrate that does
+   not finish" below.
 
 5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
@@ -735,8 +736,9 @@ they refuse a folder without a node database, such as an empty one, and write no
 #### A migrate that does not finish
 
 `migrate` stops on a record it cannot read. It also fails after its report when records match no
-known shape (`unknown_rows`). In both cases it writes no layout number, so the new release keeps
-refusing to start, and running `migrate` again ends the same way. Then:
+known shape (`unknown_rows`) or secrets it cannot open (`secrets_skipped`). In these cases it
+writes no layout number, so the new release keeps refusing to start, and running `migrate` again
+ends the same way. Then:
 
 1. Keep the new release stopped.
 2. Restore the pre-upgrade backup into a new folder (see "Restoring from backup") and start the
