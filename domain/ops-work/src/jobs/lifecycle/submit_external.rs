@@ -597,6 +597,7 @@ mod tests {
     use aruna_core::request_policy::PolicyRequestExtras;
     use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
     use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_core::structs::placement::record::DEFAULT_SHARD_COUNT;
     use aruna_core::types::Value;
 
     fn submission(token: Option<AuthToken>) -> ExternalSubmission {
@@ -912,22 +913,38 @@ mod tests {
         config
     }
 
-    /// Answers the lookups of key variants, with a family found only under the key `found`, and
-    /// gives the call that follows them.
+    /// Answers the lookups of the variants of the test key `k`, each a one-row read below the
+    /// variant's submission in the family records, in variant order, with a family found only
+    /// under the key `found`, and gives the call that follows them.
     fn lookups(
         submit: &mut SubmitExternalOperation,
         mut next: SubmitNext,
         found: Option<&str>,
     ) -> SubmitNext {
-        let found = found.map(|key| {
+        let prefix_of = |key: &str| {
             let scope = SubmissionScope::Keyed(key.to_string());
             submission_prefix(submission_of(user(), &scope))
-        });
+        };
+        let rounds = KEY_ROUNDS * u64::from(DEFAULT_SHARD_COUNT);
+        let mut variants = vec![prefix_of("k")];
+        variants.extend((1..rounds).map(|n| prefix_of(&format!("k/{n}"))));
+        let found = found.map(prefix_of);
+        let mut last = None;
         loop {
-            let prefix = match next {
-                Ok(Next::Call(IoCall::Page { prefix, .. })) => prefix,
-                other => return other,
+            let prefix = match &next {
+                Ok(Next::Call(IoCall::Page { prefix, .. })) => prefix.clone(),
+                _ => return next,
             };
+            let page = IoCall::Page {
+                space: FAMILY_RECORD_KEYSPACE,
+                prefix: prefix.clone(),
+                after: None,
+                limit: 1,
+            };
+            assert_eq!(next, Ok(Next::Call(page)));
+            let variant = variants.iter().position(|candidate| *candidate == prefix);
+            assert!(variant.is_some() && variant > last, "{prefix:?}");
+            last = variant;
             let rows = if found.as_ref() == Some(&prefix) {
                 vec![(prefix, Value::from(b"claim".as_slice()))]
             } else {
