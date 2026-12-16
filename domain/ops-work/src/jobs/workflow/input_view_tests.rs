@@ -602,3 +602,52 @@ fn load_view_checks() {
     let missing = entry_reply(Ok::<Option<JobRecord>, JobMutationError>(None));
     assert_eq!(load.next(missing), Err(ViewError::NotFound));
 }
+
+// A mounted read uses the session the run's record captured: a rule that requires a portal
+// session admits it, and refuses a run without a session, as ordinary staging does.
+#[tokio::test]
+async fn mounted_reads_session() {
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    use aruna_runner::testing::{seed_bucket, seed_open_access, test_context};
+    use aruna_storage::storage::memory::MemoryStorage;
+
+    let context = test_context(MemoryStorage::open());
+    let policy = RequestPolicy {
+        policy_id: Ulid::from_parts(3, 3),
+        name: "portal-reads".to_string(),
+        kind: PolicyKind::Require,
+        when: None,
+        expression: "request.session.kind == 'portal'".to_string(),
+        enabled: true,
+    };
+    let realm = viewer().realm_id;
+    let seeded = (realm, source_group(), holder_node());
+    let owner = seed_open_access(&context, seeded, "none/**", None, vec![policy]).await;
+    seed_bucket(&context, "b", source_group(), owner.user_id, Vec::new()).await;
+    let session = SessionRef {
+        sid: "portal-session".to_string(),
+        kind: SessionKind::Portal,
+        name: None,
+        via: None,
+    };
+    for (kept, verdict) in [(Some(session), Ok(None)), (None, Err(ViewError::Denied))] {
+        let mut spec = super::super::fixtures::spec();
+        spec.inputs = vec![entry("a").input];
+        let mut record = super::super::fixtures::record();
+        record.payload = JobPayload::Execution(spec);
+        record.captured_inputs = vec![entry("a").captured];
+        record.created_by = owner.user_id;
+        record.session = kept.clone();
+        let mut load = LoadViewOperation::new(record.job_id, Some(realm));
+        load.first().unwrap();
+        let loaded = entry_reply(Ok::<_, JobMutationError>(Some(record)));
+        let Ok(Next::Done(view)) = load.next(loaded) else {
+            panic!("the view of a running job loads");
+        };
+        assert_eq!(view.creator.session, kept);
+        assert_eq!(view.entries, [entry("a")]);
+        let head = ViewEntryOperation::head(view.creator, entry("a"), holder_node());
+        assert_eq!(drive(head, &context).await, verdict);
+    }
+}
