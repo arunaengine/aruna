@@ -12,6 +12,7 @@ use aruna_core::operation::{Operation, boxed_suboperation};
 use aruna_core::placement::read_holder_sets;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 
 use super::super::holder_reads::{
     AuthFailure, READ_FANOUT_LIMIT, READ_PEER_TIMEOUT, ReadDecision, avoid_holders_call,
@@ -274,7 +275,7 @@ impl RoutedExportOperation {
         }
     }
 
-    /// A holder's answer counts only as the asked view of the asked document.
+    /// A holder's answer counts only as the asked view of the asked document and its graph.
     fn asked(
         &self,
         export: ExportMetadataResult,
@@ -287,7 +288,8 @@ impl RoutedExportOperation {
         };
         let asked = view == self.request.view
             && record.realm_id == self.realm_id
-            && record.document_id == self.request.document_id;
+            && record.document_id == self.request.document_id
+            && record.graph_iri == MetadataRegistryRecord::graph_iri_for(record.document_id);
         match asked {
             true => Ok(export),
             false => Err(MetadataReadError::Unavailable),

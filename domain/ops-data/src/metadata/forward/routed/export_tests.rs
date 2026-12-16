@@ -173,12 +173,15 @@ fn raw_answer_routes() {
 
 #[test]
 fn foreign_answer_refused() {
-    // A holder's answer of another view or for another document is no answer to this export.
+    // A holder's answer of another view, for another document or with another document's graph
+    // is no answer to this export.
     let ExportMetadataResult::Full { record, jsonld } = export() else {
         unreachable!();
     };
     let mut other = record.clone();
     other.document_id = Ulid::from_parts(9, 9);
+    let mut regraphed = record.clone();
+    regraphed.graph_iri = MetadataRegistryRecord::graph_iri_for(Ulid::from_parts(9, 9));
     let answers = [
         ExportMetadataResult::Summary {
             record,
@@ -186,6 +189,10 @@ fn foreign_answer_refused() {
         },
         ExportMetadataResult::Full {
             record: other,
+            jsonld: jsonld.clone(),
+        },
+        ExportMetadataResult::Full {
+            record: regraphed,
             jsonld,
         },
     ];
