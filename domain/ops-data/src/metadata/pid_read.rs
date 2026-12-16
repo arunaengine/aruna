@@ -249,7 +249,10 @@ mod tests {
         let node = (caller.realm_id, Some(authority));
         let request = PersistentIdRequest::Status;
         let judged = LocalPidOperation::new(node, document_id, request, Some(caller.clone()));
-        assert_eq!(here.next(configured()), Ok(Next::Call(IoCall::child(judged))));
+        assert_eq!(
+            here.next(configured()),
+            Ok(Next::Call(IoCall::child(judged)))
+        );
         let hidden = Err::<PersistentIdOutcome, _>(MetadataApiError::Forbidden);
         let here_answer = here.next(IoResult::Child(ChildOutcome::new(hidden)));
         let mut there = ReadPidOperation::new(Some(other), caller, document_id);

@@ -594,7 +594,10 @@ mod tests {
         }
         let mut unread = operation(&fixture, false).cutoff_only();
         unread.first().unwrap();
-        assert!(unexpected(unread.next(IoResult::Done)), "the records are pending");
+        assert!(
+            unexpected(unread.next(IoResult::Done)),
+            "the records are pending"
+        );
 
         let mut status = operation(&fixture, false).status_only();
         status.first().unwrap();

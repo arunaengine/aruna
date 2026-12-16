@@ -581,7 +581,8 @@ async fn cutoff_ends_token() {
     let view = build_token_view(&token, &state, &context).await.unwrap();
     assert!(matches!(view.valid, Valid::True));
 
-    store_config(&context, realm_id, vec![user_cutoff(user_id, claims.iat + 1)]).await;
+    let cutoff = user_cutoff(user_id, claims.iat + 1);
+    store_config(&context, realm_id, vec![cutoff]).await;
     let view = build_token_view(&token, &state, &context).await.unwrap();
     assert!(!view.is_blacklisted);
     match view.valid {

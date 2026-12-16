@@ -1494,14 +1494,21 @@ mod tests {
         let refused = status_answer(mint_request(), Ok(true));
         assert_eq!(refused, Ok(Next::Done(unauthorized)));
         let hidden = status_answer(PersistentIdRequest::Status, Ok(true));
-        assert_eq!(hidden, forwarded_answer(Err(MetadataReadError::Unauthorized)));
+        assert_eq!(
+            hidden,
+            forwarded_answer(Err(MetadataReadError::Unauthorized))
+        );
         // A failed status read is the node's outage, never a refusal.
-        let failed = status_answer(mint_request(), Err(ArunaBearerError::RevocationUnavailable));
+        let down = Err(ArunaBearerError::RevocationUnavailable);
+        let failed = status_answer(mint_request(), down);
         let unavailable = MetadataTransportMessage::ForwardedWriteUnavailable;
         assert_eq!(failed, Ok(Next::Done(unavailable)));
         let mut server = sent_by(node(1), Some(bearer.clone()), mint_request());
         let any = ForwardedCallerOperation::for_token(node(1), realm(), Some(bearer));
-        assert_eq!(server.next(config_answer()), Ok(Next::Call(IoCall::child(any))));
+        assert_eq!(
+            server.next(config_answer()),
+            Ok(Next::Call(IoCall::child(any)))
+        );
     }
 
     #[test]
