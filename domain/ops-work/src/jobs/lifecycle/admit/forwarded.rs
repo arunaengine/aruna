@@ -852,23 +852,33 @@ mod tests {
         );
     }
 
-    // As the caller sees it through the asking node, a missing bucket and a bucket of another
-    // group refused here read exactly as the local refusal of a missing bucket, and the group's
-    // own table bucket as the local table refusal.
+    // Through the asking node, a missing bucket and one of another group refused by the owner
+    // check or by a device's resolution read as the local refusal of a missing bucket, and the
+    // group's own table bucket as the local table refusal.
     #[test]
     fn matches_local_answers() {
         use aruna_core::bucket_read::GetBucketError;
 
         let local = SubmitJobError::from(OutputAccessError::NotFound("lake".to_string()));
-        let foreign = Ok(bucket_of(ulid::Ulid::from_bytes([9; 16])));
-        for found in [Err(GetBucketError::NotFound), foreign] {
+        let checked = |missing: bool| {
+            let found = match missing {
+                true => Err(GetBucketError::NotFound),
+                false => Ok(bucket_of(ulid::Ulid::from_bytes([9; 16]))),
+            };
             let scope = (payload().group_id, node(1));
             let mut check = OutputAccessOperation::new(None, scope, "lake");
             check.first().expect("the bucket is read");
-            let checked = check
-                .next(child(found))
-                .expect_err("no bucket of the group");
-            let refused = owner_waiting().next(child(Err::<BucketInfo, _>(checked)));
+            check.next(child(found)).expect_err("no bucket of the group")
+        };
+        for missing in [true, false] {
+            let refused = owner_waiting().next(child(Err::<BucketInfo, _>(checked(missing))));
+            let refusal = refused.expect_err("the holder refuses");
+            assert_eq!(asked_answer(refusal), local);
+            // A device's output fails earlier, while the holder resolves the device's request.
+            let mut device = operation(Some(local_ingress()));
+            device.step = ForwardedStep::Device(Box::new(Family::new([4; 32]).config));
+            let resolved = SubmitJobError::from(checked(missing));
+            let refused = device.next(child(Err::<ResolvedInputs, _>(resolved)));
             let refusal = refused.expect_err("the holder refuses");
             assert_eq!(asked_answer(refusal), local);
         }
