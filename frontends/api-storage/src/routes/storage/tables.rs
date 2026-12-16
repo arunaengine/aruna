@@ -785,6 +785,8 @@ mod tests {
         write(&node.state, S3_BUCKET_KEYSPACE, "locked".into(), other).await;
         let locked = BucketEncryption {
             mode: EncryptionMode::VaultLocked,
+            bucket_id: Some(Ulid::from_bytes([30; 16])),
+            key_generation: 1,
             ..BucketEncryption::default()
         };
         let locked = locked.to_bytes().unwrap();
@@ -818,7 +820,11 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
             answers.push((status, body.unwrap()));
         }
-        assert_eq!(answers[0].0, StatusCode::NOT_FOUND);
+        // The answer of a missing workspace, not the one of a missing table.
+        let missing = ServerError::NotFound.into_response();
+        let status = missing.status();
+        let body = axum::body::to_bytes(missing.into_body(), usize::MAX).await;
+        assert_eq!(answers[0], (status, body.unwrap()));
         assert_eq!(answers[1], answers[0]);
     }
 }
