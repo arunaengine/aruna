@@ -101,6 +101,8 @@ pub struct AccountStatusOperation {
     /// The id of this run's audit row, minted when the run starts.
     audit_id: ulid::Ulid,
     writes: Writes,
+    /// The call this run waits for; an answer to any other call is refused.
+    pending: Pending,
 }
 
 /// Which writes a run makes, so a caller can run its own step between the cutoff and the status.
@@ -109,6 +111,15 @@ enum Writes {
     Both,
     Cutoff,
     Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Records,
+    Authorization,
+    Cutoff,
+    Update,
+    Audit,
 }
 
 impl Operation for AccountStatusOperation {
@@ -139,10 +150,12 @@ impl Operation for AccountStatusOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
-        match result {
-            IoResult::Values(values) if self.administrator.is_none() => self.authorize(values),
-            IoResult::Event(event) => self.answered(*event),
-            result => {
+        match self.pending {
+            Pending::Records => self.authorize(result.values()?),
+            Pending::Authorization | Pending::Cutoff | Pending::Update => {
+                self.answered(result.event()?)
+            }
+            Pending::Audit => {
                 result.done()?;
                 Ok(Next::Done(()))
             }
@@ -162,6 +175,7 @@ impl AccountStatusOperation {
             ids: IdMint::default(),
             audit_id: ulid::Ulid::nil(),
             writes: Writes::Both,
+            pending: Pending::Records,
         }
     }
 
@@ -232,6 +246,7 @@ impl AccountStatusOperation {
         let child = boxed_suboperation(check, |allowed| {
             Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed })
         });
+        self.pending = Pending::Authorization;
         Ok(Next::Call(IoCall::Child(child)))
     }
 
@@ -267,6 +282,7 @@ impl AccountStatusOperation {
                 result: result.map(|_| ()).map_err(|error| error.to_string()),
             })
         });
+        self.pending = Pending::Cutoff;
         Ok(Next::Call(IoCall::Child(child)))
     }
 
@@ -302,6 +318,7 @@ impl AccountStatusOperation {
                 result: result.map(|_| ()).map_err(|error| error.to_string()),
             })
         });
+        self.pending = Pending::Update;
         Ok(Next::Call(IoCall::Child(child)))
     }
 
@@ -323,16 +340,19 @@ impl AccountStatusOperation {
     /// A federated target has no local user row to commit the audit row with.
     fn finish(&mut self) -> Turn {
         let writes = self.audit_record().entries()?;
+        self.pending = Pending::Audit;
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
     fn answered(&mut self, event: Event) -> Turn {
         match event {
-            Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed }) => {
+            Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed })
+                if self.pending == Pending::Authorization =>
+            {
                 self.authorized(allowed)
             }
             Event::SubOperation(SubOperationEvent::TokenRevoked { result })
-                if self.writes != Writes::Status =>
+                if self.pending == Pending::Cutoff =>
             {
                 result.map_err(AccountStatusError::Cutoff)?;
                 match self.writes {
@@ -340,13 +360,15 @@ impl AccountStatusOperation {
                     Writes::Both | Writes::Status => self.mark(),
                 }
             }
-            Event::SubOperation(SubOperationEvent::UserUpdated { result }) => {
+            Event::SubOperation(SubOperationEvent::UserUpdated { result })
+                if self.pending == Pending::Update =>
+            {
                 result.map_err(AccountStatusError::Update)?;
                 Ok(Next::Done(()))
             }
             other => Err(AccountStatusError::UnexpectedEvent {
-                state: "AccountStatus".to_string(),
-                expected: "authorization, token revocation or user update result",
+                state: format!("AccountStatus {:?}", self.pending),
+                expected: "the result of the pending call",
                 got: other.label(),
             }),
         }
@@ -541,7 +563,7 @@ mod tests {
     #[test]
     fn split_runs_write() {
         // A cutoff-only run ends after the cutoff; a status-only run refuses a second cutoff
-        // and marks the account.
+        // and marks the account. A run refuses every answer to a call it is not waiting for.
         let fixture = fixture();
         let rows = || {
             records(
@@ -555,6 +577,24 @@ mod tests {
         cutoff.next(rows()).unwrap();
         assert!(is_child(cutoff.next(allowed())));
         assert_eq!(cutoff.next(revoked()), Ok(Next::Done(())));
+        let unexpected =
+            |turn: Turn| matches!(turn, Err(AccountStatusError::UnexpectedEvent { .. }));
+        for answer in [updated(), allowed(), IoResult::Done] {
+            let mut waiting = operation(&fixture, false).cutoff_only();
+            waiting.first().unwrap();
+            waiting.next(rows()).unwrap();
+            assert!(is_child(waiting.next(allowed())));
+            assert!(unexpected(waiting.next(answer)), "the cutoff is pending");
+        }
+        for answer in [IoResult::Done, updated(), revoked()] {
+            let mut early = operation(&fixture, false).cutoff_only();
+            early.first().unwrap();
+            early.next(rows()).unwrap();
+            assert!(unexpected(early.next(answer)), "the grant is pending");
+        }
+        let mut unread = operation(&fixture, false).cutoff_only();
+        unread.first().unwrap();
+        assert!(unexpected(unread.next(IoResult::Done)), "the records are pending");
 
         let mut status = operation(&fixture, false).status_only();
         status.first().unwrap();
