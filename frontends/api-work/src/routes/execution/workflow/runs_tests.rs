@@ -426,10 +426,17 @@ async fn hides_foreign_buckets() {
         }
         let (missing, foreign, own) = (&answers[0], &answers[1], &answers[2]);
         assert_eq!(missing.0, StatusCode::BAD_REQUEST, "{route}: {}", missing.1);
-        assert!(missing.1.contains("the output bucket does not exist"), "{route}");
+        assert!(
+            missing.1.contains("the output bucket does not exist"),
+            "{route}"
+        );
         assert_eq!(foreign, missing, "{route}");
         assert_eq!(own.0, StatusCode::CONFLICT, "{route}: {}", own.1);
-        assert!(own.1.contains("tables is a table bucket"), "{route}: {}", own.1);
+        assert!(
+            own.1.contains("tables is a table bucket"),
+            "{route}: {}",
+            own.1
+        );
         if !route.starts_with("/ga4gh") {
             assert_eq!(json_of(&own.1)["code"], "table_bucket");
         }

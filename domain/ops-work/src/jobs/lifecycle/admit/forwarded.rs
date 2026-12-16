@@ -773,7 +773,10 @@ mod tests {
         let owner = IoCall::child(OutputAccessOperation::new(None, scope, "work"));
         assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(owner)));
         let ForwardedStep::Owner(_, rest, bucket) = &admit.step else {
-            panic!("the outputs wait for their owner check, at {:?}", admit.step);
+            panic!(
+                "the outputs wait for their owner check, at {:?}",
+                admit.step
+            );
         };
         assert_eq!(bucket, "work");
         assert_eq!(rest, &VecDeque::from(["results".to_string()]));
@@ -793,7 +796,10 @@ mod tests {
         };
         let missing = || OutputAccessError::NotFound("lake".to_string());
         let reason = SubmitJobError::from(missing()).to_string();
-        assert_eq!(reason, "invalid workspace: s3://lake: output bucket not found");
+        assert_eq!(
+            reason,
+            "invalid workspace: s3://lake: output bucket not found"
+        );
         assert_eq!(
             waiting().next(child(Err::<BucketInfo, _>(missing()))),
             Err(SubmissionRefusal::Invalid { reason })
@@ -813,7 +819,11 @@ mod tests {
         let guard = IoCall::child(BucketGuardOperation::new("lake"));
         let answer = admit.next(child(Ok::<_, OutputAccessError>(owned)));
         assert_eq!(answer, Ok(Next::Call(guard)));
-        assert!(matches!(admit.step, ForwardedStep::Guard(..)), "{:?}", admit.step);
+        assert!(
+            matches!(admit.step, ForwardedStep::Guard(..)),
+            "{:?}",
+            admit.step
+        );
     }
 
     // A device holds no output bucket: the holder pins its outputs here and checks each write

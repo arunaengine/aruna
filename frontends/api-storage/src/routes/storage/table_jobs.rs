@@ -498,7 +498,13 @@ mod tests {
         };
         for bucket in ["lake", "tables"] {
             let value = row.to_bytes().unwrap();
-            write(&node.state, TABLE_BUCKET_KEYSPACE, bucket_key(bucket), value).await;
+            write(
+                &node.state,
+                TABLE_BUCKET_KEYSPACE,
+                bucket_key(bucket),
+                value,
+            )
+            .await;
         }
         let mut answers = Vec::new();
         for bucket in ["absent", "plain", "lake"] {
@@ -514,7 +520,10 @@ mod tests {
         let own = output_bucket(&node.state, &node.owner, node.group_id, "tables").await;
         let refused = own.expect_err("a table bucket");
         assert!(
-            matches!(refused, ServerError::Refused(StatusCode::CONFLICT, "table_bucket", _)),
+            matches!(
+                refused,
+                ServerError::Refused(StatusCode::CONFLICT, "table_bucket", _)
+            ),
             "{refused:?}"
         );
     }
