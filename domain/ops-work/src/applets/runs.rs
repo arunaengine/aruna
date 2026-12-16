@@ -719,6 +719,7 @@ mod tests {
                 outside_input: false,
                 visitor: Some("ab".into()),
             }),
+            session: None,
         };
         let r1 = Ulid::from_parts(10, 1);
         let r2 = Ulid::from_parts(20, 2);

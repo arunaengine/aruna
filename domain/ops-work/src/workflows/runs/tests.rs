@@ -1194,6 +1194,7 @@ pub(super) fn sample_run() -> WorkflowRunRecord {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     }
 }
 
@@ -3267,6 +3268,7 @@ fn keeps_empty_link() {
         limits: None,
         automation: None,
         applet: None,
+        session: None,
     };
     let info = || BucketInfo {
         group_id: aruna_core::types::GroupId::from_bytes([1; 16]),
@@ -3679,4 +3681,60 @@ fn preserves_task_command() {
     assert!(retried.command.is_empty());
     assert_eq!(retried.image, None);
     assert_eq!(retried.image_digest, None);
+}
+
+// A run keeps only the id and kind of its starter's session; a start without one keeps none.
+#[tokio::test]
+async fn start_keeps_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let runs = runs().await;
+    let mut portal = runs.fixture.alice.clone();
+    portal.session = Some(SessionRef {
+        sid: "portal-session".into(),
+        kind: SessionKind::Portal,
+        name: Some("Alice".into()),
+        via: Some(runs.fixture.stranger.user_id),
+    });
+    let request = runs.request(None, json!({"message": "Hola"}));
+    let started = runs.start(&portal, request).await.unwrap().record;
+    let kept = portal.session.as_ref().map(SessionRef::id_and_kind);
+    assert_eq!(started.session, kept);
+    assert_eq!(stored_run(&runs, started.run_id).await.session, kept);
+    assert_eq!(runs.started().await.session, None);
+}
+
+// Resume and repeat start the new run as their caller, restrictions included, so it keeps the
+// caller's session and never the one of the run it follows.
+#[tokio::test]
+async fn follow_takes_session() {
+    use super::control::{Follow, FollowRunOperation};
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let runs = runs().await;
+    let with = |kind: SessionKind, sid: &str| {
+        let mut auth = runs.fixture.alice.clone();
+        auth.session = Some(SessionRef {
+            sid: sid.into(),
+            kind,
+            name: None,
+            via: None,
+        });
+        auth
+    };
+    let api = with(SessionKind::Api, "api-session");
+    let portal = with(SessionKind::Portal, "portal-session");
+    let bare = runs.fixture.alice.clone();
+    for (follow, caller) in [(Follow::Resume, portal), (Follow::Repeat, bare)] {
+        let request = runs.request(None, json!({"message": "Hola"}));
+        let mut source = runs.start(&api, request).await.unwrap().record;
+        assert_eq!(source.session, api.session);
+        source.state = RunState::Failed;
+        let row = run_key(source.run_id).to_vec();
+        let context = &runs.fixture.context;
+        write(context, WORKFLOW_RUN_KEYSPACE, row, source.to_bytes().unwrap()).await;
+        let next = FollowRunOperation::new(&caller, runs.serving(), source.run_id, follow);
+        let next = drive(next, context).await.unwrap();
+        assert_eq!(next.session, caller.session, "{follow:?}");
+    }
 }

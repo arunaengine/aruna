@@ -14,7 +14,7 @@ use crate::id::NodeId;
 use crate::secrets::SecretName;
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::{CapturedInput, InputSelection};
-use crate::structs::identity::auth::PathRestriction;
+use crate::structs::identity::auth::{PathRestriction, SessionRef};
 use crate::structs::identity::realm::RealmId;
 use crate::types::{GroupId, Key};
 use crate::user::id::UserId;
@@ -98,6 +98,10 @@ pub struct WorkflowRunRecord {
     /// Direct applet start origin, when started by a visitor through an applet.
     #[serde(default)]
     pub applet: Option<AppletOrigin>,
+    /// The session of the caller that started the run, only its id and kind: the run reads,
+    /// writes and submits its tasks with it, as its creator did at the start.
+    #[serde(default)]
+    pub session: Option<SessionRef>,
 }
 
 impl WorkflowRunRecord {

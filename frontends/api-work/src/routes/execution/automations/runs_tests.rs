@@ -254,6 +254,7 @@ async fn runs_and_visitors() {
             depth: 0,
         }),
         applet: None,
+        session: None,
     };
     write_doc(
         &h.state.get_ctx(),

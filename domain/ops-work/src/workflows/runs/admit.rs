@@ -27,7 +27,7 @@ use aruna_core::structs::execution::workflow_run::{
     RunKeyRecord, RunLimits, RunOutput, RunState, WorkflowRunRecord, WorkflowRunSpec,
     WorkflowSecretBinding, WorkflowSecretScope, event_key, run_key, run_key_row,
 };
-use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::object_permission_path;
@@ -1092,6 +1092,7 @@ impl StartRunOperation {
             limits: self.limits,
             automation: self.automation.clone(),
             applet: self.applet.clone(),
+            session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
         };
         let key = request.idempotency_key.as_ref().map(|key| {
             let row = self.key_row(key);

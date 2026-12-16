@@ -172,6 +172,7 @@ pub(super) fn stub_run(run: &WorkflowRunRecord) -> WorkflowRunRecord {
         limits: run.limits,
         automation: run.automation.clone(),
         applet: run.applet.clone(),
+        session: None,
     }
 }
 
