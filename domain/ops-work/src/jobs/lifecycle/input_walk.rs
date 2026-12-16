@@ -66,13 +66,7 @@ impl InputCaller {
         if self.path_restrictions.is_none() {
             self.path_restrictions = auth.path_restrictions.clone();
         }
-        // Policies read only the id and kind; the name and the linked login stay off the job.
-        self.session = auth.session.as_ref().map(|session| SessionRef {
-            sid: session.sid.clone(),
-            kind: session.kind,
-            name: None,
-            via: None,
-        });
+        self.session = auth.session.as_ref().map(SessionRef::id_and_kind);
     }
 
     /// The check that the caller may read `key` like an S3 GET of it.

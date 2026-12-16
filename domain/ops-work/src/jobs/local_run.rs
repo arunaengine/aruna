@@ -357,14 +357,8 @@ impl LocalRunOperation {
         let config = &self.config;
         let mut spec = config.spec.clone();
         pin_outputs(&mut spec, config.node_id);
-        // Policies read only the id and kind; the name and the linked login stay off the job.
         let session = (self.writer.as_ref()).and_then(|writer| writer.auth.session.as_ref());
-        let session = session.map(|session| SessionRef {
-            sid: session.sid.clone(),
-            kind: session.kind,
-            name: None,
-            via: None,
-        });
+        let session = session.map(SessionRef::id_and_kind);
         let submit = SubmitExecutionOperation::new(ExecutionSubmission {
             spec,
             created_by: config.owner,
