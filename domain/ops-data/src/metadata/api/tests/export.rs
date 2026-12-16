@@ -6,6 +6,7 @@ use super::list::summary_request;
 use super::*;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::read_types::metadata_read_request;
+use crate::metadata::forward::routed::export::ExportWithinOperation;
 use crate::metadata::registry_cache::RegistryReadOperation;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
@@ -202,6 +203,13 @@ async fn raw_needs_copy() {
     let routed = ExportOperation::new(TEST_REALM_ID, raw_request(record.document_id)).routed();
     assert_eq!(
         drive(routed, &test.context).await,
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+    // A node's own part of a routed read and its answer to another node both run this wrapper.
+    let within =
+        ExportWithinOperation::new(TEST_REALM_ID, raw_request(record.document_id), u64::MAX);
+    assert_eq!(
+        drive(within, &test.context).await,
         Err(MetadataApiError::ServiceUnavailable)
     );
 }
