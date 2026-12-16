@@ -2020,6 +2020,44 @@ fn rewrite_journals_nothing() {
 }
 
 #[test]
+fn skips_run_area() {
+    // A job's replicated file in a run's internal area is no upload; the run's delivered file
+    // and an ordinary upload of any key are.
+    use aruna_core::structs::storage::origin::VersionOrigin;
+
+    let node = iroh::SecretKey::from_bytes(&[88; 32]).public();
+    let journaled = |key: &str, origin: VersionOrigin| {
+        let mut manifest = make_manifest(ReplicationItemKind::Materialized);
+        manifest.writer_auth_context = Some(manifest.auth_context.clone());
+        manifest.key = key.to_string();
+        manifest.version_origin = Some(origin);
+        let mut op = IncomingVersionOperation::new(
+            Ulid::from_parts(45, 45),
+            node,
+            RealmId::from_bytes([7u8; 32]),
+            manifest,
+        );
+        op.destination_group_id = Some(Ulid::from_parts(44, 44));
+        op.existing_blob_location = Some(make_location());
+        let turn = op.write_version();
+        written(&turn).iter().any(|row| row.0 == "event_journal")
+    };
+    let job = VersionOrigin::Job {
+        run_id: Ulid::from_parts(46, 46),
+        started_by: Some(test_user_id()),
+    };
+    let upload = VersionOrigin::Upload {
+        node_id: node,
+        device: None,
+        client: None,
+    };
+    let work = "hello/.uwe/runs/run/tasks/a/work/x.csv";
+    assert!(!journaled(work, job.clone()));
+    assert!(journaled("hello/x.csv", job));
+    assert!(journaled(work, upload));
+}
+
+#[test]
 fn indexes_noncurrent_version() {
     let mut manifest = make_manifest(ReplicationItemKind::Materialized);
     manifest.current_version = false;
