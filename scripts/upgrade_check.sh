@@ -222,9 +222,8 @@ HTTP_PORT="$(free_port)"
 P2P_PORT="$(free_port)"
 S3_PORT="$(free_port)"
 OPS_PORT="$(free_port)"
-# The node listens on every address of its container and publishes no port. The script calls it
-# at its address on the run network; the public URLs name the container loopback, where the last
-# `aruna-doctor info` asks it. The peer endpoint stays on that loopback.
+# The node publishes no port: the script calls it at its address on the run network. The public
+# URLs and the peer endpoint name the container loopback, where the last doctor run asks it.
 API=""
 S3=""
 OPS=""
