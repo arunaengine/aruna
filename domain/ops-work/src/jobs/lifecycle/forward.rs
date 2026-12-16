@@ -262,7 +262,10 @@ mod tests {
             request: Box::new(request),
             operation: operation.to_string(),
         };
-        assert_eq!(decode_message(&sent.frame).expect("frame decodes"), expected);
+        assert_eq!(
+            decode_message(&sent.frame).expect("frame decodes"),
+            expected
+        );
     }
 
     // An unreachable or unwilling holder leaves the next one to answer.

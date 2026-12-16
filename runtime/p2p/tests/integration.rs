@@ -656,7 +656,10 @@ async fn answer_export(
     let result = Ok(u64::try_from(body.len())?);
     let reply = encode_message(&MetadataTransportMessage::ForwardedExport { result })?;
     inbound.0.write_all(&[head[0]]).await?;
-    inbound.0.write_all(&u32::try_from(reply.len())?.to_be_bytes()).await?;
+    inbound
+        .0
+        .write_all(&u32::try_from(reply.len())?.to_be_bytes())
+        .await?;
     inbound.0.write_all(&reply).await?;
     // The asker stops reading at its bound, which may break this write.
     let _ = inbound.0.write_all(body).await;
