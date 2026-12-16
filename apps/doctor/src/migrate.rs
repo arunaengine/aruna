@@ -80,6 +80,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use ulid::Ulid;
 
+mod attempts;
 mod buckets;
 mod compute;
 pub(crate) mod cursor_repair;
@@ -98,6 +99,7 @@ mod pages;
 mod plugin_events;
 mod prune_index;
 mod quarantine;
+mod recipes;
 mod removals;
 mod session_refs;
 mod sessions;
@@ -134,13 +136,18 @@ pub struct MigrateOutput {
     /// launch of the alpha.134 layout or one that cannot be told apart from it. Their digests
     /// cannot be rewritten, so each family and its runs are deleted.
     pub old_families_deleted: usize,
-    /// Rows of those families and of their local job and execution records, by keyspace.
+    /// Rows of those families and of their local job and execution records, by keyspace, with the
+    /// layout 1 input pages no family here names, such as an ingress keeps for a holder.
     pub old_runs_deleted: BTreeMap<String, usize>,
     /// Run crate documents of the deleted runs; the documents and their status rows stay.
     pub run_crates_kept: usize,
     /// Deleted families with records that keep a finished prune tombstone and their aliases, so
     /// the submitter reads "pruned" until the tombstone expires.
     pub families_tombstoned: usize,
+    /// Attempts on outside executors whose jobs went with their families while they may still have
+    /// run or owed a cleanup; nothing adopts them. Without `--abandon-attempts` they stop the run
+    /// before it changes anything.
+    pub abandoned_attempts: Vec<String>,
     /// Derived projection rows dropped. The reader rebuilds a missing one from
     /// the immutable records, so clearing them needs no re-encode.
     pub projections_cleared: usize,
@@ -270,6 +277,9 @@ pub struct MigrateOutput {
     /// Plugin task rows whose request holds input grants from before the session, which gain none.
     pub task_rows_scanned: usize,
     pub task_rows_rewritten: usize,
+    /// Plugin recipe tasks dispatched or sent before an upgrade from before layout 2, whose job
+    /// families that upgrade deletes; each settles as unknown, so its install can start others.
+    pub tasks_settled: usize,
     /// Onboarding secrets read, and the expiry index rows written for those that had none.
     pub onboarding_secrets_scanned: usize,
     pub expiry_rows_written: usize,
@@ -287,10 +297,16 @@ fn counts(rows: impl Iterator<Item = (&'static str, usize)>) -> BTreeMap<&'stati
     counts
 }
 
-pub async fn migrate(database_path: String, sync_path: Option<String>) -> Result<(), CliError> {
+/// Migrates the stopped node's stores. `abandon` lets the run leave attempts on outside executors
+/// behind, which it otherwise refuses before any change.
+pub async fn migrate(
+    database_path: String,
+    sync_path: Option<String>,
+    abandon: bool,
+) -> Result<(), CliError> {
     let output = tokio::task::spawn_blocking({
         let database_path = database_path.clone();
-        move || migrate_stores(&database_path, sync_path.as_deref().map(Path::new))
+        move || migrate_stores(&database_path, sync_path.as_deref().map(Path::new), abandon)
     })
     .await
     .map_err(std::io::Error::other)?
@@ -321,12 +337,13 @@ fn check_output(output: &MigrateOutput) -> Result<(), CliError> {
 fn migrate_stores(
     database_path: &str,
     named: Option<&Path>,
+    abandon: bool,
 ) -> Result<MigrateOutput, ExplorerError> {
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
     node_layout::refuse_unidentified(&db)?;
-    run_steps(db, database_path, named)
+    run_steps(db, database_path, named, abandon)
 }
 
 /// Runs every step on the open node database `db` at `database_path` and on its sync store.
@@ -334,6 +351,7 @@ fn run_steps(
     db: OptimisticTxDatabase,
     database_path: &str,
     named: Option<&Path>,
+    abandon: bool,
 ) -> Result<MigrateOutput, ExplorerError> {
     let layout_before = node_layout::stored_layout(&db)?;
     node_layout::refuse_newer(layout_before)?;
@@ -434,15 +452,6 @@ fn run_steps(
         ),
     ];
     let mut removal = families::old_families(&specs, &evidence)?;
-    // Queued publishes gain their incarnation first, so every outbox step below reads them.
-    let mut unknown_rows = Vec::new();
-    let mut outbox_unknown = Vec::new();
-    let incarnations = trailing::missing_fields::<DocumentOutboxRecord>(
-        &db,
-        &outbox_rows,
-        trailing::OUTBOX,
-        &mut outbox_unknown,
-    )?;
     // Family keyspaces with the byte offset of the family in their keys.
     for (name, offset) in [
         (FAMILY_RECORD_KEYSPACE, 0),
@@ -456,6 +465,21 @@ fn run_steps(
     ] {
         removal.family_rows(&db, name, offset)?;
     }
+    // An attempt on an outside executor runs on without its node. Once its job goes nothing
+    // adopts or cleans it up, so it stops the run before any write unless it is left behind.
+    let abandoned_attempts = attempts::left_behind(&db, &job_rows, &removal)?;
+    if !abandon && !abandoned_attempts.is_empty() {
+        return Err(attempts::refusal(&abandoned_attempts));
+    }
+    // Queued publishes gain their incarnation first, so every outbox step below reads them.
+    let mut unknown_rows = Vec::new();
+    let mut outbox_unknown = Vec::new();
+    let incarnations = trailing::missing_fields::<DocumentOutboxRecord>(
+        &db,
+        &outbox_rows,
+        trailing::OUTBOX,
+        &mut outbox_unknown,
+    )?;
     let records = removal.rewrites::<JobRecordEnvelope, LegacyEnvelope>(
         &db,
         &record_rows,
@@ -468,6 +492,12 @@ fn run_steps(
             let rows = removal.rows.entry(INPUT_PAGE_KEYSPACE.to_string());
             rows.or_default().extend(owned);
         }
+    }
+    let removed_pages = removal.rows.get(INPUT_PAGE_KEYSPACE);
+    let stale = pages::stale_pages(&db, removed_pages, &mut unknown_rows)?;
+    if !stale.is_empty() {
+        let rows = removal.rows.entry(INPUT_PAGE_KEYSPACE.to_string());
+        rows.or_default().extend(stale);
     }
     let pending = removal.rewrites::<PendingRecord, LegacyPending>(
         &db,
@@ -732,6 +762,7 @@ fn run_steps(
     }
     let now_ms = aruna_clock::unix_timestamp_millis();
     let tombstones = removal.tombstones(now_ms)?;
+    let tasks = recipes::outstanding_tasks(&db, &work_rows, layout_before, now_ms)?;
 
     let mut txn = db.write_tx()?;
     for (keyspace, rows) in [
@@ -764,6 +795,7 @@ fn run_steps(
         (&staging_rows, &staged.rewrites.rows),
         (&owner_rows, &stale.owner_writes),
         (&cleanup_rows, &old_uploads.blob_deletes),
+        (&work_rows, &tasks),
     ]
     .into_iter()
     .chain(
@@ -928,6 +960,7 @@ fn run_steps(
         old_runs_deleted: removal.counts(),
         run_crates_kept: removal.run_crates,
         families_tombstoned: tombstones.len(),
+        abandoned_attempts,
         projections_cleared: projections.len(),
         realm_configs_scanned: configs.scanned,
         realm_configs_rewritten: configs.rows.len(),
@@ -1017,6 +1050,7 @@ fn run_steps(
         import_intents_rewritten: import_intents.rewritten,
         task_rows_scanned: task_rows.scanned,
         task_rows_rewritten: task_rows.rewritten,
+        tasks_settled: tasks.len(),
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
@@ -1483,13 +1517,23 @@ impl From<LegacyConflict> for ConflictRecord {
     }
 }
 
-/// The steps alone, for test databases that hold the rows of one step but no node identity.
+/// The steps alone, for test databases that hold the rows of one step but no node identity. They
+/// leave attempts on outside executors behind.
 #[cfg(test)]
 fn migrate_output(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
-    run_steps(db, database_path, None)
+    run_steps(db, database_path, None, true)
+}
+
+/// The steps alone, refusing to leave attempts on outside executors behind.
+#[cfg(test)]
+fn migrate_checked(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
+    let db = OptimisticTxDatabase::builder(Path::new(database_path))
+        .cache_size(aruna_core::persistence::CACHE_BYTES)
+        .open()?;
+    run_steps(db, database_path, None, false)
 }
 
 #[cfg(test)]
@@ -1834,18 +1878,18 @@ mod tests {
         let database = path.to_str().unwrap();
         node_state(&path);
         let named = temp.path().join("sync");
-        let error = migrate_stores(database, Some(named.as_path())).unwrap_err();
+        let error = migrate_stores(database, Some(named.as_path()), false).unwrap_err();
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert!(!named.exists(), "a refused run creates no store");
         std::fs::create_dir(&named).unwrap();
-        let error = migrate_stores(database, Some(named.as_path())).unwrap_err();
+        let error = migrate_stores(database, Some(named.as_path()), false).unwrap_err();
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert_eq!(std::fs::read_dir(&named).unwrap().count(), 0);
         assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
 
         // The store at the named folder is migrated; the default folder is not looked at.
         drop(irokle::FjallStorage::open(&named).unwrap());
-        let output = migrate_stores(database, Some(named.as_path())).unwrap();
+        let output = migrate_stores(database, Some(named.as_path()), false).unwrap();
         assert_eq!(output.sync_path, Some(named.display().to_string()));
         assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
         assert!(!path.join("document-sync").exists());
@@ -1945,7 +1989,7 @@ mod tests {
         let named = temp.path().join("sync");
         drop(irokle::FjallStorage::open(&named).unwrap());
 
-        let error = migrate_stores(database, None).unwrap_err();
+        let error = migrate_stores(database, None, false).unwrap_err();
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert!(
             !path.join("document-sync").exists(),
@@ -1953,7 +1997,7 @@ mod tests {
         );
         assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
 
-        let output = migrate_stores(database, Some(named.as_path())).unwrap();
+        let output = migrate_stores(database, Some(named.as_path()), false).unwrap();
         assert_eq!(output.sync_path, Some(named.display().to_string()));
         assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
     }
@@ -1970,7 +2014,7 @@ mod tests {
         let path = temp.path().join("db");
         joining_node(&path, OnboardingPhase::CoreDocumentsFetched);
 
-        let error = migrate_stores(path.to_str().unwrap(), None).unwrap_err();
+        let error = migrate_stores(path.to_str().unwrap(), None, false).unwrap_err();
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert!(
@@ -1990,7 +2034,7 @@ mod tests {
         let path = temp.path().join("db");
         joining_node(&path, OnboardingPhase::Bootstrapped);
 
-        let output = migrate_stores(path.to_str().unwrap(), None).unwrap();
+        let output = migrate_stores(path.to_str().unwrap(), None, false).unwrap();
 
         assert_eq!(output.sync_path, None);
         assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
@@ -2010,7 +2054,8 @@ mod tests {
         let other = temp.path().join("store");
         write(&other, "graphs", vec![(b"graph", vec![1, 2, 3])]);
 
-        let error = migrate_stores(path.to_str().unwrap(), Some(other.as_path())).unwrap_err();
+        let named = Some(other.as_path());
+        let error = migrate_stores(path.to_str().unwrap(), named, false).unwrap_err();
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         let names: Vec<String> = {

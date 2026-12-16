@@ -80,6 +80,16 @@ type StagingJob = LegacyJob<ExportRoCrateSpec, ExportRoCrateResult>;
 /// A record of alpha.134: a staging job, progress and captured inputs in their older shapes.
 type InputJob = LegacyJob<ExportRoCrateSpec, ExportRoCrateResult, LegacyProgress, LegacyInput>;
 
+/// A stored job record read into the current shape from any layout this step rewrites.
+pub(super) fn any_record(value: &[u8]) -> Option<JobRecord> {
+    if round_trips::<JobRecord>(value) {
+        return JobRecord::from_bytes(value).ok();
+    }
+    session_refs::decode::<JobRecord>(value, session_refs::LAYOUT_ONE)
+        .ok()
+        .or_else(|| upgraded(value))
+}
+
 /// The current record of an older row; every byte of the row must be used.
 fn upgraded(value: &[u8]) -> Option<JobRecord> {
     if let Some(record) = super::compute::old_job(value) {

@@ -139,6 +139,10 @@ pub enum Commands {
         /// Document sync store; defaults to `<database_path>/document-sync`.
         #[arg(long)]
         sync_path: Option<String>,
+        /// Go on although attempts on outside executors would be left without an owner; without
+        /// it the run lists them and stops before it changes anything.
+        #[arg(long)]
+        abandon_attempts: bool,
     },
 }
 

@@ -68,11 +68,16 @@ impl From<ConversionError> for PageError {
 
 impl InputPage {
     pub fn digest(&self) -> Result<[u8; 32], ConversionError> {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(PAGE_DIGEST_DOMAIN);
-        hasher.update(&postcard::to_allocvec(self)?);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(encoded_digest(&postcard::to_allocvec(self)?))
     }
+}
+
+/// The digest of a page's encoded bytes, which its storage key and the page before it name.
+pub fn encoded_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PAGE_DIGEST_DOMAIN);
+    hasher.update(bytes);
+    *hasher.finalize().as_bytes()
 }
 
 /// Whether `entries` would push a record past its inline budget.

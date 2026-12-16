@@ -171,6 +171,15 @@ where
     }
 }
 
+/// Whether `value` reads as a family record of layout 1, of a later alpha.206 spec layout or of
+/// alpha.206 itself, followed by the `Tail` its keyspace stores.
+pub(super) fn known_record<Tail: Serialize + DeserializeOwned>(value: &[u8]) -> bool {
+    old_spec_envelope::<Tail>(value).is_some()
+        || exact::<(Envelope, Tail)>(value).is_some()
+        || session_refs::decode::<(Envelope, Tail)>(value, UNNAMED).is_ok()
+        || session_refs::decode::<(Envelope, Tail)>(value, UNNAMED_PRE_GPU).is_ok()
+}
+
 /// Physical job and execution an alpha.206 receipt names on this node.
 pub(super) fn receipt_jobs(value: &[u8]) -> Option<(JobId, Ulid)> {
     match exact::<Envelope>(value)?.record {

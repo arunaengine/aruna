@@ -318,7 +318,7 @@ mod tests {
         let before = all_rows(&path);
         let names = keyspace_names(&path);
 
-        let error = migrate_stores(path.to_str().unwrap(), None).unwrap_err();
+        let error = migrate_stores(path.to_str().unwrap(), None, false).unwrap_err();
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert_eq!(all_rows(&path), before);
