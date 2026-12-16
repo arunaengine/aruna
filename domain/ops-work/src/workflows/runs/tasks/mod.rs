@@ -592,13 +592,7 @@ impl RunTaskOperation {
                 self.step = TaskStep::Queued;
                 return Ok(Next::Call(IoCall::Delay(delay.min(QUOTA_DELAY_CAP))));
             }
-            Err(
-                error @ (SubmitJobError::InvalidWorkspace(_)
-                | SubmitJobError::AuthorityDenied
-                | SubmitJobError::InputDenied(_)
-                | SubmitJobError::OutputDenied(_)),
-            ) => return self.refuse(error.to_string(), false),
-            Err(error) => return self.refuse(error.to_string(), true),
+            Err(error) => return self.refuse(error.to_string(), retryable_refusal(&error)),
         };
         let mut task = self.record(RunState::Queued);
         task.child_job_id = Some(job_id);
@@ -617,6 +611,9 @@ impl RunTaskOperation {
                 warn!(run = %self.run.run_id, task = %self.request.name, limit, "waiting for local slot");
                 self.step = TaskStep::Queued;
                 return Ok(Next::Call(IoCall::Delay(delay.min(QUOTA_DELAY_CAP))));
+            }
+            Err(LocalExecutionError::Submit(error)) => {
+                return self.refuse(error.to_string(), retryable_refusal(&error));
             }
             Err(
                 error @ (LocalExecutionError::NotADevice
@@ -1131,6 +1128,37 @@ impl ChildSummary {
             failed: record.state == JobState::Failed,
             error: (record.last_error.as_ref()).map(|error| error.message.clone()),
         }
+    }
+}
+
+/// Whether a refused child submission may pass when the coordinator tries the task again. The
+/// realm and the local path share it after each adopts a plan conflict or waits out its limit.
+fn retryable_refusal(error: &SubmitJobError) -> bool {
+    match error {
+        SubmitJobError::InvalidWorkspace(_)
+        | SubmitJobError::AuthorityDenied
+        | SubmitJobError::InputDenied(_)
+        | SubmitJobError::OutputDenied(_) => false,
+        SubmitJobError::GroupWrite(_)
+        | SubmitJobError::Storage(_)
+        | SubmitJobError::Conversion(_)
+        | SubmitJobError::ClockHealth(_)
+        | SubmitJobError::PlacementUnavailable(_)
+        | SubmitJobError::RunsOff
+        | SubmitJobError::TableBucket(_)
+        | SubmitJobError::DocumentMissing
+        | SubmitJobError::JobPlanConflict { .. }
+        | SubmitJobError::TooManyOutputs { .. }
+        | SubmitJobError::QuotaDenied(_)
+        | SubmitJobError::Composition(_)
+        | SubmitJobError::ActiveJobLimit { .. }
+        | SubmitJobError::Upload(_)
+        | SubmitJobError::ImportMissing
+        | SubmitJobError::ImportRunning
+        | SubmitJobError::SourceMissing
+        | SubmitJobError::SourceRunning
+        | SubmitJobError::UnexpectedEvent(_)
+        | SubmitJobError::RangeMoving(_) => true,
     }
 }
 

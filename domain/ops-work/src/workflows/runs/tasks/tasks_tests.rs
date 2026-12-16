@@ -364,57 +364,186 @@ fn reports_failed_child() {
     );
 }
 
-// A child refused because the run may not write its output bucket fails for good and names the
-// bucket; an unknown bucket and a persistent id refusal keep their own text.
+/// What a task does with a refused child submission.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Adopt,
+    Wait,
+    Retry,
+    Final,
+}
+
+/// Hands one refused child submission to a task on the realm or the local path.
+fn refused_step(local_only: bool, refusal: SubmitJobError) -> TaskStep {
+    let mut run = sample_run();
+    run.local_only = local_only;
+    let mut task = RunTaskOperation::new(run, ingress(), Box::new(start_task()));
+    task.step = TaskStep::Submit;
+    let refused = if local_only {
+        child(Err::<SubmitJobResult, _>(LocalExecutionError::Submit(
+            refusal,
+        )))
+    } else {
+        child(Err::<AcceptedSubmission, _>(refusal))
+    };
+    task.next(refused).expect("the refusal is handled");
+    task.step
+}
+
+// On both paths a denied output write, an unknown bucket and a persistent id refusal fail for good
+// with their own text, and an output check that could not run is tried again.
 #[test]
 fn names_output_refusals() {
     use crate::jobs::output_access::OutputAccessError;
     use aruna_ops_identity::auth::error::AuthorizeError;
 
-    let denied = || {
-        SubmitJobError::from(OutputAccessError::Denied {
-            bucket: "results".into(),
-            path: "/realm/g/group/data/node/results".into(),
-            source: AuthorizeError::PermissionDenied,
+    let path = "/realm/g/group/data/node/results";
+    let unchecked = || {
+        SubmitJobError::from(OutputAccessError::Check {
+            path: path.into(),
+            source: AuthorizeError::CheckFailed("unread".into()),
         })
     };
-    let missing = SubmitJobError::from(OutputAccessError::NotFound("results".into()));
-    let cases = [
-        (denied(), "s3://results: output write denied"),
-        (
-            missing,
-            "invalid workspace: s3://results: output bucket not found",
-        ),
-        (
-            SubmitJobError::AuthorityDenied,
-            "persistent id submission is not authorized",
-        ),
-    ];
-    for (refusal, text) in cases {
-        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
-        task.step = TaskStep::Submit;
-        let refused = child(Err::<AcceptedSubmission, _>(refusal));
-        task.next(refused).expect("the refusal is recorded");
-        let TaskStep::Finished(ref finished) = task.step else {
-            panic!("expected a finished task, got {:?}", task.step);
-        };
-        assert_eq!(finished.error.as_deref(), Some(text));
-        assert!(!finished.retryable, "{text}");
-    }
+    for local_only in [false, true] {
+        let denied = SubmitJobError::from(OutputAccessError::Denied {
+            bucket: "results".into(),
+            path: path.into(),
+            source: AuthorizeError::PermissionDenied,
+        });
+        let missing = SubmitJobError::from(OutputAccessError::NotFound("results".into()));
+        let cases = [
+            (denied, "s3://results: output write denied"),
+            (
+                missing,
+                "invalid workspace: s3://results: output bucket not found",
+            ),
+            (
+                SubmitJobError::AuthorityDenied,
+                "persistent id submission is not authorized",
+            ),
+        ];
+        for (refusal, text) in cases {
+            let TaskStep::Finished(finished) = refused_step(local_only, refusal) else {
+                panic!("{text}: expected a finished task");
+            };
+            assert_eq!(finished.error.as_deref(), Some(text));
+            assert!(!finished.retryable, "{text}, local {local_only}");
+        }
 
-    // A run whose tasks stay on its own node gets the same text from the local run.
-    let mut run = sample_run();
-    run.local_only = true;
-    let mut task = RunTaskOperation::new(run, ingress(), Box::new(start_task()));
-    task.step = TaskStep::Submit;
-    let refused = LocalExecutionError::Submit(denied());
-    let refused = child(Err::<SubmitJobResult, _>(refused));
-    task.next(refused).expect("the refusal is recorded");
-    let TaskStep::Finished(ref finished) = task.step else {
-        panic!("expected a finished task, got {:?}", task.step);
+        let TaskStep::Finished(finished) = refused_step(local_only, unchecked()) else {
+            panic!("an unchecked write ends the attempt");
+        };
+        assert_eq!(finished.error, Some(unchecked().to_string()));
+        assert!(finished.retryable, "an unchecked write is retried");
+    }
+}
+
+// Each child refusal has one class on both paths. Only the realm path waits out a quota and only
+// the local path its run limit; a plan conflict adopts the child that holds the key.
+#[test]
+fn classifies_submit_refusals() {
+    use Outcome::{Adopt, Final, Retry, Wait};
+    use aruna_core::compute::quota::{QuotaDenied, QuotaDimension, QuotaScope};
+    use aruna_core::errors::{ConversionError, StorageError};
+    use aruna_core::job_request::UploadClaimError;
+    use aruna_core::structs::execution::job::input::CompositionError;
+    use aruna_core::structs::identity::group_delete::GroupWriteError;
+    use aruna_core::structured_id::clock_health::ClockHealthError;
+
+    let quota = QuotaDenied {
+        scope: QuotaScope::Group,
+        dimension: QuotaDimension::Jobs,
+        observed: 4,
+        requested: 1,
+        limit: 4,
     };
-    assert_eq!(
-        finished.error.as_deref(),
-        Some("s3://results: output write denied")
-    );
+    let refusals = || {
+        let existing_job_id = JobId::from_bytes([9; 16]);
+        let clock = ClockHealthError::TimestampOverflow { timestamp_ms: 1 };
+        let composition = CompositionError::KeyConflict("reads".into());
+        [
+            (
+                SubmitJobError::GroupWrite(GroupWriteError::Frozen),
+                Retry,
+                Retry,
+            ),
+            (
+                SubmitJobError::Storage(StorageError::TransactionConflict),
+                Retry,
+                Retry,
+            ),
+            (
+                SubmitJobError::Conversion(ConversionError::InvalidUserId),
+                Retry,
+                Retry,
+            ),
+            (SubmitJobError::ClockHealth(clock), Retry, Retry),
+            (
+                SubmitJobError::PlacementUnavailable("busy".into()),
+                Retry,
+                Retry,
+            ),
+            (SubmitJobError::RunsOff, Retry, Retry),
+            (SubmitJobError::TableBucket("tables".into()), Retry, Retry),
+            (SubmitJobError::DocumentMissing, Retry, Retry),
+            (SubmitJobError::AuthorityDenied, Final, Final),
+            (
+                SubmitJobError::InputDenied("s3://reads".into()),
+                Final,
+                Final,
+            ),
+            (
+                SubmitJobError::OutputDenied("s3://results".into()),
+                Final,
+                Final,
+            ),
+            (
+                SubmitJobError::JobPlanConflict { existing_job_id },
+                Adopt,
+                Adopt,
+            ),
+            (
+                SubmitJobError::InvalidWorkspace("no bucket".into()),
+                Final,
+                Final,
+            ),
+            (SubmitJobError::TooManyOutputs { limit: 1 }, Retry, Retry),
+            (SubmitJobError::QuotaDenied(quota), Wait, Retry),
+            (SubmitJobError::Composition(composition), Retry, Retry),
+            (SubmitJobError::ActiveJobLimit { limit: 1 }, Retry, Wait),
+            (
+                SubmitJobError::Upload(UploadClaimError::NotFound),
+                Retry,
+                Retry,
+            ),
+            (SubmitJobError::ImportMissing, Retry, Retry),
+            (SubmitJobError::ImportRunning, Retry, Retry),
+            (SubmitJobError::SourceMissing, Retry, Retry),
+            (SubmitJobError::SourceRunning, Retry, Retry),
+            (
+                SubmitJobError::UnexpectedEvent("event".into()),
+                Retry,
+                Retry,
+            ),
+            (
+                SubmitJobError::RangeMoving(Ulid::from_bytes([2; 16])),
+                Retry,
+                Retry,
+            ),
+        ]
+    };
+    for local_only in [false, true] {
+        for (refusal, realm, local) in refusals() {
+            let label = format!("{refusal:?}, local {local_only}");
+            let outcome = match refused_step(local_only, refusal) {
+                TaskStep::Adopted(_) => Adopt,
+                TaskStep::Queued => Wait,
+                TaskStep::Finished(finished) if finished.retryable => Retry,
+                TaskStep::Finished(_) => Final,
+                other => panic!("{label}: unexpected step {other:?}"),
+            };
+            let expected = if local_only { local } else { realm };
+            assert_eq!(outcome, expected, "{label}");
+        }
+    }
 }
