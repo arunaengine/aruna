@@ -481,6 +481,7 @@ async fn capture_outputs(
         run: RunIdentity::new(spec, record, realm_id, node_id),
         routing: node_routing(&driver),
         until_stop: true,
+        restrictions: None,
     });
     let token = record
         .claim
