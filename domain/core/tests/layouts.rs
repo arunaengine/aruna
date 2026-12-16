@@ -540,8 +540,8 @@ fn metadata_rows() -> Vec<Sample> {
 fn job_rows() -> Vec<Sample> {
     use aruna_core::keyspaces::{FAMILY_RECORD_KEYSPACE, JOB_KEYSPACE};
     use aruna_core::structs::execution::job::family::{
-        EffectiveResources, JobAdmissionRecord, JobFamilyRecord, JobRecordEnvelope,
-        JobRetryPolicy, LogicalJobSpec, SubmissionId,
+        EffectiveResources, JobAdmissionRecord, JobFamilyRecord, JobRecordEnvelope, JobRetryPolicy,
+        LogicalJobSpec, SubmissionId,
     };
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::execution::job::input::{

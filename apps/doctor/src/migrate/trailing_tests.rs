@@ -1017,7 +1017,10 @@ fn upgrades_feature_records() {
 /// An input that `holder` granted, and the encoded grant inside it.
 fn granted_input(
     holder: &iroh::SecretKey,
-) -> (aruna_core::structs::execution::job::input::CapturedInput, Vec<u8>) {
+) -> (
+    aruna_core::structs::execution::job::input::CapturedInput,
+    Vec<u8>,
+) {
     use aruna_core::structs::execution::job::family::SubmissionId;
     use aruna_core::structs::execution::job::input::{CapturedInput, InputContent};
     use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};

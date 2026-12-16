@@ -789,6 +789,9 @@ mod tests {
             panic!("a spec is signed");
         };
         assert_eq!(spec.session, Some(session));
-        assert!(spec.verify_digest().is_ok(), "the digest covers the session");
+        assert!(
+            spec.verify_digest().is_ok(),
+            "the digest covers the session"
+        );
     }
 }

@@ -804,7 +804,10 @@ mod tests {
         let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope.clone());
         assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
         assert_eq!(scope.caller.session, portal.session);
-        assert_eq!(submit.session, portal.session, "the admitted spec keeps the session");
+        assert_eq!(
+            submit.session, portal.session,
+            "the admitted spec keeps the session"
+        );
 
         let [input] = submit.submission.spec.inputs.as_slice() else {
             panic!("one staged source");
