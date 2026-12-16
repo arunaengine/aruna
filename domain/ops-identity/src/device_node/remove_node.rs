@@ -23,6 +23,7 @@ use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group_delete::MembershipFence;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::{Key, KeySpace, Value};
+use aruna_core::user::id::UserId;
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -42,6 +43,8 @@ use aruna_core::placement::target_placement_ref;
 pub enum DeviceEvictionScope {
     Owner,
     RealmAdmin,
+    /// An eviction granted for this owner; it reaches a device only while the owner holds it.
+    OwnedBy(UserId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -310,6 +313,7 @@ impl RemoveNodeOperation {
                         node.kind.owner() == Some(self.config.actor.user_id)
                     }
                     DeviceEvictionScope::RealmAdmin => node.kind.owner().is_some(),
+                    DeviceEvictionScope::OwnedBy(owner) => node.kind.owner() == Some(owner),
                 }
         }) {
             return Err(RemoveNodeError::DeviceNotFound {
@@ -406,7 +410,6 @@ mod tests {
     use aruna_core::operation::SubOperation;
     use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
     use aruna_core::task::{TaskEvent, TaskKey};
-    use aruna_core::user::id::UserId;
     use aruna_runner::driver::{DriverContext, drive};
     use std::time::Duration;
 
@@ -502,13 +505,13 @@ mod tests {
         rows
     }
 
-    /// The admin's removal of device 2, which redeemed `enrollments`, as the eviction runs it: a
-    /// child that reruns a lost conflict, beside the removal that names each attempt's calls.
+    /// The eviction's removal of the actor's device 2, which redeemed `enrollments`: a child that
+    /// reruns a lost conflict, beside the removal that names each attempt's calls.
     fn retried(
         actor: &Actor,
         enrollments: &[Ulid],
     ) -> (Box<dyn SubOperation>, RemoveNodeOperation) {
-        let mut config = removal(actor, DeviceEvictionScope::RealmAdmin);
+        let mut config = removal(actor, DeviceEvictionScope::OwnedBy(actor.user_id));
         config.enrollments = enrollments.to_vec();
         let operation = RemoveNodeOperation::new(config);
         let IoCall::Child(child) = IoCall::retry(operation.clone(), node(2).as_bytes()) else {
@@ -782,7 +785,7 @@ mod tests {
     }
 
     // The rerun judges its own reads: a group deletion pending since the lost run, a publisher
-    // found since, or a device already gone refuses it before any write.
+    // found since, or a device already gone or moved to another owner refuses it before any write.
     #[test]
     fn rerun_checks_again() {
         let realm_id = RealmId::from_bytes([6u8; 32]);
@@ -791,6 +794,8 @@ mod tests {
         let mut gone = document.clone();
         gone.nodes
             .retain(|entry| entry.node_id != node(2).to_string());
+        let other = UserId::local(Ulid::from_bytes([9u8; 16]), realm_id);
+        let moved = realm_with_device(realm_id, &actor, other);
         let mut fence = MembershipFence::default();
         fence.pending.insert(Ulid::from_bytes([8u8; 16]));
         let (_, _, fence) = fence.entry(realm_id).unwrap();
@@ -811,7 +816,7 @@ mod tests {
             })
         };
         let publisher = (Key::from(vec![1]), Value::from(vec![2]));
-        let found = read_answer(operation.secret_reads(), secrets());
+        let found = || read_answer(operation.secret_reads(), secrets());
         let refusals = [
             (
                 vec![rows(&document, Some(fence))],
@@ -822,7 +827,11 @@ mod tests {
                 RemoveNodeError::PublisherRemoval,
             ),
             (
-                vec![rows(&gone, None), page(Vec::new()), found],
+                vec![rows(&gone, None), page(Vec::new()), found()],
+                RemoveNodeError::DeviceNotFound { node_id: node(2) },
+            ),
+            (
+                vec![rows(&moved, None), page(Vec::new()), found()],
                 RemoveNodeError::DeviceNotFound { node_id: node(2) },
             ),
         ];

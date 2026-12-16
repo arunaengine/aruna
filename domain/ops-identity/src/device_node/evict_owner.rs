@@ -186,7 +186,7 @@ impl EvictOwnerOperation {
         let removal = RemoveNodeOperation::new(RemoveNodeConfig {
             actor: self.actor.clone(),
             node_id,
-            scope: DeviceEvictionScope::RealmAdmin,
+            scope: DeviceEvictionScope::OwnedBy(self.owner),
             enrollments,
         });
         // Inbound config changes write the rows the removal reads, so a lost commit reruns it.
@@ -195,7 +195,8 @@ impl EvictOwnerOperation {
 
     fn removed(&mut self, result: IoResult, index: usize) -> Turn {
         match result.child::<RealmConfigDocument, RemoveNodeError>()? {
-            // Another eviction may have removed it since the config was read.
+            // Another eviction may have removed it, or a merge moved it to another owner, since
+            // the config was read.
             Ok(_) | Err(RemoveNodeError::DeviceNotFound { .. }) => self.remove(index + 1),
             Err(error) => Err(error.into()),
         }
@@ -390,7 +391,7 @@ mod tests {
         let removal = RemoveNodeOperation::new(RemoveNodeConfig {
             actor: actor(node(1)),
             node_id: device,
-            scope: DeviceEvictionScope::RealmAdmin,
+            scope: DeviceEvictionScope::OwnedBy(user(2)),
             enrollments: seeds
                 .iter()
                 .map(|&seed| Ulid::from_bytes([seed; 16]))
