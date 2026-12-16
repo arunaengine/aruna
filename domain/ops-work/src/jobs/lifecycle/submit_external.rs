@@ -47,6 +47,10 @@ use aruna_core::job_request::{
 use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
+/// The key namespace of workflow task children. Only a workflow task submits a key in it, so no
+/// caller's request is ever adopted as a task's child.
+pub const WORKFLOW_KEY_PREFIX: &str = "workflow-task/";
+
 /// This node as a submission sees it: its identity, its clock and its fresh heartbeats.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IngressNode {
@@ -167,6 +171,14 @@ impl Operation for SubmitExternalOperation {
     }
 
     fn first(&mut self) -> SubmitNext {
+        if let SubmissionScope::Keyed(key) = &self.submission.scope
+            && key.starts_with(WORKFLOW_KEY_PREFIX)
+            && !self.local_family
+        {
+            return Err(SubmitJobError::InvalidWorkspace(format!(
+                "the idempotency key prefix `{WORKFLOW_KEY_PREFIX}` is reserved for workflow tasks"
+            )));
+        }
         let submission = &mut self.submission;
         let bucket = submission.workspace_bucket.clone();
         let mode = submission.workspace_mode;
@@ -981,6 +993,30 @@ mod tests {
         // A node that holds no family shard keeps the key and forwards as before.
         let variants = key_variants(&config, user(), "k");
         assert_eq!(held_key(&config, node(9), &variants), None);
+    }
+
+    // A caller's key in the workflow task namespace is refused before anything is read, so no
+    // request is adopted as a task's child; the task's own submission and other keys pass.
+    #[test]
+    fn reserves_workflow_keys() {
+        let keyed = |key: &str| ExternalSubmission {
+            scope: SubmissionScope::Keyed(key.to_string()),
+            ..submission(None)
+        };
+        let reserved = format!("{WORKFLOW_KEY_PREFIX}run/task/1/1");
+        for key in [reserved.clone(), format!("{reserved}/3")] {
+            let mut submit = SubmitExternalOperation::new(keyed(&key), Some(local_ingress()));
+            assert!(matches!(
+                submit.first(),
+                Err(SubmitJobError::InvalidWorkspace(_))
+            ));
+        }
+        let mut task = SubmitExternalOperation::new(keyed(&reserved), Some(local_ingress()))
+            .local_family(true);
+        calls_child(task.first());
+        let own = keyed("runs/workflow-task/1");
+        let mut own = SubmitExternalOperation::new(own, Some(local_ingress()));
+        calls_child(own.first());
     }
 
     // A replay after a placement change keeps the variant of its first admission, where a fresh
