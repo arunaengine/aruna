@@ -62,6 +62,11 @@ unreadable one because both answer 404.
   `raw` view returns the displayed revision with the last event merged into it, the projection
   state (`pending`, `materialized` or `failed`) and digests, so it stays readable while a recently
   accepted write is still being projected.
+- A document created from fields (`name`, `description`, `date_published`) has no stored RO-Crate
+  revision until its first replacement or merged edit. Until then its `raw` view returns the
+  projected crate that `full` returns, with `projection_state` `materialized` and
+  `winning_event_id` and `projected_event_id` naming the event the graph reflects; like the
+  projected views it answers 503 while that graph is not materialized.
 - Metadata graphs merge as OR-Sets and only a valid crate is displayed: when the merged graph fails
   Profile validation the displayed revision stays at the last valid render and the `raw` view also
   carries `merged` with the invalid render and its finding count, which is what an editor opens.
@@ -76,7 +81,7 @@ unreadable one because both answer 404.
 truncated."#,
     params(
         ("document_id" = String, Path, description = "Metadata document id, a structured document ULID as returned by create or list"),
-        ("view" = Option<MetadataRoCrateView>, Query, description = "Export view, default full: full for the whole projected crate, summary for the root entity, page for a window over root-linked data entities, raw for the last accepted revision"),
+        ("view" = Option<MetadataRoCrateView>, Query, description = "Export view, default full: full for the whole projected crate, summary for the root entity, page for a window over root-linked data entities, raw for the last accepted revision, or the projected crate of a document that has no stored revision yet"),
         ("limit" = Option<usize>, Query, description = "Maximum number of root-linked data entities for page view. Default 100, clamped to 1..1000. Ignored by the other views"),
         ("offset" = Option<usize>, Query, description = "Offset cursor for page view: number of root-linked data entities to skip. Mutually exclusive with after, and sending both is rejected with 400"),
         ("after" = Option<String>, Query, description = "Entity id cursor for page view: continue after this data entity id, taken from a previous response's next_cursor. Mutually exclusive with offset"),
@@ -85,7 +90,7 @@ truncated."#,
     responses(
         (
             status = 200,
-            description = "RO-Crate export in the requested view: a projected rocrate object, or the stored revision for the raw view; a projected view negotiated as `application/ld+json` is the bare crate",
+            description = "RO-Crate export in the requested view: a projected rocrate object, or for the raw view the stored revision, or the projected crate while a document created from fields has none; a projected view negotiated as `application/ld+json` is the bare crate",
             content(
                 (MetadataRoCrateResponse = "application/json", examples(
                     (
@@ -184,6 +189,36 @@ truncated."#,
                                 "dataset_digest": "0b1c2d3e4f5a69788796a5b4c3d2e1f00b1c2d3e4f5a69788796a5b4c3d2e1f0"
                             })
                         )
+                    ),
+                    (
+                        "RawProjectedCrate" = (
+                            summary = "Raw view of a document created from fields, before its first replacement",
+                            value = json!({
+                                "raw": {
+                                    "@context": "https://w3id.org/ro/crate/1.2/context",
+                                    "@graph": [
+                                        {
+                                            "@id": "ro-crate-metadata.json",
+                                            "@type": "CreativeWork",
+                                            "conformsTo": { "@id": "https://w3id.org/ro/crate/1.2" },
+                                            "about": { "@id": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE" }
+                                        },
+                                        {
+                                            "@id": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
+                                            "@type": "Dataset",
+                                            "name": "Proteomics Run 42",
+                                            "description": "Metadata record for LC-MS run 42",
+                                            "datePublished": "2026-04-09"
+                                        }
+                                    ]
+                                },
+                                "winning_event_id": "01JEVENT00123456789ABCDEFG",
+                                "projection_state": "materialized",
+                                "projected_event_id": "01JEVENT00123456789ABCDEFG",
+                                "context_digest": "3f5a1c9d8e7b6a4f2d0c1b3a5e7f90813f5a1c9d8e7b6a4f2d0c1b3a5e7f9081",
+                                "dataset_digest": "7c2e4a6b8d0f1e3c5a7b9d1f3e5c7a9b7c2e4a6b8d0f1e3c5a7b9d1f3e5c7a9b"
+                            })
+                        )
                     )
                 )),
                 (Object = "application/ld+json", example = json!({
@@ -208,7 +243,7 @@ truncated."#,
         (status = 401, description = "A holder rejected the forwarded credential as unauthenticated", body = ErrorResponse),
         (status = 403, description = "A holder denied READ for this caller on the document", body = ErrorResponse),
         (status = 404, description = "The document does not exist or is not readable by the caller; the two cases are deliberately indistinguishable", body = ErrorResponse),
-        (status = 503, description = "The graph is not materialized yet for a projected view, which `view=raw` can read meanwhile, the export exceeds this node's metadata byte limit, or no holder answered", body = ErrorResponse)
+        (status = 503, description = "The graph is not materialized yet for a projected view, which `view=raw` can read meanwhile unless the document has no stored revision yet, the export exceeds this node's metadata byte limit, or no holder answered", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
 )]

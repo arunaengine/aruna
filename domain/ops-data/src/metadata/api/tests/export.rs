@@ -7,7 +7,11 @@ use super::*;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::read_types::metadata_read_request;
 use crate::metadata::registry_cache::RegistryReadOperation;
-use aruna_core::metadata::{GraphLifecycleRecord, MetadataEffect};
+use aruna_core::metadata::{
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
+    MetadataEffect, MetadataEvent, MetadataGraphPolicy, MetadataRequestDurability,
+};
+use aruna_core::storage_entries::materialization_status_entry;
 use aruna_runner::driver::drive;
 
 fn raw_request(document_id: Ulid) -> ExportMetadataRequest {
@@ -21,7 +25,11 @@ fn raw_request(document_id: Ulid) -> ExportMetadataRequest {
     }
 }
 
-async fn seed_raw_document(test: &MetadataTest, record: &MetadataRegistryRecord) {
+async fn seed_raw_document(
+    test: &MetadataTest,
+    record: &MetadataRegistryRecord,
+    payload: MetadataEventPayload,
+) {
     seed_policy_docs(test, record.group_id).await;
     for entry in aruna_core::storage_entries::registry_write_entries(record)
         .expect("registry entries encode")
@@ -33,10 +41,7 @@ async fn seed_raw_document(test: &MetadataTest, record: &MetadataRegistryRecord)
         record: record.clone(),
         user_id: UserId::local(Ulid::generate(), TEST_REALM_ID),
         node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
-        payload: MetadataEventPayload::RoCrate {
-            jsonld: "{\"@context\":\"https://w3id.org/ro/crate/1.1/context\",\"@graph\":[]}"
-                .to_string(),
-        },
+        payload,
         occurred_at_ms: 1,
     };
     write_entry(
@@ -52,7 +57,11 @@ async fn raw_export_fenced() {
     // after its registry row was written must no longer export.
     let test = metadata_test();
     let record = public_record(Ulid::generate(), Ulid::generate());
-    seed_raw_document(&test, &record).await;
+    let authored = MetadataEventPayload::RoCrate {
+        jsonld: "{\"@context\":\"https://w3id.org/ro/crate/1.1/context\",\"@graph\":[]}"
+            .to_string(),
+    };
+    seed_raw_document(&test, &record, authored).await;
 
     let exported = drive(
         ExportOperation::new(TEST_REALM_ID, raw_request(record.document_id)),
@@ -91,6 +100,120 @@ async fn raw_export_fenced() {
     .await;
 
     assert!(matches!(fenced, Err(MetadataApiError::NotFound)));
+}
+
+#[tokio::test]
+async fn raw_renders_scaffold() {
+    // A document created from fields has no raw revision: its raw view waits for the graph like
+    // the projected views, then answers the crate the full view exports.
+    let test = metadata_test();
+    let record = public_record(Ulid::generate(), Ulid::generate());
+    let fields = MetadataEventPayload::Scaffold {
+        name: "Scaffold".to_string(),
+        description: "Created from fields".to_string(),
+        date_published: "2026-01-01".to_string(),
+        license: None,
+    };
+    seed_raw_document(&test, &record, fields).await;
+    let mut status = MaterializationStatusRecord {
+        document_id: record.document_id,
+        event_id: record.last_event_id,
+        graph_iri: record.graph_iri.clone(),
+        context_digest: None,
+        dataset_digest: None,
+        state: MaterializationState::Pending,
+        attempts: 0,
+        failures: 0,
+        last_error: None,
+        updated_at_ms: 1,
+    };
+    write_entry(
+        &test,
+        materialization_status_entry(&status).expect("status encodes"),
+    )
+    .await;
+    let pending = export_view(&test, record.document_id, RoCrateExportView::Raw).await;
+    assert_eq!(pending, Err(MetadataApiError::ServiceUnavailable));
+
+    let graph = test.context.graph_handle.as_ref().expect("graph store");
+    let create = MetadataEffect::CreateCrate {
+        request: Box::new(MetadataCrateRequest {
+            graph_iri: record.graph_iri.clone(),
+            name: "Scaffold".to_string(),
+            description: "Created from fields".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: None,
+            policy: MetadataGraphPolicy {
+                public: true,
+                permission_paths: Vec::new(),
+            },
+            durability: MetadataRequestDurability::WalAlreadyDurable,
+            deterministic_actor: None,
+        }),
+    };
+    assert!(!matches!(
+        graph.run(create).await,
+        MetadataEvent::Error { .. }
+    ));
+    status.state = MaterializationState::Materialized;
+    write_entry(
+        &test,
+        materialization_status_entry(&status).expect("status encodes"),
+    )
+    .await;
+
+    let full = export_view(&test, record.document_id, RoCrateExportView::Full).await;
+    let Ok(ExportMetadataResult::Full { jsonld, .. }) = full else {
+        panic!("the full view exports: {full:?}");
+    };
+    let rendered = export_view(&test, record.document_id, RoCrateExportView::Raw).await;
+    let Ok(ExportMetadataResult::Raw {
+        record: answered,
+        raw,
+        dataset_digest,
+    }) = rendered
+    else {
+        panic!("the raw view renders the graph: {rendered:?}");
+    };
+    assert_eq!(answered, record);
+    assert_eq!(raw.revision.jsonld, jsonld);
+    assert_eq!(raw.revision.winning_event_id, record.last_event_id);
+    assert_eq!(raw.revision.merged, None);
+    assert_eq!(raw.projection_state, MaterializationState::Materialized);
+    assert_eq!(raw.projected_event_id, Some(record.last_event_id));
+    assert_eq!(dataset_digest, raw.revision.dataset_digest);
+}
+
+#[tokio::test]
+async fn raw_needs_copy() {
+    // A node that holds only the registry row of a document, and none of its events, has no
+    // copy to show. Asked directly its raw view is not found; as a holder of a routed read it
+    // is only unavailable, so it does not contradict a holder that has the copy.
+    let test = metadata_test();
+    let record = public_record(Ulid::generate(), Ulid::generate());
+    seed_policy_docs(&test, record.group_id).await;
+    for entry in aruna_core::storage_entries::registry_write_entries(&record)
+        .expect("registry entries encode")
+    {
+        write_entry(&test, entry).await;
+    }
+    let absent = export_view(&test, record.document_id, RoCrateExportView::Raw).await;
+    assert_eq!(absent, Err(MetadataApiError::NotFound));
+    let routed = ExportOperation::new(TEST_REALM_ID, raw_request(record.document_id)).routed();
+    assert_eq!(
+        drive(routed, &test.context).await,
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+}
+
+async fn export_view(
+    test: &MetadataTest,
+    document_id: Ulid,
+    view: RoCrateExportView,
+) -> Result<ExportMetadataResult, MetadataApiError> {
+    let mut request = raw_request(document_id);
+    request.view = view;
+    drive(ExportOperation::new(TEST_REALM_ID, request), &test.context).await
 }
 
 #[test]

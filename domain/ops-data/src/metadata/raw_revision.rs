@@ -311,7 +311,7 @@ fn merged_raw_state(
     Ok(state)
 }
 
-fn rendered_revision(
+pub(crate) fn rendered_revision(
     jsonld: String,
     winning_event_id: Ulid,
 ) -> Result<MetadataRawRevision, MetadataError> {
