@@ -59,7 +59,7 @@ use aruna_workflow_contract::HostRpcResult;
 use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
 use byteview::ByteView;
 use pages::{StoredDirPage, page_dir_files};
-use spec::{attempt_folder, work_prefix};
+use spec::{attempt_folder, work_in_bucket, work_prefix};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tracing::warn;
@@ -745,6 +745,7 @@ impl RunTaskOperation {
             node_id: self.run.node_id,
             mode: "local",
             staged_bytes: 0,
+            run_area: false,
         });
         match record.state {
             JobState::Queued
@@ -793,17 +794,19 @@ impl RunTaskOperation {
     }
 
     /// Where an output the manifest names lies: an absolute path in the control folder on the
-    /// run's node, a relative one in the run area of the node that ran the task. The child's
-    /// output records give the exact version, its size and digest.
+    /// run's node, a relative one in the attempt's work folder there or in the run area of the
+    /// node that ran the task. The child's output records give the exact version, size and digest.
     fn output_file(&self, summary: &ChildSummary, path: &str) -> RunFile {
         let (bucket, folder) = attempt_folder(&self.run, &self.request.name).unwrap_or_default();
+        // A restricted run's child submitted by an older release keeps its work in a run area.
+        let in_area = (self.placed.as_ref()).is_some_and(|placed| placed.run_area);
         let (bucket, key, node) = match path.starts_with('/') {
             true => {
                 let abs = normalize_abs(path).unwrap_or_default();
                 let key = format!("{folder}control/root/{abs}");
                 (bucket, key, self.run.node_id)
             }
-            false if self.run.protected || self.run.local_only => {
+            false if work_in_bucket(&self.run) && !in_area => {
                 let rel = normalize_rel(path).unwrap_or_default();
                 let key = match rel.is_empty() {
                     true => format!("{folder}work"),
@@ -1070,6 +1073,8 @@ struct Placed {
     node_id: NodeId,
     mode: &'static str,
     staged_bytes: u64,
+    /// The child's own spec keeps its work folder in the run area of the node that runs it.
+    run_area: bool,
 }
 
 impl Placed {
@@ -1085,6 +1090,8 @@ impl Placed {
         let (count, staged_bytes) = staged.fold((0, 0u64), |(count, sum), input| {
             (count + 1, sum + input.bytes)
         });
+        let run_area = (spec.payload.file_outputs.iter())
+            .any(|output| matches!(output.destination, OutputDestination::RunArea { .. }));
         Some(Self {
             node_id,
             mode: match count {
@@ -1092,6 +1099,7 @@ impl Placed {
                 _ => "data_to_compute",
             },
             staged_bytes,
+            run_area,
         })
     }
 }

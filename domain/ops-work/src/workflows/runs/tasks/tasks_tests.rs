@@ -49,6 +49,32 @@ fn projection(fixture: &Family, executor: NodeId, outputs: Vec<OutputObject>) ->
     }
 }
 
+/// The sample run, started with a credential that may write only below its output prefix.
+fn restricted_run() -> WorkflowRunRecord {
+    use aruna_core::structs::identity::auth::PathRestriction;
+
+    let mut run = sample_run();
+    run.path_restrictions = Some(vec![PathRestriction {
+        pattern: "/realm/g/group/data/node/results/hello/**".into(),
+        permission: Permission::WRITE,
+    }]);
+    run
+}
+
+/// The work file `out.txt` a child wrote on `node_id` at `bucket` and `key`.
+fn work_output(node_id: NodeId, bucket: &str, key: &str) -> OutputObject {
+    OutputObject {
+        node_id,
+        bucket: bucket.to_owned(),
+        key: key.to_owned(),
+        version_id: Ulid::from_bytes([9; 16]),
+        execution_id: Ulid::from_bytes([6; 16]),
+        container_path: "/uwe/work/out.txt".into(),
+        size: 12,
+        digest: None,
+    }
+}
+
 // The child asks for the task's GPUs, pins its site and node as required labels, reads an input
 // on another node there, and keeps its work folder in the run area of the node that runs it.
 #[test]
@@ -572,6 +598,161 @@ fn classifies_write_refusals() {
             assert_eq!(finished.error.as_deref(), Some(text));
         }
     }
+}
+
+// A restricted run keeps its work folder in its area of the output bucket, below the prefix its
+// credential may write, and pins its child to the run's node; other runs keep their placement.
+#[test]
+fn pins_restricted_child() {
+    let run = restricted_run();
+    let (bucket, area) = area_of(&run).expect("an output bucket");
+    let spec = task_spec(&run, &start_task(), "key").expect("child spec");
+    let work = OutputDestination::S3 {
+        bucket: bucket.clone(),
+        key: format!("{area}tasks/run-7-1/work"),
+    };
+    assert_eq!(spec.file_outputs[1].destination, work);
+    for output in &spec.file_outputs {
+        let OutputDestination::S3 {
+            bucket: target,
+            key,
+        } = &output.destination
+        else {
+            panic!("a restricted child writes no run area: {output:?}");
+        };
+        assert!(
+            *target == bucket && key.starts_with(&area),
+            "{target}/{key}"
+        );
+    }
+    assert_eq!(spec.clone().bind_run_areas(node(4)), None);
+    assert_eq!(spec.target_node_id, Some(run.node_id));
+
+    let open = task_spec(&sample_run(), &start_task(), "key").expect("child spec");
+    assert!(matches!(
+        open.file_outputs[1].destination,
+        OutputDestination::RunArea { .. }
+    ));
+    assert_eq!(open.target_node_id, None);
+    let mut protected = sample_run();
+    protected.protected = true;
+    let mut local = run;
+    local.local_only = true;
+    for other in [protected, local] {
+        let spec = task_spec(&other, &start_task(), "key").expect("child spec");
+        assert_eq!(
+            (&spec.file_outputs[1].destination, spec.target_node_id),
+            (&work, None)
+        );
+    }
+}
+
+// The pinned child of a restricted run leaves its work file at an exact version on the run's
+// node, and a later task of the run reads it there as the run's own file, without a read check.
+#[test]
+fn reads_restricted_work() {
+    let fixture = Family::new([1; 32]);
+    let run = restricted_run();
+    let (bucket, area) = area_of(&run).expect("an output bucket");
+    let key = format!("{area}tasks/run-7-1/work/out.txt");
+    let mut logical = fixture.spec();
+    logical.payload = task_spec(&run, &start_task(), "key").expect("child spec");
+    let ran = projection(
+        &fixture,
+        run.node_id,
+        vec![work_output(run.node_id, &bucket, &key)],
+    );
+    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+    task.placed = Placed::of(&ran, &logical);
+    let file = task.output_file(&ChildSummary::from_projection(&ran), "out.txt");
+    let version = Ulid::from_bytes([9; 16]);
+    assert_eq!(
+        (file.bucket.as_deref(), file.key.as_deref()),
+        (Some(bucket.as_str()), Some(key.as_str()))
+    );
+    assert_eq!(file.node_id, Some(run.node_id));
+    assert_eq!(file.version_id, Some(version.to_string()));
+
+    let address = file_address(run.node_id, &file).expect("an address");
+    assert!(resolve(&run, &address).expect("a target").owned);
+    let mut later = start_task();
+    later.direct_inputs[0].address = address;
+    let mut next = RunTaskOperation::new(run, ingress(), Box::new(later));
+    let turn = next.submit();
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+    let TaskStep::CheckWrite(spec, _) = &next.step else {
+        panic!("the write check comes first: {:?}", next.step);
+    };
+    let path = Some("/uwe/work/in.txt");
+    let input = (spec.inputs.iter())
+        .find(|input| input.container_path.as_deref() == path)
+        .expect("the earlier output is an input");
+    let source = InputSource::S3 {
+        bucket,
+        key,
+        version_id: Some(version.to_string()),
+    };
+    assert_eq!((&input.source, input.source_node_id), (&source, None));
+}
+
+// A restricted run's child that an older release submitted with its work folder in a run area is
+// adopted after a restart and read there, at the version its own spec and outputs name.
+#[test]
+fn adopts_area_child() {
+    use crate::jobs::records::project::ProjectedFamily;
+
+    let fixture = Family::new([1; 32]);
+    let mut logical = fixture.spec();
+    logical.payload = task_spec(&sample_run(), &start_task(), "key").expect("an older spec");
+    let run = restricted_run();
+    let executor = node(4);
+    let bucket = run_area_bucket(run.group_id, executor);
+    let key = format!("{}/tasks/run-7-1/work/out.txt", run.run_id);
+    let outputs = vec![work_output(executor, &bucket, &key)];
+    let projected = ProjectedFamily {
+        family: fixture.family(),
+        revision: 0,
+        projection: Some(projection(&fixture, executor, outputs)),
+        truncated: false,
+        cached: false,
+    };
+
+    let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+    task.stamp(5);
+    assert!(matches!(task.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let job_id = JobId::from_bytes([9; 16]);
+    let mut stored = task_record(&run, &start_task(), &task.task_key, RunState::Running);
+    stored.child_job_id = Some(job_id);
+    let row = stored.to_bytes().expect("a task row");
+    let poll = task.next(IoResult::Values(vec![Some(row.into())]));
+    let read = FamilyProjectionOperation::new(job_id, 5).for_reader(run.created_by);
+    assert_eq!(poll, Ok(Next::Call(IoCall::child(read))));
+    let view = Ok::<_, JobRouteError>(Some((projected, logical)));
+    let control = task.next(child(view));
+    assert!(
+        matches!(control, Ok(Next::Call(IoCall::Child(_)))),
+        "{control:?}"
+    );
+    let files = BTreeMap::from([
+        ("exit".to_owned(), b"0\n".to_vec()),
+        ("manifest".to_owned(), b"file out.txt\n".to_vec()),
+    ]);
+    let kept = task.next(child(Ok::<_, CatalogError>(files)));
+    assert!(matches!(kept, Ok(Next::Call(IoCall::Child(_)))), "{kept:?}");
+    let TaskStep::Pin(parts) = &task.step else {
+        panic!("the finished child is kept: {:?}", task.step);
+    };
+    let (record, finished) = parts.as_ref();
+    let version = Ulid::from_bytes([9; 16]);
+    let file = &record.outputs[0];
+    assert_eq!(
+        (file.bucket.as_deref(), file.key.as_deref()),
+        (Some(bucket.as_str()), Some(key.as_str()))
+    );
+    assert_eq!(file.node_id, Some(executor));
+    assert_eq!(file.version_id, Some(version.to_string()));
+    let address = address_on(&bucket, &key, Some(version), executor);
+    assert_eq!(finished.outputs[0].address, address);
 }
 
 // Each child refusal has one class on both paths. Only the realm path waits out a quota and only

@@ -52,6 +52,13 @@ pub(super) fn work_prefix(record: &WorkflowRunRecord, name: &str) -> String {
     format!("{}/tasks/{name}/work", record.run_id)
 }
 
+/// Whether an attempt keeps its work folder in the run's area of the output bucket. A protected,
+/// restricted or local device run never writes a realm run area, which its creator's restrictions
+/// and its output checks do not cover.
+pub(super) fn work_in_bucket(record: &WorkflowRunRecord) -> bool {
+    record.protected || record.local_only || record.path_restrictions.is_some()
+}
+
 /// The required label tags of a site the task names, else its step's, else the run's, and of
 /// the node its step names.
 pub(crate) fn site_tags(
@@ -221,9 +228,7 @@ pub fn task_spec(
         ram_bytes = cap_limit("RAM bytes", ram_bytes, limits.ram_bytes)?;
         walltime_ms = cap_limit("walltime ms", walltime_ms, limits.walltime_ms)?;
     }
-    let work = match record.protected || record.local_only {
-        // Protected and local device runs keep work files in the output bucket, never in a realm
-        // run area.
+    let work = match work_in_bucket(record) {
         true => OutputDestination::S3 {
             bucket: bucket.clone(),
             key: format!("{folder}work"),
@@ -232,6 +237,9 @@ pub fn task_spec(
             prefix: work_prefix(record, &request.name),
         },
     };
+    // A child on another node writes its outputs there first, outside the paths a restricted
+    // credential may write, so a restricted run's child runs on the run's node.
+    let pinned = record.path_restrictions.is_some() && !record.local_only;
     Ok(ExecutionSpec {
         group_id: record.group_id,
         name: Some(request.name.clone()),
@@ -256,8 +264,8 @@ pub fn task_spec(
         executor_constraint: None,
         backend: None,
         inputs,
-        // The control files go to the run's node, which reads them; the work folder of an open
-        // run stays in the run area of the node that runs the task. Secret-bearing attempts omit
+        // The control files go to the run's node, which reads them; the work folder of an open,
+        // unrestricted run stays in the run area of the task's node. Secret-bearing attempts omit
         // stdout/stderr control files so leaked credentials never reach durable object storage.
         file_outputs: {
             let mut outputs = match request.secret_placeholders.is_empty() {
@@ -299,7 +307,7 @@ pub fn task_spec(
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
-        target_node_id: None,
+        target_node_id: pinned.then_some(record.node_id),
         table_job: None,
     })
 }
