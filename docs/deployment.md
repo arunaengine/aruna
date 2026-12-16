@@ -727,8 +727,10 @@ new, empty database gets its number on the first start.
 `aruna-doctor info` shows the number the release expects. While the node is stopped it also shows
 the number the database holds, and then it ends with an error because no node answers. That error
 is expected. `recover-admin`, `view-token` and `create-token --bootstrap-secret` refuse a database
-of another layout in the same way as the node. `topic purge`, `metadata repair-cursor` and
-`reclaim seed` refuse a database that a newer release wrote.
+of another layout in the same way as the node. They work only on a node that has started once:
+they refuse a folder without a node database, such as an empty one, and write nothing there. Check
+`DATABASE_DIR` when they report that no node database was found. `topic purge`,
+`metadata repair-cursor` and `reclaim seed` refuse a database that a newer release wrote.
 
 #### A migrate that does not finish
 
