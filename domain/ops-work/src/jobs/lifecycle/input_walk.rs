@@ -9,7 +9,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::input::{InputSelection, InputSource};
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::link::LinkTarget;
@@ -39,6 +39,8 @@ pub(super) struct InputCaller {
     pub(super) realm_id: RealmId,
     pub(super) local: NodeId,
     pub(super) path_restrictions: Option<Vec<PathRestriction>>,
+    /// The session the caller's transport saw, which request policies on input reads see too.
+    pub(super) session: Option<SessionRef>,
 }
 
 impl InputCaller {
@@ -47,7 +49,7 @@ impl InputCaller {
             user_id: self.created_by,
             realm_id: self.realm_id,
             path_restrictions: self.path_restrictions.clone(),
-            session: None,
+            session: self.session.clone(),
         }
     }
 
@@ -465,6 +467,7 @@ mod tests {
             realm_id: RealmId([1u8; 32]),
             local: node(1),
             path_restrictions: None,
+            session: None,
         }
     }
 
