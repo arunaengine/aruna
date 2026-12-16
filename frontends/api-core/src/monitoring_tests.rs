@@ -741,6 +741,77 @@ async fn stalled_volume_isolated() {
     );
 }
 
+// A read that hangs after a good one withdraws the old value at the next refresh, and a returned
+// read sets it again. A panicking probe leaves the volume out and lets the next read start.
+#[test]
+fn stalled_reading_withdrawn() {
+    let volumes = Arc::new(VolumeMetrics::default());
+    let paths = [
+        ("database", PathBuf::from("data/database")),
+        ("content", PathBuf::from("data/blobstore")),
+    ];
+    volumes.paths.set(paths).expect("paths set once");
+    let metrics = NodeMetrics::new();
+    volumes.register(&metrics);
+    let (entered, entry) = std::sync::mpsc::channel::<()>();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let stall = Arc::new(AtomicBool::new(false));
+    let probe: SpaceProbe = {
+        let stall = stall.clone();
+        let entered = std::sync::Mutex::new(entered);
+        let stalled = std::sync::Mutex::new(stalled);
+        Arc::new(move |path: &Path| {
+            if path.ends_with("database") && stall.load(Ordering::SeqCst) {
+                entered.lock().unwrap().send(()).ok()?;
+                stalled.lock().unwrap().recv().ok()?;
+            }
+            fixed_space(path)
+        })
+    };
+    let join = |threads: Vec<std::thread::JoinHandle<()>>| {
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    };
+    let database = "\naruna_volume_size_bytes{volume=\"database\"} 1000\n";
+
+    join(volumes.start_reads(probe.clone()));
+    assert!(metrics.render().contains(database));
+
+    stall.store(true, Ordering::SeqCst);
+    let started = volumes.start_reads(probe.clone());
+    let [stuck, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    content.join().unwrap();
+    entry.recv().unwrap();
+    join(volumes.start_reads(probe.clone()));
+    let body = metrics.render();
+    assert!(!body.contains("aruna_volume_size_bytes{volume=\"database\"}"), "{body}");
+    assert!(!body.contains("aruna_volume_available_bytes{volume=\"database\"}"), "{body}");
+    assert!(body.contains("\naruna_volume_size_bytes{volume=\"content\"} 1000\n"), "{body}");
+
+    stall.store(false, Ordering::SeqCst);
+    release.send(()).unwrap();
+    stuck.join().unwrap();
+    assert!(metrics.render().contains(database));
+
+    let failing: SpaceProbe = Arc::new(|path: &Path| {
+        if path.ends_with("database") {
+            panic!("the database probe failed");
+        }
+        fixed_space(path)
+    });
+    let started = volumes.start_reads(failing);
+    let [failed, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    assert!(failed.join().is_err(), "the database probe panicked");
+    content.join().unwrap();
+    let body = metrics.render();
+    assert!(!body.contains("aruna_volume_size_bytes{volume=\"database\"}"), "{body}");
+    let started = volumes.start_reads(probe);
+    assert_eq!(started.len(), 2, "the panic cleared the reading flag");
+    join(started);
+    assert!(metrics.render().contains(database));
+}
+
 #[test]
 fn reads_real_space() {
     let directory = std::env::current_dir().unwrap();

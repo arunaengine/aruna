@@ -567,7 +567,7 @@ impl VolumeMetrics {
 
     /// Reads each idle volume on a detached thread and returns the threads it started. Unlike the
     /// runtime's blocking pool, a thread stuck on a hung mount holds up neither the other volume
-    /// nor the process exit.
+    /// nor the process exit. A volume whose last read still runs is left out: its value is old.
     fn start_reads(self: &Arc<Self>, read: SpaceProbe) -> Vec<std::thread::JoinHandle<()>> {
         let Some(paths) = self.paths.get() else {
             return Vec::new();
@@ -575,14 +575,19 @@ impl VolumeMetrics {
         let mut started = Vec::new();
         for (index, &(volume, ref path)) in paths.iter().enumerate() {
             if self.reading[index].swap(true, Ordering::AcqRel) {
+                self.set_space(volume, None);
                 continue;
             }
             let (volumes, read, path) = (self.clone(), read.clone(), path.clone());
             let thread = std::thread::Builder::new()
                 .name(format!("volume-{volume}"))
                 .spawn(move || {
-                    volumes.set_space(volume, read(path.as_path()));
-                    volumes.reading[index].store(false, Ordering::Release);
+                    let guard = ReadGuard {
+                        volumes,
+                        index,
+                        volume,
+                    };
+                    guard.volumes.set_space(volume, read(path.as_path()));
                 });
             match thread {
                 Ok(thread) => started.push(thread),
@@ -625,6 +630,23 @@ impl VolumeMetrics {
             "Total bytes of the volume that holds this data",
             self.size.clone(),
         );
+    }
+}
+
+/// Ends the read of one volume when its thread ends, also when the probe panics.
+struct ReadGuard {
+    volumes: Arc<VolumeMetrics>,
+    index: usize,
+    volume: &'static str,
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        // A probe that panicked returned no value, so the volume is left out as unreadable.
+        if std::thread::panicking() {
+            self.volumes.set_space(self.volume, None);
+        }
+        self.volumes.reading[self.index].store(false, Ordering::Release);
     }
 }
 
