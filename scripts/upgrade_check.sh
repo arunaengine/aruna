@@ -104,7 +104,11 @@ cleanup() {
   fi
   if ((failed)); then
     log "Could not stop or remove every container or network of this run; kept $WORK_DIR"
-    ((code != 0)) || code=1
+    if ((code == 0)); then
+      # Only the cleanup failed, so no evidence was kept yet, and CI uploads only the evidence.
+      keep_evidence
+      code=1
+    fi
   elif [[ -n "$WORK_DIR" && "$KEEP" == "1" ]]; then
     log "Kept $WORK_DIR, the stopped containers named $RUN_NAME-* and their network"
   elif [[ -n "$WORK_DIR" ]]; then

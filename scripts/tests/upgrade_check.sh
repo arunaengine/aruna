@@ -845,6 +845,14 @@ check_eq "a failed removal keeps the run directory" "yes" "$([[ -d "$kept/data" 
 check_eq "a failed removal still removes the other containers" "rm old
 rm refused
 rm new" "$(grep '^rm ' "$TRACE")"
+kept="$(evidence)"
+for file in before.txt after.txt migrate.json new.log; do
+  check_eq "a failed removal keeps $file as evidence" "yes" "$([[ -s "$kept/$file" ]] && echo yes)"
+done
+for secret in "${SECRETS[@]}"; do
+  check_eq "the evidence of a failed removal holds no $secret" "" "$(grep -rlF "$secret" "$kept")"
+done
+check_eq "the evidence of a failed removal holds no data" "" "$(find "$kept" -mindepth 1 -type d)"
 run_check STUB_CLEANUP_FAIL=new -- --old-image "$OLD" --new-image "$NEW" --keep
 check_eq "a container that cannot be stopped fails a kept run" 1 "$RC"
 check_has "the failed stop is named" "$OUT" \

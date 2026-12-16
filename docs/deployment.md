@@ -780,8 +780,8 @@ on that network. The doctor runs without a network, except the last `aruna-docto
 joins the network of the new node. A failed run keeps its evidence (facts, `migrate` reports and
 node logs, never a secret or the data) in `target/upgrade-check`, and CI uploads it as the
 `upgrade-check-evidence` artifact. If a container or the network of the run cannot be removed, the
-check fails and keeps its run directory there. The job is not a required check yet. It is meant to
-become one once it has passed on a real run.
+check fails and keeps its run directory and its evidence there. The job is not a required check
+yet. It is meant to become one once it has passed on a real run.
 
 ## Storage backends, external S3, and encryption
 
