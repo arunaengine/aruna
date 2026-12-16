@@ -12,10 +12,11 @@ use crate::access::{
 use crate::info::security as parts;
 use crate::info::volume;
 use crate::testing::{
-    Harness, Response, TestClient, directory_body, flush_body, ioctl_body, lock_body, logged_in,
-    query_body, read_body, rename_buffer, runtime, seeded, set_body, write_body,
+    Harness, Response, TestClient, close_body, create_body, directory_body, flush_body, ioctl_body,
+    lock_body, logged_in, query_body, read_body, rename_buffer, runtime, seeded, set_body,
+    write_body,
 };
-use crate::wire::utf16_bytes;
+use crate::wire::{join_compound, split_compound, utf16_bytes};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -24,6 +25,7 @@ use std::cell::RefCell;
 
 const OPEN: u32 = 1;
 const CREATE: u32 = 2;
+const OVERWRITE: u32 = 4;
 const LIMIT: u32 = 65_536;
 const READER: Rights = Rights {
     read: true,
@@ -956,6 +958,109 @@ async fn opens_capped() {
     let closed = client.close(last.expect("an open")).await;
     assert_eq!(closed.status(), status::SUCCESS);
     open(&mut client, "file", FILE_READ_DATA).await;
+}
+
+/// The status of every element of a compound response.
+fn compound_statuses(response: &Response) -> Vec<u32> {
+    split_compound(&response.raw)
+        .expect("compound splits")
+        .iter()
+        .map(|part| Header::decode(part).expect("header").status)
+        .collect()
+}
+
+// A CREATE takes its place under OPEN_LIMIT before any backend call: while one waits in the
+// backend for the last place, another is refused and leaves its file as it was.
+#[tokio::test]
+async fn create_reserves_place() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    backend.put("slow", ObjectKind::File, b"slow");
+    backend.put("kept", ObjectKind::File, b"kept");
+    for _ in 1..crate::session::OPEN_LIMIT {
+        open(&mut client, "file", FILE_READ_DATA).await;
+    }
+    backend.state.lock().gated = Some("slow".to_owned());
+    let header = client.header(Command::Create, 1);
+    let body = create_body("slow", FILE_WRITE_DATA, OVERWRITE, 0);
+    let create = TestClient::message(&header, &body);
+    let mut header = client.header(Command::Lock, 1);
+    header.flags |= crate::wire::FLAG_RELATED;
+    let range = [(0, 1, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let lock = TestClient::message(&header, &lock_body(RELATED_FILE, &range));
+    // A LOCK in the compound makes the server run it on its own task.
+    let compound = join_compound(vec![create, lock]);
+    client.send_sealed(&compound).await;
+    backend.reached.notified().await;
+    let calls = backend.state.lock().calls.len();
+    let over = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(over.status(), status::TOO_MANY_FILES);
+    assert_eq!(backend.state.lock().calls.len(), calls, "no backend call");
+    assert_eq!(
+        backend.data("kept"),
+        Some(b"kept".to_vec()),
+        "a refused CREATE truncates nothing"
+    );
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    assert_eq!(
+        compound_statuses(&response),
+        vec![status::SUCCESS, status::SUCCESS]
+    );
+    assert_eq!(backend.data("slow"), Some(Vec::new()));
+}
+
+// A CLOSE keeps its place until the backend answers, and a failed close whose handle the backend
+// still holds keeps it for good; only a completed close frees it.
+#[tokio::test]
+async fn close_keeps_place() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    backend.put("slow", ObjectKind::File, b"slow");
+    backend.put("kept", ObjectKind::File, b"kept");
+    let file = open(&mut client, "file", FILE_READ_DATA).await;
+    for _ in 2..crate::session::OPEN_LIMIT {
+        open(&mut client, "file", FILE_READ_DATA).await;
+    }
+    let slow = open(&mut client, "slow", FILE_READ_DATA).await;
+    {
+        let mut state = backend.state.lock();
+        state.fail_close = true;
+        state.gated = Some("slow".to_owned());
+    }
+    let header = client.header(Command::Lock, 1);
+    let range = [(0, 1, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let lock = TestClient::message(&header, &lock_body(file, &range));
+    let header = client.header(Command::Close, 1);
+    let close = TestClient::message(&header, &close_body(slow, 0));
+    // A LOCK in the compound makes the server run it on its own task.
+    let compound = join_compound(vec![lock, close]);
+    client.send_sealed(&compound).await;
+    backend.reached.notified().await;
+    let over = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(
+        over.status(),
+        status::TOO_MANY_FILES,
+        "a closing open holds its place"
+    );
+    assert_eq!(backend.data("kept"), Some(b"kept".to_vec()));
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    assert_eq!(
+        compound_statuses(&response),
+        vec![status::SUCCESS, status::INTERNAL_ERROR]
+    );
+    let still = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(
+        still.status(),
+        status::TOO_MANY_FILES,
+        "a retained open keeps its place"
+    );
+    backend.state.lock().fail_close = false;
+    assert_eq!(client.close(slow).await.status(), status::SUCCESS);
+    open(&mut client, "kept", FILE_WRITE_DATA).await;
 }
 
 // A session holds TREE_LIMIT trees: one more is refused before the backend sees the share, and

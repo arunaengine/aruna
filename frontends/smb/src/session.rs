@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use parking_lot::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -201,6 +202,8 @@ pub(crate) struct ConnectionState {
     pub credits: CreditWindow,
     pub sessions: HashMap<u64, Session>,
     pub opens: HashMap<u64, Open>,
+    /// Places under OPEN_LIMIT held by creates and closes that still wait on the backend.
+    pub reserved: usize,
     pub waiting: HashMap<u64, Waiting>,
     pub next_volatile: u64,
     pub next_async: u64,
@@ -214,6 +217,7 @@ impl ConnectionState {
             credits: CreditWindow::new(credit_limit),
             sessions: HashMap::new(),
             opens: HashMap::new(),
+            reserved: 0,
             waiting: HashMap::new(),
             next_volatile: 1,
             next_async: 1,
@@ -252,11 +256,12 @@ impl ConnectionState {
         Ok(())
     }
 
-    /// Refuses one more open on a connection that holds OPEN_LIMIT.
-    pub fn open_room(&self) -> Result<(), u32> {
-        if self.opens.len() >= OPEN_LIMIT {
+    /// Takes one place under OPEN_LIMIT, or refuses when the opens and the held places fill it.
+    pub fn reserve_open(&mut self) -> Result<(), u32> {
+        if self.opens.len() + self.reserved >= OPEN_LIMIT {
             return Err(status::TOO_MANY_FILES);
         }
+        self.reserved += 1;
         Ok(())
     }
 
@@ -343,6 +348,38 @@ impl ConnectionState {
 
     pub fn cipher(&self) -> Option<Cipher> {
         self.negotiated.as_ref().map(|negotiated| negotiated.cipher)
+    }
+}
+
+/// One place counted in `ConnectionState::reserved`. Dropped unfilled, also when its request is
+/// cancelled, it returns the place; it must not be dropped while the state lock is held.
+pub(crate) struct OpenReservation<'a> {
+    state: &'a Mutex<ConnectionState>,
+    filled: bool,
+}
+
+impl<'a> OpenReservation<'a> {
+    /// Wraps a place the caller already counted under the lock of `state`.
+    pub fn new(state: &'a Mutex<ConnectionState>) -> Self {
+        Self {
+            state,
+            filled: false,
+        }
+    }
+
+    /// Turns the place into the open `volatile`, under the lock the caller holds.
+    pub fn fill(mut self, state: &mut ConnectionState, volatile: u64, open: Open) {
+        state.reserved -= 1;
+        state.opens.insert(volatile, open);
+        self.filled = true;
+    }
+}
+
+impl Drop for OpenReservation<'_> {
+    fn drop(&mut self) {
+        if !self.filled {
+            self.state.lock().reserved -= 1;
+        }
     }
 }
 

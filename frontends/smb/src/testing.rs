@@ -88,11 +88,15 @@ pub(crate) struct MockState {
     pub page_size: usize,
     pub fail_close: bool,
     pub adopted: Vec<u64>,
+    /// A path whose lookup and close wait for `gate` after notifying `reached`.
+    pub gated: Option<String>,
 }
 
 /// An in-memory backend with one bucket named `data` and configurable job views.
 pub(crate) struct MockBackend {
     pub state: Mutex<MockState>,
+    pub gate: Notify,
+    pub reached: Notify,
     revocations: broadcast::Sender<Revocation>,
     released: Notify,
 }
@@ -131,7 +135,10 @@ impl MockBackend {
                 page_size: 100,
                 fail_close: false,
                 adopted: Vec::new(),
+                gated: None,
             }),
+            gate: Notify::new(),
+            reached: Notify::new(),
             revocations,
             released: Notify::new(),
         })
@@ -161,6 +168,15 @@ impl MockBackend {
         let _ = self.revocations.send(Revocation {
             access_key: access_key.to_owned(),
         });
+    }
+
+    /// Holds a call on the gated path until the test notifies `gate`.
+    async fn pause(&self, path: &str) {
+        let gated = self.state.lock().gated.as_deref() == Some(path);
+        if gated {
+            self.reached.notify_one();
+            self.gate.notified().await;
+        }
     }
 
     fn rights_for(state: &MockState, path: &str) -> Rights {
@@ -242,6 +258,7 @@ impl SmbBackend for MockBackend {
     }
 
     async fn lookup(&self, _scope: &Scope, path: &str) -> Result<Lookup, BackendError> {
+        self.pause(path).await;
         let state = self.state.lock();
         let kind = state.entries.get(path).map(|entry| entry.kind);
         if kind.is_none() && !state.entries.contains_key(parent_of(path)) {
@@ -316,6 +333,10 @@ impl SmbBackend for MockBackend {
     }
 
     async fn close(&self, _scope: &Scope, handle: u64) -> Result<FileInfo, BackendError> {
+        let path = Self::handle_path(&self.state.lock(), handle);
+        if let Ok(path) = path {
+            self.pause(&path).await;
+        }
         let mut state = self.state.lock();
         if state.fail_close && state.handles.contains_key(&handle) {
             return Err(BackendError::Internal("simulated handoff failure".into()));

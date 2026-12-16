@@ -20,7 +20,7 @@ use crate::messages::{
 use crate::path::{join_path, parse_path};
 use crate::rename::parse_rename;
 use crate::server::Connection;
-use crate::session::{Listing, Open, OpenView, Tree};
+use crate::session::{Listing, Open, OpenReservation, OpenView, Tree};
 use crate::status;
 use crate::wire::{Command, FileId, Header, RELATED_FILE, utf16_text};
 
@@ -359,12 +359,13 @@ impl<B: SmbBackend> Connection<B> {
 
     async fn create(self: &Arc<Self>, element: &Element, context: Context) -> Outcome {
         let request = messages::parse_create(&element.bytes).map_err(invalid)?;
-        {
-            // A connection at its limit reaches no backend; the insert below checks again.
-            let state = self.state.lock();
+        // The place is taken before any backend call, so a refused create changes nothing.
+        let place = {
+            let mut state = self.state.lock();
             state.credential(context.session_id)?;
-            state.open_room()?;
-        }
+            state.reserve_open()?;
+            OpenReservation::new(&self.state)
+        };
         let (credential, _authorized) = self.authorize(context.session_id).await?;
         let (scope, grant) = self.scope_of(context, credential)?;
         let disposition =
@@ -456,44 +457,32 @@ impl<B: SmbBackend> Connection<B> {
             )
             .await
             .map_err(backend_status)?;
-        let placed = {
+        let file_id = {
             let mut state = self.state.lock();
-            match state.open_room() {
-                Err(code) => Err((code, scope)),
-                Ok(()) => {
-                    let volatile = state.next_volatile;
-                    state.next_volatile += 1;
-                    let file_id = FileId {
-                        persistent: volatile ^ 0x5A5A_0000_0000_0000,
-                        volatile,
-                    };
-                    state.opens.insert(
-                        volatile,
-                        Open {
-                            session_id: context.session_id,
-                            tree_id: context.tree_id,
-                            persistent: file_id.persistent,
-                            handle: opened.handle,
-                            granted,
-                            kind: opened.info.kind,
-                            path,
-                            scope,
-                            read_only: grant.read_only,
-                            write_through: request.options & FILE_WRITE_THROUGH != 0,
-                            listing: None,
-                        },
-                    );
-                    Ok(file_id)
-                }
-            }
-        };
-        let file_id = match placed {
-            Ok(file_id) => file_id,
-            Err((code, scope)) => {
-                // A create that ran beside others found the last place taken after its open.
-                self.close_all(vec![(scope, opened.handle)]).await;
-                return Err(code);
-            }
+            let volatile = state.next_volatile;
+            state.next_volatile += 1;
+            let file_id = FileId {
+                persistent: volatile ^ 0x5A5A_0000_0000_0000,
+                volatile,
+            };
+            place.fill(
+                &mut state,
+                volatile,
+                Open {
+                    session_id: context.session_id,
+                    tree_id: context.tree_id,
+                    persistent: file_id.persistent,
+                    handle: opened.handle,
+                    granted,
+                    kind: opened.info.kind,
+                    path,
+                    scope,
+                    read_only: grant.read_only,
+                    write_through: request.options & FILE_WRITE_THROUGH != 0,
+                    listing: None,
+                },
+            );
+            file_id
         };
         let mut contexts = Vec::new();
         if request
@@ -529,14 +518,17 @@ impl<B: SmbBackend> Connection<B> {
         } else {
             request.file_id
         };
-        let open_entry = {
+        // The open keeps its place until the backend answers: a failed close may put it back.
+        let (open_entry, place) = {
             let mut state = self.state.lock();
             state.credential(context.session_id)?;
             state.open(context.session_id, context.tree_id, file_id)?;
-            state
+            let open_entry = state
                 .opens
                 .remove(&file_id.volatile)
-                .ok_or(status::FILE_CLOSED)?
+                .ok_or(status::FILE_CLOSED)?;
+            state.reserved += 1;
+            (open_entry, OpenReservation::new(&self.state))
         };
         let (scope, handle, read_only) = (
             open_entry.scope.clone(),
@@ -546,7 +538,9 @@ impl<B: SmbBackend> Connection<B> {
         let admitted = self.authorize(context.session_id).await;
         let closed = self.backend.close(&scope, handle).await;
         if closed.is_err() && self.backend.holds_handle(&scope, handle) {
-            self.state.lock().opens.insert(file_id.volatile, open_entry);
+            place.fill(&mut self.state.lock(), file_id.volatile, open_entry);
+        } else {
+            drop(place);
         }
         admitted?;
         let info = closed.map_err(backend_status)?;
