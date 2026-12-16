@@ -63,14 +63,20 @@ async fn renews_other_session() {
             let mut start = follow(&runs, &caller, resumes, granted(&runs, first, api));
             start.queue_remote(&config(&runs), false).unwrap();
             let asked = start.next_remote(view.clone(), false, false);
-            assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))), "{asked:?}");
+            assert!(
+                matches!(asked, Ok(Next::Call(IoCall::Child(_)))),
+                "{asked:?}"
+            );
             let pins: Vec<_> = (start.asked.iter())
                 .map(|pin| (pin.source_node_id, pin.key.as_str()))
                 .collect();
             assert_eq!(pins, [(Some(first), "f.bin")]);
             let stored = start.capture_remote(Box::new(view.clone()), false, false, answer);
             if renewed {
-                assert!(matches!(stored, Ok(Next::Call(IoCall::Child(_)))), "{stored:?}");
+                assert!(
+                    matches!(stored, Ok(Next::Call(IoCall::Child(_)))),
+                    "{stored:?}"
+                );
                 assert_eq!(start.captured, [fresh.clone()], "resumes {resumes}");
             } else {
                 assert_eq!(stored, Err(CatalogError::Forbidden), "resumes {resumes}");
