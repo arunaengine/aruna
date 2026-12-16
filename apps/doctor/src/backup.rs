@@ -534,7 +534,6 @@ mod tests {
         assert!(!repo.join("index.lock").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn refuses_newer_layout() {
         use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
@@ -566,6 +565,7 @@ mod tests {
         assert!(!staging_left(dir.path()), "no staging directory is left");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_cut_stream() {
         use super::backup_file;
