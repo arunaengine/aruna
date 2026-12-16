@@ -15,8 +15,8 @@ use crate::spnego::{ClientToken, NTLMSSP_OID, parse_client};
 use crate::testing::{
     ACCESS_KEY, BUCKET, MockBackend, Response, SECRET, TestClient, Wrapping, close_body,
     connect_body, create_body, default_contexts, list_context, lock_body, logged_in,
-    negotiate_request, ntlm_negotiate, read_body, runtime, seeded, setup_body, start, test_limits,
-    tight_limits, write_body,
+    negotiate_request, ntlm_negotiate, principal, read_body, runtime, seeded, setup_body, start,
+    test_limits, tight_limits, write_body,
 };
 use crate::wire::{FLAG_SIGNED, FileId, RELATED_FILE, utf16_bytes};
 use proptest::collection::vec;
@@ -687,6 +687,22 @@ async fn logoff_ends_session() {
     assert_closed(&mut client).await;
 }
 
+// An expired session still takes an encrypted LOGOFF, which removes it from the connection.
+#[tokio::test]
+async fn expired_logoff_served() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.revoke(ACCESS_KEY);
+    let response = client.create("a.txt", FILE_READ_DATA, OPEN, 0).await;
+    assert_eq!(response.status(), status::NETWORK_SESSION_EXPIRED);
+    let empty = crate::messages::empty_body();
+    let logoff = client.call(Command::Logoff, &empty).await;
+    assert_eq!(logoff.status(), status::SUCCESS);
+    let header = client.header(Command::Echo, 1);
+    let echo = TestClient::message(&header, &empty);
+    client.send_sealed(&echo).await;
+    assert_closed(&mut client).await;
+}
+
 async fn tcp_negotiate(address: SocketAddr) -> tokio::net::TcpStream {
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
@@ -1054,6 +1070,90 @@ async fn sessions_capped() {
     client.session_id = 0;
     let login = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
     assert_eq!(login.status(), status::SUCCESS, "a logoff frees its place");
+}
+
+// At SESSION_LIMIT a login takes the place of an expired session that owes no answer, while an
+// expired session with a waiting LOCK keeps its keys until that LOCK is answered.
+#[tokio::test(start_paused = true)]
+async fn expired_sessions_reclaimed() {
+    let limit = crate::handshake::SESSION_LIMIT;
+    let other = "AKIA-other";
+    let backend = MockBackend::new();
+    let account = (principal(2), SECRET.to_owned());
+    backend
+        .state
+        .lock()
+        .credentials
+        .insert(other.to_owned(), account);
+    let limits = tight_limits(2 * limit as u32);
+    let (mut client, _harness) = start(backend.clone(), SmbConfig::default(), limits);
+    client.negotiate().await;
+    let login = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS);
+    let tree = client.connect(BUCKET).await;
+    client.tree_id = tree.header.tree_id;
+    let (holder, waiter) = two_opens(&mut client, &backend).await;
+    let body = lock_body(holder, &[(0, 8, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)]);
+    let taken = client.call(Command::Lock, &body).await;
+    assert_eq!(taken.status(), status::SUCCESS);
+    let body = lock_body(waiter, &[(0, 8, LOCK_EXCLUSIVE)]);
+    let interim = client.call(Command::Lock, &body).await;
+    assert_eq!(interim.status(), status::PENDING);
+    let waiting = (client.session_id, client.keys.take());
+    client.session_id = 0;
+    let login = client.setup(ACCESS_KEY, SECRET, Wrapping::Spnego).await;
+    assert_eq!(login.status(), status::SUCCESS);
+    let quiet = (client.session_id, client.keys.take());
+    for _ in 2..limit {
+        client.session_id = 0;
+        let login = client.setup(other, SECRET, Wrapping::Spnego).await;
+        assert_eq!(login.status(), status::SUCCESS);
+    }
+    // A failed close keeps the held range, so the waiting LOCK outlives the expiry.
+    backend.state.lock().fail_close = true;
+    backend.revoke(ACCESS_KEY);
+    (client.session_id, client.keys) = quiet;
+    let expired = client.connect(BUCKET).await;
+    assert_eq!(expired.status(), status::NETWORK_SESSION_EXPIRED);
+    (client.session_id, client.keys) = waiting;
+    let expired = client.connect(BUCKET).await;
+    assert_eq!(expired.status(), status::NETWORK_SESSION_EXPIRED);
+    let waiting = (client.session_id, client.keys.take());
+    client.session_id = 0;
+    let login = client.setup(other, SECRET, Wrapping::Spnego).await;
+    assert_eq!(
+        login.status(),
+        status::SUCCESS,
+        "the quiet expired session gave its place"
+    );
+    client.session_id = 0;
+    let first_leg = setup_body(&ntlm_negotiate());
+    let refused = client.plain(Command::SessionSetup, &first_leg).await;
+    assert_eq!(refused.status(), status::INSUFFICIENT_RESOURCES);
+    (client.session_id, client.keys) = waiting;
+    let cancel = Header {
+        command: Command::Cancel.code(),
+        flags: FLAG_ASYNC,
+        message_id: interim.header.message_id,
+        async_id: interim.header.async_id,
+        session_id: client.session_id,
+        ..Header::default()
+    };
+    let message = TestClient::message(&cancel, &crate::messages::empty_body());
+    client.send_sealed(&message).await;
+    let answer = client.receive().await.expect("final response");
+    assert_eq!(
+        answer.status(),
+        status::CANCELLED,
+        "sealed with the keys of the expired session"
+    );
+    client.session_id = 0;
+    let login = client.setup(other, SECRET, Wrapping::Spnego).await;
+    assert_eq!(
+        login.status(),
+        status::SUCCESS,
+        "an answered expired session gives its place"
+    );
 }
 
 // A client that sets up sessions and logs them off in any order, as a multiuser mount does for

@@ -51,7 +51,7 @@ pub(crate) struct Handshake {
 }
 
 /// An authenticated session. An expired one keeps its keys so requests still get an
-/// encrypted NETWORK_SESSION_EXPIRED answer.
+/// encrypted NETWORK_SESSION_EXPIRED answer, until its LOGOFF or a login that needs its place.
 pub(crate) struct Ready {
     pub credential: Credential,
     pub keys: SessionKeys,
@@ -344,6 +344,29 @@ impl ConnectionState {
     pub fn remove_session(&mut self, session_id: u64) -> Vec<(Scope, u64)> {
         self.sessions.remove(&session_id);
         self.take_opens(|open| open.session_id == session_id)
+    }
+
+    /// Removes the oldest expired session that holds no open and owes no waiting request an
+    /// answer, so a login finds its place; every other session keeps its keys.
+    pub fn reclaim_expired(&mut self) {
+        let mut busy: HashSet<u64> = self
+            .waiting
+            .values()
+            .map(|waiting| waiting.session_id)
+            .collect();
+        busy.extend(self.opens.values().map(|open| open.session_id));
+        let oldest = self
+            .sessions
+            .iter()
+            .filter(|(session_id, session)| {
+                matches!(&session.stage, Stage::Ready(ready) if ready.expired)
+                    && !busy.contains(*session_id)
+            })
+            .min_by_key(|(_, session)| session.started)
+            .map(|(session_id, _)| *session_id);
+        if let Some(session_id) = oldest {
+            self.sessions.remove(&session_id);
+        }
     }
 
     pub fn cipher(&self) -> Option<Cipher> {

@@ -381,8 +381,10 @@ impl<B: SmbBackend> Connection<B> {
                 self.compose(&element.header, &reply, &context, Some(async_id), 0)
             }
         };
+        // The entry marks an answer still owed, so an expired session keeps its keys until sent.
+        let sent = self.transmit(message, Some(session_id)).await;
         self.state.lock().waiting.remove(&message_id);
-        if let Err(Fatal(reason)) = self.transmit(message, Some(session_id)).await {
+        if let Err(Fatal(reason)) = sent {
             debug!(reason, "SMB final response not sent");
             self.closing.cancel();
         }

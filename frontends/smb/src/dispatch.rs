@@ -336,7 +336,11 @@ impl<B: SmbBackend> Connection<B> {
         messages::parse_empty(&element.bytes).map_err(invalid)?;
         let closing = {
             let mut state = self.state.lock();
-            state.credential(context.session_id)?;
+            // An expired session still logs off, which frees its place on the connection.
+            match state.credential(context.session_id) {
+                Ok(_) | Err(status::NETWORK_SESSION_EXPIRED) => {}
+                Err(code) => return Err(code),
+            }
             state.take_opens(|open| open.session_id == context.session_id)
         };
         self.close_all(closing).await;

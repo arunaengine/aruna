@@ -218,7 +218,7 @@ impl<B: SmbBackend> Connection<B> {
     }
 
     /// A new session in handshake, or `None` while HANDSHAKE_LIMIT setups are unfinished or the
-    /// connection holds SESSION_LIMIT sessions.
+    /// connection holds SESSION_LIMIT sessions even after one expired session gave its place.
     fn new_session(&self) -> Result<Option<u64>, Fatal> {
         let started = Instant::now();
         loop {
@@ -229,6 +229,9 @@ impl<B: SmbBackend> Connection<B> {
                 .values()
                 .filter(|session| matches!(session.stage, Stage::Handshake(_)))
                 .count();
+            if unfinished < HANDSHAKE_LIMIT && state.sessions.len() >= SESSION_LIMIT {
+                state.reclaim_expired();
+            }
             if unfinished >= HANDSHAKE_LIMIT || state.sessions.len() >= SESSION_LIMIT {
                 return Ok(None);
             }
