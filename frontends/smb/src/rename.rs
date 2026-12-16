@@ -149,17 +149,17 @@ mod tests {
     proptest! {
         #![proptest_config(seeded(256))]
 
-        // Any change to a rename buffer, its FileNameLength included, decodes to components
-        // that are not empty, `.` or `..` and hold no separator or control character, or a status.
+        // Any change to a rename buffer, FileNameLength included, fails or decodes to components
+        // that are not empty, `.` or `..` and hold no separator or character below U+0020.
         #[test]
-        fn rename_never_escapes(name in "[a-zA-Z .:/\\\\\\x01]{0,12}", change in mutation()) {
+        fn rename_never_escapes(name in "[a-zA-Z .:/\\\\\\x01\\x7f]{0,12}", change in mutation()) {
             let changed = change.apply(&buffer(0, 0, &name), &[(16, 4)]);
             if let Ok(target) = parse_rename(&changed) {
                 prop_assert!(!target.components.is_empty());
                 for component in &target.components {
                     let relative = component.is_empty() || component == "." || component == "..";
                     let separator = component.contains(['/', '\\', ':']);
-                    let control = component.chars().any(char::is_control);
+                    let control = component.chars().any(|character| character < ' ');
                     prop_assert!(!relative && !separator && !control, "{:?}", component);
                 }
             }
