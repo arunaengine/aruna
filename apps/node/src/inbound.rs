@@ -25,6 +25,7 @@ use aruna_ops_data::replication::incoming::stream::{
     BaoAdmission, BaoAdmissionOperation, BaoPeerStream, ServeBaoOperation,
 };
 use aruna_ops_data::s3::summary_refresh::RefreshUsageOperation;
+use aruna_ops_identity::onboarding::retire_removed::RetireRemovedOperation;
 use aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome;
 use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
 use aruna_ops_identity::queue_backoff::retry_delay_ms;
@@ -570,6 +571,10 @@ async fn reconcile_inbound_topics(
             aruna_ops_work::federation::publish::PublishSoonOperation::new(realm_id, node_id);
         if let Err(error) = drive(soon, context).await {
             warn!(%error, "Registry publication was not moved up");
+        }
+        // A removed node must not finish an enrollment here with a secret it claimed before.
+        if let Err(error) = drive(RetireRemovedOperation::new(realm_id), context).await {
+            warn!(%error, "Secrets of removed nodes were not retired");
         }
     }
     let (node_id, realm_id) = (net_handle.node_id(), Some(*net_handle.realm_id()));

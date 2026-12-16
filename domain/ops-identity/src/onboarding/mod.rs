@@ -15,6 +15,7 @@ pub mod prune_secret;
 pub mod read_secret;
 pub mod recover_admin;
 pub mod reserve_secret;
+pub mod retire_removed;
 pub mod secret_state;
 
 /// Reads the secret record and the secret state of `enrollment_id`.
