@@ -77,13 +77,13 @@ type Turn = Result<Next<JobRunOutcome>, ImportRunError>;
 
 /// A failure of the run itself; the job's checkpoint stays for a retry.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct ImportRunError(String);
-
-impl From<IoError> for ImportRunError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum ImportRunError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error("the run lost its page")]
+    LostPage,
+    #[error("unexpected answer {0}")]
+    UnexpectedAnswer(&'static str),
 }
 
 impl BackendImportOperation {
@@ -110,9 +110,7 @@ impl BackendImportOperation {
     }
 
     fn run_mut(&mut self) -> Result<&mut ImportRun, ImportRunError> {
-        self.run
-            .as_mut()
-            .ok_or_else(|| ImportRunError("the run lost its page".to_string()))
+        self.run.as_mut().ok_or(ImportRunError::LostPage)
     }
 
     fn next_object(&mut self) -> Next<JobRunOutcome> {
@@ -127,8 +125,7 @@ impl BackendImportOperation {
         let Some(object) = self.objects.pop_front() else {
             return Ok(self.page_done());
         };
-        let run = (self.shared_run.clone())
-            .ok_or_else(|| ImportRunError("the run lost its page".to_string()))?;
+        let run = (self.shared_run.clone()).ok_or(ImportRunError::LostPage)?;
         self.current = Some(object.key.clone());
         self.minted += 1;
         self.step = Step::Object;
@@ -256,8 +253,7 @@ impl Operation for BackendImportOperation {
             },
             Step::Reads => match result.child::<PageReads, ItemError>()? {
                 Ok(page) => {
-                    let run = (self.run.as_mut())
-                        .ok_or_else(|| ImportRunError("the run lost its page".to_string()))?;
+                    let run = (self.run.as_mut()).ok_or(ImportRunError::LostPage)?;
                     run.page = page;
                     let taken = TakenPathsOperation::new(&run.shared, &self.listed);
                     self.step = Step::Taken;
@@ -267,8 +263,7 @@ impl Operation for BackendImportOperation {
             },
             Step::Taken => match result.child::<HashSet<String>, ItemError>()? {
                 Ok(taken) => {
-                    let mut run = (self.run.take())
-                        .ok_or_else(|| ImportRunError("the run lost its page".to_string()))?;
+                    let mut run = (self.run.take()).ok_or(ImportRunError::LostPage)?;
                     run.page.taken = taken;
                     self.shared_run = Some(Arc::new(run));
                     self.objects = std::mem::take(&mut self.listed).into();
@@ -279,10 +274,7 @@ impl Operation for BackendImportOperation {
             Step::Stops => {
                 let event = result.event()?;
                 let Event::Job(JobEvent::Stops(stops)) = event else {
-                    return Err(ImportRunError(format!(
-                        "unexpected answer {}",
-                        event.label()
-                    )));
+                    return Err(ImportRunError::UnexpectedAnswer(event.label()));
                 };
                 if stops.cancelled {
                     return Ok(Next::Done(JobRunOutcome::Cancelled));
@@ -321,10 +313,7 @@ impl Operation for BackendImportOperation {
             Step::Reported(after) => {
                 let event = result.event()?;
                 if !matches!(event, Event::Job(JobEvent::Reported)) {
-                    return Err(ImportRunError(format!(
-                        "unexpected answer {}",
-                        event.label()
-                    )));
+                    return Err(ImportRunError::UnexpectedAnswer(event.label()));
                 }
                 Ok(self.resume(after))
             }

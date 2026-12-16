@@ -2,9 +2,35 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::create::task_target;
+use super::list::TaskFilters;
+use super::spec::{map_execution_spec, parse_input_url, resolve_task_group, target_modes};
+use super::view::{
+    TaskDetails, TesView, build_task_log, family_record, project_tags, project_task, tes_state,
+};
 use super::*;
+use crate::jobs::family_report;
+use crate::routes::execution::jobs::ExecutionTarget;
+use crate::server::state::ServerState;
 use crate::tests::execution::{auth_for, build_state, management_state, node_id, realm};
-use std::time::Duration;
+use aruna_core::compute::output_glob;
+use aruna_core::structs::execution::job::identity::{JobId, JobState};
+use aruna_core::structs::execution::job::input::{
+    ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, JobPayload,
+    OutputDestination, WORKFLOW_RUN_TAG,
+};
+use aruna_core::structs::storage::replication::VersionedObjectArn;
+use aruna_ops_work::jobs::route::JobRouteError;
+use axum::extract::{ConnectInfo, Path, Query, RawQuery, State};
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::{Extension, Json};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+use ulid::Ulid;
 
 use axum::body::to_bytes;
 
@@ -13,12 +39,17 @@ use aruna_core::keyspaces::{
     AUTH_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_TOMBSTONE_KEYSPACE, GROUP_KEYSPACE,
     REALM_CONFIG_KEYSPACE, USER_ACCESS_KEYSPACE,
 };
-use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
-use aruna_core::structs::execution::job::local::{JobError, OutputObject};
+use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+use aruna_core::structs::execution::job::family::{
+    JobFamilyId, MAX_EXECUTION_OUTPUTS, PhysicalExecutionResult, ResultMessage, SubmissionId,
+};
+use aruna_core::structs::execution::job::local::{
+    JobError, JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
+};
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
 use aruna_core::structs::execution::job::record_keys::{alias_key, family_prefix};
 use aruna_core::structs::execution::job::record_rows;
-use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId,
@@ -278,6 +309,10 @@ fn maps_submit_errors() {
             StatusCode::BAD_REQUEST,
         ),
         (SubmitJobError::AuthorityDenied, StatusCode::FORBIDDEN),
+        (
+            SubmitJobError::OutputDenied("s3://dest".to_string()),
+            StatusCode::FORBIDDEN,
+        ),
         (
             SubmitJobError::ClockHealth(ClockHealthError::TimestampOverflow {
                 timestamp_ms: u64::MAX,
@@ -1771,6 +1806,9 @@ async fn creates_tagless_basic() {
     let access = issued_access(&state, group);
     write_credential(&state, &access).await;
     write_auth(&state, group, access.user_identity).await;
+    let context = state.get_ctx();
+    aruna_runner::testing::seed_bucket(&context, "dest", group, access.user_identity, Vec::new())
+        .await;
     let mut task = sample_task(group);
     task.tags.remove(GROUP_TAG_KEY);
 
@@ -1803,6 +1841,9 @@ async fn maps_target_modes() {
     let access = issued_access(&state, group);
     write_credential(&state, &access).await;
     write_auth(&state, group, access.user_identity).await;
+    let context = state.get_ctx();
+    aruna_runner::testing::seed_bucket(&context, "dest", group, access.user_identity, Vec::new())
+        .await;
 
     let (spec, _) = map_execution_spec(&sample_task(group), None, ExecutionTarget::Realm).unwrap();
     assert_eq!(spec.inputs[0].mode, InputMode::Mount);
@@ -1828,6 +1869,269 @@ async fn maps_target_modes() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The owner of `group` with the buckets `dest` and `open`, under the given DENY grant and realm
+/// request policies.
+async fn output_owner(
+    state: &ServerState,
+    group: Ulid,
+    (denied, policies): (&str, Vec<RequestPolicy>),
+) -> AuthContext {
+    let context = state.get_ctx();
+    let scope = (realm(), group, state.get_node_id());
+    let owner =
+        aruna_runner::testing::seed_open_access(&context, scope, denied, None, policies).await;
+    for bucket in ["dest", "open"] {
+        aruna_runner::testing::seed_bucket(&context, bucket, group, owner.user_id, Vec::new())
+            .await;
+    }
+    owner
+}
+
+/// A realm request policy that refuses every write into the bucket `dest`.
+fn dest_policy() -> RequestPolicy {
+    RequestPolicy {
+        policy_id: Ulid::from_parts(3, 3),
+        name: "no-dest-writes".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "permission == 'write' && path.endsWith('/dest')".to_string(),
+        enabled: true,
+    }
+}
+
+/// This realm server's node, whose network key `realm_server` uses.
+fn server_node() -> aruna_core::id::NodeId {
+    iroh::SecretKey::from_bytes(&[31; 32]).public()
+}
+
+/// A realm server with a network, so a realm task reaches the checks of its operation, and the
+/// owner of `group` that `output_owner` seeds. No job family placement is configured.
+async fn realm_server(
+    group: Ulid,
+    (denied, policies): (&str, Vec<RequestPolicy>),
+) -> (tempfile::TempDir, Arc<ServerState>, AuthContext) {
+    use aruna_core::structs::identity::auth::NodeCapabilities;
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+    use aruna_p2p::NetHandle;
+    use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = aruna_storage::storage::memory::MemoryStorage::open();
+    let config = NetConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        secret_key: Some(iroh::SecretKey::from_bytes(&[31; 32])),
+        realm_id: realm(),
+        discovery_method: DiscoveryMethod::None,
+        relay_method: RelayMethod::None,
+        ..NetConfig::default()
+    };
+    let net = NetHandle::new(config, storage.clone())
+        .await
+        .expect("net handle");
+    let mut context = aruna_runner::testing::test_context(storage);
+    context.net_handle = Some(net);
+    let state = ServerState::new(
+        Arc::new(context),
+        realm(),
+        server_node(),
+        NodeCapabilities::user_node(realm()).expect("capabilities"),
+        false,
+        None,
+        aruna_runner::jobs::runtime::JobsRuntime::new(),
+    )
+    .await;
+    let owner = output_owner(&state, group, (denied, policies.clone())).await;
+    // The seed wrote a realm config without nodes; this node joins it as a realm server.
+    let mut realm_config = RealmConfigDocument::new(realm(), Vec::new(), 1);
+    realm_config.request_policies = policies;
+    realm_config.ensure_node(server_node(), RealmNodeKind::Server);
+    let actor = Actor {
+        node_id: server_node(),
+        user_id: owner.user_id,
+        realm_id: realm(),
+    };
+    let event = state
+        .get_ctx()
+        .storage_handle
+        .send_storage_effect(StorageEffect::Write {
+            key_space: REALM_CONFIG_KEYSPACE,
+            key: realm().as_bytes().to_vec().into(),
+            value: realm_config.to_bytes(&actor).unwrap().into(),
+            txn_id: None,
+        })
+        .await;
+    assert!(matches!(
+        event,
+        aruna_core::events::Event::Storage(aruna_core::events::StorageEvent::WriteResult { .. })
+    ));
+    (dir, Arc::new(state), owner)
+}
+
+/// Creates `task` as `owner` and answers its status and TES payload.
+async fn created(
+    state: Arc<ServerState>,
+    owner: AuthContext,
+    task: TesTask,
+) -> (StatusCode, serde_json::Value) {
+    let response = create_task(
+        State(state),
+        Extension(Some(owner)),
+        Extension(None),
+        HeaderMap::new(),
+        Json(task),
+    )
+    .await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+/// The sample task without its input, so the realm run's output check decides it.
+fn output_task(group: Ulid, url: &str) -> TesTask {
+    let mut task = sample_task(group);
+    task.inputs.clear();
+    task.outputs[0].url = Some(url.to_string());
+    task
+}
+
+/// `owner` narrowed to its group on the realm server and to the folder `out` of `dest`.
+fn folder_only(owner: &AuthContext, group: Ulid) -> AuthContext {
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::{group_permission_path, object_permission_path};
+    let folder = object_permission_path(realm(), group, server_node(), "dest", "out");
+    let patterns = [
+        group_permission_path(realm(), group, server_node()),
+        format!("{folder}/**"),
+    ];
+    let mut narrowed = owner.clone();
+    narrowed.path_restrictions = Some(
+        (patterns.into_iter())
+            .map(|pattern| PathRestriction {
+                pattern,
+                permission: Permission::WRITE,
+            })
+            .collect(),
+    );
+    narrowed
+}
+
+// A caller kept from writing into an output bucket, by a DENY grant or by a request policy, is
+// refused by the run's operation, also with a credential narrowed to a folder of the bucket, and
+// TES answers the 403 that REST and MCP give.
+#[tokio::test]
+async fn refuses_unwritable_output() {
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+
+    let group = Ulid::from_bytes([5u8; 16]);
+    let denied = bucket_permission_path(realm(), group, server_node(), "dest");
+    for refusal in [
+        (denied.as_str(), Vec::new()),
+        ("none/**", vec![dest_policy()]),
+    ] {
+        for narrowed in [false, true] {
+            let (_dir, state, owner) = realm_server(group, refusal.clone()).await;
+            let owner = match narrowed {
+                true => folder_only(&owner, group),
+                false => owner,
+            };
+            let task = output_task(group, "s3://dest/out/report.txt");
+            let (status, payload) = created(state, owner, task).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "narrowed: {narrowed}");
+            assert_eq!(payload["status_code"], 403);
+            assert_eq!(payload["msg"], "forbidden", "narrowed: {narrowed}");
+        }
+    }
+}
+
+// A credential narrowed to a folder passes the bucket's checks for an output in that folder and
+// reaches the unconfigured job family placement, and is refused an output outside the folder.
+#[tokio::test]
+async fn restricted_folder_output() {
+    let group = Ulid::from_bytes([5u8; 16]);
+    let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
+    let narrowed = folder_only(&owner, group);
+    let inside = output_task(group, "s3://dest/out/report.txt");
+    let (status, payload) = created(state.clone(), narrowed.clone(), inside).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(payload["msg"], "job_placement_unavailable");
+    let outside = output_task(group, "s3://dest/other/report.txt");
+    let (status, payload) = created(state, narrowed, outside).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(payload["status_code"], 403);
+}
+
+// An output bucket this node does not record is the caller's error, in the TES error format.
+#[tokio::test]
+async fn refuses_unknown_bucket() {
+    let group = Ulid::from_bytes([5u8; 16]);
+    let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
+    let task = output_task(group, "s3://missing/out/report.txt");
+    let (status, payload) = created(state, owner, task).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(payload["msg"], "s3://missing: output bucket not found");
+}
+
+// A bucket of another group, a table bucket among them, answers exactly as one this node does not
+// record, so the caller learns neither that it exists nor what it is, also beside a missing bucket.
+#[tokio::test]
+async fn hides_foreign_buckets() {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+    use aruna_runner::testing::seed_bucket;
+
+    let (group, other) = (Ulid::from_bytes([5u8; 16]), Ulid::from_bytes([6u8; 16]));
+    for (beside, named) in [(false, "lake"), (true, "aaa")] {
+        let mut answers = Vec::new();
+        for (foreign, table) in [(false, false), (true, false), (true, true)] {
+            let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
+            let context = state.get_ctx();
+            if foreign {
+                seed_bucket(&context, "lake", other, owner.user_id, Vec::new()).await;
+            }
+            if table {
+                let row = TableBucket {
+                    incarnation: 1,
+                    created_at_ms: 1,
+                    created_by: owner.user_id,
+                };
+                let effect = StorageEffect::Write {
+                    key_space: TABLE_BUCKET_KEYSPACE,
+                    key: bucket_key("lake").into(),
+                    value: row.to_bytes().unwrap().into(),
+                    txn_id: None,
+                };
+                let _ = context.storage_handle.send_storage_effect(effect).await;
+            }
+            let mut task = output_task(group, "s3://lake/out/report.txt");
+            if beside {
+                task.outputs.push(TesOutput {
+                    url: Some("s3://aaa/out/other.txt".to_string()),
+                    path: "/out/other.txt".to_string(),
+                    ..Default::default()
+                });
+            }
+            answers.push(created(state, owner, task).await);
+        }
+        let absent = &answers[0];
+        assert_eq!(absent.0, StatusCode::BAD_REQUEST);
+        let text = format!("s3://{named}: output bucket not found");
+        assert_eq!(absent.1["msg"], text);
+        assert_eq!(answers[1], *absent);
+        assert_eq!(answers[2], *absent);
+    }
+}
+
+// The same owner names a bucket it may write, and the task passes the check and reaches the job
+// family placement, which this realm leaves unconfigured, so it answers 503.
+#[tokio::test]
+async fn accepts_writable_output() {
+    let group = Ulid::from_bytes([5u8; 16]);
+    let (_dir, state, owner) = realm_server(group, ("none/**", vec![dest_policy()])).await;
+    let task = output_task(group, "s3://open/out/report.txt");
+    let (status, payload) = created(state, owner, task).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(payload["msg"], "job_placement_unavailable");
 }
 
 #[tokio::test]

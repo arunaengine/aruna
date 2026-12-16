@@ -10,6 +10,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # The bounded poll for tests; only dev-dependencies enable it.
 test-hooks = ["dep:tokio"]

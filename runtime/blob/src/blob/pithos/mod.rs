@@ -853,6 +853,9 @@ mod tests {
 
     /// Counts the bytes allocated on the measuring thread only, so other tests do not disturb it.
     mod counting {
+        // The peak memory tests count bytes in a global allocator, which is an unsafe trait.
+        #![allow(unsafe_code)]
+
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
 

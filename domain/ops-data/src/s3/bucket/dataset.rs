@@ -17,20 +17,12 @@ use thiserror::Error;
 use ulid::Ulid;
 
 /// Why the metadata of a bucket could not be read.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
-#[error("bucket metadata read failed: {0}")]
-pub struct BucketMetadataError(String);
-
-impl From<IoError> for BucketMetadataError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
-}
-
-impl From<ConversionError> for BucketMetadataError {
-    fn from(error: ConversionError) -> Self {
-        Self(error.to_string())
-    }
+#[derive(Debug, Error, PartialEq)]
+pub enum BucketMetadataError {
+    #[error("bucket metadata read failed: {0}")]
+    Io(#[from] IoError),
+    #[error("bucket metadata read failed: {0}")]
+    Conversion(#[from] ConversionError),
 }
 
 /// The current metadata of a local bucket: its distributed set's settings, or the row of this
@@ -140,6 +132,16 @@ mod tests {
         };
         assert_eq!(read(6), Ok(Next::Done(None)));
         assert_eq!(read(7), Ok(Next::Done(Some(BucketMetadata::default()))));
+    }
+
+    // A row that does not decode fails with the decoding error.
+    #[test]
+    fn keeps_decoding_error() {
+        let rows = vec![Some(Value::from(vec![0xff_u8])), None];
+        assert!(matches!(
+            local().next(IoResult::Values(rows)),
+            Err(BucketMetadataError::Conversion(_))
+        ));
     }
 
     // A distributed bucket reads its set's record, and a missing record gives no metadata.

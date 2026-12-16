@@ -114,6 +114,13 @@ impl PermissionRules {
         allowed && self.restrictions_allow(path, required)
     }
 
+    /// Whether a role the caller holds directly denies `path`, whatever else would grant it.
+    pub fn denies(&self, path: &str) -> bool {
+        self.inner.rules.iter().any(|rule| {
+            rule.direct && rule.permission == Permission::DENY && rule.matcher.is_match(path)
+        })
+    }
+
     /// Patterns of the roles the caller holds directly, for callers that derive
     /// reachable subtrees instead of deciding one concrete path.
     pub fn direct_patterns(&self) -> Vec<(String, Permission)> {

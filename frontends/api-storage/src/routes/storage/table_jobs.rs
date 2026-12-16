@@ -31,12 +31,13 @@ use utoipa_axum::routes;
 use super::query::{PlanReads, TableSource, admit_tables, readable_bucket, run_planning};
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::jobs::{JobRequestError, RealmSubmit, submit_realm, validate_owned_bucket};
+use crate::jobs::{JobRequestError, RealmSubmit, submit_realm};
 use crate::routes::iceberg::refuse_table;
 use crate::routes::storage::writes::store_stream;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::features::Feature;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
+use aruna_ops_work::jobs::output_access::{OutputAccessOperation, OutputWriter};
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(submit_sql_job))
@@ -116,9 +117,12 @@ pub(super) async fn output_bucket(
 ) -> ServerResult<()> {
     refuse_table(state, bucket).await?;
     readable_bucket(state, bucket).await?;
-    let extras = aruna_core::request_policy::PolicyRequestExtras::rest();
-    let owned = validate_owned_bucket(state, auth, group_id, bucket, extras).await;
-    owned.map_err(job_error)
+    // The run's own check, made here as well so a refused caller gets nothing planned or stored.
+    let writer = OutputWriter::submitter(auth.clone());
+    let check = OutputAccessOperation::new(Some(writer), (group_id, state.get_node_id()), bucket);
+    let checked = aruna_runner::driver::drive(check, state.get_ctx().as_ref()).await;
+    checked.map_err(|error| job_error(JobRequestError::from_submit(error.into())))?;
+    Ok(())
 }
 
 /// A node of the realm with no executor would never run a job pinned to it.

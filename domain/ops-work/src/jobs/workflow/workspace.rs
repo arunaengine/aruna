@@ -32,6 +32,7 @@ use aruna_core::replication_protocol::BaoReadRefusal;
 use aruna_ops_data::replication::bao_read::BaoReadError;
 use aruna_ops_data::s3::object::get::GetObjectError;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectResult};
+use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::groups::routing::RoutingInputsError;
 use aruna_ops_identity::placement::policy::gate::GateContextError;
 
@@ -339,6 +340,18 @@ pub(super) fn authorization_error(scope: &str, error: AuthorizationError) -> Job
         JobError::retryable(message)
     } else {
         JobError::permanent(message)
+    }
+}
+
+/// A write check that decided nothing: a retryable storage fault or unread policy state retries.
+pub(super) fn write_check_error(scope: &str, error: AuthorizeError) -> JobError {
+    let message = format!("{scope} authorization failed: {error}");
+    match &error {
+        AuthorizeError::Storage(error) if !storage_retryable(error) => JobError::permanent(message),
+        AuthorizeError::Storage(_) | AuthorizeError::Policy(_) => JobError::retryable(message),
+        AuthorizeError::PermissionDenied | AuthorizeError::CheckFailed(_) => {
+            JobError::permanent(message)
+        }
     }
 }
 

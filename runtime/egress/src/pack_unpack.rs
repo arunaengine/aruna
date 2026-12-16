@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The git child gets its memory limit between fork and exec, through the unsafe `pre_exec`.
+#![cfg_attr(target_os = "linux", allow(unsafe_code))]
+
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]

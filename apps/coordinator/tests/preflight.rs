@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The offline check sets an environment variable, which edition 2024 makes unsafe.
+#![allow(unsafe_code)]
+
 use aruna_workflow_contract::preflight::{
     NodeKind, Severity, SuggestDirection, WorkflowLanguage, WorkflowSource,
 };
@@ -418,8 +421,8 @@ async fn offline_check(
     config: &str,
 ) -> Result<PreflightResult, ContractError> {
     static OFFLINE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the standard library locks the environment, and this is the value every
-    // coordinator process holds.
+    // SAFETY: one write per process, of the value every coordinator holds. `std::env` readers
+    // lock against it; C readers linked through uwe (SQLite) do not, which this test accepts.
     OFFLINE.call_once(|| unsafe { std::env::set_var("NXF_OFFLINE", "true") });
     let kind = PreflightKind::Check {
         source: source(&[("main.nf", NEXTFLOW), ("nextflow.config", config)]),

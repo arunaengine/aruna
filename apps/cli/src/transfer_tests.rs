@@ -424,3 +424,33 @@ fn keeps_foreign_partials() {
     assert!(!scratch.exists());
     assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
 }
+
+#[test]
+fn splits_exact_sizes() {
+    // No parts for an empty file, no zero-length last part, and a zero part size means one byte.
+    assert!(split_parts(0, 10).is_empty());
+    let parts = split_parts(20, 10);
+    let lengths: Vec<(i32, u64, u64)> = parts
+        .iter()
+        .map(|part| (part.number, part.offset, part.length))
+        .collect();
+    assert_eq!(lengths, vec![(1, 0, 10), (2, 10, 10)]);
+    assert_eq!(split_parts(3, 0).len(), 3);
+}
+
+#[test]
+fn detects_gone_session() {
+    // Only a missing session or the node's expiry text counts as gone; other refusals do not.
+    let api = |status, body| CliError::from(crate::error::ApiError::from_body(status, "", body));
+    assert!(session_gone(&api(404, "")));
+    assert!(session_gone(&api(
+        409,
+        r#"{"error":"session has expired"}"#
+    )));
+    assert!(!session_gone(&api(409, r#"{"error":"conflict"}"#)));
+    assert!(!session_gone(&api(
+        403,
+        r#"{"error":"session has expired"}"#
+    )));
+    assert!(!session_gone(&CliError::usage("session has expired")));
+}

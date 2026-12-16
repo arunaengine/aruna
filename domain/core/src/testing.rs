@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The environment guard sets and removes variables, which edition 2024 makes unsafe.
+#![allow(unsafe_code)]
+
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -123,13 +126,17 @@ pub struct EnvGuard {
 
 impl EnvGuard {
     /// Sets each variable with a value and removes each without one.
+    /// Callers hold their crate's environment lock for the life of the guard.
     pub fn swap(entries: &[(&str, Option<String>)]) -> Self {
         let previous = entries
             .iter()
             .map(|(key, value)| {
                 let previous = std::env::var(key).ok();
                 match value {
+                    // SAFETY: test builds only; callers hold their crate's environment lock, so no
+                    // other test touches the variables.
                     Some(value) => unsafe { std::env::set_var(key, value) },
+                    // SAFETY: the caller's environment lock keeps other tests out, as above.
                     None => unsafe { std::env::remove_var(key) },
                 }
                 ((*key).to_string(), previous)
@@ -158,7 +165,10 @@ impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (key, value) in self.previous.drain(..) {
             match value {
+                // SAFETY: callers create the guard after taking their environment lock, so it
+                // drops while the lock still keeps other tests away from the environment.
                 Some(value) => unsafe { std::env::set_var(key, value) },
+                // SAFETY: the same environment lock is still held, as above.
                 None => unsafe { std::env::remove_var(key) },
             }
         }

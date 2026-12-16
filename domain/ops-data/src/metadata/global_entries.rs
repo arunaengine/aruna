@@ -58,13 +58,13 @@ fn local_object(
 
 /// Why a dataset's entries could not be normalized.
 #[derive(Debug, Error, PartialEq)]
-#[error("{0}")]
-pub struct NormalizeError(String);
-
-impl From<IoError> for NormalizeError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+pub enum NormalizeError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    Bucket(#[from] GetBucketError),
+    #[error(transparent)]
+    Version(#[from] ObjectVersionError),
 }
 
 #[derive(Debug, PartialEq)]
@@ -174,7 +174,7 @@ impl Operation for NormalizeEntriesOperation {
                 let info = match result.child::<BucketInfo, GetBucketError>()? {
                     Ok(info) => Some(info),
                     Err(GetBucketError::NotFound) => None,
-                    Err(error) => return Err(NormalizeError(error.to_string())),
+                    Err(error) => return Err(NormalizeError::Bucket(error)),
                 };
                 let bucket = (self.current.as_ref()).map(|(_, bucket, _, _)| bucket.clone());
                 self.buckets.insert(bucket.unwrap_or_default(), info);
@@ -185,7 +185,7 @@ impl Operation for NormalizeEntriesOperation {
             }
             NormalizeStage::Version => {
                 let object = result.child::<ObjectVersion, ObjectVersionError>()?;
-                let object = object.map_err(|error| NormalizeError(error.to_string()))?;
+                let object = object?;
                 let value = self.current.take().map(|(value, ..)| value);
                 if let (Some(value), Some(version_id)) = (value, object.version_id)
                     && object.version.is_some_and(|version| !version.is_deleted())
@@ -568,5 +568,24 @@ mod tests {
             panic!("expected the unchanged document");
         };
         assert_eq!(count, 0);
+    }
+
+    // A failed bucket read other than a missing bucket keeps its error.
+    #[test]
+    fn keeps_bucket_error() {
+        use super::NormalizeError;
+        use aruna_core::bucket_read::GetBucketError;
+        use aruna_core::calls::ChildOutcome;
+        use aruna_core::structs::storage::blob::BucketInfo;
+        let realm = RealmId::from_bytes([1; 32]);
+        let document = json!({"@id": "s3://shared/a.txt"});
+        let mut normalize = super::NormalizeEntriesOperation::new(realm, node(3), document);
+        normalize.first().unwrap();
+        let failed = Err::<BucketInfo, _>(GetBucketError::Incomplete);
+        let answer = IoResult::Child(ChildOutcome::new(failed));
+        assert_eq!(
+            normalize.next(answer),
+            Err(NormalizeError::Bucket(GetBucketError::Incomplete))
+        );
     }
 }

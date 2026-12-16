@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::operation::Operation;
@@ -52,14 +53,18 @@ type Fetching = Result<Next<bool>, ImportError>;
 type Continuing = Result<Next<Vec<KeptStart>>, ImportError>;
 
 /// Why handing over imports stopped.
-#[derive(Clone, Debug, Error, PartialEq)]
-#[error("{0}")]
-pub struct ImportError(String);
-
-impl From<IoError> for ImportError {
-    fn from(error: IoError) -> Self {
-        Self(error.to_string())
-    }
+#[derive(Debug, Error, PartialEq)]
+pub enum ImportError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    Encoding(#[from] postcard::Error),
+    #[error(transparent)]
+    Conversion(#[from] ConversionError),
+    #[error(transparent)]
+    Connectors(#[from] ListSourceError),
+    #[error(transparent)]
+    Bucket(#[from] GetBucketError),
 }
 
 /// What a new coordinator keeps of a range's imports: jobs still to fetch from the former
@@ -118,7 +123,7 @@ impl Operation for KeepResumeOperation {
             }
             KeepStep::Checkpoint => {
                 let read = result.child::<Option<StagingJobCheckpoint>, IoError>()?;
-                let at = read.map_err(failed)?;
+                let at = read?;
                 let (job_id, spec) = self.current.take().ok_or(IoError::Unfinished)?;
                 self.jobs.push(job_id);
                 self.step = KeepStep::Kept;
@@ -195,7 +200,7 @@ impl Operation for FencedImportsOperation {
             FencedStep::Kept => {
                 let kept = result.value()?;
                 let kept = kept.as_deref().map(postcard::from_bytes).transpose();
-                self.jobs = kept.map_err(failed)?.unwrap_or_default();
+                self.jobs = kept?.unwrap_or_default();
                 self.step = FencedStep::Open;
                 let open = OpenImportsOperation::new(&self.bucket);
                 Ok(Next::Call(IoCall::child(open)))
@@ -384,7 +389,7 @@ impl Operation for FetchImportsOperation {
         match self.step {
             FetchStep::Kept => {
                 self.kept = Some(match result.value()? {
-                    Some(stored) => postcard::from_bytes(&stored).map_err(failed)?,
+                    Some(stored) => postcard::from_bytes(&stored)?,
                     None => Kept {
                         from: self.from,
                         pending: std::mem::take(&mut self.jobs),
@@ -404,7 +409,7 @@ impl Operation for FetchImportsOperation {
             }
             FetchStep::List => {
                 let listed = result.child::<ListSourceResult, ListSourceError>()?;
-                self.listed(listed.map_err(failed)?.connectors)
+                self.listed(listed?.connectors)
             }
             FetchStep::Share => {
                 let created = result.child::<SourceConnectorResult, SourceConnectorError>()?;
@@ -613,12 +618,12 @@ impl Operation for ContinueImportsOperation {
                 let Some(record) = result.value()? else {
                     return self.drop_row();
                 };
-                let view = DistributionView::from_bytes(&record).map_err(failed)?;
+                let view = DistributionView::from_bytes(&record)?;
                 self.recorded(view.snapshot())
             }
             ContinueStep::Bucket => {
                 let info = result.child::<BucketInfo, GetBucketError>()?;
-                let bucket = info.map_err(failed)?;
+                let bucket = info?;
                 let (key, ..) = self.current.take().ok_or(IoError::Unfinished)?;
                 let kept = self.kept.take().ok_or(IoError::Unfinished)?;
                 self.starts.push(KeptStart { key, kept, bucket });
@@ -674,7 +679,7 @@ impl ContinueImportsOperation {
         });
         match (member, range) {
             (Some(member), Some(range)) if range.coordinator == member.member_id => {
-                self.kept = Some(postcard::from_bytes(value).map_err(failed)?);
+                self.kept = Some(postcard::from_bytes(value)?);
                 let bucket = GetBucketOperation::new(snapshot.config.bucket.clone());
                 self.step = ContinueStep::Bucket;
                 Ok(Next::Call(IoCall::child(bucket)))
@@ -764,7 +769,7 @@ fn handover_parts(key: &[u8]) -> Option<(Ulid, Ulid)> {
 }
 
 fn encoded_row<T: Serialize>(key: Vec<u8>, row: &T) -> Result<IoCall, ImportError> {
-    Ok(state_row(key, postcard::to_allocvec(row).map_err(failed)?))
+    Ok(state_row(key, postcard::to_allocvec(row)?))
 }
 
 fn state_row(key: Vec<u8>, value: Vec<u8>) -> IoCall {
@@ -782,10 +787,6 @@ fn state_delete(key: Vec<u8>) -> IoCall {
 
 fn record_read(set_id: Ulid) -> IoCall {
     read_row(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec())
-}
-
-fn failed(error: impl std::fmt::Display) -> ImportError {
-    ImportError(error.to_string())
 }
 
 #[cfg(test)]

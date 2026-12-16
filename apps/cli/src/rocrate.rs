@@ -262,4 +262,72 @@ mod tests {
             "https://w3id.org/aruna/profile/p1"
         );
     }
+
+    #[test]
+    fn extends_conforms_list() {
+        // A Profile joins any earlier conformsTo, single or list, and needs a root entity.
+        let mut rocrate = sample();
+        rocrate["@graph"][1]["conformsTo"] = serde_json::json!({"@id": "a"});
+        add_profile(&mut rocrate, "b").unwrap();
+        let expected = serde_json::json!([{"@id": "a"}, {"@id": "b"}]);
+        assert_eq!(rocrate["@graph"][1]["conformsTo"], expected);
+        add_profile(&mut rocrate, "c").unwrap();
+        assert_eq!(
+            rocrate["@graph"][1]["conformsTo"][2],
+            serde_json::json!({"@id": "c"})
+        );
+        rocrate["@graph"][0]["about"]["@id"] = "missing".into();
+        let error = add_profile(&mut rocrate, "d").unwrap_err().to_string();
+        assert_eq!(error, "the crate has no root data entity");
+    }
+
+    #[test]
+    fn trims_long_slugs() {
+        // Paths keep at most 64 characters, never end with a hyphen, and need a usable name.
+        let mut rocrate = sample();
+        let name = format!("{} b", "a".repeat(63));
+        rocrate["@graph"][1]["name"] = name.into();
+        assert_eq!(
+            default_path(&rocrate).unwrap(),
+            format!("datasets/{}", "a".repeat(63))
+        );
+        rocrate["@graph"][1]["name"] = "!!!".into();
+        let error = default_path(&rocrate).unwrap_err().to_string();
+        assert_eq!(error, "the crate's name gives no path; pass --path");
+        rocrate["@graph"][1]["name"] = "   ".into();
+        let error = default_path(&rocrate).unwrap_err().to_string();
+        assert_eq!(error, "the crate's root has no name; pass --path");
+    }
+
+    #[test]
+    fn prefers_root_metadata() {
+        // The archive root wins over a top folder, and deeper metadata files are ignored.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, entries: &[(&str, &Value)]| {
+            let path = dir.path().join(name);
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (entry, value) in entries {
+                let options = zip::write::SimpleFileOptions::default();
+                writer.start_file(*entry, options).unwrap();
+                serde_json::to_writer(&mut writer, value).unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+        let mut nested = sample();
+        nested["@graph"][1]["name"] = "nested".into();
+        let both = [
+            ("top/ro-crate-metadata.json", &nested),
+            (METADATA_FILE, &sample()),
+        ];
+        assert_eq!(load_crate(&write("both.zip", &both)).unwrap(), sample());
+        let deep = [("a/b/ro-crate-metadata.json", &sample())];
+        let error = load_crate(&write("deep.zip", &deep))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with("deep.zip contains no ro-crate-metadata.json"),
+            "{error}"
+        );
+    }
 }

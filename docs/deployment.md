@@ -214,6 +214,13 @@ After starting the node, check peer reachability with `/run/aruna-doctor iroh ch
 - Iroh relay servers (peer discovery and fallback transport)
 - external S3 storage, Zenodo or InvenioRDM (if used), and the global realm registry (if enabled)
 
+Outbound requests that pass the node's egress screen are refused when they resolve to a loopback,
+private or platform-internal address. Two destinations do not pass that screen, because only the
+node operator or a realm administrator can set them: the OIDC provider endpoints (discovery and
+token) and the SMTP host of the realm email profile. Both may point at internal addresses, for
+example a mail relay on the same network. Give the realm administrator role only to people you
+trust with that reach.
+
 ## Deploying with Docker Compose
 
 Start by creating the host directory layout under `/srv/aruna`:

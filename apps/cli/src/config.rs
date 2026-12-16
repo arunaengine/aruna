@@ -165,5 +165,58 @@ mod tests {
             config.load_token(&profile),
             Err(CliError::NotSignedIn)
         ));
+        // A second logout succeeds when the profile and the token are already gone.
+        config.forget(&profile).unwrap();
+        assert!(config.load_profile().unwrap().is_none());
+    }
+
+    #[test]
+    fn saves_nested_profile() {
+        // The first login creates a missing config folder and stores every profile field.
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::new(Some(dir.path().join("a").join("b"))).unwrap();
+        assert!(config.load_profile().unwrap().is_none());
+        let profile = Profile {
+            api: "https://node.example/api/v1/".into(),
+            website: "https://node.example".into(),
+            node_id: Some("n1".into()),
+            realm_id: Some("r1".into()),
+            user_id: Some("u1".into()),
+            user_name: Some("J\u{f6}rg".into()),
+            session_id: Some("s1".into()),
+            expires_at: Some("2026-12-31T00:00:00Z".into()),
+        };
+        config.save_profile(&profile).unwrap();
+        let loaded = config.load_profile().unwrap().unwrap();
+        let fields = |saved: Profile| {
+            let ids = (saved.node_id, saved.realm_id, saved.user_id);
+            let user = (saved.user_name, saved.session_id, saved.expires_at);
+            (saved.api, saved.website, ids, user)
+        };
+        assert_eq!(fields(loaded), fields(profile));
+    }
+
+    #[test]
+    fn rejects_corrupt_profile() {
+        // A damaged profile is an error, never a silent sign-out.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PROFILE_FILE), b"{\"api\": ").unwrap();
+        let config = Config::new(Some(dir.path().to_path_buf())).unwrap();
+        assert!(matches!(config.load_profile(), Err(CliError::Json(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn narrows_profile_mode() {
+        // A profile that an older run left readable by others becomes owner-only on save.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(PROFILE_FILE);
+        std::fs::write(&file, b"{}").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let config = Config::new(Some(dir.path().to_path_buf())).unwrap();
+        config.save_profile(&Profile::default()).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

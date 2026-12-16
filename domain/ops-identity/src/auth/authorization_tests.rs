@@ -103,6 +103,11 @@ fn either() -> AuthorizeEitherOperation {
 
 /// The realm and the group authorization rows, the caller holding WRITE on `granted`.
 fn rule_rows(granted: &str) -> IoResult {
+    role_rows(granted, Permission::WRITE)
+}
+
+/// The realm and the group authorization rows, the caller holding `permission` on `pattern`.
+fn role_rows(pattern: &str, permission: Permission) -> IoResult {
     use aruna_core::structs::identity::auth::{Actor, Role};
     use aruna_core::structs::identity::group::GroupAuthorizationDocument;
     use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
@@ -116,7 +121,7 @@ fn rule_rows(granted: &str) -> IoResult {
     let role = Role {
         role_id: Ulid::from_bytes([9; 16]),
         name: "admins".to_string(),
-        permissions: HashMap::from([(granted.to_string(), Permission::WRITE)]),
+        permissions: HashMap::from([(pattern.to_string(), permission)]),
         assigned_users: HashSet::from([auth().user_id]),
     };
     let realm = RealmAuthorizationDocument {
@@ -224,6 +229,38 @@ fn either_policy_final() {
         });
     let answer = operation.next(IoResult::Child(ChildOutcome::new(denied)));
     assert!(matches!(answer, Err(AuthorizeError::Policy(_))));
+}
+
+// Without a grant only a role DENY on the path refuses by role, and the policies still decide.
+#[test]
+fn denial_only_refuses() {
+    let realm_id = auth().realm_id;
+    let path = format!("/{realm_id}/g/{}/data/node/dest", admin_group());
+    let check = || {
+        let extras = PolicyRequestExtras::rest();
+        AuthorizeOperation::unless_denied(realm_id, &auth(), &path, &Permission::WRITE, extras)
+    };
+    let elsewhere = format!("/{realm_id}/other");
+
+    let mut open = check();
+    assert!(matches!(open.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert!(is_child(&open.next(rule_rows(&elsewhere))));
+    assert_eq!(open.next(policy_passed()), Ok(Next::Done(())));
+
+    let mut denied = check();
+    denied.first().unwrap();
+    assert_eq!(
+        denied.next(role_rows(&path, Permission::DENY)),
+        Err(AuthorizeError::PermissionDenied)
+    );
+
+    let mut refused = check();
+    refused.first().unwrap();
+    refused.next(rule_rows(&elsewhere)).unwrap();
+    assert!(matches!(
+        refused.next(policy_denied()),
+        Err(AuthorizeError::Policy(_))
+    ));
 }
 
 #[test]

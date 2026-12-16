@@ -2,6 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// Windows offers the move that refuses an existing target only as a Win32 call.
+#![cfg_attr(windows, allow(unsafe_code))]
+
 use crate::PortalArtifactConfig;
 use aruna_wire::info::PortalStatus;
 use chrono::{SecondsFormat, Utc};
@@ -429,6 +432,8 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
             .collect())
     };
     let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both names are nul-terminated UTF-16 buffers that live past the call, and
+    // `MoveFileExW` keeps no pointer to them once it returns.
     let moved = unsafe {
         windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)
     };
