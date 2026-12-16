@@ -411,12 +411,17 @@ pub async fn submit_sql_job(
     Json(request): Json<SqlJobRequest>,
 ) -> ServerResult<(StatusCode, Json<QueryJobAccepted>)> {
     let output = crate::lookup::bucket_info(&state, &request.output_bucket).await?;
-    // A bucket of a group the caller cannot read answers as a missing one.
-    let group = group_permission_path(state.get_realm_id(), output.group_id, state.get_node_id());
-    if !permission_granted(&state, &auth, group, Permission::READ).await? {
-        return Err(ServerError::NotFound);
+    let written = group_write(&state, &auth, output.group_id).await;
+    // A caller refused the group's WRITE who cannot read the group either gets the answer of a
+    // missing bucket; READ is asked only then, as a request policy may deny it to a writer.
+    if matches!(written, Err(ServerError::Forbidden)) {
+        let (realm, node) = (state.get_realm_id(), state.get_node_id());
+        let group = group_permission_path(realm, output.group_id, node);
+        if !permission_granted(&state, &auth, group, Permission::READ).await? {
+            return Err(ServerError::NotFound);
+        }
     }
-    group_write(&state, &auth, output.group_id).await?;
+    written?;
     output_bucket(&state, &auth, output.group_id, &request.output_bucket).await?;
     let admitted = admit_tables(&state, &auth, &request.bucket, &request.tables).await?;
     let plan = JobPlan::Sql {
@@ -563,12 +568,16 @@ mod tests {
     }
 
     // The SQL job route answers a bucket of a group the caller cannot read exactly as a missing
-    // one, and refuses a caller who reads the group but may not write it.
+    // one, refuses a caller who reads the group but may not write it, and lets a writer whom a
+    // request policy refuses READ on the group go on as before.
     #[tokio::test]
     async fn sql_hides_groups() {
-        use crate::tests::distributed::{BUCKET, node_state};
+        use crate::tests::distributed::{BUCKET, LOCAL, PEER, node_state, write};
         use crate::tests::routes::open_paths;
+        use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+        use aruna_core::request_policy::{PolicyKind, RequestPolicy};
         use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNode, RealmNodeKind};
 
         let node = node_state().await;
         let missing = sql_answer(&node, &node.stranger, "absent").await;
@@ -581,8 +590,31 @@ mod tests {
             realm_id,
         };
         let group = group_permission_path(realm_id, node.group_id, node_id);
-        open_paths(&node.state.get_ctx(), &actor, node.group_id, &[group]).await;
+        let open = [group.clone()];
+        open_paths(&node.state.get_ctx(), &actor, node.group_id, &open).await;
         let denied = sql_answer(&node, &node.stranger, BUCKET).await;
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
+
+        let before = sql_answer(&node, &node.owner, BUCKET).await;
+        let refused = matches!(before.0, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN);
+        assert!(!refused, "the owner passes the group check: {before:?}");
+        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        config.nodes = [LOCAL, PEER]
+            .map(|seed| RealmNode {
+                node_id: crate::tests::distributed::node_id(seed).to_string(),
+                kind: RealmNodeKind::Server,
+            })
+            .to_vec();
+        config.request_policies.push(RequestPolicy {
+            policy_id: Ulid::from_bytes([7; 16]),
+            name: "no-group-reads".to_string(),
+            kind: PolicyKind::Deny,
+            when: None,
+            expression: format!("permission == 'read' && path == '{group}'"),
+            enabled: true,
+        });
+        let (key, value) = (realm_id.as_bytes().to_vec(), config.to_bytes(&actor).unwrap());
+        write(&node.state, REALM_CONFIG_KEYSPACE, key, value).await;
+        assert_eq!(sql_answer(&node, &node.owner, BUCKET).await, before);
     }
 }
