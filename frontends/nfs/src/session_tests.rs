@@ -513,6 +513,66 @@ async fn budget_keeps_created() {
     );
 }
 
+// A client whose repeated EXCHANGE_ID and CREATE_SESSION keep failing at a full budget renews
+// nothing: its idle sessions go after the idle limit, and the next retry gets a session.
+#[tokio::test]
+async fn setup_retries_expire() {
+    let now = Instant::now();
+    let lease = Duration::from_secs(90);
+    let mut table = SessionTable::new(1);
+    let caller = principal();
+    let exchange = table
+        .exchange(sender(&caller, 1), owner(0), [1; 8], now)
+        .expect("exchange");
+    let client_id = exchange.client_id;
+    let charge = 64 * 1024;
+    let fore = ChannelAttributes {
+        max_requests: 1,
+        max_cached: (charge - size_of::<Session>() - size_of::<Slot>()) as u32,
+        ..proposal()
+    };
+    let count = CACHE_BUDGET / charge;
+    let mut sequence = exchange.sequence;
+    // Every session keeps a reply, so none can go to make room.
+    for number in 0..count {
+        let request = create_numbered(client_id, sequence, number, fore);
+        table
+            .create_session(sender(&caller, 1), request, now)
+            .expect("create");
+        sequence += 1;
+        let started = first_request(&mut table, number, now);
+        assert!(matches!(started, SlotDecision::Execute { .. }));
+        let reply = SlotReply::Uncached { digest: [1; 32] };
+        table.finish(&session(number), 0, reply);
+    }
+    for leases in 1..=8 {
+        let at = now + lease * leases;
+        let again = table
+            .exchange(sender(&caller, 1), owner(0), [1; 8], at)
+            .expect("exchange");
+        assert_eq!((again.client_id, again.confirmed), (client_id, true));
+        let request = create_numbered(client_id, sequence, count, fore);
+        let refused = table.create_session(sender(&caller, 1), request, at);
+        assert_eq!(refused.unwrap_err(), NfsStat4::Delay);
+        assert!(table.forget_idle(at, lease * 8).is_empty());
+    }
+    let later = now + lease * 9;
+    assert_eq!(
+        table.forget_idle(later, lease * 8),
+        vec![client_id],
+        "the retries renewed nothing"
+    );
+    let fresh = table
+        .exchange(sender(&caller, 1), owner(0), [1; 8], later)
+        .expect("exchange");
+    assert!(!fresh.confirmed);
+    let request = create_numbered(fresh.client_id, fresh.sequence, count, fore);
+    let (created, _) = table
+        .create_session(sender(&caller, 1), request, later)
+        .expect("the retry gets a session");
+    assert_eq!(created.fore.max_requests, 1);
+}
+
 // A host holds CLIENT_LIMIT client records. One more drops its oldest unconfirmed record, and
 // once every record is confirmed a new owner waits with DELAY while a known one is served.
 #[tokio::test]

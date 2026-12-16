@@ -88,7 +88,11 @@ impl SessionTable {
                 if existing.confirmed && existing.principal != *sender.principal {
                     return Err(NfsStat4::ClientInUse);
                 }
-                existing.renewed = now;
+                // Only SEQUENCE and a new session renew a confirmed record, so a client whose
+                // setup keeps failing cannot keep its idle sessions from the sweeper.
+                if !existing.confirmed {
+                    existing.renewed = now;
+                }
                 return Ok(ExchangeResult {
                     client_id: existing.client_id,
                     sequence: existing.sequence,
