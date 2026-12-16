@@ -5,6 +5,7 @@
 
 use super::super::cache::deterministic;
 use super::super::data::{area_of, resolve};
+use crate::jobs::lifecycle::submit_external::WORKFLOW_KEY_PREFIX;
 use crate::jobs::workflow::prepare::NETWORK_TAG_KEY;
 use aruna_core::compute::valid_vault_env;
 use aruna_core::job_request::LABEL_TAG_PREFIX;
@@ -33,7 +34,7 @@ pub fn task_key_of(seed: &str) -> String {
 /// The idempotency key of one attempt's child job: the run, the task key, the task's place in
 /// the run and the attempt, so a repeated call after a restart names the same child.
 pub fn child_key(run_id: Ulid, task_key: &str, occurrence: u64, attempt: u32) -> String {
-    format!("workflow-task/{run_id}/{task_key}/{occurrence}/{attempt}")
+    format!("{WORKFLOW_KEY_PREFIX}{run_id}/{task_key}/{occurrence}/{attempt}")
 }
 
 /// The number a task has in the run: uwe's, or a stable one derived from the attempt name.
