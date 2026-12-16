@@ -10,6 +10,7 @@ use crate::auth::enforcement::{
 use crate::auth::error::{AuthorizeError, PolicyEnforcementError, check_error};
 use crate::auth::permission_rules::{
     GroupPermissionRules, PermissionRules, PermissionRulesConfig, PermissionRulesOperation,
+    read_rules, rule_reads,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
@@ -52,6 +53,8 @@ pub struct AuthorizeOperation {
     auth: AuthContext,
     path: String,
     permission: Permission,
+    /// Whether a role must grant `permission`; otherwise only a role DENY refuses by role.
+    grant: bool,
     request: Option<PolicyRequest>,
 }
 
@@ -68,7 +71,23 @@ impl AuthorizeOperation {
             auth: auth.clone(),
             path: path.to_string(),
             permission: permission.clone(),
+            grant: true,
             request: Some(policy_request_with(path, permission, Some(auth), extras)),
+        }
+    }
+
+    /// Like [`Self::new`] without the grant: only a role DENY on `path` or a request policy
+    /// refuses. For a caller whose objects below `path` are authorized one by one.
+    pub fn unless_denied(
+        realm_id: RealmId,
+        auth: &AuthContext,
+        path: &str,
+        permission: &Permission,
+        extras: PolicyRequestExtras,
+    ) -> Self {
+        Self {
+            grant: false,
+            ..Self::new(realm_id, auth, path, permission, extras)
         }
     }
 }
@@ -78,6 +97,10 @@ impl Operation for AuthorizeOperation {
     type Error = AuthorizeError;
 
     fn first(&mut self) -> AuthorizeTurn {
+        if !self.grant {
+            let reads = rule_reads(&self.path).map_err(check_error)?;
+            return Ok(Next::Call(IoCall::Read(reads)));
+        }
         Ok(Next::Call(check_call(
             &self.auth,
             &self.path,
@@ -90,7 +113,14 @@ impl Operation for AuthorizeOperation {
             enforced(result)?;
             return Ok(Next::Done(()));
         };
-        if !check_answer(result)? {
+        let allowed = match self.grant {
+            true => check_answer(result)?,
+            false => {
+                let rules = read_rules(&self.auth, result.values()?).map_err(check_error)?;
+                !rules.denies(&self.path)
+            }
+        };
+        if !allowed {
             return Err(AuthorizeError::PermissionDenied);
         }
         Ok(Next::Call(IoCall::child(EnforcePolicyOperation::new(

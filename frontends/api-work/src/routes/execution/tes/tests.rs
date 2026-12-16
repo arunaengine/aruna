@@ -1995,8 +1995,30 @@ fn output_task(group: Ulid, url: &str) -> TesTask {
     task
 }
 
+/// `owner` narrowed to its group on the realm server and to the folder `out` of `dest`.
+fn folder_only(owner: &AuthContext, group: Ulid) -> AuthContext {
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::{group_permission_path, object_permission_path};
+    let folder = object_permission_path(realm(), group, server_node(), "dest", "out");
+    let patterns = [
+        group_permission_path(realm(), group, server_node()),
+        format!("{folder}/**"),
+    ];
+    let mut narrowed = owner.clone();
+    narrowed.path_restrictions = Some(
+        (patterns.into_iter())
+            .map(|pattern| PathRestriction {
+                pattern,
+                permission: Permission::WRITE,
+            })
+            .collect(),
+    );
+    narrowed
+}
+
 // A caller kept from writing into an output bucket, by a DENY grant or by a request policy, is
-// refused by the run's operation, and TES answers the 403 that REST and MCP give.
+// refused by the run's operation, also with a credential narrowed to a folder of the bucket, and
+// TES answers the 403 that REST and MCP give.
 #[tokio::test]
 async fn refuses_unwritable_output() {
     use aruna_core::structs::storage::blob::bucket_permission_path;
@@ -2007,12 +2029,35 @@ async fn refuses_unwritable_output() {
         (denied.as_str(), Vec::new()),
         ("none/**", vec![dest_policy()]),
     ] {
-        let (_dir, state, owner) = realm_server(group, refusal).await;
-        let task = output_task(group, "s3://dest/out/report.txt");
-        let (status, payload) = created(state, owner, task).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(payload["status_code"], 403);
+        for narrowed in [false, true] {
+            let (_dir, state, owner) = realm_server(group, refusal.clone()).await;
+            let owner = match narrowed {
+                true => folder_only(&owner, group),
+                false => owner,
+            };
+            let task = output_task(group, "s3://dest/out/report.txt");
+            let (status, payload) = created(state, owner, task).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "narrowed: {narrowed}");
+            assert_eq!(payload["status_code"], 403);
+        }
     }
+}
+
+// A credential narrowed to a folder passes the bucket's checks for an output in that folder and
+// reaches the unconfigured job family placement, and is refused an output outside the folder.
+#[tokio::test]
+async fn restricted_folder_output() {
+    let group = Ulid::from_bytes([5u8; 16]);
+    let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
+    let narrowed = folder_only(&owner, group);
+    let inside = output_task(group, "s3://dest/out/report.txt");
+    let (status, payload) = created(state.clone(), narrowed.clone(), inside).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(payload["msg"], "job_placement_unavailable");
+    let outside = output_task(group, "s3://dest/other/report.txt");
+    let (status, payload) = created(state, narrowed, outside).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(payload["status_code"], 403);
 }
 
 // An output bucket this node does not record is the caller's error, in the TES error format.

@@ -68,7 +68,8 @@ pub enum OutputAccessError {
 }
 
 /// Reads the bucket record, then authorizes WRITE on the bucket, or on one object of it, as the
-/// writer. Without a writer only the record is checked. Answers the bucket.
+/// writer; for a path-restricted writer the bucket need only be free of denials. Without a writer
+/// only the record is checked. Answers the bucket.
 #[derive(Debug, PartialEq)]
 pub struct OutputAccessOperation {
     writer: Option<OutputWriter>,
@@ -141,17 +142,18 @@ impl OutputAccessOperation {
         if info.group_id != self.group_id {
             return Err(OutputAccessError::OtherGroup(bucket));
         }
-        // A path-restricted writer may hold WRITE on folders only, so its outputs are judged
-        // object by object, never on the whole bucket.
-        let writer = (self.writer.as_ref())
-            .filter(|writer| self.key.is_some() || writer.auth.path_restrictions.is_none());
-        let Some(writer) = writer else {
+        let Some(writer) = self.writer.as_ref() else {
             return Ok(Next::Done(info));
         };
         let auth = &writer.auth;
-        let path = self.path(auth);
-        let extras = writer.extras.clone();
-        let check = AuthorizeOperation::new(auth.realm_id, auth, &path, &Permission::WRITE, extras);
+        let (path, extras) = (self.path(auth), writer.extras.clone());
+        let (realm, write) = (auth.realm_id, &Permission::WRITE);
+        // A path-restricted writer may hold WRITE on folders only, so its objects are checked
+        // where they are named; a role DENY or a policy on the bucket still refuses it here.
+        let check = match self.key.is_none() && auth.path_restrictions.is_some() {
+            true => AuthorizeOperation::unless_denied(realm, auth, &path, write, extras),
+            false => AuthorizeOperation::new(realm, auth, &path, write, extras),
+        };
         self.info = Some(info);
         Ok(Next::Call(IoCall::child(check)))
     }
@@ -369,15 +371,25 @@ mod tests {
         }
     }
 
-    // A restricted writer is judged per object: the bucket alone is only looked up, an object of it
-    // is authorized on its own path.
+    // A restricted writer's bucket is checked for denials only, with its context, and a denial
+    // refuses it as it refuses the unrestricted writer; an object is authorized on its own path.
     #[test]
     fn restricted_writer_objects() {
         let mut whole = check(Some(restricted()));
         whole.first().expect("bucket read");
+        let path = bucket_permission_path(REALM, group(), node(1), "dest");
+        let narrowed = restricted();
+        let (auth, write) = (&narrowed.auth, &Permission::WRITE);
+        let denials = AuthorizeOperation::unless_denied(REALM, auth, &path, write, narrowed.extras);
         assert_eq!(
             whole.next(bucket(Ok(info(group())))),
-            Ok(Next::Done(info(group())))
+            Ok(Next::Call(IoCall::child(denials)))
+        );
+        let denied = whole.next(verdict(Err(AuthorizeError::PermissionDenied)));
+        let error = SubmitJobError::from(denied.expect_err("denied"));
+        assert_eq!(
+            error,
+            SubmitJobError::OutputDenied("s3://dest".to_string())
         );
 
         let mut object = check(Some(restricted())).with_key("out/a.txt");
