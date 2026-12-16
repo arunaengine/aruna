@@ -8,7 +8,8 @@ use std::net::Ipv4Addr;
 use super::*;
 use crate::filehandle::HANDLE_SIZE;
 use crate::mock::{
-    DIRECTORY_VERIFIER, Fixture, MockBackend, ROOT, WRITE_VERIFIER, mutation, runtime, seeded,
+    DATA_LIMIT, DIRECTORY_VERIFIER, Fixture, MockBackend, ROOT, WRITE_VERIFIER, mutation, runtime,
+    seeded,
 };
 use crate::types::{access, attribute, sequence_flag, share};
 use proptest::collection::vec;
@@ -583,6 +584,32 @@ async fn slot_replay_once() {
     let retried = reply(harness.call(uncached).await);
     assert_eq!(retried.status, NfsStat4::RetryUncached.code());
     assert_eq!(harness.backend.state.lock().writes, 2);
+}
+
+// A mock file holds at most DATA_LIMIT bytes: a WRITE that ends past it answers FILE_TOO_BIG
+// before the mock grows the file, and one that ends at the limit is served.
+#[tokio::test]
+async fn mock_data_bounded() {
+    let mut harness = Harness::new().await;
+    let stateid = harness.open("data").await;
+    let file = harness.backend.state.lock().next_object - 1;
+    let handle = harness.handle(&harness.fixture.export, file);
+    let limit = DATA_LIMIT as u64;
+    let cases = [
+        (u64::MAX - 1, NfsStat4::FileTooBig),
+        (limit, NfsStat4::FileTooBig),
+        (limit - 1, NfsStat4::Ok),
+    ];
+    for (offset, expected) in cases {
+        let written = harness
+            .ops()
+            .putfh(&handle)
+            .write(&stateid, offset, b"x")
+            .body();
+        let result = reply(harness.call(written).await);
+        assert_eq!(result.status, expected.code(), "offset {offset}");
+    }
+    assert_eq!(harness.backend.state.lock().writes, 1);
 }
 
 // A cached reply whose grant no longer holds is refused at RPC admission; the slot keeps

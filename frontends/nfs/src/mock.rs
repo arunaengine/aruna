@@ -31,6 +31,9 @@ use crate::types::{NfsStat4, NfsTime, NfsType4, StableHow, share};
 pub const ROOT: u64 = 1;
 pub const DIRECTORY_VERIFIER: [u8; 8] = [9; 8];
 pub const WRITE_VERIFIER: [u8; 8] = [5; 8];
+/// The most bytes one mock file holds; past it a size or a write answers FILE_TOO_BIG, so a
+/// small fuzz input cannot make the mock allocate a huge file.
+pub const DATA_LIMIT: usize = 1 << 20;
 
 pub struct Node {
     pub name: String,
@@ -106,6 +109,14 @@ fn range_end(range: LockRange) -> u64 {
     } else {
         range.offset.saturating_add(range.length)
     }
+}
+
+/// The file length for a file that ends at `end`, or FILE_TOO_BIG past DATA_LIMIT.
+fn bounded_length(end: u64) -> Result<usize, NfsStat4> {
+    usize::try_from(end)
+        .ok()
+        .filter(|length| *length <= DATA_LIMIT)
+        .ok_or(NfsStat4::FileTooBig)
 }
 
 fn overlaps(first: LockRange, second: LockRange) -> bool {
@@ -401,12 +412,13 @@ impl NfsBackend for MockBackend {
         if change.size.is_some() && Self::denied(&locked, object, state, share::WRITE) {
             return Err(NfsStat4::Locked);
         }
+        let size = change.size.map(bounded_length).transpose()?;
         let node = locked
             .nodes
             .get_mut(&(object.mount_id, object.object_id))
             .ok_or(NfsStat4::Stale)?;
-        if let Some(size) = change.size {
-            node.data.resize(size as usize, 0);
+        if let Some(size) = size {
+            node.data.resize(size, 0);
         }
         if let Some(mode) = change.mode {
             node.mode = mode;
@@ -556,6 +568,7 @@ impl NfsBackend for MockBackend {
         if Self::denied(&locked, object, state, share::WRITE) {
             return Err(NfsStat4::Locked);
         }
+        let end = bounded_length(offset.saturating_add(data.len() as u64))?;
         if let IoState::Open { owner, lock_owner } = state {
             let writer = lock_owner.as_ref().unwrap_or(owner);
             locked.writers.push(writer.clone());
@@ -565,11 +578,10 @@ impl NfsBackend for MockBackend {
             .nodes
             .get_mut(&(object.mount_id, object.object_id))
             .ok_or(NfsStat4::Stale)?;
-        let start = offset as usize;
-        if node.data.len() < start + data.len() {
-            node.data.resize(start + data.len(), 0);
+        if node.data.len() < end {
+            node.data.resize(end, 0);
         }
-        node.data[start..start + data.len()].copy_from_slice(&data);
+        node.data[end - data.len()..end].copy_from_slice(&data);
         node.change += 1;
         Ok(WriteReply {
             count: data.len() as u32,
@@ -618,7 +630,7 @@ impl NfsBackend for MockBackend {
                 CreateMode::Exclusive(_) => {}
                 CreateMode::Unchecked => {
                     if let Some(size) = change.size {
-                        node.data.resize(size as usize, 0);
+                        node.data.resize(bounded_length(size)?, 0);
                     }
                 }
             }
