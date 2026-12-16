@@ -796,7 +796,7 @@ fn run_steps(
         (&staging_rows, &staged.rewrites.rows),
         (&owner_rows, &stale.owner_writes),
         (&cleanup_rows, &old_uploads.blob_deletes),
-        (&work_rows, &tasks),
+        (&work_rows, &tasks.rows),
     ]
     .into_iter()
     .chain(
@@ -1051,7 +1051,7 @@ fn run_steps(
         import_intents_rewritten: import_intents.rewritten,
         task_rows_scanned: task_rows.scanned,
         task_rows_rewritten: task_rows.rewritten,
-        tasks_settled: tasks.len(),
+        tasks_settled: tasks.rows.len(),
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
