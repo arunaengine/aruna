@@ -33,6 +33,7 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::object_permission_path;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::types::{GroupId, Key};
+use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
@@ -438,8 +439,16 @@ impl Operation for StartRunOperation {
             AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
             AdmitStep::Output(view) => {
                 require_bucket(result, "the output bucket does not exist")?;
-                self.encryption(*view)
+                self.guard_output(*view)
             }
+            AdmitStep::Table(view) => match result.child::<(), BucketGuardError>()? {
+                // Offered directories keep the write rules of their own paths.
+                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.encryption(*view),
+                Err(BucketGuardError::TableBucket(bucket)) => {
+                    Err(CatalogError::Conflict(SubmitJobError::TableBucket(bucket).to_string()))
+                }
+                Err(error) => Err(CatalogError::Storage(error.to_string())),
+            },
             AdmitStep::Encryption(view) => {
                 let protected = self.protection(result)?;
                 self.read_config(view, protected)
@@ -948,6 +957,17 @@ impl StartRunOperation {
         Ok(())
     }
 
+    /// Refuses a table bucket as the output only once the creator may write it, so a caller
+    /// without access learns nothing of the bucket's kind.
+    fn guard_output(&mut self, view: VersionView) -> AdmitNext {
+        let bucket = (self.request.output.as_ref()).map(|output| output.bucket.clone());
+        let Some(bucket) = bucket else {
+            return self.encryption(view);
+        };
+        self.step = AdmitStep::Table(Box::new(view));
+        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+    }
+
     /// Reads whether local input buckets (from pins and `values`) and the output bucket encrypt.
     fn encryption(&mut self, view: VersionView) -> AdmitNext {
         let local = self.node.0;
@@ -1391,6 +1411,7 @@ enum AdmitStep {
         scan: Box<DirScan>,
     },
     Output(Box<VersionView>),
+    Table(Box<VersionView>),
     Encryption(Box<VersionView>),
     Config {
         view: Box<VersionView>,

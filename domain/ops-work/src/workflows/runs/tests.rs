@@ -655,6 +655,37 @@ async fn protects_encrypted_runs() {
     assert_eq!(spec.file_outputs[1].destination, work);
 }
 
+// A table bucket as the output refuses the run only once its creator may write the bucket; a
+// table bucket the creator may not write answers as any bucket it may not write.
+#[tokio::test]
+async fn refuses_table_outputs() {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+
+    let runs = runs().await;
+    let (context, alice, bob) = (&runs.fixture.context, &runs.fixture.alice, &runs.fixture.bob);
+    let group_b = runs.fixture.group_b;
+    aruna_runner::testing::seed_bucket(context, "lake", group_b, bob.user_id, Vec::new()).await;
+    for bucket in ["results", "lake"] {
+        let row = TableBucket {
+            incarnation: 1,
+            created_at_ms: 1,
+            created_by: alice.user_id,
+        };
+        let value = row.to_bytes().expect("table row");
+        write(context, TABLE_BUCKET_KEYSPACE, bucket_key(bucket), value).await;
+    }
+    let mut request = runs.request(None, json!({"message": "Hola"}));
+    let own = runs.start(alice, request.clone()).await;
+    let text = "results is a table bucket; its tables change through the Iceberg catalog";
+    assert_eq!(own.err(), Some(CatalogError::Conflict(text.into())));
+    if let Some(output) = request.output.as_mut() {
+        output.bucket = "lake".into();
+    }
+    let foreign = runs.start(alice, request).await;
+    assert_eq!(foreign.err(), Some(CatalogError::Forbidden));
+}
+
 // A whole run: the session starts, the log is stored before each acknowledgement, live events
 // change the records and the stream, and the reported end closes the run.
 #[tokio::test]
