@@ -855,7 +855,11 @@ mod tests {
         let mut session_only = scope.caller.clone();
         session_only.path_restrictions = None;
         let widened = drive(session_only.read_check("lab", "target"), &context).await;
-        assert_eq!(widened, Ok(group), "only the restrictions refuse the target");
+        assert_eq!(
+            widened,
+            Ok(group),
+            "only the restrictions refuse the target"
+        );
     }
 
     // A device holds no output bucket, so it forwards the run without a write check; the holder
