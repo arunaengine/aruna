@@ -232,8 +232,14 @@ impl<B: SmbBackend> Connection<B> {
         Ok((view, authorized))
     }
 
+    /// Closes opens that `take_opens` removed. Each keeps its place under OPEN_LIMIT until the
+    /// backend closed it or took it into its orphan queue.
     pub(crate) async fn close_all(&self, opens: Vec<(Scope, u64)>) {
-        for (scope, handle) in opens {
+        let places: Vec<_> = opens
+            .into_iter()
+            .map(|open| (open, OpenReservation::new(&self.state)))
+            .collect();
+        for ((scope, handle), _place) in places {
             if let Err(error) = self.backend.close(&scope, handle).await {
                 if self.backend.holds_handle(&scope, handle) {
                     tracing::warn!(

@@ -209,7 +209,8 @@ impl<B: SmbBackend> Connection<B> {
             Ok(reply) => reply,
             Err(code) => {
                 tracing::debug!(code, "SMB session setup refused");
-                self.state.lock().remove_session(session_id);
+                let opens = self.state.lock().remove_session(session_id);
+                self.close_all(opens).await;
                 Reply::fail(code)
             }
         };

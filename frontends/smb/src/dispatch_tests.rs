@@ -1063,6 +1063,52 @@ async fn close_keeps_place() {
     open(&mut client, "kept", FILE_WRITE_DATA).await;
 }
 
+// A TREE_DISCONNECT keeps the place of each open it closes until the backend has closed it, so a
+// CREATE on another tree meanwhile is refused before the backend sees it.
+#[tokio::test]
+async fn disconnect_keeps_places() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("file", ObjectKind::File, b"data");
+    backend.put("slow", ObjectKind::File, b"slow");
+    backend.put("kept", ObjectKind::File, b"kept");
+    let home = client.tree_id;
+    open(&mut client, "slow", FILE_READ_DATA).await;
+    let other = client.connect(crate::testing::BUCKET).await;
+    assert_eq!(other.status(), status::SUCCESS);
+    client.tree_id = other.header.tree_id;
+    let file = open(&mut client, "file", FILE_READ_DATA).await;
+    for _ in 2..crate::session::OPEN_LIMIT {
+        open(&mut client, "file", FILE_READ_DATA).await;
+    }
+    backend.state.lock().gated = Some("slow".to_owned());
+    let header = client.header(Command::Lock, 1);
+    let range = [(0, 1, LOCK_EXCLUSIVE | LOCK_IMMEDIATE)];
+    let lock = TestClient::message(&header, &lock_body(file, &range));
+    let mut header = client.header(Command::TreeDisconnect, 1);
+    header.tree_id = home;
+    let disconnect = TestClient::message(&header, &messages::empty_body());
+    // A LOCK in the compound makes the server run it on its own task.
+    let compound = join_compound(vec![lock, disconnect]);
+    client.send_sealed(&compound).await;
+    backend.reached.notified().await;
+    let calls = backend.state.lock().calls.len();
+    let over = client.create("kept", FILE_WRITE_DATA, OVERWRITE, 0).await;
+    assert_eq!(
+        over.status(),
+        status::TOO_MANY_FILES,
+        "a closing open holds its place"
+    );
+    assert_eq!(backend.state.lock().calls.len(), calls, "no backend call");
+    backend.state.lock().gated = None;
+    backend.gate.notify_one();
+    let response = client.receive().await.expect("compound response");
+    assert_eq!(
+        compound_statuses(&response),
+        vec![status::SUCCESS, status::SUCCESS]
+    );
+    open(&mut client, "kept", FILE_WRITE_DATA).await;
+}
+
 // A session holds TREE_LIMIT trees: one more is refused before the backend sees the share, and
 // a disconnect makes room again.
 #[tokio::test]

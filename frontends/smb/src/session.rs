@@ -288,7 +288,8 @@ impl ConnectionState {
         })
     }
 
-    /// Removes every open matching `filter` and returns what the backend must close.
+    /// Removes every open matching `filter` and returns what the backend must close. Each one
+    /// keeps its place in `reserved` until `close_all` has closed it.
     pub fn take_opens<F>(&mut self, filter: F) -> Vec<(Scope, u64)>
     where
         F: Fn(&Open) -> bool,
@@ -299,11 +300,13 @@ impl ConnectionState {
             .filter(|(_, open)| filter(open))
             .map(|(volatile, _)| *volatile)
             .collect();
-        chosen
+        let taken: Vec<(Scope, u64)> = chosen
             .into_iter()
             .filter_map(|volatile| self.opens.remove(&volatile))
             .map(|open| (open.scope, open.handle))
-            .collect()
+            .collect();
+        self.reserved += taken.len();
+        taken
     }
 
     /// Expires every ready session of `access_key` and returns their opens to close.
