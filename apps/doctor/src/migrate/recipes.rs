@@ -63,9 +63,12 @@ pub(super) fn outstanding_tasks(
 
 /// A task row in the current shape or as layout 1 stored it.
 fn task_row(value: &[u8]) -> Option<TaskRow> {
+    if let Ok(task) = session_refs::decode::<TaskRow>(value, &[]) {
+        return Some(task);
+    }
     let (_, layouts) = trailing::TASKS;
-    std::iter::once(&[][..])
-        .chain(layouts.iter().copied())
+    layouts
+        .iter()
         .find_map(|layout| session_refs::decode::<TaskRow>(value, layout).ok())
 }
 
