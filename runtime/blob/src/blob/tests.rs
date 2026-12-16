@@ -3818,7 +3818,15 @@ async fn s3_cancelled_write() {
     ));
 
     writing.abort();
-    assert!(writing.await.unwrap_err().is_cancelled());
+    // The abort may end the write before the cancellation lands; either way the write settles.
+    match writing.await {
+        Err(cancelled) => assert!(cancelled.is_cancelled()),
+        Ok(event) => assert!(matches!(
+            event,
+            BlobEvent::Error(BlobError::WriteError(text))
+                if text == "the multipart upload was aborted"
+        )),
+    }
 
     assert!(!handler.chains().contains_key(&upload.upload_id));
 }
