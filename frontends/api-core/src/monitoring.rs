@@ -549,50 +549,67 @@ impl Collector for RecoveryCollector {
 }
 
 /// Background-updated space gauges of the volumes that hold the node's data. A sample asks
-/// only the two data paths, on a blocking thread, so no runtime worker waits on a file system.
+/// only the two data paths, each on its own thread, so no runtime worker waits on a file system.
 #[derive(Debug, Default)]
 struct VolumeMetrics {
     paths: OnceLock<[(&'static str, PathBuf); 2]>,
     available: Family<VolumeLabels, Gauge>,
     size: Family<VolumeLabels, Gauge>,
-    /// Set while a read runs, so a hung file system holds at most one blocking thread.
-    reading: AtomicBool,
+    /// Set while the read of that volume runs, so a hung file system holds at most one thread.
+    reading: [AtomicBool; 2],
 }
 
 impl VolumeMetrics {
-    /// Starts one read of both volumes unless none is watched or the last read still runs.
+    /// Starts a read of each watched volume whose last read has finished.
     fn refresh(self: &Arc<Self>) {
-        if self.paths.get().is_none() || self.reading.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let volumes = self.clone();
-        // Not awaited: the queue and readiness samples go on while a mount hangs.
-        tokio::task::spawn_blocking(move || {
-            volumes.apply(read_space);
-            volumes.reading.store(false, Ordering::Release);
-        });
+        self.start_reads(Arc::new(read_space));
     }
 
-    /// Sets the gauges of each watched volume and leaves out one whose space cannot be read.
-    fn apply(&self, read: fn(&Path) -> Option<Space>) {
+    /// Reads each idle volume on a detached thread and returns the threads it started. Unlike the
+    /// runtime's blocking pool, a thread stuck on a hung mount holds up neither the other volume
+    /// nor the process exit.
+    fn start_reads(self: &Arc<Self>, read: SpaceProbe) -> Vec<std::thread::JoinHandle<()>> {
         let Some(paths) = self.paths.get() else {
-            return;
+            return Vec::new();
         };
-        for &(volume, ref path) in paths {
-            let labels = VolumeLabels { volume };
-            match read(path.as_path()) {
-                Some(space) => {
-                    self.available
-                        .get_or_create(&labels)
-                        .set(i64::try_from(space.available).unwrap_or(i64::MAX));
-                    self.size
-                        .get_or_create(&labels)
-                        .set(i64::try_from(space.size).unwrap_or(i64::MAX));
+        let mut started = Vec::new();
+        for (index, &(volume, ref path)) in paths.iter().enumerate() {
+            if self.reading[index].swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let (volumes, read, path) = (self.clone(), read.clone(), path.clone());
+            let thread = std::thread::Builder::new()
+                .name(format!("volume-{volume}"))
+                .spawn(move || {
+                    volumes.set_space(volume, read(path.as_path()));
+                    volumes.reading[index].store(false, Ordering::Release);
+                });
+            match thread {
+                Ok(thread) => started.push(thread),
+                Err(error) => {
+                    tracing::warn!(volume, %error, "Could not start a volume space read");
+                    self.reading[index].store(false, Ordering::Release);
                 }
-                None => {
-                    self.available.remove(&labels);
-                    self.size.remove(&labels);
-                }
+            }
+        }
+        started
+    }
+
+    /// Sets the gauges of a volume, or leaves it out when its space cannot be read.
+    fn set_space(&self, volume: &'static str, space: Option<Space>) {
+        let labels = VolumeLabels { volume };
+        match space {
+            Some(space) => {
+                self.available
+                    .get_or_create(&labels)
+                    .set(i64::try_from(space.available).unwrap_or(i64::MAX));
+                self.size
+                    .get_or_create(&labels)
+                    .set(i64::try_from(space.size).unwrap_or(i64::MAX));
+            }
+            None => {
+                self.available.remove(&labels);
+                self.size.remove(&labels);
             }
         }
     }
@@ -617,6 +634,9 @@ struct Space {
     available: u64,
     size: u64,
 }
+
+/// Reads the space of the file system that holds a path.
+type SpaceProbe = Arc<dyn Fn(&Path) -> Option<Space> + Send + Sync>;
 
 /// Asks the file system that holds `path` itself, so links and network mounts count. A file
 /// system that reports no size is left out.

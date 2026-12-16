@@ -609,6 +609,13 @@ async fn storage_failures_exported() {
     assert!(body.contains(expected), "{body}");
 }
 
+/// Sets each watched volume from `read`, as one finished sample does.
+fn apply(volumes: &VolumeMetrics, read: fn(&Path) -> Option<Space>) {
+    for &(volume, ref path) in volumes.paths.get().expect("watched volumes") {
+        volumes.set_space(volume, read(path.as_path()));
+    }
+}
+
 /// The database volume is half free and the content volume has 5% free.
 fn fixed_space(path: &Path) -> Option<Space> {
     let available = if path.ends_with("database") { 500 } else { 50 };
@@ -629,7 +636,7 @@ async fn volume_space_exported() {
     );
     // A second call neither moves the volumes nor registers them twice.
     state.watch_volumes(PathBuf::from("other"), PathBuf::from("other"));
-    state.volumes.apply(fixed_space);
+    apply(&state.volumes, fixed_space);
 
     let body = state.metrics.render();
     for expected in [
@@ -659,11 +666,76 @@ async fn unreadable_volume_omitted() {
         PathBuf::from("data/database"),
         PathBuf::from("data/blobstore"),
     );
-    state.volumes.apply(fixed_space);
-    state.volumes.apply(|_| None);
+    apply(&state.volumes, fixed_space);
+    apply(&state.volumes, |_| None);
     let body = state.metrics.render();
     assert!(!body.contains("aruna_volume_available_bytes{"), "{body}");
     assert!(!body.contains("aruna_volume_size_bytes{"), "{body}");
+}
+
+// A hung volume read holds one thread outside the runtime: the other volume and later samples
+// go on, and the hung volume is read again only after its read returned.
+#[tokio::test]
+async fn stalled_volume_isolated() {
+    let volumes = Arc::new(VolumeMetrics::default());
+    let paths = [
+        ("database", PathBuf::from("data/database")),
+        ("content", PathBuf::from("data/blobstore")),
+    ];
+    volumes.paths.set(paths).expect("paths set once");
+    let metrics = NodeMetrics::new();
+    volumes.register(&metrics);
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let stalled = std::sync::Mutex::new(stalled);
+    let database_reads = Arc::new(AtomicU64::new(0));
+    let outside = Arc::new(AtomicBool::new(true));
+    let probe: SpaceProbe = {
+        let (reads, outside) = (database_reads.clone(), outside.clone());
+        Arc::new(move |path: &Path| {
+            // A read on the runtime's blocking pool would hold up the runtime's shutdown.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                outside.store(false, Ordering::SeqCst);
+            }
+            if path.ends_with("database") {
+                reads.fetch_add(1, Ordering::SeqCst);
+                stalled.lock().unwrap().recv().ok()?;
+            }
+            fixed_space(path)
+        })
+    };
+
+    let started = volumes.start_reads(probe.clone());
+    let [stuck, content] = <[_; 2]>::try_from(started).expect("both reads start");
+    content.join().unwrap();
+    let body = metrics.render();
+    assert!(
+        body.contains("\naruna_volume_size_bytes{volume=\"content\"} 1000\n"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("aruna_volume_size_bytes{volume=\"database\"}"),
+        "{body}"
+    );
+    let again = volumes.start_reads(probe.clone());
+    assert_eq!(again.len(), 1, "only the idle volume starts a read");
+    for thread in again {
+        thread.join().unwrap();
+    }
+    assert_eq!(database_reads.load(Ordering::SeqCst), 1);
+
+    release.send(()).unwrap();
+    stuck.join().unwrap();
+    let body = metrics.render();
+    assert!(
+        body.contains("\naruna_volume_size_bytes{volume=\"database\"} 1000\n"),
+        "{body}"
+    );
+    release.send(()).unwrap();
+    for thread in volumes.start_reads(probe) {
+        thread.join().unwrap();
+    }
+    assert_eq!(database_reads.load(Ordering::SeqCst), 2);
+    assert!(outside.load(Ordering::SeqCst), "a volume read ran on the runtime");
 }
 
 #[test]
