@@ -191,6 +191,7 @@ proptest! {
         others in vec((ip_address(), 0u8..=128), 0..3),
         prefix in 0u8..=128,
         unwrapped in any::<bool>(),
+        included in any::<bool>(),
     ) {
         let base = EgressPolicy::strict().check(address);
         let normalized = normalize(address);
@@ -199,7 +200,10 @@ proptest! {
         prop_assert_eq!(EgressPolicy::loopback().check(address), fixture.clone());
         let near = if unwrapped { normalized } else { address };
         let mut nets = others;
-        nets.push((near, prefix));
+        // Without this network the list may miss both spellings and leave the base decision.
+        if included {
+            nets.push((near, prefix));
+        }
         let nets: Vec<(IpAddr, u8)> = (nets.into_iter())
             .map(|(network, prefix)| (network, prefix.min(width(network))))
             .collect();
