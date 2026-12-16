@@ -171,13 +171,8 @@ impl Operation for SubmitExternalOperation {
     }
 
     fn first(&mut self) -> SubmitNext {
-        if let SubmissionScope::Keyed(key) = &self.submission.scope
-            && key.starts_with(WORKFLOW_KEY_PREFIX)
-            && !self.local_family
-        {
-            return Err(SubmitJobError::InvalidWorkspace(format!(
-                "the idempotency key prefix `{WORKFLOW_KEY_PREFIX}` is reserved for workflow tasks"
-            )));
+        if !self.local_family {
+            check_namespace(&self.submission.scope)?;
         }
         let submission = &mut self.submission;
         let bucket = submission.workspace_bucket.clone();
@@ -523,6 +518,19 @@ impl SubmitExternalOperation {
 
 fn unavailable(reason: &str) -> SubmitJobError {
     SubmitJobError::PlacementUnavailable(reason.to_string())
+}
+
+/// Refuses a key in the workflow task namespace. A workflow task's own submission, the only one
+/// that may use it, is admitted where it is made and never forwarded.
+pub(super) fn check_namespace(scope: &SubmissionScope) -> Result<(), SubmitJobError> {
+    if let SubmissionScope::Keyed(key) = scope
+        && key.starts_with(WORKFLOW_KEY_PREFIX)
+    {
+        return Err(SubmitJobError::InvalidWorkspace(format!(
+            "the idempotency key prefix `{WORKFLOW_KEY_PREFIX}` is reserved for workflow tasks"
+        )));
+    }
+    Ok(())
 }
 
 /// Key variants tried per family shard: with one shard held here, all of them miss with a chance
