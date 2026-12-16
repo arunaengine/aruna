@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use aruna_core::alpn::Alpn;
 use aruna_core::dht_protocol::{
@@ -19,45 +20,48 @@ use aruna_core::metadata::protocol::{
     decode_frame, encode_frame, variant_read,
 };
 use aruna_core::trace_context::DistributedTraceContext;
+use futures::FutureExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncWriteExt;
 
 use crate::dht::constants::ENTRIES_PER_KEY;
 use crate::dht::kbucket::K;
 use crate::dht::protocol::{DhtCmd, DhtEffect, DhtInput, DhtIo, DhtIoError, DhtIoRequest};
+use crate::dht::rpc::validate_response;
 use crate::dht::state::DhtStateMachine;
-use crate::shard_manifest::{MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE, ShardTransportResponse};
+use crate::shard_manifest::{
+    MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE, ShardTransportResponse, read_frame,
+};
+use crate::streams::{BiStream, RecvStream, SendStream, StreamCancellation};
 
 /// Most state machine inputs one run feeds, which bounds lookups that keep finding peers.
 const STEP_LIMIT: usize = 512;
 /// The clock the state machine starts at, in Unix seconds.
 const START_SECS: u64 = 1_700_000_000;
 
-/// Checks an ALPN name and reads shard stream frames: one request, then response pages. An
-/// accepted frame re-encodes to bytes that decode to the same value.
+/// Checks an ALPN name and reads shard stream frames with the stream's own reader: one
+/// request, then response pages. An accepted frame re-encodes to bytes that decode to the same
+/// value.
 pub fn frame(bytes: &[u8]) {
     if let Some(alpn) = Alpn::from_bytes(bytes) {
         assert_eq!(alpn.as_bytes(), bytes, "an accepted ALPN is not canonical");
     }
-    let mut rest = bytes;
-    let mut index = 0;
-    while let Some((length, after)) = rest.split_first_chunk::<4>() {
-        let length = u32::from_be_bytes(*length) as usize;
-        let limit = if index == 0 {
-            MAX_REQUEST_SIZE
-        } else {
-            MAX_RESPONSE_SIZE
-        };
-        let Some(payload) = after.get(..length).filter(|_| length <= limit) else {
+    let Some(mut stream) = sent_stream(bytes) else {
+        return;
+    };
+    let request = read_frame::<ShardTransportMessage>(&mut stream, MAX_REQUEST_SIZE);
+    let Some(Ok(request)) = request.now_or_never() else {
+        return;
+    };
+    round_trip(request);
+    // Every accepted frame takes its length prefix, so the input bounds the pages.
+    loop {
+        let page = read_frame::<ShardTransportResponse>(&mut stream, MAX_RESPONSE_SIZE);
+        let Some(Ok(page)) = page.now_or_never() else {
             return;
         };
-        if index == 0 {
-            round_trip::<ShardTransportMessage>(payload);
-        } else {
-            round_trip::<ShardTransportResponse>(payload);
-        }
-        rest = &after[length..];
-        index += 1;
+        round_trip(page);
     }
 }
 
@@ -98,8 +102,8 @@ pub fn metadata(bytes: &[u8]) {
 }
 
 /// Splits the input after a big-endian length into a DHT request and response; each accepted
-/// one re-encodes no longer and stays fixed. A state machine then serves the request and gets
-/// the response for every RPC it sends, while its own answers stay in bounds.
+/// one re-encodes no longer and stays fixed. A state machine serves the request, gets what the
+/// RPC reader makes of the response for every RPC it sends, and keeps its answers in bounds.
 pub fn dht(bytes: &[u8]) {
     let Some((length, rest)) = bytes.split_first_chunk::<2>() else {
         return;
@@ -110,22 +114,31 @@ pub fn dht(bytes: &[u8]) {
     if let Some((context, request)) = &request {
         check_request(context, request, request_bytes);
     }
-    let response = decode_response(response_bytes).ok();
-    if let Some(response) = &response {
+    let response = decode_response(response_bytes);
+    if let Ok(response) = &response {
         check_response(response, response_bytes);
     }
+    // The RPC reader passes on a response only after these checks, and their error otherwise.
+    let response = response
+        .map_err(DhtIoError::from)
+        .and_then(|response| validate_response(&response).map(|()| response));
     serve(request, response);
 }
 
-/// Decodes a payload as the shard stream does; an accepted value re-encodes to bytes that
-/// decode to the same value.
-fn round_trip<T>(payload: &[u8])
+/// The receiving half of an in-process shard stream whose peer sent `bytes` and finished.
+fn sent_stream(bytes: &[u8]) -> Option<BiStream> {
+    let (mut peer, pipe) = tokio::io::duplex(bytes.len().max(1));
+    peer.write_all(bytes).now_or_never()?.ok()?;
+    let cancellation = Arc::new(StreamCancellation::default());
+    let receiver = RecvStream::Local(Some(pipe), cancellation.clone());
+    Some(BiStream(SendStream::Local(None, cancellation), receiver, None))
+}
+
+/// An accepted value re-encodes to bytes that decode to the same value.
+fn round_trip<T>(value: T)
 where
     T: Serialize + DeserializeOwned + PartialEq + Debug,
 {
-    let Ok(value) = postcard::from_bytes::<T>(payload) else {
-        return;
-    };
     let encoded = postcard::to_allocvec(&value).expect("an accepted frame re-encodes");
     let again = postcard::from_bytes::<T>(&encoded).expect("a re-encoded frame decodes");
     assert_eq!(again, value, "a frame does not round trip");
@@ -149,10 +162,10 @@ fn check_response(response: &DhtResponse, input: &[u8]) {
 }
 
 /// Feeds a peer, the request from it and a lookup into a fresh state machine. Storage requests
-/// get empty or successful results, and every outbound RPC gets `response` or a timeout.
+/// get empty or successful results, and every outbound RPC gets `response` or its error.
 fn serve(
     request: Option<(Option<DistributedTraceContext>, DhtRequest)>,
-    response: Option<DhtResponse>,
+    response: Result<DhtResponse, DhtIoError>,
 ) {
     let local = iroh::SecretKey::from_bytes(&[1; 32]);
     let peer = iroh::SecretKey::from_bytes(&[2; 32]).public();
@@ -179,7 +192,7 @@ fn serve(
         };
         for effect in machine.step(input) {
             if let DhtEffect::IoRequest(request) = effect
-                && let Some(reply) = answer(*request, response.as_ref())
+                && let Some(reply) = answer(*request, &response)
             {
                 inputs.push_back(reply);
             }
@@ -189,22 +202,22 @@ fn serve(
 
 /// What the driver feeds back for one IO request. An answer to the inbound request is checked
 /// instead, and nothing comes back for it.
-fn answer(request: DhtIoRequest, response: Option<&DhtResponse>) -> Option<DhtInput> {
+fn answer(request: DhtIoRequest, response: &Result<DhtResponse, DhtIoError>) -> Option<DhtInput> {
     let io = match request {
         DhtIoRequest::RpcRequest {
             op_id, phase, peer, ..
         } => match response {
-            Some(response) => DhtIo::RpcResponse {
+            Ok(response) => DhtIo::RpcResponse {
                 op_id,
                 phase,
                 peer,
                 response: response.clone(),
             },
-            None => DhtIo::RpcError {
+            Err(error) => DhtIo::RpcError {
                 op_id,
                 phase,
                 peer,
-                error: DhtIoError::Timeout,
+                error: error.clone(),
             },
         },
         DhtIoRequest::RpcResponse { response, .. } => {

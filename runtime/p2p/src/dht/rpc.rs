@@ -324,7 +324,7 @@ pub(super) async fn rpc_request(
     Ok(response)
 }
 
-pub(super) fn validate_response(response: &DhtResponse) -> Result<(), DhtIoError> {
+pub(crate) fn validate_response(response: &DhtResponse) -> Result<(), DhtIoError> {
     match response {
         DhtResponse::Nodes { nodes } if nodes.len() > K => {
             Err(DhtIoError::invalid_response("too many DHT nodes"))

@@ -582,7 +582,7 @@ async fn write_frame(stream: &mut BiStream, bytes: &[u8]) -> Result<(), String> 
     stream.0.flush().await.map_err(|error| error.to_string())
 }
 
-async fn read_frame<T: DeserializeOwned>(
+pub(crate) async fn read_frame<T: DeserializeOwned>(
     stream: &mut BiStream,
     max_size: usize,
 ) -> Result<T, String> {
