@@ -587,7 +587,9 @@ fn dominates_required(cursor: &[u8], required: Option<&irokle::ActorClock>) -> b
 }
 
 fn manifests_converged(local: &ShardManifest, remote: &ManifestHeader) -> bool {
-    local.digest == remote.digest && manifest_entry_digest(&local.entries) == remote.entry_digest
+    local.digest == remote.digest
+        && local.entries.len() as u64 == remote.entry_count
+        && manifest_entry_digest(&local.entries) == remote.entry_digest
 }
 
 fn verification_key(realm_id: RealmId, placement: &PlacementRef) -> Key {
@@ -646,6 +648,16 @@ mod pure_tests {
         assert_eq!(local.digest, remote.digest);
         assert!(!manifests_converged(&local, &remote));
         assert!(manifests_converged(&local, &ManifestHeader::new(&local)));
+    }
+
+    // A header whose entry count contradicts its matching digests does not converge.
+    #[test]
+    fn count_mismatch_diverges() {
+        let local = manifest(Vec::new());
+        let mut remote = ManifestHeader::new(&local);
+        remote.entry_count = 1;
+
+        assert!(!manifests_converged(&local, &remote));
     }
 }
 
