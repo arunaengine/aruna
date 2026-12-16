@@ -187,17 +187,12 @@ impl OutputAccessOperation {
 }
 
 /// A missing or foreign bucket is the submitter's error; a denied write refuses the submitter;
-/// a lookup or check that decided nothing is retryable.
+/// a lookup or check that decided nothing, an unreadable bucket record too, is retryable.
 impl From<OutputAccessError> for SubmitJobError {
     fn from(error: OutputAccessError) -> Self {
         let message = error.to_string();
         match error {
-            OutputAccessError::NotFound(_)
-            | OutputAccessError::Lookup {
-                source:
-                    GetBucketError::ConversionError(_) | GetBucketError::InvalidStateEvent { .. },
-                ..
-            } => Self::InvalidWorkspace(message),
+            OutputAccessError::NotFound(_) => Self::InvalidWorkspace(message),
             OutputAccessError::Denied { bucket, .. } => {
                 Self::OutputDenied(format!("s3://{bucket}"))
             }
@@ -341,10 +336,15 @@ mod tests {
         assert_eq!(foreign, missing);
     }
 
-    // A lookup or a check that failed without a verdict is retryable, never a refusal.
+    // A lookup or a check that failed without a verdict is retryable, never a refusal, also when
+    // the bucket record cannot be decoded.
     #[test]
     fn faults_stay_retryable() {
+        use aruna_core::errors::ConversionError;
+
         let lookup = check(Some(writer())).next(bucket(Err(GetBucketError::Incomplete)));
+        let unreadable = ConversionError::PostcardError(postcard::Error::DeserializeUnexpectedEnd);
+        let decode = check(Some(writer())).next(bucket(Err(unreadable.into())));
         let policy = PolicyEnforcementError::Unavailable("unread".to_string());
         let unread = authorizing(writer()).next(verdict(Err(AuthorizeError::Policy(policy))));
         let storage = AuthorizeError::Storage(StorageError::Timeout);
@@ -353,7 +353,7 @@ mod tests {
             matches!(unread, Err(OutputAccessError::Check { .. })),
             "{unread:?}"
         );
-        for fault in [lookup, unread, failed] {
+        for fault in [lookup, decode, unread, failed] {
             let error = SubmitJobError::from(fault.expect_err("no verdict"));
             assert!(
                 matches!(error, SubmitJobError::PlacementUnavailable(_)),
