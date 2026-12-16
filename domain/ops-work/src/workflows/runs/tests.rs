@@ -344,6 +344,33 @@ async fn foreign_output_hidden() {
     assert_eq!(answers[1], answers[0]);
 }
 
+// A table bucket of the run's group is refused as the output with its own refusal, once the
+// caller may write it, while a key that already started a run still answers that run.
+#[tokio::test]
+async fn table_output_refused() {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+
+    let runs = runs().await;
+    let alice = runs.fixture.alice.clone();
+    let values = json!({"message": "Hola"});
+    let first = runs.start(&alice, runs.request(Some("k1"), values.clone()));
+    let first = first.await.unwrap();
+    let row = TableBucket {
+        incarnation: 1,
+        created_at_ms: 1,
+        created_by: alice.user_id,
+    };
+    let (key, value) = (bucket_key("results"), row.to_bytes().unwrap());
+    write(&runs.fixture.context, TABLE_BUCKET_KEYSPACE, key, value).await;
+    let again = runs.start(&alice, runs.request(Some("k1"), values.clone()));
+    let again = again.await.unwrap();
+    assert!(!again.created);
+    assert_eq!(again.record.run_id, first.record.run_id);
+    let refused = runs.start(&alice, runs.request(None, values)).await;
+    assert_eq!(refused, Err(CatalogError::TableBucket("results".into())));
+}
+
 // Admission checks the group and the output, and one key starts one run.
 #[tokio::test]
 async fn admits_once() {

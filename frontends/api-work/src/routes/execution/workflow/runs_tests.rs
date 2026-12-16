@@ -5,16 +5,18 @@
 
 use std::sync::Arc;
 
-use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, TABLE_BUCKET_KEYSPACE};
 use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
 use aruna_ops_work::workflows::runs::events::task_json;
 use axum::Extension;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use ulid::Ulid;
 
 use super::run_wire::WorkflowTaskBody;
 use super::tests::{Node, Scripted, node, upload};
@@ -387,41 +389,47 @@ async fn refuses_bad_runs() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// The two routes that start a run: the workflow run route and the WES route.
+const START_ROUTES: [&str; 2] = ["/compute/workflow-runs", "/ga4gh/wes/v1/runs"];
+
+/// The start request of `route` for a run of `group` whose output lands in `bucket`.
+fn start_body(route: &str, (group, workflow_id): (Ulid, &str), bucket: &str) -> Value {
+    let output = json!({"bucket": bucket, "prefix": "hello/"});
+    match route.starts_with("/ga4gh") {
+        true => json!({"workflow_url": format!("{workflow_id}/versions/1"),
+            "workflow_params": {"message": "Hola"},
+            "workflow_engine_parameters": {"group_id": group.to_string(), "output": output}}),
+        false => json!({"group_id": group.to_string(), "workflow_id": workflow_id,
+            "version": "1", "values": {"message": "Hola"}, "output": output}),
+    }
+}
+
+/// Records `bucket` in `group` on the node and registers it as a table bucket.
+async fn seed_table(node: &Node, bucket: &str, group: Ulid) {
+    let (context, owner) = (node.state.get_ctx(), node.owner.user_id);
+    aruna_runner::testing::seed_bucket(&context, bucket, group, owner, Vec::new()).await;
+    let row = TableBucket {
+        incarnation: 1,
+        created_at_ms: 1,
+        created_by: owner,
+    };
+    let (key, value) = (bucket_key(bucket).into(), row.to_bytes().unwrap().into());
+    write_doc(&context, TABLE_BUCKET_KEYSPACE, key, value).await;
+}
+
 // On both start routes a table bucket of another group answers exactly as a missing bucket, and
 // the caller's own table bucket is refused as a table bucket.
 #[tokio::test]
 async fn hides_foreign_buckets() {
-    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
-    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
-    use aruna_runner::testing::seed_bucket;
-
     let node = node(Some(Arc::new(Scripted))).await;
     let workflow_id = workflow(&node).await;
-    let (context, owner) = (node.state.get_ctx(), node.owner.clone());
-    let other = ulid::Ulid::from_bytes([31; 16]);
-    seed_bucket(&context, "lake", other, owner.user_id, Vec::new()).await;
-    seed_bucket(&context, "tables", node.group_id, owner.user_id, Vec::new()).await;
-    for bucket in ["lake", "tables"] {
-        let row = TableBucket {
-            incarnation: 1,
-            created_at_ms: 1,
-            created_by: owner.user_id,
-        };
-        let (key, value) = (bucket_key(bucket).into(), row.to_bytes().unwrap().into());
-        write_doc(&context, TABLE_BUCKET_KEYSPACE, key, value).await;
-    }
-    for route in ["/compute/workflow-runs", "/ga4gh/wes/v1/runs"] {
+    let owner = node.owner.clone();
+    seed_table(&node, "lake", Ulid::from_bytes([31; 16])).await;
+    seed_table(&node, "tables", node.group_id).await;
+    for route in START_ROUTES {
         let mut answers = Vec::new();
         for bucket in ["absent", "lake", "tables"] {
-            let output = json!({"bucket": bucket, "prefix": "hello/"});
-            let mut body = run_body(&node, &workflow_id, "Hola");
-            body["output"] = output.clone();
-            if route.starts_with("/ga4gh") {
-                let parameters = json!({"group_id": node.group_id.to_string(), "output": output});
-                body = json!({"workflow_url": format!("{workflow_id}/versions/1"),
-                    "workflow_params": {"message": "Hola"},
-                    "workflow_engine_parameters": parameters});
-            }
+            let body = start_body(route, (node.group_id, &workflow_id), bucket);
             answers.push(send(&node, &owner, ("POST", route), &[], Some(body)).await);
         }
         let (missing, foreign, own) = (&answers[0], &answers[1], &answers[2]);
@@ -440,6 +448,69 @@ async fn hides_foreign_buckets() {
         if !route.starts_with("/ga4gh") {
             assert_eq!(json_of(&own.1)["code"], "table_bucket");
         }
+    }
+}
+
+// A path-restricted caller that names another group and its table bucket gets the answer of a
+// missing bucket on both start routes: the group check comes before anything reads the bucket.
+#[tokio::test]
+async fn restricted_hides_tables() {
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::group_permission_path;
+
+    let node = node(Some(Arc::new(Scripted))).await;
+    let workflow_id = workflow(&node).await;
+    let other = Ulid::from_bytes([31; 16]);
+    seed_table(&node, "lake", other).await;
+    let (realm_id, node_id) = (node.state.get_realm_id(), node.state.get_node_id());
+    let root = group_permission_path(realm_id, node.group_id, node_id);
+    let mut restricted = node.owner.clone();
+    restricted.path_restrictions = Some(vec![PathRestriction {
+        pattern: format!("{root}/**"),
+        permission: Permission::WRITE,
+    }]);
+    for route in START_ROUTES {
+        let mut answers = Vec::new();
+        for bucket in ["absent", "lake"] {
+            let body = start_body(route, (other, &workflow_id), bucket);
+            answers.push(send(&node, &restricted, ("POST", route), &[], Some(body)).await);
+        }
+        assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{route}: {}", answers[0].1);
+        assert_eq!(answers[1], answers[0], "{route}");
+    }
+}
+
+// A caller who may write below the output prefix of its group's table bucket, but not the bucket
+// itself, is refused as a table bucket on both start routes instead of being admitted.
+#[tokio::test]
+async fn prefix_writer_refused() {
+    use aruna_core::keyspaces::AUTH_KEYSPACE;
+    use aruna_core::structs::identity::auth::Permission;
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+
+    let node = node(Some(Arc::new(Scripted))).await;
+    let workflow_id = workflow(&node).await;
+    seed_table(&node, "tables", node.group_id).await;
+    let (realm_id, node_id) = (node.state.get_realm_id(), node.state.get_node_id());
+    let (owner, group) = (node.owner.user_id, node.group_id);
+    let root = bucket_permission_path(realm_id, group, node_id, "tables");
+    let mut document = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group);
+    for role in document.roles.values_mut() {
+        role.permissions.insert(root.clone(), Permission::DENY);
+    }
+    let actor = Actor {
+        node_id,
+        user_id: owner,
+        realm_id,
+    };
+    let (key, value) = (group.to_bytes().into(), document.to_bytes(&actor).unwrap().into());
+    write_doc(&node.state.get_ctx(), AUTH_KEYSPACE, key, value).await;
+    for route in START_ROUTES {
+        let body = start_body(route, (group, &workflow_id), "tables");
+        let (status, text) = send(&node, &node.owner, ("POST", route), &[], Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{route}: {text}");
+        assert!(text.contains("tables is a table bucket"), "{route}: {text}");
     }
 }
 

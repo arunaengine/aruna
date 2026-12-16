@@ -23,7 +23,7 @@ use utoipa_axum::routes;
 
 use super::run_wire::{RunFileBody, WorkflowRunRequest};
 use super::runs::{cancel, run_id, run_request};
-use super::{catalog_error, limit, refuse_table_output, ulid};
+use super::{catalog_error, limit, ulid};
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
 use crate::server::state::ServerState;
@@ -380,7 +380,6 @@ pub async fn start_run(
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let form = run_form(request, &state).await?;
     let request = run_request(&state, workflow_request(form)?, None)?;
-    refuse_table_output(&state, &auth, &request).await?;
     let node = (state.get_node_id(), state.get_realm_id());
     let start = StartRunOperation::new(&auth, node, request)
         .with_token(token)

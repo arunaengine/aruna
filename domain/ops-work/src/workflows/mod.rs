@@ -70,6 +70,9 @@ pub enum CatalogError {
     Storage(String),
     #[error("storage failed: {0}")]
     Io(#[from] IoError),
+    /// A table bucket, whose files change only through its catalog, named as a run's output.
+    #[error("{0} is a table bucket; its tables change through the Iceberg catalog")]
+    TableBucket(String),
 }
 
 impl CatalogError {

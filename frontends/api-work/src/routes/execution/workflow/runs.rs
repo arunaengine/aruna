@@ -30,7 +30,7 @@ use super::run_wire::{
     WorkflowRunPage, WorkflowRunQuery, WorkflowRunRequest,
 };
 use super::wire::WorkflowGraphBody;
-use super::{catalog_error, limit, refuse_table_output, ulid};
+use super::{catalog_error, limit, ulid};
 use crate::auth::RealmAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
@@ -271,7 +271,6 @@ pub async fn start_run(
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let request = run_request(&state, request, idempotency_key(&headers)?)?;
-    refuse_table_output(&state, &auth, &request).await?;
     let node = (state.get_node_id(), state.get_realm_id());
     let start = StartRunOperation::new(&auth, node, request)
         .with_token(token)

@@ -32,7 +32,9 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::BucketEncryption;
+use aruna_core::structs::storage::table_bucket::TableBucket;
 use aruna_core::types::{GroupId, Key};
+use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
@@ -443,6 +445,10 @@ impl Operation for StartRunOperation {
             }
             AdmitStep::Output(view) => {
                 require_bucket(result, MISSING_OUTPUT)?;
+                self.check_table(*view)
+            }
+            AdmitStep::Table { view, bucket } => {
+                refuse_table(result, bucket)?;
                 self.encryption(*view)
             }
             AdmitStep::Encryption(view) => {
@@ -498,6 +504,7 @@ impl Operation for StartRunOperation {
                 | CatalogError::Invalid(_)
                 | CatalogError::Conflict(_)
                 | CatalogError::Capacity(_)
+                | CatalogError::TableBucket(_)
         )
     }
 }
@@ -785,6 +792,21 @@ impl StartRunOperation {
         );
         self.step = AdmitStep::Output(Box::new(view));
         Ok(Next::Call(IoCall::child(access)))
+    }
+
+    /// Reads whether the output bucket is a table bucket, only once the caller may write the
+    /// output, so the answer never tells another caller what the bucket is.
+    fn check_table(&mut self, view: VersionView) -> AdmitNext {
+        let Some(output) = self.request.output.clone() else {
+            return self.encryption(view);
+        };
+        let read = ReadTableOperation::new(output.bucket.clone());
+        let view = Box::new(view);
+        self.step = AdmitStep::Table {
+            view,
+            bucket: output.bucket,
+        };
+        Ok(Next::Call(IoCall::child(read)))
     }
 
     /// Records a directory parameter the caller may read as a root and lists its entries; a
@@ -1411,6 +1433,10 @@ enum AdmitStep {
     },
     Owner(Box<VersionView>),
     Output(Box<VersionView>),
+    Table {
+        view: Box<VersionView>,
+        bucket: String,
+    },
     Encryption(Box<VersionView>),
     Config {
         view: Box<VersionView>,
@@ -1534,6 +1560,16 @@ fn require_owner(result: IoResult) -> Result<(), CatalogError> {
         Ok(_) => Ok(()),
         Err(OutputAccessError::NotFound(_)) => Err(CatalogError::Invalid(MISSING_OUTPUT.into())),
         Err(OutputAccessError::Io(error)) => Err(CatalogError::Io(error)),
+        Err(error) => Err(CatalogError::Storage(error.to_string())),
+    }
+}
+
+/// The table registration of the output bucket; a table bucket takes no run output, because
+/// its files change only through its catalog.
+fn refuse_table(result: IoResult, bucket: String) -> Result<(), CatalogError> {
+    match result.child::<Option<TableBucket>, ReadTableError>()? {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(CatalogError::TableBucket(bucket)),
         Err(error) => Err(CatalogError::Storage(error.to_string())),
     }
 }
