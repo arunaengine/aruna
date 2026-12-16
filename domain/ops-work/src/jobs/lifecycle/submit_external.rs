@@ -140,9 +140,9 @@ pub struct SubmitExternalOperation {
 #[derive(Debug, PartialEq)]
 enum SubmitStep {
     Config,
+    /// The group of the next bucket the run writes is confirmed before the bucket is guarded.
+    Owner(Box<RealmConfigDocument>, VecDeque<String>, String),
     Guard(Box<RealmConfigDocument>, VecDeque<String>),
-    /// A table bucket the guard named, while its group is confirmed.
-    Owner(String),
     Labels(Box<RealmConfigDocument>),
     Resolve(Box<RealmConfigDocument>),
     Store(Box<(RealmConfigDocument, SubmissionRequest, RequestIdentity)>),
@@ -179,17 +179,26 @@ impl Operation for SubmitExternalOperation {
                 let config = config.map_err(|_| unavailable("realm config unavailable"))?;
                 self.configured(config)
             }
+            SubmitStep::Owner(config, buckets, bucket) => {
+                match result.child::<BucketInfo, OutputAccessError>()? {
+                    Ok(_) => {
+                        self.step = SubmitStep::Guard(config, buckets);
+                        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+                    }
+                    // Not guarded: the output check answers it as it answers a missing bucket.
+                    Err(OutputAccessError::NotFound(_)) => self.guard(*config, buckets),
+                    Err(error) => Err(error.into()),
+                }
+            }
             SubmitStep::Guard(config, buckets) => match result.child::<(), BucketGuardError>()? {
                 // Offered directories keep the write rules of their own paths.
                 Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(*config, buckets),
-                Err(BucketGuardError::TableBucket(bucket)) => self.table_owner(bucket),
+                Err(BucketGuardError::TableBucket(bucket)) => {
+                    Err(SubmitJobError::TableBucket(bucket))
+                }
                 Err(BucketGuardError::Storage(error)) => Err(SubmitJobError::Storage(error)),
                 Err(BucketGuardError::Conversion(error)) => Err(SubmitJobError::Conversion(error)),
             },
-            SubmitStep::Owner(bucket) => {
-                result.child::<BucketInfo, OutputAccessError>()??;
-                Err(SubmitJobError::TableBucket(bucket))
-            }
             SubmitStep::Labels(config) => {
                 let read = result.child::<Advertised, IoError>()?;
                 let read = read
@@ -328,21 +337,16 @@ impl SubmitExternalOperation {
         self.guard(config, written)
     }
 
-    /// Refuses the run when a bucket it writes is a table bucket, one bucket per turn.
+    /// Refuses the run when a bucket it writes is a table bucket of its group, one bucket per turn.
+    /// A missing bucket and another group's are left to the output check, which answers both alike.
     fn guard(&mut self, config: RealmConfigDocument, mut buckets: VecDeque<String>) -> SubmitNext {
         let Some(bucket) = buckets.pop_front() else {
             return self.guarded(config);
         };
-        self.step = SubmitStep::Guard(Box::new(config), buckets);
-        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
-    }
-
-    /// Names a table bucket only to its own group; another group's answers as an absent bucket.
-    fn table_owner(&mut self, bucket: String) -> SubmitNext {
         let scope = (self.submission.spec.group_id, self.node()?.local);
-        let check = OutputAccessOperation::new(None, scope, &bucket);
-        self.step = SubmitStep::Owner(bucket);
-        Ok(Next::Call(IoCall::child(check)))
+        let owner = OutputAccessOperation::new(None, scope, &bucket);
+        self.step = SubmitStep::Owner(Box::new(config), buckets, bucket);
+        Ok(Next::Call(IoCall::child(owner)))
     }
 
     fn guarded(&mut self, config: RealmConfigDocument) -> SubmitNext {
@@ -481,6 +485,23 @@ mod tests {
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))), "{next:?}");
     }
 
+    /// The record of a bucket of the submission's group.
+    fn owned() -> BucketInfo {
+        use aruna_core::structs::storage::format::Compression;
+
+        BucketInfo {
+            group_id: payload().group_id,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: user(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        }
+    }
+
     // A node without a network admits nothing, and says so as a retryable failure.
     #[test]
     fn needs_network() {
@@ -515,47 +536,59 @@ mod tests {
         );
     }
 
-    // A run that writes a table bucket of its group is refused before any input is resolved; a
-    // table bucket of another group answers exactly as a bucket this node does not record.
+    // Only a bucket of the run's group is guarded: a table bucket of the group is refused before
+    // any input is resolved; a missing bucket and another group's reach the output check alike.
     #[test]
     fn table_writes_refused() {
-        use aruna_core::structs::storage::format::Compression;
-
-        let guarded = || {
-            let mut held = submission(None);
-            held.workspace_mode = WorkspaceMode::Existing;
-            held.workspace_bucket = Some("lake".to_string());
-            let mut submit = SubmitExternalOperation::new(held, Some(local_ingress()));
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let two = || {
+            let mut two = submission(None);
+            for bucket in ["aaa", "lake"] {
+                two.spec.file_outputs.push(OutputSelection {
+                    container_path: format!("/out/{bucket}.txt"),
+                    path_prefix: None,
+                    destination_node_id: None,
+                    destination: OutputDestination::S3 {
+                        bucket: bucket.to_string(),
+                        key: "report.txt".to_string(),
+                    },
+                    name: None,
+                    description: None,
+                });
+            }
+            two
+        };
+        let scope = (payload().group_id, local_ingress().local);
+        let owner = |bucket: &str| -> SubmitNext {
+            let check = OutputAccessOperation::new(None, scope, bucket);
+            Ok(Next::Call(IoCall::child(check)))
+        };
+        let absent = |bucket: &str| {
+            let missing = OutputAccessError::NotFound(bucket.to_string());
+            child(Err::<BucketInfo, _>(missing))
+        };
+        let configured = || {
+            let mut submit = SubmitExternalOperation::new(two(), Some(local_ingress()));
             calls_child(submit.first());
-            let config = Family::new([4; 32]).config;
-            calls_child(submit.next(child(Ok::<_, GetConfigError>(config))));
-            assert!(matches!(&submit.step, SubmitStep::Guard(_, rest) if rest.is_empty()));
-            let refused = BucketGuardError::TableBucket("lake".to_string());
-            let asked = submit.next(child(Err::<(), _>(refused)));
-            let scope = (submit.submission.spec.group_id, local_ingress().local);
-            let owner = OutputAccessOperation::new(None, scope, "lake");
-            assert_eq!(asked, Ok(Next::Call(IoCall::child(owner))));
+            let asked = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+            assert_eq!(asked, owner("aaa"));
+            assert_eq!(submit.next(absent("aaa")), owner("lake"));
             submit
         };
-        let info = BucketInfo {
-            group_id: payload().group_id,
-            created_at: std::time::SystemTime::UNIX_EPOCH,
-            created_by: user(),
-            cors_configuration: None,
-            storage_routing: Vec::new(),
-            placement_policies: Vec::new(),
-            placement_policy_generation: 0,
-            compression: Compression::Off,
-            distribution: None,
-        };
+
+        let mut hidden = configured();
+        calls_child(hidden.next(absent("lake")));
+        assert!(matches!(hidden.step, SubmitStep::Resolve(_)), "{:?}", hidden.step);
+
+        let mut held = configured();
+        let guard = IoCall::child(BucketGuardOperation::new("lake".to_string()));
+        let guarding = held.next(child(Ok::<_, OutputAccessError>(owned())));
+        assert_eq!(guarding, Ok(Next::Call(guard)));
+        let refused = BucketGuardError::TableBucket("lake".to_string());
         assert_eq!(
-            guarded().next(child(Ok::<_, OutputAccessError>(info))),
+            held.next(child(Err::<(), _>(refused))),
             Err(SubmitJobError::TableBucket("lake".to_string()))
-        );
-        let absent = || OutputAccessError::NotFound("lake".to_string());
-        assert_eq!(
-            guarded().next(child(Err::<BucketInfo, _>(absent()))),
-            Err(SubmitJobError::from(absent()))
         );
     }
 
@@ -634,9 +667,13 @@ mod tests {
         let mut submit = SubmitExternalOperation::new(build, Some(local_ingress()));
         calls_child(submit.first());
         let config = Family::new([4; 32]).config;
-        let guard = IoCall::child(BucketGuardOperation::new(held.clone()));
+        let scope = (submit.submission.spec.group_id, local_ingress().local);
+        let owner = IoCall::child(OutputAccessOperation::new(None, scope, &held));
         let configured = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
-        assert_eq!(configured, Ok(Next::Call(guard)));
+        assert_eq!(configured, Ok(Next::Call(owner)));
+        let guard = IoCall::child(BucketGuardOperation::new(held.clone()));
+        let guarding = submit.next(child(Ok::<_, OutputAccessError>(owned())));
+        assert_eq!(guarding, Ok(Next::Call(guard)));
         let resolving = submit.next(child(Ok::<(), BucketGuardError>(())));
         let keyed = SubmissionScope::Keyed("k".to_string());
         let submitter = OutputWriter::submitter(AuthContext::new(user(), REALM));
@@ -680,10 +717,11 @@ mod tests {
         let mut submit = SubmitExternalOperation::new(held, Some(device));
         calls_child(submit.first());
         let config = Family::new([4; 32]).config;
-        let guard = IoCall::child(BucketGuardOperation::new("dest".to_string()));
+        let owner = OutputAccessOperation::new(None, (payload().group_id, node(9)), "dest");
         let configured = submit.next(child(Ok::<_, GetConfigError>(config)));
-        assert_eq!(configured, Ok(Next::Call(guard)));
-        calls_child(submit.next(child(Ok::<(), BucketGuardError>(()))));
+        assert_eq!(configured, Ok(Next::Call(IoCall::child(owner))));
+        let absent = OutputAccessError::NotFound("dest".to_string());
+        calls_child(submit.next(child(Err::<BucketInfo, _>(absent))));
         assert_eq!(submit.step, SubmitStep::Accept);
     }
 

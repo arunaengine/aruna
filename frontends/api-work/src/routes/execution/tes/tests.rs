@@ -2072,43 +2072,53 @@ async fn refuses_unknown_bucket() {
 }
 
 // A bucket of another group, a table bucket among them, answers exactly as one this node does not
-// record, so the caller learns neither that it exists nor what it is.
+// record, so the caller learns neither that it exists nor what it is, also beside a missing bucket.
 #[tokio::test]
 async fn hides_foreign_buckets() {
     use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
     use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+    use aruna_runner::testing::seed_bucket;
 
     let (group, other) = (Ulid::from_bytes([5u8; 16]), Ulid::from_bytes([6u8; 16]));
-    let mut answers = Vec::new();
-    for (foreign, table) in [(false, false), (true, false), (true, true)] {
-        let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
-        let context = state.get_ctx();
-        if foreign {
-            aruna_runner::testing::seed_bucket(&context, "lake", other, owner.user_id, Vec::new())
-                .await;
+    for (beside, named) in [(false, "lake"), (true, "aaa")] {
+        let mut answers = Vec::new();
+        for (foreign, table) in [(false, false), (true, false), (true, true)] {
+            let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
+            let context = state.get_ctx();
+            if foreign {
+                seed_bucket(&context, "lake", other, owner.user_id, Vec::new()).await;
+            }
+            if table {
+                let row = TableBucket {
+                    incarnation: 1,
+                    created_at_ms: 1,
+                    created_by: owner.user_id,
+                };
+                let effect = StorageEffect::Write {
+                    key_space: TABLE_BUCKET_KEYSPACE,
+                    key: bucket_key("lake").into(),
+                    value: row.to_bytes().unwrap().into(),
+                    txn_id: None,
+                };
+                let _ = context.storage_handle.send_storage_effect(effect).await;
+            }
+            let mut task = output_task(group, "s3://lake/out/report.txt");
+            if beside {
+                task.outputs.push(TesOutput {
+                    url: Some("s3://aaa/out/other.txt".to_string()),
+                    path: "/out/other.txt".to_string(),
+                    ..Default::default()
+                });
+            }
+            answers.push(created(state, owner, task).await);
         }
-        if table {
-            let row = TableBucket {
-                incarnation: 1,
-                created_at_ms: 1,
-                created_by: owner.user_id,
-            };
-            let effect = StorageEffect::Write {
-                key_space: TABLE_BUCKET_KEYSPACE,
-                key: bucket_key("lake").into(),
-                value: row.to_bytes().unwrap().into(),
-                txn_id: None,
-            };
-            let _ = context.storage_handle.send_storage_effect(effect).await;
-        }
-        let task = output_task(group, "s3://lake/out/report.txt");
-        answers.push(created(state, owner, task).await);
+        let absent = &answers[0];
+        assert_eq!(absent.0, StatusCode::BAD_REQUEST);
+        let text = format!("s3://{named}: output bucket not found");
+        assert_eq!(absent.1["msg"], text);
+        assert_eq!(answers[1], *absent);
+        assert_eq!(answers[2], *absent);
     }
-    let absent = &answers[0];
-    assert_eq!(absent.0, StatusCode::BAD_REQUEST);
-    assert_eq!(absent.1["msg"], "s3://lake: output bucket not found");
-    assert_eq!(answers[1], *absent);
-    assert_eq!(answers[2], *absent);
 }
 
 // The same owner names a bucket it may write, and the task passes the check and reaches the job
