@@ -21,6 +21,7 @@ use aruna_core::structs::execution::job::family::{
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{JobRecord, RunCrateStatus};
+use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::job::rows::job_insert_entries;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
@@ -561,23 +562,17 @@ fn deletes_sessionless_families() {
     // A spec of layout 1 lacks the session and cannot be signed again: it takes its family, its
     // local jobs and its execution, and leaves the tombstone and the alias. A family without a
     // spec here stays, another execution job gains an empty session, and a rerun changes nothing.
-    use crate::migrate::tests::strip;
-    use aruna_core::keyspaces::{FAMILY_TOMBSTONE_KEYSPACE, NODE_STATE_KEYSPACE};
-    use aruna_core::structs::execution::job::family::LogicalJobSpec;
+    use aruna_core::keyspaces::FAMILY_TOMBSTONE_KEYSPACE;
     use aruna_core::structs::execution::job::local::job_record_key;
     use aruna_core::structs::execution::job::prune::FamilyTombstone;
     use aruna_core::structs::execution::job::record_keys::family_prefix;
     use aruna_core::structs::execution::job::record_rows::from_bytes;
-    use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
+    use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
-    write(
-        &path,
-        NODE_STATE_KEYSPACE,
-        vec![(LAYOUT_ROW, encode_layout(1).to_vec())],
-    );
-    // Layout 1 stored no session, the job record's and the spec's last field.
+    layout_one(&path);
+    // Layout 1 stored no session, the job record's last field.
     let store = |job_id: JobId| {
         let payload = JobPayload::Execution(execution());
         let record = JobRecord::new(
@@ -601,56 +596,7 @@ fn deletes_sessionless_families() {
     let (logical, physical) = (JobId::from_bytes([5u8; 16]), JobId::from_bytes([22u8; 16]));
     let kept_job = JobId::from_bytes([21u8; 16]);
     let execution_id = Ulid::from_bytes([23u8; 16]);
-    let resources = EffectiveResources {
-        cpu_cores: 1,
-        ram_bytes: 1024,
-        disk_bytes: 0,
-        max_walltime_ms: 60_000,
-        preemptible: false,
-        gpus: 0,
-    };
-    let group_id = execution().group_id;
-    let spec = LogicalJobSpec {
-        submission_id: OLD.submission_id,
-        job_id: logical,
-        origin_node_id: secret().public(),
-        ingress_node_id: secret().public(),
-        realm_id: REALM,
-        group_id,
-        created_by: user(),
-        created_at_ms: 1_000,
-        payload: execution(),
-        request_digest: OLD.request_digest,
-        spec_digest: [0u8; 32],
-        resources,
-        retention_ms: 60_000,
-        retry: JobRetryPolicy {
-            launches_per_witness: 1,
-        },
-        admission: JobAdmissionRecord {
-            submission_id: OLD.submission_id,
-            request_digest: OLD.request_digest,
-            job_id: logical,
-            group_id,
-            admitting_node_id: secret().public(),
-            membership_generation: 1,
-            resources,
-            admitted_at_ms: 1_000,
-        },
-        captured_inputs: Vec::new(),
-        input_pages: None,
-        output_policies: Vec::new(),
-        placement: PlacementRef::NIL,
-        session: None,
-    }
-    .store_digest()
-    .unwrap();
-    let sessionless = postcard::to_allocvec(&spec).unwrap();
-    let spec_row = strip(
-        &signed(JobFamilyRecord::Spec(Box::new(spec))),
-        &sessionless,
-        1,
-    );
+    let spec_row = layout_one_spec(logical, None);
     let kept_claim = key(KEPT, JobRecordKind::Claim, 21);
     let rows = [
         (key(OLD, JobRecordKind::Spec, 5), spec_row),
@@ -708,4 +654,205 @@ fn deletes_sessionless_families() {
     assert!(again.old_runs_deleted.is_empty());
     assert_eq!(read(&path, JOB_KEYSPACE), jobs);
     assert_eq!(read(&path, FAMILY_RECORD_KEYSPACE).len(), 1);
+}
+
+/// Marks the database at `path` with layout 1.
+fn layout_one(path: &Path) {
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+    use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
+
+    write(
+        path,
+        NODE_STATE_KEYSPACE,
+        vec![(LAYOUT_ROW, encode_layout(1).to_vec())],
+    );
+}
+
+/// The spec of job `job_id` of the old family as layout 1 stored it, without the session.
+fn layout_one_spec(job_id: JobId, input_pages: Option<PageManifest>) -> Vec<u8> {
+    use crate::migrate::tests::strip;
+    use aruna_core::structs::execution::job::family::LogicalJobSpec;
+
+    let resources = EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 1024,
+        disk_bytes: 0,
+        max_walltime_ms: 60_000,
+        preemptible: false,
+        gpus: 0,
+    };
+    let group_id = execution().group_id;
+    let spec = LogicalJobSpec {
+        submission_id: OLD.submission_id,
+        job_id,
+        origin_node_id: secret().public(),
+        ingress_node_id: secret().public(),
+        realm_id: REALM,
+        group_id,
+        created_by: user(),
+        created_at_ms: 1_000,
+        payload: execution(),
+        request_digest: OLD.request_digest,
+        spec_digest: [0u8; 32],
+        resources,
+        retention_ms: 60_000,
+        retry: JobRetryPolicy {
+            launches_per_witness: 1,
+        },
+        admission: JobAdmissionRecord {
+            submission_id: OLD.submission_id,
+            request_digest: OLD.request_digest,
+            job_id,
+            group_id,
+            admitting_node_id: secret().public(),
+            membership_generation: 1,
+            resources,
+            admitted_at_ms: 1_000,
+        },
+        captured_inputs: Vec::new(),
+        input_pages,
+        output_policies: Vec::new(),
+        placement: PlacementRef::NIL,
+        session: None,
+    }
+    .store_digest()
+    .unwrap();
+    let sessionless = postcard::to_allocvec(&spec).unwrap();
+    strip(
+        &signed(JobFamilyRecord::Spec(Box::new(spec))),
+        &sessionless,
+        1,
+    )
+}
+
+/// A spec page of one granted input as layout 1 stored it, before the session of the grant, and
+/// the digest of those bytes.
+fn granted_page(index: u32, next: Option<[u8; 32]>) -> (Vec<u8>, [u8; 32]) {
+    use crate::migrate::tests::strip;
+    use aruna_core::structs::execution::job::input::{
+        CapturedInput, InputContent, InputMode, InputSelection, InputSource,
+    };
+    use aruna_core::structs::execution::job::pages::{InputPage, PageEntries, encoded_digest};
+    use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+
+    let holder = iroh::SecretKey::from_bytes(&[9u8; 32]);
+    let version = Ulid::from_parts(u64::from(index), 1);
+    let key = format!("inputs/{index}.csv");
+    let grant = ReadGrant {
+        realm_id: REALM,
+        issuer: holder.public(),
+        submission_id: OLD.submission_id,
+        user_id: user(),
+        restrictions: None,
+        scope: GrantScope::Version(VersionedObjectArn {
+            realm_id: REALM,
+            node_id: holder.public(),
+            bucket: "data".to_string(),
+            key: key.clone(),
+            version,
+        }),
+        operations: vec![READ_OPERATION.to_string()],
+        expires_at: 99,
+        session: None,
+    };
+    let input = CapturedInput {
+        destination_key: key.clone(),
+        source_node_id: holder.public(),
+        version_id: version,
+        content: InputContent::Blake3([7u8; 32]),
+        bytes: 42,
+        policies: Vec::new(),
+        source_group_id: execution().group_id,
+        public: false,
+        link: None,
+        source_pin: None,
+        served_by: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: false,
+        grant: Some(grant.clone().sign(&holder).unwrap()),
+    };
+    let selection = InputSelection {
+        source: InputSource::S3 {
+            bucket: "data".to_string(),
+            key: key.clone(),
+            version_id: Some(version.to_string()),
+        },
+        source_node_id: Some(holder.public()),
+        dest_key: key,
+        mode: InputMode::Snapshot,
+        container_path: None,
+        name: None,
+        description: None,
+    };
+    let page = InputPage {
+        index,
+        entries: PageEntries::Spec(vec![(selection, input)]),
+        next,
+    };
+    let current = postcard::to_allocvec(&page).unwrap();
+    let bytes = strip(&current, &postcard::to_allocvec(&grant).unwrap(), 1);
+    let digest = encoded_digest(&bytes);
+    (bytes, digest)
+}
+
+#[test]
+fn deletes_granted_pages() {
+    // Layout 1 pages hold read grants without the session, which this release cannot read. The
+    // removed family's chain goes with it, and so does a layout 1 page no family here names, as
+    // an ingress keeps one. A current page stays, and a page of no known shape is only noted.
+    use aruna_core::keyspaces::INPUT_PAGE_KEYSPACE;
+    use aruna_core::structs::execution::job::pages::{InputPage, PageEntries};
+    use aruna_ops_work::jobs::records::pages::page_key;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    layout_one(&path);
+    let (tail, tail_digest) = granted_page(1, None);
+    let (head, head_digest) = granted_page(0, Some(tail_digest));
+    let manifest = PageManifest {
+        count: 2,
+        pages: 2,
+        first: head_digest,
+    };
+    let spec = layout_one_spec(JobId::from_bytes([5u8; 16]), Some(manifest));
+    let spec_key = key(OLD, JobRecordKind::Spec, 5);
+    write(&path, FAMILY_RECORD_KEYSPACE, vec![(&spec_key, spec)]);
+    let (sent, sent_digest) = granted_page(3, None);
+    let launch = InputPage {
+        index: 0,
+        entries: PageEntries::Launch(Vec::new()),
+        next: None,
+    };
+    let current = postcard::to_allocvec(&launch).unwrap();
+    let current_key = page_key(&KEPT.submission_id, &launch.digest().unwrap()).to_vec();
+    let broken_key = page_key(&KEPT.submission_id, &[0xee; 32]).to_vec();
+    let pages = [
+        (page_key(&OLD.submission_id, &head_digest).to_vec(), head),
+        (page_key(&OLD.submission_id, &tail_digest).to_vec(), tail),
+        (page_key(&KEPT.submission_id, &sent_digest).to_vec(), sent),
+        (current_key.clone(), current.clone()),
+        (broken_key.clone(), vec![0xff; 3]),
+    ];
+    let pages = pages
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(&path, INPUT_PAGE_KEYSPACE, pages.collect());
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.old_families_deleted, 1);
+    assert_eq!(deleted(&output, INPUT_PAGE_KEYSPACE), 3);
+    assert_eq!(output.unknown_rows.len(), 1, "{:?}", output.unknown_rows);
+    assert_eq!(
+        output.layout_after,
+        Some(1),
+        "an unknown page keeps the old number"
+    );
+    let left = BTreeMap::from([(current_key, current), (broken_key, vec![0xff; 3])]);
+    assert_eq!(read(&path, INPUT_PAGE_KEYSPACE), left);
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert!(again.old_runs_deleted.is_empty());
+    assert_eq!(read(&path, INPUT_PAGE_KEYSPACE), left);
 }

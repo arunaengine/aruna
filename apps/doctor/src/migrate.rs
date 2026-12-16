@@ -134,7 +134,8 @@ pub struct MigrateOutput {
     /// launch of the alpha.134 layout or one that cannot be told apart from it. Their digests
     /// cannot be rewritten, so each family and its runs are deleted.
     pub old_families_deleted: usize,
-    /// Rows of those families and of their local job and execution records, by keyspace.
+    /// Rows of those families and of their local job and execution records, by keyspace, with the
+    /// layout 1 input pages no family here names, such as an ingress keeps for a holder.
     pub old_runs_deleted: BTreeMap<String, usize>,
     /// Run crate documents of the deleted runs; the documents and their status rows stay.
     pub run_crates_kept: usize,
@@ -468,6 +469,12 @@ fn run_steps(
             let rows = removal.rows.entry(INPUT_PAGE_KEYSPACE.to_string());
             rows.or_default().extend(owned);
         }
+    }
+    let removed_pages = removal.rows.get(INPUT_PAGE_KEYSPACE);
+    let stale = pages::stale_pages(&db, removed_pages, &mut unknown_rows)?;
+    if !stale.is_empty() {
+        let rows = removal.rows.entry(INPUT_PAGE_KEYSPACE.to_string());
+        rows.or_default().extend(stale);
     }
     let pending = removal.rewrites::<PendingRecord, LegacyPending>(
         &db,
