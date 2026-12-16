@@ -790,3 +790,22 @@ fn foreign_run_refused() {
         assert_eq!(capture.next(row), Err(JobError::permanent(message)));
     }
 }
+
+// A workflow task's file in its run's internal area journals no upload, so an automation on the
+// output prefix fires only for the delivered file, which journals as before.
+#[test]
+fn area_skips_journal() {
+    let scope = Arc::new(scope_of(workflow_spec(false), true));
+    let cases = [
+        ("hello/.uwe/runs/run/tasks/a/work/x.csv", false),
+        ("hello/x.csv", true),
+    ];
+    for (key, journal) in cases {
+        let (selection, ids) = (output(PATH, node()), (version(), execution()));
+        let target = (node(), "out".to_string(), key.to_string());
+        let mut put = PutOutputOperation::new(scope.clone(), selection, target, ids, Vec::new());
+        put.first().unwrap();
+        let (printed, expected) = (printed_write(&mut put), format!("journal: {journal}"));
+        assert!(printed.contains(&expected), "{printed}");
+    }
+}

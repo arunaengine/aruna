@@ -49,6 +49,7 @@ use super::workspace::{
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::store::job_calls::reserve_output_commits;
 use crate::jobs::store::mutation_error::JobMutationError;
+use crate::workflows::runs::data::is_run_area;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_ops_data::replication::live_queue::{CompletePutInput, CompletePutOperation};
 use aruna_ops_data::replication::managed_read::LocalUserOperation;
@@ -602,6 +603,10 @@ impl PutOutputOperation {
             run_id: Ulid::from_bytes(scope.run.job_id.to_bytes()),
             started_by: Some(scope.run.user_id).filter(|user| !user.is_nil()),
         }));
+        // A workflow task's files in its run's internal area are no upload an automation sees.
+        if scope.spec.tags.contains_key(WORKFLOW_RUN_TAG) && is_run_area(key) {
+            operation = operation.without_journal();
+        }
         if let Some(gate) = gate {
             operation = operation.with_gate(gate);
         }
