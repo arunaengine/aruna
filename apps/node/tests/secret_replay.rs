@@ -107,18 +107,23 @@ async fn evicted_device_refused() -> TestResult<()> {
         expires_at: now + 600,
         claimed_node_id: None,
     };
-    let create = CreateSecretOperation::new(CreateSecretInput { record });
-    drive(create, seed.context.as_ref()).await?;
-    let reserve = ReserveSecretOperation::new(ReserveSecretInput {
-        enrollment_id: onboarding.enrollment_id,
-        secret_hash: onboarding.secret_hash(),
-        node_id: device_name.clone(),
-        now,
-        reservation_expires_at: now + 600,
-        finalizing: true,
-        realm_id,
-    });
-    drive(reserve, seed.context.as_ref()).await?;
+    let create = || {
+        let record = record.clone();
+        CreateSecretOperation::new(CreateSecretInput { record })
+    };
+    drive(create(), seed.context.as_ref()).await?;
+    let reserve = || {
+        ReserveSecretOperation::new(ReserveSecretInput {
+            enrollment_id: onboarding.enrollment_id,
+            secret_hash: onboarding.secret_hash(),
+            node_id: device_name.clone(),
+            now,
+            reservation_expires_at: now + 600,
+            finalizing: true,
+            realm_id,
+        })
+    };
+    drive(reserve(), seed.context.as_ref()).await?;
     let ensure = EnsureConfigOperation::new(EnsureConfigParams {
         actor: Actor {
             node_id: seed.net.node_id(),
@@ -173,19 +178,25 @@ async fn evicted_device_refused() -> TestResult<()> {
         node_weight: None,
         node_labels: Default::default(),
     };
-    let replay = reqwest::Client::new()
-        .post(format!(
-            "{}/api/v1/access/onboarding/bootstrap",
-            seed.base_url
-        ))
-        .json(&request)
-        .send()
-        .await?;
-    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    let bootstrap = format!("{}/api/v1/access/onboarding/bootstrap", seed.base_url);
+    let replay = || {
+        reqwest::Client::new()
+            .post(bootstrap.as_str())
+            .json(&request)
+            .send()
+    };
+    assert_eq!(replay().await?.status(), StatusCode::UNAUTHORIZED);
     assert!(!lists(seed.context.as_ref(), realm_id, &device_name).await);
     let read = || ReadSecretOperation::new(onboarding.enrollment_id);
     let retired = || async { matches!(drive(read(), seed.context.as_ref()).await, Ok(None)) };
     wait_until("the seed retiring the secret", WAIT_CAP, retired).await?;
+
+    // The same secret left in place, as on a node that learned of the removal by a sync path
+    // without the cleanup, is refused as well: the reservation finds it claimed by the device.
+    drive(create(), seed.context.as_ref()).await?;
+    drive(reserve(), seed.context.as_ref()).await?;
+    assert_eq!(replay().await?.status(), StatusCode::UNAUTHORIZED);
+    assert!(!lists(seed.context.as_ref(), realm_id, &device_name).await);
 
     tokio::join!(manager.shutdown(), seed.shutdown());
     Ok(())
