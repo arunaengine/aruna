@@ -30,7 +30,7 @@ use super::run_wire::{
     WorkflowRunPage, WorkflowRunQuery, WorkflowRunRequest,
 };
 use super::wire::WorkflowGraphBody;
-use super::{catalog_error, limit, ulid};
+use super::{catalog_error, limit, refuse_table_output, ulid};
 use crate::auth::RealmAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
@@ -231,10 +231,11 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
 
 **Errors**
 - 400 for malformed ids, a version that is no number, values that are no object, no output, a
-  missing bucket, an encrypting input with a plain output bucket, or a placement on another
-  node.
+  missing bucket, an output bucket of another group, an encrypting input with a plain output
+  bucket, or a placement on another node.
 - 403 without WRITE on the group's workflows or on the output, or without READ on an input.
-- 404 when the group or the version is not visible to the caller."#,
+- 404 when the group or the version is not visible to the caller.
+- 409 with `table_bucket` when the output is a table bucket of the group."#,
     params(("Idempotency-Key" = Option<String>, Header, description = "Starts the run once; 1 to 256 bytes")),
     request_body(content = WorkflowRunRequest, example = json!({
         "group_id": "01JABCDEF0123456789ABCDEFG", "workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2",
@@ -255,7 +256,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
         (status = 400, description = "An invalid request", body = ErrorResponse),
         (status = 403, description = "A missing permission", body = ErrorResponse),
         (status = 404, description = "The group or version is not visible", body = ErrorResponse),
-        (status = 409, description = "The key started another run", body = ErrorResponse)
+        (status = 409, description = "The key started another run, or the output is a table bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -270,9 +271,7 @@ pub async fn start_run(
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let request = run_request(&state, request, idempotency_key(&headers)?)?;
-    if let Some(output) = &request.output {
-        crate::routes::iceberg::refuse_table(&state, &output.bucket).await?;
-    }
+    refuse_table_output(&state, &auth, &request).await?;
     let node = (state.get_node_id(), state.get_realm_id());
     let start = StartRunOperation::new(&auth, node, request)
         .with_token(token)

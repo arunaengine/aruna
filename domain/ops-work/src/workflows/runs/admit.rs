@@ -30,7 +30,7 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::types::{GroupId, Key};
 use aruna_ops_data::s3::object::head::{
@@ -51,6 +51,7 @@ use super::data::ObjectAccessOperation;
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation};
 use crate::jobs::submit::SubmitJobSpec;
 use crate::jobs::submit::local::{DedupJobOperation, SubmitLocalOperation};
 use crate::workflows::versions::{GetVersionOperation, VersionView};
@@ -436,8 +437,12 @@ impl Operation for StartRunOperation {
             AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
             AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
+            AdmitStep::Owner(view) => {
+                require_owner(result)?;
+                self.check_output(*view)
+            }
             AdmitStep::Output(view) => {
-                require_bucket(result, "the output bucket does not exist")?;
+                require_bucket(result, MISSING_OUTPUT)?;
                 self.encryption(*view)
             }
             AdmitStep::Encryption(view) => {
@@ -756,13 +761,25 @@ impl StartRunOperation {
             };
             return Ok(Next::Call(IoCall::child(access)));
         }
-        let local = self.node.0;
+        let Some(output) = self.request.output.clone() else {
+            return self.encryption(view);
+        };
+        // The run's group must own the output bucket before its write is checked, so another
+        // group's bucket answers as a missing one.
+        let scope = (self.request.group_id, self.node.0);
+        let owner = OutputAccessOperation::new(None, scope, &output.bucket);
+        self.step = AdmitStep::Owner(Box::new(view));
+        Ok(Next::Call(IoCall::child(owner)))
+    }
+
+    /// Checks that the caller may write the output below its prefix.
+    fn check_output(&mut self, view: VersionView) -> AdmitNext {
         let Some(output) = self.request.output.clone() else {
             return self.encryption(view);
         };
         let access = ObjectAccessOperation::new(
             &self.auth,
-            local,
+            self.node.0,
             (&output.bucket, output.prefix.trim_end_matches('/')),
             Permission::WRITE,
         );
@@ -1344,6 +1361,8 @@ impl StartRunOperation {
 const MAX_DIR_PINS: usize = 4096;
 /// Objects requested per listing page while capturing local directory parameters.
 const DIR_LIST_PAGE: usize = 256;
+/// The refusal of an output bucket that is missing or of another group.
+const MISSING_OUTPUT: &str = "the output bucket does not exist";
 
 #[derive(Debug, PartialEq)]
 struct DirScan {
@@ -1390,6 +1409,7 @@ enum AdmitStep {
         view: Box<VersionView>,
         scan: Box<DirScan>,
     },
+    Owner(Box<VersionView>),
     Output(Box<VersionView>),
     Encryption(Box<VersionView>),
     Config {
@@ -1506,6 +1526,16 @@ fn require_bucket(result: IoResult, missing: &str) -> Result<(), CatalogError> {
         other => other,
     })?;
     Ok(())
+}
+
+/// The owner answer of the output bucket; one of another group is refused as a missing one.
+fn require_owner(result: IoResult) -> Result<(), CatalogError> {
+    match result.child::<BucketInfo, OutputAccessError>()? {
+        Ok(_) => Ok(()),
+        Err(OutputAccessError::NotFound(_)) => Err(CatalogError::Invalid(MISSING_OUTPUT.into())),
+        Err(OutputAccessError::Io(error)) => Err(CatalogError::Io(error)),
+        Err(error) => Err(CatalogError::Storage(error.to_string())),
+    }
 }
 
 /// Stores a new run with its first event and its idempotency row in one transaction; a key that

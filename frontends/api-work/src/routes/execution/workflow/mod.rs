@@ -18,9 +18,13 @@ pub mod wire;
 
 use std::sync::Arc;
 
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::workflow::WorkflowError;
+use aruna_ops_work::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use aruna_ops_work::workflows::CatalogError;
 use aruna_ops_work::workflows::import::{GitInput, ObjectsInput, SourceInput};
+use aruna_ops_work::workflows::runs::admit::RunRequest;
+use aruna_runner::driver::drive;
 use ulid::Ulid;
 use utoipa_axum::router::OpenApiRouter;
 
@@ -79,6 +83,26 @@ fn catalog_error(error: CatalogError) -> ServerError {
         }
         CatalogError::Storage(message) => ServerError::InternalError(message.into()),
         CatalogError::Io(error) => ServerError::InternalError(error.to_string().into()),
+    }
+}
+
+/// Refuses a run whose output is a table bucket once the run's group owns that bucket and the
+/// caller may write it; the run answers a bucket of another group as a missing one.
+async fn refuse_table_output(
+    state: &ServerState,
+    auth: &AuthContext,
+    request: &RunRequest,
+) -> Result<(), ServerError> {
+    let Some(output) = &request.output else {
+        return Ok(());
+    };
+    let writer = Some(OutputWriter::submitter(auth.clone()));
+    let scope = (request.group_id, state.get_node_id());
+    let owner = OutputAccessOperation::new(writer, scope, &output.bucket);
+    match drive(owner, &state.get_ctx()).await {
+        Ok(_) => crate::routes::iceberg::refuse_table(state, &output.bucket).await,
+        Err(OutputAccessError::NotFound(_) | OutputAccessError::Denied { .. }) => Ok(()),
+        Err(error) => Err(ServerError::InternalError(error.to_string().into())),
     }
 }
 

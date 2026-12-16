@@ -387,6 +387,55 @@ async fn refuses_bad_runs() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+// On both start routes a table bucket of another group answers exactly as a missing bucket, and
+// the caller's own table bucket is refused as a table bucket.
+#[tokio::test]
+async fn hides_foreign_buckets() {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+    use aruna_runner::testing::seed_bucket;
+
+    let node = node(Some(Arc::new(Scripted))).await;
+    let workflow_id = workflow(&node).await;
+    let (context, owner) = (node.state.get_ctx(), node.owner.clone());
+    let other = ulid::Ulid::from_bytes([31; 16]);
+    seed_bucket(&context, "lake", other, owner.user_id, Vec::new()).await;
+    seed_bucket(&context, "tables", node.group_id, owner.user_id, Vec::new()).await;
+    for bucket in ["lake", "tables"] {
+        let row = TableBucket {
+            incarnation: 1,
+            created_at_ms: 1,
+            created_by: owner.user_id,
+        };
+        let (key, value) = (bucket_key(bucket).into(), row.to_bytes().unwrap().into());
+        write_doc(&context, TABLE_BUCKET_KEYSPACE, key, value).await;
+    }
+    for route in ["/compute/workflow-runs", "/ga4gh/wes/v1/runs"] {
+        let mut answers = Vec::new();
+        for bucket in ["absent", "lake", "tables"] {
+            let output = json!({"bucket": bucket, "prefix": "hello/"});
+            let mut body = run_body(&node, &workflow_id, "Hola");
+            body["output"] = output.clone();
+            if route.starts_with("/ga4gh") {
+                let parameters = json!({"group_id": node.group_id.to_string(), "output": output});
+                body = json!({"workflow_url": format!("{workflow_id}/versions/1"),
+                    "workflow_params": {"message": "Hola"},
+                    "workflow_engine_parameters": parameters});
+            }
+            answers.push(send(&node, &owner, ("POST", route), &[], Some(body)).await);
+        }
+        let (missing, foreign, own) = (&answers[0], &answers[1], &answers[2]);
+        assert_eq!(missing.0, StatusCode::BAD_REQUEST, "{route}: {}", missing.1);
+        assert!(missing.1.contains("the output bucket does not exist"), "{route}");
+        assert_eq!(foreign, missing, "{route}");
+        assert_eq!(own.0, StatusCode::CONFLICT, "{route}: {}", own.1);
+        assert!(own.1.contains("tables is a table bucket"), "{route}: {}", own.1);
+        if !route.starts_with("/ga4gh") {
+            assert_eq!(json_of(&own.1)["code"], "table_bucket");
+        }
+    }
+}
+
 /// The response of one GET through `router`, with its headers.
 async fn fetch(
     node: &Node,

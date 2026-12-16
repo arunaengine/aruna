@@ -325,6 +325,25 @@ pub(super) fn log_calls() -> Vec<CoordinatorToHost> {
     ]
 }
 
+// An output bucket of another group answers exactly as a missing one, before its write is
+// checked, so the caller learns neither that it exists nor what it is.
+#[tokio::test]
+async fn foreign_output_hidden() {
+    let runs = runs().await;
+    let (group_b, bob) = (runs.fixture.group_b, runs.fixture.bob.user_id);
+    let context = &runs.fixture.context;
+    aruna_runner::testing::seed_bucket(context, "foreign", group_b, bob, Vec::new()).await;
+    let mut answers = Vec::new();
+    for bucket in ["absent", "foreign"] {
+        let mut request = runs.request(None, json!({"message": "Hola"}));
+        request.output.as_mut().unwrap().bucket = bucket.into();
+        answers.push(runs.start(&runs.fixture.alice, request).await);
+    }
+    let refusal = CatalogError::Invalid("the output bucket does not exist".into());
+    assert_eq!(answers[0], Err(refusal));
+    assert_eq!(answers[1], answers[0]);
+}
+
 // Admission checks the group and the output, and one key starts one run.
 #[tokio::test]
 async fn admits_once() {
