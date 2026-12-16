@@ -151,9 +151,9 @@ impl From<aruna_core::job_request::SubmitJobError> for ServerError {
                 ServerError::ServiceUnavailableReason("job_placement_unavailable".to_string())
             }
             SubmitJobError::QuotaDenied(denied) => ServerError::ComputeQuotaDenied(denied),
-            SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_) => {
-                ServerError::Forbidden
-            }
+            SubmitJobError::AuthorityDenied
+            | SubmitJobError::InputDenied(_)
+            | SubmitJobError::OutputDenied(_) => ServerError::Forbidden,
             running @ SubmitJobError::SourceRunning => ServerError::Conflict(running.to_string()),
             moving @ SubmitJobError::RangeMoving(_) => {
                 ServerError::ServiceUnavailableReason(moving.to_string())

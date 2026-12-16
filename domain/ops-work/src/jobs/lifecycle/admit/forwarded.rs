@@ -490,7 +490,7 @@ fn screen_refusal(error: ScreenError) -> SubmissionRefusal {
 /// answers it as forbidden; every other failure keeps the ordinary refusal.
 fn device_refusal(error: SubmitJobError) -> SubmissionRefusal {
     match error {
-        SubmitJobError::AuthorityDenied => SubmissionRefusal::Unauthorized,
+        SubmitJobError::OutputDenied(_) => SubmissionRefusal::Unauthorized,
         error => refusal_of(placement_failure(error)),
     }
 }
@@ -803,7 +803,8 @@ mod tests {
                 .with_writer(writer);
         let resolve = ResolveInputsOperation::new(&spec, scope);
         assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
-        let denied = Err::<ResolvedInputs, _>(SubmitJobError::AuthorityDenied);
+        let refused = SubmitJobError::OutputDenied("s3://results".to_string());
+        let denied = Err::<ResolvedInputs, _>(refused);
         assert_eq!(
             admit.next(child(denied)),
             Err(SubmissionRefusal::Unauthorized)

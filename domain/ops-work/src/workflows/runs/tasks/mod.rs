@@ -595,7 +595,8 @@ impl RunTaskOperation {
             Err(
                 error @ (SubmitJobError::InvalidWorkspace(_)
                 | SubmitJobError::AuthorityDenied
-                | SubmitJobError::InputDenied(_)),
+                | SubmitJobError::InputDenied(_)
+                | SubmitJobError::OutputDenied(_)),
             ) => return self.refuse(error.to_string(), false),
             Err(error) => return self.refuse(error.to_string(), true),
         };

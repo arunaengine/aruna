@@ -189,12 +189,16 @@ mod tests {
                 "s3://a: output bucket not found".to_string()
             ))
         );
-        let source = AuthorizeError::PermissionDenied;
+        let (bucket, source) = ("a".to_string(), AuthorizeError::PermissionDenied);
         let path = "/realm/g/group/data/node/a".to_string();
-        let denied = OutputAccessError::Denied { path, source };
+        let denied = OutputAccessError::Denied {
+            bucket,
+            path,
+            source,
+        };
         assert_eq!(
             started().next(answer(Err(denied))),
-            Err(SubmitJobError::AuthorityDenied)
+            Err(SubmitJobError::OutputDenied("s3://a".to_string()))
         );
         let source = AuthorizeError::CheckFailed("unread".to_string());
         let path = "/realm/g/group/data/node/a".to_string();

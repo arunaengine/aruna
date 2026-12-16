@@ -433,6 +433,7 @@ fn write_permission_checked() {
     ] {
         let mut put = put_at(PutStep::Access);
         let denied = OutputAccessError::Denied {
+            bucket: "out".to_string(),
             path: path.clone(),
             source,
         };

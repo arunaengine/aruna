@@ -262,11 +262,15 @@ fn checks_output_access() {
         assert_eq!(guarded, Ok(Next::Call(IoCall::child(check))));
         run.next(outcome(answer))
     };
-    let source = AuthorizeError::PermissionDenied;
+    let (bucket, source) = ("results".to_string(), AuthorizeError::PermissionDenied);
     let path = "/realm/g/group/data/node/results".to_string();
-    let denied = checked(Err(OutputAccessError::Denied { path, source }));
-    let refused = LocalExecutionError::Submit(SubmitJobError::AuthorityDenied);
-    assert_eq!(denied, Err(refused));
+    let denied = checked(Err(OutputAccessError::Denied {
+        bucket,
+        path,
+        source,
+    }));
+    let refused = SubmitJobError::OutputDenied("s3://results".to_string());
+    assert_eq!(denied, Err(LocalExecutionError::Submit(refused)));
     let missing = checked(Err(OutputAccessError::NotFound("results".to_string())));
     assert!(matches!(
         missing,

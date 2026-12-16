@@ -46,6 +46,7 @@ pub enum OutputAccessError {
     /// Role permissions or a request policy refuse the write.
     #[error("{path}: output write denied")]
     Denied {
+        bucket: String,
         path: String,
         #[source]
         source: AuthorizeError,
@@ -167,7 +168,11 @@ impl OutputAccessOperation {
         Err(match refused {
             source @ (AuthorizeError::PermissionDenied
             | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. })) => {
-                OutputAccessError::Denied { path, source }
+                OutputAccessError::Denied {
+                    bucket: self.bucket.clone(),
+                    path,
+                    source,
+                }
             }
             source => OutputAccessError::Check { path, source },
         })
@@ -195,7 +200,9 @@ impl From<OutputAccessError> for SubmitJobError {
                     GetBucketError::ConversionError(_) | GetBucketError::InvalidStateEvent { .. },
                 ..
             } => Self::InvalidWorkspace(message),
-            OutputAccessError::Denied { .. } => Self::AuthorityDenied,
+            OutputAccessError::Denied { bucket, .. } => {
+                Self::OutputDenied(format!("s3://{bucket}"))
+            }
             OutputAccessError::Lookup { .. } | OutputAccessError::Check { .. } => {
                 Self::PlacementUnavailable(message)
             }
@@ -310,7 +317,12 @@ mod tests {
             assert!(
                 matches!(&error, OutputAccessError::Denied { path: refused, .. } if *refused == path)
             );
-            assert_eq!(SubmitJobError::from(error), SubmitJobError::AuthorityDenied);
+            let denied = SubmitJobError::from(error);
+            assert_eq!(
+                denied,
+                SubmitJobError::OutputDenied("s3://dest".to_string())
+            );
+            assert_eq!(denied.to_string(), "s3://dest: output write denied");
         }
     }
 

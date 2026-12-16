@@ -152,7 +152,9 @@ impl JobRequestError {
                 Self::ServiceUnavailableReason("job_placement_unavailable".to_string())
             }
             SubmitJobError::QuotaDenied(denied) => Self::ComputeQuotaDenied(denied),
-            SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_) => Self::Forbidden,
+            SubmitJobError::AuthorityDenied
+            | SubmitJobError::InputDenied(_)
+            | SubmitJobError::OutputDenied(_) => Self::Forbidden,
             SubmitJobError::RunsOff => Self::Forbidden,
             error @ SubmitJobError::TableBucket(_) => Self::Conflict(error.to_string()),
             other => Self::InternalError(other.to_string()),
