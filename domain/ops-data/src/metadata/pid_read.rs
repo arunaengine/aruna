@@ -13,8 +13,9 @@ use ulid::Ulid;
 
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::forward::write::{MetadataWriteError, write_error};
-use crate::metadata::id_mapping::{parse_mapping_read, read_mapping_effect};
-use crate::metadata::persistent_id::forward::{pid_authority_node, pid_error};
+use crate::metadata::persistent_id::forward::{
+    LocalPidOperation, outcome_status, pid_authority_node,
+};
 use aruna_core::metadata::protocol::{
     MetadataReadError, MetadataTransportMessage, PersistentIdOutcome, PersistentIdRequest,
 };
@@ -55,10 +56,14 @@ impl ReadPidOperation {
         }
     }
 
+    /// Judges a private mapping for the caller as the authority judges a forwarded read.
     fn read_local(&mut self) -> PidTurn {
         self.step = PidStep::Local;
-        let read = read_mapping_effect(self.document_id, None);
-        Ok(Next::Call(IoCall::Effect(Box::new(read))))
+        let node = (self.realm_id, self.local_node);
+        let request = PersistentIdRequest::Status;
+        let caller = Some(self.caller.clone());
+        let read = LocalPidOperation::new(node, self.document_id, request, caller);
+        Ok(Next::Call(IoCall::child(read)))
     }
 
     fn configured(&mut self, config: RealmConfigDocument) -> PidTurn {
@@ -122,8 +127,8 @@ impl Operation for ReadPidOperation {
                 self.configured(config)
             }
             PidStep::Local => {
-                let mapping = parse_mapping_read(result.event()?).map_err(pid_error)?;
-                Ok(Next::Done(mapping))
+                let outcome = result.child::<PersistentIdOutcome, MetadataApiError>()??;
+                Ok(Next::Done(outcome_status(outcome)?))
             }
             PidStep::Authority => {
                 let response = result.child::<MetadataTransportMessage, HolderWriteError>()?;
@@ -152,15 +157,43 @@ mod tests {
         iroh::SecretKey::from_bytes(&[1; 32]).public()
     }
 
-    // A node without a network reads its own store.
+    /// A realm of four server nodes, a document there, its authority and another node.
+    fn placed() -> (RealmConfigDocument, Ulid, NodeId, NodeId) {
+        let realm_id = RealmId::from_bytes([1; 32]);
+        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        config.seed_default_placement();
+        let nodes: Vec<NodeId> = (1..=4)
+            .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
+            .collect();
+        for node in &nodes {
+            config.ensure_node(*node, RealmNodeKind::Server);
+        }
+        let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
+        let id = MetaResourceId::from_parts(1, handle, BucketId::new(9).unwrap(), 1).unwrap();
+        let document_id = id.as_ulid();
+        let authority = pid_authority_node(&config, realm_id, document_id).unwrap();
+        let other = nodes.into_iter().find(|node| *node != authority).unwrap();
+        (config, document_id, authority, other)
+    }
+
+    fn member() -> AuthContext {
+        let realm_id = RealmId::from_bytes([1; 32]);
+        AuthContext {
+            user_id: UserId::local(Ulid::from_bytes([2; 16]), realm_id),
+            ..AuthContext::anonymous(realm_id)
+        }
+    }
+
+    // A node without a network judges its own mapping for the caller.
     #[test]
     fn offline_reads_locally() {
         let mut read = read(None);
-        let effect = read_mapping_effect(Ulid::from_parts(3, 3), None);
-        assert_eq!(
-            read.first(),
-            Ok(Next::Call(IoCall::Effect(Box::new(effect))))
-        );
+        let realm_id = RealmId::from_bytes([1; 32]);
+        let caller = Some(AuthContext::anonymous(realm_id));
+        let request = PersistentIdRequest::Status;
+        let document_id = Ulid::from_parts(3, 3);
+        let local = LocalPidOperation::new((realm_id, None), document_id, request, caller);
+        assert_eq!(read.first(), Ok(Next::Call(IoCall::child(local))));
         assert_eq!(read.step, PidStep::Local);
     }
 
@@ -188,24 +221,8 @@ mod tests {
     // The authority judges a private mapping by the identity the reader runs as.
     #[test]
     fn authority_gets_caller() {
-        let realm_id = RealmId::from_bytes([1; 32]);
-        let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
-        config.seed_default_placement();
-        let nodes: Vec<NodeId> = (1..=4)
-            .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
-            .collect();
-        for node in &nodes {
-            config.ensure_node(*node, RealmNodeKind::Server);
-        }
-        let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
-        let id = MetaResourceId::from_parts(1, handle, BucketId::new(9).unwrap(), 1).unwrap();
-        let document_id = id.as_ulid();
-        let authority = pid_authority_node(&config, realm_id, document_id).unwrap();
-        let local = nodes.into_iter().find(|node| *node != authority).unwrap();
-        let caller = AuthContext {
-            user_id: UserId::local(Ulid::from_bytes([2; 16]), realm_id),
-            ..AuthContext::anonymous(realm_id)
-        };
+        let (config, document_id, authority, local) = placed();
+        let caller = member();
         let mut read = ReadPidOperation::new(Some(local), caller.clone(), document_id);
         read.first().unwrap();
         let message = MetadataTransportMessage::ForwardPersistentId {
@@ -218,5 +235,31 @@ mod tests {
             ForwardHoldersOperation::new(Some(local), &[authority], &message, None, false);
         let answer = IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(config)));
         assert_eq!(read.next(answer), Ok(Next::Call(IoCall::child(forward))));
+    }
+
+    // The authority's own read judges the caller as a forwarded read does, so both refuse alike.
+    #[test]
+    fn placements_judge_alike() {
+        let (config, document_id, authority, other) = placed();
+        let caller = member();
+        let configured =
+            || IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(config.clone())));
+        let mut here = ReadPidOperation::new(Some(authority), caller.clone(), document_id);
+        here.first().unwrap();
+        let node = (caller.realm_id, Some(authority));
+        let request = PersistentIdRequest::Status;
+        let judged = LocalPidOperation::new(node, document_id, request, Some(caller.clone()));
+        assert_eq!(here.next(configured()), Ok(Next::Call(IoCall::child(judged))));
+        let hidden = Err::<PersistentIdOutcome, _>(MetadataApiError::Forbidden);
+        let here_answer = here.next(IoResult::Child(ChildOutcome::new(hidden)));
+        let mut there = ReadPidOperation::new(Some(other), caller, document_id);
+        there.first().unwrap();
+        there.next(configured()).unwrap();
+        let refused = MetadataTransportMessage::ForwardedPersistentId {
+            result: Err(MetadataReadError::Forbidden),
+        };
+        let refused = IoResult::Child(ChildOutcome::new(Ok::<_, HolderWriteError>(refused)));
+        assert_eq!(here_answer, Err(MetadataApiError::Forbidden));
+        assert_eq!(there.next(refused), here_answer);
     }
 }
