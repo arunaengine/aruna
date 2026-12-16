@@ -15,12 +15,15 @@ use aruna_core::credential_encryption::{
 use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    NODE_STATE_KEY, NODE_STATE_KEYSPACE, OWNER_INDEX_KEYSPACE, S3_SESSION_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_CREATION_KEYSPACE,
+    NODE_STATE_KEY, NODE_STATE_KEYSPACE, OBJECT_METADATA_KEYSPACE, OWNER_INDEX_KEYSPACE,
+    S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
     USER_ACCESS_KEYSPACE, USER_SESSION_KEYSPACE,
 };
 use aruna_core::onboarding::OnboardingPhase;
 use aruna_core::reducer::AdminDocumentState;
-use aruna_core::storage_entries::reducer_state_entry;
+use aruna_core::storage_entries::{reducer_state_entry, registry_write_entries};
+use aruna_core::structs::checksum::{HASH_CRC32, HASH_MD5};
 use aruna_core::structs::identity::auth::{Actor, PathRestriction, Permission, Role, SessionKind};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument, owner_group_key};
 use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
@@ -33,7 +36,19 @@ use aruna_core::structs::identity::realm::{
 use aruna_core::structs::identity::s3_session::{PreviousCredential, S3Session};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::identity::user::session::UserSession;
-use aruna_core::structs::storage::blob::UserAccess;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::storage::blob::{
+    BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, BucketInfo,
+    CurrentVersionPointer, UserAccess, VersionKey,
+};
+use aruna_core::structs::storage::distribution::OriginalEpoch;
+use aruna_core::structs::storage::format::{Compression, EncodingClass, StoredFormat};
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::storage::multipart::{
+    MultipartChecksumHint, MultipartChecksumType, MultipartObjectKey, MultipartObjectPart,
+    MultipartObjectSummary, MultipartPart, MultipartPartKey, MultipartUpload,
+    MultipartUploadStatus,
+};
 use aruna_core::user::id::UserId;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -53,7 +68,18 @@ const ALIAS: UserId = UserId {
 const GROUP: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0003);
 const ROLE: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0004);
 const EVENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0005);
+const LAST_EVENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0006);
 const SESSION: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0007);
+const CREATION: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0008);
+const VERSION: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_0009);
+const LIFE: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000a);
+const LOCATION: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000b);
+const UPLOAD: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000c);
+const DOCUMENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000d);
+const STRATEGY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000e);
+const BUCKET: &str = "upgrade-check";
+const OBJECT: &str = "objects/sample.bin";
+const BLAKE3: [u8; 32] = [0x77; 32];
 
 /// One golden file: the layout number it belongs to and the rows sampled under it.
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,7 +99,15 @@ struct Sample {
 
 #[test]
 fn rows_match_golden() {
-    let samples = [identity_rows(), group_rows(), credential_rows()].concat();
+    let samples = [
+        identity_rows(),
+        group_rows(),
+        credential_rows(),
+        object_rows(),
+        upload_rows(),
+        metadata_rows(),
+    ]
+    .concat();
     let produced: HashMap<&str, &Sample> = samples
         .iter()
         .map(|sample| (sample.name.as_str(), sample))
@@ -305,6 +339,191 @@ fn credential_rows() -> Vec<Sample> {
     ]
 }
 
+/// A bucket with its creation row, and one object: its head, its version with object metadata
+/// and the location of its bytes.
+fn object_rows() -> Vec<Sample> {
+    let bucket = BucketInfo {
+        group_id: GROUP,
+        created_at: at(1_790_001_000),
+        created_by: USER,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 2,
+        compression: Compression::Zstd { level: 3 },
+        distribution: None,
+    };
+    let head = CurrentVersionPointer {
+        version_id: VERSION,
+        generation: 3,
+        epoch: OriginalEpoch(4),
+        life_id: Some(LIFE),
+    };
+    let mut version = BlobVersion::materialized(
+        BLAKE3,
+        BackendRef::node_default(),
+        EncodingClass::Raw,
+        at(1_790_002_000),
+        USER,
+        None,
+    );
+    version.metadata = HashMap::from([(
+        "x-amz-meta-purpose".to_string(),
+        "upgrade-check".to_string(),
+    )]);
+    version.published_by = Some(node());
+    version.original_epoch = OriginalEpoch(5);
+    version.generation = 6;
+    version.identity = Some([0x88; 32]);
+    let location = location();
+    let location_key =
+        BlobLocationKey::new(BLAKE3, location.format.encoding(), location.backend.clone());
+    vec![
+        sample(
+            "bucket",
+            S3_BUCKET_KEYSPACE,
+            BUCKET.as_bytes(),
+            &bucket.to_bytes().expect("bucket encodes"),
+        ),
+        sample(
+            "bucket creation",
+            BUCKET_CREATION_KEYSPACE,
+            BUCKET.as_bytes(),
+            &CREATION.to_bytes(),
+        ),
+        sample(
+            "object head",
+            BLOB_HEAD_KEYSPACE,
+            &BlobHeadKey::new(BUCKET, OBJECT)
+                .to_bytes()
+                .expect("head key"),
+            &head.to_bytes().expect("head encodes"),
+        ),
+        sample(
+            "object version",
+            BLOB_VERSIONS_KEYSPACE,
+            &VersionKey::new(BUCKET, OBJECT, VERSION)
+                .to_bytes()
+                .expect("version key"),
+            &version.to_bytes().expect("version encodes"),
+        ),
+        sample(
+            "blob location",
+            BLOB_LOCATIONS_KEYSPACE,
+            &location_key.to_bytes(),
+            &location.to_bytes().expect("location encodes"),
+        ),
+    ]
+}
+
+/// A completed multipart object's summary and part, and an open upload with one part.
+fn upload_rows() -> Vec<Sample> {
+    let summary = MultipartObjectSummary {
+        checksum_type: MultipartChecksumType::Composite,
+        part_count: 2,
+        composite_hashes: HashMap::from([(HASH_CRC32.to_string(), vec![1, 2, 3, 4])]),
+    };
+    let part = MultipartObjectPart {
+        part_number: 2,
+        size: 5 << 20,
+        hashes: HashMap::from([(HASH_MD5.to_string(), vec![0x99; 16])]),
+    };
+    let upload = MultipartUpload {
+        upload_id: UPLOAD,
+        backend: BackendRef::node_default(),
+        storage_class: Some("STANDARD".to_string()),
+        bucket: BUCKET.to_string(),
+        key: "objects/upload.bin".to_string(),
+        group_id: GROUP,
+        created_by: USER,
+        created_at: at(1_790_003_000),
+        status: MultipartUploadStatus::Open,
+        checksum_hint: Some(MultipartChecksumHint {
+            algorithm: None,
+            checksum_type: MultipartChecksumType::FullObject,
+        }),
+        metadata: HashMap::from([(
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        )]),
+        placement_policies: Vec::new(),
+        subject_generation: 7,
+        completing_since_ms: Some(8),
+        backend_upload: None,
+        encryption: None,
+    };
+    let upload_part = MultipartPart {
+        part_number: 1,
+        location: location(),
+        created_at: at(1_790_003_100),
+        backend_etag: Some("sample-etag".to_string()),
+        piece: None,
+    };
+    vec![
+        sample(
+            "multipart summary",
+            OBJECT_METADATA_KEYSPACE,
+            &MultipartObjectKey::summary(VERSION)
+                .to_bytes()
+                .expect("summary key"),
+            &summary.to_bytes().expect("summary encodes"),
+        ),
+        sample(
+            "multipart part",
+            OBJECT_METADATA_KEYSPACE,
+            &MultipartObjectKey::part(VERSION, 2)
+                .to_bytes()
+                .expect("part key"),
+            &part.to_bytes().expect("part encodes"),
+        ),
+        sample(
+            "open upload",
+            UPLOAD_KEYSPACE,
+            &UPLOAD.to_bytes(),
+            &upload.to_bytes().expect("upload encodes"),
+        ),
+        sample(
+            "upload part",
+            UPLOAD_PART_KEYSPACE,
+            &MultipartPartKey::new(UPLOAD, 1)
+                .to_bytes()
+                .expect("upload part key"),
+            &upload_part.to_bytes().expect("upload part encodes"),
+        ),
+    ]
+}
+
+/// Every row the registry of one metadata document writes, named by its keyspace.
+fn metadata_rows() -> Vec<Sample> {
+    let path = "upgrade/check";
+    let record = MetadataRegistryRecord {
+        realm_id: REALM,
+        group_id: GROUP,
+        document_id: DOCUMENT,
+        document_path: path.to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(DOCUMENT),
+        public: true,
+        permission_path: MetadataRegistryRecord::permission_path_for(&REALM, GROUP, path, DOCUMENT),
+        placement: PlacementRef {
+            strategy_id: STRATEGY,
+            shard: 9,
+        },
+        holder_node_ids: vec![node()],
+        created_at_ms: 1_790_004_000_000,
+        updated_at_ms: 1_790_004_100_000,
+        establishing_event_id: EVENT,
+        last_event_id: LAST_EVENT,
+    };
+    registry_write_entries(&record)
+        .expect("registry rows encode")
+        .into_iter()
+        .map(|(keyspace, key, value)| {
+            let name = format!("metadata document in {keyspace}");
+            sample(&name, keyspace, &key, &value)
+        })
+        .collect()
+}
+
 /// Writes the golden file of the current number on request, and never over an existing one.
 fn write_golden(path: &Path, samples: &[Sample]) {
     assert!(
@@ -350,6 +569,24 @@ fn document(name: &str, target: DocumentTarget, value: &[u8]) -> Sample {
         &target.storage_key(),
         value,
     )
+}
+
+fn location() -> BackendLocation {
+    BackendLocation {
+        backend: BackendRef::node_default(),
+        storage_class: Some("STANDARD".to_string()),
+        root: "/data/blobstore".to_string(),
+        storage_bucket: "aruna".to_string(),
+        backend_path: "objects/sample.bin".to_string(),
+        ulid: LOCATION,
+        format: StoredFormat::default(),
+        created_by: USER,
+        created_at: at(1_790_002_100),
+        staging: false,
+        partial: true,
+        blob_size: 1_024,
+        hashes: HashMap::from([(HASH_MD5.to_string(), vec![0xaa; 16])]),
+    }
 }
 
 fn restriction() -> PathRestriction {
