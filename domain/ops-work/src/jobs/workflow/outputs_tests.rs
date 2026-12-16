@@ -5,13 +5,20 @@
 use std::collections::HashMap;
 
 use aruna_core::compute::BackendError;
+use aruna_core::permission_path::role_subtree_root;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::OutputCommitIntent;
-use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
+use aruna_core::structs::execution::workflow_run::{CacheScope, RunState};
+use aruna_core::structs::identity::auth::{Permission, Role};
+use aruna_core::structs::storage::blob::{
+    BackendLocation, BackendRef, bucket_permission_path, object_permission_path,
+};
 use aruna_core::structs::storage::format::StoredFormat;
+use aruna_core::user::id::UserId;
+use aruna_ops_identity::auth::permission_rules::{CollectedRole, PermissionRules};
 
 use super::super::attempt::stops_call;
 use super::super::fixtures::{
@@ -58,6 +65,7 @@ fn scope_of(spec: ExecutionSpec, until_stop: bool) -> CaptureScope {
         record: Arc::new(record),
         routing: NodeRouting::default(),
         until_stop,
+        restrictions: None,
     }
 }
 
@@ -582,4 +590,203 @@ fn staging_removed_after() {
     assert_eq!(put.next(gone), Ok(Next::Call(IoCall::child(bucket))));
     let gone = child(Err::<(), _>(DeleteBucketError::NotFound));
     assert_eq!(put.next(gone), Ok(Next::Done(object(other_node()))));
+}
+
+fn run_id() -> Ulid {
+    Ulid::from_bytes([8; 16])
+}
+
+/// A child of the workflow run `run_id()`, pinned to this node when `pinned`.
+fn workflow_spec(pinned: bool) -> ExecutionSpec {
+    let (mut spec, run) = (spec_with(output(PATH, node())), run_id().to_string());
+    spec.tags.insert(WORKFLOW_RUN_TAG.to_string(), run);
+    spec.target_node_id = pinned.then(node);
+    spec
+}
+
+/// The run's own record on this node, started with `restrictions`.
+fn run_record(restrictions: Option<Vec<PathRestriction>>) -> WorkflowRunRecord {
+    WorkflowRunRecord {
+        run_id: run_id(),
+        realm_id: realm(),
+        group_id: spec().group_id,
+        workflow_id: Ulid::from_bytes([9; 16]),
+        workflow_name: "hello".to_string(),
+        version: 1,
+        lineage: run_id(),
+        state: RunState::Running,
+        node_id: node(),
+        created_by: record().created_by,
+        created_at_ms: 1,
+        finished_at_ms: None,
+        error: None,
+        values_json: "{}".to_string(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 0,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Run,
+        placement_site: None,
+        protected: false,
+        started_at_ms: None,
+        secrets: BTreeMap::new(),
+        path_restrictions: restrictions,
+        captured_remote: Vec::new(),
+        directory_pins: Vec::new(),
+        directory_roots: Vec::new(),
+        used_tools: Vec::new(),
+        limits: None,
+        automation: None,
+        applet: None,
+    }
+}
+
+fn run_row(record: &WorkflowRunRecord) -> IoResult {
+    IoResult::Values(vec![Some(record.to_bytes().unwrap().into())])
+}
+
+/// A capture of the pinned child, driven to the read of its run record after the reservation.
+fn pinned_capture() -> CaptureOutputsOperation {
+    let mut capture = CaptureOutputsOperation::new(scope_of(workflow_spec(true), true));
+    capture.first().unwrap();
+    capture.next(no_bucket()).unwrap();
+    let read = IoCall::Read(vec![(WORKFLOW_RUN_KEYSPACE, run_key(run_id()))]);
+    assert_eq!(capture.next(reserved(committed())), Ok(Next::Call(read)));
+    capture
+}
+
+/// The local put of the capture's one output.
+fn local_put(capture: &CaptureOutputsOperation) -> PutOutputOperation {
+    let (scope, ids) = (capture.scope.clone(), (version(), execution()));
+    PutOutputOperation::new(scope, output(PATH, node()), destination(), ids, Vec::new())
+}
+
+/// The printed write of a put past its write check, which names its replication writer.
+fn printed_write(put: &mut PutOutputOperation) -> String {
+    put.size = 3;
+    put.body = Some(OutputBody {
+        size: 3,
+        bytes: BackendStream(Box::pin(futures_util::stream::empty())),
+        failure: OutputFailure::default(),
+    });
+    let routing = RoutingSnapshot::single(spec().group_id);
+    format!("{:?}", put.put(routing, None))
+}
+
+/// The creator's rules under `auth`, with a role that grants WRITE on the group on every node.
+fn member_rules(auth: &AuthContext) -> PermissionRules {
+    let group = role_subtree_root(realm(), spec().group_id);
+    let role = Role {
+        role_id: Ulid::from_bytes([6; 16]),
+        name: "member".to_string(),
+        permissions: [(format!("{group}/**"), Permission::WRITE)].into(),
+        assigned_users: Default::default(),
+    };
+    let role = CollectedRole {
+        role,
+        direct: true,
+        public: false,
+    };
+    PermissionRules::from_roles(vec![role], auth.path_restrictions.as_deref()).unwrap()
+}
+
+// A pinned workflow child writes as its run's restricted credential, and its replication
+// obligation and announcement carry that writer, so a sync to another node is refused there.
+#[test]
+fn restricted_sync_denied() {
+    let group = spec().group_id;
+    let bucket = bucket_permission_path(realm(), group, node(), "out");
+    let restrictions = vec![PathRestriction {
+        pattern: format!("{bucket}/**"),
+        permission: Permission::WRITE,
+    }];
+    let mut capture = pinned_capture();
+    let row = run_row(&run_record(Some(restrictions.clone())));
+    assert_eq!(capture.next(row), Ok(Next::Call(stops_call())));
+    let writer = capture.scope.auth();
+    assert_eq!(writer.path_restrictions.as_ref(), Some(&restrictions));
+    let output_writer = OutputWriter {
+        auth: writer.clone(),
+        extras: PolicyRequestExtras::operation("s3.PutObject"),
+    };
+    let check = OutputAccessOperation::new(Some(output_writer), (group, node()), "out");
+    let check = Next::Call(IoCall::child(check.with_key("a.txt")));
+    let mut put = local_put(&capture);
+    assert_eq!(put.first(), Ok(check));
+    let printed = printed_write(&mut put);
+    let obligation = format!("restrictions: {:?}", Some(&restrictions));
+    assert!(printed.contains(&obligation), "{printed}");
+    let announce = CompletePutOperation::new(CompletePutInput {
+        realm_id: realm(),
+        node_id: node(),
+        auth: writer.clone(),
+        group_id: group,
+        bucket: "out".to_string(),
+        key: "a.txt".to_string(),
+        version_id: version(),
+        size_bytes: 3,
+    });
+    let written = child(Ok::<_, PutObjectError>(put_result(false)));
+    assert_eq!(put.next(written), Ok(Next::Call(IoCall::child(announce))));
+
+    let rules = member_rules(&writer);
+    let source = object_permission_path(realm(), group, node(), "out", "a.txt");
+    let elsewhere = object_permission_path(realm(), group, other_node(), "out", "a.txt");
+    assert!(rules.allows(&source, &Permission::WRITE));
+    assert!(!rules.allows(&elsewhere, &Permission::WRITE));
+}
+
+// The unpinned child of an unrestricted run reads no run record and writes, records and announces
+// as its creator, whose roles let the sync reach the other node as before.
+#[test]
+fn open_sync_unchanged() {
+    let mut capture = CaptureOutputsOperation::new(scope_of(workflow_spec(false), true));
+    capture.first().unwrap();
+    capture.next(no_bucket()).unwrap();
+    assert_eq!(
+        capture.next(reserved(committed())),
+        Ok(Next::Call(stops_call()))
+    );
+    let writer = capture.scope.auth();
+    assert_eq!(writer.path_restrictions, None);
+    let mut put = local_put(&capture);
+    put.first().unwrap();
+    let printed = printed_write(&mut put);
+    assert!(!printed.contains("restrictions: Some("), "{printed}");
+    let group = spec().group_id;
+    let elsewhere = object_permission_path(realm(), group, other_node(), "out", "a.txt");
+    let rules = member_rules(&writer);
+    assert!(rules.allows(&elsewhere, &Permission::WRITE));
+}
+
+// A pinned child whose run record is missing, names another creator or is the copy of a run on
+// another node fails for good instead of writing without the creator's restrictions.
+#[test]
+fn foreign_run_refused() {
+    let mut foreign = run_record(None);
+    foreign.created_by = UserId::local(Ulid::from_bytes([7; 16]), realm());
+    let mut replica = run_record(None);
+    replica.node_id = other_node();
+    let missing = "the workflow run of the task is missing";
+    let refused = "the task does not belong to a workflow run of this node";
+    let cases = [
+        (IoResult::Values(vec![None]), missing),
+        (run_row(&foreign), refused),
+        (run_row(&replica), refused),
+    ];
+    for (row, message) in cases {
+        let mut capture = pinned_capture();
+        assert_eq!(capture.next(row), Err(JobError::permanent(message)));
+    }
 }
