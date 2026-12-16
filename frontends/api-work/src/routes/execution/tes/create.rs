@@ -45,7 +45,10 @@ belong to that group. Basic authentication takes the group from the credential a
 **Behavior**
 - A path-restricted credential must name the group's data path on this node exactly and may use
   no workspace; every input and output must be an object of the group on this node inside its
-  restrictions (READ for inputs, WRITE for outputs).
+  restrictions (READ for inputs, WRITE for outputs). It needs no WRITE on a whole output bucket,
+  but a role DENY or a request policy on that bucket still refuses it.
+- A bucket of another group answers as a missing one; a bucket record this node cannot read
+  answers 503.
 - 200 means the task was durably accepted and queued, never that it started or finished.
 - State runs `QUEUED`, `INITIALIZING`, `RUNNING`, then `COMPLETE`, `EXECUTOR_ERROR`,
   `SYSTEM_ERROR` or `CANCELED`; `CANCELING` shows while a cancellation is in flight and `UNKNOWN`
@@ -156,11 +159,17 @@ belong to that group. Basic authentication takes the group from the credential a
                 "id": "01JABCDEF0123456789ABCDEFG"
             })
         ),
-        (status = 400, description = "Malformed task, an unsupported TES feature, an input that is not a readable object, an output bucket that does not exist or belongs to another group, more outputs than a task may declare, a reserved tag, an unknown target tag value, or the local target on a node that serves no device plane", body = TesErrorPayload),
+        (status = 400, description = "Malformed task, an unsupported TES feature, an input that is not a readable object, an output bucket that does not exist or belongs to another group, more outputs than a task may declare, a reserved tag, an unknown target tag value, or the local target on a node that serves no device plane", body = TesErrorPayload, example = json!({
+            "status_code": 400, "msg": "s3://results: output bucket not found"
+        })),
         (status = 401, description = "Missing or invalid bearer token or basic credential", body = TesErrorPayload),
-        (status = 403, description = "No WRITE permission on the target group or on a bucket an output names, a group tag contradicting the credential, a path restricted credential, a routed authority refusing the submission, or a local task from someone other than this device's owner", body = TesErrorPayload),
+        (status = 403, description = "No WRITE permission on the target group or on a bucket an output names, a role DENY or a request policy refusing such a bucket write, also for a path-restricted credential, a group tag contradicting the credential, a path-restricted credential outside its scope, a routed authority refusing the submission, or a local task from someone other than this device's owner", body = TesErrorPayload, example = json!({
+            "status_code": 403, "msg": "Forbidden"
+        })),
         (status = 409, description = "The idempotency key tag is already bound to a different task, the composition conflicts on a staged key, or this device's compute plane is paused, absent or at its run ceiling. The group's standing compute quota also refuses this admission when its demand view understates the group, exactly as an exceeded cap does", body = TesErrorPayload),
-        (status = 503, description = "Retryable admission failure, and the caller may create the task again with the same idempotency key: an unreachable family holder, a demand view that could not be read or did not settle, admission losing three transactions in a row to concurrent submissions of the same group, or an unhealthy id clock. A task forwarded from a device whose referenced inputs sit on no holder of its family answers the same 503 and retrying does not clear it; submit from a node that holds the inputs, or replicate them first", body = TesErrorPayload)
+        (status = 503, description = "Retryable admission failure, and the caller may create the task again with the same idempotency key: an unreachable family holder, an output bucket record that could not be read or a write check that decided nothing, a demand view that could not be read or did not settle, admission losing three transactions in a row to concurrent submissions of the same group, or an unhealthy id clock. A task forwarded from a device whose referenced inputs sit on no holder of its family answers the same 503 and retrying does not clear it; submit from a node that holds the inputs, or replicate them first", body = TesErrorPayload, example = json!({
+            "status_code": 503, "msg": "job_placement_unavailable"
+        }))
     ),
     security(("bearer_auth" = []), ("basic_auth" = []))
 )]

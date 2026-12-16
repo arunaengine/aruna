@@ -1250,3 +1250,14 @@ fn unique_operation_ids() {
         }
     }
 }
+
+// A TES task creation refusal shows an example of its own status, not the error schema's 404.
+#[test]
+fn tes_refusal_examples() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let responses = &doc["paths"]["/ga4gh/tes/v1/tasks"]["post"]["responses"];
+    for status in [400, 403, 503] {
+        let media = &responses[status.to_string()]["content"]["application/json"];
+        assert_eq!(media["example"]["status_code"], json!(status), "{status}");
+    }
+}
