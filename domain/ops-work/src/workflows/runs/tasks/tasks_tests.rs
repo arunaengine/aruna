@@ -696,7 +696,7 @@ fn reads_restricted_work() {
 }
 
 // A restricted run's child that an older release submitted with its work folder in a run area is
-// adopted after a restart and read there, at the version its own spec and outputs name.
+// adopted at the version its own spec names, yet a later task of the run may not read it there.
 #[test]
 fn adopts_area_child() {
     use crate::jobs::records::project::ProjectedFamily;
@@ -753,6 +753,18 @@ fn adopts_area_child() {
     assert_eq!(file.version_id, Some(version.to_string()));
     let address = address_on(&bucket, &key, Some(version), executor);
     assert_eq!(finished.outputs[0].address, address);
+
+    let mut later = start_task();
+    later.direct_inputs[0].address = address;
+    let mut next = RunTaskOperation::new(run, ingress(), Box::new(later));
+    let refused = next.submit();
+    assert!(matches!(refused, Ok(Next::Call(_))), "{refused:?}");
+    let TaskStep::Finished(finished) = &next.step else {
+        panic!("the read of the old area is refused: {:?}", next.step);
+    };
+    let message = "a restricted run may not read inputs from another node";
+    assert_eq!(finished.error.as_deref(), Some(message));
+    assert!(!finished.retryable);
 }
 
 // Each child refusal has one class on both paths. Only the realm path waits out a quota and only
