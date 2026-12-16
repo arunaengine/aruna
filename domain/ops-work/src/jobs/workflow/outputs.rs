@@ -373,7 +373,9 @@ impl CaptureOutputsOperation {
     /// restrictions of the run's own record on this node; a replica's copy holds none.
     fn run_read(&mut self, result: IoResult) -> CaptureNext {
         let Some(row) = result.value()? else {
-            return Err(JobError::permanent("the workflow run of the task is missing"));
+            return Err(JobError::permanent(
+                "the workflow run of the task is missing",
+            ));
         };
         let record = WorkflowRunRecord::from_bytes(&row).map_err(|error| {
             JobError::permanent(format!("workflow run record is corrupt: {error}"))
