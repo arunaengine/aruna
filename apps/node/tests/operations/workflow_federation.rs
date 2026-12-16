@@ -470,7 +470,15 @@ async fn plans_multi_node() -> TestResult<()> {
         .copied()
         .find(|n| record_holders(&realm.config, group_id, n.node_id()).len() == 2)
         .ok_or("expected 1 non-holder in 3-node rf=2 topology")?;
-    let holder_ids = record_holders(&realm.config, group_id, gpu_node.node_id());
+    // The planner admits the child job below without a bearer token, so it must hold the job's
+    // family shard. Two of the three nodes hold each shard, so one of the two record holders does.
+    let scope = SubmissionScope::Keyed("workflow-task/test/align/1/1".to_owned());
+    let family_shard = realm
+        .config
+        .family_placement(submission_of(realm.user_id, &scope))?;
+    let family_holders = resolve_shard_holders(&realm.config, &family_shard);
+    let mut holder_ids = record_holders(&realm.config, group_id, gpu_node.node_id());
+    holder_ids.sort_by_key(|node| !family_holders.contains(node));
     let (planner, data_node) = (realm.find(holder_ids[0]), realm.find(holder_ids[1]));
     let owner = realm.auth_context();
 
@@ -681,18 +689,6 @@ async fn plans_multi_node() -> TestResult<()> {
         spec.tags.contains_key(WORKFLOW_UNPROTECTED_TAG),
         "unprotected run child job must carry unprotected staging tag"
     );
-    let scope = (0..64)
-        .map(|i| SubmissionScope::Keyed(format!("workflow-task/test/align/1/{i}")))
-        .find(|candidate| {
-            realm
-                .config
-                .family_placement(submission_of(realm.user_id, candidate))
-                .ok()
-                .is_some_and(|placement| {
-                    resolve_shard_holders(&realm.config, &placement).contains(&planner.node_id())
-                })
-        })
-        .ok_or("no job family scope held by planner")?;
     let submission = ExternalSubmission {
         spec: spec.clone(),
         created_by: realm.user_id,
