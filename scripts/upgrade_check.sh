@@ -17,10 +17,10 @@ READY_TIMEOUT_SECS="${ARUNA_UPGRADE_READY_TIMEOUT_SECS:-180}"
 SHUTDOWN_GRACE_SECS=60
 STOP_TIMEOUT_SECS=90
 REQUEST_TIMEOUT_SECS=120
-# Hang caps for one image pull, one aruna-doctor run and the metadata projection, not budgets.
+# Hang caps for one image pull, one aruna-doctor run and the metadata reads, not budgets.
 PULL_TIMEOUT_SECS=900
 DOCTOR_TIMEOUT_SECS=600
-METADATA_TIMEOUT_SECS=180
+METADATA_TIMEOUT_SECS="${ARUNA_UPGRADE_METADATA_TIMEOUT_SECS:-180}"
 # The exit code of a node that refuses data of another storage layout (docs/deployment.md).
 REFUSED_EXIT_CODE=81
 BUCKET="upgrade-check"
@@ -57,6 +57,10 @@ docs/deployment.md describes for a new pinned release:
                      ARUNA_UPGRADE_NEW_IMAGE; required).
   --keep             Keep the stopped containers and the work directory under
                      target/upgrade-check for inspection.
+
+ARUNA_UPGRADE_READY_TIMEOUT_SECS caps the wait for a node to become ready and
+ARUNA_UPGRADE_METADATA_TIMEOUT_SECS the wait for the metadata document to read back, each 180
+seconds by default.
 
 Prints a PASS or FAIL line and exits non-zero at the first failed step or on any difference.
 A failed run keeps its evidence (facts, reports and node logs, never a secret or the data) in
@@ -361,27 +365,42 @@ check_refusal() {
   log "   the new image refused the old data with exit code $code and changed nothing"
 }
 
-# Waits until the metadata document's graph is materialized; a create is accepted before that.
-# A 404 ends the wait: the document exists, so its raw view will not appear later.
+# Waits until the raw view shows the metadata document's graph materialized and its summary
+# answers. A create is accepted before both, so 404 and 503 answers are waited out too.
 wait_metadata() {
   local deadline=$((SECONDS + METADATA_TIMEOUT_SECS))
-  local answer state
+  local answer last
   while true; do
-    answer="$(curl -sS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $TOKEN" \
-      -w '\n%{http_code}' "$API/metadata/$DOCUMENT_ID/rocrate?view=raw" 2>/dev/null)" || answer=""
-    state=""
-    case "${answer##*$'\n'}" in
-      200) state="$(json_field projection_state <<<"${answer%$'\n'*}" 2>/dev/null)" || state="" ;;
-      404) die "the raw view of the metadata document $DOCUMENT_ID answers 404" ;;
+    answer="$(metadata_answer "/rocrate?view=raw")"
+    last="the raw view of the metadata document $DOCUMENT_ID still $answer"
+    case "$answer" in
+      *"projection state materialized")
+        answer="$(metadata_answer "")"
+        last="the summary of the metadata document $DOCUMENT_ID still $answer"
+        [[ "$answer" != "answers 200" ]] || return 0
+        ;;
+      *"projection state failed") die "the metadata document $DOCUMENT_ID failed to materialize" ;;
     esac
-    case "$state" in
-      materialized) return 0 ;;
-      failed) die "the metadata document $DOCUMENT_ID failed to materialize" ;;
-    esac
-    ((SECONDS < deadline)) \
-      || die "the metadata document $DOCUMENT_ID was not materialized after ${METADATA_TIMEOUT_SECS}s"
+    ((SECONDS < deadline)) || die "$last after ${METADATA_TIMEOUT_SECS}s"
     sleep 1
   done
+}
+
+# Describes the answer to `GET /metadata/<document>$1`, such as "answers 404" or "answers 200 with
+# projection state pending".
+metadata_answer() {
+  local answer code state=""
+  answer="$(curl -sS -m "$REQUEST_TIMEOUT_SECS" -H "Authorization: Bearer $TOKEN" \
+    -w '\n%{http_code}' "$API/metadata/$DOCUMENT_ID$1" 2>/dev/null)" || answer=""
+  code="${answer##*$'\n'}"
+  if [[ -z "$code" || "$code" == 000 ]]; then
+    printf 'gives no answer\n'
+    return 0
+  fi
+  if [[ "$code" == 200 ]]; then
+    state="$(json_field projection_state <<<"${answer%$'\n'*}" 2>/dev/null)" || state=""
+  fi
+  printf 'answers %s%s\n' "$code" "${state:+ with projection state $state}"
 }
 
 api() {

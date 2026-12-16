@@ -278,6 +278,12 @@ def reply(code, payload=b"", head=None):
         sys.stdout.write(write_out.replace("\\n", "\n").replace("%{http_code}", str(code)))
     sys.exit(0)
 
+# Counts the reads `name` on this node; true for the first ones that the variable `limit` names.
+def late(name, limit):
+    seen = db.setdefault("late", {})
+    seen[name + "-" + role] = seen.get(name + "-" + role, 0) + 1
+    return seen[name + "-" + role] <= int(os.environ.get(limit, "0"))
+
 # The new node may lose one object or change one fact, so each comparison can be shown to fail.
 lost = os.environ.get("STUB_LOSE_KEY") if role == "new" else None
 change = os.environ.get("STUB_CHANGE") if role == "new" else None
@@ -318,12 +324,18 @@ if parsed.path.startswith("/api/v1/"):
         # from scaffold fields answers 404 there. STUB_RAW_MISSING names a node that loses it.
         db["crate"] = request.get("rocrate")
         reply(201, {k: v for k, v in db["metadata"].items() if k != "polls"})
+    # A just accepted document reads back late: the first reads on each node that STUB_RAW_LATE
+    # and STUB_SUMMARY_LATE count answer 404 and 503.
     if route == "/metadata/stub-document" and "metadata" in db:
+        if late("summary", "STUB_SUMMARY_LATE"):
+            reply(503)
         summary = {k: v for k, v in db["metadata"].items() if k != "polls"}
         if change == "metadata": summary["updated_at"] = "t3"
         reply(200, summary)
     if route == "/metadata/stub-document/rocrate" and query.get("view") == "raw" and db.get("crate") \
             and os.environ.get("STUB_RAW_MISSING") != role:
+        if late("raw", "STUB_RAW_LATE"):
+            reply(404)
         db["metadata"]["polls"] += 1
         pending = os.environ.get("STUB_METADATA_PENDING") and db["metadata"]["polls"] < 2
         projection = "pending" if pending else os.environ.get("STUB_METADATA_STATE", "materialized")
@@ -612,17 +624,38 @@ check_lacks "no node starts on unmigrated data" "$(tail -n 4 "$TRACE")" "run-nod
 run_check STUB_METADATA_STATE=failed -- --old-image "$OLD" --new-image "$NEW"
 check_eq "a failed projection fails the check" 1 "$RC"
 check_has "the failed projection is named" "$OUT" "the metadata document stub-document failed to materialize"
+check_eq "a failed projection is asked once" 1 \
+  "$(grep -c "/metadata/stub-document/rocrate?view=raw old$" "$CALLS")"
 
-# Case 13: a raw view that answers 404, as the release answers for a document created from
-# scaffold fields, ends the wait at its first answer on either node.
+# Case 13: the release accepts a create before its raw view reads back, so a 404 is waited out on
+# either node; a raw view that answers 404 until the cap fails with that answer.
+run_check STUB_RAW_LATE=2 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a raw view that answers 404 at first passes" 0 "$RC"
 for node in old new; do
-  run_check STUB_RAW_MISSING="$node" -- --old-image "$OLD" --new-image "$NEW"
-  check_eq "a raw view missing on the $node node fails the check" 1 "$RC"
-  check_has "the missing raw view on the $node node is named" "$OUT" \
-    "the raw view of the metadata document stub-document answers 404"
-  check_eq "the missing raw view on the $node node is asked once" 1 \
+  check_eq "the raw view on the $node node is asked again after a 404" 4 \
     "$(grep -c "/metadata/stub-document/rocrate?view=raw $node$" "$CALLS")"
 done
+for node in old new; do
+  run_check STUB_RAW_MISSING="$node" ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
+    --old-image "$OLD" --new-image "$NEW"
+  check_eq "a raw view missing on the $node node fails the check" 1 "$RC"
+  check_has "the missing raw view on the $node node is named with its answer" "$OUT" \
+    "the raw view of the metadata document stub-document still answers 404 after 2s"
+done
+
+# Case 14: the summary of a just accepted document may answer 503 for a moment; the wait outlasts
+# it on either node, and a summary that answers 503 until the cap fails with that answer.
+run_check STUB_SUMMARY_LATE=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a summary that answers 503 at first passes" 0 "$RC"
+for node in old new; do
+  check_eq "the summary on the $node node is asked again after a 503" 3 \
+    "$(grep -c "/metadata/stub-document $node$" "$CALLS")"
+done
+run_check STUB_SUMMARY_LATE=1000 ARUNA_UPGRADE_METADATA_TIMEOUT_SECS=2 -- \
+  --old-image "$OLD" --new-image "$NEW"
+check_eq "a summary that keeps answering 503 fails the check" 1 "$RC"
+check_has "the unanswered summary is named with its answer" "$OUT" \
+  "the summary of the metadata document stub-document still answers 503 after 2s"
 
 if ((FAILED > 0)); then
   printf '%d test(s) failed\n' "$FAILED" >&2
