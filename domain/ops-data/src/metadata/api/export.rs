@@ -167,11 +167,15 @@ impl ExportOperation {
         Ok(Next::Call(graph_effect(effect)))
     }
 
+    /// Accepts only the answer of the asked view for this record's graph.
     fn exported(&mut self, result: IoResult) -> ExportTurn {
         let event = exported(result)?;
         let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
-        match event {
-            MetadataEvent::RoCrateExportResult { jsonld, .. } => {
+        match (self.request.view, event) {
+            (
+                RoCrateExportView::Full | RoCrateExportView::Raw,
+                MetadataEvent::RoCrateExportResult { graph_iri, jsonld },
+            ) if graph_iri == record.graph_iri => {
                 self.jsonld = Some(jsonld);
                 self.record = Some(record);
                 self.stage = ExportStage::Recheck;
@@ -179,16 +183,21 @@ impl ExportOperation {
                     self.request.document_id,
                 ))))
             }
-            MetadataEvent::RoCrateSummaryResult { jsonld, .. } => {
+            (
+                RoCrateExportView::Summary,
+                MetadataEvent::RoCrateSummaryResult { graph_iri, jsonld },
+            ) if graph_iri == record.graph_iri => {
                 Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
             }
-            MetadataEvent::RoCratePageResult { page, .. } => {
+            (RoCrateExportView::Page, MetadataEvent::RoCratePageResult { graph_iri, page })
+                if graph_iri == record.graph_iri =>
+            {
                 Ok(Next::Done(ExportMetadataResult::Page {
                     page: *page,
                     record,
                 }))
             }
-            other => Err(MetadataApiError::Internal(format!(
+            (_, other) => Err(MetadataApiError::Internal(format!(
                 "unexpected metadata export event: {}",
                 other.label()
             ))),
@@ -735,6 +744,39 @@ mod call_tests {
             export.next(moved),
             Err(MetadataApiError::ServiceUnavailable)
         );
+    }
+
+    #[test]
+    fn export_refuses_mismatch() {
+        // An answer of another view, or for another graph, is no answer to this export.
+        let summary = || {
+            answer(MetadataEvent::RoCrateSummaryResult {
+                graph_iri: record(5).graph_iri,
+                jsonld: "{}".to_string(),
+            })
+        };
+        for view in [RoCrateExportView::Full, RoCrateExportView::Page] {
+            let (mut export, _) = at_export(view);
+            assert!(matches!(
+                export.next(summary()),
+                Err(MetadataApiError::Internal(_))
+            ));
+        }
+        let mut raw = at_render();
+        raw.next(child(Ok::<_, StorageReadError>(true))).unwrap();
+        assert!(matches!(
+            raw.next(summary()),
+            Err(MetadataApiError::Internal(_))
+        ));
+        let (mut export, _) = at_export(RoCrateExportView::Full);
+        let foreign = answer(MetadataEvent::RoCrateExportResult {
+            graph_iri: "urn:aruna:other".to_string(),
+            jsonld: "{}".to_string(),
+        });
+        assert!(matches!(
+            export.next(foreign),
+            Err(MetadataApiError::Internal(_))
+        ));
     }
 
     #[test]

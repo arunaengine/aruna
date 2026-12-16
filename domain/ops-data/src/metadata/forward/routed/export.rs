@@ -266,9 +266,31 @@ impl RoutedExportOperation {
             },
             (true, _) => Err(MetadataReadError::Unavailable),
             (false, member) => match read_answer(holder, Some(member)) {
-                Ok(MetadataTransportMessage::ExportAnswer { result }) => result.map(|e| *e),
+                Ok(MetadataTransportMessage::ExportAnswer { result }) => {
+                    result.and_then(|export| self.asked(*export))
+                }
                 _ => Err(MetadataReadError::Unavailable),
             },
+        }
+    }
+
+    /// A holder's answer counts only as the asked view of the asked document.
+    fn asked(
+        &self,
+        export: ExportMetadataResult,
+    ) -> Result<ExportMetadataResult, MetadataReadError> {
+        let (record, view) = match &export {
+            ExportMetadataResult::Full { record, .. } => (record, RoCrateExportView::Full),
+            ExportMetadataResult::Summary { record, .. } => (record, RoCrateExportView::Summary),
+            ExportMetadataResult::Page { record, .. } => (record, RoCrateExportView::Page),
+            ExportMetadataResult::Raw { record, .. } => (record, RoCrateExportView::Raw),
+        };
+        let asked = view == self.request.view
+            && record.realm_id == self.realm_id
+            && record.document_id == self.request.document_id;
+        match asked {
+            true => Ok(export),
+            false => Err(MetadataReadError::Unavailable),
         }
     }
 

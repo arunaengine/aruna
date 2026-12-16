@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use aruna_core::calls::{ChildOutcome, IoError};
 use aruna_core::events::{MetadataAnswer, NetEvent, PeerRequestError};
-use aruna_core::metadata::MetadataError;
+use aruna_core::metadata::{MetadataError, MetadataRawRevision};
 use aruna_core::structs::identity::realm::{RealmNode, RealmNodeKind};
 use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -126,6 +126,74 @@ fn other_caller_answers() {
     let mut routed = answered(UserId::local(Ulid::from_bytes([8; 16]), realm()));
     let results = vec![forwarded_export(node(2), Ok(Box::new(export())))];
     assert_eq!(routed.collect(results), Ok(Next::Done(export())));
+}
+
+#[test]
+fn raw_answer_routes() {
+    // A holder's rendered raw view answers a routed raw export, and its wait for the graph
+    // stays a refusal the caller can retry.
+    let ExportMetadataResult::Full { record, jsonld } = export() else {
+        unreachable!();
+    };
+    let raw = ExportMetadataResult::Raw {
+        raw: MetadataRawView {
+            revision: MetadataRawRevision {
+                jsonld,
+                winning_event_id: record.last_event_id,
+                context_digest: [1; 32],
+                dataset_digest: Some([2; 32]),
+                merged: None,
+            },
+            projection_state: MaterializationState::Materialized,
+            projected_event_id: Some(record.last_event_id),
+        },
+        dataset_digest: Some([2; 32]),
+        record,
+    };
+    let caller = || UserId::local(Ulid::from_bytes([8; 16]), realm());
+    let mut routed = answered(caller());
+    routed.request.view = RoCrateExportView::Raw;
+    let results = vec![forwarded_export(node(2), Ok(Box::new(raw.clone())))];
+    assert_eq!(routed.collect(results), Ok(Next::Done(raw)));
+
+    let mut waiting = answered(caller());
+    waiting.request.view = RoCrateExportView::Raw;
+    let results = vec![forwarded_export(
+        node(2),
+        Err(MetadataReadError::Unavailable),
+    )];
+    assert_eq!(
+        waiting.collect(results),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+}
+
+#[test]
+fn foreign_answer_refused() {
+    // A holder's answer of another view or for another document is no answer to this export.
+    let ExportMetadataResult::Full { record, jsonld } = export() else {
+        unreachable!();
+    };
+    let mut other = record.clone();
+    other.document_id = Ulid::from_parts(9, 9);
+    let answers = [
+        ExportMetadataResult::Summary {
+            record,
+            jsonld: jsonld.clone(),
+        },
+        ExportMetadataResult::Full {
+            record: other,
+            jsonld,
+        },
+    ];
+    for answer in answers {
+        let mut routed = answered(UserId::local(Ulid::from_bytes([8; 16]), realm()));
+        let results = vec![forwarded_export(node(2), Ok(Box::new(answer)))];
+        assert_eq!(
+            routed.collect(results),
+            Err(MetadataApiError::ServiceUnavailable)
+        );
+    }
 }
 
 #[test]
