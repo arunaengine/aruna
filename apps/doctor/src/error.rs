@@ -1,4 +1,4 @@
-//! Defines the doctor's top level error type and the conversions into it.
+//! Defines the doctor's top level error type, the conversions into it and its printed text.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -95,7 +95,73 @@ pub enum CliError {
     MissingDatabase(String),
 }
 
+/// The text of a failed command: the error, then each cause on its own line. A cause whose text
+/// the error above it already shows, as in `{0}` messages, is not repeated.
+pub(crate) fn error_text(error: &dyn std::error::Error) -> String {
+    let mut text = format!("error: {error}");
+    let mut shown = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let line = cause.to_string();
+        if !shown.contains(&line) {
+            text.push_str("\n  caused by: ");
+            text.push_str(&line);
+        }
+        shown = line;
+        source = cause.source();
+    }
+    text
+}
+
 /// The way out of a migration that did not finish, as the upgrade guide describes it.
 const MIGRATE_FAILED: &str = "keep the new release stopped, restore the backup taken before the \
      upgrade, start the previous release on it and report the rows (docs/deployment.md, \
      \"Upgrading to a new pinned release\")";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Error)]
+    #[error("request to http://node/info failed")]
+    struct RequestFailed(#[source] ConnectFailed);
+
+    #[derive(Debug, Error)]
+    #[error("tcp connect error")]
+    struct ConnectFailed(#[source] std::io::Error);
+
+    #[test]
+    fn prints_bare_error() {
+        let error = CliError::MissingDatabase("/data".to_string());
+        assert_eq!(
+            error_text(&error),
+            "error: no node database found at /data. Check DATABASE_DIR: it must name the \
+             database folder of an existing node"
+        );
+    }
+
+    #[test]
+    fn prints_each_cause() {
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let error = RequestFailed(ConnectFailed(refused));
+        assert_eq!(
+            error_text(&error),
+            "error: request to http://node/info failed\n  caused by: tcp connect error\n  caused \
+             by: refused"
+        );
+    }
+
+    #[test]
+    fn skips_shown_cause() {
+        let error = CliError::Layout(LayoutError::NeedsNewer {
+            stored: 2,
+            expected: 1,
+        });
+        assert_eq!(
+            error_text(&error),
+            "error: the node database cannot be used: the database holds layout 2, newer than \
+             layout 1 of this build. Run `aruna-doctor migrate` of this release on older data \
+             first, and use the newer release for newer data"
+        );
+    }
+}
