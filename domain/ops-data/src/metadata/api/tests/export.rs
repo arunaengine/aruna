@@ -187,7 +187,8 @@ async fn raw_renders_scaffold() {
 #[tokio::test]
 async fn raw_needs_copy() {
     // A node that holds only the registry row of a document, and none of its events, has no
-    // copy to show: its raw view stays not found and does not wait for a graph.
+    // copy to show. Asked directly its raw view is not found; as a holder of a routed read it
+    // is only unavailable, so it does not contradict a holder that has the copy.
     let test = metadata_test();
     let record = public_record(Ulid::generate(), Ulid::generate());
     seed_policy_docs(&test, record.group_id).await;
@@ -198,6 +199,11 @@ async fn raw_needs_copy() {
     }
     let absent = export_view(&test, record.document_id, RoCrateExportView::Raw).await;
     assert_eq!(absent, Err(MetadataApiError::NotFound));
+    let routed = ExportOperation::new(TEST_REALM_ID, raw_request(record.document_id)).routed();
+    assert_eq!(
+        drive(routed, &test.context).await,
+        Err(MetadataApiError::ServiceUnavailable)
+    );
 }
 
 async fn export_view(

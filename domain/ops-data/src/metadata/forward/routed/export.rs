@@ -440,7 +440,7 @@ impl ExportWithinOperation {
     }
 
     fn export(&self) -> IoCall {
-        IoCall::child(ExportOperation::new(self.realm_id, self.request.clone()))
+        IoCall::child(ExportOperation::new(self.realm_id, self.request.clone()).routed())
     }
 }
 

@@ -30,6 +30,7 @@ pub struct ExportOperation {
     stage: ExportStage,
     record: Option<MetadataRegistryRecord>,
     jsonld: Option<String>,
+    routed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,7 +55,8 @@ impl Operation for ExportOperation {
     fn first(&mut self) -> ExportTurn {
         if self.request.view == RoCrateExportView::Raw {
             self.stage = ExportStage::Raw;
-            let raw = RawExportOperation::new(self.realm_id, self.request.clone());
+            let mut raw = RawExportOperation::new(self.realm_id, self.request.clone());
+            raw.routed = self.routed;
             return Ok(Next::Call(IoCall::child(raw)));
         }
         Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
@@ -129,7 +131,15 @@ impl ExportOperation {
             stage: ExportStage::Record,
             record: None,
             jsonld: None,
+            routed: false,
         }
+    }
+
+    /// Answers as one holder of a routed read: a copy that is missing here is then only
+    /// unavailable, since this holder may be behind and another one may hold the document.
+    pub fn routed(mut self) -> Self {
+        self.routed = true;
+        self
     }
 
     fn record(&self) -> Result<&MetadataRegistryRecord, MetadataApiError> {
@@ -282,6 +292,7 @@ pub struct RawExportOperation {
     stage: RawStage,
     record: Option<MetadataRegistryRecord>,
     now_ms: u64,
+    routed: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -345,6 +356,7 @@ impl RawExportOperation {
             request,
             record: None,
             now_ms: 0,
+            routed: false,
         }
     }
 
@@ -380,7 +392,7 @@ impl RawExportOperation {
     fn raw_turn(&mut self, turn: Next<Option<MetadataRawView>>) -> RawTurn {
         let raw = match embedded(turn) {
             Ok(Some(raw)) => raw,
-            Ok(None) if self.log_empty() => return Err(MetadataApiError::NotFound),
+            Ok(None) if self.log_empty() => return Err(self.absent()),
             Ok(None) => return Ok(Next::Done(None)),
             Err(pending) => return Ok(pending),
         };
@@ -395,6 +407,15 @@ impl RawExportOperation {
 
     fn log_empty(&self) -> bool {
         matches!(&self.stage, RawStage::Raw(raw) if raw.log_empty())
+    }
+
+    /// Asked directly, a node without a copy has nothing to show. As one holder of a routed
+    /// read it is only behind, and its answer must not contradict a holder that has the copy.
+    fn absent(&self) -> MetadataApiError {
+        match self.routed {
+            true => MetadataApiError::ServiceUnavailable,
+            false => MetadataApiError::NotFound,
+        }
     }
 }
 

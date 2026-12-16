@@ -33,7 +33,10 @@ fn owner() -> UserId {
 }
 
 fn export() -> ExportMetadataResult {
-    let document_id = Ulid::from_parts(3, 3);
+    export_of(Ulid::from_parts(3, 3))
+}
+
+fn export_of(document_id: Ulid) -> ExportMetadataResult {
     let record = MetadataRegistryRecord {
         realm_id: realm(),
         group_id: Ulid::from_parts(2, 2),
@@ -351,10 +354,28 @@ fn multi_holder_conflicts() {
     conflict.holders = vec![node(2), node(3)];
     assert_eq!(
         conflict.collect(vec![
-            forwarded_export(node(2), Ok(Box::new(export()))),
+            forwarded_export(node(2), Ok(Box::new(export_of(document_id)))),
             forwarded_export(node(3), Err(MetadataReadError::NotFound)),
         ]),
         Err(MetadataApiError::ServiceUnavailable)
+    );
+
+    // A holder that is only behind answers unavailable, so the other holder's export answers.
+    let mut behind = RoutedExportOperation::new(
+        Some(node(9)),
+        realm(),
+        export_request(document_id),
+        None,
+        1_000,
+    );
+    behind.config = Some(config.clone());
+    behind.holders = vec![node(2), node(3)];
+    assert_eq!(
+        behind.collect(vec![
+            forwarded_export(node(2), Ok(Box::new(export_of(document_id)))),
+            forwarded_export(node(3), Err(MetadataReadError::Unavailable)),
+        ]),
+        Ok(Next::Done(export_of(document_id)))
     );
 
     // A Forbidden from one holder wins over a lagging peer's Ok.
@@ -369,7 +390,7 @@ fn multi_holder_conflicts() {
     denied.holders = vec![node(2), node(3)];
     assert_eq!(
         denied.collect(vec![
-            forwarded_export(node(2), Ok(Box::new(export()))),
+            forwarded_export(node(2), Ok(Box::new(export_of(document_id)))),
             forwarded_export(node(3), Err(MetadataReadError::Forbidden)),
         ]),
         Err(MetadataApiError::Forbidden)
