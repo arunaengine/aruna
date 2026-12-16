@@ -1224,7 +1224,10 @@ fn grants_gain_session() {
     assert_eq!(runs[run_k.as_ref()], current_run);
     let migrated = WorkflowRunRecord::from_bytes(&runs[run_k.as_ref()]).unwrap();
     let granted = migrated.captured_remote[0].captured.grant.as_ref().unwrap();
-    assert_eq!((migrated.session, granted.grant.session.clone()), (None, None));
+    assert_eq!(
+        (migrated.session, granted.grant.session.clone()),
+        (None, None)
+    );
     assert_eq!(
         read(&path, PLUGIN_WORK_KEYSPACE)[task_k.as_slice()],
         current_task
