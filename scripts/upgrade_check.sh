@@ -10,6 +10,8 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OLD_IMAGE="${ARUNA_UPGRADE_OLD_IMAGE:-ghcr.io/arunaengine/aruna:v3}"
 NEW_IMAGE="${ARUNA_UPGRADE_NEW_IMAGE:-}"
 WORK_DIR=""
+# One file per container this run made, holding the id Docker gave it.
+ID_DIR=""
 RUN_NAME=""
 KEEP=0
 READY_TIMEOUT_SECS="${ARUNA_UPGRADE_READY_TIMEOUT_SECS:-180}"
@@ -79,19 +81,25 @@ die() {
 
 cleanup() {
   local code=$?
-  local container
+  local id name containers
+  local failed=0
   set +e
   if ((code != 0)); then
     keep_evidence
   fi
-  while read -r container; do
+  containers="$(run_containers)" || failed=1
+  while read -r id name; do
+    [[ -n "$id" ]] || continue
     if [[ "$KEEP" == "1" ]]; then
-      docker stop -t "$STOP_TIMEOUT_SECS" "$container" >/dev/null 2>&1
+      docker stop -t "$STOP_TIMEOUT_SECS" "$id" >/dev/null 2>&1 || failed=1
     else
-      docker rm -f "$container" >/dev/null 2>&1
+      docker rm -f "$id" >/dev/null 2>&1 || failed=1
     fi
-  done < <(run_containers)
-  if [[ -n "$WORK_DIR" && "$KEEP" == "1" ]]; then
+  done <<<"$containers"
+  if ((failed)); then
+    log "Could not stop or remove every container of this run; kept $WORK_DIR"
+    ((code != 0)) || code=1
+  elif [[ -n "$WORK_DIR" && "$KEEP" == "1" ]]; then
     log "Kept $WORK_DIR and the stopped containers named $RUN_NAME-*"
   elif [[ -n "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
@@ -106,7 +114,7 @@ cleanup() {
 
 # Keeps what explains a failure: facts, reports and node logs, with every known secret redacted.
 keep_evidence() {
-  local file name
+  local file id name
   [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]] || return 0
   EVIDENCE_DIR="$ROOT_DIR/target/upgrade-check/evidence-${WORK_DIR##*-}"
   mkdir -p "$EVIDENCE_DIR"
@@ -115,8 +123,8 @@ keep_evidence() {
       redact <"$file" >"$EVIDENCE_DIR/${file##*/}"
     fi
   done
-  while read -r name; do
-    docker logs "$name" 2>&1 | redact >"$EVIDENCE_DIR/${name##*-}.log"
+  while read -r id name; do
+    docker logs "$id" 2>&1 | redact >"$EVIDENCE_DIR/$name.log"
   done < <(run_containers)
   if [[ -n "$SUSPECT" && -f "$EVIDENCE_DIR/$SUSPECT.log" ]]; then
     log "Last log lines of $RUN_NAME-$SUSPECT:"
@@ -125,10 +133,22 @@ keep_evidence() {
   log "Kept the evidence of this failure in $EVIDENCE_DIR"
 }
 
-# Lists the containers of this run, doctor runs included, by the unique prefix of their names.
+# Lists the containers this run made that still exist, doctor runs included, as "<id> <name
+# suffix>" lines. Fails when Docker cannot answer, since the cleanup then cannot account for them.
 run_containers() {
-  [[ -n "$RUN_NAME" ]] || return 0
-  docker ps -a --format '{{.Names}}' 2>/dev/null | grep "^$RUN_NAME-" || true
+  local file id found
+  [[ -n "$ID_DIR" && -d "$ID_DIR" ]] || return 0
+  for file in "$ID_DIR"/*; do
+    [[ -s "$file" ]] || continue
+    id="$(<"$file")"
+    found="$(docker ps -aq --no-trunc --filter "id=$id")" || return 1
+    [[ -z "$found" ]] || printf '%s %s\n' "$id" "${file##*-}"
+  done
+}
+
+# Prints a new file for the id of container `<run>-$1`, numbered in the order of the runs.
+id_file() {
+  printf '%s/%03d-%s\n' "$ID_DIR" "$(find "$ID_DIR" -mindepth 1 | wc -l)" "$1"
 }
 
 # Prints stdin with every secret this run has seen replaced, so kept files never carry one.
@@ -197,10 +217,11 @@ trap cleanup EXIT
 # The image has no shell or coreutils; running as this user keeps the data directory ours.
 USER_ID="$(id -u):$(id -g)"
 RUN_NAME="aruna-upgrade-$(basename "$WORK_DIR" | tr '[:upper:]' '[:lower:]')"
+ID_DIR="$WORK_DIR/ids"
 DATA_DIR="$WORK_DIR/data"
 FILES_DIR="$WORK_DIR/files"
 EXPECTED="$WORK_DIR/expected.txt"
-mkdir -p "$DATA_DIR" "$FILES_DIR"
+mkdir -p "$ID_DIR" "$DATA_DIR" "$FILES_DIR"
 
 HTTP_PORT="$(free_port)"
 P2P_PORT="$(free_port)"
@@ -229,8 +250,8 @@ start_node() {
   local name=$1
   local image=$2
   SUSPECT="${name##*-}"
-  docker run -d --name "$name" --network host --user "$USER_ID" \
-    -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$image" >/dev/null
+  docker run -d --cidfile "$(id_file "${name##*-}")" --name "$name" --network host \
+    --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$image" >/dev/null
   wait_ready "$name"
 }
 
@@ -270,13 +291,14 @@ stop_node() {
   esac
 }
 
-# Runs aruna-doctor of image `$2` on the stopped data directory as container `<run>-$1`, a name
+# Runs aruna-doctor of image `$2` on the stopped data directory as container `<run>-$1`, whose id
 # the cleanup finds when the hang cap gave up on the run. Labels hold no dash.
 doctor() {
   local label=$1
   local image=$2
   shift 2
   timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-$label" \
+    --cidfile "$(id_file "$label")" \
     --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
     -e ARUNA_TOKEN --entrypoint /run/aruna-doctor "$image" "$@"
 }
@@ -340,6 +362,7 @@ rows_digest() {
   [[ "$1" == "node" ]] || folder="/data/$1"
   [[ -f "$DATA_DIR${folder#/data}/version" ]] || return 0
   timeout --foreground "$DOCTOR_TIMEOUT_SECS" docker run --rm --name "$RUN_NAME-digest" \
+    --cidfile "$(id_file digest)" \
     --network host --user "$USER_ID" -v "$DATA_DIR:/data" -v "$2:/digest" \
     --entrypoint /run/aruna-doctor "$NEW_IMAGE" snapshot "$folder" "/digest/$1" >/dev/null \
     || die "aruna-doctor snapshot of the $1 store failed"
@@ -355,7 +378,7 @@ check_refusal() {
   local before after code
   before="$(data_digest)"
   SUSPECT=refused
-  docker run -d --name "$name" --network host --user "$USER_ID" \
+  docker run -d --cidfile "$(id_file refused)" --name "$name" --network host --user "$USER_ID" \
     -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$NEW_IMAGE" >/dev/null
   code="$(timeout --foreground "$READY_TIMEOUT_SECS" docker wait "$name")" \
     || die "the new image did not stop on the old data within ${READY_TIMEOUT_SECS}s"

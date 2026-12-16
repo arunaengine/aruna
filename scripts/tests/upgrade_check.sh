@@ -64,6 +64,7 @@ role() { case "$1" in "$STUB_NEW_IMAGE") echo new ;; *) echo old ;; esac; }
 # The node database is the data directory: rows-node holds its rows and `layout` its number.
 last="${*: -1}"
 suffix="${last##*-}"
+[[ ! -f "$STATE/containers/$last" ]] || suffix="$(cat "$STATE/containers/$last")"
 case "$1" in
   pull)
     echo "pull $last" >>"$TRACE"
@@ -72,7 +73,15 @@ case "$1" in
   image)
     if [[ "$3" == "-f" ]]; then echo "sha256:stub"; elif [[ "${STUB_NO_LOCAL:-0}" == "1" ]]; then exit 1; fi
     ;;
-  ps) cat "$STATE/names" 2>/dev/null || true ;;
+  ps)
+    # Lists the names, or with an id filter that id while its container exists.
+    [[ -z "${STUB_PS_FAIL:-}" ]] || exit 1
+    if [[ "$last" == id=* ]]; then
+      [[ ! -f "$STATE/containers/${last#id=}" ]] || echo "${last#id=}"
+    else
+      cat "$STATE/names" 2>/dev/null || true
+    fi
+    ;;
   inspect)
     # STUB_INSPECT_HANG holds the state query for that many seconds, as a hung daemon would.
     if [[ -n "${STUB_INSPECT_HANG:-}" && "$3" == *Running* ]]; then
@@ -98,6 +107,7 @@ case "$1" in
   stop)
     # Stops take their exit codes from STUB_STOP_CODES in order; a stopped container keeps its code.
     echo "stop $suffix" >>"$TRACE"
+    [[ "${STUB_CLEANUP_FAIL:-}" != "$suffix" ]] || exit 1
     read -ra codes <<<"${STUB_STOP_CODES:-0}"
     count="$(cat "$STATE/stops" 2>/dev/null || echo 0)"
     echo $((count + 1)) >"$STATE/stops"
@@ -117,15 +127,20 @@ case "$1" in
     [[ ! -f "$STATE/up-$suffix" ]] || exit 124
     cat "$STATE/exit-$suffix"
     ;;
-  rm) echo "rm $suffix" >>"$TRACE" ;;
+  rm)
+    echo "rm $suffix" >>"$TRACE"
+    [[ "${STUB_CLEANUP_FAIL:-}" != "$suffix" ]] || exit 1
+    rm -f "$STATE/containers/$last"
+    ;;
   run)
     shift
-    detach=0 name="" doctor=0 user="" mounts=() data="" digest=""
+    detach=0 name="" doctor=0 user="" mounts=() data="" digest="" cidfile="" id=""
     while [[ "$1" == -* ]]; do
       case "$1" in
         -d) detach=1; shift ;;
         --rm) shift ;;
         --name) name=$2; shift 2 ;;
+        --cidfile) cidfile=$2; shift 2 ;;
         --entrypoint) doctor=1; shift 2 ;;
         --user) user=$2; shift 2 ;;
         -v) mounts+=("$2"); shift 2 ;;
@@ -142,8 +157,23 @@ case "$1" in
     image=$1
     shift
     suffix="${name##*-}"
+    if [[ -n "$cidfile" ]]; then
+      # The id is cid<n>, and containers/<id> holds the suffix while the container exists.
+      # Docker refuses an id file that exists.
+      [[ ! -e "$cidfile" ]] || { echo "container ID file found" >&2; exit 125; }
+      id="cid$(cat "$STATE/cids" 2>/dev/null || echo 0)"
+      echo $((${id#cid} + 1)) >"$STATE/cids"
+      echo "$id" >"$cidfile"
+    fi
     if ((detach)); then
       echo "run-node $image" >>"$TRACE"
+      mkdir -p "$STATE/containers"
+      [[ -z "$id" ]] || echo "$suffix" >"$STATE/containers/$id"
+      # STUB_FOREIGN adds a container of another run under this run's name prefix.
+      if [[ -n "${STUB_FOREIGN:-}" && ! -f "$STATE/containers/foreign" ]]; then
+        echo "${name%-*}-foreign" >>"$STATE/names"
+        echo foreign >"$STATE/containers/foreign"
+      fi
       echo "node $image user=$user mounts=${mounts[*]}" >>"$RUNS"
       echo "$name" >>"$STATE/names"
       role "$image" >"$STATE/role-$suffix"
@@ -734,6 +764,30 @@ run_check STUB_NOT_READY=1 STUB_INSPECT_HANG=30 ARUNA_UPGRADE_READY_TIMEOUT_SECS
 check_eq "a hanging state query fails the check" 1 "$RC"
 check_has "the hanging state query is named" "$OUT" "docker inspect gave no state of"
 check_has "the hanging state query ends at the cap" "$OUT" "-old within 2s"
+
+# Case 17: the cleanup touches only the containers this run made. One it cannot stop or remove, or
+# a Docker that cannot list them, fails an otherwise passing run and keeps the run directory.
+run_check STUB_FOREIGN=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a run beside another run's container passes" 0 "$RC"
+check_lacks "the cleanup leaves another run's container" "$(cat "$TRACE")" " foreign"
+run_check STUB_CLEANUP_FAIL=new -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a container that cannot be removed fails the check" 1 "$RC"
+check_lacks "a failed removal prints no pass line" "$OUT" "PASS upgrade check"
+check_has "a failed removal prints the fail line" "$OUT" "FAIL upgrade check from $OLD to $NEW"
+kept="$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1 -name 'run-*')"
+check_has "a failed removal names the kept directory" "$OUT" "kept $kept"
+check_eq "a failed removal keeps the run directory" "yes" "$([[ -d "$kept/data" ]] && echo yes)"
+check_eq "a failed removal still removes the other containers" "rm old
+rm refused
+rm new" "$(grep '^rm ' "$TRACE")"
+run_check STUB_CLEANUP_FAIL=new -- --old-image "$OLD" --new-image "$NEW" --keep
+check_eq "a container that cannot be stopped fails a kept run" 1 "$RC"
+check_has "the failed stop is named" "$OUT" "Could not stop or remove every container of this run"
+run_check STUB_PS_FAIL=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "containers that cannot be listed fail the check" 1 "$RC"
+check_lacks "unlisted containers print no pass line" "$OUT" "PASS upgrade check"
+check_eq "unlisted containers keep the run directory" "1" \
+  "$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1 -name 'run-*' | wc -l)"
 
 if ((FAILED > 0)); then
   printf '%d test(s) failed\n' "$FAILED" >&2
