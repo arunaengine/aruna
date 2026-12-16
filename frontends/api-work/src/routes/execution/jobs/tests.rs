@@ -1225,6 +1225,42 @@ async fn refuses_workflow_tags() {
     }
 }
 
+// The run's operation checks each output bucket: one the owner may not write answers 403 and
+// one this device does not record answers 400, as the route did itself before.
+#[tokio::test]
+async fn local_checks_outputs() {
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+    let (_dir, state) = build_state().await;
+    let group = Ulid::from_bytes([5u8; 16]);
+    let denied = bucket_permission_path(realm(), group, node_id(), "dest");
+    let context = state.get_ctx();
+    let scope = (realm(), group, node_id());
+    let owner = aruna_runner::testing::seed_access(&context, scope, &denied).await;
+    aruna_runner::testing::seed_bucket(&context, "dest", group, owner.user_id, Vec::new()).await;
+    enroll_device(&state, owner.user_id).await;
+
+    for (bucket, refused) in [
+        ("dest", StatusCode::FORBIDDEN),
+        ("missing", StatusCode::BAD_REQUEST),
+    ] {
+        let mut request = local_request();
+        request.outputs.push(ExecutionOutputRequest {
+            container_path: "/out/report.txt".to_string(),
+            dest_key: "report.txt".to_string(),
+            bucket: Some(bucket.to_string()),
+        });
+        let result = submit_job(
+            State(state.clone()),
+            Extension(Some(owner.clone())),
+            Extension(None),
+            Json(request),
+        )
+        .await;
+        let status = result.err().map(|error| error.status_code());
+        assert_eq!(status, Some(refused), "{bucket}");
+    }
+}
+
 #[tokio::test]
 async fn local_refuses_stranger() {
     let (_dir, state) = build_state().await;

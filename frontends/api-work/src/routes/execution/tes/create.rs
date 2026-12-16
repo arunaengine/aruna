@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::jobs::{submission_scope, submit_external_job};
+use crate::jobs::{submission_scope, submit_with_writer};
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
 use aruna_ops_work::jobs::local_run::LocalExecutionConfig;
+use aruna_ops_work::jobs::output_access::OutputWriter;
 use aruna_runner::driver::drive;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -203,17 +204,6 @@ pub async fn create_task(
     };
     let workspace_mode = target_modes(target).1;
 
-    // The bucket gate of REST and MCP admission. The write at the end of the run checks role
-    // permissions only, so a request policy on an output bucket is decided here.
-    for bucket in crate::jobs::output_buckets(None, &spec.file_outputs) {
-        let extras = aruna_core::request_policy::PolicyRequestExtras::rest();
-        let owned =
-            crate::jobs::validate_owned_bucket(&state, &caller.auth, group_id, &bucket, extras);
-        if let Err(error) = owned.await {
-            return TesError::from_server(ServerError::from(error)).into_response();
-        }
-    }
-
     if caller.auth.path_restrictions.is_some()
         && let Err(error) = crate::jobs::restricted_scope(
             &state,
@@ -227,6 +217,8 @@ pub async fn create_task(
         return TesError::from_server(ServerError::from(error)).into_response();
     }
 
+    // The run's operation checks every bucket it writes for this caller, as REST does.
+    let writer = OutputWriter::submitter(caller.auth.clone());
     if target == ExecutionTarget::Local {
         let config = LocalExecutionConfig {
             spec,
@@ -242,7 +234,8 @@ pub async fn create_task(
                 config,
                 context.node_and_realm(),
             )
-            .with_disabled(state.disabled_features()),
+            .with_disabled(state.disabled_features())
+            .with_writer(Some(writer)),
             context.as_ref(),
         )
         .await
@@ -274,7 +267,7 @@ pub async fn create_task(
         retention_ms: state.rocrate_limits().artifact_retention_ms,
         auth_token: forwarded,
     };
-    match submit_external_job(&state, submission).await {
+    match submit_with_writer(&state, submission, Some(writer)).await {
         Ok(result) => tes_json_response(
             StatusCode::OK,
             TesTaskResponse {
