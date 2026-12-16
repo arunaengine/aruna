@@ -834,7 +834,9 @@ mod tests {
         }
         config.seed_default_placement();
         config.snapshot_candidate_map();
-        let local = (1..=5).map(node).find(|candidate| !holds(&config, *candidate, "k"));
+        let local = (1..=5)
+            .map(node)
+            .find(|candidate| !holds(&config, *candidate, "k"));
         let local = local.expect("two of five nodes hold each family");
         config.seed_job_control(local, 0);
         let ingress = IngressNode {
@@ -865,7 +867,10 @@ mod tests {
             .filter(|holder| *holder != local)
             .collect();
         let expected = ForwardSubmissionOperation::new(&request, &identity, holders, None);
-        assert_eq!(plain.next(manifest()), Ok(Next::Call(IoCall::child(expected))));
+        assert_eq!(
+            plain.next(manifest()),
+            Ok(Next::Call(IoCall::child(expected)))
+        );
         let mut refused = ForwardSubmissionOperation::new(&request, &identity, Vec::new(), None);
         assert!(matches!(
             refused.first(),

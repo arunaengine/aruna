@@ -719,7 +719,10 @@ fn follows_child_here() {
         state: LogicalJobState::Queued,
     };
     let recorded = task.next(child(Ok::<_, SubmitJobError>(accepted)));
-    assert!(matches!(recorded, Ok(Next::Call(IoCall::Child(_)))), "{recorded:?}");
+    assert!(
+        matches!(recorded, Ok(Next::Call(IoCall::Child(_)))),
+        "{recorded:?}"
+    );
     let poll = FamilyProjectionOperation::new(job_id, 0).for_reader(run.created_by);
     let polled = task.next(child(Ok::<_, CatalogError>(run.clone())));
     assert_eq!(polled, Ok(Next::Call(IoCall::child(poll))));
