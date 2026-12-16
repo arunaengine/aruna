@@ -37,7 +37,7 @@ use crate::routes::storage::writes::store_stream;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::features::Feature;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
-use aruna_ops_work::jobs::output_access::{OutputAccessOperation, OutputWriter};
+use aruna_ops_work::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(submit_sql_job))
@@ -115,13 +115,17 @@ pub(super) async fn output_bucket(
     group_id: Ulid,
     bucket: &str,
 ) -> ServerResult<()> {
-    refuse_table(state, bucket).await?;
-    readable_bucket(state, bucket).await?;
     // The run's own check, made here as well so a refused caller gets nothing planned or stored.
+    // It comes first, so another group's bucket answers as a missing one, whatever its kind.
     let writer = OutputWriter::submitter(auth.clone());
     let check = OutputAccessOperation::new(Some(writer), (group_id, state.get_node_id()), bucket);
     let checked = aruna_runner::driver::drive(check, state.get_ctx().as_ref()).await;
-    checked.map_err(|error| job_error(JobRequestError::from_submit(error.into())))?;
+    checked.map_err(|error| match error {
+        OutputAccessError::NotFound(_) => ServerError::NotFound,
+        error => job_error(JobRequestError::from_submit(error.into())),
+    })?;
+    refuse_table(state, bucket).await?;
+    readable_bucket(state, bucket).await?;
     Ok(())
 }
 
@@ -470,5 +474,48 @@ mod tests {
         let spec = job_spec(&draft(), "query@sha256:0", Vec::new(), BTreeMap::new());
         assert_eq!(spec.entrypoint, Some(vec![binary.to_string()]));
         assert_eq!(spec.command, ["query-job", SPEC_PATH]);
+    }
+
+    // A workspace bucket of another group, a table bucket among them, answers exactly as a
+    // missing one; the caller's own table bucket is refused as a table bucket.
+    #[tokio::test]
+    async fn hides_foreign_buckets() {
+        use crate::tests::distributed::{bucket_info, node_state, write};
+        use aruna_core::keyspaces::{S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE};
+        use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+        use axum::response::IntoResponse;
+
+        let node = node_state().await;
+        let other = Ulid::from_bytes([40; 16]);
+        for (bucket, group) in [("plain", other), ("lake", other), ("tables", node.group_id)] {
+            let info = bucket_info(group, None).to_bytes().unwrap();
+            write(&node.state, S3_BUCKET_KEYSPACE, bucket.into(), info).await;
+        }
+        let row = TableBucket {
+            incarnation: 1,
+            created_at_ms: 1,
+            created_by: node.owner.user_id,
+        };
+        for bucket in ["lake", "tables"] {
+            let value = row.to_bytes().unwrap();
+            write(&node.state, TABLE_BUCKET_KEYSPACE, bucket_key(bucket), value).await;
+        }
+        let mut answers = Vec::new();
+        for bucket in ["absent", "plain", "lake"] {
+            let refused = output_bucket(&node.state, &node.owner, node.group_id, bucket).await;
+            let response = refused.expect_err("refused").into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            answers.push((status, body.unwrap()));
+        }
+        assert_eq!(answers[0].0, StatusCode::NOT_FOUND);
+        assert_eq!(answers[1], answers[0]);
+        assert_eq!(answers[2], answers[0]);
+        let own = output_bucket(&node.state, &node.owner, node.group_id, "tables").await;
+        let refused = own.expect_err("a table bucket");
+        assert!(
+            matches!(refused, ServerError::Refused(StatusCode::CONFLICT, "table_bucket", _)),
+            "{refused:?}"
+        );
     }
 }

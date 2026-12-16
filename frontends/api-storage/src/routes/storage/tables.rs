@@ -543,7 +543,9 @@ bucket and the table's group.
 - The rows are sorted by `sort_by`, written in the table's schema with Bloom filters on `lookup`,
   and appended in one snapshot once the job finished, at most once however often it is retried.
 - Columns are matched by name and cast to the table's types; every table column must be present.
-- A `vault_locked` bucket is refused."#,
+- A `vault_locked` bucket is refused.
+- A workspace that is missing or belongs to another group is not found; a table bucket as
+  the workspace is refused with `table_bucket`."#,
     params(
         ("bucket" = String, Path, description = "Table bucket name"),
         ("namespace" = String, Path, description = "Namespace name"),
@@ -565,8 +567,8 @@ bucket and the table's group.
         })),
         (status = 400, description = "The request, a column or the source is not valid", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
-        (status = 404, description = "No such table", body = ErrorResponse),
-        (status = 409, description = "The table's node has no executor", body = ErrorResponse)
+        (status = 404, description = "No such table, or no such workspace in the table's group", body = ErrorResponse),
+        (status = 409, description = "The table's node has no executor, or the workspace is a table bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -620,7 +622,9 @@ table's group.
 - The job is pinned by the server to the table's node; a node without an executor refuses it.
 - The snapshot and the files it replaces are captured at admission. The replacement commits only
   while none of them was removed and no delete file was added meanwhile.
-- A `vault_locked` bucket is refused."#,
+- A `vault_locked` bucket is refused.
+- A workspace that is missing or belongs to another group is not found; a table bucket as
+  the workspace is refused with `table_bucket`."#,
     params(
         ("bucket" = String, Path, description = "Table bucket name"),
         ("namespace" = String, Path, description = "Namespace name"),
@@ -639,8 +643,8 @@ table's group.
         })),
         (status = 400, description = "The table has nothing to compact", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
-        (status = 404, description = "No such table", body = ErrorResponse),
-        (status = 409, description = "The table's node has no executor", body = ErrorResponse)
+        (status = 404, description = "No such table, or no such workspace in the table's group", body = ErrorResponse),
+        (status = 409, description = "The table's node has no executor, or the workspace is a table bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
