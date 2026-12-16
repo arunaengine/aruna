@@ -870,15 +870,15 @@ mod tests {
         let ids = [Ulid::from_bytes([3u8; 16])];
         let (mut child, operation) = retried(&actor, &ids);
         assert_eq!(child.start().as_slice(), &[begin()]);
+        let rows = || [current.clone(), consumed_rows(ids[0], node(2)).to_vec()];
         let retries = RemoveNodeOperation::conflict_retries();
-        for run in 1..=retries + 1 {
-            let rows = [current.clone(), consumed_rows(ids[0], node(2)).to_vec()];
+        for run in 1..=retries {
             let txn_id = Ulid::from(u128::from(run));
-            attempt(&mut *child, &operation, txn_id, rows, redeemed(ids[0]));
-            if run <= retries {
-                lose(&mut *child, run);
-            }
+            attempt(&mut *child, &operation, txn_id, rows(), redeemed(ids[0]));
+            lose(&mut *child, run);
         }
+        let last = Ulid::from(u128::from(retries) + 1);
+        attempt(&mut *child, &operation, last, rows(), redeemed(ids[0]));
         let conflict = StorageEvent::Error {
             error: StorageError::TransactionConflict,
         };
