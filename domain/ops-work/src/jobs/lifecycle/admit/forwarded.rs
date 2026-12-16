@@ -291,15 +291,19 @@ impl AdmitForwardedOperation {
         let writer = self.writer.clone().ok_or(SubmissionRefusal::Unavailable)?;
         let request = &mut self.request;
         pin_outputs(&mut request.spec, node.local);
-        let scope = node
+        let mut scope = node
             .resolve_scope(
                 request.created_by,
                 &request.scope,
                 request.retention_ms,
                 Some(self.token.clone()),
             )
-            .with_config(&config)
-            .with_writer(writer);
+            .with_config(&config);
+        // Only a bearer verified here proves the session; a device asserts any other token.
+        if matches!(self.token, AuthToken::Bearer(_)) {
+            scope = scope.with_submitter(&writer.auth);
+        }
+        let scope = scope.with_writer(writer);
         let resolve = ResolveInputsOperation::new(&request.spec, scope);
         self.step = ForwardedStep::Device(Box::new(config));
         Ok(Next::Call(IoCall::child(resolve)))

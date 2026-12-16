@@ -14,7 +14,7 @@ use aruna_core::structs::execution::job::input::{
     CapturedInput, ExecutionSpec, InputSelection, InputSource,
 };
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
-use aruna_core::structs::identity::auth::PathRestriction;
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -73,6 +73,12 @@ impl ResolveScope {
 
     pub(super) fn disallow_encrypted(mut self, disallow: bool) -> Self {
         self.disallow_encrypted = disallow;
+        self
+    }
+
+    /// Reads the inputs as the submitter's own credential `auth`, as its transport saw it.
+    pub(super) fn with_submitter(mut self, auth: &AuthContext) -> Self {
+        self.caller.adopt(auth);
         self
     }
 
@@ -380,6 +386,7 @@ mod tests {
                 realm_id: REALM,
                 local: node(1),
                 path_restrictions: None,
+                session: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,
@@ -493,6 +500,7 @@ mod tests {
                 realm_id: REALM,
                 local: node(1),
                 path_restrictions: None,
+                session: None,
             },
             submission_id: SubmissionId([4; 32]),
             expires_at: 10,

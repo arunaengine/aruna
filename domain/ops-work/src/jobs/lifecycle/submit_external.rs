@@ -61,6 +61,7 @@ impl IngressNode {
             realm_id: self.realm_id,
             local: self.local,
             path_restrictions: None,
+            session: None,
         }
     }
 
@@ -265,7 +266,8 @@ impl SubmitExternalOperation {
         self
     }
 
-    /// Checks the output writes for the transport's caller and request context.
+    /// Checks the output writes for the transport's caller and request context. A caller that is
+    /// the submitter also reads the inputs with its own session and path restrictions.
     pub fn with_writer(mut self, writer: Option<OutputWriter>) -> Self {
         self.writer = writer;
         self
@@ -389,6 +391,7 @@ impl SubmitExternalOperation {
             .with_precaptured(std::mem::take(&mut self.precaptured))
             .with_path_restrictions(self.path_restrictions.clone())
             .disallow_encrypted(self.disallow_encrypted)
+            .with_submitter(&writer.auth)
             .with_writer(writer);
         let resolve = ResolveInputsOperation::new(&submission.spec, scope);
         self.step = SubmitStep::Resolve(Box::new(config));

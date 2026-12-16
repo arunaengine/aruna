@@ -82,6 +82,8 @@ impl ServeInputsOperation {
     fn admit(&mut self, auth: &AuthContext, config: &RealmConfigDocument) -> ServeNext {
         // Only a realm node resolves for an ingress; a device forwards its whole submission.
         resolver_admits(auth, self.request.created_by, config, self.peer)?;
+        // The bearer validated here is the submitter's own, so its reads see that session.
+        self.caller.adopt(auth);
         let local = self.caller.local;
         let elsewhere = |input: &InputSelection| input.source_node_id.is_some_and(|n| n != local);
         if self.request.inputs.iter().any(elsewhere) {
