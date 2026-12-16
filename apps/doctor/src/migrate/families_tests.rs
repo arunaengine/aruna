@@ -856,3 +856,45 @@ fn deletes_granted_pages() {
     assert!(again.old_runs_deleted.is_empty());
     assert_eq!(read(&path, INPUT_PAGE_KEYSPACE), left);
 }
+
+#[test]
+fn refuses_broken_siblings() {
+    // A row of a removed family is deleted only once it reads in a known shape. A truncated
+    // claim beside a layout 1 spec stops the run before any write, also on a second run.
+    use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    layout_one(&path);
+    let logical = JobId::from_bytes([5u8; 16]);
+    let claimed = claim(OLD, logical);
+    let rows = [
+        (
+            key(OLD, JobRecordKind::Spec, 5),
+            layout_one_spec(logical, None),
+        ),
+        (
+            key(OLD, JobRecordKind::Claim, 5),
+            claimed[..claimed.len() - 4].to_vec(),
+        ),
+    ];
+    let rows = rows
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(&path, FAMILY_RECORD_KEYSPACE, rows.collect());
+    let records = read(&path, FAMILY_RECORD_KEYSPACE);
+    let state = read(&path, NODE_STATE_KEYSPACE);
+    for _ in 0..2 {
+        let error = migrate_output(path.to_str().unwrap()).unwrap_err();
+        let ExplorerError::Decode(text) = error else {
+            panic!("the migration stops: {error}");
+        };
+        assert!(text.ends_with("matches no known shape"), "{text}");
+        assert_eq!(read(&path, FAMILY_RECORD_KEYSPACE), records);
+        assert_eq!(
+            read(&path, NODE_STATE_KEYSPACE),
+            state,
+            "the layout number stays"
+        );
+    }
+}

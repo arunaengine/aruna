@@ -12,8 +12,9 @@ use super::{Rewrites, decode_error, rewritten};
 use crate::explorer::ExplorerError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    FAMILY_ALIAS_KEYSPACE, FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE,
-    JOB_RESERVATION_KEYSPACE, RUN_CRATE_KEYSPACE,
+    FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE,
+    FAMILY_RECORD_KEYSPACE, JOB_ENTRY_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE,
+    RUN_CRATE_KEYSPACE,
 };
 use aruna_core::structs::execution::job::family::{
     EffectiveResources, JobAdmissionRecord, JobFamilyId, JobFamilyRecord, JobRecordEnvelope,
@@ -47,13 +48,16 @@ const LAUNCH: u8 = 3;
 const RECEIPT: u8 = 4;
 
 /// A row of a family keyspace: an envelope first, then fields alpha.134 stored the same way.
+/// `Legacy` is the row's shape before the bounded result tails of updates.
 pub(super) trait Held: Serialize + DeserializeOwned {
     type Tail: Serialize + DeserializeOwned;
+    type Legacy: Serialize + DeserializeOwned;
     fn envelope(&self) -> &JobRecordEnvelope;
 }
 
 impl Held for JobRecordEnvelope {
     type Tail = ();
+    type Legacy = super::LegacyEnvelope;
     fn envelope(&self) -> &JobRecordEnvelope {
         self
     }
@@ -61,6 +65,7 @@ impl Held for JobRecordEnvelope {
 
 impl Held for PendingRecord {
     type Tail = (PendingNeed, u64, u32);
+    type Legacy = super::LegacyPending;
     fn envelope(&self) -> &JobRecordEnvelope {
         &self.envelope
     }
@@ -68,6 +73,7 @@ impl Held for PendingRecord {
 
 impl Held for ConflictRecord {
     type Tail = ([u8; 32], u64, Option<NodeId>);
+    type Legacy = super::LegacyConflict;
     fn envelope(&self) -> &JobRecordEnvelope {
         &self.envelope
     }
@@ -195,6 +201,10 @@ impl Removal {
             let Some(family) = family.filter(|family| self.families.contains(family)) else {
                 continue;
             };
+            // A row is deleted only once it reads in a known shape, as every other row is.
+            if !removable(name, &value) {
+                return Err(decode_error(name, &key, "matches no known shape"));
+            }
             match name {
                 FAMILY_ALIAS_KEYSPACE if self.alias_job(&key, &family) => continue,
                 FAMILY_RECORD_KEYSPACE => {
@@ -379,6 +389,25 @@ impl Removal {
             _ => {}
         }
     }
+}
+
+/// Whether a row of family keyspace `name` reads in a layout this migration knows: the current
+/// one, the legacy one it rewrites, or one whose families it deletes. Other keyspaces hold no
+/// record envelope.
+fn removable(name: &str, value: &[u8]) -> bool {
+    match name {
+        FAMILY_RECORD_KEYSPACE => known::<JobRecordEnvelope>(value),
+        FAMILY_PENDING_KEYSPACE => known::<PendingRecord>(value),
+        FAMILY_CONFLICT_KEYSPACE => known::<ConflictRecord>(value),
+        _ => true,
+    }
+}
+
+fn known<T: Held>(value: &[u8]) -> bool {
+    exact::<T>(value).is_some()
+        || exact::<T::Legacy>(value).is_some()
+        || compute::known_record::<T::Tail>(value)
+        || old_envelope::<(OldEnvelope, T::Tail)>(value).is_some()
 }
 
 /// Whether a run crate status names a crate document that was or may have been written.
