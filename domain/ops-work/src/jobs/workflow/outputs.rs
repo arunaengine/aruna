@@ -674,9 +674,6 @@ impl PutOutputOperation {
                 bucket_lookup_error("output", GetBucketError::NotFound)
             }
             OutputAccessError::Lookup { source, .. } => bucket_lookup_error("output", source),
-            OutputAccessError::OtherGroup(_) => {
-                JobError::permanent("output bucket is outside the execution group")
-            }
             OutputAccessError::Denied { .. } => {
                 JobError::permanent(format!("output {bucket}/{key} access denied"))
             }

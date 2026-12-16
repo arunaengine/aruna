@@ -2071,6 +2071,46 @@ async fn refuses_unknown_bucket() {
     assert_eq!(payload["msg"], "s3://missing: output bucket not found");
 }
 
+// A bucket of another group, a table bucket among them, answers exactly as one this node does not
+// record, so the caller learns neither that it exists nor what it is.
+#[tokio::test]
+async fn hides_foreign_buckets() {
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+
+    let (group, other) = (Ulid::from_bytes([5u8; 16]), Ulid::from_bytes([6u8; 16]));
+    let mut answers = Vec::new();
+    for (foreign, table) in [(false, false), (true, false), (true, true)] {
+        let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
+        let context = state.get_ctx();
+        if foreign {
+            aruna_runner::testing::seed_bucket(&context, "lake", other, owner.user_id, Vec::new())
+                .await;
+        }
+        if table {
+            let row = TableBucket {
+                incarnation: 1,
+                created_at_ms: 1,
+                created_by: owner.user_id,
+            };
+            let effect = StorageEffect::Write {
+                key_space: TABLE_BUCKET_KEYSPACE,
+                key: bucket_key("lake").into(),
+                value: row.to_bytes().unwrap().into(),
+                txn_id: None,
+            };
+            let _ = context.storage_handle.send_storage_effect(effect).await;
+        }
+        let task = output_task(group, "s3://lake/out/report.txt");
+        answers.push(created(state, owner, task).await);
+    }
+    let absent = &answers[0];
+    assert_eq!(absent.0, StatusCode::BAD_REQUEST);
+    assert_eq!(absent.1["msg"], "s3://lake: output bucket not found");
+    assert_eq!(answers[1], *absent);
+    assert_eq!(answers[2], *absent);
+}
+
 // The same owner names a bucket it may write, and the task passes the check and reaches the job
 // family placement, which this realm leaves unconfigured, so it answers 503.
 #[tokio::test]

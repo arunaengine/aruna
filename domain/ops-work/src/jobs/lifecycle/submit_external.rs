@@ -19,6 +19,7 @@ use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::LabelMatch;
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::user::id::UserId;
 
 use super::admit::here::{
@@ -32,7 +33,7 @@ use super::resolve_inputs::{ResolveInputsOperation, ResolveScope, ResolvedInputs
 use super::submission_rules::{
     caller_of, family_view, is_device, pin_outputs, reference_shape, written_buckets,
 };
-use crate::jobs::output_access::OutputWriter;
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::records::pages::{PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use crate::jobs::submit::execution::validate_execution;
@@ -140,6 +141,8 @@ pub struct SubmitExternalOperation {
 enum SubmitStep {
     Config,
     Guard(Box<RealmConfigDocument>, VecDeque<String>),
+    /// A table bucket the guard named, while its group is confirmed.
+    Owner(String),
     Labels(Box<RealmConfigDocument>),
     Resolve(Box<RealmConfigDocument>),
     Store(Box<(RealmConfigDocument, SubmissionRequest, RequestIdentity)>),
@@ -179,12 +182,14 @@ impl Operation for SubmitExternalOperation {
             SubmitStep::Guard(config, buckets) => match result.child::<(), BucketGuardError>()? {
                 // Offered directories keep the write rules of their own paths.
                 Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(*config, buckets),
-                Err(BucketGuardError::TableBucket(bucket)) => {
-                    Err(SubmitJobError::TableBucket(bucket))
-                }
+                Err(BucketGuardError::TableBucket(bucket)) => self.table_owner(bucket),
                 Err(BucketGuardError::Storage(error)) => Err(SubmitJobError::Storage(error)),
                 Err(BucketGuardError::Conversion(error)) => Err(SubmitJobError::Conversion(error)),
             },
+            SubmitStep::Owner(bucket) => {
+                result.child::<BucketInfo, OutputAccessError>()??;
+                Err(SubmitJobError::TableBucket(bucket))
+            }
             SubmitStep::Labels(config) => {
                 let read = result.child::<Advertised, IoError>()?;
                 let read = read
@@ -330,6 +335,14 @@ impl SubmitExternalOperation {
         };
         self.step = SubmitStep::Guard(Box::new(config), buckets);
         Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+    }
+
+    /// Names a table bucket only to its own group; another group's answers as an absent bucket.
+    fn table_owner(&mut self, bucket: String) -> SubmitNext {
+        let scope = (self.submission.spec.group_id, self.node()?.local);
+        let check = OutputAccessOperation::new(None, scope, &bucket);
+        self.step = SubmitStep::Owner(bucket);
+        Ok(Next::Call(IoCall::child(check)))
     }
 
     fn guarded(&mut self, config: RealmConfigDocument) -> SubmitNext {
@@ -502,21 +515,47 @@ mod tests {
         );
     }
 
-    // A run that writes a table bucket is refused before any input is resolved.
+    // A run that writes a table bucket of its group is refused before any input is resolved; a
+    // table bucket of another group answers exactly as a bucket this node does not record.
     #[test]
     fn table_writes_refused() {
-        let mut held = submission(None);
-        held.workspace_mode = WorkspaceMode::Existing;
-        held.workspace_bucket = Some("lake".to_string());
-        let mut submit = SubmitExternalOperation::new(held, Some(local_ingress()));
-        calls_child(submit.first());
-        let config = Family::new([4; 32]).config;
-        calls_child(submit.next(child(Ok::<_, GetConfigError>(config))));
-        assert!(matches!(&submit.step, SubmitStep::Guard(_, rest) if rest.is_empty()));
-        let refused = BucketGuardError::TableBucket("lake".to_string());
+        use aruna_core::structs::storage::format::Compression;
+
+        let guarded = || {
+            let mut held = submission(None);
+            held.workspace_mode = WorkspaceMode::Existing;
+            held.workspace_bucket = Some("lake".to_string());
+            let mut submit = SubmitExternalOperation::new(held, Some(local_ingress()));
+            calls_child(submit.first());
+            let config = Family::new([4; 32]).config;
+            calls_child(submit.next(child(Ok::<_, GetConfigError>(config))));
+            assert!(matches!(&submit.step, SubmitStep::Guard(_, rest) if rest.is_empty()));
+            let refused = BucketGuardError::TableBucket("lake".to_string());
+            let asked = submit.next(child(Err::<(), _>(refused)));
+            let scope = (submit.submission.spec.group_id, local_ingress().local);
+            let owner = OutputAccessOperation::new(None, scope, "lake");
+            assert_eq!(asked, Ok(Next::Call(IoCall::child(owner))));
+            submit
+        };
+        let info = BucketInfo {
+            group_id: payload().group_id,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: user(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        };
         assert_eq!(
-            submit.next(child(Err::<(), _>(refused))),
+            guarded().next(child(Ok::<_, OutputAccessError>(info))),
             Err(SubmitJobError::TableBucket("lake".to_string()))
+        );
+        let absent = || OutputAccessError::NotFound("lake".to_string());
+        assert_eq!(
+            guarded().next(child(Err::<BucketInfo, _>(absent()))),
+            Err(SubmitJobError::from(absent()))
         );
     }
 

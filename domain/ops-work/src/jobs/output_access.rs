@@ -39,10 +39,9 @@ impl OutputWriter {
 /// other variants decide nothing.
 #[derive(Debug, Error, PartialEq)]
 pub enum OutputAccessError {
+    /// Absent on this node, or of another group: the caller may not tell the two apart.
     #[error("s3://{0}: output bucket not found")]
     NotFound(String),
-    #[error("s3://{0}: output bucket is outside the execution group")]
-    OtherGroup(String),
     /// Role permissions or a request policy refuse the write.
     #[error("{path}: output write denied")]
     Denied {
@@ -102,9 +101,7 @@ impl Operation for OutputAccessOperation {
     fn expected_error(error: &OutputAccessError) -> bool {
         matches!(
             error,
-            OutputAccessError::NotFound(_)
-                | OutputAccessError::OtherGroup(_)
-                | OutputAccessError::Denied { .. }
+            OutputAccessError::NotFound(_) | OutputAccessError::Denied { .. }
         )
     }
 }
@@ -140,7 +137,7 @@ impl OutputAccessOperation {
             Err(source) => return Err(OutputAccessError::Lookup { bucket, source }),
         };
         if info.group_id != self.group_id {
-            return Err(OutputAccessError::OtherGroup(bucket));
+            return Err(OutputAccessError::NotFound(bucket));
         }
         let Some(writer) = self.writer.as_ref() else {
             return Ok(Next::Done(info));
@@ -196,7 +193,6 @@ impl From<OutputAccessError> for SubmitJobError {
         let message = error.to_string();
         match error {
             OutputAccessError::NotFound(_)
-            | OutputAccessError::OtherGroup(_)
             | OutputAccessError::Lookup {
                 source:
                     GetBucketError::ConversionError(_) | GetBucketError::InvalidStateEvent { .. },
@@ -328,26 +324,21 @@ mod tests {
         }
     }
 
-    // A bucket this node does not record, or one of another group, is the submitter's error.
+    // A bucket this node does not record and one of another group are the submitter's error, and
+    // the submitter gets the same answer for both.
     #[test]
     fn refuses_unknown_bucket() {
         let missing = check(Some(writer())).next(bucket(Err(GetBucketError::NotFound)));
-        assert_eq!(
-            missing,
-            Err(OutputAccessError::NotFound("dest".to_string()))
-        );
         let foreign = check(Some(writer())).next(bucket(Ok(info(Ulid::from_bytes([9u8; 16])))));
-        assert_eq!(
-            foreign,
-            Err(OutputAccessError::OtherGroup("dest".to_string()))
-        );
-        for refused in [missing, foreign] {
-            let error = SubmitJobError::from(refused.expect_err("refused"));
-            assert!(
-                matches!(error, SubmitJobError::InvalidWorkspace(_)),
-                "{error:?}"
-            );
-        }
+        let not_found = OutputAccessError::NotFound("dest".to_string());
+        assert_eq!(missing, Err(not_found));
+        assert_eq!(foreign, missing);
+        let missing = SubmitJobError::from(missing.expect_err("refused"));
+        let foreign = SubmitJobError::from(foreign.expect_err("refused"));
+        let text = "s3://dest: output bucket not found".to_string();
+        assert_eq!(missing, SubmitJobError::InvalidWorkspace(text));
+        assert_eq!(foreign.to_string(), missing.to_string());
+        assert_eq!(foreign, missing);
     }
 
     // A lookup or a check that failed without a verdict is retryable, never a refusal.

@@ -403,16 +403,17 @@ fn access_call() -> Next<OutputObject> {
     Next::Call(IoCall::child(check))
 }
 
-// A destination bucket of another group is refused before any byte moves.
+// A destination bucket of another group, which the check answers as absent, is refused for good
+// before any byte moves.
 #[test]
 fn foreign_bucket_refused() {
     let mut put = put_to(node());
     assert_eq!(put.first(), Ok(access_call()));
-    let foreign = OutputAccessError::OtherGroup("out".to_string());
+    let foreign = OutputAccessError::NotFound("out".to_string());
     assert_eq!(
         put.next(child(Err::<BucketInfo, _>(foreign))),
         Err(JobError::permanent(
-            "output bucket is outside the execution group"
+            "output bucket lookup failed: Bucket not found"
         ))
     );
 }
