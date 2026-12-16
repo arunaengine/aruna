@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
+use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, REFUSED_EXIT_CODE};
 use aruna_ops_identity::node_layout::{CheckLayoutOperation, LayoutError, LayoutStart};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
@@ -51,14 +51,24 @@ pub(crate) async fn check_layout(
     Err(refused)
 }
 
-/// A start refused on the layout number, with the database path its action names. The process
-/// exits with `REFUSED_EXIT_CODE` for it.
+/// A start refused on the layout number, with the database path its action names.
 #[derive(Debug)]
 pub struct LayoutRefused {
     error: LayoutError,
     database_path: String,
     /// The configured document sync store, when it is not the default folder.
     sync_path: Option<String>,
+}
+
+impl LayoutRefused {
+    /// `REFUSED_EXIT_CODE` for a layout mismatch, which `migrate` or a newer release resolves;
+    /// the ordinary failure code for an unreadable number or a failed read, write or sync.
+    pub fn exit_code(&self) -> i32 {
+        match self.error {
+            LayoutError::NeedsMigrate { .. } | LayoutError::NeedsNewer { .. } => REFUSED_EXIT_CODE,
+            LayoutError::Unreadable(_) | LayoutError::Io(_) => 1,
+        }
+    }
 }
 
 impl std::fmt::Display for LayoutRefused {
@@ -197,6 +207,7 @@ mod tests {
                 .to_string()
                 .contains("Run `aruna-doctor migrate /data`")
         );
+        assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
         assert_eq!(layout_row(&storage).await, None);
     }
 
@@ -228,6 +239,36 @@ mod tests {
             .expect_err("refused");
 
         assert!(matches!(refused.error, LayoutError::NeedsNewer { .. }));
+        assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
         assert_eq!(layout_row(&storage).await, Some(newer));
+    }
+
+    #[tokio::test]
+    async fn failures_exit_plainly() {
+        // A failed marker write is a storage failure, not a mismatch that `migrate` resolves.
+        let temp = tempdir().expect("temp dir");
+        let storage = store_with(&temp, &[]).await;
+        storage.close_writes();
+
+        let failed = check_layout(&storage, "/data", Path::new("/data/document-sync"))
+            .await
+            .expect_err("a failed write stops the start");
+
+        assert!(matches!(failed.error, LayoutError::Io(_)), "{failed}");
+        assert_eq!(failed.exit_code(), 1);
+
+        // Malformed layout bytes are no mismatch either.
+        let temp = tempdir().expect("temp dir");
+        let storage = store_with(&temp, &[(LAYOUT_ROW, vec![1])]).await;
+
+        let failed = check_layout(&storage, "/data", Path::new("/data/document-sync"))
+            .await
+            .expect_err("malformed bytes stop the start");
+
+        assert!(
+            matches!(failed.error, LayoutError::Unreadable(_)),
+            "{failed}"
+        );
+        assert_eq!(failed.exit_code(), 1);
     }
 }
