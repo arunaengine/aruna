@@ -388,10 +388,14 @@ impl AdmitForwardedOperation {
         }
         self.request.input_pages = manifest;
         let plugin_task = plugin_tag(&self.request.spec.tags).is_some();
+        let node = self.node()?;
+        // The spec keeps the session the inputs were read with, which only a bearer proves here.
+        let mut caller = node.input_caller(self.request.created_by);
+        if let (AuthToken::Bearer(_), Some(writer)) = (&self.token, &self.writer) {
+            caller.adopt(&writer.auth);
+        }
         let mut mint = self.ids;
-        let admit = self
-            .node()?
-            .admission(&self.request, identity, config, &mut mint);
+        let admit = node.admission(&self.request, identity, config, &mut mint, caller.session);
         self.ids = mint;
         let admit = admit.map_err(|error| admission_refusal(error, plugin_task))?;
         self.step = ForwardedStep::Admit;

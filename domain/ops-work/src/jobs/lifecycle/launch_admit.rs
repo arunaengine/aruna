@@ -1012,6 +1012,7 @@ fn materialize_local(
     record.workspace_mode = physical_mode;
     record.workspace_bucket = physical_bucket;
     record.captured_inputs = spec.captured_inputs.clone();
+    record.session = spec.session.clone();
     Ok(record)
 }
 

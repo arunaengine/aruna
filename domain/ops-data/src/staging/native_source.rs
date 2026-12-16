@@ -583,7 +583,7 @@ fn vouched_grant(
             user_id: grant.user_id,
             realm_id: grant.realm_id,
             path_restrictions: grant.restrictions.clone(),
-            session: None,
+            session: grant.session.clone(),
         },
     })
 }

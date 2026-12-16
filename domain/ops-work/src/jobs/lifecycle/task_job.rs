@@ -66,7 +66,7 @@ pub fn send_task_job(
         submission.targets == [node.local] && family_view(config, identity)?.holds(node.local);
     if here {
         return Ok(IoCall::child(
-            node.admission(request, identity, config, ids)?,
+            node.admission(request, identity, config, ids, None)?,
         ));
     }
     let holders = (submission.targets.iter())

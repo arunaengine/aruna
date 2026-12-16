@@ -404,6 +404,7 @@ impl CaptureInputOperation {
             }),
             operations: vec![READ_OPERATION.to_string(), HEAD_OPERATION.to_string()],
             expires_at: self.caller.expires_at,
+            session: caller.session.clone(),
         }
     }
 

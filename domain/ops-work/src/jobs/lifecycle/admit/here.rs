@@ -22,6 +22,7 @@ use aruna_core::structs::execution::job::family::{
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::record_keys::{family_prefix, kind_prefix};
 use aruna_core::structs::execution::job::record_rows::ProjectionCache;
+use aruna_core::structs::identity::auth::SessionRef;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use tracing::{debug, warn};
 
@@ -99,6 +100,8 @@ pub(in crate::jobs::lifecycle) struct LocalAdmission {
     pub(in crate::jobs::lifecycle) now_ms: u64,
     /// The fresh heartbeats the quota's group view merges.
     pub(in crate::jobs::lifecycle) fresh: BTreeMap<NodeId, HeldHeartbeat>,
+    /// The submitter's session the inputs were read with; `None` for any other caller.
+    pub(in crate::jobs::lifecycle) session: Option<SessionRef>,
 }
 
 /// Signs and commits the spec and claim of the minted alias, canonical at this accept; a replay
@@ -244,6 +247,7 @@ impl AdmitHereOperation {
             local,
             job_id,
             now_ms,
+            session,
             ..
         } = &self.admission;
         let placement = config
@@ -282,6 +286,7 @@ impl AdmitHereOperation {
             input_pages: request.input_pages,
             output_policies: request.output_policies.clone(),
             placement,
+            session: session.clone(),
         }
         .store_digest()
         .map_err(unavailable)
@@ -515,6 +520,7 @@ mod tests {
             job_id: JobId::from_bytes([7u8; 16]),
             now_ms: 1_000,
             fresh: BTreeMap::new(),
+            session: None,
         }
     }
 

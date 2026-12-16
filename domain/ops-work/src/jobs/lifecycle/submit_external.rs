@@ -15,7 +15,7 @@ use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::LabelMatch;
@@ -87,13 +87,15 @@ impl IngressNode {
         }
     }
 
-    /// Mints the alias of this accept and admits the submission here.
+    /// Mints the alias of this accept and admits the submission here, its spec keeping the
+    /// `session` its inputs were read with.
     pub(super) fn admission(
         &self,
         request: &SubmissionRequest,
         identity: &RequestIdentity,
         config: &RealmConfigDocument,
         ids: &mut IdMint,
+        session: Option<SessionRef>,
     ) -> Result<AdmitHereOperation, SubmitJobError> {
         let subject = identity.submission_id.0.as_slice();
         let job_id = mint_configured_job(config, self.local, subject, ids, self.now_ms)?;
@@ -105,6 +107,7 @@ impl IngressNode {
             job_id,
             now_ms: self.now_ms,
             fresh: self.fresh.clone(),
+            session,
         }))
     }
 }
@@ -134,6 +137,8 @@ pub struct SubmitExternalOperation {
     disabled: BTreeSet<Feature>,
     /// Who writes the outputs; `None` is the submitter under its path restrictions.
     writer: Option<OutputWriter>,
+    /// The session the inputs were read with, which the admitted spec keeps.
+    session: Option<SessionRef>,
     ids: IdMint,
     step: SubmitStep,
 }
@@ -237,6 +242,7 @@ impl SubmitExternalOperation {
             disallow_encrypted: false,
             disabled: BTreeSet::new(),
             writer: None,
+            session: None,
             ids: IdMint::default(),
             step: SubmitStep::Config,
         }
@@ -393,6 +399,7 @@ impl SubmitExternalOperation {
             .disallow_encrypted(self.disallow_encrypted)
             .with_submitter(&writer.auth)
             .with_writer(writer);
+        self.session = scope.caller.session.clone();
         let resolve = ResolveInputsOperation::new(&submission.spec, scope);
         self.step = SubmitStep::Resolve(Box::new(config));
         Ok(Next::Call(IoCall::child(resolve)))
@@ -440,7 +447,8 @@ impl SubmitExternalOperation {
             return self.forward(&request, &identity, &view);
         }
         let mut mint = self.ids;
-        let admit = node.admission(&request, &identity, &config, &mut mint)?;
+        let session = self.session.clone();
+        let admit = node.admission(&request, &identity, &config, &mut mint, session)?;
         self.ids = mint;
         self.step = SubmitStep::Accept;
         Ok(Next::Call(IoCall::child(admit)))
