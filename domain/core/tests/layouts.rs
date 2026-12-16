@@ -36,6 +36,7 @@ use aruna_core::structs::identity::realm::{
 use aruna_core::structs::identity::s3_session::{PreviousCredential, S3Session};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::identity::user::session::UserSession;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, BucketInfo,
@@ -49,6 +50,7 @@ use aruna_core::structs::storage::multipart::{
     MultipartObjectSummary, MultipartPart, MultipartPartKey, MultipartUpload,
     MultipartUploadStatus,
 };
+use aruna_core::structs::storage::routing::{RoutingTarget, StorageRoutingRule};
 use aruna_core::user::id::UserId;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -77,6 +79,7 @@ const LOCATION: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000b);
 const UPLOAD: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000c);
 const DOCUMENT: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000d);
 const STRATEGY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000e);
+const POLICY: Ulid = Ulid(0x0197_0000_0000_0000_0000_0000_0000_000f);
 const BUCKET: &str = "upgrade-check";
 const OBJECT: &str = "objects/sample.bin";
 const BLAKE3: [u8; 32] = [0x77; 32];
@@ -340,15 +343,23 @@ fn credential_rows() -> Vec<Sample> {
 }
 
 /// A bucket with its creation row, and one object: its head, its version with object metadata
-/// and the location of its bytes.
+/// and the location of its bytes. The bucket's routing rule and placement policy differ, so a
+/// swap of the two adjacent fields changes its bytes.
 fn object_rows() -> Vec<Sample> {
     let bucket = BucketInfo {
         group_id: GROUP,
         created_at: at(1_790_001_000),
         created_by: USER,
         cors_configuration: None,
-        storage_routing: Vec::new(),
-        placement_policies: Vec::new(),
+        storage_routing: vec![StorageRoutingRule {
+            key_prefix: "raw/".to_string(),
+            exact: false,
+            target: RoutingTarget::Class("archive".to_string()),
+        }],
+        placement_policies: vec![PlacementPolicyRef {
+            policy_id: POLICY,
+            digest: [0x5a; 32],
+        }],
         placement_policy_generation: 2,
         compression: Compression::Zstd { level: 3 },
         distribution: None,
