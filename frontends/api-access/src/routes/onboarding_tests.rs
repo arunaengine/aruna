@@ -581,6 +581,7 @@ async fn polls_secret_status() {
             now: 1,
             reservation_expires_at: u64::MAX,
             finalizing: true,
+            realm_id: state.get_realm_id(),
         }),
         &state.get_ctx(),
     )
@@ -909,6 +910,7 @@ async fn secret_pruning_correct() {
             now: 1,
             reservation_expires_at: 2,
             finalizing: true,
+            realm_id: state.get_realm_id(),
         }),
         &state.get_ctx(),
     )

@@ -8,7 +8,7 @@ use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, ONBOARDING_KEYSPACE};
-use aruna_core::onboarding::OnboardingSecretRecord;
+use aruna_core::onboarding::{OnboardingSecretRecord, OnboardingSecretState};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::paths::config_node_path;
 use aruna_core::reducer::{AdminDocumentError, decode_reducer_state};
@@ -45,9 +45,8 @@ impl From<IoError> for RetireRemovedError {
 
 type Turn = Result<Next<usize>, RetireRemovedError>;
 
-/// Deletes this node's secrets claimed by a node the realm config removed, if minted before the
-/// removal, and answers how many. A replay that reaches the minting node before the removal
-/// replicated there still gets through.
+/// Deletes this node's secrets claimed by a node the realm config removed, if minted at or before
+/// the removal, and answers how many. The reserve step refuses such a secret by the same rule.
 #[derive(Debug, PartialEq)]
 pub struct RetireRemovedOperation {
     realm_id: RealmId,
@@ -87,7 +86,7 @@ impl Operation for RetireRemovedOperation {
             }
             RetireStage::Removals(page) => {
                 let [value] = values::<1>(result)?;
-                self.removed = Some(removals(self.realm_id, value)?);
+                self.removed = Some(removals::<RetireRemovedError>(self.realm_id, value)?);
                 self.judge(page)
             }
             RetireStage::Retire(index) => {
@@ -119,29 +118,23 @@ impl RetireRemovedOperation {
         if !claimed || self.removed.is_some() {
             return self.judge(page);
         }
-        let target = AdminDocumentTarget::RealmConfig {
-            realm_id: self.realm_id,
-        };
         self.stage = RetireStage::Removals(page);
-        Ok(Next::Call(IoCall::Read(vec![(
-            DOCUMENT_STATE_KEYSPACE,
-            reducer_state_key(&target),
-        )])))
+        Ok(Next::Call(removal_reads(self.realm_id)))
     }
 
-    /// Picks the page's secrets that a removed node claimed and that were minted before its
+    /// Picks the page's secrets that a removed node claimed and that were minted at or before its
     /// removal, then retires them one by one.
     fn judge(&mut self, page: SecretPage) -> Turn {
         let SecretPage { entries, next } = page;
         let removed = self.removed.as_ref();
         self.claims = (entries.into_iter())
             .filter_map(|entry| {
-                let node_id = entry.state.claimed_node_id()?;
-                let removed_at = *removed?.get(node_id)?;
-                // A secret minted after the removal enrolls that node again.
                 let enrollment_id = entry.record.enrollment_id;
-                (enrollment_id.timestamp_ms() < removed_at)
-                    .then(|| (enrollment_id, node_id.to_string()))
+                if !removed_claim(removed?, enrollment_id, &entry.state) {
+                    return None;
+                }
+                let node_id = entry.state.claimed_node_id()?;
+                Some((enrollment_id, node_id.to_string()))
             })
             .collect();
         self.after = next;
@@ -217,12 +210,33 @@ impl Operation for RetireClaim {
     }
 }
 
+/// Whether the node that claimed a secret in `state` is one the realm config removed at or after
+/// the mint of `enrollment_id`; a secret minted after the removal enrolls that node again. The
+/// cleanup and the reserve step both judge by this rule, so they never disagree.
+pub(crate) fn removed_claim(
+    removed: &BTreeMap<String, u64>,
+    enrollment_id: Ulid,
+    state: &OnboardingSecretState,
+) -> bool {
+    let removed_at = (state.claimed_node_id()).and_then(|node_id| removed.get(node_id));
+    removed_at.is_some_and(|&removed_at| enrollment_id.timestamp_ms() <= removed_at)
+}
+
+/// The read of the realm config's reducer state, which holds the removed nodes.
+pub(crate) fn removal_reads(realm_id: RealmId) -> IoCall {
+    let target = AdminDocumentTarget::RealmConfig { realm_id };
+    IoCall::Read(vec![(DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target))])
+}
+
 /// Each node the realm config's reducer state holds as removed, with the Unix milliseconds of the
 /// removal that holds; a realm without that state has removed none.
-fn removals(
+pub(crate) fn removals<E>(
     realm_id: RealmId,
     value: Option<Value>,
-) -> Result<BTreeMap<String, u64>, RetireRemovedError> {
+) -> Result<BTreeMap<String, u64>, E>
+where
+    E: From<ConversionError> + From<AdminDocumentError>,
+{
     let Some(value) = value else {
         return Ok(BTreeMap::new());
     };

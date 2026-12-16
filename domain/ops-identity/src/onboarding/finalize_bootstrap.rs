@@ -178,6 +178,7 @@ impl Operation for FinalizeBootstrapOperation {
                 now: input.now,
                 reservation_expires_at: input.now.saturating_add(RESERVATION_TTL_SECS),
                 finalizing: true,
+                realm_id: input.realm_id,
             },
         ))))
     }

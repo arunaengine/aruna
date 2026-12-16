@@ -116,6 +116,7 @@ async fn evicted_device_refused() -> TestResult<()> {
         now,
         reservation_expires_at: now + 600,
         finalizing: true,
+        realm_id,
     });
     drive(reserve, seed.context.as_ref()).await?;
     let ensure = EnsureConfigOperation::new(EnsureConfigParams {

@@ -140,6 +140,7 @@ mod tests {
     use crate::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
     use crate::onboarding::reserve_secret::{ReserveSecretInput, ReserveSecretOperation};
     use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
+    use aruna_core::structs::identity::realm::RealmId;
     use aruna_runner::driver::{DriverContext, drive};
     use aruna_storage::storage;
     use tempfile::{TempDir, tempdir};
@@ -190,6 +191,7 @@ mod tests {
                 now: 10,
                 reservation_expires_at: 20,
                 finalizing: true,
+                realm_id: RealmId::from_bytes([7; 32]),
             }),
             &context,
         )
