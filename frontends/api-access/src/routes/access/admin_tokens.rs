@@ -298,7 +298,7 @@ the caller also needs WRITE on `/{realm}/admin/onboarding`, the grant of
         (status = 204, description = "Every token issued so far is revoked and the user's devices are removed"),
         (status = 400, description = "The id is not a user id", body = ErrorResponse),
         (status = 403, description = "Token is path-restricted or belongs to another realm, the target is of another realm, or the caller lacks WRITE on the user's administration path, or on the onboarding administration path when the user owns devices", body = ErrorResponse),
-        (status = 409, description = "The tokens are revoked, but a device of the user is not removed because a group deletion is pending or the device publishes distributed buckets", body = ErrorResponse),
+        (status = 409, description = "The tokens are revoked, but a device of the user is not removed because a group deletion is pending, the device publishes distributed buckets, or concurrent realm configuration changes won every rerun of the removal (retry)", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
         (status = 503, description = "The revocation set is at capacity (retryable), or no management node was reachable to serve the relayed call; code `no_management_node`", body = ErrorResponse)
     ),

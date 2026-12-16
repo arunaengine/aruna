@@ -302,6 +302,9 @@ impl From<EvictionError> for ServerError {
             EvictionError::Evict(EvictOwnerError::Remove(RemoveNodeError::PublisherRemoval)) => {
                 refused("a device of the user publishes distributed buckets; move them first")
             }
+            EvictionError::Evict(EvictOwnerError::Remove(RemoveNodeError::StorageError(
+                StorageError::TransactionConflict,
+            ))) => ServerError::config_conflict(),
             error => ServerError::InternalError(error.into()),
         }
     }

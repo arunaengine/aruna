@@ -76,7 +76,7 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
         (status = 400, description = "The id is not a user id", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted or belongs to another realm, the caller is a service account, or the caller lacks the administration grant, or the onboarding grant when the user owns devices", body = ErrorResponse),
         (status = 404, description = "This node holds no account with that id", body = ErrorResponse),
-        (status = 409, description = "The account holds the realm administrator role, or a device of the user is not removed because a group deletion is pending or the device publishes distributed buckets", body = ErrorResponse),
+        (status = 409, description = "The account holds the realm administrator role, or a device of the user is not removed because a group deletion is pending, the device publishes distributed buckets, or concurrent realm configuration changes won every rerun of the removal (retry)", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
         (status = 503, description = "The revocation set is at capacity (retryable), or no management node was reachable to serve the relayed call; code `no_management_node`", body = ErrorResponse)
     ),

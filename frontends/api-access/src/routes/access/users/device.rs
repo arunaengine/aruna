@@ -6,6 +6,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::onboarding::authorize_onboarding_admin;
 use crate::server::state::ServerState;
+use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_ops_identity::device_node::remove_node::{
     DeviceEvictionScope, RemoveNodeConfig, RemoveNodeError, RemoveNodeOperation,
@@ -15,7 +16,7 @@ use aruna_ops_identity::onboarding::delete_secret::{
     DeleteSecretError, DeleteSecretInput, DeleteSecretOperation,
 };
 use aruna_ops_identity::onboarding::list_secrets::{ListSecretsOperation, OnboardingSecretEntry};
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use http::StatusCode;
@@ -129,6 +130,7 @@ can be revoked; a device owned by anybody else answers 404 rather than admitting
         (status = 204, description = "Device enrollment revoked, or the device evicted from the realm"),
         (status = 403, description = "Token is path-restricted or belongs to another realm", body = ErrorResponse),
         (status = 404, description = "No device of the calling user carries this id, including one an earlier call already revoked", body = ErrorResponse),
+        (status = 409, description = "A group deletion is pending, or concurrent realm configuration changes won every rerun of the removal; retry", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
         (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = ErrorResponse)
     ),
@@ -181,6 +183,7 @@ too. A management node serves it, and every other node relays the call to one.
         (status = 204, description = "Device evicted from the realm"),
         (status = 403, description = "The caller lacks WRITE on the realm's onboarding administration path", body = ErrorResponse),
         (status = 404, description = "No enrolled device carries this node id, including one an earlier call already evicted", body = ErrorResponse),
+        (status = 409, description = "A group deletion is pending, or concurrent realm configuration changes won every rerun of the removal; retry", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
         (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = ErrorResponse)
     ),
@@ -303,30 +306,33 @@ async fn evict_node(
     scope: DeviceEvictionScope,
 ) -> ServerResult<()> {
     let enrollments = claimed_enrollment(state, &node_id.to_string()).await?;
-    drive(
-        RemoveNodeOperation::new(RemoveNodeConfig {
-            actor: Actor {
-                node_id: state.get_node_id(),
-                user_id: auth.user_id,
-                realm_id: auth.realm_id,
-            },
-            node_id,
-            scope,
-            enrollments: enrollments.into_iter().collect(),
-        }),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|err| match err {
-        RemoveNodeError::DeviceNotFound { .. } | RemoveNodeError::ConfigMissing => {
-            ServerError::NotFound
-        }
-        RemoveNodeError::NotManagementNode => ServerError::Forbidden,
-        RemoveNodeError::DeletionPending => {
-            ServerError::Conflict("group deletion is pending; retry device removal".into())
-        }
-        other => ServerError::InternalError(other.into()),
-    })?;
+    let config = RemoveNodeConfig {
+        actor: Actor {
+            node_id: state.get_node_id(),
+            user_id: auth.user_id,
+            realm_id: auth.realm_id,
+        },
+        node_id,
+        scope,
+        enrollments: enrollments.into_iter().collect(),
+    };
+    // Inbound config changes write the rows the removal reads, so a lost commit reruns it.
+    let removal = || RemoveNodeOperation::new(config.clone());
+    drive_retry(removal, &state.get_ctx(), node_id.as_bytes())
+        .await
+        .map_err(|err| match err {
+            RemoveNodeError::DeviceNotFound { .. } | RemoveNodeError::ConfigMissing => {
+                ServerError::NotFound
+            }
+            RemoveNodeError::NotManagementNode => ServerError::Forbidden,
+            RemoveNodeError::DeletionPending => {
+                ServerError::Conflict("group deletion is pending; retry device removal".into())
+            }
+            RemoveNodeError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::config_conflict()
+            }
+            other => ServerError::InternalError(other.into()),
+        })?;
     Ok(())
 }
 
