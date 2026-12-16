@@ -322,6 +322,35 @@ mod tests {
         assert_eq!(answers[0].0.source_node_id, Some(node(1)));
     }
 
+    // The inputs are read as the bearer validated here, so its session reaches their policies.
+    #[test]
+    fn reads_bearer_session() {
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+        let asked = input("a", None);
+        let mut portal = user_auth();
+        portal.session = Some(SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        });
+        let mut serve = operation(bearer(), vec![asked.clone()]);
+        serve.first().expect("the token is checked");
+        let read = serve.next(child(Ok::<_, PeerAuthRefusal>(portal.clone())));
+        assert!(matches!(read, Ok(Next::Call(IoCall::Child(_)))));
+        let follow = serve.next(child(Ok::<_, GetConfigError>(config())));
+        let caller = InputCaller {
+            created_by: user(),
+            realm_id: REALM,
+            local: node(1),
+            path_restrictions: None,
+            session: portal.session,
+        };
+        let walk = FollowLinkOperation::new(caller, asked);
+        assert_eq!(follow, Ok(Next::Call(IoCall::child(walk))));
+    }
+
     // Grants never outlive what this node keeps for the job.
     #[test]
     fn grants_stay_bounded() {

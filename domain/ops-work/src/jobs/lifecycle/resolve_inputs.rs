@@ -543,4 +543,45 @@ mod tests {
         assert_eq!(done.captured[0].version_id, target_ver);
         assert_eq!(done.captured[0].destination_key, "alias.link");
     }
+
+    // The submitter's own credential gives the input reads its session and restrictions, and
+    // narrower restrictions stay; another user or other restrictions change nothing.
+    #[test]
+    fn adopts_submitter_only() {
+        use aruna_core::structs::identity::auth::{Permission, SessionKind, SessionRef};
+        use aruna_core::user::id::UserId;
+
+        let restricted = |pattern: &str| {
+            Some(vec![PathRestriction {
+                pattern: pattern.to_string(),
+                permission: Permission::READ,
+            }])
+        };
+        let scope = |set| operation(Vec::new()).scope.with_path_restrictions(set);
+        let mut portal = AuthContext::new(user(), REALM);
+        portal.path_restrictions = restricted("/b/link");
+        portal.session = Some(SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        });
+
+        let adopted = scope(None).with_submitter(&portal).caller;
+        assert_eq!(adopted.path_restrictions, portal.path_restrictions);
+        assert_eq!(adopted.session, portal.session);
+
+        let mut open = portal.clone();
+        open.path_restrictions = None;
+        let narrower = scope(restricted("/b/narrow")).with_submitter(&open).caller;
+        assert_eq!(narrower.path_restrictions, restricted("/b/narrow"));
+        assert_eq!(narrower.session, portal.session);
+
+        let mut other = portal.clone();
+        other.user_id = UserId::new(Ulid::from_parts(9, 9), REALM);
+        for (set, auth) in [(None, &other), (restricted("/b/other"), &portal)] {
+            let before = scope(set);
+            assert_eq!(before.clone().with_submitter(auth), before);
+        }
+    }
 }

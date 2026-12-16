@@ -703,6 +703,161 @@ mod tests {
         assert_eq!(refused.to_string(), text);
     }
 
+    /// The owner of `group` with a portal session, under a request policy that refuses every
+    /// request without one, and `bucket` of that group on node 1.
+    async fn portal_owner(
+        context: &aruna_runner::driver::DriverContext,
+        group: aruna_core::types::GroupId,
+        bucket: &str,
+    ) -> AuthContext {
+        use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+        use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+        use aruna_runner::testing::{seed_bucket, seed_open_access};
+
+        let policy = RequestPolicy {
+            policy_id: ulid::Ulid::from_parts(3, 3),
+            name: "portal-reads".to_string(),
+            kind: PolicyKind::Require,
+            when: None,
+            expression: "request.session.kind == 'portal'".to_string(),
+            enabled: true,
+        };
+        let seeded = (REALM, group, node(1));
+        let mut owner = seed_open_access(context, seeded, "none/**", None, vec![policy]).await;
+        seed_bucket(context, bucket, group, owner.user_id, Vec::new()).await;
+        owner.session = Some(SessionRef {
+            sid: "portal-session".to_string(),
+            kind: SessionKind::Portal,
+            name: None,
+            via: None,
+        });
+        owner
+    }
+
+    // An applet build reads its staged source as its submitter, portal session included: a
+    // policy that requires one admits the read and refuses the same caller without it.
+    #[tokio::test]
+    async fn build_reads_session() {
+        use crate::applets::build::{Staged, build_spec};
+        use aruna_core::applet::record::held_bucket;
+        use aruna_core::applet::settings::{BuildingSettings, default_catalogue};
+        use aruna_core::git::StoredObject;
+        use aruna_core::structs::execution::job::input::InputSource;
+        use aruna_ops_data::s3::object::read_access::SourceReadError;
+        use aruna_runner::driver::drive;
+        use aruna_runner::testing::test_context;
+        use aruna_storage::storage::memory::MemoryStorage;
+
+        let context = test_context(MemoryStorage::open());
+        let mut applet = crate::applets::change::tests::applet();
+        applet.host_node = node(1);
+        let (group, held) = (applet.group_id, held_bucket(applet.group_id, node(1)));
+        let portal = portal_owner(&context, group, &held).await;
+        let source = StoredObject {
+            node_id: node(1),
+            group_id: Some(group),
+            bucket: held.clone(),
+            key: "sources/index.html".to_string(),
+            version_id: ulid::Ulid::from_bytes([9; 16]),
+            size: 4,
+            sha256: "0".repeat(64),
+            blake3: [0; 32],
+            global: None,
+        };
+        let settings = BuildingSettings {
+            backend: "builders".into(),
+            image: format!("builder@sha256:{}", "a".repeat(64)),
+            mirror: None,
+            max_drafts: 6,
+            draft_ttl_hours: 24,
+            catalogue: default_catalogue(),
+        };
+        let staged = Staged {
+            applet,
+            commit: "abc".into(),
+            files: vec![("index.html".into(), source)],
+        };
+        let mut build = submission(None);
+        build.created_by = portal.user_id;
+        build.spec = build_spec(&staged, ulid::Ulid::from_bytes([8; 16]), &settings);
+        let writer = OutputWriter::submitter(portal.clone());
+        let mut submit = SubmitExternalOperation::new(build, Some(local_ingress()))
+            .with_writer(Some(writer.clone()));
+        calls_child(submit.first());
+        let config = Family::new([4; 32]).config;
+        calls_child(submit.next(child(Ok::<_, GetConfigError>(config.clone()))));
+        calls_child(submit.next(child(Ok::<_, OutputAccessError>(owned()))));
+        let resolving = submit.next(child(Ok::<(), BucketGuardError>(())));
+        let keyed = SubmissionScope::Keyed("k".to_string());
+        let scope = (local_ingress().resolve_scope(portal.user_id, &keyed, 1000, None))
+            .with_config(&config)
+            .with_submitter(&portal)
+            .with_writer(writer);
+        let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope.clone());
+        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+        assert_eq!(scope.caller.session, portal.session);
+
+        let [input] = submit.submission.spec.inputs.as_slice() else {
+            panic!("one staged source");
+        };
+        let InputSource::S3 { bucket, key, .. } = &input.source else {
+            panic!("a staged source is an object");
+        };
+        let read = drive(scope.caller.read_check(bucket, key), &context).await;
+        assert_eq!(read, Ok(group));
+        let mut bare = scope.caller.clone();
+        bare.session = None;
+        let refused = drive(bare.read_check(bucket, key), &context).await;
+        assert_eq!(refused, Err(SourceReadError::Denied));
+    }
+
+    // A restricted portal caller reads a link but not its target outside the restrictions: the
+    // input reads carry the restrictions with the session, never the session alone.
+    #[tokio::test]
+    async fn restricted_link_refused() {
+        use aruna_core::structs::identity::auth::Permission;
+        use aruna_core::structs::storage::blob::object_permission_path;
+        use aruna_ops_data::s3::object::read_access::SourceReadError;
+        use aruna_runner::driver::drive;
+        use aruna_runner::testing::test_context;
+        use aruna_storage::storage::memory::MemoryStorage;
+
+        let context = test_context(MemoryStorage::open());
+        let group = payload().group_id;
+        let mut portal = portal_owner(&context, group, "lab").await;
+        portal.path_restrictions = Some(vec![PathRestriction {
+            pattern: object_permission_path(REALM, group, node(1), "lab", "link"),
+            permission: Permission::READ,
+        }]);
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let mut restricted = submission(None);
+        restricted.created_by = portal.user_id;
+        let writer = OutputWriter::submitter(portal.clone());
+        let mut submit = SubmitExternalOperation::new(restricted, Some(local_ingress()))
+            .with_writer(Some(writer.clone()));
+        calls_child(submit.first());
+        let resolving = submit.next(child(Ok::<_, GetConfigError>(config.clone())));
+        let keyed = SubmissionScope::Keyed("k".to_string());
+        let scope = (local_ingress().resolve_scope(portal.user_id, &keyed, 1000, None))
+            .with_config(&config)
+            .with_submitter(&portal)
+            .with_writer(writer);
+        let resolve = ResolveInputsOperation::new(&submit.submission.spec, scope.clone());
+        assert_eq!(resolving, Ok(Next::Call(IoCall::child(resolve))));
+        assert_eq!(scope.caller.path_restrictions, portal.path_restrictions);
+        assert_eq!(scope.caller.session, portal.session);
+
+        let link = drive(scope.caller.read_check("lab", "link"), &context).await;
+        assert_eq!(link, Ok(group));
+        let target = drive(scope.caller.read_check("lab", "target"), &context).await;
+        assert_eq!(target, Err(SourceReadError::Denied));
+        let mut session_only = scope.caller.clone();
+        session_only.path_restrictions = None;
+        let widened = drive(session_only.read_check("lab", "target"), &context).await;
+        assert_eq!(widened, Ok(group), "only the restrictions refuse the target");
+    }
+
     // A device holds no output bucket, so it forwards the run without a write check; the holder
     // that resolves the run checks it.
     #[test]
