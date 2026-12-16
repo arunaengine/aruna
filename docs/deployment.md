@@ -1250,6 +1250,12 @@ Reference updates remain tied to the original sending node and source, requests 
 or foreign realms are rejected before data reads, and users from federated realms only hold roles
 explicitly granted to them locally.
 
+Deactivating a user (`PUT /api/v1/access/users/{id}/status`) or revoking all of a user's tokens
+(`DELETE /api/v1/access/users/{id}/tokens`) also removes every device of that user from the realm
+and retires the enrollment secrets those devices redeemed. When the user owns devices, the caller
+also needs WRITE on `/{realm}/admin/onboarding`, and a management node removes them. Reactivating
+the account does not bring the devices back: the user must enroll each device again.
+
 ## Launch checklist
 
 Verify before inviting users:

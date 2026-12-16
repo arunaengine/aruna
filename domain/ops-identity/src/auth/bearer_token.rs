@@ -15,7 +15,7 @@ use aruna_core::events::{Event, NetEvent};
 use aruna_core::keyspaces::{API_STATE_KEYSPACE, FEDERATION_KEYSPACE, USER_KEYSPACE};
 use aruna_core::link::{alias_claims_key, alias_owner};
 use aruna_core::operation::Operation;
-use aruna_core::structs::identity::auth::{AuthContext, TokenClaims};
+use aruna_core::structs::identity::auth::{AuthContext, SessionKind, TokenClaims};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::backend_import::TokenGrant;
@@ -298,7 +298,7 @@ pub enum RevocationCheck {
 pub struct TokenChecks {
     pub trust: IssuerTrust,
     pub revocation: RevocationCheck,
-    /// The realm whose linked logins this node can resolve.
+    /// The realm this node serves: only it resolves linked logins and opens federated sessions.
     pub linked_realm: Option<RealmId>,
     pub keys: IssuerKeys,
 }
@@ -431,6 +431,11 @@ impl DecodeTokenOperation {
         let claims = decode::<TokenClaims>(&self.token, key, &validation)?.claims;
         token_lifetime(now_secs(self.now_ms), &claims)?;
         let realm = trust?;
+        // A trusted foreign realm never speaks for a user here; federated sessions are local.
+        let federated = claims.session_kind == Some(SessionKind::Federated);
+        if federated && self.checks.linked_realm != Some(realm) {
+            return Err(ArunaBearerError::RealmNotTrusted);
+        }
         match &self.checks.revocation {
             RevocationCheck::Realm => {
                 self.claims = Some(claims);

@@ -892,7 +892,7 @@ pub enum PersistentIdRequest {
     Resolve {
         pid: String,
     },
-    /// Trusted realm-peer read used by the authenticated typed status route.
+    /// Status read judged by the caller's rights; used by the typed status route.
     Status,
     /// Union external identifiers into the mapping; needs WRITE on the document.
     AddIdentifiers {

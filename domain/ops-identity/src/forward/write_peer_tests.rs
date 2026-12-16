@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::tests::calls::{REALM, bucket_realm, child, node, runs_child};
+use crate::tests::calls::{REALM, bucket_realm, child, node, runs_child, user};
 use aruna_core::types::Value;
 use ulid::Ulid;
 
@@ -18,8 +18,23 @@ fn config_row(peer: NodeId) -> IoResult {
     IoResult::Values(vec![Some(Value::from(bytes))])
 }
 
+// The realm config with `peer` as the enrolled device of `owner`.
+fn device_row(peer: NodeId, owner: UserId) -> IoResult {
+    let mut config = bucket_realm(REALM, Ulid::from_parts(1, 1), &[]);
+    config.ensure_node(peer, RealmNodeKind::User { owner });
+    let bytes = postcard::to_allocvec(&config).unwrap();
+    IoResult::Values(vec![Some(Value::from(bytes))])
+}
+
 fn internal() -> AuthToken {
     AuthToken::Internal(AuthContext::anonymous(REALM))
+}
+
+fn owner_auth() -> AuthContext {
+    AuthContext {
+        user_id: user(),
+        ..AuthContext::anonymous(REALM)
+    }
 }
 
 fn contact(peer: NodeId) -> Turn {
@@ -49,6 +64,46 @@ fn quiet_skips_contact() {
     check.next(realm_answer(Some(REALM))).unwrap();
     let done = check.next(config_row(node(1)));
     assert_eq!(done, Ok(Next::Done(AuthContext::anonymous(REALM))));
+}
+
+#[test]
+fn deactivated_owner_refused() {
+    // A device vouches for its owner only while the account is active; a failed status read is
+    // the node's outage, never a refusal.
+    let answered = |answer: Result<bool, ArunaBearerError>| {
+        let mut check = WritePeerOperation::new(node(1), AuthToken::Internal(owner_auth()));
+        check.first().unwrap();
+        check.next(realm_answer(Some(REALM))).unwrap();
+        let status = IoCall::child(AccountDeactivatedOperation::new(&user()));
+        let asked = check.next(device_row(node(1), user()));
+        assert_eq!(asked, Ok(Next::Call(status)));
+        check.next(child(answer))
+    };
+    assert_eq!(answered(Ok(true)), Err(PeerAuthRefusal::Unauthorized));
+    let failed = answered(Err(ArunaBearerError::RevocationUnavailable));
+    assert!(matches!(failed, Err(PeerAuthRefusal::Unavailable(_))));
+}
+
+#[test]
+fn active_owner_accepted() {
+    let mut check = WritePeerOperation::new(node(1), AuthToken::Internal(owner_auth()));
+    check.first().unwrap();
+    check.next(realm_answer(Some(REALM))).unwrap();
+    assert!(runs_child(check.next(device_row(node(1), user()))));
+    let active = child(Ok::<_, ArunaBearerError>(false));
+    assert_eq!(check.next(active), contact(node(1)));
+    let recorded = IoResult::Event(Box::new(Event::Net(NetEvent::PeerContact)));
+    assert_eq!(check.next(recorded), Ok(Next::Done(owner_auth())));
+}
+
+#[test]
+fn infrastructure_skips_status() {
+    // An infrastructure peer is bound to no owner, so no account status is read.
+    let mut check = WritePeerOperation::quiet(node(1), AuthToken::Internal(owner_auth()));
+    check.first().unwrap();
+    check.next(realm_answer(Some(REALM))).unwrap();
+    let done = check.next(config_row(node(1)));
+    assert_eq!(done, Ok(Next::Done(owner_auth())));
 }
 
 #[test]

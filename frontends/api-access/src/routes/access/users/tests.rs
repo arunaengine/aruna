@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::enrollment_status;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, SessionKind};
 use aruna_core::structs::identity::realm::RealmId;
@@ -13,16 +12,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use std::sync::Arc;
 use ulid::Ulid;
-
-// An unclaimed enrollment past its expiry is dead: reporting it as pending
-// would show an enrollment in flight that can never complete.
-#[test]
-fn reports_expired_enrollment() {
-    assert_eq!(enrollment_status(false, 100, 99), "pending");
-    assert_eq!(enrollment_status(false, 100, 100), "expired");
-    assert_eq!(enrollment_status(false, 100, 101), "expired");
-    assert_eq!(enrollment_status(true, 100, 101), "claimed");
-}
 
 #[tokio::test]
 async fn federated_profile_synthesized() {
@@ -73,13 +62,13 @@ async fn federated_profile_synthesized() {
             via: None,
         }),
     };
-    let info = super::build_user_response(&state, auth.clone())
+    let info = super::profile::build_user_response(&state, auth.clone())
         .await
         .unwrap();
     assert_eq!(info.user.user_id, foreign.to_string());
     assert_eq!(info.user.name, "Ada");
     assert!(info.user.attributes.is_empty());
-    let error = super::get_token(
+    let error = super::token::get_token(
         State(state),
         axum::http::HeaderMap::new(),
         Extension(Some(auth)),
@@ -218,7 +207,7 @@ async fn registers_with_userinfo() {
         header::AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {}", sign_minimal("user-from-userinfo"))).unwrap(),
     );
-    let (status, Json(created)) = super::register_user(
+    let (status, Json(created)) = super::registration::register_user(
         State(state.clone()),
         headers.clone(),
         Json(RegisterUserRequest {
@@ -248,7 +237,7 @@ async fn registers_with_userinfo() {
     );
 
     // Repeat registration returns the existing user unchanged.
-    let (again_status, Json(again)) = super::register_user(
+    let (again_status, Json(again)) = super::registration::register_user(
         State(state.clone()),
         headers,
         Json(RegisterUserRequest {
@@ -269,7 +258,7 @@ async fn registers_with_userinfo() {
         header::AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {}", sign_minimal("bare-subject"))).unwrap(),
     );
-    let (bare_status, Json(bare)) = super::register_user(
+    let (bare_status, Json(bare)) = super::registration::register_user(
         State(state),
         bare_headers,
         Json(RegisterUserRequest {
@@ -394,9 +383,10 @@ async fn admin_keeps_email() {
     };
     let user_id = UserId::local(Ulid::generate(), realm_id);
     let encoded = secret.encode().unwrap();
-    let admin = super::register_admin(&state, encoded, identity, user_id, "Ada".to_string())
-        .await
-        .unwrap();
+    let admin =
+        super::registration::register_admin(&state, encoded, identity, user_id, "Ada".to_string())
+            .await
+            .unwrap();
     let auth = AuthContext {
         user_id: admin.user_id,
         realm_id,

@@ -16,6 +16,8 @@ use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
 use aruna_ops_identity::auth::create_token::CreateTokenError;
 use aruna_ops_identity::auth::revoke_token::RevokeTokenError;
 use aruna_ops_identity::auth::token_subject::SubjectCheckError;
+use aruna_ops_identity::device_node::evict_owner::EvictOwnerError;
+use aruna_ops_identity::device_node::remove_node::RemoveNodeError;
 use aruna_ops_identity::document_repository::GetGroupError;
 use aruna_ops_identity::forward::routing::HolderWriteError;
 use aruna_ops_identity::groups::add_member::AddUserError;
@@ -45,10 +47,12 @@ use aruna_ops_identity::session::revoke::RevokeSessionError;
 use aruna_ops_identity::users::account_status::AccountStatusError;
 use aruna_ops_identity::users::merge::MergeError;
 use aruna_ops_identity::users::read_document::ReadUserError;
+use aruna_ops_identity::users::revoke_all::RevokeAllError;
 use aruna_ops_identity::users::service_account::check::ServiceCheckError;
 use aruna_ops_identity::users::vault::read::ReadVaultError;
 use aruna_ops_identity::users::vault::route::VaultRouteError;
 use aruna_ops_identity::users::vault::write::AppendVaultError;
+use aruna_ops_work::eviction::EvictionError;
 use aruna_ops_work::notifications::opt_in::EmailError;
 use aruna_ops_work::notifications::setting_rows::SettingError;
 use aruna_ops_work::notifications::webhook::WebhookError;
@@ -272,6 +276,38 @@ impl From<AccountStatusError> for ServerError {
             AccountStatusError::Administrator => ServerError::Conflict(
                 "a realm administrator cannot be deactivated; remove the role first".to_string(),
             ),
+            AccountStatusError::Cutoff(message) => map_revocation(message),
+            error => ServerError::InternalError(error.into()),
+        }
+    }
+}
+
+/// A removal the realm refuses is the caller's to resolve, so it answers 409, never 500.
+impl From<EvictionError> for ServerError {
+    fn from(error: EvictionError) -> Self {
+        let refused = |reason: &str| ServerError::Conflict(reason.to_string());
+        match error {
+            EvictionError::Grant(error) => error.into(),
+            EvictionError::Status(error) => error.into(),
+            EvictionError::Revoke(RevokeAllError::Refused) => ServerError::Forbidden,
+            EvictionError::Revoke(RevokeAllError::Cutoff(message)) => map_revocation(message),
+            EvictionError::NotManagementNode
+            | EvictionError::Evict(EvictOwnerError::NotManagementNode)
+            | EvictionError::Evict(EvictOwnerError::Remove(RemoveNodeError::NotManagementNode)) => {
+                ServerError::NoManagementNode
+            }
+            EvictionError::Evict(EvictOwnerError::Remove(RemoveNodeError::DeletionPending)) => {
+                refused("group deletion is pending; retry the request")
+            }
+            EvictionError::Evict(EvictOwnerError::Remove(RemoveNodeError::PublisherRemoval)) => {
+                refused("a device of the user publishes distributed buckets; move them first")
+            }
+            EvictionError::Evict(EvictOwnerError::Remove(RemoveNodeError::StorageError(
+                StorageError::TransactionConflict,
+            )))
+            | EvictionError::Evict(EvictOwnerError::Retire(DeleteSecretError::StorageError(
+                StorageError::TransactionConflict,
+            ))) => ServerError::config_conflict(),
             error => ServerError::InternalError(error.into()),
         }
     }

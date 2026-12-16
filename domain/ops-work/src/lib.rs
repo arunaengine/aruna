@@ -13,6 +13,7 @@
 pub mod applets;
 pub mod assistant;
 pub mod automations;
+pub mod eviction;
 pub mod federation;
 pub mod harvest;
 pub mod jobs;

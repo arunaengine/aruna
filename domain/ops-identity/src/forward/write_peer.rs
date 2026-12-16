@@ -10,12 +10,13 @@ use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::metadata::{AuthToken, MetadataError};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::types::Key;
+use aruna_core::user::id::UserId;
 
 use crate::auth::bearer_token::{
-    DecodeTokenOperation, IssuerKeys, IssuerTrust, RevocationCheck, TokenChecks,
-    UserCutoffOperation, claims_auth,
+    AccountDeactivatedOperation, DecodeTokenOperation, IssuerKeys, IssuerTrust, RevocationCheck,
+    TokenChecks, UserCutoffOperation, claims_auth,
 };
 use crate::auth::error::ArunaBearerError;
 use crate::realm::peer_trust::{PeerTrust, RealmPeerError, ensure_peer_trust};
@@ -42,6 +43,7 @@ enum PeerStage {
     Bearer,
     Cutoff { auth: AuthContext, issued: u64 },
     Config { auth: AuthContext, trust: PeerTrust },
+    OwnerStatus(AuthContext),
     Contact(AuthContext),
 }
 
@@ -83,9 +85,21 @@ impl Operation for WritePeerOperation {
             }
             PeerStage::Config { auth, trust } => {
                 let config = result.value()?;
-                peer_configured(config.as_deref(), (self.peer, auth.realm_id), trust)
+                let owner = peer_configured(config.as_deref(), (self.peer, auth.realm_id), trust)
                     .map_err(unavailable)?;
-                self.accepted(auth)
+                match owner {
+                    Some(owner) => self.owner_status(auth, owner),
+                    None => self.accepted(auth),
+                }
+            }
+            PeerStage::OwnerStatus(auth) => {
+                let deactivated = result.child::<bool, ArunaBearerError>()?;
+                let deactivated = deactivated
+                    .map_err(|error| unavailable(MetadataError::Backend(error.to_string())))?;
+                match deactivated {
+                    true => Err(PeerAuthRefusal::Unauthorized),
+                    false => self.accepted(auth),
+                }
             }
             // The caller is accepted; a missed contact refresh only dates the peer's liveness.
             PeerStage::Contact(auth) => {
@@ -184,6 +198,14 @@ impl WritePeerOperation {
         Ok(Next::Call(IoCall::Read(read)))
     }
 
+    // An internal token has no issue time for the owner's cutoff to judge, so a device vouches
+    // only while its owner's account is active.
+    fn owner_status(&mut self, auth: AuthContext, owner: UserId) -> Turn {
+        self.stage = PeerStage::OwnerStatus(auth);
+        let status = AccountDeactivatedOperation::new(&owner);
+        Ok(Next::Call(IoCall::child(status)))
+    }
+
     fn accepted(&mut self, auth: AuthContext) -> Turn {
         if !self.contact {
             return Ok(Next::Done(auth));
@@ -216,12 +238,13 @@ fn unavailable(error: MetadataError) -> PeerAuthRefusal {
     PeerAuthRefusal::Unavailable(error.to_string())
 }
 
-// Whether the realm config names `peer` with the trust the request needs.
+// Whether the realm config names `peer` with the trust the request needs, and the owner a
+// vouching device is bound to.
 fn peer_configured(
     config: Option<&[u8]>,
     (peer, realm_id): (NodeId, RealmId),
     trust: PeerTrust,
-) -> Result<(), MetadataError> {
+) -> Result<Option<UserId>, MetadataError> {
     let Some(bytes) = config else {
         return Err(MetadataError::InvalidInput(format!(
             "remote metadata peer `{peer}` is not configured in realm `{realm_id}`"
@@ -241,7 +264,9 @@ fn peer_configured(
                 "remote metadata peer `{peer}` is not trusted for internal auth in realm `{realm_id}`"
             ),
         })
-    })
+    })?;
+    let owner = document.node_kind(&peer).and_then(RealmNodeKind::owner);
+    Ok(owner.filter(|_| matches!(trust, PeerTrust::Vouched(_))))
 }
 
 #[cfg(test)]

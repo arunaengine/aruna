@@ -101,7 +101,12 @@ impl std::io::Write for LogWriter {
     }
 }
 
-async fn request_trace(mut request: s3s::HttpRequest) -> (http::StatusCode, String) {
+async fn request_trace(request: s3s::HttpRequest) -> (http::StatusCode, String) {
+    let (response, logs) = request_answer(request).await;
+    (response.status(), logs)
+}
+
+async fn request_answer(mut request: s3s::HttpRequest) -> (s3s::HttpResponse, String) {
     let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -146,7 +151,7 @@ async fn request_trace(mut request: s3s::HttpRequest) -> (http::StatusCode, Stri
         timeouts: S3ServerTimeouts::default(),
         host_check: None,
     };
-    let status = async {
+    let response = async {
         super::super::auth::hide_tokens(request.headers_mut());
         let (parts, body) = request.into_parts();
         let classification = RequestClassification::classify(&parts, &service.domain);
@@ -174,12 +179,12 @@ async fn request_trace(mut request: s3s::HttpRequest) -> (http::StatusCode, Stri
             capture_limit: service.capture_limit.clone(),
             service,
         };
-        prepared.run().await.unwrap().status()
+        prepared.run().await.unwrap()
     }
     .with_subscriber(subscriber)
     .await;
     let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
-    (status, logs)
+    (response, logs)
 }
 
 #[tokio::test]
@@ -219,6 +224,32 @@ async fn sigv2_token_hidden() {
     let (status, logs) = request_trace(request).await;
     assert_eq!(status, http::StatusCode::BAD_REQUEST);
     assert!(!logs.contains(TOKEN_CANARY), "{logs}");
+}
+
+// A Signature Version 2 presigned query that outlives the Version 4 limit is refused before s3s
+// sees it; one inside the limit goes on to the signature check.
+#[tokio::test]
+async fn long_expiry_refused() {
+    let now = aruna_clock::unix_timestamp_secs();
+    let request = |expires: u64| {
+        Request::builder()
+            .uri(format!(
+                "/bucket/key?AWSAccessKeyId=TOKENKEY&Expires={expires}&Signature=invalid"
+            ))
+            .header(header::HOST, "localhost")
+            .body(s3s::Body::empty())
+            .unwrap()
+    };
+    let code = "<Code>AuthorizationQueryParametersError</Code>";
+    let (response, logs) = request_answer(request(now + 365 * 24 * 3_600)).await;
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    let body = response.body().bytes().unwrap();
+    assert!(String::from_utf8_lossy(&body).contains(code), "{body:?}");
+    assert!(!logs.contains("checking presigned url"), "{logs}");
+    let (response, logs) = request_answer(request(now + 3_600)).await;
+    let body = response.body().bytes().unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&body).contains(code), "{body:?}");
+    assert!(logs.contains("checking presigned url"), "{logs}");
 }
 
 #[tokio::test]

@@ -188,13 +188,19 @@ impl Operation for SnapshotOperation {
             let read = result.child::<CrateRead, ExportFailure>()??;
             self.read = Some(self.validated(read)?);
             let spec = &self.spec;
-            let realm_id = spec.auth_context.realm_id;
-            let pid = ReadPidOperation::new(self.local_node, realm_id, spec.document_id);
+            let caller = spec.auth_context.clone();
+            let pid = ReadPidOperation::new(self.local_node, caller, spec.document_id);
             return Ok(Next::Call(IoCall::child(pid)));
         };
-        let mapping = (result.child::<Option<PersistentIdMapping>, MetadataApiError>()?).map_err(
-            |error| ExportFailure::Retryable(format!("reading identifiers failed: {error}")),
-        )?;
+        let mapping = match result.child::<Option<PersistentIdMapping>, MetadataApiError>()? {
+            Ok(mapping) => mapping,
+            // The crate read passed as this caller, so identifiers it may not see are none.
+            Err(MetadataApiError::Forbidden | MetadataApiError::NotFound) => None,
+            Err(error) => {
+                let failed = format!("reading identifiers failed: {error}");
+                return Err(ExportFailure::Retryable(failed));
+            }
+        };
         Ok(Next::Done(self.finish(read, identity_of(mapping))))
     }
 }

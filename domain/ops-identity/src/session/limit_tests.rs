@@ -85,13 +85,41 @@ async fn store_user(
     context.storage_handle.send_storage_effect(write).await;
 }
 
+/// Mints an unused device secret of `owner`, which no session cutoff may retire.
+async fn mint_secret(
+    context: &aruna_runner::driver::DriverContext,
+    owner: aruna_core::user::id::UserId,
+) -> Ulid {
+    use crate::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
+    use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
+    let enrollment_id = Ulid::from_bytes([3u8; 16]);
+    let record = OnboardingSecretRecord {
+        enrollment_id,
+        secret_hash: "hash".to_string(),
+        mode: OnboardingMode::User { owner },
+        purpose: OnboardingPurpose::NodeEnrollment,
+        expires_at: u64::MAX,
+        claimed_node_id: None,
+    };
+    let create = CreateSecretOperation::new(CreateSecretInput { record });
+    aruna_runner::driver::drive(create, context).await.unwrap();
+    enrollment_id
+}
+
+async fn secret_kept(context: &aruna_runner::driver::DriverContext, enrollment_id: Ulid) -> bool {
+    let read = crate::onboarding::read_secret::ReadSecretOperation::new(enrollment_id);
+    let entry = aruna_runner::driver::drive(read, context).await.unwrap();
+    entry.is_some()
+}
+
 // Signing out works past the 64 self-service revocations a user may hold: the rest move
-// the user's cutoff, and the next sign-in still works.
+// the user's cutoff, and the next sign-in still works. The cutoff retires no enrollment secret.
 #[tokio::test]
 async fn revokes_past_capacity() {
     use crate::session::revoke::RevokeSessionOperation;
     use aruna_runner::driver::drive;
     let (_dir, context, config, node_id) = session_realm().await;
+    let secret = mint_secret(&context, config.user_id).await;
     let now = aruna_core::time::unix_timestamp_secs();
     let base = now - 1_000;
     let mut sessions = Vec::new();
@@ -132,6 +160,7 @@ async fn revokes_past_capacity() {
     aruna_runner::driver::drive(MakeRoomOperation::new(node_id, next), &context)
         .await
         .unwrap();
+    assert!(secret_kept(&context, secret).await);
 }
 
 // A service account, or one whose document is not here yet, at the limit is refused as
@@ -212,12 +241,14 @@ async fn issues_at_cutoff() {
     assert_eq!(created.session.expires_at, now + 3_600);
 }
 
-// A user at the session limit still signs in: the oldest session is signed out instead.
+// A user at the session limit still signs in: the oldest session is signed out instead, and
+// the user's enrollment secret stays.
 #[tokio::test]
 async fn full_user_login() {
     use aruna_runner::driver::drive;
     let (_dir, context, config, node_id) = session_realm().await;
     store_user(&context, &config, node_id, Default::default()).await;
+    let secret = mint_secret(&context, config.user_id).await;
     // The cutoff is read against the wall clock, so the sessions are recent.
     let now = aruna_core::time::unix_timestamp_secs();
     let base = now - 1_000;
@@ -256,6 +287,7 @@ async fn full_user_login() {
     .unwrap();
     assert_eq!(cutoff, Some(base + 1));
     assert!(first.unwrap().created_at < base + 1);
+    assert!(secret_kept(&context, secret).await);
 }
 
 fn stepped() -> MakeRoomOperation {

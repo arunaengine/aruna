@@ -190,6 +190,9 @@ node serves this route, and every other node relays the call to one.
 **Behavior**
 - The secret is single-use and is consumed when enrollment finalizes, which also adds the joiner to
   the realm configuration; a rejected attempt leaves it usable, so a typo does not force a re-mint.
+- A secret that a node reserved, finalized or redeemed is refused like an unknown one once this
+  node's realm configuration removed that node after the secret was minted. A node removed earlier
+  joins again with a secret minted after its removal.
 - What must be sent depends on the mode the secret was minted for: a `Server` secret also requires
   `issuer_public_key` and a matching `issuer_proof` and returns a delegation signature; a
   `Management` secret requires `transport_public_key` and returns the realm private key encrypted
