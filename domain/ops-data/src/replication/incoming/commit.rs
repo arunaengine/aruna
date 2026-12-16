@@ -551,8 +551,10 @@ impl IncomingVersionOperation {
             rows.push(register_entry(copy)?);
         }
         // A job's file in a run's internal area is no upload, as on the node that wrote it.
-        let internal = matches!(self.manifest.version_origin, Some(VersionOrigin::Job { .. }))
-            && is_run_area(&self.manifest.key);
+        let internal = matches!(
+            self.manifest.version_origin,
+            Some(VersionOrigin::Job { .. })
+        ) && is_run_area(&self.manifest.key);
         // A version new to this node is journaled last in its transaction. A delete marker is
         // not an upload, and a rewrite of a version already here keeps its first anchor.
         if self.manifest.kind != ReplicationItemKind::DeleteMarker

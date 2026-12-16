@@ -727,7 +727,9 @@ async fn stored_writer(context: &DriverContext, put: &mut PutOutputOperation) ->
     let space = REPLICATION_OBLIGATION_KEYSPACE;
     let rows = scan_prefix(&context.storage_handle, space, &[]).await;
     assert_eq!(rows.len(), 1, "one replication obligation");
-    LiveObligationRecord::from_bytes(&rows[0].1).unwrap().auth_context
+    LiveObligationRecord::from_bytes(&rows[0].1)
+        .unwrap()
+        .auth_context
 }
 
 /// Whether a sync destination on `node_id` admits `writer` for the output, by the authorization
