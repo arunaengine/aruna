@@ -114,8 +114,8 @@ mod walk_cursor;
 #[derive(Debug, Serialize)]
 pub struct MigrateOutput {
     pub database_path: String,
-    /// The document sync store the run migrated; `None` when none was at its path, so the steps
-    /// of that store did not run. Name it with `--sync-path` when it lies elsewhere.
+    /// The document sync store the run migrated; `None` when the default folder held none, so the
+    /// steps of that store did not run. Name it with `--sync-path` when it lies elsewhere.
     pub sync_path: Option<String>,
     /// The storage layout number before the run; `None` for data from before layout numbers.
     pub layout_before: Option<u32>,
@@ -284,10 +284,7 @@ fn counts(rows: impl Iterator<Item = (&'static str, usize)>) -> BTreeMap<&'stati
 pub async fn migrate(database_path: String, sync_path: Option<String>) -> Result<(), CliError> {
     let output = tokio::task::spawn_blocking({
         let database_path = database_path.clone();
-        let sync_path = sync_path
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(&database_path).join("document-sync"));
-        move || migrate_stores(&database_path, &sync_path)
+        move || migrate_stores(&database_path, sync_path.as_deref().map(Path::new))
     })
     .await
     .map_err(std::io::Error::other)?
@@ -312,21 +309,22 @@ fn check_output(output: &MigrateOutput) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Migrates the node database at `database_path` and its document sync store at `sync_path`.
-fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput, ExplorerError> {
+/// Migrates the node database at `database_path` and its document sync store, which is
+/// `<database_path>/document-sync` unless `named` names another folder.
+fn migrate_stores(
+    database_path: &str,
+    named: Option<&Path>,
+) -> Result<MigrateOutput, ExplorerError> {
     let db = OptimisticTxDatabase::builder(Path::new(database_path))
         .cache_size(aruna_core::persistence::CACHE_BYTES)
         .open()?;
     let layout_before = node_layout::stored_layout(&db)?;
     node_layout::refuse_newer(layout_before)?;
-    let sync_storage = if sync_path.exists() {
-        let sync_db = OptimisticTxDatabase::builder(sync_path)
-            .cache_size(aruna_core::persistence::CACHE_BYTES)
-            .open()?;
-        Some(irokle::FjallStorage::from_database(sync_db)?)
-    } else {
-        None
-    };
+    let sync_path = named.map_or_else(
+        || Path::new(database_path).join("document-sync"),
+        Path::to_path_buf,
+    );
+    let sync_storage = sync_store(&sync_path, named.is_some())?;
     let found_sync = sync_storage
         .as_ref()
         .map(|_| sync_path.display().to_string());
@@ -822,7 +820,7 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         ExplorerError::Decode("migration conflicted with a running node".to_string())
     })?;
     // The node rows go first, so an interrupted purge still finds `/node-info-v2` and resumes.
-    let (info_ops, fanout_cursors) = info_topics::purge_topics(sync_path, &info.topics)?;
+    let (info_ops, fanout_cursors) = info_topics::purge_topics(&sync_path, &info.topics)?;
     let families_scheduled =
         prune_index::missing_index(&db, [&record_rows, &pending_rows, &conflict_rows], now_ms)?;
     let blob_heads = layouts::blob_heads(&db, &head_rows, &deleted_versions)?;
@@ -996,6 +994,25 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
     })
+}
+
+/// Opens the document sync store at `path`. A node that never started its document sync has
+/// none, so a missing default folder means no store; a named folder must hold one.
+fn sync_store(path: &Path, named: bool) -> Result<Option<irokle::FjallStorage>, ExplorerError> {
+    if !named && !path.try_exists()? {
+        return Ok(None);
+    }
+    if !path.join(node_layout::FJALL_MARKER).try_exists()? {
+        return Err(ExplorerError::Refused(format!(
+            "no document sync store at {}; name the folder in DOCUMENT_SYNC_STORAGE_PATH of \
+             this node with --sync-path",
+            path.display()
+        )));
+    }
+    let sync_db = OptimisticTxDatabase::builder(path)
+        .cache_size(aruna_core::persistence::CACHE_BYTES)
+        .open()?;
+    Ok(Some(irokle::FjallStorage::from_database(sync_db)?))
 }
 
 /// Node info documents in their older padded shape. An alpha.206 document is deleted instead.
@@ -1396,17 +1413,14 @@ impl From<LegacyConflict> for ConflictRecord {
 
 #[cfg(test)]
 fn migrate_output(database_path: &str) -> Result<MigrateOutput, ExplorerError> {
-    migrate_stores(
-        database_path,
-        &Path::new(database_path).join("document-sync"),
-    )
+    migrate_stores(database_path, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         LegacyConflict, LegacyEnvelope, LegacyFamilyRecord, LegacyPending, LegacyResult,
-        LegacyUpdate, check_output, migrate_output,
+        LegacyUpdate, check_output, migrate_output, migrate_stores,
     };
     use crate::error::CliError;
     use aruna_core::keyspaces::{CONNECTOR_SECRET_KEYSPACE, NODE_VAULT_KEYSPACE};
@@ -1730,6 +1744,42 @@ mod tests {
                 (b"node_state", postcard::to_allocvec(&state).unwrap()),
             ],
         );
+    }
+
+    #[test]
+    fn refuses_missing_sync() {
+        use crate::explorer::ExplorerError;
+        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+        use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW};
+
+        // A named sync store that is missing or holds no store stops the run unmarked.
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let database = path.to_str().unwrap();
+        node_state(&path);
+        let named = temp.path().join("sync");
+        let error = migrate_stores(database, Some(named.as_path())).unwrap_err();
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert!(!named.exists(), "a refused run creates no store");
+        std::fs::create_dir(&named).unwrap();
+        let error = migrate_stores(database, Some(named.as_path())).unwrap_err();
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert_eq!(std::fs::read_dir(&named).unwrap().count(), 0);
+        assert!(!read(&path, NODE_STATE_KEYSPACE).contains_key(LAYOUT_ROW));
+
+        // The store at the named folder is migrated; the default folder is not looked at.
+        drop(irokle::FjallStorage::open(&named).unwrap());
+        let output = migrate_stores(database, Some(named.as_path())).unwrap();
+        assert_eq!(output.sync_path, Some(named.display().to_string()));
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
+        assert!(!path.join("document-sync").exists());
+
+        // Without a name, a missing default folder is a node that never opened its store.
+        let other = temp.path().join("other");
+        node_state(&other);
+        let output = migrate_output(other.to_str().unwrap()).unwrap();
+        assert_eq!(output.sync_path, None);
+        assert_eq!(output.layout_after, Some(LAYOUT_NUMBER));
     }
 
     #[test]
