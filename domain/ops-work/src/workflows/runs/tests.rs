@@ -3732,7 +3732,13 @@ async fn follow_takes_session() {
         source.state = RunState::Failed;
         let row = run_key(source.run_id).to_vec();
         let context = &runs.fixture.context;
-        write(context, WORKFLOW_RUN_KEYSPACE, row, source.to_bytes().unwrap()).await;
+        write(
+            context,
+            WORKFLOW_RUN_KEYSPACE,
+            row,
+            source.to_bytes().unwrap(),
+        )
+        .await;
         let next = FollowRunOperation::new(&caller, runs.serving(), source.run_id, follow);
         let next = drive(next, context).await.unwrap();
         assert_eq!(next.session, caller.session, "{follow:?}");
@@ -3778,7 +3784,13 @@ async fn run_reads_session() {
         realm_id,
     };
     let row = realm_id.as_bytes().to_vec();
-    write(context, REALM_CONFIG_KEYSPACE, row, config.to_bytes(&actor).unwrap()).await;
+    write(
+        context,
+        REALM_CONFIG_KEYSPACE,
+        row,
+        config.to_bytes(&actor).unwrap(),
+    )
+    .await;
 
     let mut bare = started.clone();
     bare.session = None;
