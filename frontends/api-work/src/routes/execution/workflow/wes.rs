@@ -339,7 +339,7 @@ pub async fn list_runs(
 
 **Errors**
 - 400 for a `workflow_url` that names no version, a `workflow_attachment`, a missing `group_id`,
-  or any request `POST /compute/workflow-runs` refuses.
+  or any request `POST /compute/workflow-runs` refuses with 400.
 - 403 and 404 as for `POST /compute/workflow-runs`.
 - 409 when the output is a table bucket of the group."#,
     request_body(content = WesRunRequest, description = "The run request, as form fields or as one JSON object", example = json!({

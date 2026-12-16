@@ -595,10 +595,12 @@ pub(super) async fn cancel(
   this node.
 
 **Errors**
+- 400 when the saved output bucket is missing or belongs to another group.
 - 403 when another node coordinates the run and the caller is neither its owner nor a realm
   admin.
 - 404 for an unknown run or one the caller cannot read.
-- 409 while the run is queued, planning, running or cancelling on this node."#,
+- 409 while the run is queued, planning, running or cancelling on this node, or with
+  `table_bucket` when the saved output is a table bucket."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The new run, queued", body = WorkflowRunBody, example = json!({
@@ -610,9 +612,10 @@ pub(super) async fn cancel(
             "lineage": "01K8W2A0000000000000000000", "workflow_name": "hello", "local_only": false,
             "protected": false, "writable": true
         })),
+        (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended", body = ErrorResponse)
+        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -644,8 +647,10 @@ pub async fn resume_run(
 - Admission checks the same rights as a new start.
 
 **Errors**
+- 400 when the saved output bucket is missing or belongs to another group.
 - 404 for an unknown run or one the caller cannot read.
-- 409 while the run is queued, planning, running or cancelling."#,
+- 409 while the run is queued, planning, running or cancelling, or with `table_bucket` when the
+  saved output is a table bucket."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
         (status = 202, description = "The new run, queued", body = WorkflowRunBody, example = json!({
@@ -657,9 +662,10 @@ pub async fn resume_run(
             "lineage": "01K8W2A0000000000000000000", "workflow_name": "hello", "local_only": false,
             "protected": false, "writable": true
         })),
+        (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended", body = ErrorResponse)
+        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

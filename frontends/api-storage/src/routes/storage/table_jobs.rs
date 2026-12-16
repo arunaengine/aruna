@@ -380,7 +380,9 @@ WRITE on its group.
   reach, is captured at admission and staged into the job, so a later change does not move it.
 - The job runs `aruna query-job` from the node's digest-pinned image; the result files land below
   `output_prefix` with the job's spec.
-- A `vault_locked` bucket is refused."#,
+- A `vault_locked` bucket is refused.
+- An output bucket that is missing or in a group the caller cannot read is not found; a table
+  bucket as the output is refused with `table_bucket`."#,
     request_body(content = SqlJobRequest, example = json!({
         "bucket": "sensors",
         "sql": "SELECT site, count(*) AS n FROM readings GROUP BY site",
@@ -396,6 +398,8 @@ WRITE on its group.
         })),
         (status = 400, description = "The request or a table is not valid", body = ErrorResponse),
         (status = 403, description = "A permission is missing or a bucket is vault locked", body = ErrorResponse),
+        (status = 404, description = "No such output bucket in a group the caller can read", body = ErrorResponse),
+        (status = 409, description = "The output bucket is a table bucket", body = ErrorResponse),
         (status = 503, description = "This node runs no query workers or has no job image", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
