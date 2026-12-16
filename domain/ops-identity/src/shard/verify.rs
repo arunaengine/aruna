@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::document::manifest_entry_digest;
-use aruna_core::document::{ShardManifest, shard_topic_id};
+use aruna_core::document::{ManifestHeader, ShardManifest, shard_topic_id};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm, ShardNetEffect};
 use aruna_core::events::{Event, GroupEvent, GroupResult, ShardNetEvent};
 use aruna_core::id::NodeId;
@@ -157,7 +157,7 @@ pub struct ConvergeOperation {
     co_holders: Vec<NodeId>,
     required: Option<irokle::ActorClock>,
     holder: Option<NodeId>,
-    remote: Option<ShardManifest>,
+    remote: Option<ManifestHeader>,
     attempts: usize,
     stage: ConvergeStage,
 }
@@ -185,7 +185,7 @@ impl Operation for ConvergeOperation {
     fn next(&mut self, result: IoResult) -> ConvergeTurn {
         let holder = self.holder()?;
         match std::mem::replace(&mut self.stage, ConvergeStage::Pull) {
-            ConvergeStage::Fetch => match result.child::<ShardManifest, ManifestError>()? {
+            ConvergeStage::Fetch => match result.child::<ManifestHeader, ManifestError>()? {
                 Ok(remote) => self.assemble(remote),
                 Err(error) => {
                     debug!(
@@ -230,7 +230,7 @@ impl Operation for ConvergeOperation {
                 self.stage = ConvergeStage::Refetch;
                 Ok(Next::Call(self.fetch(holder)))
             }
-            ConvergeStage::Refetch => match result.child::<ShardManifest, ManifestError>()? {
+            ConvergeStage::Refetch => match result.child::<ManifestHeader, ManifestError>()? {
                 Ok(remote) => {
                     self.attempts += 1;
                     if self.attempts < VERIFICATION_MAX_ATTEMPTS {
@@ -289,7 +289,7 @@ impl ConvergeOperation {
         Ok(Next::Call(self.fetch(peer)))
     }
 
-    fn assemble(&mut self, remote: ShardManifest) -> ConvergeTurn {
+    fn assemble(&mut self, remote: ManifestHeader) -> ConvergeTurn {
         self.remote = Some(remote);
         self.stage = ConvergeStage::Local;
         let assemble = AssembleManifestOperation::new(self.realm_id, self.placement);
@@ -586,9 +586,8 @@ fn dominates_required(cursor: &[u8], required: Option<&irokle::ActorClock>) -> b
     postcard::from_bytes::<irokle::ActorClock>(cursor).is_ok_and(|local| local.dominates(required))
 }
 
-fn manifests_converged(local: &ShardManifest, remote: &ShardManifest) -> bool {
-    local.digest == remote.digest
-        && manifest_entry_digest(&local.entries) == manifest_entry_digest(&remote.entries)
+fn manifests_converged(local: &ShardManifest, remote: &ManifestHeader) -> bool {
+    local.digest == remote.digest && manifest_entry_digest(&local.entries) == remote.entry_digest
 }
 
 fn verification_key(realm_id: RealmId, placement: &PlacementRef) -> Key {
@@ -642,10 +641,11 @@ mod pure_tests {
     #[test]
     fn equal_digest_diverges() {
         let local = manifest(vec![entry(1, 1)]);
-        let remote = manifest(vec![entry(2, 1)]);
+        let remote = ManifestHeader::new(&manifest(vec![entry(2, 1)]));
 
         assert_eq!(local.digest, remote.digest);
         assert!(!manifests_converged(&local, &remote));
+        assert!(manifests_converged(&local, &ManifestHeader::new(&local)));
     }
 }
 
