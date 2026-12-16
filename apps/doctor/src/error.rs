@@ -88,6 +88,11 @@ pub enum CliError {
          older data first, and use the newer release for newer data"
     )]
     Layout(#[from] LayoutError),
+    #[error(
+        "no node database found at {0}. Check DATABASE_DIR: it must name the database folder of \
+         an existing node"
+    )]
+    MissingDatabase(String),
 }
 
 /// The way out of a migration that did not finish, as the upgrade guide describes it.

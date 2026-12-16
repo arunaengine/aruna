@@ -343,8 +343,7 @@ fn env_key(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ConfigView, fetch_info, http_base_url};
-    use crate::storage::load;
-    use crate::tests::fixtures::env_lock;
+    use crate::tests::fixtures::{env_lock, first_start};
     use aruna::inbound::initialize_net_holder;
     use aruna::tasks::incoming::restore::start_task_queues;
     use aruna_api::server::state::ServerState;
@@ -399,7 +398,7 @@ mod tests {
             ("ONBOARDING_SECRET", "".to_string()),
         ]);
 
-        let (config, storage_handle) = load().await.unwrap();
+        let (config, storage_handle) = first_start().await;
         let net = NetHandle::new(
             NetConfig {
                 bind_addr: "127.0.0.1:0".parse().unwrap(),

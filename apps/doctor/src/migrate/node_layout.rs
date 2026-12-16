@@ -13,7 +13,7 @@ use aruna_core::structs::identity::node_layout::{
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode, Readable};
 
 /// The file Fjall keeps in every database folder; opening a folder without it creates a database.
-const FJALL_MARKER: &str = "version";
+pub(crate) const FJALL_MARKER: &str = "version";
 
 /// The layout number of the stopped node's database at `database_path`, without creating one.
 pub(crate) fn read_layout(database_path: &str) -> Result<Option<u32>, ExplorerError> {
