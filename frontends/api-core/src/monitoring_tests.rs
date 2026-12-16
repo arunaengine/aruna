@@ -735,7 +735,10 @@ async fn stalled_volume_isolated() {
         thread.join().unwrap();
     }
     assert_eq!(database_reads.load(Ordering::SeqCst), 2);
-    assert!(outside.load(Ordering::SeqCst), "a volume read ran on the runtime");
+    assert!(
+        outside.load(Ordering::SeqCst),
+        "a volume read ran on the runtime"
+    );
 }
 
 #[test]

@@ -279,7 +279,8 @@ fn refuse_newer_backup(main: &OptimisticTxDatabase) -> Result<(), SnapshotError>
         Err(ExplorerError::Fjall(error)) => return Err(error.into()),
         Err(error) => error,
     };
-    Err(std::io::Error::other(format!("cannot restore this backup: {error}")).into())
+    let message = format!("cannot restore this backup: {error}");
+    Err(std::io::Error::other(message).into())
 }
 
 /// Queues a storage check of every bucket, as a backup holds no blob contents: the node then

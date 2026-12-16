@@ -44,11 +44,15 @@ pub(crate) async fn check_layout(
         Err(error) => error,
     };
     let stored = stored_number(&error);
-    let default_sync = Path::new(database_path).join("document-sync");
+    let named_sync = if sync_path == Path::new(database_path).join("document-sync") {
+        None
+    } else {
+        Some(sync_path.display().to_string())
+    };
     let refused = LayoutRefused {
         error,
         database_path: database_path.to_string(),
-        sync_path: (sync_path != default_sync).then(|| sync_path.display().to_string()),
+        sync_path: named_sync,
     };
     error!(
         event = "startup.layout_refused",
