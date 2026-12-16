@@ -127,6 +127,16 @@ case "$1" in
     [[ ! -f "$STATE/up-$suffix" ]] || exit 124
     cat "$STATE/exit-$suffix"
     ;;
+  network)
+    # The run creates one network, named after itself, and removes it by its id.
+    echo "network $2" >>"$TRACE"
+    if [[ "$2" == create ]]; then
+      echo "network $last" >>"$RUNS"
+      echo stub-network
+    else
+      [[ "$last" == stub-network && -z "${STUB_NETWORK_RM_FAIL:-}" ]]
+    fi
+    ;;
   rm)
     echo "rm $suffix" >>"$TRACE"
     [[ "${STUB_CLEANUP_FAIL:-}" != "$suffix" ]] || exit 1
@@ -134,7 +144,8 @@ case "$1" in
     ;;
   run)
     shift
-    detach=0 name="" doctor=0 user="" mounts=() data="" digest="" cidfile="" id=""
+    detach=0 name="" doctor=0 user="" mounts=() data="" digest="" cidfile="" id="" network=""
+    ports=()
     while [[ "$1" == -* ]]; do
       case "$1" in
         -d) detach=1; shift ;;
@@ -144,7 +155,9 @@ case "$1" in
         --entrypoint) doctor=1; shift 2 ;;
         --user) user=$2; shift 2 ;;
         -v) mounts+=("$2"); shift 2 ;;
-        --network | -e) shift 2 ;;
+        --network) network=$2; shift 2 ;;
+        -p) ports+=("$2"); shift 2 ;;
+        -e) shift 2 ;;
         *) echo "unexpected docker run option $1" >&2; exit 1 ;;
       esac
     done
@@ -174,7 +187,8 @@ case "$1" in
         echo "${name%-*}-foreign" >>"$STATE/names"
         echo foreign >"$STATE/containers/foreign"
       fi
-      echo "node $image user=$user mounts=${mounts[*]}" >>"$RUNS"
+      echo "node $image user=$user mounts=${mounts[*]} network=$network ports=$(IFS=,; echo "${ports[*]}")" \
+        >>"$RUNS"
       echo "$name" >>"$STATE/names"
       role "$image" >"$STATE/role-$suffix"
       if [[ "$(role "$image")" == old ]]; then
@@ -507,6 +521,7 @@ run_check ARUNA_UPGRADE_OLD_IMAGE="$OLD" ARUNA_UPGRADE_NEW_IMAGE="$NEW" --
 check_eq "upgrade passes" 0 "$RC"
 check_has "upgrade prints the pass line" "$OUT" "PASS upgrade check from $OLD to $NEW"
 expected_trace="pull $OLD
+network create
 run-node $OLD
 stop old
 doctor $OLD recover-admin
@@ -527,7 +542,8 @@ run-node $NEW
 doctor $NEW info
 rm old
 rm refused
-rm new"
+rm new
+network rm"
 check_eq "steps run in the documented order" "$expected_trace" "$(cat "$TRACE")"
 check_has "the refusal names the layout numbers" "$OUT" "the old data holds layout null; the new image expects layout 1"
 check_has "the refusal is checked" "$OUT" "refused the old data with exit code 81 and changed nothing"
@@ -553,6 +569,11 @@ check_eq "migrate and info read the node configuration" "" \
   "$(grep -E '^doctor [^ ]+ (migrate|info) ' "$RUNS" | grep -v '/run/.env:ro')"
 check_eq "both starts of the new image mount the data directory" "2" \
   "$(grep -c "^node $NEW ${DOCTOR_USER}mounts=.*/data:/data" "$RUNS")"
+check_has "the run makes a network named after itself" "$(cat "$RUNS")" "network aruna-upgrade-run-"
+check_eq "every node runs on the network of the run" "" \
+  "$(grep '^node ' "$RUNS" | grep -v ' network=stub-network ')"
+check_eq "the refused start publishes no port" "" \
+  "$(grep "^node $NEW " "$RUNS" | head -n 1 | sed 's/.* ports=//')"
 check_eq "the run directory is removed" "" "$(ls "$REPO/target/upgrade-check")"
 check_no_secrets "upgrade"
 script_code="$(sed -n 's/^REFUSED_EXIT_CODE=//p' "$SCRIPT")"
@@ -560,7 +581,8 @@ node_code="$(sed -n 's/^pub const REFUSED_EXIT_CODE: i32 = \([0-9]*\);$/\1/p' \
   "$ROOT_DIR/domain/core/src/structs/identity/node_layout.rs")"
 check_eq "the refusal exit code is the node's" "$node_code" "$script_code"
 
-# Case 3: flags win over the environment; --keep keeps the stopped containers and the directory.
+# Case 3: flags win over the environment; --keep keeps the stopped containers, their network and
+# the directory.
 run_check ARUNA_UPGRADE_OLD_IMAGE=registry.test/aruna:ignored STUB_NO_LOCAL=1 STUB_METADATA_PENDING=1 -- \
   --old-image "$OLD" --new-image "$NEW" --keep
 check_eq "kept upgrade passes" 0 "$RC"
@@ -570,8 +592,18 @@ check_lacks "keep removes no container" "$(cat "$TRACE")" "rm "
 check_eq "keep stops the new node" "stop new" "$(tail -n 1 "$TRACE")"
 kept="$(find "$REPO/target/upgrade-check" -mindepth 1 -maxdepth 1)"
 check_has "keep leaves the read-back files" "$(ls "$kept")" "after.txt"
-check_eq "the node listens on loopback only" "" \
-  "$(grep -E '^(SOCKET|P2P_SOCKET|OPS_SOCKET|S3)_ADDRESS=' "$kept/.env" | grep -v '=127\.0\.0\.1:')"
+check_lacks "keep keeps the network" "$(cat "$TRACE")" "network rm"
+check_eq "the node listens on every address of its container" "" \
+  "$(grep -E '^(SOCKET|OPS_SOCKET|S3)_ADDRESS=' "$kept/.env" | grep -v '=0\.0\.0\.0:')"
+check_has "the peer endpoint stays on the container loopback" "$(cat "$kept/.env")" \
+  "P2P_SOCKET_ADDRESS=127.0.0.1:"
+listeners="$(sed -nE 's/^(SOCKET|OPS_SOCKET|S3)_ADDRESS=0\.0\.0\.0:([0-9]+)$/127.0.0.1:\2:\2/p' \
+  "$kept/.env" | sort)"
+check_eq "the node has three listeners" 3 "$(grep -c . <<<"$listeners")"
+for node in "$OLD" "$NEW"; do
+  check_eq "the $node node publishes its listeners alone, on the host loopback" "$listeners" \
+    "$(grep "^node $node " "$RUNS" | tail -n 1 | sed 's/.* ports=//' | tr , '\n' | sort)"
+done
 check_has "the node gets a long drain" "$(cat "$kept/.env")" "ARUNA_SHUTDOWN_GRACE_SECS=60"
 check_eq "both nodes saw the same facts" "$(cat "$kept/before.txt")" "$(cat "$kept/after.txt")"
 check_eq "a pending projection is awaited" "materialized" \
@@ -782,7 +814,12 @@ rm refused
 rm new" "$(grep '^rm ' "$TRACE")"
 run_check STUB_CLEANUP_FAIL=new -- --old-image "$OLD" --new-image "$NEW" --keep
 check_eq "a container that cannot be stopped fails a kept run" 1 "$RC"
-check_has "the failed stop is named" "$OUT" "Could not stop or remove every container of this run"
+check_has "the failed stop is named" "$OUT" \
+  "Could not stop or remove every container or network of this run"
+run_check STUB_NETWORK_RM_FAIL=1 -- --old-image "$OLD" --new-image "$NEW"
+check_eq "a network that cannot be removed fails the check" 1 "$RC"
+check_has "the failed network removal is named" "$OUT" \
+  "Could not stop or remove every container or network of this run"
 run_check STUB_PS_FAIL=1 -- --old-image "$OLD" --new-image "$NEW"
 check_eq "containers that cannot be listed fail the check" 1 "$RC"
 check_lacks "unlisted containers print no pass line" "$OUT" "PASS upgrade check"

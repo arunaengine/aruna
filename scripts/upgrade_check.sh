@@ -12,6 +12,7 @@ NEW_IMAGE="${ARUNA_UPGRADE_NEW_IMAGE:-}"
 WORK_DIR=""
 # One file per container this run made, holding the id Docker gave it.
 ID_DIR=""
+NETWORK_ID=""
 RUN_NAME=""
 KEEP=0
 READY_TIMEOUT_SECS="${ARUNA_UPGRADE_READY_TIMEOUT_SECS:-180}"
@@ -38,8 +39,8 @@ usage() {
   cat <<'EOF'
 Usage: bash scripts/upgrade_check.sh --new-image IMAGE [--old-image IMAGE] [--keep] [--help]
 
-Upgrades one node on this Linux host with Docker (host network, loopback ports only) the way
-docs/deployment.md describes for a new pinned release:
+Upgrades one node on this Linux host with Docker (a network of its own, ports published on
+loopback only) the way docs/deployment.md describes for a new pinned release:
   1. start the old image on a fresh data directory and create the first administrator
   2. write a fixed workload: a group, an S3 credential, a second user session, a metadata
      document, and a bucket with an empty, a small, a larger and a multipart object, one of them
@@ -57,7 +58,7 @@ docs/deployment.md describes for a new pinned release:
                      newest published release).
   --new-image IMAGE  Image to upgrade to, such as a local build (default:
                      ARUNA_UPGRADE_NEW_IMAGE; required).
-  --keep             Keep the stopped containers and the work directory under
+  --keep             Keep the stopped containers, their network and the work directory under
                      target/upgrade-check for inspection.
 
 ARUNA_UPGRADE_READY_TIMEOUT_SECS caps the wait for a node to become ready and
@@ -96,11 +97,14 @@ cleanup() {
       docker rm -f "$id" >/dev/null 2>&1 || failed=1
     fi
   done <<<"$containers"
+  if [[ -n "$NETWORK_ID" && "$KEEP" != "1" ]]; then
+    docker network rm "$NETWORK_ID" >/dev/null 2>&1 || failed=1
+  fi
   if ((failed)); then
-    log "Could not stop or remove every container of this run; kept $WORK_DIR"
+    log "Could not stop or remove every container or network of this run; kept $WORK_DIR"
     ((code != 0)) || code=1
   elif [[ -n "$WORK_DIR" && "$KEEP" == "1" ]]; then
-    log "Kept $WORK_DIR and the stopped containers named $RUN_NAME-*"
+    log "Kept $WORK_DIR, the stopped containers named $RUN_NAME-* and their network"
   elif [[ -n "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
   fi
@@ -178,7 +182,7 @@ for port in map(int, sys.argv[1:]):
                 probe.bind(("127.0.0.1", port))
             except OSError:
                 sys.exit("port %d was taken by another process; run the check again" % port)
-' "$HTTP_PORT" "$P2P_PORT" "$S3_PORT" "$OPS_PORT"
+' "$HTTP_PORT" "$S3_PORT" "$OPS_PORT"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -229,16 +233,20 @@ S3_PORT="$(free_port)"
 OPS_PORT="$(free_port)"
 API="http://127.0.0.1:$HTTP_PORT/api/v1"
 S3="http://127.0.0.1:$S3_PORT"
+# The node listens on every address of its container, and only the TCP ports the script calls
+# reach the host, on its loopback address. The peer endpoint stays on the container loopback.
+PUBLISH=(-p "127.0.0.1:$HTTP_PORT:$HTTP_PORT" -p "127.0.0.1:$S3_PORT:$S3_PORT"
+  -p "127.0.0.1:$OPS_PORT:$OPS_PORT")
 
 cat >"$WORK_DIR/.env" <<EOF
 DATABASE_DIR=/data
-SOCKET_ADDRESS=127.0.0.1:$HTTP_PORT
+SOCKET_ADDRESS=0.0.0.0:$HTTP_PORT
 P2P_SOCKET_ADDRESS=127.0.0.1:$P2P_PORT
-OPS_SOCKET_ADDRESS=127.0.0.1:$OPS_PORT
+OPS_SOCKET_ADDRESS=0.0.0.0:$OPS_PORT
 API_PUBLIC_URL=http://127.0.0.1:$HTTP_PORT
 S3_HOST=127.0.0.1:$S3_PORT
 S3_PUBLIC_URL=$S3
-S3_ADDRESS=127.0.0.1:$S3_PORT
+S3_ADDRESS=0.0.0.0:$S3_PORT
 REALM_DESCRIPTION=Upgrade_Check_Realm
 FEDERATION_REGISTRY_URL=
 ARUNA_SHUTDOWN_GRACE_SECS=$SHUTDOWN_GRACE_SECS
@@ -250,8 +258,9 @@ start_node() {
   local name=$1
   local image=$2
   SUSPECT="${name##*-}"
-  docker run -d --cidfile "$(id_file "${name##*-}")" --name "$name" --network host \
-    --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$image" >/dev/null
+  docker run -d --cidfile "$(id_file "${name##*-}")" --name "$name" --network "$NETWORK_ID" \
+    "${PUBLISH[@]}" --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" \
+    "$image" >/dev/null
   wait_ready "$name"
 }
 
@@ -378,8 +387,8 @@ check_refusal() {
   local before after code
   before="$(data_digest)"
   SUSPECT=refused
-  docker run -d --cidfile "$(id_file refused)" --name "$name" --network host --user "$USER_ID" \
-    -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$NEW_IMAGE" >/dev/null
+  docker run -d --cidfile "$(id_file refused)" --name "$name" --network "$NETWORK_ID" \
+    --user "$USER_ID" -v "$DATA_DIR:/data" -v "$WORK_DIR/.env:/run/.env:ro" "$NEW_IMAGE" >/dev/null
   code="$(timeout --foreground "$READY_TIMEOUT_SECS" docker wait "$name")" \
     || die "the new image did not stop on the old data within ${READY_TIMEOUT_SECS}s"
   [[ "$code" == "$REFUSED_EXIT_CODE" ]] \
@@ -650,6 +659,7 @@ pull_image "$OLD_IMAGE"
 pull_image "$NEW_IMAGE" local
 
 log "1. Start the old image on a fresh data directory"
+NETWORK_ID="$(docker network create "$RUN_NAME")" || die "cannot create the Docker network $RUN_NAME"
 start_node "$RUN_NAME-old" "$OLD_IMAGE"
 stop_node "$RUN_NAME-old"
 SECRET="$(doctor admin "$OLD_IMAGE" recover-admin | tail -n 1)" \
